@@ -147,9 +147,6 @@ export function NewProjectView() {
   const [indexedDbPreviewUrl, setIndexedDbPreviewUrl] = useState('');
 
   // UI-only disclosure states
-  const [showOptionalScript, setShowOptionalScript] = useState(
-    Boolean(draft.scriptText.trim() && draft.mode !== 'script')
-  );
   const [showUploadCard, setShowUploadCard] = useState(
     Boolean(draft.uploadedFileName || draft.mode === 'upload')
   );
@@ -1171,60 +1168,26 @@ export function NewProjectView() {
                 </div>
               </div>
             ) : (
-              <div className="space-y-3">
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label
-                      htmlFor="proj-idea"
-                      className="block text-xs font-medium text-zinc-600 dark:text-zinc-400"
-                    >
-                      Video Idea (English, বাংলা, हिन्दी &amp; emoji)
-                    </label>
-                    <span className="text-[11px] font-mono tabular-nums text-zinc-400 dark:text-zinc-500">
-                      {draft.promptText.length} chars
-                    </span>
-                  </div>
-                  <textarea
-                    id="proj-idea"
-                    rows={5}
-                    placeholder="Describe the story, mood, motion, subjects, and visual rhythm..."
-                    value={draft.promptText}
-                    onChange={(e) => setDraft({ promptText: e.target.value })}
-                    className="w-full min-h-[120px] rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-3.5 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#F5C451]/50 resize-y transition-all duration-150"
-                  />
-                </div>
-
-                {/* Collapsible Optional Script below Idea */}
-                <div className="pt-1">
-                  <button
-                    type="button"
-                    onClick={() => setShowOptionalScript((v) => !v)}
-                    className="min-h-[44px] w-full rounded-xl px-3.5 bg-zinc-50 dark:bg-white/[0.03] border border-zinc-200 dark:border-white/[0.07] hover:border-zinc-300 dark:hover:border-white/[0.14] flex items-center justify-between text-xs font-medium text-zinc-600 dark:text-zinc-300 transition-all duration-150"
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label
+                    htmlFor="proj-idea"
+                    className="block text-xs font-medium text-zinc-600 dark:text-zinc-400"
                   >
-                    <span>
-                      Optional Script / Narration Notes
-                      {draft.scriptText.trim() ? ` (${draft.scriptText.length} chars)` : ''}
-                    </span>
-                    {showOptionalScript ? (
-                      <ChevronUp className="w-4 h-4 text-zinc-400" />
-                    ) : (
-                      <ChevronDown className="w-4 h-4 text-zinc-400" />
-                    )}
-                  </button>
-
-                  {showOptionalScript && (
-                    <div className="mt-2.5">
-                      <textarea
-                        id="proj-optional-script"
-                        rows={4}
-                        placeholder="Optional exact narration lines or scene cues..."
-                        value={draft.scriptText}
-                        onChange={(e) => setDraft({ scriptText: e.target.value })}
-                        className="w-full rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-3.5 text-xs sm:text-sm font-mono text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#F5C451]/50 resize-y"
-                      />
-                    </div>
-                  )}
+                    Video Idea (English, বাংলা, हिन्दी &amp; emoji)
+                  </label>
+                  <span className="text-[11px] font-mono tabular-nums text-zinc-400 dark:text-zinc-500">
+                    {draft.promptText.length} chars
+                  </span>
                 </div>
+                <textarea
+                  id="proj-idea"
+                  rows={5}
+                  placeholder="Describe the story, mood, motion, subjects, and visual rhythm..."
+                  value={draft.promptText}
+                  onChange={(e) => setDraft({ promptText: e.target.value })}
+                  className="w-full min-h-[120px] rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-3.5 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#F5C451]/50 resize-y transition-all duration-150"
+                />
               </div>
             )}
           </section>
