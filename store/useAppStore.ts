@@ -12,6 +12,7 @@ import {
   ToastItem,
   VideoTemplate,
 } from '@/lib/types';
+import { SceneDocumentSchema } from '@/lib/sceneSchema';
 import { loadCachedValue, saveCachedValue } from '@/lib/cryptoVault';
 
 const SETTINGS_STORAGE_KEY = 'jexra_app_settings_v1';
@@ -49,8 +50,11 @@ const DEFAULT_DRAFT: NewProjectDraft = {
   scriptText: '',
   uploadedFileName: '',
   uploadedFileType: null,
+  uploadedImageId: '',
   uploadedTextContent: '',
   uploadedImageDataUrl: '',
+  generatedScene: null,
+  generatedModelUsed: null,
 };
 
 interface AppState {
@@ -293,6 +297,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       project.duration === '30s' ||
       project.duration === '60s';
 
+    const parsedGenerated = sceneObj.generatedScene
+      ? SceneDocumentSchema.safeParse(sceneObj.generatedScene)
+      : null;
+
     set({
       draft: {
         id: project.id,
@@ -312,10 +320,17 @@ export const useAppStore = create<AppState>((set, get) => ({
           sceneObj.uploadedFileType === 'text' || sceneObj.uploadedFileType === 'image'
             ? sceneObj.uploadedFileType
             : null,
+        uploadedImageId:
+          typeof sceneObj.uploadedImageId === 'string' ? sceneObj.uploadedImageId : '',
         uploadedTextContent:
           typeof sceneObj.uploadedTextPreview === 'string' ? sceneObj.uploadedTextPreview : '',
         uploadedImageDataUrl:
           typeof sceneObj.uploadedImagePreview === 'string' ? sceneObj.uploadedImagePreview : '',
+        generatedScene: parsedGenerated?.success ? parsedGenerated.data : null,
+        generatedModelUsed:
+          typeof sceneObj.generatedModelUsed === 'string'
+            ? sceneObj.generatedModelUsed
+            : project.model,
       },
     });
   },

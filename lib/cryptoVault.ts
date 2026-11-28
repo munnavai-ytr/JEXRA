@@ -8,13 +8,22 @@
  */
 
 const DB_NAME = 'jexra-secure-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const KEYSTORE_NAME = 'crypto_keys';
 const VAULT_NAME = 'encrypted_vault';
 const CACHE_NAME = 'app_cache';
+const IMAGES_NAME = 'uploaded_images';
 
 const MASTER_KEY_ID = 'jexra-byok-master-key';
 const GEMINI_KEY_ID = 'gemini-api-key';
+
+interface StoredImageRecord {
+  id: string;
+  blob: Blob;
+  name: string;
+  mimeType: string;
+  updatedAt: string;
+}
 
 interface EncryptedPayload {
   id: string;
@@ -42,6 +51,9 @@ function openVaultDB(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(CACHE_NAME)) {
         db.createObjectStore(CACHE_NAME, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(IMAGES_NAME)) {
+        db.createObjectStore(IMAGES_NAME, { keyPath: 'id' });
       }
     };
 
@@ -268,5 +280,56 @@ export async function clearAppCache(options?: { clearApiKey?: boolean }): Promis
   if ('caches' in window) {
     const keys = await window.caches.keys();
     await Promise.all(keys.map((k) => window.caches.delete(k)));
+  }
+}
+
+export async function saveUploadedImageBlob(
+  imageId: string,
+  blob: Blob,
+  name: string
+): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB) return;
+  const db = await openVaultDB();
+  try {
+    const record: StoredImageRecord = {
+      id: imageId,
+      blob,
+      name,
+      mimeType: blob.type || 'image/png',
+      updatedAt: new Date().toISOString(),
+    };
+    await idbPut(db, IMAGES_NAME, record);
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadUploadedImageBlob(
+  imageId: string
+): Promise<{ blob: Blob; name: string; mimeType: string } | null> {
+  if (typeof window === 'undefined' || !window.indexedDB || !imageId) return null;
+  const db = await openVaultDB();
+  try {
+    const row = await idbGet<StoredImageRecord>(db, IMAGES_NAME, imageId);
+    if (!row?.blob) return null;
+    return {
+      blob: row.blob,
+      name: row.name,
+      mimeType: row.mimeType,
+    };
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteUploadedImageBlob(imageId: string): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB || !imageId) return;
+  const db = await openVaultDB();
+  try {
+    await idbDelete(db, IMAGES_NAME, imageId);
+  } finally {
+    db.close();
   }
 }

@@ -1,3 +1,5 @@
+import type { SceneDocument } from './sceneSchema';
+
 export type AspectRatio = '9:16' | '16:9' | '1:1' | '4:5';
 export type DurationPreset = 'auto' | '15s' | '30s' | '60s' | 'custom';
 export type ProjectMode = 'idea' | 'script' | 'upload';
@@ -18,12 +20,15 @@ export interface ProjectSceneData {
   script?: string;
   uploadedFileName?: string;
   uploadedFileType?: 'text' | 'image';
+  uploadedImageId?: string;
   uploadedTextPreview?: string;
   uploadedImagePreview?: string;
   customDurationSeconds?: number;
   resolution?: VideoResolution;
   fps?: VideoFps;
   templateId?: string;
+  generatedScene?: SceneDocument;
+  generatedModelUsed?: string;
 }
 
 export interface ProjectRecord {
@@ -102,7 +107,10 @@ export interface NewProjectDraft {
   scriptText: string;
   uploadedFileName: string;
   uploadedFileType: 'text' | 'image' | null;
+  uploadedImageId: string;
   uploadedTextContent: string;
   uploadedImageDataUrl: string;
   templateId?: string;
+  generatedScene: SceneDocument | null;
+  generatedModelUsed: string | null;
 }

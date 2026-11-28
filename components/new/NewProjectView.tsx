@@ -1,25 +1,52 @@
 'use client';
 
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
+  AlertCircle,
+  CheckCircle2,
   ChevronDown,
   Clock,
+  Edit3,
   FileText,
   Image as ImageIcon,
   KeyRound,
-  Lock,
+  Loader2,
   RefreshCw,
+  RotateCcw,
   Save,
   Sparkles,
   Upload,
+  Wand2,
   X,
 } from 'lucide-react';
-import { AspectRatio, DurationPreset, ProjectMode, ProjectSceneData } from '@/lib/types';
+import {
+  AspectRatio,
+  DurationPreset,
+  ProjectMode,
+  ProjectSceneData,
+} from '@/lib/types';
+import {
+  getDimensionsForAspect,
+  SceneDocument,
+  SceneItem,
+} from '@/lib/sceneSchema';
 import { fetchGeminiModels, filterModelsByKeyType } from '@/services/gemini';
-import { loadEncryptedApiKey } from '@/lib/cryptoVault';
+import {
+  formatGeneratorError,
+  generateVideoProject,
+  GenerationProgress,
+  regenerateSingleScene,
+} from '@/services/videoGenerator';
+import {
+  loadEncryptedApiKey,
+  loadUploadedImageBlob,
+  saveUploadedImageBlob,
+} from '@/lib/cryptoVault';
 import { saveProjectDraft } from '@/services/supabase';
 import { useAppStore } from '@/store/useAppStore';
+import { PreviewPlayer } from '@/components/preview/PreviewPlayer';
+import { SceneListEditor } from '@/components/preview/SceneListEditor';
 
 const ASPECT_OPTIONS: { value: AspectRatio; label: string }[] = [
   { value: '9:16', label: '9:16' },
@@ -45,6 +72,12 @@ const MODE_TABS: { value: ProjectMode; label: string }[] = [
 const MAX_TEXT_BYTES = 200 * 1024; // 200 KB
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MB
 
+const PIPELINE_STEPS: { key: 'plan' | 'scenes' | 'preview'; label: string }[] = [
+  { key: 'plan', label: 'Plan' },
+  { key: 'scenes', label: 'Scenes' },
+  { key: 'preview', label: 'Preview' },
+];
+
 export function NewProjectView() {
   const user = useAppStore((s) => s.user);
   const hasApiKey = useAppStore((s) => s.hasApiKey);
@@ -60,7 +93,39 @@ export function NewProjectView() {
   const addToast = useAppStore((s) => s.addToast);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const [savingDraft, setSavingDraft] = useState(false);
+  const [autosaving, setAutosaving] = useState(false);
+  const [showEditorPane, setShowEditorPane] = useState(!draft.generatedScene);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [regeneratingIndex, setRegeneratingIndex] = useState<number | null>(null);
+
+  const [genProgress, setGenProgress] = useState<GenerationProgress>({
+    stage: 'idle',
+    message: '',
+  });
+  const [genError, setGenError] = useState('');
+  const [indexedDbPreviewUrl, setIndexedDbPreviewUrl] = useState('');
+
+  // Load image blob preview from IndexedDB when reopening a project with uploadedImageId
+  useEffect(() => {
+    if (!draft.uploadedImageId || draft.uploadedImageDataUrl) return;
+    let active = true;
+    let objUrl = '';
+
+    loadUploadedImageBlob(draft.uploadedImageId).then((res) => {
+      if (!active || !res?.blob) return;
+      objUrl = URL.createObjectURL(res.blob);
+      setIndexedDbPreviewUrl(objUrl);
+    });
+
+    return () => {
+      active = false;
+      if (objUrl) URL.revokeObjectURL(objUrl);
+    };
+  }, [draft.uploadedImageId, draft.uploadedImageDataUrl]);
 
   const eligibleModels = useMemo(
     () => filterModelsByKeyType(models, settings.keyType),
@@ -73,6 +138,102 @@ export function NewProjectView() {
     }
     return eligibleModels[0]?.id ?? '';
   }, [eligibleModels, settings.selectedModel]);
+
+  const persistProjectToSupabase = useCallback(
+    async (
+      overrides?: Partial<{
+        title: string;
+        generatedScene: SceneDocument | null;
+        modelUsed: string | null;
+        status: 'draft' | 'ready';
+      }>
+    ) => {
+      if (!user) return;
+      const latestDraft = useAppStore.getState().draft;
+      const sceneDoc =
+        overrides?.generatedScene !== undefined
+          ? overrides.generatedScene
+          : latestDraft.generatedScene;
+      const resolvedTitle =
+        overrides?.title?.trim() ||
+        sceneDoc?.meta.title ||
+        latestDraft.title.trim() ||
+        (latestDraft.mode === 'idea' && latestDraft.promptText.trim().slice(0, 42)) ||
+        (latestDraft.mode === 'script' && latestDraft.scriptText.trim().slice(0, 42)) ||
+        latestDraft.uploadedFileName ||
+        'Untitled Studio Project';
+
+      const resolvedDuration = sceneDoc
+        ? `${Math.round(sceneDoc.meta.totalDuration)}s`
+        : latestDraft.duration === 'custom'
+          ? `${Math.max(5, Math.min(300, latestDraft.customDurationSeconds || 30))}s`
+          : latestDraft.duration;
+
+      const scenePayload: ProjectSceneData = {
+        prompt: latestDraft.promptText,
+        script: latestDraft.scriptText,
+        uploadedFileName: latestDraft.uploadedFileName || undefined,
+        uploadedFileType: latestDraft.uploadedFileType || undefined,
+        uploadedImageId: latestDraft.uploadedImageId || undefined,
+        uploadedTextPreview: latestDraft.uploadedTextContent
+          ? latestDraft.uploadedTextContent.slice(0, 4000)
+          : undefined,
+        customDurationSeconds:
+          latestDraft.duration === 'custom' ? latestDraft.customDurationSeconds : undefined,
+        resolution: settings.defaultResolution,
+        fps: settings.defaultFps,
+        templateId: latestDraft.templateId,
+        generatedScene: sceneDoc ?? undefined,
+        generatedModelUsed:
+          overrides?.modelUsed ?? latestDraft.generatedModelUsed ?? (activeModel || undefined),
+      };
+
+      const status = overrides?.status ?? (sceneDoc ? 'ready' : 'draft');
+
+      const saved = await saveProjectDraft(user.id, {
+        id: latestDraft.id,
+        title: resolvedTitle,
+        mode: latestDraft.mode,
+        aspect: sceneDoc?.meta.aspect ?? latestDraft.aspect,
+        duration: resolvedDuration,
+        model: overrides?.modelUsed ?? latestDraft.generatedModelUsed ?? (activeModel || null),
+        scene: scenePayload,
+        status,
+      });
+
+      setDraft({ id: saved.id, title: saved.title });
+      return saved;
+    },
+    [user, settings.defaultResolution, settings.defaultFps, activeModel, setDraft]
+  );
+
+  const scheduleAutosave = useCallback(
+    (nextSceneDoc: SceneDocument) => {
+      if (!user) return;
+      if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = setTimeout(async () => {
+        setAutosaving(true);
+        try {
+          await persistProjectToSupabase({
+            generatedScene: nextSceneDoc,
+            status: 'ready',
+          });
+        } catch {
+          // Silent background autosave failure; user can still manual Save
+        } finally {
+          setAutosaving(false);
+        }
+      }, 900);
+    },
+    [user, persistProjectToSupabase]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const handleRefreshModels = async () => {
     setModelsLoading(true);
@@ -109,8 +270,7 @@ export function NewProjectView() {
 
     const isImage = file.type.startsWith('image/');
     const isText =
-      file.type.startsWith('text/') ||
-      /\.(txt|md|srt|vtt)$/i.test(file.name);
+      file.type.startsWith('text/') || /\.(txt|md|srt|vtt)$/i.test(file.name);
 
     if (!isImage && !isText) {
       addToast({
@@ -134,6 +294,7 @@ export function NewProjectView() {
       setDraft({
         uploadedFileName: file.name,
         uploadedFileType: 'text',
+        uploadedImageId: '',
         uploadedTextContent: content.slice(0, 12000),
         uploadedImageDataUrl: '',
         title: draft.title || file.name.replace(/\.[^.]+$/, ''),
@@ -148,18 +309,23 @@ export function NewProjectView() {
         });
         return;
       }
-      const reader = new FileReader();
-      reader.onload = () => {
-        setDraft({
-          uploadedFileName: file.name,
-          uploadedFileType: 'image',
-          uploadedImageDataUrl: typeof reader.result === 'string' ? reader.result : '',
-          uploadedTextContent: '',
-          title: draft.title || file.name.replace(/\.[^.]+$/, ''),
-        });
-        addToast({ type: 'success', title: `Attached ${file.name}` });
-      };
-      reader.readAsDataURL(file);
+      const imageId = `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      await saveUploadedImageBlob(imageId, file, file.name);
+      const previewUrl = URL.createObjectURL(file);
+      setIndexedDbPreviewUrl(previewUrl);
+      setDraft({
+        uploadedFileName: file.name,
+        uploadedFileType: 'image',
+        uploadedImageId: imageId,
+        uploadedImageDataUrl: '',
+        uploadedTextContent: '',
+        title: draft.title || file.name.replace(/\.[^.]+$/, ''),
+      });
+      addToast({
+        type: 'success',
+        title: `Saved ${file.name} locally`,
+        message: `Stored in IndexedDB (${imageId}).`,
+      });
     }
 
     if (fileInputRef.current) {
@@ -169,52 +335,18 @@ export function NewProjectView() {
 
   const handleSaveDraft = async () => {
     if (!user) return;
-    const resolvedTitle =
-      draft.title.trim() ||
-      (draft.mode === 'idea' && draft.promptText.trim().slice(0, 42)) ||
-      (draft.mode === 'script' && draft.scriptText.trim().slice(0, 42)) ||
-      draft.uploadedFileName ||
-      'Untitled Studio Draft';
-
-    const resolvedDuration =
-      draft.duration === 'custom'
-        ? `${Math.max(5, Math.min(300, draft.customDurationSeconds || 30))}s`
-        : draft.duration;
-
-    const scenePayload: ProjectSceneData = {
-      prompt: draft.promptText,
-      script: draft.scriptText,
-      uploadedFileName: draft.uploadedFileName || undefined,
-      uploadedFileType: draft.uploadedFileType || undefined,
-      uploadedTextPreview: draft.uploadedTextContent ? draft.uploadedTextContent.slice(0, 4000) : undefined,
-      customDurationSeconds: draft.duration === 'custom' ? draft.customDurationSeconds : undefined,
-      resolution: settings.defaultResolution,
-      fps: settings.defaultFps,
-      templateId: draft.templateId,
-    };
-
     setSavingDraft(true);
     try {
-      const saved = await saveProjectDraft(user.id, {
-        id: draft.id,
-        title: resolvedTitle,
-        mode: draft.mode,
-        aspect: draft.aspect,
-        duration: resolvedDuration,
-        model: activeModel || null,
-        scene: scenePayload,
-        status: 'draft',
-      });
-      setDraft({ id: saved.id, title: saved.title });
+      await persistProjectToSupabase();
       addToast({
         type: 'success',
-        title: 'Project draft saved',
-        message: 'View or resume it anytime from your Profile.',
+        title: draft.generatedScene ? 'Project saved' : 'Project draft saved',
+        message: 'Accessible anytime from your Profile.',
       });
     } catch (err) {
       addToast({
         type: 'error',
-        title: 'Failed to save draft',
+        title: 'Failed to save project',
         message: err instanceof Error ? err.message : 'Check your Supabase connection.',
       });
     } finally {
@@ -222,28 +354,213 @@ export function NewProjectView() {
     }
   };
 
+  const handleGenerate = async () => {
+    setGenError('');
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setGenProgress({
+      stage: 'plan',
+      message: 'Starting video planning...',
+    });
+
+    try {
+      const { sceneDoc, modelUsed } = await generateVideoProject({
+        title: draft.title,
+        mode: draft.mode,
+        promptText: draft.promptText,
+        scriptText: draft.scriptText,
+        uploadedFileName: draft.uploadedFileName,
+        uploadedFileType: draft.uploadedFileType,
+        uploadedImageId: draft.uploadedImageId,
+        uploadedTextContent: draft.uploadedTextContent,
+        aspect: draft.aspect,
+        duration: draft.duration,
+        customDurationSeconds: draft.customDurationSeconds,
+        resolution: settings.defaultResolution,
+        model: activeModel || undefined,
+        signal: controller.signal,
+        onProgress: (p) => setGenProgress(p),
+      });
+
+      setDraft({
+        title: draft.title.trim() || sceneDoc.meta.title,
+        generatedScene: sceneDoc,
+        generatedModelUsed: modelUsed,
+      });
+      setCurrentTime(0);
+      setShowEditorPane(false);
+      setGenProgress({ stage: 'idle', message: '', modelUsed });
+
+      // Autosave generated project to Supabase
+      try {
+        await persistProjectToSupabase({
+          title: draft.title.trim() || sceneDoc.meta.title,
+          generatedScene: sceneDoc,
+          modelUsed,
+          status: 'ready',
+        });
+      } catch {
+        // Non-blocking if Supabase fails offline
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setGenProgress({ stage: 'idle', message: '' });
+        addToast({ type: 'info', title: 'Generation cancelled' });
+        return;
+      }
+      const friendly = formatGeneratorError(err);
+      setGenError(friendly);
+      setGenProgress({ stage: 'error', message: friendly });
+    }
+  };
+
+  const handleCancelGeneration = () => {
+    abortRef.current?.abort();
+  };
+
+  const updateSceneDocAndAutosave = (nextDoc: SceneDocument) => {
+    const recalculatedTotal = Number(
+      nextDoc.scenes.reduce((acc, s) => acc + s.duration, 0).toFixed(2)
+    );
+    const updated: SceneDocument = {
+      ...nextDoc,
+      meta: {
+        ...nextDoc.meta,
+        totalDuration: recalculatedTotal,
+      },
+    };
+    setDraft({ generatedScene: updated });
+    scheduleAutosave(updated);
+  };
+
+  const handleUpdateScene = (index: number, updatedScene: SceneItem) => {
+    if (!draft.generatedScene) return;
+    const nextScenes = draft.generatedScene.scenes.map((s, i) =>
+      i === index ? updatedScene : s
+    );
+    updateSceneDocAndAutosave({ ...draft.generatedScene, scenes: nextScenes });
+  };
+
+  const handleMoveScene = (index: number, direction: -1 | 1) => {
+    if (!draft.generatedScene) return;
+    const target = index + direction;
+    if (target < 0 || target >= draft.generatedScene.scenes.length) return;
+    const nextScenes = [...draft.generatedScene.scenes];
+    const [moved] = nextScenes.splice(index, 1);
+    nextScenes.splice(target, 0, moved);
+    updateSceneDocAndAutosave({ ...draft.generatedScene, scenes: nextScenes });
+  };
+
+  const handleDeleteScene = (index: number) => {
+    if (!draft.generatedScene || draft.generatedScene.scenes.length <= 1) return;
+    const nextScenes = draft.generatedScene.scenes.filter((_, i) => i !== index);
+    setCurrentTime(0);
+    updateSceneDocAndAutosave({ ...draft.generatedScene, scenes: nextScenes });
+  };
+
+  const handleRegenerateScene = async (index: number) => {
+    if (!draft.generatedScene) return;
+    setRegeneratingIndex(index);
+    try {
+      const { scene, modelUsed } = await regenerateSingleScene({
+        sceneDoc: draft.generatedScene,
+        sceneIndex: index,
+        uploadedImageId: draft.uploadedImageId || undefined,
+        model: activeModel || undefined,
+      });
+      const nextScenes = draft.generatedScene.scenes.map((s, i) =>
+        i === index ? scene : s
+      );
+      const nextDoc: SceneDocument = {
+        ...draft.generatedScene,
+        scenes: nextScenes,
+        meta: {
+          ...draft.generatedScene.meta,
+          totalDuration: Number(
+            nextScenes.reduce((acc, s) => acc + s.duration, 0).toFixed(2)
+          ),
+        },
+      };
+      setDraft({ generatedScene: nextDoc, generatedModelUsed: modelUsed });
+      scheduleAutosave(nextDoc);
+    } catch (err) {
+      addToast({
+        type: 'error',
+        title: 'Scene regeneration failed',
+        message: formatGeneratorError(err),
+      });
+    } finally {
+      setRegeneratingIndex(null);
+    }
+  };
+
+  const handleAspectChange = (aspect: AspectRatio) => {
+    setDraft({ aspect });
+    if (draft.generatedScene) {
+      const { width, height } = getDimensionsForAspect(aspect, settings.defaultResolution);
+      const nextDoc: SceneDocument = {
+        ...draft.generatedScene,
+        meta: { ...draft.generatedScene.meta, aspect, width, height },
+      };
+      setDraft({ aspect, generatedScene: nextDoc });
+      scheduleAutosave(nextDoc);
+    }
+  };
+
+  const isGenerating =
+    genProgress.stage === 'plan' ||
+    genProgress.stage === 'scenes' ||
+    genProgress.stage === 'preview';
+
+  const imagePreviewSrc = draft.uploadedImageDataUrl || indexedDbPreviewUrl;
+
   return (
     <div className="space-y-6">
       {/* Page Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-xl sm:text-2xl font-display font-bold tracking-tight text-zinc-900 dark:text-zinc-50">
-            New Project
+            {draft.generatedScene && !showEditorPane ? 'Preview Studio' : 'New Project'}
           </h1>
           <p className="text-xs sm:text-sm text-zinc-500 dark:text-zinc-400">
-            Configure your scene input, model, aspect ratio, and duration.
+            {draft.generatedScene && !showEditorPane
+              ? `Live Canvas preview${draft.generatedModelUsed ? ` · Generated with ${draft.generatedModelUsed}` : ''}`
+              : 'Configure your scene input, model, aspect ratio, and duration.'}
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={handleSaveDraft}
-          disabled={savingDraft}
-          className="min-h-[44px] px-4 py-2 rounded-xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.1] hover:bg-zinc-50 dark:hover:bg-white/[0.06] text-zinc-800 dark:text-zinc-100 text-sm font-medium inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 transition-colors duration-150 disabled:opacity-60"
-        >
-          <Save className="w-4 h-4 text-[#F5C451]" />
-          <span>{savingDraft ? 'Saving...' : draft.id ? 'Update Draft' : 'Save Draft'}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {draft.generatedScene && (
+            <button
+              type="button"
+              onClick={() => setShowEditorPane((v) => !v)}
+              className="min-h-[44px] px-4 py-2 rounded-xl bg-zinc-100 dark:bg-white/[0.07] hover:bg-zinc-200 dark:hover:bg-white/[0.12] text-zinc-900 dark:text-zinc-100 text-xs sm:text-sm font-medium inline-flex items-center gap-2 whitespace-nowrap transition-colors"
+            >
+              <Edit3 className="w-4 h-4 text-[#60A5FA]" />
+              <span>{showEditorPane ? 'Back to Preview' : 'Edit Prompt'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleSaveDraft}
+            disabled={savingDraft || autosaving}
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.1] hover:bg-zinc-50 dark:hover:bg-white/[0.06] text-zinc-800 dark:text-zinc-100 text-sm font-medium inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 transition-colors duration-150 disabled:opacity-60"
+          >
+            <Save className="w-4 h-4 text-[#F5C451]" />
+            <span>
+              {autosaving
+                ? 'Autosaving...'
+                : savingDraft
+                  ? 'Saving...'
+                  : draft.id
+                    ? 'Save Project'
+                    : 'Save Draft'}
+            </span>
+          </button>
+        </div>
       </div>
 
       {/* Top MODEL SELECT BAR */}
@@ -258,7 +575,8 @@ export function NewProjectView() {
             </div>
             <div className="min-w-0">
               <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                Active Gemini Model · {settings.keyType === 'free' ? 'Free Tier Filter' : 'Paid Tier (All)'}
+                Active Gemini Model ·{' '}
+                {settings.keyType === 'free' ? 'Free Tier Filter' : 'Paid Tier (All)'}
               </p>
               <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
                 {activeModel || 'No models loaded yet'}
@@ -308,259 +626,445 @@ export function NewProjectView() {
         </div>
       </section>
 
-      {/* Main Editor Card */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Left: Mode Tabs & Input */}
-        <section className="lg:col-span-7 rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 sm:p-6 space-y-5 shadow-sm">
-          {/* Mode Tabs: Idea / Script / Upload */}
-          <div
-            role="tablist"
-            aria-label="Input mode"
-            className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-zinc-100 dark:bg-[#09090b] border border-zinc-200/70 dark:border-white/[0.06]"
-          >
-            {MODE_TABS.map((tab) => {
-              const active = draft.mode === tab.value;
-              return (
-                <button
-                  key={tab.value}
-                  role="tab"
-                  aria-selected={active}
-                  type="button"
-                  onClick={() => setDraft({ mode: tab.value })}
-                  className={`min-h-[44px] rounded-lg text-sm font-medium transition-colors duration-150 whitespace-nowrap ${
-                    active
-                      ? 'bg-white dark:bg-[#1c1d26] text-zinc-900 dark:text-zinc-50 shadow-sm'
-                      : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Project Title */}
-          <div>
-            <label htmlFor="proj-title" className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1.5">
-              Project Title
-            </label>
-            <input
-              id="proj-title"
-              type="text"
-              placeholder="e.g., Midnight Product Launch Teaser"
-              value={draft.title}
-              onChange={(e) => setDraft({ title: e.target.value })}
-              className="w-full min-h-[44px] rounded-xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.1] px-3.5 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-600 focus:outline-none focus:ring-2 focus:ring-[#F5C451]/60"
-            />
-          </div>
-
-          {/* Tab Content */}
-          {draft.mode === 'idea' && (
-            <div>
-              <label htmlFor="proj-idea" className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1.5">
-                Describe your video idea
-              </label>
-              <textarea
-                id="proj-idea"
-                rows={7}
-                placeholder="Describe the mood, camera motion, subjects, lighting, and story arc..."
-                value={draft.promptText}
-                onChange={(e) => setDraft({ promptText: e.target.value })}
-                className="w-full rounded-2xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.1] p-3.5 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-600 leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#F5C451]/60 resize-y"
-              />
-            </div>
-          )}
-
-          {draft.mode === 'script' && (
-            <div>
-              <label htmlFor="proj-script" className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1.5">
-                Scene-by-scene script or narration
-              </label>
-              <textarea
-                id="proj-script"
-                rows={8}
-                placeholder="[0:00-0:05] Opening wide shot...&#10;Narration: ..."
-                value={draft.scriptText}
-                onChange={(e) => setDraft({ scriptText: e.target.value })}
-                className="w-full rounded-2xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.1] p-3.5 text-sm font-mono text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-600 leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#F5C451]/60 resize-y"
-              />
-            </div>
-          )}
-
-          {draft.mode === 'upload' && (
-            <div className="space-y-4">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".txt,.md,.srt,.vtt,image/png,image/jpeg,image/webp"
-                onChange={handleFileUpload}
-                className="hidden"
-              />
-
-              {!draft.uploadedFileName ? (
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="w-full min-h-[180px] rounded-2xl border-2 border-dashed border-zinc-300 dark:border-white/[0.14] hover:border-[#F5C451]/60 bg-zinc-50 dark:bg-[#09090b] p-6 flex flex-col items-center justify-center text-center transition-colors duration-150"
-                >
-                  <div className="w-12 h-12 rounded-2xl bg-zinc-200/70 dark:bg-white/[0.06] flex items-center justify-center mb-3">
-                    <Upload className="w-5 h-5 text-[#F5C451]" />
-                  </div>
-                  <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                    Tap to upload a script or reference image
-                  </p>
-                  <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-                    Supports .txt, .md, .srt (max 200 KB) or PNG, JPG, WebP (max 4 MB)
-                  </p>
-                </button>
-              ) : (
-                <div className="rounded-2xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.1] p-4 space-y-3">
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      {draft.uploadedFileType === 'image' ? (
-                        <ImageIcon className="w-5 h-5 text-[#60A5FA] shrink-0" />
-                      ) : (
-                        <FileText className="w-5 h-5 text-[#F5C451] shrink-0" />
-                      )}
-                      <span className="text-sm font-medium text-zinc-900 dark:text-zinc-100 truncate">
-                        {draft.uploadedFileName}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDraft({
-                          uploadedFileName: '',
-                          uploadedFileType: null,
-                          uploadedTextContent: '',
-                          uploadedImageDataUrl: '',
-                        })
-                      }
-                      aria-label="Remove uploaded file"
-                      className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+      {/* Step-Progress UI (Plan -> Scenes -> Preview) */}
+      {(isGenerating || genProgress.stage === 'error') && (
+        <section
+          aria-live="polite"
+          className="rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 space-y-4 shadow-sm"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 sm:gap-4">
+              {PIPELINE_STEPS.map((step, idx) => {
+                const stepOrder = ['plan', 'scenes', 'preview'];
+                const currentIdx = stepOrder.indexOf(genProgress.stage);
+                const done = currentIdx > idx;
+                const active = currentIdx === idx;
+                return (
+                  <div key={step.key} className="flex items-center gap-2">
+                    <div
+                      className={`w-7 h-7 rounded-lg text-xs font-mono font-bold flex items-center justify-center ${
+                        done
+                          ? 'bg-emerald-500/20 text-emerald-500'
+                          : active
+                            ? 'jexra-gradient text-zinc-950'
+                            : 'bg-zinc-100 dark:bg-white/[0.06] text-zinc-400'
+                      }`}
                     >
-                      <X className="w-4 h-4" />
-                    </button>
+                      {done ? <CheckCircle2 className="w-4 h-4" /> : idx + 1}
+                    </div>
+                    <span
+                      className={`text-xs sm:text-sm font-medium ${
+                        active || done
+                          ? 'text-zinc-900 dark:text-zinc-100'
+                          : 'text-zinc-400 dark:text-zinc-500'
+                      }`}
+                    >
+                      {step.label}
+                    </span>
+                    {idx < PIPELINE_STEPS.length - 1 && (
+                      <span className="text-zinc-300 dark:text-zinc-700">/</span>
+                    )}
                   </div>
-
-                  {draft.uploadedFileType === 'image' && draft.uploadedImageDataUrl && (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
-                      src={draft.uploadedImageDataUrl}
-                      alt={draft.uploadedFileName}
-                      referrerPolicy="no-referrer"
-                      className="w-full max-h-60 object-contain rounded-xl bg-black/40"
-                    />
-                  )}
-
-                  {draft.uploadedFileType === 'text' && draft.uploadedTextContent && (
-                    <pre className="max-h-48 overflow-y-auto rounded-xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.06] p-3 text-xs font-mono text-zinc-700 dark:text-zinc-300 whitespace-pre-wrap">
-                      {draft.uploadedTextContent}
-                    </pre>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-        </section>
-
-        {/* Right: Aspect Ratio, Duration & Generate Button */}
-        <section className="lg:col-span-5 rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 sm:p-6 space-y-6 shadow-sm">
-          {/* Aspect Ratio Chips */}
-          <div>
-            <p className="text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-2.5">
-              Aspect Ratio
-            </p>
-            <div className="grid grid-cols-4 gap-2">
-              {ASPECT_OPTIONS.map((opt) => {
-                const active = draft.aspect === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => setDraft({ aspect: opt.value })}
-                    className={`min-h-[44px] rounded-xl text-xs font-mono font-medium transition-colors duration-150 border ${
-                      active
-                        ? 'bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 border-zinc-900 dark:border-white'
-                        : 'bg-zinc-50 dark:bg-[#09090b] text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-white/[0.08] hover:border-zinc-400 dark:hover:border-white/[0.2]'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Duration Chips */}
-          <div>
-            <p className="text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-2.5">
-              Target Duration
-            </p>
-            <div className="flex flex-wrap gap-2">
-              {DURATION_OPTIONS.map((opt) => {
-                const active = draft.duration === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => setDraft({ duration: opt.value })}
-                    className={`min-h-[44px] px-3.5 rounded-xl text-xs font-medium transition-colors duration-150 border whitespace-nowrap ${
-                      active
-                        ? 'bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 border-zinc-900 dark:border-white'
-                        : 'bg-zinc-50 dark:bg-[#09090b] text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-white/[0.08] hover:border-zinc-400 dark:hover:border-white/[0.2]'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
                 );
               })}
             </div>
 
-            {draft.duration === 'custom' && (
-              <div className="mt-3 flex items-center gap-3">
-                <Clock className="w-4 h-4 text-zinc-400 shrink-0" />
-                <input
-                  type="number"
-                  min={5}
-                  max={300}
-                  aria-label="Custom duration in seconds"
-                  value={draft.customDurationSeconds}
-                  onChange={(e) =>
-                    setDraft({ customDurationSeconds: Number(e.target.value) || 30 })
-                  }
-                  className="w-28 min-h-[44px] rounded-xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.1] px-3 text-sm font-mono tabular-nums text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-[#F5C451]/60"
-                />
-                <span className="text-xs text-zinc-500 dark:text-zinc-400">seconds</span>
-              </div>
+            {isGenerating ? (
+              <button
+                type="button"
+                onClick={handleCancelGeneration}
+                className="min-h-[44px] px-4 rounded-xl bg-zinc-100 dark:bg-white/[0.07] hover:bg-zinc-200 dark:hover:bg-white/[0.12] text-xs font-semibold text-zinc-800 dark:text-zinc-200"
+              >
+                Cancel
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleGenerate}
+                className="min-h-[44px] px-4 rounded-xl jexra-gradient text-zinc-950 text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Retry</span>
+              </button>
             )}
           </div>
 
-          {/* Output Summary Metadata */}
-          <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.07] flex items-center justify-between text-xs text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
-            <span>Output Profile</span>
-            <span>
-              {settings.defaultResolution} · {settings.defaultFps}fps · {draft.aspect}
+          {isGenerating ? (
+            <div className="flex items-center gap-2.5 text-xs sm:text-sm text-zinc-600 dark:text-zinc-300">
+              <Loader2 className="w-4 h-4 animate-spin text-[#F5C451] shrink-0" />
+              <span>{genProgress.message}</span>
+              {genProgress.modelUsed && (
+                <span className="text-xs font-mono text-zinc-400 ml-auto">
+                  {genProgress.modelUsed}
+                </span>
+              )}
+            </div>
+          ) : (
+            genError && (
+              <div
+                role="alert"
+                className="rounded-xl bg-rose-500/10 border border-rose-500/20 p-3.5 flex items-start gap-2.5 text-xs sm:text-sm text-rose-600 dark:text-rose-400"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="font-medium">{genError}</p>
+                  {!hasApiKey && (
+                    <Link
+                      href="/settings"
+                      className="inline-block underline font-semibold text-[#F5C451]"
+                    >
+                      Open Settings to configure your API key
+                    </Link>
+                  )}
+                </div>
+              </div>
+            )
+          )}
+        </section>
+      )}
+
+      {/* PREVIEW PLAYER + SCENE LIST EDITOR (when generatedScene exists and not editing inputs) */}
+      {draft.generatedScene && !showEditorPane ? (
+        <div className="space-y-5">
+          {/* Quick Aspect Switcher while previewing */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] px-4 py-3">
+            <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+              Preview Aspect Ratio
             </span>
+            <div className="flex items-center gap-1.5">
+              {ASPECT_OPTIONS.map((opt) => {
+                const active = draft.generatedScene?.meta.aspect === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => handleAspectChange(opt.value)}
+                    className={`min-h-[40px] px-3 rounded-lg text-xs font-mono font-medium border transition-colors ${
+                      active
+                        ? 'bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 border-zinc-900 dark:border-white'
+                        : 'bg-zinc-50 dark:bg-[#09090b] text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-white/[0.08]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
-          {/* Disabled Generate Button */}
-          <div className="pt-1">
-            <button
-              type="button"
-              disabled
-              aria-disabled="true"
-              className="w-full min-h-[48px] px-5 rounded-xl jexra-gradient text-zinc-950 text-sm font-semibold flex items-center justify-center gap-2 opacity-50 cursor-not-allowed"
+          <PreviewPlayer
+            sceneDoc={draft.generatedScene}
+            currentTime={currentTime}
+            onTimeChange={setCurrentTime}
+          />
+
+          <SceneListEditor
+            sceneDoc={draft.generatedScene}
+            currentTime={currentTime}
+            regeneratingIndex={regeneratingIndex}
+            onJumpToTime={(t) => setCurrentTime(t)}
+            onUpdateScene={handleUpdateScene}
+            onMoveScene={handleMoveScene}
+            onDeleteScene={handleDeleteScene}
+            onRegenerateScene={handleRegenerateScene}
+          />
+        </div>
+      ) : (
+        /* INPUT / CONFIGURATION EDITOR */
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {/* Left: Mode Tabs & Input */}
+          <section className="lg:col-span-7 rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 sm:p-6 space-y-5 shadow-sm">
+            {/* Mode Tabs: Idea / Script / Upload */}
+            <div
+              role="tablist"
+              aria-label="Input mode"
+              className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-zinc-100 dark:bg-[#09090b] border border-zinc-200/70 dark:border-white/[0.06]"
             >
-              <Lock className="w-4 h-4" />
-              <span>Generate — Coming in next step</span>
-            </button>
-            <p className="mt-2.5 text-center text-xs text-zinc-500 dark:text-zinc-400">
-              Video synthesis &amp; export arrive in the next milestone. Save drafts anytime.
-            </p>
-          </div>
-        </section>
-      </div>
+              {MODE_TABS.map((tab) => {
+                const active = draft.mode === tab.value;
+                return (
+                  <button
+                    key={tab.value}
+                    role="tab"
+                    aria-selected={active}
+                    type="button"
+                    onClick={() => setDraft({ mode: tab.value })}
+                    className={`min-h-[44px] rounded-lg text-sm font-medium transition-colors duration-150 whitespace-nowrap ${
+                      active
+                        ? 'bg-white dark:bg-[#1c1d26] text-zinc-900 dark:text-zinc-50 shadow-sm'
+                        : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Project Title */}
+            <div>
+              <label
+                htmlFor="proj-title"
+                className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1.5"
+              >
+                Project Title
+              </label>
+              <input
+                id="proj-title"
+                type="text"
+                placeholder="e.g., Midnight Product Launch Teaser"
+                value={draft.title}
+                onChange={(e) => setDraft({ title: e.target.value })}
+                className="w-full min-h-[44px] rounded-xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.1] px-3.5 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-600 focus:outline-none focus:ring-2 focus:ring-[#F5C451]/60"
+              />
+            </div>
+
+            {/* Tab Content */}
+            {draft.mode === 'idea' && (
+              <div>
+                <label
+                  htmlFor="proj-idea"
+                  className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1.5"
+                >
+                  Describe your video idea (supports English, বাংলা, हिन्दी &amp; emoji)
+                </label>
+                <textarea
+                  id="proj-idea"
+                  rows={7}
+                  placeholder="Describe the mood, camera motion, subjects, lighting, and story arc..."
+                  value={draft.promptText}
+                  onChange={(e) => setDraft({ promptText: e.target.value })}
+                  className="w-full rounded-2xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.1] p-3.5 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-600 leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#F5C451]/60 resize-y"
+                />
+              </div>
+            )}
+
+            {draft.mode === 'script' && (
+              <div>
+                <label
+                  htmlFor="proj-script"
+                  className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1.5"
+                >
+                  Scene-by-scene script or narration
+                </label>
+                <textarea
+                  id="proj-script"
+                  rows={8}
+                  placeholder="[0:00-0:05] Opening wide shot...&#10;Narration: ..."
+                  value={draft.scriptText}
+                  onChange={(e) => setDraft({ scriptText: e.target.value })}
+                  className="w-full rounded-2xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.1] p-3.5 text-sm font-mono text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-600 leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#F5C451]/60 resize-y"
+                />
+              </div>
+            )}
+
+            {draft.mode === 'upload' && (
+              <div className="space-y-4">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".txt,.md,.srt,.vtt,image/png,image/jpeg,image/webp"
+                  onChange={handleFileUpload}
+                  className="hidden"
+                />
+
+                {!draft.uploadedFileName ? (
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="w-full min-h-[180px] rounded-2xl border-2 border-dashed border-zinc-300 dark:border-white/[0.14] hover:border-[#F5C451]/60 bg-zinc-50 dark:bg-[#09090b] p-6 flex flex-col items-center justify-center text-center transition-colors duration-150"
+                  >
+                    <div className="w-12 h-12 rounded-2xl bg-zinc-200/70 dark:bg-white/[0.06] flex items-center justify-center mb-3">
+                      <Upload className="w-5 h-5 text-[#F5C451]" />
+                    </div>
+                    <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                      Tap to upload a script or reference image
+                    </p>
+                    <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                      Text files become your script · Images stay in IndexedDB for canvas layers
+                    </p>
+                  </button>
+                ) : (
+                  <div className="rounded-2xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.1] p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        {draft.uploadedFileType === 'image' ? (
+                          <ImageIcon className="w-5 h-5 text-[#60A5FA] shrink-0" />
+                        ) : (
+                          <FileText className="w-5 h-5 text-[#F5C451] shrink-0" />
+                        )}
+                        <span className="text-sm font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                          {draft.uploadedFileName}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIndexedDbPreviewUrl('');
+                          setDraft({
+                            uploadedFileName: '',
+                            uploadedFileType: null,
+                            uploadedImageId: '',
+                            uploadedTextContent: '',
+                            uploadedImageDataUrl: '',
+                          });
+                        }}
+                        aria-label="Remove uploaded file"
+                        className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    {draft.uploadedFileType === 'image' && imagePreviewSrc && (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={imagePreviewSrc}
+                        alt={draft.uploadedFileName}
+                        referrerPolicy="no-referrer"
+                        className="w-full max-h-60 object-contain rounded-xl bg-black/40"
+                      />
+                    )}
+
+                    {draft.uploadedFileType === 'image' && (
+                      <div>
+                        <label
+                          htmlFor="upload-notes"
+                          className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1"
+                        >
+                          Optional story prompt for this image
+                        </label>
+                        <input
+                          id="upload-notes"
+                          type="text"
+                          placeholder="e.g., Showcase this product with bold kinetic headlines"
+                          value={draft.promptText}
+                          onChange={(e) => setDraft({ promptText: e.target.value })}
+                          className="w-full min-h-[44px] rounded-xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.1] px-3 text-sm text-zinc-900 dark:text-zinc-100"
+                        />
+                      </div>
+                    )}
+
+                    {draft.uploadedFileType === 'text' && draft.uploadedTextContent && (
+                      <pre className="max-h-48 overflow-y-auto rounded-xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.06] p-3 text-xs font-mono text-zinc-700 dark:text-zinc-300 whitespace-pre-wrap">
+                        {draft.uploadedTextContent}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* Right: Aspect Ratio, Duration & Generate Button */}
+          <section className="lg:col-span-5 rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 sm:p-6 space-y-6 shadow-sm">
+            {/* Aspect Ratio Chips */}
+            <div>
+              <p className="text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-2.5">
+                Aspect Ratio
+              </p>
+              <div className="grid grid-cols-4 gap-2">
+                {ASPECT_OPTIONS.map((opt) => {
+                  const active = draft.aspect === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => handleAspectChange(opt.value)}
+                      className={`min-h-[44px] rounded-xl text-xs font-mono font-medium transition-colors duration-150 border ${
+                        active
+                          ? 'bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 border-zinc-900 dark:border-white'
+                          : 'bg-zinc-50 dark:bg-[#09090b] text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-white/[0.08] hover:border-zinc-400 dark:hover:border-white/[0.2]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Duration Chips */}
+            <div>
+              <p className="text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-2.5">
+                Target Duration
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {DURATION_OPTIONS.map((opt) => {
+                  const active = draft.duration === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setDraft({ duration: opt.value })}
+                      className={`min-h-[44px] px-3.5 rounded-xl text-xs font-medium transition-colors duration-150 border whitespace-nowrap ${
+                        active
+                          ? 'bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 border-zinc-900 dark:border-white'
+                          : 'bg-zinc-50 dark:bg-[#09090b] text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-white/[0.08] hover:border-zinc-400 dark:hover:border-white/[0.2]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {draft.duration === 'custom' && (
+                <div className="mt-3 flex items-center gap-3">
+                  <Clock className="w-4 h-4 text-zinc-400 shrink-0" />
+                  <input
+                    type="number"
+                    min={5}
+                    max={180}
+                    aria-label="Custom duration in seconds"
+                    value={draft.customDurationSeconds}
+                    onChange={(e) =>
+                      setDraft({ customDurationSeconds: Number(e.target.value) || 30 })
+                    }
+                    className="w-28 min-h-[44px] rounded-xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.1] px-3 text-sm font-mono tabular-nums text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-[#F5C451]/60"
+                  />
+                  <span className="text-xs text-zinc-500 dark:text-zinc-400">seconds</span>
+                </div>
+              )}
+            </div>
+
+            {/* Output Summary Metadata */}
+            <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.07] flex items-center justify-between text-xs text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
+              <span>Output Profile</span>
+              <span>
+                {settings.defaultResolution} · 30fps · {draft.aspect}
+              </span>
+            </div>
+
+            {/* Enabled Generate Button */}
+            <div className="pt-1 space-y-2.5">
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={handleGenerate}
+                className="w-full min-h-[48px] px-5 rounded-xl jexra-gradient text-zinc-950 text-sm font-semibold flex items-center justify-center gap-2 hover:opacity-90 transition-opacity disabled:opacity-60"
+              >
+                {isGenerating ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Wand2 className="w-4 h-4" />
+                )}
+                <span>
+                  {isGenerating
+                    ? 'Generating Preview...'
+                    : draft.generatedScene
+                      ? 'Regenerate Preview'
+                      : 'Generate'}
+                </span>
+              </button>
+
+              <p className="text-center text-xs text-zinc-500 dark:text-zinc-400">
+                Builds an editable multi-scene Canvas preview. MP4 export arrives next.
+              </p>
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   );
 }

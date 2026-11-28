@@ -101,6 +101,8 @@ export interface CallGeminiOptions {
   systemInstruction?: string;
   temperature?: number;
   maxOutputTokens?: number;
+  responseMimeType?: string;
+  responseSchema?: Record<string, unknown>;
   signal?: AbortSignal;
   // Runtime overrides (optional; otherwise pulled from persisted store/settings)
   apiKey?: string;
@@ -238,6 +240,8 @@ export async function callGemini(
             ...(options.maxOutputTokens !== undefined
               ? { maxOutputTokens: options.maxOutputTokens }
               : {}),
+            ...(options.responseMimeType ? { responseMimeType: options.responseMimeType } : {}),
+            ...(options.responseSchema ? { responseSchema: options.responseSchema } : {}),
           },
         };
 
@@ -287,6 +291,16 @@ export async function callGemini(
             ?.map((part) => part.text ?? '')
             .join('')
             .trim() ?? '';
+
+        if (!text) {
+          lastError = new Error(`Model ${currentModel} returned an empty response.`);
+          if (attempt < attemptsForThisModel - 1) {
+            const backoffMs = 600 * Math.pow(2, attempt) + Math.floor(Math.random() * 200);
+            await sleep(backoffMs, options.signal);
+            continue;
+          }
+          break;
+        }
 
         notify({
           type: isFallbackModel ? 'warning' : 'success',
