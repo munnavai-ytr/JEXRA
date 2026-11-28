@@ -142,6 +142,7 @@ export function NewProjectView() {
   const [genProgress, setGenProgress] = useState<GenerationProgress>({
     stage: 'idle',
     message: '',
+    percent: 0,
   });
   const [genError, setGenError] = useState('');
   const [indexedDbPreviewUrl, setIndexedDbPreviewUrl] = useState('');
@@ -492,6 +493,15 @@ export function NewProjectView() {
   };
 
   const handleGenerate = async () => {
+    if (!activeModel) {
+      setGenerating(false);
+      addToast({
+        type: 'error',
+        title: 'No model selected',
+        message: 'Go to Settings and test your API key to load models.',
+      });
+      return;
+    }
     setGenError('');
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -500,6 +510,7 @@ export function NewProjectView() {
     setGenProgress({
       stage: 'plan',
       message: 'Saving draft & analysing your creative brief...',
+      percent: 5,
     });
 
     // Immediately upsert project row with status "draft"
@@ -549,7 +560,7 @@ export function NewProjectView() {
       });
       setCurrentTime(0);
       setShowEditorPane(false);
-      setGenProgress({ stage: 'idle', message: '', modelUsed });
+      setGenProgress({ stage: 'idle', message: '', percent: 100, modelUsed });
 
       // Update project row to status "ready" with generated scene JSON
       if (user) {
@@ -578,13 +589,15 @@ export function NewProjectView() {
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        setGenProgress({ stage: 'idle', message: '' });
+        setGenProgress({ stage: 'idle', message: '', percent: 0 });
         addToast({ type: 'info', title: 'Generation cancelled' });
         return;
       }
+      console.error('[JEXRA Generation Error]', err);
       const friendly = formatGeneratorError(err);
+      addToast({ type: 'error', title: 'Generation failed', message: friendly });
       setGenError(friendly);
-      setGenProgress({ stage: 'error', message: friendly });
+      setGenProgress({ stage: 'error', message: friendly, percent: 0 });
     }
   };
 

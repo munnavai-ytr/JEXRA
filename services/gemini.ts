@@ -226,6 +226,8 @@ export async function callGemini(
 
     for (let attempt = 0; attempt < attemptsForThisModel; attempt++) {
       totalAttempts += 1;
+      let timedOut = false;
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
       try {
         const endpoint = `${GEMINI_API_BASE}/models/${encodeURIComponent(currentModel)}:generateContent`;
         const body: Record<string, unknown> = {
@@ -251,6 +253,16 @@ export async function callGemini(
           };
         }
 
+        const timeoutController = new AbortController();
+        timeoutId = setTimeout(() => {
+          timedOut = true;
+          timeoutController.abort();
+        }, 90_000);
+        const timeoutSignal = timeoutController.signal;
+        const combinedSignal = AbortSignal.any(
+          [timeoutSignal, options.signal].filter((s): s is AbortSignal => Boolean(s))
+        );
+
         const res = await fetch(endpoint, {
           method: 'POST',
           headers: {
@@ -258,7 +270,7 @@ export async function callGemini(
             'x-goog-api-key': apiKey,
           },
           body: JSON.stringify(body),
-          signal: options.signal,
+          signal: combinedSignal,
         });
 
         if (!res.ok) {
@@ -269,6 +281,8 @@ export async function callGemini(
           } catch {
             // Keep default
           }
+          clearTimeout(timeoutId);
+          timeoutId = undefined;
           lastError = new Error(errMsg);
 
           if (isRetryableStatus(res.status) && attempt < attemptsForThisModel - 1) {
@@ -285,6 +299,8 @@ export async function callGemini(
             content?: { parts?: Array<{ text?: string }> };
           }>;
         };
+        clearTimeout(timeoutId);
+        timeoutId = undefined;
 
         const text =
           json.candidates?.[0]?.content?.parts
@@ -318,6 +334,15 @@ export async function callGemini(
           raw: json,
         };
       } catch (err) {
+        if (timeoutId !== undefined) {
+          clearTimeout(timeoutId);
+          timeoutId = undefined;
+        }
+        if (timedOut) {
+          throw new Error(
+            'Request timed out after 90 seconds. Try a faster model like gemini-2.0-flash.'
+          );
+        }
         if (err instanceof DOMException && err.name === 'AbortError') {
           throw err;
         }

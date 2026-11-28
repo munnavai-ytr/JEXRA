@@ -18,6 +18,7 @@ export type GenerationStage = 'idle' | 'plan' | 'scenes' | 'preview' | 'error';
 export interface GenerationProgress {
   stage: GenerationStage;
   message: string;
+  percent: number;
   modelUsed?: string;
   repairAttempt?: number;
 }
@@ -164,6 +165,7 @@ export async function generateVideoProject(
   input.onProgress?.({
     stage: 'plan',
     message: 'Planning story arc, scene timing, and narration...',
+    percent: 5,
   });
 
   const planSystem = `You are a senior motion-graphics video director for JEXRA.
@@ -193,6 +195,7 @@ ${
   const planRes = await callGemini(planPrompt, {
     model: input.model,
     systemInstruction: planSystem,
+    maxOutputTokens: 2048,
     responseMimeType: 'application/json',
     responseSchema: PLAN_RESPONSE_SCHEMA,
     signal: input.signal,
@@ -211,12 +214,21 @@ ${
   }
   const plan = parsedPlan.data;
 
+  input.onProgress?.({
+    stage: 'plan',
+    message: 'Story plan ready...',
+    percent: 25,
+    modelUsed: planRes.modelUsed,
+  });
+
   // =========================================================================
   // STAGE 2: BUILD SCENE JSON (with Zod validation + up to 2 auto-repairs)
   // =========================================================================
+  let currentPercent = 25;
   input.onProgress?.({
     stage: 'scenes',
     message: 'Building animated canvas scenes and visual layers...',
+    percent: currentPercent,
     modelUsed: planRes.modelUsed,
   });
 
@@ -256,6 +268,7 @@ ${JSON.stringify(plan.scenes, null, 2)}`;
   let buildRes = await callGemini(buildPrompt, {
     model: input.model,
     systemInstruction: buildSystem,
+    maxOutputTokens: 8192,
     responseMimeType: 'application/json',
     responseSchema: SCENE_RESPONSE_SCHEMA,
     signal: input.signal,
@@ -287,6 +300,7 @@ ${JSON.stringify(plan.scenes, null, 2)}`;
       input.onProgress?.({
         stage: 'scenes',
         message: `Auto-repairing scene schema (attempt ${attempt + 1}/2)...`,
+        percent: currentPercent,
         modelUsed: buildRes.modelUsed,
         repairAttempt: attempt + 1,
       });
@@ -296,6 +310,7 @@ ${JSON.stringify(plan.scenes, null, 2)}`;
         {
           model: input.model,
           systemInstruction: buildSystem,
+          maxOutputTokens: 8192,
           responseMimeType: 'application/json',
           responseSchema: SCENE_RESPONSE_SCHEMA,
           signal: input.signal,
@@ -312,6 +327,7 @@ ${JSON.stringify(plan.scenes, null, 2)}`;
       input.onProgress?.({
         stage: 'scenes',
         message: `Repairing malformed JSON output (attempt ${attempt + 1}/2)...`,
+        percent: currentPercent,
         modelUsed: buildRes.modelUsed,
         repairAttempt: attempt + 1,
       });
@@ -321,6 +337,7 @@ ${JSON.stringify(plan.scenes, null, 2)}`;
         {
           model: input.model,
           systemInstruction: buildSystem,
+          maxOutputTokens: 8192,
           responseMimeType: 'application/json',
           responseSchema: SCENE_RESPONSE_SCHEMA,
           signal: input.signal,
@@ -334,6 +351,14 @@ ${JSON.stringify(plan.scenes, null, 2)}`;
     throw new Error('Unable to produce a valid Scene JSON document.');
   }
 
+  currentPercent = 70;
+  input.onProgress?.({
+    stage: 'scenes',
+    message: 'Scenes validated and styled...',
+    percent: currentPercent,
+    modelUsed: buildRes.modelUsed,
+  });
+
   const clampedDoc = normalizeAndClampSceneDocument(
     validatedDoc,
     input.aspect,
@@ -343,6 +368,14 @@ ${JSON.stringify(plan.scenes, null, 2)}`;
   input.onProgress?.({
     stage: 'preview',
     message: 'Preparing canvas preview and fonts...',
+    percent: 90,
+    modelUsed: buildRes.modelUsed,
+  });
+
+  input.onProgress?.({
+    stage: 'idle',
+    message: 'Video ready',
+    percent: 100,
     modelUsed: buildRes.modelUsed,
   });
 
@@ -384,6 +417,7 @@ ${params.uploadedImageId ? `Optional uploaded imageId you may feature: "${params
   let res = await callGemini(prompt, {
     model: params.model,
     systemInstruction,
+    maxOutputTokens: 4096,
     responseMimeType: 'application/json',
     responseSchema: SINGLE_SCENE_RESPONSE_SCHEMA,
     signal: params.signal,
@@ -408,6 +442,7 @@ ${params.uploadedImageId ? `Optional uploaded imageId you may feature: "${params
         {
           model: params.model,
           systemInstruction,
+          maxOutputTokens: 4096,
           responseMimeType: 'application/json',
           responseSchema: SINGLE_SCENE_RESPONSE_SCHEMA,
           signal: params.signal,
@@ -421,6 +456,7 @@ ${params.uploadedImageId ? `Optional uploaded imageId you may feature: "${params
         {
           model: params.model,
           systemInstruction,
+          maxOutputTokens: 4096,
           responseMimeType: 'application/json',
           responseSchema: SINGLE_SCENE_RESPONSE_SCHEMA,
           signal: params.signal,
