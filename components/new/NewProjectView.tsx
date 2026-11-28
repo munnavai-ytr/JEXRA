@@ -723,90 +723,100 @@ export function NewProjectView() {
 
   if (generating) {
     const isErrorStage = genProgress.stage === 'error';
-    const activeStepLabel =
-      PIPELINE_STEPS.find((_, idx) => idx === activePipelineStep)?.label || 'Planning';
+    const cardSizeClass =
+      draft.aspect === '16:9'
+        ? 'w-72 h-48'
+        : draft.aspect === '1:1'
+          ? 'w-64 h-64'
+          : 'w-48 h-80';
 
     return (
-      <div className="min-h-[75vh] flex flex-col items-center justify-center gap-6 py-10 px-4">
-        {/* Animated Orb */}
-        <div className="relative w-32 h-32 flex items-center justify-center">
-          <div
-            className={`absolute inset-0 rounded-full border-2 ${
-              isErrorStage
-                ? 'border-rose-500/30'
-                : 'border-[#F5C451]/30 border-t-[#F5C451] animate-spin [animation-duration:3s]'
-            }`}
-          />
-          <div
-            className={`relative w-24 h-24 rounded-full bg-white dark:bg-[#13141a] border flex items-center justify-center ${
-              isErrorStage ? 'border-rose-500/30' : 'border-[#F5C451]/20'
-            }`}
+      <div className="fixed inset-0 z-50 bg-[#09090b] flex flex-col items-center justify-center p-6 gap-8">
+        {/* [1] TOP BAR */}
+        <div className="absolute top-0 left-0 right-0 flex items-center justify-between px-6 py-5">
+          <span className="text-xs font-mono text-zinc-600 tracking-wider">JEXRA</span>
+          <button
+            type="button"
+            onClick={() => {
+              handleCancelGeneration();
+              setGenerating(false);
+            }}
+            className="text-xs text-zinc-500 border border-white/[0.08] rounded-xl px-4 py-2 hover:text-zinc-200 transition-colors"
           >
+            Cancel
+          </button>
+        </div>
+
+        {/* [2] MAIN VIDEO PREVIEW CARD */}
+        <div
+          className={`${cardSizeClass} rounded-[20px] bg-[#13141a] border border-white/[0.08] overflow-hidden relative shrink-0`}
+        >
+          <div className="absolute inset-0 bg-gradient-to-br from-zinc-800 via-zinc-700 to-zinc-800 animate-pulse" />
+          <div className="absolute inset-0 bg-[#09090b]/60" />
+
+          <div className="absolute top-3 right-3 bg-black/60 backdrop-blur-sm rounded-lg px-2 py-1 font-mono text-sm text-white font-bold">
+            {genProgress.percent ?? 0}%
+          </div>
+
+          <div className="absolute bottom-3 left-3 text-white text-xs font-medium truncate max-w-[80%]">
+            {draft.title || 'Untitled Video'}
+          </div>
+
+          <div className="absolute bottom-0 left-0 right-0 bg-white/10 w-full h-1">
             <div
-              className={`absolute w-16 h-16 rounded-full animate-pulse ${
-                isErrorStage ? 'bg-rose-500/10' : 'bg-[#F5C451]/10'
-              }`}
+              className="h-1 jexra-gradient transition-all duration-500"
+              style={{ width: `${genProgress.percent ?? 0}%` }}
             />
-            {isErrorStage ? (
-              <AlertCircle className="relative w-10 h-10 text-rose-400" />
-            ) : (
-              <Wand2 className="relative w-10 h-10 text-[#F5C451]" />
-            )}
           </div>
         </div>
 
-        {/* 4 Step Dots */}
-        <div className="flex items-center gap-2" aria-label="Generation progress">
+        {/* [3] STEP INDICATOR */}
+        <div className="flex items-center gap-6" aria-label="Generation progress">
           {PIPELINE_STEPS.map((step, idx) => {
             const done = !isErrorStage && activePipelineStep > idx;
             const active = !isErrorStage && activePipelineStep === idx;
+            const label = (['Analyse', 'Plan', 'Build', 'Ready'] as const)[idx];
             return (
-              <span
-                key={step.id}
-                className={
-                  done
-                    ? 'w-2.5 h-2.5 bg-emerald-500 rounded-full transition-all duration-200'
-                    : active
-                      ? 'w-3 h-3 jexra-gradient rounded-full scale-110 animate-pulse transition-all duration-200'
-                      : 'w-2 h-2 bg-zinc-300 dark:bg-white/15 rounded-full transition-all duration-200'
-                }
-              />
+              <div key={step.id} className="flex flex-col items-center gap-2">
+                <div className="h-3 flex items-center justify-center">
+                  <span
+                    className={
+                      done
+                        ? 'w-2 h-2 rounded-full bg-emerald-500 transition-all duration-200'
+                        : active
+                          ? 'w-3 h-3 rounded-full jexra-gradient scale-110 animate-pulse transition-all duration-200'
+                          : 'w-2 h-2 rounded-full bg-white/15 transition-all duration-200'
+                    }
+                  />
+                </div>
+                <span className="text-[10px] text-zinc-600">{label}</span>
+              </div>
             );
           })}
         </div>
 
-        {/* Status Text */}
-        <p className="text-base font-medium text-zinc-900 dark:text-zinc-100 text-center max-w-xs leading-relaxed">
+        {/* [4] STATUS TEXT */}
+        <p className="text-sm text-zinc-300 text-center max-w-xs">
           {genProgress.message || 'AI is working on your video...'}
         </p>
 
-        {/* Active Step Label Pill */}
-        <span
-          className={`px-4 py-1.5 rounded-full text-xs font-semibold border ${
-            isErrorStage
-              ? 'bg-rose-500/10 border-rose-500/30 text-rose-400'
-              : 'bg-[#F5C451]/10 border-[#F5C451]/30 text-[#F5C451]'
-          }`}
-        >
-          {isErrorStage ? 'Generation paused' : activeStepLabel}
+        {/* [5] MODEL BADGE */}
+        <span className="font-mono text-[11px] text-zinc-600 bg-white/[0.04] border border-white/[0.06] px-3 py-1 rounded-full">
+          {genProgress.modelUsed || activeModel || 'Gemini'}
         </span>
 
-        {/* Model Line */}
-        {(genProgress.modelUsed || activeModel) && (
-          <p className="font-mono text-xs text-zinc-500 dark:text-zinc-600 text-center">
-            {genProgress.modelUsed || activeModel}
-          </p>
-        )}
-
-        {/* Error Card */}
-        {isErrorStage && genError && (
+        {/* [6] ERROR STATE */}
+        {isErrorStage && (
           <div
             role="alert"
             className="w-full max-w-sm rounded-2xl bg-rose-500/10 border border-rose-500/20 p-4 space-y-3 text-center"
           >
-            <p className="text-xs sm:text-sm font-medium text-rose-500 dark:text-rose-400">
-              {genError}
-            </p>
+            <div className="flex items-center justify-center gap-2 text-rose-400">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <p className="text-xs sm:text-sm font-medium">
+                {genError || genProgress.message || 'Video generation failed.'}
+              </p>
+            </div>
             <div className="flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
@@ -816,29 +826,15 @@ export function NewProjectView() {
                 <RotateCcw className="w-4 h-4" />
                 <span>Retry</span>
               </button>
-              {!hasApiKey && (
-                <Link
-                  href="/settings"
-                  className="min-h-[44px] px-4 rounded-xl bg-white/[0.06] border border-white/[0.1] text-xs font-semibold text-[#F5C451] inline-flex items-center"
-                >
-                  Open Settings
-                </Link>
-              )}
+              <Link
+                href="/settings"
+                className="min-h-[44px] px-4 rounded-xl bg-white/[0.06] border border-white/[0.1] text-xs font-semibold text-[#F5C451] inline-flex items-center"
+              >
+                Open Settings
+              </Link>
             </div>
           </div>
         )}
-
-        {/* Cancel Button */}
-        <button
-          type="button"
-          onClick={() => {
-            handleCancelGeneration();
-            setGenerating(false);
-          }}
-          className="mt-4 min-h-[44px] px-5 rounded-xl bg-zinc-100 dark:bg-white/[0.04] border border-zinc-200 dark:border-white/[0.08] text-xs font-medium text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200 transition-colors"
-        >
-          Cancel
-        </button>
       </div>
     );
   }
