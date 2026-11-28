@@ -224,6 +224,41 @@ async function resolveAuthenticatedUserId(supabase: SupabaseClient): Promise<str
   return userId;
 }
 
+export function toDbDurationInteger(duration: string | number | null | undefined): number {
+  if (typeof duration === 'number' && Number.isFinite(duration)) {
+    return Math.max(0, Math.round(duration));
+  }
+  if (typeof duration === 'string') {
+    const trimmed = duration.trim().toLowerCase();
+    if (trimmed === 'auto' || trimmed === '') return 0;
+    const parsed = parseInt(trimmed, 10);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return 30;
+}
+
+export function formatDbDurationDisplay(duration: string | number | null | undefined): string {
+  if (typeof duration === 'number') {
+    return duration <= 0 ? 'auto' : `${Math.round(duration)}s`;
+  }
+  if (typeof duration === 'string') {
+    const trimmed = duration.trim();
+    if (!trimmed) return 'auto';
+    if (/^-?\d+$/.test(trimmed)) {
+      return Number(trimmed) <= 0 ? 'auto' : `${trimmed}s`;
+    }
+    return trimmed;
+  }
+  return 'auto';
+}
+
+function normalizeProjectRow(row: Record<string, unknown>): ProjectRecord {
+  return {
+    ...(row as unknown as ProjectRecord),
+    duration: formatDbDurationDisplay(row.duration as string | number | null | undefined),
+  };
+}
+
 export async function fetchUserProjects(fallbackUserId?: string): Promise<ProjectRecord[]> {
   const supabase = getSupabaseClient();
   if (!supabase) {
@@ -246,7 +281,7 @@ export async function fetchUserProjects(fallbackUserId?: string): Promise<Projec
   if (error) {
     throwLoggedSupabaseError('fetchUserProjects', error);
   }
-  return (data ?? []) as ProjectRecord[];
+  return (data ?? []).map((row) => normalizeProjectRow(row as Record<string, unknown>));
 }
 
 export type ProjectWritePayload = {
@@ -254,7 +289,7 @@ export type ProjectWritePayload = {
   title: string;
   mode: ProjectRecord['mode'];
   aspect: ProjectRecord['aspect'];
-  duration: string;
+  duration: string | number;
   model: string | null;
   scene: ProjectRecord['scene'];
   status: ProjectRecord['status'];
@@ -279,7 +314,7 @@ export async function saveProjectDraft(
     title: payload.title,
     mode: payload.mode,
     aspect: payload.aspect,
-    duration: payload.duration,
+    duration: toDbDurationInteger(payload.duration),
     model: payload.model,
     scene: payload.scene,
     status: payload.status,
@@ -295,7 +330,7 @@ export async function saveProjectDraft(
     if (error) {
       throwLoggedSupabaseError('saveProjectDraft.upsert', error);
     }
-    return data as ProjectRecord;
+    return normalizeProjectRow(data as Record<string, unknown>);
   }
 
   const { data, error } = await supabase
@@ -307,7 +342,7 @@ export async function saveProjectDraft(
   if (error) {
     throwLoggedSupabaseError('saveProjectDraft.insert', error);
   }
-  return data as ProjectRecord;
+  return normalizeProjectRow(data as Record<string, unknown>);
 }
 
 export async function saveProjectWithLocalMirror(
@@ -344,7 +379,7 @@ export async function saveProjectWithLocalMirror(
     title: payload.title,
     mode: payload.mode,
     aspect: payload.aspect,
-    duration: payload.duration,
+    duration: formatDbDurationDisplay(payload.duration),
     model: payload.model,
     scene: payload.scene,
     status: payload.status,
@@ -614,7 +649,7 @@ export async function testSupabaseProjectRoundTrip(): Promise<{
     title: `__jexra_test_${Date.now()}`,
     mode: 'idea',
     aspect: '9:16',
-    duration: '15s',
+    duration: 15,
     model: null,
     scene: { prompt: 'Debug insert/delete connectivity test' },
     status: 'draft',
