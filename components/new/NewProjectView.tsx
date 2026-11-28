@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
   AlertCircle,
+  ArrowLeft,
+  ArrowRight,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -61,6 +63,7 @@ import { saveProjectWithLocalMirror } from '@/services/supabase';
 import { renderSceneThumbnailDataUrl } from '@/src/lib/renderer';
 import { useAppStore } from '@/store/useAppStore';
 import { PreviewPlayer } from '@/components/preview/PreviewPlayer';
+import { ExportModal } from '@/components/preview/ExportModal';
 import { SceneListEditor } from '@/components/preview/SceneListEditor';
 
 const ASPECT_OPTIONS: { value: AspectRatio; label: string; hint: string }[] = [
@@ -150,6 +153,10 @@ export function NewProjectView() {
   // UI-only disclosure & screen state
   const [generating, setGenerating] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [aiEditPrompt, setAiEditPrompt] = useState('');
+  const [isAiEditing, setIsAiEditing] = useState(false);
+  const [aiEditScanY, setAiEditScanY] = useState(0);
 
   useEffect(() => {
     if (genProgress.stage === 'idle' && draft.generatedScene) {
@@ -603,6 +610,60 @@ export function NewProjectView() {
 
   const handleCancelGeneration = () => {
     abortRef.current?.abort();
+  };
+
+  const handleAiEdit = async () => {
+    if (!aiEditPrompt.trim() || !draft.generatedScene || isAiEditing) return;
+    setIsAiEditing(true);
+    setAiEditScanY(0);
+
+    // Animate scan line 0→100 over ~2 seconds while AI works
+    const scanInterval = setInterval(() => {
+      setAiEditScanY((prev) => {
+        if (prev >= 100) {
+          clearInterval(scanInterval);
+          return 100;
+        }
+        return prev + 1.5;
+      });
+    }, 30);
+
+    try {
+      const { callGemini } = await import('@/services/gemini');
+      const currentSceneJson = JSON.stringify(draft.generatedScene, null, 2);
+      const editPrompt = `You are editing a video's Scene JSON for JEXRA.
+The user wants: "${aiEditPrompt.trim()}"
+Current Scene JSON:
+${currentSceneJson}
+
+Rules:
+1. Only change exactly what the user asked. Do not touch anything else.
+2. Return ONLY the complete updated Scene JSON — no explanation, no markdown, no extra text.
+3. Keep all scene IDs, layer IDs, and the meta structure identical.
+4. Valid JSON only.`;
+
+      const result = await callGemini(editPrompt, {
+        maxOutputTokens: 8192,
+        temperature: 0.3,
+        responseMimeType: 'application/json',
+      });
+
+      clearInterval(scanInterval);
+      setAiEditScanY(100);
+
+      const cleaned = result.text.replace(/```json|```/g, '').trim();
+      const updatedDoc = JSON.parse(cleaned) as SceneDocument;
+      updateSceneDocAndAutosave(updatedDoc);
+      setAiEditPrompt('');
+      addToast({ type: 'success', title: 'AI edit applied', message: aiEditPrompt });
+    } catch (err) {
+      clearInterval(scanInterval);
+      const msg = err instanceof Error ? err.message : 'AI edit failed';
+      addToast({ type: 'error', title: 'Edit failed', message: msg });
+    } finally {
+      setIsAiEditing(false);
+      setAiEditScanY(0);
+    }
   };
 
   const updateSceneDocAndAutosave = (nextDoc: SceneDocument) => {
@@ -1232,82 +1293,74 @@ export function NewProjectView() {
     );
   }
 
+  const aspectRatioValue =
+    draft.generatedScene.meta.aspect === '16:9'
+      ? '16/9'
+      : draft.generatedScene.meta.aspect === '1:1'
+        ? '1/1'
+        : draft.generatedScene.meta.aspect === '4:5'
+          ? '4/5'
+          : '9/16';
+
   return (
-    <div className="space-y-5 pb-8">
-      {/* [Success Banner] */}
-      <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/20 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+    <div className="flex flex-col h-screen bg-[#09090b] overflow-hidden">
+      {/* [1] TOP BAR */}
+      <div className="flex items-center justify-between px-4 h-12 shrink-0 border-b border-white/[0.06]">
         <div className="flex items-center gap-2 min-w-0">
-          <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
-          <span className="text-sm font-semibold text-emerald-600 dark:text-emerald-400">
-            Video ready
-          </span>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {draft.generatedModelUsed && (
-            <span className="font-mono text-[10px] bg-zinc-200/70 dark:bg-white/[0.06] px-2 py-0.5 rounded-md text-zinc-600 dark:text-zinc-400">
-              {draft.generatedModelUsed}
-            </span>
-          )}
-
           <button
             type="button"
             onClick={() => {
               setShowEditorPane(true);
               setGenerating(false);
             }}
-            className="min-h-[44px] px-3.5 rounded-xl bg-zinc-100 dark:bg-white/[0.06] border border-zinc-200 dark:border-white/[0.1] text-xs font-medium text-zinc-800 dark:text-zinc-200 inline-flex items-center gap-1.5"
+            aria-label="Back to editor"
+            className="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-zinc-400 hover:text-zinc-200 transition-colors"
           >
-            <Edit3 className="w-3.5 h-3.5 text-[#60A5FA]" />
-            <span>Edit</span>
+            <ArrowLeft className="w-4 h-4" />
           </button>
+          <span className="text-sm font-medium text-zinc-300 truncate max-w-[140px]">
+            {draft.title || 'Preview'}
+          </span>
+        </div>
 
+        <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={handleSaveDraft}
             disabled={savingDraft || autosaving}
-            className="min-h-[44px] px-3.5 rounded-xl bg-white dark:bg-white/[0.06] border border-zinc-200 dark:border-white/[0.1] text-xs font-medium text-zinc-800 dark:text-zinc-200 inline-flex items-center gap-1.5 disabled:opacity-60"
+            aria-label="Save project"
+            className="min-w-[44px] min-h-[44px] rounded-xl bg-white/[0.06] border border-white/[0.08] flex items-center justify-center hover:bg-white/[0.1] transition-colors disabled:opacity-60"
           >
-            <Save className="w-3.5 h-3.5 text-[#F5C451]" />
-            <span>
-              {autosaving
-                ? 'Autosaving...'
-                : savingDraft
-                  ? 'Saving...'
-                  : 'Save Project'}
-            </span>
+            {autosaving ? (
+              <Loader2 className="w-4 h-4 text-[#F5C451] animate-spin" />
+            ) : (
+              <Save className="w-4 h-4 text-[#F5C451]" />
+            )}
           </button>
+
+          <button
+            type="button"
+            onClick={() => setExportOpen(true)}
+            aria-label="Export MP4"
+            className="min-w-[44px] min-h-[44px] rounded-xl bg-white/[0.06] border border-white/[0.08] flex items-center justify-center hover:bg-white/[0.1] transition-colors"
+          >
+            <Download className="w-4 h-4 text-zinc-400" />
+          </button>
+
+          {draft.generatedModelUsed && (
+            <span className="hidden sm:flex items-center font-mono text-[10px] text-zinc-600 bg-white/[0.04] px-2 py-1 rounded-lg">
+              {draft.generatedModelUsed}
+            </span>
+          )}
         </div>
       </div>
 
-      {/* [Aspect Switcher] */}
-      <div className="rounded-2xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <span className="text-[10px] font-semibold uppercase tracking-widest text-zinc-500">
-          Aspect
-        </span>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {ASPECT_OPTIONS.map((opt) => {
-            const active = draft.generatedScene?.meta.aspect === opt.value;
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                onClick={() => handleAspectChange(opt.value)}
-                className={`min-h-[44px] px-3 rounded-lg font-mono text-xs transition-colors ${
-                  active
-                    ? 'bg-[#F5C451]/10 border border-[#F5C451]/40 text-[#F5C451] font-semibold'
-                    : 'bg-zinc-100 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.06] text-zinc-500'
-                }`}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {draft.generatedScene && (
-        <>
+      {/* [2] VIDEO AREA */}
+      <div className="flex-1 flex items-center justify-center relative overflow-hidden bg-black min-h-0">
+        <div
+          className="relative"
+          style={{ aspectRatio: aspectRatioValue, maxHeight: '100%', maxWidth: '100%' }}
+        >
           <PreviewPlayer
             projectId={draft.id}
             sceneDoc={draft.generatedScene}
@@ -1316,100 +1369,94 @@ export function NewProjectView() {
             onExportSaved={() => refreshProjectExports(draft.id)}
           />
 
-          <SceneListEditor
-            sceneDoc={draft.generatedScene}
-            currentTime={currentTime}
-            regeneratingIndex={regeneratingIndex}
-            onJumpToTime={(t) => setCurrentTime(t)}
-            onUpdateScene={handleUpdateScene}
-            onMoveScene={handleMoveScene}
-            onDeleteScene={handleDeleteScene}
-            onRegenerateScene={handleRegenerateScene}
-          />
-        </>
-      )}
+          {/* AI SCAN ANIMATION OVERLAY */}
+          <div
+            className={`absolute inset-0 pointer-events-none transition-opacity duration-300 ${
+              isAiEditing ? 'opacity-100' : 'opacity-0'
+            }`}
+          >
+            <div className="absolute inset-0 bg-[#09090b]/40" />
 
-      {projectExports.length > 0 && (
-        <section
-          aria-label="Saved project exports"
-          className="rounded-2xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-4 sm:p-5 space-y-3 shadow-sm"
-        >
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <h3 className="text-base font-display font-semibold text-zinc-900 dark:text-zinc-50">
-                Saved Exports
-              </h3>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                Stored locally in IndexedDB for instant re-download.
-              </p>
+            <div
+              className="absolute left-0 right-0 h-[2px] transition-none"
+              style={{ top: `${aiEditScanY}%` }}
+            >
+              <div className="w-full h-[2px] bg-gradient-to-r from-transparent via-[#F5C451] to-transparent" />
+              <div className="w-full h-8 bg-gradient-to-b from-[#F5C451]/20 to-transparent -mt-4" />
             </div>
-            <span className="text-xs font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
-              {projectExports.length} {projectExports.length === 1 ? 'file' : 'files'}
-            </span>
-          </div>
 
-          <div className="space-y-2">
-            {projectExports.map((exp) => (
-              <div
-                key={exp.id}
-                className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] px-3.5 py-2.5 flex items-center justify-between gap-3"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <Film className="w-4 h-4 text-[#F5C451] shrink-0" />
-                  <div className="min-w-0">
-                    <p className="text-xs sm:text-sm font-medium text-zinc-900 dark:text-zinc-100 truncate">
-                      {exp.filename}
-                    </p>
-                    <p className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
-                      {exp.width}×{exp.height} · {exp.fps}fps ·{' '}
-                      {(exp.sizeBytes / (1024 * 1024)).toFixed(2)} MB
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const stored = await loadExportedVideoBlob(exp.id);
-                      if (!stored?.blob) {
-                        addToast({ type: 'error', title: 'Export file missing from IndexedDB' });
-                        return;
-                      }
-                      const url = URL.createObjectURL(stored.blob);
-                      const a = document.createElement('a');
-                      a.href = url;
-                      a.download = stored.filename;
-                      document.body.appendChild(a);
-                      a.click();
-                      a.remove();
-                      setTimeout(() => URL.revokeObjectURL(url), 1000);
-                    }}
-                    aria-label={`Download ${exp.filename}`}
-                    className="min-h-[44px] px-3 rounded-xl bg-zinc-200/70 dark:bg-white/[0.06] border border-transparent dark:border-white/[0.1] hover:bg-zinc-200 dark:hover:bg-white/[0.12] text-xs font-medium text-zinc-900 dark:text-zinc-200 inline-flex items-center gap-1.5 transition-all duration-150"
-                  >
-                    <Download className="w-4 h-4 text-[#F5C451]" />
-                    <span>Download</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await deleteExportedVideo(exp.id);
-                      refreshProjectExports(draft.id);
-                      addToast({ type: 'info', title: 'Export removed' });
-                    }}
-                    aria-label={`Delete export ${exp.filename}`}
-                    className="min-h-[44px] min-w-[44px] rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-400 hover:bg-rose-500/20 flex items-center justify-center transition-all duration-150"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+            {aiEditScanY < 90 && (
+              <div className="absolute inset-0 flex items-center justify-center">
+                <div className="bg-[#09090b]/80 backdrop-blur-sm border border-[#F5C451]/30 rounded-2xl px-5 py-3 flex items-center gap-3">
+                  <div className="w-2 h-2 rounded-full bg-[#F5C451] animate-pulse" />
+                  <span className="text-sm font-medium text-zinc-200">AI is editing...</span>
+                  <span className="text-xs font-mono text-zinc-500 max-w-[120px] truncate">
+                    &ldquo;{aiEditPrompt}&rdquo;
+                  </span>
                 </div>
               </div>
-            ))}
+            )}
+
+            <div
+              className={`absolute inset-0 bg-[#F5C451]/5 transition-opacity duration-500 ${
+                aiEditScanY >= 95 ? 'opacity-100' : 'opacity-0'
+              }`}
+            />
           </div>
-        </section>
-      )}
+        </div>
+      </div>
+
+      {/* [3] AI EDIT BAR */}
+      <div
+        className="shrink-0 border-t border-white/[0.06] bg-[#09090b]/95 backdrop-blur-md px-4 py-3"
+        style={{ paddingBottom: 'max(12px, env(safe-area-inset-bottom))' }}
+      >
+        <div className="flex items-center gap-2 bg-[#13141a] border border-white/[0.08] rounded-2xl px-4 py-2.5">
+          <Sparkles className="w-4 h-4 text-[#F5C451]/60 shrink-0" />
+          <input
+            type="text"
+            value={aiEditPrompt}
+            onChange={(e) => setAiEditPrompt(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                handleAiEdit();
+              }
+            }}
+            placeholder="Tell AI what to change... (e.g. make text bigger, change background to red)"
+            disabled={isAiEditing}
+            className="flex-1 bg-transparent text-sm text-zinc-200 placeholder-zinc-600 outline-none min-w-0 disabled:opacity-50"
+          />
+          <button
+            type="button"
+            onClick={handleAiEdit}
+            disabled={!aiEditPrompt.trim() || isAiEditing}
+            aria-label="Apply AI edit"
+            className="shrink-0 w-9 h-9 rounded-xl flex items-center justify-center transition-all duration-150 disabled:opacity-30 disabled:cursor-not-allowed enabled:bg-[#F5C451]/10 enabled:border enabled:border-[#F5C451]/30 enabled:hover:bg-[#F5C451]/20"
+          >
+            {isAiEditing ? (
+              <Loader2 className="w-4 h-4 text-[#F5C451] animate-spin" />
+            ) : (
+              <ArrowRight className="w-4 h-4 text-[#F5C451]" />
+            )}
+          </button>
+        </div>
+
+        {!isAiEditing && (
+          <p className="text-[11px] text-zinc-700 text-center mt-2">
+            AI will only change what you ask — nothing else
+          </p>
+        )}
+      </div>
+
+      {/* [4] EXPORT MODAL */}
+      <ExportModal
+        open={exportOpen}
+        projectId={draft.id}
+        sceneDoc={draft.generatedScene}
+        onClose={() => setExportOpen(false)}
+        onExportSaved={() => refreshProjectExports(draft.id)}
+      />
     </div>
   );
 }
