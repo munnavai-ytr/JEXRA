@@ -1,7 +1,6 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
   AlertCircle,
@@ -9,17 +8,25 @@ import {
   ArrowLeft,
   ArrowUp,
   Bug,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Copy,
   Eye,
   EyeOff,
+  Film,
   HardDrive,
   KeyRound,
   Loader2,
   LogOut,
+  Minus,
+  Palette,
+  Plus,
   RefreshCw,
   ShieldCheck,
-  Sliders,
   Smartphone,
+  Sparkles,
   Trash2,
   UserPlus,
 } from 'lucide-react';
@@ -86,6 +93,10 @@ export function SettingsView() {
     message: string;
     code?: string;
   } | null>(null);
+
+  // UI-only collapsible states (collapsed by default)
+  const [dataOpen, setDataOpen] = useState(false);
+  const [debugOpen, setDebugOpen] = useState(false);
 
   useEffect(() => {
     loadEncryptedApiKey().then((stored) => {
@@ -284,54 +295,68 @@ export function SettingsView() {
     }
   };
 
+  const storagePercent =
+    storageInfo && storageInfo.quotaBytes > 0
+      ? Math.min(100, Math.max(1, (storageInfo.usedBytes / storageInfo.quotaBytes) * 100))
+      : 0;
+
+  const accountName = profile?.name || user?.email?.split('@')[0] || 'Creator';
+  const accountInitials = accountName.slice(0, 2).toUpperCase();
+  const displayedUserId = authUserId || user?.id || '';
+
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex items-center gap-3">
-        <Link
-          href="/profile"
-          aria-label="Back to Profile"
-          className="min-h-[44px] min-w-[44px] rounded-xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] flex items-center justify-center text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-white/[0.06] transition-colors"
+    <div className="space-y-5 sm:space-y-6 pb-10">
+      {/* [A] PAGE HEADER */}
+      <header className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => router.back()}
+          aria-label="Back"
+          className="min-h-[44px] min-w-[44px] rounded-xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] flex items-center justify-center text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-white/[0.06] transition-all duration-150 shrink-0"
         >
           <ArrowLeft className="w-4 h-4" />
-        </Link>
-        <div>
+        </button>
+        <div className="min-w-0">
           <h1 className="text-xl sm:text-2xl font-display font-bold tracking-tight text-zinc-900 dark:text-zinc-50">
             Settings
           </h1>
-          <p className="text-xs sm:text-sm text-zinc-500 dark:text-zinc-400">
-            BYOK Gemini vault, backup fallback chain, video defaults, and account.
+          <p className="text-xs sm:text-sm text-zinc-500 dark:text-zinc-400 truncate">
+            {user?.email || 'Manage your Gemini key, models, and device defaults'}
           </p>
         </div>
-      </div>
+      </header>
 
-      {/* 1. BYOK Section */}
-      <section className="rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 sm:p-6 space-y-5 shadow-sm">
-        <div className="flex items-start justify-between gap-4">
+      {/* 1. API KEY CARD */}
+      <section className="rounded-2xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 space-y-5 shadow-sm">
+        <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-zinc-100 dark:bg-white/[0.06] flex items-center justify-center shrink-0">
+            <div className="w-10 h-10 rounded-xl bg-[#F5C451]/10 border border-[#F5C451]/25 flex items-center justify-center shrink-0">
               <KeyRound className="w-5 h-5 text-[#F5C451]" />
             </div>
             <div>
-              <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-50">
-                Gemini API Key (BYOK)
+              <h2 className="text-base font-display font-semibold text-zinc-900 dark:text-zinc-50">
+                API Key (BYOK)
               </h2>
               <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                Encrypted locally with Web Crypto AES-GCM in IndexedDB. Never sent to Supabase.
+                Encrypted locally via Web Crypto AES-GCM. Never uploaded.
               </p>
             </div>
           </div>
+
           {hasApiKey && (
-            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-600 dark:text-emerald-400 shrink-0">
-              <ShieldCheck className="w-4 h-4" />
+            <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/25 inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400 shrink-0">
+              <ShieldCheck className="w-3.5 h-3.5" />
               <span>Encrypted</span>
             </span>
           )}
         </div>
 
         <div className="space-y-3">
-          <label htmlFor="gemini-byok-key" className="block text-xs font-medium text-zinc-600 dark:text-zinc-400">
-            Your Gemini API Key
+          <label
+            htmlFor="gemini-byok-key"
+            className="block text-[10px] font-semibold tracking-widest uppercase text-zinc-500"
+          >
+            Gemini API Key
           </label>
           <div className="relative">
             <input
@@ -342,7 +367,7 @@ export function SettingsView() {
               placeholder="AIza..."
               value={apiKeyInput}
               onChange={(e) => setApiKeyInput(e.target.value)}
-              className="w-full min-h-[44px] rounded-xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.1] pl-3.5 pr-12 text-sm font-mono text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-600 focus:outline-none focus:ring-2 focus:ring-[#F5C451]/60"
+              className="w-full min-h-[44px] rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] pl-3.5 pr-12 text-sm font-mono text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#F5C451]/50 transition-all duration-150"
             />
             <button
               type="button"
@@ -354,111 +379,152 @@ export function SettingsView() {
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 pt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
             <button
               type="button"
               onClick={handleTestKeyAndLoadModels}
               disabled={testingKey}
-              className="min-h-[44px] px-4 py-2 rounded-xl jexra-gradient text-zinc-950 text-xs sm:text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap hover:opacity-90 disabled:opacity-60"
+              className="min-h-[44px] px-4 rounded-xl jexra-gradient text-zinc-950 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 hover:opacity-95 disabled:opacity-60 transition-all duration-150"
             >
-              <CheckCircle2 className="w-4 h-4" />
-              <span>{testingKey ? 'Testing...' : 'Test key'}</span>
+              {testingKey ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4" />
+              )}
+              <span>{testingKey ? 'Verifying Key...' : 'Test Key & Load Models'}</span>
             </button>
 
             <button
               type="button"
               onClick={handleSaveKey}
               disabled={savingKey}
-              className="min-h-[44px] px-4 py-2 rounded-xl bg-zinc-100 dark:bg-white/[0.07] hover:bg-zinc-200 dark:hover:bg-white/[0.12] text-zinc-900 dark:text-zinc-100 text-xs sm:text-sm font-medium whitespace-nowrap transition-colors"
+              className="min-h-[44px] px-4 rounded-xl bg-zinc-100 dark:bg-white/[0.06] border border-zinc-200 dark:border-white/[0.1] hover:bg-zinc-200 dark:hover:bg-white/[0.1] text-zinc-900 dark:text-zinc-200 text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-2 transition-all duration-150 disabled:opacity-60"
             >
-              {savingKey ? 'Saving...' : 'Save locally'}
+              <span>{savingKey ? 'Saving...' : 'Save'}</span>
             </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+              {eligibleModels.length > 0 && (
+                <span className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-white/[0.05] border border-zinc-200 dark:border-white/[0.08] font-mono text-zinc-700 dark:text-zinc-300">
+                  {eligibleModels.length} models loaded
+                </span>
+              )}
+              {apiKeyUpdatedAt && (
+                <span>Updated {new Date(apiKeyUpdatedAt).toLocaleDateString()}</span>
+              )}
+            </div>
 
             {hasApiKey && (
               <button
                 type="button"
                 onClick={handleRemoveKey}
-                className="min-h-[44px] px-3.5 py-2 rounded-xl text-rose-500 hover:bg-rose-500/10 text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                className="min-h-[44px] px-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-500 dark:text-rose-400 hover:bg-rose-500/20 text-xs font-medium inline-flex items-center gap-1.5 transition-all duration-150"
               >
                 <Trash2 className="w-4 h-4" />
                 <span>Remove key</span>
               </button>
             )}
           </div>
-
-          {apiKeyUpdatedAt && (
-            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-              Last encrypted on {new Date(apiKeyUpdatedAt).toLocaleString()}
-            </p>
-          )}
         </div>
 
-        {/* Key Type Switch: Free / Paid */}
-        <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.07] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
-              Key Type Filter
-            </p>
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              Free shows only models matching{' '}
-              <span className="font-mono">{FREE_TIER_MODEL_KEYWORDS.join(', ')}</span>. Paid shows all.
-            </p>
+        {/* Key Tier Pill Cards (FREE / PAID) */}
+        <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.08] space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-semibold tracking-widest uppercase text-zinc-500">
+              Key Tier Filter
+            </span>
+            <span className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
+              {settings.keyType === 'free' ? 'Free quota friendly' : 'All Gemini models'}
+            </span>
           </div>
-          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-[#09090b] border border-zinc-200/70 dark:border-white/[0.06] shrink-0">
-            {(['free', 'paid'] as const).map((tier) => (
-              <button
-                key={tier}
-                type="button"
-                onClick={() => updateSettings({ keyType: tier })}
-                className={`min-h-[40px] px-4 rounded-lg text-xs font-semibold capitalize transition-colors ${
-                  settings.keyType === tier
-                    ? 'bg-white dark:bg-[#1c1d26] text-zinc-900 dark:text-zinc-50 shadow-sm'
-                    : 'text-zinc-500 dark:text-zinc-400'
-                }`}
-              >
-                {tier}
-              </button>
-            ))}
+
+          <div className="grid grid-cols-2 gap-2.5">
+            {([
+              { id: 'free', title: 'Free Tier', desc: 'Flash & Lite models' },
+              { id: 'paid', title: 'Paid Tier', desc: 'All Pro & Flash models' },
+            ] as const).map((tier) => {
+              const active = settings.keyType === tier.id;
+              return (
+                <button
+                  key={tier.id}
+                  type="button"
+                  onClick={() => updateSettings({ keyType: tier.id })}
+                  className={`min-h-[60px] rounded-xl p-3 text-left border transition-all duration-150 ${
+                    active
+                      ? 'border-[#F5C451]/50 bg-[#F5C451]/10'
+                      : 'bg-zinc-50 dark:bg-white/[0.04] border-zinc-200 dark:border-white/[0.08] hover:border-zinc-300 dark:hover:border-white/[0.16]'
+                  }`}
+                >
+                  <p className={`text-xs sm:text-sm font-semibold ${active ? 'jexra-gradient-text' : 'text-zinc-800 dark:text-zinc-200'}`}>
+                    {tier.title}
+                  </p>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                    {tier.desc}
+                  </p>
+                </button>
+              );
+            })}
           </div>
         </div>
+      </section>
 
-        {/* Dynamic Model List */}
-        <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.07] space-y-3">
-          <div className="flex items-center justify-between gap-3">
+      {/* 2. MODELS & FALLBACK CARD */}
+      <section className="rounded-2xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 space-y-5 shadow-sm">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[#60A5FA]/10 border border-[#60A5FA]/25 flex items-center justify-center shrink-0">
+              <Sparkles className="w-5 h-5 text-[#60A5FA]" />
+            </div>
             <div>
-              <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                Available Models ({eligibleModels.length})
-              </p>
+              <h2 className="text-base font-display font-semibold text-zinc-900 dark:text-zinc-50">
+                Models ({eligibleModels.length})
+              </h2>
               <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                Fetched live from Gemini ListModels API
+                Live ListModels catalogue &amp; backup chain
               </p>
             </div>
-            <button
-              type="button"
-              onClick={handleRefreshModels}
-              disabled={modelsLoading}
-              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-white/[0.07] hover:bg-zinc-200 dark:hover:bg-white/[0.12] text-xs font-medium text-zinc-800 dark:text-zinc-100 inline-flex items-center gap-2 whitespace-nowrap transition-colors"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${modelsLoading ? 'animate-spin' : ''}`} />
-              <span>Refresh models</span>
-            </button>
           </div>
 
-          {eligibleModels.length === 0 ? (
-            <div className="rounded-xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.06] p-4 text-xs text-zinc-500 dark:text-zinc-400">
-              No models loaded yet. Paste your Gemini API key and click Test key or Refresh models.
-            </div>
-          ) : (
-            <div className="max-h-52 overflow-y-auto rounded-xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.06] divide-y divide-zinc-200/70 dark:divide-white/[0.05]">
-              {eligibleModels.map((model) => (
+          <button
+            type="button"
+            onClick={handleRefreshModels}
+            disabled={modelsLoading}
+            className="min-h-[44px] px-3.5 rounded-xl bg-zinc-100 dark:bg-white/[0.06] border border-zinc-200 dark:border-white/[0.1] hover:bg-zinc-200 dark:hover:bg-white/[0.1] text-xs font-medium text-zinc-800 dark:text-zinc-200 inline-flex items-center gap-2 whitespace-nowrap transition-all duration-150 shrink-0"
+          >
+            <RefreshCw className={`w-4 h-4 ${modelsLoading ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
+        </div>
+
+        {/* Scrollable Model Catalogue */}
+        {eligibleModels.length === 0 ? (
+          <div className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-4 text-xs text-zinc-500 dark:text-zinc-400">
+            No models loaded yet. Enter your Gemini API key above and tap Test Key &amp; Load Models.
+          </div>
+        ) : (
+          <div className="max-h-52 overflow-y-auto rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] divide-y divide-zinc-200/70 dark:divide-white/[0.06]">
+            {eligibleModels.map((model) => {
+              const isFreeFriendly = FREE_TIER_MODEL_KEYWORDS.some((kw) =>
+                model.id.toLowerCase().includes(kw)
+              );
+              return (
                 <div
                   key={model.id}
                   className="px-3.5 py-2.5 flex items-center justify-between gap-3"
                 >
                   <div className="min-w-0">
-                    <p className="text-xs font-mono font-medium text-zinc-900 dark:text-zinc-100 truncate">
-                      {model.id}
-                    </p>
+                    <div className="flex items-center gap-2">
+                      <p className="text-xs font-mono font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                        {model.id}
+                      </p>
+                      {isFreeFriendly && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/20 text-[9px] font-mono uppercase text-emerald-500 shrink-0">
+                          Free
+                        </span>
+                      )}
+                    </div>
                     <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
                       {model.displayName}
                     </p>
@@ -469,21 +535,19 @@ export function SettingsView() {
                     </span>
                   )}
                 </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </section>
+              );
+            })}
+          </div>
+        )}
 
-      {/* 2. Backup Model System */}
-      <section className="rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 sm:p-6 space-y-5 shadow-sm">
-        <div className="flex items-center justify-between gap-4">
+        {/* Backup Model Switch */}
+        <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.08] flex items-center justify-between gap-4">
           <div>
-            <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-50">
-              Backup Model System
-            </h2>
+            <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+              Backup Model Fallback
+            </p>
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              Auto-retry on 429/503/network errors with exponential backoff, then fall back down your ordered list.
+              Auto-retry on 429/503/network errors then switch down your list
             </p>
           </div>
           <button
@@ -491,161 +555,195 @@ export function SettingsView() {
             role="switch"
             aria-checked={settings.backupEnabled}
             onClick={() => updateSettings({ backupEnabled: !settings.backupEnabled })}
-            className={`min-h-[44px] px-4 rounded-xl text-xs font-semibold transition-colors shrink-0 ${
+            className={`min-h-[44px] px-4 rounded-xl text-xs font-semibold transition-all duration-150 shrink-0 ${
               settings.backupEnabled
                 ? 'jexra-gradient text-zinc-950'
-                : 'bg-zinc-100 dark:bg-white/[0.07] text-zinc-600 dark:text-zinc-400'
+                : 'bg-zinc-100 dark:bg-white/[0.06] border border-zinc-200 dark:border-white/[0.08] text-zinc-600 dark:text-zinc-400'
             }`}
           >
             {settings.backupEnabled ? 'On' : 'Off'}
           </button>
         </div>
 
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-zinc-200 dark:border-white/[0.07]">
-          <div>
-            <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
-              Retries before switching
-            </p>
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              Exponential backoff attempts on the primary model
-            </p>
-          </div>
-          <div className="flex items-center gap-1.5">
-            {([1, 2, 3] as const).map((count) => (
-              <button
-                key={count}
-                type="button"
-                onClick={() => updateSettings({ retryCount: count })}
-                className={`min-h-[44px] min-w-[44px] rounded-xl text-xs font-mono font-semibold border transition-colors ${
-                  settings.retryCount === count
-                    ? 'bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 border-zinc-900 dark:border-white'
-                    : 'bg-zinc-50 dark:bg-[#09090b] text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-white/[0.08]'
-                }`}
-              >
-                {count}
-              </button>
-            ))}
-          </div>
-        </div>
+        {/* Retry Count Stepper + Priority Order (shown when backupEnabled) */}
+        {settings.backupEnabled && (
+          <div className="space-y-4 pt-3 border-t border-zinc-200 dark:border-white/[0.08]">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                  Retries before fallback
+                </p>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Exponential backoff attempts (1–3)
+                </p>
+              </div>
 
-        {/* User-Orderable Fallback Model List */}
-        {orderedFallbackModels.length > 0 && (
-          <div className="space-y-2 pt-2 border-t border-zinc-200 dark:border-white/[0.07]">
-            <p className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
-              Fallback Priority Order
-            </p>
-            <div className="space-y-1.5 max-h-60 overflow-y-auto">
-              {orderedFallbackModels.map((modelId, idx) => (
-                <div
-                  key={modelId}
-                  className="rounded-xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.06] px-3 py-1.5 flex items-center justify-between gap-2"
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  aria-label="Decrease retries"
+                  disabled={settings.retryCount <= 1}
+                  onClick={() =>
+                    updateSettings({
+                      retryCount: Math.max(1, settings.retryCount - 1) as 1 | 2 | 3,
+                    })
+                  }
+                  className="min-h-[44px] min-w-[44px] rounded-xl bg-zinc-100 dark:bg-white/[0.06] border border-zinc-200 dark:border-white/[0.08] flex items-center justify-center text-zinc-700 dark:text-zinc-200 disabled:opacity-35"
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="text-xs font-mono tabular-nums text-zinc-400 w-5">
-                      {idx + 1}.
-                    </span>
-                    <span className="text-xs font-mono text-zinc-900 dark:text-zinc-100 truncate">
-                      {modelId}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      disabled={idx === 0}
-                      onClick={() => moveFallbackModel(idx, -1)}
-                      aria-label={`Move ${modelId} up`}
-                      className="min-h-[40px] min-w-[40px] rounded-lg flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:hover:text-white disabled:opacity-30"
-                    >
-                      <ArrowUp className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={idx === orderedFallbackModels.length - 1}
-                      onClick={() => moveFallbackModel(idx, 1)}
-                      aria-label={`Move ${modelId} down`}
-                      className="min-h-[40px] min-w-[40px] rounded-lg flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:hover:text-white disabled:opacity-30"
-                    >
-                      <ArrowDown className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))}
+                  <Minus className="w-4 h-4" />
+                </button>
+                <span className="min-w-[44px] min-h-[44px] rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] flex items-center justify-center text-sm font-mono font-semibold text-zinc-900 dark:text-zinc-100">
+                  {settings.retryCount}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Increase retries"
+                  disabled={settings.retryCount >= 3}
+                  onClick={() =>
+                    updateSettings({
+                      retryCount: Math.min(3, settings.retryCount + 1) as 1 | 2 | 3,
+                    })
+                  }
+                  className="min-h-[44px] min-w-[44px] rounded-xl bg-zinc-100 dark:bg-white/[0.06] border border-zinc-200 dark:border-white/[0.08] flex items-center justify-center text-zinc-700 dark:text-zinc-200 disabled:opacity-35"
+                >
+                  <Plus className="w-4 h-4" />
+                </button>
+              </div>
             </div>
+
+            {orderedFallbackModels.length > 0 && (
+              <div className="space-y-2">
+                <span className="block text-[10px] font-semibold tracking-widest uppercase text-zinc-500">
+                  Fallback Priority Order
+                </span>
+                <div className="space-y-1.5 max-h-56 overflow-y-auto">
+                  {orderedFallbackModels.map((modelId, idx) => (
+                    <div
+                      key={modelId}
+                      className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] px-3 py-1.5 flex items-center justify-between gap-2"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="text-xs font-mono tabular-nums text-zinc-400 w-5">
+                          {idx + 1}.
+                        </span>
+                        <span className="text-xs font-mono text-zinc-900 dark:text-zinc-100 truncate">
+                          {modelId}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          disabled={idx === 0}
+                          onClick={() => moveFallbackModel(idx, -1)}
+                          aria-label={`Move ${modelId} up`}
+                          className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:hover:text-white disabled:opacity-30"
+                        >
+                          <ArrowUp className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === orderedFallbackModels.length - 1}
+                          onClick={() => moveFallbackModel(idx, 1)}
+                          aria-label={`Move ${modelId} down`}
+                          className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:hover:text-white disabled:opacity-30"
+                        >
+                          <ArrowDown className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </section>
 
-      {/* 3. Video & Performance Preferences */}
-      <section className="rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 sm:p-6 space-y-5 shadow-sm">
+      {/* 3. VIDEO DEFAULTS CARD */}
+      <section className="rounded-2xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 space-y-5 shadow-sm">
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-zinc-100 dark:bg-white/[0.06] flex items-center justify-center shrink-0">
-            <Sliders className="w-5 h-5 text-[#60A5FA]" />
+          <div className="w-10 h-10 rounded-xl bg-[#A78BFA]/10 border border-[#A78BFA]/25 flex items-center justify-center shrink-0">
+            <Film className="w-5 h-5 text-[#A78BFA]" />
           </div>
           <div>
-            <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-50">
-              Video &amp; Performance
+            <h2 className="text-base font-display font-semibold text-zinc-900 dark:text-zinc-50">
+              Video Defaults
             </h2>
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              Default output preferences and device rendering profile
+              Export resolution, frame rate, and device profile
             </p>
           </div>
         </div>
 
         {/* Resolution */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <span className="text-sm font-medium text-zinc-800 dark:text-zinc-200">
+          <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
             Default Resolution
           </span>
-          <div className="flex items-center gap-2">
-            {(['480p', '720p', '1080p'] as VideoResolution[]).map((res) => (
-              <button
-                key={res}
-                type="button"
-                onClick={() => updateSettings({ defaultResolution: res })}
-                className={`min-h-[44px] px-4 rounded-xl text-xs font-mono font-medium border transition-colors ${
-                  settings.defaultResolution === res
-                    ? 'bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 border-zinc-900 dark:border-white'
-                    : 'bg-zinc-50 dark:bg-[#09090b] text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-white/[0.08]'
-                }`}
-              >
-                {res}
-              </button>
-            ))}
+          <div className="grid grid-cols-3 gap-2">
+            {(['480p', '720p', '1080p'] as VideoResolution[]).map((res) => {
+              const active = settings.defaultResolution === res;
+              return (
+                <button
+                  key={res}
+                  type="button"
+                  onClick={() => updateSettings({ defaultResolution: res })}
+                  className={`min-h-[44px] px-4 rounded-xl text-xs font-mono font-medium border transition-all duration-150 ${
+                    active
+                      ? 'border-[#F5C451]/50 bg-[#F5C451]/10'
+                      : 'bg-zinc-50 dark:bg-white/[0.04] border-zinc-200 dark:border-white/[0.08] text-zinc-600 dark:text-zinc-400'
+                  }`}
+                >
+                  <span className={active ? 'jexra-gradient-text font-semibold' : ''}>{res}</span>
+                </button>
+              );
+            })}
           </div>
         </div>
 
         {/* FPS */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-zinc-200 dark:border-white/[0.07]">
-          <span className="text-sm font-medium text-zinc-800 dark:text-zinc-200">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-zinc-200 dark:border-white/[0.08]">
+          <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
             Frame Rate (FPS)
           </span>
-          <div className="flex items-center gap-2">
-            {([24, 30] as VideoFps[]).map((fps) => (
-              <button
-                key={fps}
-                type="button"
-                onClick={() => updateSettings({ defaultFps: fps })}
-                className={`min-h-[44px] px-4 rounded-xl text-xs font-mono font-medium border transition-colors ${
-                  settings.defaultFps === fps
-                    ? 'bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 border-zinc-900 dark:border-white'
-                    : 'bg-zinc-50 dark:bg-[#09090b] text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-white/[0.08]'
-                }`}
-              >
-                {fps} fps
-              </button>
-            ))}
+          <div className="grid grid-cols-2 gap-2">
+            {([24, 30] as VideoFps[]).map((fps) => {
+              const active = settings.defaultFps === fps;
+              return (
+                <button
+                  key={fps}
+                  type="button"
+                  onClick={() => updateSettings({ defaultFps: fps })}
+                  className={`min-h-[44px] px-4 rounded-xl text-xs font-mono font-medium border transition-all duration-150 ${
+                    active
+                      ? 'border-[#F5C451]/50 bg-[#F5C451]/10'
+                      : 'bg-zinc-50 dark:bg-white/[0.04] border-zinc-200 dark:border-white/[0.08] text-zinc-600 dark:text-zinc-400'
+                  }`}
+                >
+                  <span className={active ? 'jexra-gradient-text font-semibold' : ''}>
+                    {fps} fps
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </div>
 
         {/* Low-End Mode */}
-        <div className="flex items-center justify-between gap-4 pt-3 border-t border-zinc-200 dark:border-white/[0.07]">
-          <div>
-            <p className="text-sm font-medium text-zinc-800 dark:text-zinc-200">
-              Low-End Device Mode
-            </p>
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              Caps MP4 export to 720p / 24fps and reduces blur &amp; motion
-              {settings.lowEndAutoDetected ? ' (auto-detected)' : ''}
+        <div className="flex items-center justify-between gap-4 pt-3 border-t border-zinc-200 dark:border-white/[0.08]">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-sm font-medium text-zinc-800 dark:text-zinc-200">
+                Low-End Device Mode
+              </p>
+              {settings.lowEndAutoDetected && (
+                <span className="px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/25 text-[10px] font-medium text-amber-500">
+                  Auto-detected
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+              Caps MP4 export to 720p / 24fps and reduces blur &amp; heavy motion
             </p>
           </div>
           <button
@@ -653,243 +751,372 @@ export function SettingsView() {
             role="switch"
             aria-checked={settings.lowEndMode}
             onClick={() => updateSettings({ lowEndMode: !settings.lowEndMode })}
-            className={`min-h-[44px] px-4 rounded-xl text-xs font-semibold transition-colors shrink-0 ${
+            className={`min-h-[44px] px-4 rounded-xl text-xs font-semibold transition-all duration-150 shrink-0 ${
               settings.lowEndMode
                 ? 'jexra-gradient text-zinc-950'
-                : 'bg-zinc-100 dark:bg-white/[0.07] text-zinc-600 dark:text-zinc-400'
+                : 'bg-zinc-100 dark:bg-white/[0.06] border border-zinc-200 dark:border-white/[0.08] text-zinc-600 dark:text-zinc-400'
             }`}
           >
             {settings.lowEndMode ? 'On' : 'Off'}
           </button>
         </div>
+      </section>
 
-        {/* Appearance */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-zinc-200 dark:border-white/[0.07]">
-          <span className="text-sm font-medium text-zinc-800 dark:text-zinc-200">
-            Appearance Theme
-          </span>
-          <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-[#09090b] border border-zinc-200/70 dark:border-white/[0.06]">
-            {(['dark', 'light', 'system'] as ThemePreference[]).map((themeOption) => (
+      {/* 4. APPEARANCE CARD */}
+      <section className="rounded-2xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 space-y-4 shadow-sm">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-zinc-100 dark:bg-white/[0.06] flex items-center justify-center shrink-0">
+            <Palette className="w-5 h-5 text-[#F5C451]" />
+          </div>
+          <div>
+            <h2 className="text-base font-display font-semibold text-zinc-900 dark:text-zinc-50">
+              Appearance
+            </h2>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              Choose how JEXRA Studio looks on this device
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-3 gap-2.5">
+          {([
+            { id: 'dark', label: 'Dark', circleClass: 'bg-[#09090b] border-white/20' },
+            { id: 'light', label: 'Light', circleClass: 'bg-[#f6f7f9] border-zinc-300' },
+            {
+              id: 'system',
+              label: 'System',
+              circleClass: 'bg-gradient-to-r from-[#09090b] via-[#09090b] to-[#f6f7f9] border-zinc-400/50',
+            },
+          ] as { id: ThemePreference; label: string; circleClass: string }[]).map((opt) => {
+            const active = settings.theme === opt.id;
+            return (
               <button
-                key={themeOption}
+                key={opt.id}
                 type="button"
-                onClick={() => updateSettings({ theme: themeOption })}
-                className={`min-h-[40px] px-3.5 rounded-lg text-xs font-medium capitalize transition-colors ${
-                  settings.theme === themeOption
-                    ? 'bg-white dark:bg-[#1c1d26] text-zinc-900 dark:text-zinc-50 shadow-sm'
-                    : 'text-zinc-500 dark:text-zinc-400'
+                onClick={() => updateSettings({ theme: opt.id })}
+                className={`min-h-[88px] rounded-2xl p-3 border flex flex-col items-center justify-center gap-2 relative transition-all duration-150 ${
+                  active
+                    ? 'border-[#F5C451]/60 bg-[#F5C451]/10'
+                    : 'bg-zinc-50 dark:bg-white/[0.04] border-zinc-200 dark:border-white/[0.08] hover:border-zinc-300 dark:hover:border-white/[0.16]'
                 }`}
               >
-                {themeOption}
+                {active && (
+                  <span className="absolute top-2 right-2 w-4 h-4 rounded-full jexra-gradient text-zinc-950 flex items-center justify-center">
+                    <Check className="w-2.5 h-2.5" />
+                  </span>
+                )}
+                <span className={`w-7 h-7 rounded-full border ${opt.circleClass}`} />
+                <span
+                  className={`text-xs font-medium ${
+                    active
+                      ? 'jexra-gradient-text font-semibold'
+                      : 'text-zinc-700 dark:text-zinc-300'
+                  }`}
+                >
+                  {opt.label}
+                </span>
               </button>
-            ))}
-          </div>
+            );
+          })}
         </div>
       </section>
 
-      {/* 4. Account & Switch Account */}
-      <section className="rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 sm:p-6 space-y-4 shadow-sm">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-50">
-              Account
-            </h2>
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              Signed in as {profile?.name || user?.email} · {user?.email}
-            </p>
+      {/* 5. ACCOUNT CARD */}
+      <section className="rounded-2xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 space-y-4 shadow-sm">
+        <div className="flex items-center gap-3.5">
+          <div className="w-12 h-12 rounded-full jexra-gradient text-zinc-950 text-base font-display font-bold flex items-center justify-center shrink-0">
+            {accountInitials}
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => handleLogout()}
-              className="min-h-[44px] px-4 py-2 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 text-xs sm:text-sm font-medium inline-flex items-center gap-2 whitespace-nowrap transition-colors"
-            >
-              <LogOut className="w-4 h-4" />
-              <span>Logout</span>
-            </button>
+          <div className="min-w-0 flex-1">
+            <h2 className="text-base font-display font-semibold text-zinc-900 dark:text-zinc-50 truncate">
+              {accountName}
+            </h2>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">{user?.email}</p>
           </div>
         </div>
 
-        {/* Switch Account */}
-        <div className="pt-3 border-t border-zinc-200 dark:border-white/[0.07] space-y-2.5">
+        {/* Recent Accounts Switcher */}
+        <div className="pt-3 border-t border-zinc-200 dark:border-white/[0.08] space-y-2.5">
           <div className="flex items-center justify-between">
-            <p className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
+            <span className="text-[10px] font-semibold tracking-widest uppercase text-zinc-500">
               Switch Account
-            </p>
+            </span>
             <button
               type="button"
               onClick={() => handleLogout('')}
-              className="min-h-[40px] px-3 rounded-lg text-xs font-medium text-[#60A5FA] hover:underline inline-flex items-center gap-1.5"
+              className="min-h-[44px] px-3 rounded-xl text-xs font-medium text-[#60A5FA] hover:bg-[#60A5FA]/10 inline-flex items-center gap-1.5 transition-all duration-150"
             >
-              <UserPlus className="w-3.5 h-3.5" />
-              <span>Add another account</span>
+              <UserPlus className="w-4 h-4" />
+              <span>Add account</span>
             </button>
           </div>
 
-          <div className="space-y-2">
-            {recentAccounts.map((acc) => {
-              const isCurrent = acc.email.toLowerCase() === (user?.email || '').toLowerCase();
-              return (
-                <div
-                  key={acc.email}
-                  className="rounded-xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.06] px-3.5 py-2 flex items-center justify-between gap-3"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-8 h-8 rounded-lg jexra-gradient text-zinc-950 text-xs font-bold flex items-center justify-center shrink-0">
-                      {acc.name.slice(0, 1).toUpperCase()}
+          {recentAccounts.length > 0 && (
+            <div className="space-y-2">
+              {recentAccounts.map((acc) => {
+                const isCurrent = acc.email.toLowerCase() === (user?.email || '').toLowerCase();
+                return (
+                  <div
+                    key={acc.email}
+                    className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] px-3.5 py-2 flex items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-8 h-8 rounded-full jexra-gradient text-zinc-950 text-xs font-bold flex items-center justify-center shrink-0">
+                        {acc.name.slice(0, 1).toUpperCase()}
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                          {acc.name}
+                        </p>
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                          {acc.email}
+                        </p>
+                      </div>
                     </div>
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
-                        {acc.name}
-                      </p>
-                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                        {acc.email}
-                      </p>
-                    </div>
+                    {isCurrent ? (
+                      <span className="px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/20 text-[11px] font-medium text-emerald-500 shrink-0">
+                        Active
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleLogout(acc.email)}
+                        className="min-h-[44px] px-3 rounded-xl bg-zinc-200/70 dark:bg-white/[0.06] border border-zinc-200 dark:border-white/[0.1] text-xs font-medium text-zinc-800 dark:text-zinc-200 shrink-0"
+                      >
+                        Switch
+                      </button>
+                    )}
                   </div>
-                  {isCurrent ? (
-                    <span className="text-[11px] font-medium text-emerald-500 shrink-0">
-                      Active
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => handleLogout(acc.email)}
-                      className="min-h-[40px] px-3 rounded-lg bg-zinc-200/70 dark:bg-white/[0.07] text-xs font-medium text-zinc-800 dark:text-zinc-100 shrink-0"
-                    >
-                      Switch
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      </section>
-
-      {/* 5. Data, Debug & Install App */}
-      <section className="rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 sm:p-6 space-y-5 shadow-sm">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-zinc-100 dark:bg-white/[0.06] flex items-center justify-center shrink-0">
-              <HardDrive className="w-5 h-5 text-zinc-500 dark:text-zinc-400" />
-            </div>
-            <div>
-              <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-50">
-                Data &amp; Cache
-              </h2>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
-                {storageInfo
-                  ? `${formatBytes(storageInfo.usedBytes)} used${
-                      storageInfo.quotaBytes
-                        ? ` of ${formatBytes(storageInfo.quotaBytes)}`
-                        : ''
-                    }`
-                  : 'Calculating storage...'}
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={handleClearCache}
-            className="min-h-[44px] px-4 py-2 rounded-xl bg-zinc-100 dark:bg-white/[0.07] hover:bg-zinc-200 dark:hover:bg-white/[0.12] text-zinc-900 dark:text-zinc-100 text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-colors"
-          >
-            Clear cache
-          </button>
-        </div>
-
-        {/* Install App (PWA) */}
-        <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.07] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-zinc-100 dark:bg-white/[0.06] flex items-center justify-center shrink-0">
-              <Smartphone className="w-5 h-5 text-[#F5C451]" />
-            </div>
-            <div>
-              <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                Install App (PWA)
-              </p>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                Run JEXRA offline from your home screen or desktop dock
-              </p>
-            </div>
-          </div>
-          <PWAInstallButton showStatusFallback />
-        </div>
-
-        {/* Debug Panel */}
-        <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.07] space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <Bug className="w-4 h-4 text-[#60A5FA]" />
-              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                Supabase Sync Debug Panel
-              </h3>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleTestSupabaseInsert}
-              disabled={testingInsert}
-              className="min-h-[44px] px-4 py-2 rounded-xl bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 text-xs font-semibold inline-flex items-center gap-2 hover:opacity-90 disabled:opacity-60"
-            >
-              {testingInsert && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              <span>{testingInsert ? 'Testing...' : 'Test insert'}</span>
-            </button>
-          </div>
-
-          <div className="rounded-xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.06] p-3.5 space-y-2 text-xs font-mono">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-zinc-500 dark:text-zinc-400">Current User ID</span>
-              <span className="text-zinc-900 dark:text-zinc-100 break-all">
-                {authUserId || user?.id || 'None'}
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-zinc-500 dark:text-zinc-400">Session Status</span>
-              <span className="text-zinc-900 dark:text-zinc-100">{sessionStatus}</span>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-zinc-500 dark:text-zinc-400">Unsynced Local Rows</span>
-              <span className="text-zinc-900 dark:text-zinc-100">{unsyncedLocalCount}</span>
-            </div>
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <span className="text-zinc-500 dark:text-zinc-400 shrink-0">Last Save Error</span>
-              <span
-                className={
-                  lastSaveError
-                    ? 'text-rose-500 text-right break-all'
-                    : 'text-emerald-500 text-right'
-                }
-              >
-                {lastSaveError
-                  ? `${lastSaveError.code ? `${lastSaveError.code}: ` : ''}${lastSaveError.message}`
-                  : 'None'}
-              </span>
-            </div>
-          </div>
-
-          {testInsertResult && (
-            <div
-              role="status"
-              className={`rounded-xl p-3 flex items-start gap-2 text-xs font-mono ${
-                testInsertResult.ok
-                  ? 'bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400'
-                  : 'bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400'
-              }`}
-            >
-              {testInsertResult.ok ? (
-                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-              ) : (
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              )}
-              <span className="break-all">
-                {testInsertResult.code ? `[${testInsertResult.code}] ` : ''}
-                {testInsertResult.message}
-              </span>
+                );
+              })}
             </div>
           )}
         </div>
+
+        <button
+          type="button"
+          onClick={() => handleLogout()}
+          className="w-full min-h-[44px] px-4 rounded-xl bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/20 text-rose-500 dark:text-rose-400 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-all duration-150"
+        >
+          <LogOut className="w-4 h-4" />
+          <span>Sign out</span>
+        </button>
+      </section>
+
+      {/* 6. DATA & STORAGE (collapsed by default) */}
+      <section className="rounded-2xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] overflow-hidden shadow-sm">
+        <button
+          type="button"
+          onClick={() => setDataOpen((v) => !v)}
+          aria-expanded={dataOpen}
+          className="w-full min-h-[60px] p-5 flex items-center justify-between gap-3 text-left hover:bg-zinc-50 dark:hover:bg-white/[0.02] transition-all duration-150"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-zinc-100 dark:bg-white/[0.06] flex items-center justify-center shrink-0">
+              <HardDrive className="w-5 h-5 text-zinc-400" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base font-display font-semibold text-zinc-900 dark:text-zinc-50">
+                Data &amp; Storage
+              </h2>
+              <p className="text-xs font-mono tabular-nums text-zinc-500 dark:text-zinc-400 truncate">
+                {storageInfo
+                  ? `${formatBytes(storageInfo.usedBytes)} used`
+                  : 'Calculating storage...'}
+                {unsyncedLocalCount > 0 ? ` · ${unsyncedLocalCount} unsynced` : ''}
+              </p>
+            </div>
+          </div>
+
+          {dataOpen ? (
+            <ChevronUp className="w-4 h-4 text-zinc-400 shrink-0" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-zinc-400 shrink-0" />
+          )}
+        </button>
+
+        {dataOpen && (
+          <div className="px-5 pb-5 pt-2 border-t border-zinc-200 dark:border-white/[0.08] space-y-4">
+            {/* Storage Progress Bar */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
+                <span>IndexedDB Usage</span>
+                <span>
+                  {storageInfo
+                    ? `${formatBytes(storageInfo.usedBytes)}${
+                        storageInfo.quotaBytes ? ` / ${formatBytes(storageInfo.quotaBytes)}` : ''
+                      }`
+                    : '—'}
+                </span>
+              </div>
+              <div className="h-2 rounded-full bg-zinc-200 dark:bg-[#1a1b23] overflow-hidden">
+                <div
+                  className="h-full rounded-full jexra-gradient transition-all duration-300"
+                  style={{ width: `${storagePercent}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+                <span>Unsynced projects:</span>
+                <span className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-white/[0.06] font-mono text-zinc-800 dark:text-zinc-200">
+                  {unsyncedLocalCount}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleClearCache}
+                className="min-h-[44px] px-4 rounded-xl bg-zinc-100 dark:bg-white/[0.06] border border-zinc-200 dark:border-white/[0.1] hover:bg-zinc-200 dark:hover:bg-white/[0.1] text-xs font-medium text-zinc-900 dark:text-zinc-200 transition-all duration-150"
+              >
+                Clear cache
+              </button>
+            </div>
+
+            {/* Install App (PWA) */}
+            <div className="pt-3 border-t border-zinc-200 dark:border-white/[0.08] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-xl bg-zinc-100 dark:bg-white/[0.06] flex items-center justify-center shrink-0">
+                  <Smartphone className="w-4 h-4 text-[#F5C451]" />
+                </div>
+                <div>
+                  <p className="text-xs sm:text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                    Install App (PWA)
+                  </p>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    Run JEXRA offline from your home screen
+                  </p>
+                </div>
+              </div>
+              <PWAInstallButton showStatusFallback />
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* 7. DEBUG CARD (collapsed by default) */}
+      <section className="rounded-2xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] overflow-hidden shadow-sm">
+        <button
+          type="button"
+          onClick={() => setDebugOpen((v) => !v)}
+          aria-expanded={debugOpen}
+          className="w-full min-h-[60px] p-5 flex items-center justify-between gap-3 text-left hover:bg-zinc-50 dark:hover:bg-white/[0.02] transition-all duration-150"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-zinc-100 dark:bg-white/[0.06] flex items-center justify-center shrink-0">
+              <Bug className="w-5 h-5 text-[#60A5FA]" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base font-display font-semibold text-zinc-900 dark:text-zinc-50">
+                Debug &amp; Sync Diagnostics
+              </h2>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
+                Session status, user ID, and Supabase write test
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <span
+              className={`h-2 w-2 rounded-full ${
+                sessionStatus === 'Active session' ? 'bg-emerald-500' : 'bg-amber-500'
+              }`}
+            />
+            {debugOpen ? (
+              <ChevronUp className="w-4 h-4 text-zinc-400" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-zinc-400" />
+            )}
+          </div>
+        </button>
+
+        {debugOpen && (
+          <div className="px-5 pb-5 pt-2 border-t border-zinc-200 dark:border-white/[0.08] space-y-3.5">
+            <div className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-3.5 space-y-2.5 text-xs font-mono">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-zinc-500 dark:text-zinc-400 shrink-0">User ID</span>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-zinc-900 dark:text-zinc-100 truncate">
+                    {displayedUserId || 'None'}
+                  </span>
+                  {displayedUserId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(displayedUserId);
+                        addToast({ type: 'success', title: 'User ID copied' });
+                      }}
+                      aria-label="Copy user ID"
+                      className="min-h-[36px] min-w-[36px] rounded-lg bg-zinc-200/70 dark:bg-white/[0.06] flex items-center justify-center text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white shrink-0"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-zinc-500 dark:text-zinc-400">Session</span>
+                <span
+                  className={`px-2 py-0.5 rounded-md font-sans font-medium ${
+                    sessionStatus === 'Active session'
+                      ? 'bg-emerald-500/10 text-emerald-500 border border-emerald-500/20'
+                      : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
+                  }`}
+                >
+                  {sessionStatus}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-zinc-500 dark:text-zinc-400">Unsynced Local Rows</span>
+                <span className="text-zinc-900 dark:text-zinc-100">{unsyncedLocalCount}</span>
+              </div>
+            </div>
+
+            {lastSaveError && (
+              <div className="rounded-xl bg-rose-500/10 border border-rose-500/20 p-3 text-xs font-mono text-rose-500 dark:text-rose-400 break-all">
+                Last Save Error:{' '}
+                {lastSaveError.code ? `${lastSaveError.code}: ` : ''}
+                {lastSaveError.message}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={handleTestSupabaseInsert}
+                disabled={testingInsert}
+                className="min-h-[44px] px-4 rounded-xl bg-zinc-900 dark:bg-white/[0.08] border border-zinc-900 dark:border-white/[0.12] text-white dark:text-zinc-100 text-xs font-semibold inline-flex items-center gap-2 hover:opacity-90 disabled:opacity-60 transition-all duration-150"
+              >
+                {testingInsert && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>{testingInsert ? 'Testing...' : 'Test insert'}</span>
+              </button>
+
+              {testInsertResult && (
+                <div
+                  role="status"
+                  className={`flex-1 min-w-[200px] rounded-xl px-3 py-2 flex items-center gap-2 text-xs font-mono ${
+                    testInsertResult.ok
+                      ? 'bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400'
+                      : 'bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400'
+                  }`}
+                >
+                  {testInsertResult.ok ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {testInsertResult.code ? `[${testInsertResult.code}] ` : ''}
+                    {testInsertResult.message}
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );
