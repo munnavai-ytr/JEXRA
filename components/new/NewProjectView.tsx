@@ -7,8 +7,10 @@ import {
   CheckCircle2,
   ChevronDown,
   Clock,
+  Download,
   Edit3,
   FileText,
+  Film,
   Image as ImageIcon,
   KeyRound,
   Loader2,
@@ -16,6 +18,7 @@ import {
   RotateCcw,
   Save,
   Sparkles,
+  Trash2,
   Upload,
   Wand2,
   X,
@@ -23,6 +26,7 @@ import {
 import {
   AspectRatio,
   DurationPreset,
+  ExportedVideoRecord,
   ProjectMode,
   ProjectSceneData,
 } from '@/lib/types';
@@ -39,11 +43,16 @@ import {
   regenerateSingleScene,
 } from '@/services/videoGenerator';
 import {
+  deleteExportedVideo,
   loadEncryptedApiKey,
+  loadExportedVideoBlob,
+  loadExportsForProject,
   loadUploadedImageBlob,
+  saveProjectThumbnail,
   saveUploadedImageBlob,
 } from '@/lib/cryptoVault';
-import { saveProjectDraft } from '@/services/supabase';
+import { saveProjectWithLocalMirror } from '@/services/supabase';
+import { renderSceneThumbnailDataUrl } from '@/src/lib/renderer';
 import { useAppStore } from '@/store/useAppStore';
 import { PreviewPlayer } from '@/components/preview/PreviewPlayer';
 import { SceneListEditor } from '@/components/preview/SceneListEditor';
@@ -90,6 +99,7 @@ export function NewProjectView() {
   const updateSettings = useAppStore((s) => s.updateSettings);
   const setModels = useAppStore((s) => s.setModels);
   const setModelsLoading = useAppStore((s) => s.setModelsLoading);
+  const setLastSaveError = useAppStore((s) => s.setLastSaveError);
   const addToast = useAppStore((s) => s.addToast);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -101,6 +111,7 @@ export function NewProjectView() {
   const [showEditorPane, setShowEditorPane] = useState(!draft.generatedScene);
   const [currentTime, setCurrentTime] = useState(0);
   const [regeneratingIndex, setRegeneratingIndex] = useState<number | null>(null);
+  const [projectExports, setProjectExports] = useState<ExportedVideoRecord[]>([]);
 
   const [genProgress, setGenProgress] = useState<GenerationProgress>({
     stage: 'idle',
@@ -108,6 +119,32 @@ export function NewProjectView() {
   });
   const [genError, setGenError] = useState('');
   const [indexedDbPreviewUrl, setIndexedDbPreviewUrl] = useState('');
+
+  const refreshProjectExports = useCallback((projectId?: string) => {
+    if (!projectId) {
+      setProjectExports([]);
+      return;
+    }
+    loadExportsForProject(projectId).then((items) => setProjectExports(items));
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    if (!draft.id) {
+      Promise.resolve().then(() => {
+        if (active) setProjectExports([]);
+      });
+      return () => {
+        active = false;
+      };
+    }
+    loadExportsForProject(draft.id).then((items) => {
+      if (active) setProjectExports(items);
+    });
+    return () => {
+      active = false;
+    };
+  }, [draft.id]);
 
   // Load image blob preview from IndexedDB when reopening a project with uploadedImageId
   useEffect(() => {
@@ -148,7 +185,7 @@ export function NewProjectView() {
         status: 'draft' | 'ready';
       }>
     ) => {
-      if (!user) return;
+      if (!user) return null;
       const latestDraft = useAppStore.getState().draft;
       const sceneDoc =
         overrides?.generatedScene !== undefined
@@ -190,7 +227,7 @@ export function NewProjectView() {
 
       const status = overrides?.status ?? (sceneDoc ? 'ready' : 'draft');
 
-      const saved = await saveProjectDraft(user.id, {
+      const result = await saveProjectWithLocalMirror(user.id, {
         id: latestDraft.id,
         title: resolvedTitle,
         mode: latestDraft.mode,
@@ -201,10 +238,40 @@ export function NewProjectView() {
         status,
       });
 
-      setDraft({ id: saved.id, title: saved.title });
-      return saved;
+      setDraft({ id: result.record.id, title: result.record.title });
+
+      if (sceneDoc) {
+        renderSceneThumbnailDataUrl(sceneDoc)
+          .then((dataUrl) => {
+            if (dataUrl) {
+              return saveProjectThumbnail(result.record.id, dataUrl);
+            }
+          })
+          .catch(() => {
+            // Non-fatal thumbnail caching error
+          });
+      }
+
+      if (!result.synced && result.error) {
+        setLastSaveError({
+          code: result.error.code,
+          message: result.error.message,
+          timestamp: new Date().toISOString(),
+        });
+      } else {
+        setLastSaveError(null);
+      }
+
+      return result;
     },
-    [user, settings.defaultResolution, settings.defaultFps, activeModel, setDraft]
+    [
+      user,
+      settings.defaultResolution,
+      settings.defaultFps,
+      activeModel,
+      setDraft,
+      setLastSaveError,
+    ]
   );
 
   const scheduleAutosave = useCallback(
@@ -214,18 +281,36 @@ export function NewProjectView() {
       autosaveTimerRef.current = setTimeout(async () => {
         setAutosaving(true);
         try {
-          await persistProjectToSupabase({
+          const res = await persistProjectToSupabase({
             generatedScene: nextSceneDoc,
             status: 'ready',
           });
-        } catch {
-          // Silent background autosave failure; user can still manual Save
+          if (res && !res.synced && res.error) {
+            addToast({
+              type: 'error',
+              title: 'Autosave failed to sync (saved locally)',
+              message: res.error.formatted,
+            });
+          }
+        } catch (err) {
+          console.error('[JEXRA Autosave Error]', err);
+          const msg = err instanceof Error ? err.message : 'Autosave failed.';
+          setLastSaveError({
+            code: 'AUTOSAVE_ERR',
+            message: msg,
+            timestamp: new Date().toISOString(),
+          });
+          addToast({
+            type: 'error',
+            title: 'Autosave error',
+            message: msg,
+          });
         } finally {
           setAutosaving(false);
         }
-      }, 900);
+      }, 1000);
     },
-    [user, persistProjectToSupabase]
+    [user, persistProjectToSupabase, addToast, setLastSaveError]
   );
 
   useEffect(() => {
@@ -337,17 +422,27 @@ export function NewProjectView() {
     if (!user) return;
     setSavingDraft(true);
     try {
-      await persistProjectToSupabase();
-      addToast({
-        type: 'success',
-        title: draft.generatedScene ? 'Project saved' : 'Project draft saved',
-        message: 'Accessible anytime from your Profile.',
-      });
+      const res = await persistProjectToSupabase();
+      if (res && !res.synced && res.error) {
+        addToast({
+          type: 'error',
+          title: 'Saved locally — Supabase sync failed',
+          message: res.error.formatted,
+        });
+      } else {
+        addToast({
+          type: 'success',
+          title: draft.generatedScene ? 'Project saved' : 'Project draft saved',
+          message: 'Accessible anytime from your Profile.',
+        });
+      }
     } catch (err) {
+      console.error('[JEXRA Save Draft Error]', err);
+      const msg = err instanceof Error ? err.message : 'Check your Supabase connection.';
       addToast({
         type: 'error',
         title: 'Failed to save project',
-        message: err instanceof Error ? err.message : 'Check your Supabase connection.',
+        message: msg,
       });
     } finally {
       setSavingDraft(false);
@@ -362,8 +457,29 @@ export function NewProjectView() {
 
     setGenProgress({
       stage: 'plan',
-      message: 'Starting video planning...',
+      message: 'Saving draft & starting video planning...',
     });
+
+    // Immediately upsert project row with status "draft"
+    if (user) {
+      try {
+        const draftSave = await persistProjectToSupabase({ status: 'draft' });
+        if (draftSave && !draftSave.synced && draftSave.error) {
+          addToast({
+            type: 'error',
+            title: 'Draft sync error (saved locally)',
+            message: draftSave.error.formatted,
+          });
+        }
+      } catch (err) {
+        console.error('[JEXRA Generate Draft Upsert Error]', err);
+        addToast({
+          type: 'error',
+          title: 'Failed to save initial draft',
+          message: err instanceof Error ? err.message : 'Supabase error',
+        });
+      }
+    }
 
     try {
       const { sceneDoc, modelUsed } = await generateVideoProject({
@@ -393,16 +509,30 @@ export function NewProjectView() {
       setShowEditorPane(false);
       setGenProgress({ stage: 'idle', message: '', modelUsed });
 
-      // Autosave generated project to Supabase
-      try {
-        await persistProjectToSupabase({
-          title: draft.title.trim() || sceneDoc.meta.title,
-          generatedScene: sceneDoc,
-          modelUsed,
-          status: 'ready',
-        });
-      } catch {
-        // Non-blocking if Supabase fails offline
+      // Update project row to status "ready" with generated scene JSON
+      if (user) {
+        try {
+          const readySave = await persistProjectToSupabase({
+            title: draft.title.trim() || sceneDoc.meta.title,
+            generatedScene: sceneDoc,
+            modelUsed,
+            status: 'ready',
+          });
+          if (readySave && !readySave.synced && readySave.error) {
+            addToast({
+              type: 'error',
+              title: 'Saved locally — Supabase sync failed',
+              message: readySave.error.formatted,
+            });
+          }
+        } catch (err) {
+          console.error('[JEXRA Ready Save Error]', err);
+          addToast({
+            type: 'error',
+            title: 'Could not sync ready project',
+            message: err instanceof Error ? err.message : 'Supabase save error',
+          });
+        }
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -753,9 +883,11 @@ export function NewProjectView() {
           </div>
 
           <PreviewPlayer
+            projectId={draft.id}
             sceneDoc={draft.generatedScene}
             currentTime={currentTime}
             onTimeChange={setCurrentTime}
+            onExportSaved={() => refreshProjectExports(draft.id)}
           />
 
           <SceneListEditor
@@ -768,6 +900,88 @@ export function NewProjectView() {
             onDeleteScene={handleDeleteScene}
             onRegenerateScene={handleRegenerateScene}
           />
+
+          {projectExports.length > 0 && (
+            <section
+              aria-label="Saved project exports"
+              className="rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-4 sm:p-5 space-y-3 shadow-sm"
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-display font-semibold text-zinc-900 dark:text-zinc-50">
+                    Saved Exports
+                  </h3>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Stored locally in IndexedDB for instant re-download.
+                  </p>
+                </div>
+                <span className="text-xs font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
+                  {projectExports.length} {projectExports.length === 1 ? 'file' : 'files'}
+                </span>
+              </div>
+
+              <div className="space-y-2">
+                {projectExports.map((exp) => (
+                  <div
+                    key={exp.id}
+                    className="rounded-xl bg-zinc-50 dark:bg-[#0d0e13] border border-zinc-200 dark:border-white/[0.07] px-3.5 py-2.5 flex items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <Film className="w-4 h-4 text-[#F5C451] shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-xs sm:text-sm font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                          {exp.filename}
+                        </p>
+                        <p className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
+                          {exp.width}×{exp.height} · {exp.fps}fps ·{' '}
+                          {(exp.sizeBytes / (1024 * 1024)).toFixed(2)} MB
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const stored = await loadExportedVideoBlob(exp.id);
+                          if (!stored?.blob) {
+                            addToast({ type: 'error', title: 'Export file missing from IndexedDB' });
+                            return;
+                          }
+                          const url = URL.createObjectURL(stored.blob);
+                          const a = document.createElement('a');
+                          a.href = url;
+                          a.download = stored.filename;
+                          document.body.appendChild(a);
+                          a.click();
+                          a.remove();
+                          setTimeout(() => URL.revokeObjectURL(url), 1000);
+                        }}
+                        aria-label={`Download ${exp.filename}`}
+                        className="min-h-[44px] px-3 rounded-xl bg-zinc-200/70 dark:bg-white/[0.07] hover:bg-zinc-200 dark:hover:bg-white/[0.14] text-xs font-medium text-zinc-900 dark:text-zinc-100 inline-flex items-center gap-1.5"
+                      >
+                        <Download className="w-3.5 h-3.5 text-[#F5C451]" />
+                        <span>Download</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await deleteExportedVideo(exp.id);
+                          refreshProjectExports(draft.id);
+                          addToast({ type: 'info', title: 'Export removed' });
+                        }}
+                        aria-label={`Delete export ${exp.filename}`}
+                        className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-zinc-400 hover:text-rose-500"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
         </div>
       ) : (
         /* INPUT / CONFIGURATION EDITOR */
@@ -1059,7 +1273,7 @@ export function NewProjectView() {
               </button>
 
               <p className="text-center text-xs text-zinc-500 dark:text-zinc-400">
-                Builds an editable multi-scene Canvas preview. MP4 export arrives next.
+                Builds an editable multi-scene Canvas preview ready for MP4 export.
               </p>
             </div>
           </section>

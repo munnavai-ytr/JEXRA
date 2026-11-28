@@ -4,11 +4,24 @@ import { useState } from 'react';
 import { Download, Share, X } from 'lucide-react';
 import { usePWAInstall } from '@/hooks/usePWAInstall';
 
-export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
+export function PWAInstallButton({
+  compact = false,
+  showStatusFallback = false,
+}: {
+  compact?: boolean;
+  showStatusFallback?: boolean;
+}) {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
-  if (isInstalled) return null;
+  if (isInstalled) {
+    if (!showStatusFallback) return null;
+    return (
+      <span className="min-h-[44px] px-3.5 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-xs font-medium inline-flex items-center gap-2 whitespace-nowrap">
+        App installed
+      </span>
+    );
+  }
 
   if (isInstallable) {
     return (
@@ -18,7 +31,7 @@ export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
         className="min-h-[44px] px-3.5 py-2 rounded-xl bg-zinc-900/5 dark:bg-white/[0.07] hover:bg-zinc-900/10 dark:hover:bg-white/[0.12] border border-zinc-200 dark:border-white/[0.08] text-zinc-900 dark:text-zinc-100 text-xs font-medium inline-flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]"
       >
         <Download className="w-4 h-4 text-[#F5C451]" />
-        {!compact && <span>Install App</span>}
+        {!compact && <span>Install app</span>}
       </button>
     );
   }
@@ -32,7 +45,7 @@ export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
           className="min-h-[44px] px-3.5 py-2 rounded-xl bg-zinc-900/5 dark:bg-white/[0.07] hover:bg-zinc-900/10 dark:hover:bg-white/[0.12] border border-zinc-200 dark:border-white/[0.08] text-zinc-900 dark:text-zinc-100 text-xs font-medium inline-flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors duration-150"
         >
           <Share className="w-4 h-4 text-[#60A5FA]" />
-          {!compact && <span>Install App</span>}
+          {!compact && <span>Install app</span>}
         </button>
 
         {showIOSGuide && (
@@ -70,5 +83,12 @@ export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
     );
   }
 
-  return null;
+  if (!showStatusFallback) return null;
+
+  return (
+    <span className="min-h-[44px] px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-white/[0.05] border border-zinc-200 dark:border-white/[0.08] text-zinc-500 dark:text-zinc-400 text-xs font-medium inline-flex items-center gap-2 whitespace-nowrap">
+      <Download className="w-3.5 h-3.5" />
+      <span>Use browser menu to install</span>
+    </span>
+  );
 }

@@ -33,6 +33,7 @@ export function SceneListEditor({
   onRegenerateScene,
 }: SceneListEditorProps) {
   const [expandedIdx, setExpandedIdx] = useState<number | null>(0);
+  const [visibleLimit, setVisibleLimit] = useState(20);
   const startTimes = useMemo(() => getSceneStartTimes(sceneDoc), [sceneDoc]);
 
   const activeSceneIdx = useMemo(() => {
@@ -41,6 +42,16 @@ export function SceneListEditor({
     }
     return 0;
   }, [startTimes, currentTime]);
+
+  const visibleScenes = useMemo(() => {
+    if (sceneDoc.scenes.length <= visibleLimit) {
+      return sceneDoc.scenes.map((scene, idx) => ({ scene, idx }));
+    }
+    const start = Math.max(0, Math.min(activeSceneIdx - 5, sceneDoc.scenes.length - visibleLimit));
+    return sceneDoc.scenes
+      .slice(start, start + visibleLimit)
+      .map((scene, offset) => ({ scene, idx: start + offset }));
+  }, [sceneDoc.scenes, visibleLimit, activeSceneIdx]);
 
   const handleTextChange = (
     sceneIdx: number,
@@ -87,7 +98,7 @@ export function SceneListEditor({
       </div>
 
       <div className="space-y-3">
-        {sceneDoc.scenes.map((scene, idx) => {
+        {visibleScenes.map(({ scene, idx }) => {
           const isCurrent = idx === activeSceneIdx;
           const isExpanded = expandedIdx === idx;
           const isRegenerating = regeneratingIndex === idx;
@@ -241,6 +252,16 @@ export function SceneListEditor({
           );
         })}
       </div>
+
+      {sceneDoc.scenes.length > visibleLimit && (
+        <button
+          type="button"
+          onClick={() => setVisibleLimit(sceneDoc.scenes.length)}
+          className="w-full min-h-[44px] rounded-xl bg-zinc-100 dark:bg-white/[0.06] hover:bg-zinc-200 dark:hover:bg-white/[0.1] text-xs font-medium text-zinc-700 dark:text-zinc-300 transition-colors"
+        >
+          Show all {sceneDoc.scenes.length} scenes
+        </button>
+      )}
     </section>
   );
 }

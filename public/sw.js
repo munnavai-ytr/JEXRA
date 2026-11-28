@@ -1,10 +1,11 @@
-const CACHE_NAME = 'jexra-shell-v1';
+const CACHE_NAME = 'jexra-shell-v2';
 const SHELL_ASSETS = [
   '/',
   '/new',
   '/profile',
   '/settings',
   '/auth',
+  '/offline.html',
   '/icon.svg',
   '/pwa-192x192.png',
   '/pwa-512x512.png',
@@ -19,7 +20,6 @@ self.addEventListener('install', (event) => {
       });
     })
   );
-  self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
@@ -35,6 +35,12 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
+});
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
@@ -48,7 +54,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first for navigation & HTML, cache fallback for offline resilience
+  // Network-first for navigation & HTML, cache or offline.html fallback
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request)
@@ -57,7 +63,11 @@ self.addEventListener('fetch', (event) => {
           caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
           return response;
         })
-        .catch(() => caches.match(request).then((cached) => cached || caches.match('/')))
+        .catch(() =>
+          caches
+            .match(request)
+            .then((cached) => cached || caches.match('/offline.html'))
+        )
     );
     return;
   }

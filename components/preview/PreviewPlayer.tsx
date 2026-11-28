@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Lock,
+  Download,
   Maximize2,
   Minimize2,
   Pause,
@@ -12,17 +12,21 @@ import {
 } from 'lucide-react';
 import { SceneDocument } from '@/lib/sceneSchema';
 import {
+  AnyImageSource,
   createRendererCache,
   ensureRendererFontsLoaded,
   preloadSceneImages,
   renderFrame,
 } from '@/src/lib/renderer';
 import { useAppStore } from '@/store/useAppStore';
+import { ExportModal } from './ExportModal';
 
 interface PreviewPlayerProps {
+  projectId?: string;
   sceneDoc: SceneDocument;
   currentTime: number;
   onTimeChange: (timeSec: number) => void;
+  onExportSaved?: () => void;
 }
 
 function formatTime(sec: number): string {
@@ -34,20 +38,23 @@ function formatTime(sec: number): string {
 }
 
 export function PreviewPlayer({
+  projectId,
   sceneDoc,
   currentTime,
   onTimeChange,
+  onExportSaved,
 }: PreviewPlayerProps) {
   const lowEndMode = useAppStore((s) => s.settings.lowEndMode);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const cacheRef = useRef(createRendererCache());
-  const imagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const imagesRef = useRef<Map<string, AnyImageSource>>(new Map());
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [loop, setLoop] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [assetsReady, setAssetsReady] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
 
   const timeRef = useRef(currentTime);
   useEffect(() => {
@@ -79,14 +86,22 @@ export function PreviewPlayer({
 
   const drawAtTime = useCallback(
     (t: number) => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
       const canvas = canvasRef.current;
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
-      const scale = lowEndMode ? 0.75 : 1;
-      const targetW = Math.round(sceneDoc.meta.width * scale);
-      const targetH = Math.round(sceneDoc.meta.height * scale);
+      // Cap effective pixel density / scale for low-end devices
+      const dprCap =
+        typeof window !== 'undefined'
+          ? Math.min(lowEndMode ? 1 : 1.5, window.devicePixelRatio || 1)
+          : 1;
+      const scale = lowEndMode ? 0.65 * dprCap : Math.min(1, 0.85 * dprCap);
+      const targetW = Math.max(2, Math.round((sceneDoc.meta.width * scale) / 2) * 2);
+      const targetH = Math.max(2, Math.round((sceneDoc.meta.height * scale) / 2) * 2);
 
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
@@ -109,15 +124,33 @@ export function PreviewPlayer({
     }
   }, [assetsReady, isPlaying, currentTime, drawAtTime]);
 
-  // Playback RAF loop driven by renderFrame
+  // Pause preview automatically when tab is hidden
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        setIsPlaying(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
+  // Playback RAF loop driven by renderFrame (throttled to 24fps in low-end mode)
   useEffect(() => {
     if (!isPlaying || !assetsReady) return;
 
     let rafId = 0;
     let lastTs = performance.now();
+    let lastRenderTs = 0;
     let localCursor = timeRef.current;
+    const minFrameGapMs = lowEndMode ? 1000 / 24 : 0;
 
     const tick = (now: number) => {
+      if (document.visibilityState === 'hidden') {
+        setIsPlaying(false);
+        return;
+      }
+
       const dt = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
       lastTs = now;
       localCursor += dt;
@@ -134,14 +167,18 @@ export function PreviewPlayer({
         }
       }
 
-      drawAtTime(localCursor);
-      onTimeChange(localCursor);
+      if (now - lastRenderTs >= minFrameGapMs) {
+        lastRenderTs = now;
+        drawAtTime(localCursor);
+        onTimeChange(localCursor);
+      }
+
       rafId = requestAnimationFrame(tick);
     };
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, assetsReady, totalDuration, loop, drawAtTime, onTimeChange]);
+  }, [isPlaying, assetsReady, totalDuration, loop, lowEndMode, drawAtTime, onTimeChange]);
 
   // Sync fullscreen state
   useEffect(() => {
@@ -205,12 +242,14 @@ export function PreviewPlayer({
 
         <button
           type="button"
-          disabled
-          aria-disabled="true"
-          className="min-h-[44px] px-4 py-2 rounded-xl jexra-gradient text-zinc-950 text-xs sm:text-sm font-semibold inline-flex items-center gap-2 opacity-50 cursor-not-allowed whitespace-nowrap shrink-0"
+          onClick={() => {
+            setIsPlaying(false);
+            setExportOpen(true);
+          }}
+          className="min-h-[44px] px-4 py-2 rounded-xl jexra-gradient text-zinc-950 text-xs sm:text-sm font-semibold inline-flex items-center gap-2 hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
         >
-          <Lock className="w-3.5 h-3.5" />
-          <span>Export MP4 · Next step</span>
+          <Download className="w-4 h-4" />
+          <span>Export MP4</span>
         </button>
       </div>
 
@@ -300,6 +339,14 @@ export function PreviewPlayer({
           </div>
         </div>
       </div>
+
+      <ExportModal
+        open={exportOpen}
+        projectId={projectId}
+        sceneDoc={sceneDoc}
+        onClose={() => setExportOpen(false)}
+        onExportSaved={() => onExportSaved?.()}
+      />
     </div>
   );
 }

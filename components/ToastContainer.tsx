@@ -47,6 +47,18 @@ export function ToastContainer() {
                   {toast.message}
                 </p>
               )}
+              {toast.actionLabel && toast.onAction && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    toast.onAction?.();
+                    dismissToast(toast.id);
+                  }}
+                  className="mt-2 min-h-[44px] px-3.5 rounded-xl jexra-gradient text-zinc-950 text-xs font-semibold"
+                >
+                  {toast.actionLabel}
+                </button>
+              )}
             </div>
             <button
               type="button"

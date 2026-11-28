@@ -4,18 +4,22 @@ import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
+  AlertCircle,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  Bug,
   CheckCircle2,
   Eye,
   EyeOff,
   HardDrive,
   KeyRound,
+  Loader2,
   LogOut,
   RefreshCw,
   ShieldCheck,
   Sliders,
+  Smartphone,
   Trash2,
   UserPlus,
 } from 'lucide-react';
@@ -24,6 +28,7 @@ import {
   clearEncryptedApiKey,
   getStorageMetrics,
   loadEncryptedApiKey,
+  loadLocalProjects,
   saveEncryptedApiKey,
 } from '@/lib/cryptoVault';
 import {
@@ -31,9 +36,13 @@ import {
   fetchGeminiModels,
   filterModelsByKeyType,
 } from '@/services/gemini';
-import { getSupabaseClient } from '@/services/supabase';
+import {
+  getSupabaseClient,
+  testSupabaseProjectRoundTrip,
+} from '@/services/supabase';
 import { useAppStore } from '@/store/useAppStore';
 import { ThemePreference, VideoFps, VideoResolution } from '@/lib/types';
+import { PWAInstallButton } from '@/components/PWAInstallButton';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -51,6 +60,7 @@ export function SettingsView() {
   const modelsLoading = useAppStore((s) => s.modelsLoading);
   const settings = useAppStore((s) => s.settings);
   const recentAccounts = useAppStore((s) => s.recentAccounts);
+  const lastSaveError = useAppStore((s) => s.lastSaveError);
 
   const setHasApiKey = useAppStore((s) => s.setHasApiKey);
   const setModels = useAppStore((s) => s.setModels);
@@ -67,6 +77,15 @@ export function SettingsView() {
   const [storageInfo, setStorageInfo] = useState<{ usedBytes: number; quotaBytes: number } | null>(
     null
   );
+  const [sessionStatus, setSessionStatus] = useState<string>('Checking...');
+  const [authUserId, setAuthUserId] = useState<string | null>(null);
+  const [unsyncedLocalCount, setUnsyncedLocalCount] = useState(0);
+  const [testingInsert, setTestingInsert] = useState(false);
+  const [testInsertResult, setTestInsertResult] = useState<{
+    ok: boolean;
+    message: string;
+    code?: string;
+  } | null>(null);
 
   useEffect(() => {
     loadEncryptedApiKey().then((stored) => {
@@ -75,7 +94,27 @@ export function SettingsView() {
     getStorageMetrics().then((m) =>
       setStorageInfo({ usedBytes: m.usedBytes, quotaBytes: m.quotaBytes })
     );
-  }, []);
+
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      Promise.resolve().then(() => {
+        setSessionStatus('Supabase not configured');
+      });
+    } else {
+      supabase.auth.getSession().then(({ data }) => {
+        setSessionStatus(data.session ? 'Active session' : 'No active session');
+      });
+      supabase.auth.getUser().then(({ data }) => {
+        setAuthUserId(data.user?.id ?? null);
+      });
+    }
+
+    if (user?.id) {
+      loadLocalProjects(user.id).then((rows) => {
+        setUnsyncedLocalCount(rows.filter((r) => !r.synced).length);
+      });
+    }
+  }, [user?.id]);
 
   const eligibleModels = useMemo(
     () => filterModelsByKeyType(models, settings.keyType),
@@ -217,6 +256,32 @@ export function SettingsView() {
       title: 'Cache cleared',
       message: 'Encrypted API key was preserved.',
     });
+  };
+
+  const handleTestSupabaseInsert = async () => {
+    setTestingInsert(true);
+    setTestInsertResult(null);
+    try {
+      const res = await testSupabaseProjectRoundTrip();
+      setAuthUserId(res.userId);
+      setSessionStatus(res.sessionStatus);
+      setTestInsertResult({
+        ok: res.ok,
+        code: res.code,
+        message: res.message,
+      });
+      addToast({
+        type: res.ok ? 'success' : 'error',
+        title: res.ok ? 'Supabase test insert passed' : 'Supabase test insert failed',
+        message: res.code ? `${res.code}: ${res.message}` : res.message,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unexpected test failure';
+      setTestInsertResult({ ok: false, code: 'ERR', message: msg });
+      addToast({ type: 'error', title: 'Test insert error', message: msg });
+    } finally {
+      setTestingInsert(false);
+    }
   };
 
   return (
@@ -579,7 +644,7 @@ export function SettingsView() {
               Low-End Device Mode
             </p>
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              Reduces blur effects and motion for smoother scrolling
+              Caps MP4 export to 720p / 24fps and reduces blur &amp; motion
               {settings.lowEndAutoDetected ? ' (auto-detected)' : ''}
             </p>
           </div>
@@ -702,8 +767,8 @@ export function SettingsView() {
         </div>
       </section>
 
-      {/* 5. Data & Cache */}
-      <section className="rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 sm:p-6 shadow-sm">
+      {/* 5. Data, Debug & Install App */}
+      <section className="rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 sm:p-6 space-y-5 shadow-sm">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-zinc-100 dark:bg-white/[0.06] flex items-center justify-center shrink-0">
@@ -711,7 +776,7 @@ export function SettingsView() {
             </div>
             <div>
               <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-50">
-                Device Data &amp; Cache
+                Data &amp; Cache
               </h2>
               <p className="text-xs text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
                 {storageInfo
@@ -732,6 +797,98 @@ export function SettingsView() {
           >
             Clear cache
           </button>
+        </div>
+
+        {/* Install App (PWA) */}
+        <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.07] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-zinc-100 dark:bg-white/[0.06] flex items-center justify-center shrink-0">
+              <Smartphone className="w-5 h-5 text-[#F5C451]" />
+            </div>
+            <div>
+              <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                Install App (PWA)
+              </p>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                Run JEXRA offline from your home screen or desktop dock
+              </p>
+            </div>
+          </div>
+          <PWAInstallButton showStatusFallback />
+        </div>
+
+        {/* Debug Panel */}
+        <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.07] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <Bug className="w-4 h-4 text-[#60A5FA]" />
+              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                Supabase Sync Debug Panel
+              </h3>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleTestSupabaseInsert}
+              disabled={testingInsert}
+              className="min-h-[44px] px-4 py-2 rounded-xl bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 text-xs font-semibold inline-flex items-center gap-2 hover:opacity-90 disabled:opacity-60"
+            >
+              {testingInsert && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>{testingInsert ? 'Testing...' : 'Test insert'}</span>
+            </button>
+          </div>
+
+          <div className="rounded-xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.06] p-3.5 space-y-2 text-xs font-mono">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-zinc-500 dark:text-zinc-400">Current User ID</span>
+              <span className="text-zinc-900 dark:text-zinc-100 break-all">
+                {authUserId || user?.id || 'None'}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-zinc-500 dark:text-zinc-400">Session Status</span>
+              <span className="text-zinc-900 dark:text-zinc-100">{sessionStatus}</span>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-zinc-500 dark:text-zinc-400">Unsynced Local Rows</span>
+              <span className="text-zinc-900 dark:text-zinc-100">{unsyncedLocalCount}</span>
+            </div>
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <span className="text-zinc-500 dark:text-zinc-400 shrink-0">Last Save Error</span>
+              <span
+                className={
+                  lastSaveError
+                    ? 'text-rose-500 text-right break-all'
+                    : 'text-emerald-500 text-right'
+                }
+              >
+                {lastSaveError
+                  ? `${lastSaveError.code ? `${lastSaveError.code}: ` : ''}${lastSaveError.message}`
+                  : 'None'}
+              </span>
+            </div>
+          </div>
+
+          {testInsertResult && (
+            <div
+              role="status"
+              className={`rounded-xl p-3 flex items-start gap-2 text-xs font-mono ${
+                testInsertResult.ok
+                  ? 'bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400'
+                  : 'bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {testInsertResult.ok ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              )}
+              <span className="break-all">
+                {testInsertResult.code ? `[${testInsertResult.code}] ` : ''}
+                {testInsertResult.message}
+              </span>
+            </div>
+          )}
         </div>
       </section>
     </div>

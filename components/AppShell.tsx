@@ -9,6 +9,7 @@ import {
   fetchUserProfile,
   getSupabaseClient,
   hasSupabaseEnv,
+  syncUnsyncedProjects,
 } from '@/services/supabase';
 import { hasStoredApiKey } from '@/lib/cryptoVault';
 import { SetupScreen } from './SetupScreen';
@@ -33,10 +34,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const hydrateFromDevice = useAppStore((s) => s.hydrateFromDevice);
   const setAuthSession = useAppStore((s) => s.setAuthSession);
   const setHasApiKey = useAppStore((s) => s.setHasApiKey);
+  const addToast = useAppStore((s) => s.addToast);
 
   const [envReady, setEnvReady] = useState<boolean | null>(null);
 
-  // 1. Register service worker & hydrate settings/cache from device
+  // 1. Register service worker, notify on updates, & hydrate settings/cache from device
   useEffect(() => {
     let mounted = true;
 
@@ -47,15 +49,91 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     });
 
     if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/sw.js').catch(() => {
-        // Ignore registration error in restricted preview frames
-      });
+      let refreshing = false;
+      const onControllerChange = () => {
+        if (!refreshing) {
+          refreshing = true;
+          window.location.reload();
+        }
+      };
+      navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+
+      const promptUpdate = (waitingWorker: ServiceWorker) => {
+        addToast({
+          type: 'info',
+          title: 'Update available',
+          message: 'A newer version of JEXRA is ready.',
+          durationMs: 0,
+          actionLabel: 'Reload',
+          onAction: () => {
+            waitingWorker.postMessage({ type: 'SKIP_WAITING' });
+          },
+        });
+      };
+
+      navigator.serviceWorker
+        .register('/sw.js')
+        .then((reg) => {
+          if (!mounted) return;
+          if (reg.waiting) {
+            promptUpdate(reg.waiting);
+          }
+          reg.addEventListener('updatefound', () => {
+            const nextWorker = reg.installing;
+            if (!nextWorker) return;
+            nextWorker.addEventListener('statechange', () => {
+              if (
+                nextWorker.state === 'installed' &&
+                navigator.serviceWorker.controller
+              ) {
+                promptUpdate(nextWorker);
+              }
+            });
+          });
+        })
+        .catch(() => {
+          // Ignore registration error in restricted preview frames
+        });
+
+      return () => {
+        mounted = false;
+        navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+      };
     }
 
     return () => {
       mounted = false;
     };
-  }, [hydrateFromDevice, setHasApiKey]);
+  }, [hydrateFromDevice, setHasApiKey, addToast]);
+
+  // 1b. Background auto-retry for unsynced local projects on reconnect / focus
+  useEffect(() => {
+    if (!user?.id) return;
+    const retrySync = () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      syncUnsyncedProjects(user.id)
+        .then((res) => {
+          if (res.syncedCount > 0) {
+            addToast({
+              type: 'success',
+              title: `Synced ${res.syncedCount} pending ${
+                res.syncedCount === 1 ? 'project' : 'projects'
+              }`,
+            });
+          }
+        })
+        .catch(() => {
+          // Will retry on next online/focus event
+        });
+    };
+
+    window.addEventListener('online', retrySync);
+    window.addEventListener('focus', retrySync);
+    return () => {
+      window.removeEventListener('online', retrySync);
+      window.removeEventListener('focus', retrySync);
+    };
+  }, [user?.id, addToast]);
 
   // 2. Apply Theme (Dark / Light / System) and Low-End Mode class to <html>
   useEffect(() => {

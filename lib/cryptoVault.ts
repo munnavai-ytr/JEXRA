@@ -7,12 +7,17 @@
  * Plaintext keys are never written to localStorage or sent to Supabase.
  */
 
+import type { ExportedVideoRecord, ProjectRecord } from './types';
+
 const DB_NAME = 'jexra-secure-db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const KEYSTORE_NAME = 'crypto_keys';
 const VAULT_NAME = 'encrypted_vault';
 const CACHE_NAME = 'app_cache';
 const IMAGES_NAME = 'uploaded_images';
+const LOCAL_PROJECTS_NAME = 'local_projects';
+const THUMBNAILS_NAME = 'project_thumbnails';
+const EXPORTS_NAME = 'exports';
 
 const MASTER_KEY_ID = 'jexra-byok-master-key';
 const GEMINI_KEY_ID = 'gemini-api-key';
@@ -23,6 +28,22 @@ interface StoredImageRecord {
   name: string;
   mimeType: string;
   updatedAt: string;
+}
+
+export interface LocalProjectRecord extends ProjectRecord {
+  synced: boolean;
+  updatedAt: string;
+  syncError?: string;
+}
+
+interface StoredThumbnailRecord {
+  projectId: string;
+  dataUrl: string;
+  updatedAt: string;
+}
+
+export interface StoredExportRecord extends ExportedVideoRecord {
+  blob: Blob;
 }
 
 interface EncryptedPayload {
@@ -54,6 +75,15 @@ function openVaultDB(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(IMAGES_NAME)) {
         db.createObjectStore(IMAGES_NAME, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(LOCAL_PROJECTS_NAME)) {
+        db.createObjectStore(LOCAL_PROJECTS_NAME, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(THUMBNAILS_NAME)) {
+        db.createObjectStore(THUMBNAILS_NAME, { keyPath: 'projectId' });
+      }
+      if (!db.objectStoreNames.contains(EXPORTS_NAME)) {
+        db.createObjectStore(EXPORTS_NAME, { keyPath: 'id' });
       }
     };
 
@@ -88,6 +118,16 @@ function idbDelete(db: IDBDatabase, storeName: string, key: string): Promise<voi
     const store = tx.objectStore(storeName);
     const req = store.delete(key);
     req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function idbGetAll<T>(db: IDBDatabase, storeName: string): Promise<T[]> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const store = tx.objectStore(storeName);
+    const req = store.getAll();
+    req.onsuccess = () => resolve((req.result as T[]) ?? []);
     req.onerror = () => reject(req.error);
   });
 }
@@ -270,6 +310,7 @@ export async function clearAppCache(options?: { clearApiKey?: boolean }): Promis
   const db = await openVaultDB();
   try {
     await idbClear(db, CACHE_NAME);
+    await idbClear(db, THUMBNAILS_NAME);
     if (options?.clearApiKey) {
       await idbClear(db, VAULT_NAME);
     }
@@ -333,3 +374,215 @@ export async function deleteUploadedImageBlob(imageId: string): Promise<void> {
     db.close();
   }
 }
+
+// ============================================================================
+// Local Projects Store (Offline / Sync Queue Backup)
+// ============================================================================
+
+export async function saveLocalProject(record: LocalProjectRecord): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB) return;
+  const db = await openVaultDB();
+  try {
+    await idbPut(db, LOCAL_PROJECTS_NAME, record);
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadLocalProjects(userId: string): Promise<LocalProjectRecord[]> {
+  if (typeof window === 'undefined' || !window.indexedDB || !userId) return [];
+  const db = await openVaultDB();
+  try {
+    const all = await idbGetAll<LocalProjectRecord>(db, LOCAL_PROJECTS_NAME);
+    return all
+      .filter((p) => p.user_id === userId)
+      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteLocalProject(projectId: string): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB || !projectId) return;
+  const db = await openVaultDB();
+  try {
+    await idbDelete(db, LOCAL_PROJECTS_NAME, projectId);
+  } finally {
+    db.close();
+  }
+}
+
+// ============================================================================
+// Project Thumbnails Cache
+// ============================================================================
+
+export async function saveProjectThumbnail(projectId: string, dataUrl: string): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB || !projectId || !dataUrl) return;
+  const db = await openVaultDB();
+  try {
+    const row: StoredThumbnailRecord = {
+      projectId,
+      dataUrl,
+      updatedAt: new Date().toISOString(),
+    };
+    await idbPut(db, THUMBNAILS_NAME, row);
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadProjectThumbnail(projectId: string): Promise<string | null> {
+  if (typeof window === 'undefined' || !window.indexedDB || !projectId) return null;
+  const db = await openVaultDB();
+  try {
+    const row = await idbGet<StoredThumbnailRecord>(db, THUMBNAILS_NAME, projectId);
+    return row?.dataUrl ?? null;
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadAllProjectThumbnails(): Promise<Record<string, string>> {
+  if (typeof window === 'undefined' || !window.indexedDB) return {};
+  const db = await openVaultDB();
+  try {
+    const all = await idbGetAll<StoredThumbnailRecord>(db, THUMBNAILS_NAME);
+    const map: Record<string, string> = {};
+    for (const row of all) {
+      map[row.projectId] = row.dataUrl;
+    }
+    return map;
+  } catch {
+    return {};
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteProjectThumbnail(projectId: string): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB || !projectId) return;
+  const db = await openVaultDB();
+  try {
+    await idbDelete(db, THUMBNAILS_NAME, projectId);
+  } finally {
+    db.close();
+  }
+}
+
+// ============================================================================
+// Exported Videos Store ("Exports")
+// ============================================================================
+
+export async function saveExportedVideo(record: StoredExportRecord): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB) return;
+  const db = await openVaultDB();
+  try {
+    await idbPut(db, EXPORTS_NAME, record);
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadExportsForProject(
+  projectId: string
+): Promise<ExportedVideoRecord[]> {
+  if (typeof window === 'undefined' || !window.indexedDB || !projectId) return [];
+  const db = await openVaultDB();
+  try {
+    const all = await idbGetAll<StoredExportRecord>(db, EXPORTS_NAME);
+    return all
+      .filter((item) => item.projectId === projectId)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .map((item) => ({
+        id: item.id,
+        projectId: item.projectId,
+        title: item.title,
+        filename: item.filename,
+        mimeType: item.mimeType,
+        sizeBytes: item.sizeBytes,
+        width: item.width,
+        height: item.height,
+        fps: item.fps,
+        duration: item.duration,
+        engine: item.engine,
+        createdAt: item.createdAt,
+      }));
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadAllExports(): Promise<ExportedVideoRecord[]> {
+  if (typeof window === 'undefined' || !window.indexedDB) return [];
+  const db = await openVaultDB();
+  try {
+    const all = await idbGetAll<StoredExportRecord>(db, EXPORTS_NAME);
+    return all
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .map((item) => ({
+        id: item.id,
+        projectId: item.projectId,
+        title: item.title,
+        filename: item.filename,
+        mimeType: item.mimeType,
+        sizeBytes: item.sizeBytes,
+        width: item.width,
+        height: item.height,
+        fps: item.fps,
+        duration: item.duration,
+        engine: item.engine,
+        createdAt: item.createdAt,
+      }));
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadExportedVideoBlob(exportId: string): Promise<StoredExportRecord | null> {
+  if (typeof window === 'undefined' || !window.indexedDB || !exportId) return null;
+  const db = await openVaultDB();
+  try {
+    const row = await idbGet<StoredExportRecord>(db, EXPORTS_NAME, exportId);
+    return row ?? null;
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+export async function migrateExportsProjectId(oldId: string, newId: string): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB || !oldId || !newId || oldId === newId) {
+    return;
+  }
+  const db = await openVaultDB();
+  try {
+    const all = await idbGetAll<StoredExportRecord>(db, EXPORTS_NAME);
+    for (const item of all) {
+      if (item.projectId === oldId) {
+        await idbPut(db, EXPORTS_NAME, { ...item, projectId: newId });
+      }
+    }
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteExportedVideo(exportId: string): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB || !exportId) return;
+  const db = await openVaultDB();
+  try {
+    await idbDelete(db, EXPORTS_NAME, exportId);
+  } finally {
+    db.close();
+  }
+}
+

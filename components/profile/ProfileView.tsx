@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
@@ -8,23 +8,60 @@ import {
   ArrowUpDown,
   Check,
   Clock,
+  CloudOff,
+  Copy,
+  Download,
   Edit3,
   Film,
   FolderOpen,
+  Loader2,
+  Pencil,
   Plus,
+  RefreshCw,
   Search,
   Settings,
   Trash2,
   X,
 } from 'lucide-react';
 import { AspectRatio, ProjectRecord, ProjectStatus } from '@/lib/types';
+import { SceneDocument, SceneDocumentSchema } from '@/lib/sceneSchema';
 import {
   deleteUserProject,
-  fetchUserProjects,
+  duplicateUserProject,
+  fetchAndMergeUserProjects,
+  renameUserProject,
+  syncUnsyncedProjects,
   updateUserProfile,
 } from '@/services/supabase';
+import {
+  loadAllExports,
+  loadAllProjectThumbnails,
+  loadExportedVideoBlob,
+  saveProjectThumbnail,
+} from '@/lib/cryptoVault';
+import { renderSceneThumbnailDataUrl } from '@/src/lib/renderer';
 import { useAppStore } from '@/store/useAppStore';
 import { ProjectListSkeleton } from '@/components/Skeleton';
+import { ExportModal } from '@/components/preview/ExportModal';
+
+function extractSceneDoc(project: ProjectRecord): SceneDocument | null {
+  let sceneObj: Record<string, unknown> | null = null;
+  if (typeof project.scene === 'string') {
+    try {
+      sceneObj = JSON.parse(project.scene) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  } else if (project.scene && typeof project.scene === 'object') {
+    sceneObj = project.scene as Record<string, unknown>;
+  }
+
+  if (!sceneObj?.generatedScene) return null;
+  const parsed = SceneDocumentSchema.safeParse(sceneObj.generatedScene);
+  return parsed.success ? parsed.data : null;
+}
+
+const VIRTUAL_BATCH_SIZE = 20;
 
 export function ProfileView() {
   const router = useRouter();
@@ -36,11 +73,13 @@ export function ProfileView() {
   const setProfile = useAppStore((s) => s.setProfile);
   const setProjects = useAppStore((s) => s.setProjects);
   const setProjectsLoading = useAppStore((s) => s.setProjectsLoading);
+  const setLastSaveError = useAppStore((s) => s.setLastSaveError);
   const prefillFromProject = useAppStore((s) => s.prefillFromProject);
   const addToast = useAppStore((s) => s.addToast);
 
   const [fetchError, setFetchError] = useState('');
-  const [searchQuery, setSearchQuery] = useState('');
+  const [searchInput, setSearchInput] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
   const [aspectFilter, setAspectFilter] = useState<'all' | AspectRatio>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | ProjectStatus>('all');
   const [sortOrder, setSortOrder] = useState<'newest' | 'oldest'>('newest');
@@ -49,47 +88,213 @@ export function ProfileView() {
   const [nameDraft, setNameDraft] = useState('');
   const [savingName, setSavingName] = useState(false);
 
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [savingRenameId, setSavingRenameId] = useState<string | null>(null);
+  const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
+
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [syncingNow, setSyncingNow] = useState(false);
 
   const [initialLoaded, setInitialLoaded] = useState(false);
+  const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
+  const [exportCounts, setExportCounts] = useState<Record<string, string>>({});
+  const [exportTarget, setExportTarget] = useState<{
+    projectId: string;
+    sceneDoc: SceneDocument;
+  } | null>(null);
 
-  const loadProjects = useCallback(async () => {
-    if (!user) return;
-    setProjectsLoading(true);
-    setFetchError('');
-    try {
-      const rows = await fetchUserProjects(user.id);
-      setProjects(rows);
-    } catch (err) {
-      setFetchError(err instanceof Error ? err.message : 'Unable to load project history.');
-    } finally {
-      setProjectsLoading(false);
+  const [visibleLimit, setVisibleLimit] = useState(VIRTUAL_BATCH_SIZE);
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
+  const generatingThumbsRef = useRef<Set<string>>(new Set());
+
+  // Debounce search input (250ms)
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedQuery(searchInput.trim().toLowerCase());
+      setVisibleLimit(VIRTUAL_BATCH_SIZE);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  const refreshLocalMetadata = useCallback(async () => {
+    const [thumbMap, allExports] = await Promise.all([
+      loadAllProjectThumbnails(),
+      loadAllExports(),
+    ]);
+    setThumbnails(thumbMap);
+    const latestExportByProj: Record<string, string> = {};
+    for (const exp of allExports) {
+      if (!latestExportByProj[exp.projectId]) {
+        latestExportByProj[exp.projectId] = exp.id;
+      }
     }
-  }, [user, setProjects, setProjectsLoading]);
+    setExportCounts(latestExportByProj);
+  }, []);
 
+  const refreshProjects = useCallback(
+    async (opts?: { showLoader?: boolean; attemptSync?: boolean }) => {
+      if (!user) return;
+      if (opts?.showLoader) setProjectsLoading(true);
+
+      try {
+        if (opts?.attemptSync && (typeof navigator === 'undefined' || navigator.onLine)) {
+          const syncRes = await syncUnsyncedProjects(user.id);
+          if (syncRes.syncedCount > 0) {
+            addToast({
+              type: 'success',
+              title: `Synced ${syncRes.syncedCount} local ${
+                syncRes.syncedCount === 1 ? 'project' : 'projects'
+              }`,
+            });
+          }
+          if (syncRes.lastError) {
+            setLastSaveError({
+              code: syncRes.lastError.code,
+              message: syncRes.lastError.message,
+              timestamp: new Date().toISOString(),
+            });
+          }
+        }
+
+        const { projects: merged, remoteError } = await fetchAndMergeUserProjects(user.id);
+        setProjects(merged);
+
+        if (remoteError) {
+          setFetchError(remoteError.formatted);
+          setLastSaveError({
+            code: remoteError.code,
+            message: remoteError.message,
+            timestamp: new Date().toISOString(),
+          });
+        } else {
+          setFetchError('');
+        }
+
+        await refreshLocalMetadata();
+      } catch (err) {
+        console.error('[JEXRA Profile Fetch Error]', err);
+        setFetchError(err instanceof Error ? err.message : 'Unable to load project history.');
+      } finally {
+        setInitialLoaded(true);
+        setProjectsLoading(false);
+      }
+    },
+    [user, setProjects, setProjectsLoading, setLastSaveError, addToast, refreshLocalMetadata]
+  );
+
+  // Refetch on route enter + window focus
   useEffect(() => {
     if (!user) return;
     let active = true;
 
-    fetchUserProjects(user.id)
-      .then((rows) => {
-        if (!active) return;
-        setProjects(rows);
-        setFetchError('');
-      })
-      .catch((err) => {
-        if (!active) return;
-        setFetchError(err instanceof Error ? err.message : 'Unable to load project history.');
-      })
-      .finally(() => {
-        if (active) setInitialLoaded(true);
-      });
+    Promise.resolve().then(() => {
+      if (active) {
+        void refreshProjects({ showLoader: false, attemptSync: true });
+      }
+    });
+
+    const onFocus = () => {
+      void refreshProjects({ showLoader: false, attemptSync: true });
+    };
+    const onOnline = () => {
+      void refreshProjects({ showLoader: false, attemptSync: true });
+    };
+
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onOnline);
 
     return () => {
       active = false;
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
     };
-  }, [user, setProjects]);
+  }, [user, refreshProjects]);
+
+  // Lazily render and cache first-frame thumbnails in IndexedDB for projects with scenes
+  useEffect(() => {
+    let cancelled = false;
+
+    const missing = projects.filter(
+      (p) => !thumbnails[p.id] && !generatingThumbsRef.current.has(p.id)
+    );
+    if (missing.length === 0) return;
+
+    const generateQueue = async () => {
+      for (const proj of missing.slice(0, 12)) {
+        if (cancelled) break;
+        const sceneDoc = extractSceneDoc(proj);
+        if (!sceneDoc) continue;
+        generatingThumbsRef.current.add(proj.id);
+
+        try {
+          const dataUrl = await renderSceneThumbnailDataUrl(sceneDoc, 220);
+          if (dataUrl && !cancelled) {
+            await saveProjectThumbnail(proj.id, dataUrl);
+            setThumbnails((prev) => ({ ...prev, [proj.id]: dataUrl }));
+          }
+        } catch {
+          // Ignore thumbnail error
+        }
+      }
+    };
+
+    void generateQueue();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [projects, thumbnails]);
+
+  const filteredProjects = useMemo(() => {
+    return projects
+      .filter((p) => {
+        if (aspectFilter !== 'all' && p.aspect !== aspectFilter) return false;
+        if (statusFilter !== 'all' && p.status !== statusFilter) return false;
+        if (
+          debouncedQuery &&
+          !p.title.toLowerCase().includes(debouncedQuery) &&
+          !(p.model || '').toLowerCase().includes(debouncedQuery)
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const ta = new Date(a.created_at).getTime();
+        const tb = new Date(b.created_at).getTime();
+        return sortOrder === 'newest' ? tb - ta : ta - tb;
+      });
+  }, [projects, debouncedQuery, aspectFilter, statusFilter, sortOrder]);
+
+  const visibleProjects = useMemo(
+    () => filteredProjects.slice(0, visibleLimit),
+    [filteredProjects, visibleLimit]
+  );
+
+  // Virtualized incremental reveal on scroll for large project lists
+  useEffect(() => {
+    const el = loadMoreSentinelRef.current;
+    if (!el || visibleLimit >= filteredProjects.length) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisibleLimit((prev) => Math.min(filteredProjects.length, prev + VIRTUAL_BATCH_SIZE));
+        }
+      },
+      { rootMargin: '160px' }
+    );
+
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [visibleLimit, filteredProjects.length]);
+
+  const unsyncedCount = useMemo(
+    () => projects.filter((p) => p.unsynced).length,
+    [projects]
+  );
 
   const displayName = profile?.name || user?.email?.split('@')[0] || 'Creator';
   const initials = displayName.slice(0, 2).toUpperCase();
@@ -114,6 +319,86 @@ export function ProfileView() {
     }
   };
 
+  const handleManualSync = async () => {
+    if (!user) return;
+    setSyncingNow(true);
+    await refreshProjects({ showLoader: false, attemptSync: true });
+    setSyncingNow(false);
+  };
+
+  const handleRenameSubmit = async (project: ProjectRecord) => {
+    const trimmed = renameDraft.trim();
+    if (!trimmed || trimmed === project.title) {
+      setRenamingId(null);
+      return;
+    }
+
+    setSavingRenameId(project.id);
+    try {
+      const res = await renameUserProject(project, trimmed);
+      setProjects(projects.map((p) => (p.id === project.id ? res.record : p)));
+      setRenamingId(null);
+
+      if (!res.synced && res.error) {
+        setLastSaveError({
+          code: res.error.code,
+          message: res.error.message,
+          timestamp: new Date().toISOString(),
+        });
+        addToast({
+          type: 'error',
+          title: 'Renamed locally — sync failed',
+          message: res.error.formatted,
+        });
+      } else {
+        addToast({ type: 'success', title: 'Project renamed' });
+      }
+    } catch (err) {
+      addToast({
+        type: 'error',
+        title: 'Rename failed',
+        message: err instanceof Error ? err.message : 'Could not rename project.',
+      });
+    } finally {
+      setSavingRenameId(null);
+    }
+  };
+
+  const handleDuplicateProject = async (project: ProjectRecord) => {
+    setDuplicatingId(project.id);
+    try {
+      const res = await duplicateUserProject(project);
+      if (thumbnails[project.id]) {
+        await saveProjectThumbnail(res.record.id, thumbnails[project.id]);
+        setThumbnails((prev) => ({ ...prev, [res.record.id]: thumbnails[project.id] }));
+      }
+      setProjects([res.record, ...projects]);
+
+      if (!res.synced && res.error) {
+        setLastSaveError({
+          code: res.error.code,
+          message: res.error.message,
+          timestamp: new Date().toISOString(),
+        });
+        addToast({
+          type: 'warning',
+          title: 'Duplicated locally (unsynced)',
+          message: res.error.formatted,
+        });
+      } else {
+        addToast({ type: 'success', title: 'Project duplicated' });
+      }
+    } catch (err) {
+      addToast({
+        type: 'error',
+        title: 'Duplicate failed',
+        message: err instanceof Error ? err.message : 'Could not duplicate project.',
+      });
+    } finally {
+      setDuplicatingId(null);
+    }
+  };
+
   const handleDeleteProject = async (projectId: string) => {
     if (!user) return;
     setDeletingId(projectId);
@@ -123,6 +408,7 @@ export function ProfileView() {
       setConfirmDeleteId(null);
       addToast({ type: 'success', title: 'Project deleted' });
     } catch (err) {
+      console.error('[JEXRA Delete Project Error]', err);
       addToast({
         type: 'error',
         title: 'Delete failed',
@@ -138,27 +424,35 @@ export function ProfileView() {
     router.push('/new');
   };
 
-  const filteredProjects = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return projects
-      .filter((p) => {
-        if (aspectFilter !== 'all' && p.aspect !== aspectFilter) return false;
-        if (statusFilter !== 'all' && p.status !== statusFilter) return false;
-        if (
-          q &&
-          !p.title.toLowerCase().includes(q) &&
-          !(p.model || '').toLowerCase().includes(q)
-        ) {
-          return false;
-        }
-        return true;
-      })
-      .sort((a, b) => {
-        const ta = new Date(a.created_at).getTime();
-        const tb = new Date(b.created_at).getTime();
-        return sortOrder === 'newest' ? tb - ta : ta - tb;
+  const handleExportAgain = (project: ProjectRecord) => {
+    const sceneDoc = extractSceneDoc(project);
+    if (!sceneDoc) {
+      addToast({
+        type: 'info',
+        title: 'Generate scenes first',
+        message: 'Opening project so you can generate a preview before exporting.',
       });
-  }, [projects, searchQuery, aspectFilter, statusFilter, sortOrder]);
+      handleOpenProject(project);
+      return;
+    }
+    setExportTarget({ projectId: project.id, sceneDoc });
+  };
+
+  const handleDownloadSavedExport = async (exportId: string) => {
+    const stored = await loadExportedVideoBlob(exportId);
+    if (!stored?.blob) {
+      addToast({ type: 'error', title: 'Saved export not found in IndexedDB' });
+      return;
+    }
+    const url = URL.createObjectURL(stored.blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = stored.filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
   return (
     <div className="space-y-6">
@@ -221,10 +515,21 @@ export function ProfileView() {
                 {user?.email}
               </p>
 
-              <div className="mt-2 flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300 font-mono tabular-nums">
-                <span>{projects.length} {projects.length === 1 ? 'project' : 'projects'}</span>
+              <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300 font-mono tabular-nums">
+                <span>
+                  {projects.length} {projects.length === 1 ? 'project' : 'projects'}
+                </span>
                 <span aria-hidden="true">·</span>
                 <span className="font-sans">BYOK Studio</span>
+                {unsyncedCount > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="inline-flex items-center gap-1 font-sans text-amber-500">
+                      <CloudOff className="w-3.5 h-3.5" />
+                      {unsyncedCount} unsynced
+                    </span>
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -241,19 +546,33 @@ export function ProfileView() {
 
       {/* Project History Section */}
       <section className="space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-base sm:text-lg font-display font-semibold text-zinc-900 dark:text-zinc-50">
             Project History
           </h2>
 
-          <button
-            type="button"
-            onClick={() => setSortOrder((prev) => (prev === 'newest' ? 'oldest' : 'newest'))}
-            className="min-h-[44px] px-3.5 rounded-xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] text-xs font-medium text-zinc-700 dark:text-zinc-300 inline-flex items-center gap-2 self-start sm:self-auto"
-          >
-            <ArrowUpDown className="w-3.5 h-3.5 text-[#60A5FA]" />
-            <span>{sortOrder === 'newest' ? 'Newest first' : 'Oldest first'}</span>
-          </button>
+          <div className="flex items-center gap-2">
+            {unsyncedCount > 0 && (
+              <button
+                type="button"
+                onClick={handleManualSync}
+                disabled={syncingNow}
+                className="min-h-[44px] px-3.5 rounded-xl bg-amber-500/15 border border-amber-500/30 text-xs font-semibold text-amber-600 dark:text-amber-300 inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingNow ? 'animate-spin' : ''}`} />
+                <span>Sync ({unsyncedCount})</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setSortOrder((prev) => (prev === 'newest' ? 'oldest' : 'newest'))}
+              className="min-h-[44px] px-3.5 rounded-xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] text-xs font-medium text-zinc-700 dark:text-zinc-300 inline-flex items-center gap-2"
+            >
+              <ArrowUpDown className="w-3.5 h-3.5 text-[#60A5FA]" />
+              <span>{sortOrder === 'newest' ? 'Newest first' : 'Oldest first'}</span>
+            </button>
+          </div>
         </div>
 
         {/* Search & Filter Controls */}
@@ -263,8 +582,8 @@ export function ProfileView() {
             <input
               type="search"
               placeholder="Search projects by title or model..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
               className="w-full min-h-[44px] rounded-xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.08] pl-10 pr-3.5 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-600 focus:outline-none focus:ring-2 focus:ring-[#F5C451]/60"
             />
           </div>
@@ -316,19 +635,41 @@ export function ProfileView() {
           </div>
         </div>
 
+        {/* Remote Error Banner (if local cached projects still exist) */}
+        {fetchError && projects.length > 0 && (
+          <div
+            role="alert"
+            className="rounded-2xl bg-rose-500/10 border border-rose-500/20 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-600 dark:text-rose-400"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span className="truncate">
+                Supabase sync error ({fetchError}). Showing cached local projects.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void refreshProjects({ showLoader: true, attemptSync: true })}
+              className="min-h-[44px] px-3.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 font-semibold shrink-0"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
         {/* Project List / States */}
-        {(!initialLoaded || projectsLoading) ? (
+        {!initialLoaded || projectsLoading ? (
           <ProjectListSkeleton />
-        ) : fetchError ? (
+        ) : fetchError && projects.length === 0 ? (
           <div className="rounded-[20px] bg-white dark:bg-[#13141a] border border-rose-500/20 p-6 text-center space-y-3">
             <AlertCircle className="w-6 h-6 text-rose-500 mx-auto" />
             <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
               Could not load projects
             </p>
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">{fetchError}</p>
+            <p className="text-xs font-mono text-zinc-500 dark:text-zinc-400">{fetchError}</p>
             <button
               type="button"
-              onClick={loadProjects}
+              onClick={() => void refreshProjects({ showLoader: true, attemptSync: true })}
               className="min-h-[44px] px-4 py-2 rounded-xl bg-zinc-100 dark:bg-white/[0.08] text-xs font-semibold text-zinc-900 dark:text-zinc-100"
             >
               Retry
@@ -361,7 +702,8 @@ export function ProfileView() {
               <button
                 type="button"
                 onClick={() => {
-                  setSearchQuery('');
+                  setSearchInput('');
+                  setDebouncedQuery('');
                   setAspectFilter('all');
                   setStatusFilter('all');
                 }}
@@ -373,81 +715,244 @@ export function ProfileView() {
           </div>
         ) : (
           <div className="space-y-2.5">
-            {filteredProjects.map((project) => {
+            {visibleProjects.map((project) => {
               const formattedDate = new Date(project.created_at).toLocaleDateString(undefined, {
                 month: 'short',
                 day: 'numeric',
                 year: 'numeric',
               });
               const isConfirming = confirmDeleteId === project.id;
+              const isRenaming = renamingId === project.id;
+              const thumbUrl = thumbnails[project.id];
+              const savedExportId = exportCounts[project.id];
 
               return (
-                <div
+                <article
                   key={project.id}
-                  className="rounded-2xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.07] p-4 flex items-center justify-between gap-3 hover:border-zinc-300 dark:hover:border-white/[0.14] transition-colors"
+                  className="rounded-2xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.07] p-3.5 sm:p-4 space-y-3 hover:border-zinc-300 dark:hover:border-white/[0.14] transition-colors"
                 >
-                  <button
-                    type="button"
-                    onClick={() => handleOpenProject(project)}
-                    className="flex items-center gap-3.5 min-w-0 flex-1 text-left"
-                  >
-                    <div className="w-11 h-11 rounded-xl bg-zinc-100 dark:bg-white/[0.06] flex items-center justify-center shrink-0">
-                      <Film className="w-5 h-5 text-[#F5C451]" />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <h3 className="text-sm sm:text-base font-semibold text-zinc-900 dark:text-zinc-100 truncate">
-                        {project.title}
-                      </h3>
-                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
-                        <span>{project.aspect}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{project.duration}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-sans">{formattedDate}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="inline-flex items-center gap-1 font-sans capitalize text-zinc-700 dark:text-zinc-300">
-                          <Clock className="w-3 h-3 text-[#60A5FA]" />
-                          {project.status}
-                        </span>
-                      </div>
-                    </div>
-                  </button>
-
-                  {isConfirming ? (
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        disabled={deletingId === project.id}
-                        onClick={() => handleDeleteProject(project.id)}
-                        className="min-h-[44px] px-3 rounded-xl bg-rose-500 text-white text-xs font-semibold hover:bg-rose-600 transition-colors"
-                      >
-                        {deletingId === project.id ? 'Deleting...' : 'Confirm'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(null)}
-                        aria-label="Cancel delete"
-                        className="min-h-[44px] min-w-[44px] rounded-xl bg-zinc-100 dark:bg-white/[0.06] text-zinc-500 dark:text-zinc-300 flex items-center justify-center"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </div>
-                  ) : (
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    {/* Thumbnail / Open Trigger */}
                     <button
                       type="button"
-                      onClick={() => setConfirmDeleteId(project.id)}
-                      aria-label={`Delete ${project.title}`}
-                      className="min-h-[44px] min-w-[44px] rounded-xl text-zinc-400 hover:text-rose-500 hover:bg-rose-500/10 flex items-center justify-center shrink-0 transition-colors"
+                      onClick={() => handleOpenProject(project)}
+                      aria-label={`Open ${project.title}`}
+                      className="w-16 h-16 rounded-xl bg-zinc-100 dark:bg-[#09090b] border border-zinc-200/80 dark:border-white/[0.08] overflow-hidden flex items-center justify-center shrink-0"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      {thumbUrl ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={thumbUrl}
+                          alt={project.title}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <Film className="w-5 h-5 text-[#F5C451]" />
+                      )}
                     </button>
-                  )}
-                </div>
+
+                    {/* Title + Metadata */}
+                    <div className="min-w-0 flex-1">
+                      {isRenaming ? (
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={renameDraft}
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') void handleRenameSubmit(project);
+                              if (e.key === 'Escape') setRenamingId(null);
+                            }}
+                            aria-label="New project title"
+                            autoFocus
+                            className="flex-1 min-w-0 min-h-[44px] rounded-xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.12] px-3 text-sm font-medium text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-[#F5C451]/60"
+                          />
+                          <button
+                            type="button"
+                            disabled={savingRenameId === project.id}
+                            onClick={() => void handleRenameSubmit(project)}
+                            aria-label="Save title"
+                            className="min-h-[44px] min-w-[44px] rounded-xl jexra-gradient text-zinc-950 flex items-center justify-center shrink-0"
+                          >
+                            {savingRenameId === project.id ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <Check className="w-4 h-4" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRenamingId(null)}
+                            aria-label="Cancel rename"
+                            className="min-h-[44px] min-w-[44px] rounded-xl bg-zinc-100 dark:bg-white/[0.06] text-zinc-500 flex items-center justify-center shrink-0"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenProject(project)}
+                          className="w-full text-left min-w-0"
+                        >
+                          <h3 className="text-sm sm:text-base font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                            {project.title}
+                          </h3>
+                          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
+                            <span className="text-zinc-700 dark:text-zinc-300 font-semibold">
+                              {project.aspect}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>{project.duration}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-sans">{formattedDate}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="inline-flex items-center gap-1 font-sans capitalize text-zinc-700 dark:text-zinc-300">
+                              <Clock className="w-3 h-3 text-[#60A5FA]" />
+                              {project.status}
+                            </span>
+                            {project.unsynced && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span
+                                  title={project.syncError || 'Pending Supabase sync'}
+                                  className="inline-flex items-center gap-1 font-sans font-medium text-amber-500"
+                                >
+                                  <CloudOff className="w-3 h-3" />
+                                  unsynced
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Card Actions Row */}
+                  <div className="pt-2 border-t border-zinc-100 dark:border-white/[0.05] flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenProject(project)}
+                        className="min-h-[44px] px-3 rounded-xl bg-zinc-100 dark:bg-white/[0.06] hover:bg-zinc-200 dark:hover:bg-white/[0.11] text-xs font-medium text-zinc-900 dark:text-zinc-100 inline-flex items-center gap-1.5"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5 text-[#F5C451]" />
+                        <span>Open</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleExportAgain(project)}
+                        className="min-h-[44px] px-3 rounded-xl bg-zinc-100 dark:bg-white/[0.06] hover:bg-zinc-200 dark:hover:bg-white/[0.11] text-xs font-medium text-zinc-900 dark:text-zinc-100 inline-flex items-center gap-1.5"
+                      >
+                        <Film className="w-3.5 h-3.5 text-[#60A5FA]" />
+                        <span>Export again</span>
+                      </button>
+
+                      {savedExportId && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDownloadSavedExport(savedExportId)}
+                          aria-label={`Download saved export for ${project.title}`}
+                          className="min-h-[44px] px-3 rounded-xl bg-zinc-100 dark:bg-white/[0.06] hover:bg-zinc-200 dark:hover:bg-white/[0.11] text-xs font-medium text-zinc-800 dark:text-zinc-200 inline-flex items-center gap-1.5"
+                        >
+                          <Download className="w-3.5 h-3.5 text-emerald-500" />
+                          <span>Saved MP4</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRenameDraft(project.title);
+                          setRenamingId(project.id);
+                        }}
+                        aria-label={`Rename ${project.title}`}
+                        className="min-h-[44px] min-w-[44px] rounded-xl text-zinc-500 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-white/[0.06] flex items-center justify-center transition-colors"
+                      >
+                        <Pencil className="w-4 h-4" />
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={duplicatingId === project.id}
+                        onClick={() => void handleDuplicateProject(project)}
+                        aria-label={`Duplicate ${project.title}`}
+                        className="min-h-[44px] min-w-[44px] rounded-xl text-zinc-500 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-white/[0.06] flex items-center justify-center transition-colors disabled:opacity-50"
+                      >
+                        {duplicatingId === project.id ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Copy className="w-4 h-4" />
+                        )}
+                      </button>
+
+                      {isConfirming ? (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={deletingId === project.id}
+                            onClick={() => void handleDeleteProject(project.id)}
+                            className="min-h-[44px] px-3 rounded-xl bg-rose-500 text-white text-xs font-semibold hover:bg-rose-600 transition-colors"
+                          >
+                            {deletingId === project.id ? 'Deleting...' : 'Confirm'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            aria-label="Cancel delete"
+                            className="min-h-[44px] min-w-[44px] rounded-xl bg-zinc-100 dark:bg-white/[0.06] text-zinc-500 dark:text-zinc-300 flex items-center justify-center"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(project.id)}
+                          aria-label={`Delete ${project.title}`}
+                          className="min-h-[44px] min-w-[44px] rounded-xl text-zinc-400 hover:text-rose-500 hover:bg-rose-500/10 flex items-center justify-center transition-colors"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </article>
               );
             })}
+
+            {visibleLimit < filteredProjects.length && (
+              <div ref={loadMoreSentinelRef} className="pt-2 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setVisibleLimit((prev) =>
+                      Math.min(filteredProjects.length, prev + VIRTUAL_BATCH_SIZE)
+                    )
+                  }
+                  className="min-h-[44px] px-4 rounded-xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] text-xs font-medium text-zinc-600 dark:text-zinc-300"
+                >
+                  Load more ({filteredProjects.length - visibleLimit} remaining)
+                </button>
+              </div>
+            )}
           </div>
         )}
       </section>
+
+      {exportTarget && (
+        <ExportModal
+          open={Boolean(exportTarget)}
+          projectId={exportTarget.projectId}
+          sceneDoc={exportTarget.sceneDoc}
+          onClose={() => setExportTarget(null)}
+          onExportSaved={() => void refreshLocalMetadata()}
+        />
+      )}
     </div>
   );
 }

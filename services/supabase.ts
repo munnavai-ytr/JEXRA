@@ -153,9 +153,89 @@ export async function updateUserProfile(
   return data as Profile;
 }
 
-export async function fetchUserProjects(userId: string): Promise<ProjectRecord[]> {
+export interface SupabaseErrorDetails {
+  code: string;
+  message: string;
+  formatted: string;
+}
+
+export class SupabaseRequestError extends Error {
+  code: string;
+  details?: string;
+  hint?: string;
+
+  constructor(message: string, code = 'SUPABASE_ERR', details?: string, hint?: string) {
+    super(message);
+    this.name = 'SupabaseRequestError';
+    this.code = code;
+    this.details = details;
+    this.hint = hint;
+  }
+}
+
+export function extractSupabaseError(err: unknown): SupabaseErrorDetails {
+  if (err && typeof err === 'object') {
+    const rec = err as { code?: unknown; message?: unknown; details?: unknown; hint?: unknown };
+    const code = typeof rec.code === 'string' && rec.code ? rec.code : 'ERR';
+    const message =
+      typeof rec.message === 'string' && rec.message
+        ? rec.message
+        : err instanceof Error
+          ? err.message
+          : 'Unknown Supabase error';
+    return {
+      code,
+      message,
+      formatted: `${code}: ${message}`,
+    };
+  }
+  const fallback = typeof err === 'string' ? err : 'Unknown Supabase error';
+  return { code: 'ERR', message: fallback, formatted: `ERR: ${fallback}` };
+}
+
+function throwLoggedSupabaseError(context: string, err: unknown): never {
+  console.error(`[JEXRA Supabase] ${context}`, err);
+  const info = extractSupabaseError(err);
+  const rec = (err && typeof err === 'object' ? err : {}) as {
+    details?: string;
+    hint?: string;
+  };
+  throw new SupabaseRequestError(info.message, info.code, rec.details, rec.hint);
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isRemoteProjectId(id?: string): id is string {
+  return Boolean(id && UUID_REGEX.test(id));
+}
+
+async function resolveAuthenticatedUserId(supabase: SupabaseClient): Promise<string> {
+  const { data, error } = await supabase.auth.getUser();
+  if (error) {
+    throwLoggedSupabaseError('auth.getUser', error);
+  }
+  const userId = data.user?.id;
+  if (!userId) {
+    throw new SupabaseRequestError(
+      'No active authenticated user session found.',
+      'AUTH_SESSION_MISSING'
+    );
+  }
+  return userId;
+}
+
+export async function fetchUserProjects(fallbackUserId?: string): Promise<ProjectRecord[]> {
   const supabase = getSupabaseClient();
-  if (!supabase) throw new Error('Supabase is not configured.');
+  if (!supabase) {
+    throw new SupabaseRequestError('Supabase is not configured.', 'SUPABASE_NOT_CONFIGURED');
+  }
+
+  let userId = fallbackUserId;
+  try {
+    userId = await resolveAuthenticatedUserId(supabase);
+  } catch (err) {
+    if (!userId) throw err;
+  }
 
   const { data, error } = await supabase
     .from('projects')
@@ -163,66 +243,425 @@ export async function fetchUserProjects(userId: string): Promise<ProjectRecord[]
     .eq('user_id', userId)
     .order('created_at', { ascending: false });
 
-  if (error) throw new Error(error.message);
+  if (error) {
+    throwLoggedSupabaseError('fetchUserProjects', error);
+  }
   return (data ?? []) as ProjectRecord[];
 }
 
+export type ProjectWritePayload = {
+  id?: string;
+  title: string;
+  mode: ProjectRecord['mode'];
+  aspect: ProjectRecord['aspect'];
+  duration: string;
+  model: string | null;
+  scene: ProjectRecord['scene'];
+  status: ProjectRecord['status'];
+};
+
 export async function saveProjectDraft(
-  userId: string,
-  payload: Omit<ProjectRecord, 'id' | 'user_id' | 'created_at'> & { id?: string }
+  _legacyUserId: string,
+  payload: ProjectWritePayload
 ): Promise<ProjectRecord> {
   const supabase = getSupabaseClient();
-  if (!supabase) throw new Error('Supabase is not configured.');
+  if (!supabase) {
+    throw new SupabaseRequestError('Supabase is not configured.', 'SUPABASE_NOT_CONFIGURED');
+  }
 
-  if (payload.id) {
+  // Always obtain user_id directly from supabase.auth.getUser()
+  const authUserId = await resolveAuthenticatedUserId(supabase);
+
+  // Strict column whitelist matching projects table:
+  // (id, user_id, title, mode, aspect, duration, model, scene, status, created_at)
+  const dbColumns = {
+    user_id: authUserId,
+    title: payload.title,
+    mode: payload.mode,
+    aspect: payload.aspect,
+    duration: payload.duration,
+    model: payload.model,
+    scene: payload.scene,
+    status: payload.status,
+  };
+
+  if (isRemoteProjectId(payload.id)) {
     const { data, error } = await supabase
       .from('projects')
-      .update({
-        title: payload.title,
-        mode: payload.mode,
-        aspect: payload.aspect,
-        duration: payload.duration,
-        model: payload.model,
-        scene: payload.scene,
-        status: payload.status,
-      })
-      .eq('id', payload.id)
-      .eq('user_id', userId)
+      .upsert({ id: payload.id, ...dbColumns }, { onConflict: 'id' })
       .select('id, user_id, title, mode, aspect, duration, model, scene, status, created_at')
       .single();
 
-    if (error) throw new Error(error.message);
+    if (error) {
+      throwLoggedSupabaseError('saveProjectDraft.upsert', error);
+    }
     return data as ProjectRecord;
   }
 
   const { data, error } = await supabase
     .from('projects')
-    .insert({
-      user_id: userId,
-      title: payload.title,
-      mode: payload.mode,
-      aspect: payload.aspect,
-      duration: payload.duration,
-      model: payload.model,
-      scene: payload.scene,
-      status: payload.status,
-    })
+    .insert(dbColumns)
     .select('id, user_id, title, mode, aspect, duration, model, scene, status, created_at')
     .single();
 
-  if (error) throw new Error(error.message);
+  if (error) {
+    throwLoggedSupabaseError('saveProjectDraft.insert', error);
+  }
   return data as ProjectRecord;
 }
 
-export async function deleteUserProject(userId: string, projectId: string): Promise<void> {
+export async function saveProjectWithLocalMirror(
+  fallbackUserId: string,
+  payload: ProjectWritePayload
+): Promise<{
+  record: ProjectRecord;
+  synced: boolean;
+  error?: SupabaseErrorDetails;
+}> {
+  const {
+    saveLocalProject,
+    deleteLocalProject,
+    migrateExportsProjectId,
+  } = await import('@/lib/cryptoVault');
+
   const supabase = getSupabaseClient();
-  if (!supabase) throw new Error('Supabase is not configured.');
+  let effectiveUserId = fallbackUserId;
+  if (supabase) {
+    try {
+      const { data } = await supabase.auth.getUser();
+      if (data.user?.id) effectiveUserId = data.user.id;
+    } catch {
+      // Keep fallbackUserId for local mirror
+    }
+  }
+
+  const localId = payload.id || `local_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const nowIso = new Date().toISOString();
+
+  const localSnapshot = {
+    id: localId,
+    user_id: effectiveUserId,
+    title: payload.title,
+    mode: payload.mode,
+    aspect: payload.aspect,
+    duration: payload.duration,
+    model: payload.model,
+    scene: payload.scene,
+    status: payload.status,
+    created_at: nowIso,
+    synced: false,
+    updatedAt: nowIso,
+  };
+
+  await saveLocalProject(localSnapshot);
+
+  try {
+    const saved = await saveProjectDraft(effectiveUserId, payload);
+    if (localId !== saved.id) {
+      await deleteLocalProject(localId);
+      await migrateExportsProjectId(localId, saved.id);
+    }
+    await saveLocalProject({
+      ...saved,
+      synced: true,
+      updatedAt: new Date().toISOString(),
+    });
+    return {
+      record: { ...saved, unsynced: false },
+      synced: true,
+    };
+  } catch (err) {
+    const info = extractSupabaseError(err);
+    await saveLocalProject({
+      ...localSnapshot,
+      synced: false,
+      syncError: info.formatted,
+      updatedAt: new Date().toISOString(),
+    });
+    return {
+      record: {
+        id: localSnapshot.id,
+        user_id: localSnapshot.user_id,
+        title: localSnapshot.title,
+        mode: localSnapshot.mode,
+        aspect: localSnapshot.aspect,
+        duration: localSnapshot.duration,
+        model: localSnapshot.model,
+        scene: localSnapshot.scene,
+        status: localSnapshot.status,
+        created_at: localSnapshot.created_at,
+        unsynced: true,
+        syncError: info.formatted,
+      },
+      synced: false,
+      error: info,
+    };
+  }
+}
+
+export async function syncUnsyncedProjects(userId: string): Promise<{
+  syncedCount: number;
+  failedCount: number;
+  lastError: SupabaseErrorDetails | null;
+}> {
+  const {
+    loadLocalProjects,
+    saveLocalProject,
+    deleteLocalProject,
+    migrateExportsProjectId,
+  } = await import('@/lib/cryptoVault');
+
+  const localRows = await loadLocalProjects(userId);
+  const pending = localRows.filter((row) => !row.synced);
+
+  let syncedCount = 0;
+  let failedCount = 0;
+  let lastError: SupabaseErrorDetails | null = null;
+
+  for (const row of pending) {
+    try {
+      const saved = await saveProjectDraft(userId, {
+        id: isRemoteProjectId(row.id) ? row.id : undefined,
+        title: row.title,
+        mode: row.mode,
+        aspect: row.aspect,
+        duration: row.duration,
+        model: row.model,
+        scene: row.scene,
+        status: row.status,
+      });
+
+      if (row.id !== saved.id) {
+        await deleteLocalProject(row.id);
+        await migrateExportsProjectId(row.id, saved.id);
+      }
+
+      await saveLocalProject({
+        ...saved,
+        synced: true,
+        updatedAt: new Date().toISOString(),
+      });
+      syncedCount += 1;
+    } catch (err) {
+      failedCount += 1;
+      lastError = extractSupabaseError(err);
+      await saveLocalProject({
+        ...row,
+        synced: false,
+        syncError: lastError.formatted,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  }
+
+  return { syncedCount, failedCount, lastError };
+}
+
+export async function fetchAndMergeUserProjects(userId: string): Promise<{
+  projects: ProjectRecord[];
+  remoteError: SupabaseErrorDetails | null;
+}> {
+  const { loadLocalProjects, saveLocalProject } = await import('@/lib/cryptoVault');
+  const localRows = await loadLocalProjects(userId);
+  const localMap = new Map(localRows.map((r) => [r.id, r]));
+
+  try {
+    const remoteRows = await fetchUserProjects(userId);
+    const mergedMap = new Map<string, ProjectRecord>();
+
+    for (const remote of remoteRows) {
+      const localMatch = localMap.get(remote.id);
+      if (localMatch && !localMatch.synced) {
+        mergedMap.set(remote.id, {
+          ...localMatch,
+          unsynced: true,
+          syncError: localMatch.syncError,
+        });
+      } else {
+        mergedMap.set(remote.id, { ...remote, unsynced: false });
+        await saveLocalProject({
+          ...remote,
+          synced: true,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    }
+
+    for (const localRow of localRows) {
+      if (!mergedMap.has(localRow.id)) {
+        if (!localRow.synced) {
+          mergedMap.set(localRow.id, {
+            ...localRow,
+            unsynced: true,
+            syncError: localRow.syncError,
+          });
+        }
+      }
+    }
+
+    const sorted = Array.from(mergedMap.values()).sort(
+      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+    );
+    return { projects: sorted, remoteError: null };
+  } catch (err) {
+    const remoteError = extractSupabaseError(err);
+    const fallback = localRows
+      .map((r) => ({ ...r, unsynced: !r.synced, syncError: r.syncError }))
+      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+    return { projects: fallback, remoteError };
+  }
+}
+
+export async function renameUserProject(
+  project: ProjectRecord,
+  newTitle: string
+): Promise<{ record: ProjectRecord; synced: boolean; error?: SupabaseErrorDetails }> {
+  const trimmed = newTitle.trim();
+  if (!trimmed) {
+    throw new SupabaseRequestError('Title cannot be empty.', 'VALIDATION_ERROR');
+  }
+  return saveProjectWithLocalMirror(project.user_id, {
+    id: project.id,
+    title: trimmed,
+    mode: project.mode,
+    aspect: project.aspect,
+    duration: project.duration,
+    model: project.model,
+    scene: project.scene,
+    status: project.status,
+  });
+}
+
+export async function duplicateUserProject(
+  project: ProjectRecord
+): Promise<{ record: ProjectRecord; synced: boolean; error?: SupabaseErrorDetails }> {
+  return saveProjectWithLocalMirror(project.user_id, {
+    title: `${project.title} (Copy)`,
+    mode: project.mode,
+    aspect: project.aspect,
+    duration: project.duration,
+    model: project.model,
+    scene: project.scene,
+    status: project.status,
+  });
+}
+
+export async function deleteUserProject(userId: string, projectId: string): Promise<void> {
+  const { deleteLocalProject, deleteProjectThumbnail } = await import('@/lib/cryptoVault');
+
+  await deleteLocalProject(projectId);
+  await deleteProjectThumbnail(projectId);
+
+  if (!isRemoteProjectId(projectId)) {
+    return;
+  }
+
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    throw new SupabaseRequestError('Supabase is not configured.', 'SUPABASE_NOT_CONFIGURED');
+  }
+
+  const authUserId = await resolveAuthenticatedUserId(supabase).catch(() => userId);
 
   const { error } = await supabase
     .from('projects')
     .delete()
     .eq('id', projectId)
+    .eq('user_id', authUserId);
+
+  if (error) {
+    throwLoggedSupabaseError('deleteUserProject', error);
+  }
+}
+
+export async function testSupabaseProjectRoundTrip(): Promise<{
+  ok: boolean;
+  userId: string | null;
+  sessionStatus: string;
+  insertedId?: string;
+  code?: string;
+  message: string;
+}> {
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    return {
+      ok: false,
+      userId: null,
+      sessionStatus: 'Supabase not configured',
+      code: 'SUPABASE_NOT_CONFIGURED',
+      message: 'Supabase URL or anon key is missing.',
+    };
+  }
+
+  const { data: sessionData } = await supabase.auth.getSession();
+  const sessionStatus = sessionData.session ? 'Active session' : 'No active session';
+
+  const { data: userData, error: userError } = await supabase.auth.getUser();
+  if (userError || !userData.user?.id) {
+    const info = userError ? extractSupabaseError(userError) : { code: 'AUTH_NO_USER', message: 'No user returned by auth.getUser()' };
+    return {
+      ok: false,
+      userId: null,
+      sessionStatus,
+      code: info.code,
+      message: info.message,
+    };
+  }
+
+  const userId = userData.user.id;
+  const dummyPayload = {
+    user_id: userId,
+    title: `__jexra_test_${Date.now()}`,
+    mode: 'idea',
+    aspect: '9:16',
+    duration: '15s',
+    model: null,
+    scene: { prompt: 'Debug insert/delete connectivity test' },
+    status: 'draft',
+  };
+
+  const { data: inserted, error: insertError } = await supabase
+    .from('projects')
+    .insert(dummyPayload)
+    .select('id')
+    .single();
+
+  if (insertError || !inserted?.id) {
+    console.error('[JEXRA Debug Test Insert Error]', insertError);
+    const info = extractSupabaseError(insertError);
+    return {
+      ok: false,
+      userId,
+      sessionStatus,
+      code: info.code,
+      message: `Insert failed (${info.code}): ${info.message}`,
+    };
+  }
+
+  const { error: deleteError } = await supabase
+    .from('projects')
+    .delete()
+    .eq('id', inserted.id)
     .eq('user_id', userId);
 
-  if (error) throw new Error(error.message);
+  if (deleteError) {
+    console.error('[JEXRA Debug Test Delete Error]', deleteError);
+    const info = extractSupabaseError(deleteError);
+    return {
+      ok: false,
+      userId,
+      sessionStatus,
+      insertedId: inserted.id,
+      code: info.code,
+      message: `Insert succeeded (${inserted.id}) but cleanup delete failed (${info.code}): ${info.message}`,
+    };
+  }
+
+  return {
+    ok: true,
+    userId,
+    sessionStatus,
+    insertedId: inserted.id,
+    message: `Insert and delete succeeded for row ${inserted.id}.`,
+  };
 }

@@ -5,10 +5,13 @@ import {
   SceneItem,
   SceneLayer,
 } from '@/lib/sceneSchema';
-import { loadUploadedImageBlob } from '@/lib/cryptoVault';
+
+export type AnyCanvas = HTMLCanvasElement | OffscreenCanvas;
+export type AnyCanvasContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+export type AnyImageSource = HTMLImageElement | ImageBitmap;
 
 export interface RendererOptions {
-  images?: Map<string, HTMLImageElement>;
+  images?: Map<string, AnyImageSource>;
   cache?: RendererCache;
 }
 
@@ -29,10 +32,10 @@ interface WrappedLayout {
 }
 
 export interface RendererCache {
-  offscreenA: HTMLCanvasElement | null;
-  offscreenCtxA: CanvasRenderingContext2D | null;
-  offscreenB: HTMLCanvasElement | null;
-  offscreenCtxB: CanvasRenderingContext2D | null;
+  offscreenA: AnyCanvas | null;
+  offscreenCtxA: AnyCanvasContext | null;
+  offscreenB: AnyCanvas | null;
+  offscreenCtxB: AnyCanvasContext | null;
   gradients: Map<string, CanvasGradient>;
   particles: Map<string, ParticleSeed[]>;
   textLayouts: Map<string, WrappedLayout>;
@@ -156,10 +159,13 @@ export function collectSceneImageIds(doc: SceneDocument): string[] {
 
 export async function preloadSceneImages(
   doc: SceneDocument,
-  existing?: Map<string, HTMLImageElement>
-): Promise<Map<string, HTMLImageElement>> {
-  const map = existing ?? new Map<string, HTMLImageElement>();
+  existing?: Map<string, AnyImageSource>
+): Promise<Map<string, AnyImageSource>> {
+  const map = existing ?? new Map<string, AnyImageSource>();
   const ids = collectSceneImageIds(doc);
+  if (ids.length === 0) return map;
+
+  const { loadUploadedImageBlob } = await import('@/lib/cryptoVault');
 
   await Promise.all(
     ids.map(async (id) => {
@@ -187,6 +193,31 @@ export async function preloadSceneImages(
   return map;
 }
 
+export async function preloadSceneImageBitmaps(
+  doc: SceneDocument
+): Promise<Map<string, ImageBitmap>> {
+  const map = new Map<string, ImageBitmap>();
+  const ids = collectSceneImageIds(doc);
+  if (ids.length === 0 || typeof createImageBitmap === 'undefined') return map;
+
+  const { loadUploadedImageBlob } = await import('@/lib/cryptoVault');
+
+  await Promise.all(
+    ids.map(async (id) => {
+      const stored = await loadUploadedImageBlob(id);
+      if (!stored?.blob) return;
+      try {
+        const bmp = await createImageBitmap(stored.blob);
+        map.set(id, bmp);
+      } catch {
+        // Ignore invalid image decode
+      }
+    })
+  );
+
+  return map;
+}
+
 function segmentGraphemes(text: string, language: string): string[] {
   if (typeof Intl !== 'undefined' && 'Segmenter' in Intl) {
     const SegmenterCtor = (
@@ -208,7 +239,7 @@ function segmentGraphemes(text: string, language: string): string[] {
 }
 
 function wrapTextLines(
-  ctx: CanvasRenderingContext2D,
+  ctx: AnyCanvasContext,
   text: string,
   maxWidthPx: number,
   language: string
@@ -259,7 +290,7 @@ function wrapTextLines(
 }
 
 function computeFittedTextLayout(
-  ctx: CanvasRenderingContext2D,
+  ctx: AnyCanvasContext,
   cache: RendererCache,
   cacheKey: string,
   text: string,
@@ -298,7 +329,7 @@ function computeFittedTextLayout(
 }
 
 function getOrCreateGradient(
-  ctx: CanvasRenderingContext2D,
+  ctx: AnyCanvasContext,
   cache: RendererCache,
   colors: string[],
   angleDeg: number,
@@ -354,15 +385,15 @@ function getOrCreateParticles(cache: RendererCache, layerId: string): ParticleSe
 }
 
 function drawCoverImage(
-  ctx: CanvasRenderingContext2D,
-  img: HTMLImageElement,
+  ctx: AnyCanvasContext,
+  img: AnyImageSource,
   dx: number,
   dy: number,
   dw: number,
   dh: number
 ) {
-  const iw = img.naturalWidth || img.width || 1;
-  const ih = img.naturalHeight || img.height || 1;
+  const iw = ('naturalWidth' in img ? img.naturalWidth : img.width) || img.width || 1;
+  const ih = ('naturalHeight' in img ? img.naturalHeight : img.height) || img.height || 1;
   const scale = Math.max(dw / iw, dh / ih);
   const sw = dw / scale;
   const sh = dh / scale;
@@ -372,7 +403,7 @@ function drawCoverImage(
 }
 
 function drawRoundedRectPath(
-  ctx: CanvasRenderingContext2D,
+  ctx: AnyCanvasContext,
   x: number,
   y: number,
   w: number,
@@ -495,7 +526,7 @@ function getAnchorOffsets(
 }
 
 function renderSingleScene(
-  ctx: CanvasRenderingContext2D,
+  ctx: AnyCanvasContext,
   scene: SceneItem,
   localTime: number,
   width: number,
@@ -503,7 +534,7 @@ function renderSingleScene(
   language: string,
   fontFamily: string,
   palette: string[],
-  images: Map<string, HTMLImageElement> | undefined,
+  images: Map<string, AnyImageSource> | undefined,
   cache: RendererCache
 ) {
   // 1. Background
@@ -689,16 +720,35 @@ function renderSingleScene(
   }
 }
 
-function getOffscreenPair(cache: RendererCache, width: number, height: number) {
-  if (typeof document === 'undefined') return null;
+function createOffscreenSurface(width: number, height: number): {
+  canvas: AnyCanvas;
+  ctx: AnyCanvasContext | null;
+} | null {
+  if (typeof OffscreenCanvas !== 'undefined') {
+    const canvas = new OffscreenCanvas(width, height);
+    return { canvas, ctx: canvas.getContext('2d') };
+  }
+  if (typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    return { canvas, ctx: canvas.getContext('2d') };
+  }
+  return null;
+}
 
+function getOffscreenPair(cache: RendererCache, width: number, height: number) {
   if (!cache.offscreenA) {
-    cache.offscreenA = document.createElement('canvas');
-    cache.offscreenCtxA = cache.offscreenA.getContext('2d');
+    const surf = createOffscreenSurface(width, height);
+    if (!surf) return null;
+    cache.offscreenA = surf.canvas;
+    cache.offscreenCtxA = surf.ctx;
   }
   if (!cache.offscreenB) {
-    cache.offscreenB = document.createElement('canvas');
-    cache.offscreenCtxB = cache.offscreenB.getContext('2d');
+    const surf = createOffscreenSurface(width, height);
+    if (!surf) return null;
+    cache.offscreenB = surf.canvas;
+    cache.offscreenCtxB = surf.ctx;
   }
 
   if (cache.offscreenA.width !== width || cache.offscreenA.height !== height) {
@@ -722,10 +772,10 @@ function getOffscreenPair(cache: RendererCache, width: number, height: number) {
 /**
  * Pure deterministic frame renderer.
  * Same (ctx, sceneDoc, timeSec, width, height) always renders the exact same pixels.
- * Designed for both live preview and upcoming frame-by-frame MP4 export.
+ * Compatible with both HTMLCanvasElement and OffscreenCanvas in Web Workers.
  */
 export function renderFrame(
-  ctx: CanvasRenderingContext2D,
+  ctx: AnyCanvasContext,
   sceneDoc: SceneDocument,
   timeSec: number,
   width: number,
@@ -899,4 +949,53 @@ export function getSceneStartTimes(sceneDoc: SceneDocument): number[] {
     cursor += s.duration;
   }
   return starts;
+}
+
+export async function renderSceneThumbnailDataUrl(
+  sceneDoc: SceneDocument,
+  maxDim = 260
+): Promise<string | null> {
+  if (typeof document === 'undefined') return null;
+
+  await ensureRendererFontsLoaded();
+  const images = await preloadSceneImages(sceneDoc);
+
+  const srcW = Math.max(1, sceneDoc.meta.width);
+  const srcH = Math.max(1, sceneDoc.meta.height);
+  const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+  const w = Math.max(64, Math.round(srcW * scale));
+  const h = Math.max(64, Math.round(srcH * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const firstScene = sceneDoc.scenes[0];
+  const hasEntranceAnim = firstScene?.layers.some((layer) =>
+    layer.animations.some(
+      (a) =>
+        a.start <= 0.15 &&
+        (a.preset === 'fadeIn' ||
+          a.preset === 'slideUp' ||
+          a.preset === 'slideLeft' ||
+          a.preset === 'zoomIn' ||
+          a.preset === 'popIn' ||
+          a.preset === 'typewriter')
+    )
+  );
+  const sampleTime =
+    firstScene && hasEntranceAnim ? Math.min(0.6, firstScene.duration * 0.35) : 0;
+
+  renderFrame(ctx, sceneDoc, sampleTime, w, h, {
+    images,
+    cache: createRendererCache(),
+  });
+
+  try {
+    return canvas.toDataURL('image/jpeg', 0.78);
+  } catch {
+    return null;
+  }
 }

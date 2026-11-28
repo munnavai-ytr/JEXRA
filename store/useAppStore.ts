@@ -9,6 +9,7 @@ import {
   Profile,
   ProjectRecord,
   RecentAccount,
+  SaveErrorInfo,
   ToastItem,
   VideoTemplate,
 } from '@/lib/types';
@@ -74,6 +75,7 @@ interface AppState {
   // Projects
   projects: ProjectRecord[];
   projectsLoading: boolean;
+  lastSaveError: SaveErrorInfo | null;
 
   // Settings & Draft
   settings: AppSettings;
@@ -91,6 +93,7 @@ interface AppState {
   setModelsLoading: (loading: boolean) => void;
   setProjects: (projects: ProjectRecord[]) => void;
   setProjectsLoading: (loading: boolean) => void;
+  setLastSaveError: (err: SaveErrorInfo | null) => void;
   updateSettings: (partial: Partial<AppSettings>) => void;
   setDraft: (partial: Partial<NewProjectDraft>) => void;
   prefillFromTemplate: (template: VideoTemplate) => void;
@@ -134,6 +137,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   projects: [],
   projectsLoading: false,
+  lastSaveError: null,
 
   settings: DEFAULT_SETTINGS,
   draft: DEFAULT_DRAFT,
@@ -249,6 +253,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setProjects: (projects) => set({ projects }),
   setProjectsLoading: (projectsLoading) => set({ projectsLoading }),
+  setLastSaveError: (lastSaveError) => set({ lastSaveError }),
 
   updateSettings: (partial) => {
     set((state) => {
@@ -349,10 +354,10 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   addToast: (toast) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const item: ToastItem = { id, durationMs: 4000, ...toast };
+    const item: ToastItem = { id, durationMs: 4500, ...toast };
     set((state) => ({ toasts: [...state.toasts.slice(-3), item] }));
 
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && item.durationMs !== 0) {
       setTimeout(() => {
         get().dismissToast(id);
       }, item.durationMs);

@@ -42,6 +42,29 @@ export interface ProjectRecord {
   scene: ProjectSceneData | string | null;
   status: ProjectStatus;
   created_at: string;
+  unsynced?: boolean;
+  syncError?: string;
+}
+
+export interface SaveErrorInfo {
+  code?: string;
+  message: string;
+  timestamp: string;
+}
+
+export interface ExportedVideoRecord {
+  id: string;
+  projectId: string;
+  title: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  width: number;
+  height: number;
+  fps: number;
+  duration: number;
+  engine: 'webcodecs' | 'mediarecorder';
+  createdAt: string;
 }
 
 export interface GeminiModel {
@@ -81,6 +104,8 @@ export interface ToastItem {
   title: string;
   message?: string;
   durationMs?: number;
+  actionLabel?: string;
+  onAction?: () => void;
 }
 
 export interface AppSettings {
