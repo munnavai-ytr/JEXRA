@@ -1,0 +1,325 @@
+import { loadEncryptedApiKey } from '@/lib/cryptoVault';
+import { GeminiModel, KeyType, ToastItem } from '@/lib/types';
+
+/**
+ * Editable allowlist for Free-tier-friendly Gemini models.
+ * When Key Type is set to 'free', only models whose ID or name contains
+ * one of these keywords (case-insensitive) are shown and used.
+ */
+export const FREE_TIER_MODEL_KEYWORDS: string[] = ['flash', 'flash-lite'];
+
+const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+
+interface RawGeminiModel {
+  name: string;
+  displayName?: string;
+  description?: string;
+  inputTokenLimit?: number;
+  outputTokenLimit?: number;
+  supportedGenerationMethods?: string[];
+}
+
+export function normalizeModelId(modelName: string): string {
+  return modelName.replace(/^models\//, '').trim();
+}
+
+export function filterModelsByKeyType(models: GeminiModel[], keyType: KeyType): GeminiModel[] {
+  if (keyType === 'paid') {
+    return models;
+  }
+  const keywords = FREE_TIER_MODEL_KEYWORDS.map((k) => k.toLowerCase());
+  return models.filter((model) => {
+    const idLower = model.id.toLowerCase();
+    const nameLower = model.displayName.toLowerCase();
+    return keywords.some((kw) => idLower.includes(kw) || nameLower.includes(kw));
+  });
+}
+
+export async function fetchGeminiModels(apiKey: string): Promise<GeminiModel[]> {
+  const cleanKey = apiKey.trim();
+  if (!cleanKey) {
+    throw new Error('Please enter a Gemini API key first.');
+  }
+
+  const models: GeminiModel[] = [];
+  let pageToken: string | undefined;
+
+  do {
+    const url = new URL(`${GEMINI_API_BASE}/models`);
+    url.searchParams.set('pageSize', '100');
+    if (pageToken) {
+      url.searchParams.set('pageToken', pageToken);
+    }
+
+    const res = await fetch(url.toString(), {
+      method: 'GET',
+      headers: {
+        'x-goog-api-key': cleanKey,
+      },
+    });
+
+    if (!res.ok) {
+      let errMsg = `Gemini API returned status ${res.status}`;
+      try {
+        const body = (await res.json()) as { error?: { message?: string } };
+        if (body?.error?.message) errMsg = body.error.message;
+      } catch {
+        // Keep status message
+      }
+      throw new Error(errMsg);
+    }
+
+    const data = (await res.json()) as {
+      models?: RawGeminiModel[];
+      nextPageToken?: string;
+    };
+
+    for (const raw of data.models ?? []) {
+      const methods = raw.supportedGenerationMethods ?? [];
+      if (!methods.includes('generateContent')) continue;
+
+      const id = normalizeModelId(raw.name);
+      models.push({
+        id,
+        name: raw.name,
+        displayName: raw.displayName || id,
+        description: raw.description || '',
+        inputTokenLimit: raw.inputTokenLimit,
+        outputTokenLimit: raw.outputTokenLimit,
+        supportedGenerationMethods: methods,
+      });
+    }
+
+    pageToken = data.nextPageToken;
+  } while (pageToken);
+
+  return models;
+}
+
+export interface CallGeminiOptions {
+  model?: string;
+  systemInstruction?: string;
+  temperature?: number;
+  maxOutputTokens?: number;
+  signal?: AbortSignal;
+  // Runtime overrides (optional; otherwise pulled from persisted store/settings)
+  apiKey?: string;
+  keyType?: KeyType;
+  availableModels?: GeminiModel[];
+  backupEnabled?: boolean;
+  retryCount?: 1 | 2 | 3;
+  fallbackOrder?: string[];
+  onToast?: (toast: Omit<ToastItem, 'id'>) => void;
+}
+
+export interface CallGeminiResult {
+  text: string;
+  modelUsed: string;
+  usedFallback: boolean;
+  attempts: number;
+  raw: unknown;
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 429 || status === 503 || status === 500 || status === 502 || status === 504;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(timer);
+        reject(new DOMException('Aborted', 'AbortError'));
+      },
+      { once: true }
+    );
+  });
+}
+
+/**
+ * Reusable BYOK Gemini service for JEXRA.
+ * Implements:
+ * - Encrypted IndexedDB key retrieval
+ * - Free / Paid key-type model filtering
+ * - Exponential backoff retries (1-3 retries on 429/503/network)
+ * - Ordered backup model fallback chain
+ * - User toast notification indicating which model fulfilled the request
+ */
+export async function callGemini(
+  prompt: string,
+  options: CallGeminiOptions = {}
+): Promise<CallGeminiResult> {
+  const apiKey = (options.apiKey ?? (await loadEncryptedApiKey()))?.trim();
+  if (!apiKey) {
+    throw new Error('No Gemini API key configured. Add your key in Settings.');
+  }
+
+  // Lazy-import store state to avoid circular import issues
+  const { useAppStore } = await import('@/store/useAppStore');
+  const state = useAppStore.getState();
+
+  const keyType = options.keyType ?? state.settings.keyType;
+  const allModels = options.availableModels ?? state.models;
+  const eligibleModels = filterModelsByKeyType(allModels, keyType);
+  const eligibleIds = new Set(eligibleModels.map((m) => m.id));
+
+  const backupEnabled = options.backupEnabled ?? state.settings.backupEnabled;
+  const maxRetries = Math.min(3, Math.max(1, options.retryCount ?? state.settings.retryCount ?? 2));
+  const notify = options.onToast ?? state.addToast;
+
+  const primaryCandidate = normalizeModelId(
+    options.model || state.settings.selectedModel || eligibleModels[0]?.id || ''
+  );
+
+  if (!primaryCandidate) {
+    throw new Error('No compatible Gemini model available. Refresh your model list in Settings.');
+  }
+
+  // Enforce Free/Paid filter when model list is loaded
+  const primaryModel =
+    eligibleIds.size === 0 || eligibleIds.has(primaryCandidate)
+      ? primaryCandidate
+      : eligibleModels[0]?.id;
+
+  if (!primaryModel) {
+    throw new Error(
+      keyType === 'free'
+        ? 'No free-tier-friendly models found. Switch Key Type to Paid or refresh models in Settings.'
+        : 'No models available. Refresh your model list in Settings.'
+    );
+  }
+
+  const candidateQueue: string[] = [primaryModel];
+
+  if (backupEnabled) {
+    const rawFallbacks = options.fallbackOrder ?? state.settings.fallbackOrder;
+    for (const fb of rawFallbacks) {
+      const normalized = normalizeModelId(fb);
+      if (!normalized || candidateQueue.includes(normalized)) continue;
+      if (eligibleIds.size === 0 || eligibleIds.has(normalized)) {
+        candidateQueue.push(normalized);
+      }
+    }
+    // Append any remaining eligible models not yet queued
+    for (const m of eligibleModels) {
+      if (!candidateQueue.includes(m.id)) {
+        candidateQueue.push(m.id);
+      }
+    }
+  }
+
+  let totalAttempts = 0;
+  let lastError: Error = new Error('Gemini request failed.');
+
+  for (let modelIdx = 0; modelIdx < candidateQueue.length; modelIdx++) {
+    const currentModel = candidateQueue[modelIdx];
+    const isFallbackModel = modelIdx > 0;
+    const attemptsForThisModel = isFallbackModel ? 1 : 1 + maxRetries;
+
+    for (let attempt = 0; attempt < attemptsForThisModel; attempt++) {
+      totalAttempts += 1;
+      try {
+        const endpoint = `${GEMINI_API_BASE}/models/${encodeURIComponent(currentModel)}:generateContent`;
+        const body: Record<string, unknown> = {
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: prompt }],
+            },
+          ],
+          generationConfig: {
+            ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+            ...(options.maxOutputTokens !== undefined
+              ? { maxOutputTokens: options.maxOutputTokens }
+              : {}),
+          },
+        };
+
+        if (options.systemInstruction) {
+          body.systemInstruction = {
+            parts: [{ text: options.systemInstruction }],
+          };
+        }
+
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify(body),
+          signal: options.signal,
+        });
+
+        if (!res.ok) {
+          let errMsg = `Model ${currentModel} failed (${res.status})`;
+          try {
+            const errBody = (await res.json()) as { error?: { message?: string } };
+            if (errBody?.error?.message) errMsg = errBody.error.message;
+          } catch {
+            // Keep default
+          }
+          lastError = new Error(errMsg);
+
+          if (isRetryableStatus(res.status) && attempt < attemptsForThisModel - 1) {
+            const backoffMs = 600 * Math.pow(2, attempt) + Math.floor(Math.random() * 200);
+            await sleep(backoffMs, options.signal);
+            continue;
+          }
+          // Exhausted retries for this model or non-retryable error
+          break;
+        }
+
+        const json = (await res.json()) as {
+          candidates?: Array<{
+            content?: { parts?: Array<{ text?: string }> };
+          }>;
+        };
+
+        const text =
+          json.candidates?.[0]?.content?.parts
+            ?.map((part) => part.text ?? '')
+            .join('')
+            .trim() ?? '';
+
+        notify({
+          type: isFallbackModel ? 'warning' : 'success',
+          title: isFallbackModel ? `Switched to backup model` : `Model used: ${currentModel}`,
+          message: isFallbackModel
+            ? `Primary model failed; completed with ${currentModel}.`
+            : undefined,
+        });
+
+        return {
+          text,
+          modelUsed: currentModel,
+          usedFallback: isFallbackModel,
+          attempts: totalAttempts,
+          raw: json,
+        };
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw err;
+        }
+        lastError = err instanceof Error ? err : new Error('Network error calling Gemini API.');
+        if (attempt < attemptsForThisModel - 1) {
+          const backoffMs = 600 * Math.pow(2, attempt) + Math.floor(Math.random() * 200);
+          await sleep(backoffMs, options.signal);
+          continue;
+        }
+      }
+    }
+
+    if (!backupEnabled) {
+      break;
+    }
+  }
+
+  throw lastError;
+}
