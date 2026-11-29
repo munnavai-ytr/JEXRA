@@ -7,6 +7,30 @@
   --font-mono: var(--font-jetbrains), ui-monospace, SFMono-Regular, monospace;
 }
 
+:root {
+  --jx-page: #f6f7f9;
+  --jx-surface: #ffffff;
+  --jx-surface-2: #f1f2f5;
+  --jx-border: rgba(24, 24, 27, 0.08);
+  --jx-text: #18181b;
+  --jx-text-2: #52525b;
+  --jx-text-3: #71717a;
+  --jx-accent: #9A5B0C;
+  --jx-on-accent: #FFFFFF;
+}
+
+.dark {
+  --jx-page: #09090b;
+  --jx-surface: #13141a;
+  --jx-surface-2: #1a1b23;
+  --jx-border: rgba(255, 255, 255, 0.08);
+  --jx-text: #f4f4f5;
+  --jx-text-2: #a1a1aa;
+  --jx-text-3: #71717a;
+  --jx-accent: #E3A63F;
+  --jx-on-accent: #1A1203;
+}
+
 @layer base {
   html {
     -webkit-tap-highlight-color: transparent;
@@ -15,7 +39,9 @@
 
   body {
     font-family: var(--font-sans);
-    @apply bg-[#f6f7f9] text-zinc-900 dark:bg-[#09090b] dark:text-zinc-100 antialiased selection:bg-[#F5C451]/30 selection:text-zinc-950 dark:selection:text-white;
+    background-color: var(--jx-page);
+    color: var(--jx-text);
+    @apply antialiased selection:bg-[#F5C451]/30 selection:text-zinc-950 dark:selection:text-white;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -23,15 +49,14 @@
   }
 }
 
-/* Primary JEXRA accent gradient (Gold to Soft Blue) */
+/* Primary JEXRA flat accent surface */
 .jexra-gradient {
-  background: linear-gradient(135deg, #F5C451 0%, #60A5FA 100%);
+  background: var(--jx-accent);
+  color: var(--jx-on-accent) !important;
 }
 
 .jexra-gradient-text {
-  background: linear-gradient(135deg, #F5C451 0%, #60A5FA 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
+  color: var(--jx-accent);
 }
 
 /* Safe area padding for iOS/Android PWA bottom nav */

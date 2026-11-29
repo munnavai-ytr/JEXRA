@@ -13,10 +13,20 @@ export type AnyCanvas = HTMLCanvasElement | OffscreenCanvas;
 export type AnyCanvasContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 export type AnyImageSource = HTMLImageElement | ImageBitmap;
 
+export interface TextBoxReport {
+  layerId: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  fontSize: number;
+}
+
 export interface RendererOptions {
   images?: Map<string, AnyImageSource>;
   cache?: RendererCache;
   lowEndMode?: boolean;
+  onTextBox?: (info: TextBoxReport) => void;
 }
 
 interface ParticleSeed {
@@ -1727,7 +1737,8 @@ function renderSingleScene(
   palette: string[],
   images: Map<string, AnyImageSource> | undefined,
   cache: RendererCache,
-  lowEndMode: boolean
+  lowEndMode: boolean,
+  onTextBox?: (info: TextBoxReport) => void
 ) {
   const shortSide = Math.min(width, height);
   const scaleFactor = shortSide / 1080;
@@ -2201,6 +2212,31 @@ function renderSingleScene(
         const { ox, oy } = getAnchorOffsets(layer.anchor, maxWidthPx, totalBlockH);
         const defaultColor = layer.color || palette[3] || '#F8FAFC';
 
+        if (onTextBox) {
+          const maxLineW = layout.lines.reduce((m, l) => Math.max(m, l.totalWidth), 0);
+          const rawW = Math.max(4, maxLineW);
+          const rawX =
+            align === 'left'
+              ? px + ox
+              : align === 'right'
+                ? px + ox + maxWidthPx - rawW
+                : px + ox + (maxWidthPx - rawW) / 2;
+          const rawY = py + oy;
+          const sx = px + (rawX - px) * anim.scale;
+          const sy = py + (rawY - py) * anim.scale;
+          const sw = rawW * anim.scale;
+          const sh = totalBlockH * anim.scale;
+          const z = hasCamera ? cam.zoom : 1;
+          onTextBox({
+            layerId: layer.id,
+            x: hasCamera ? cam.cx * width + (sx - cam.cx * width) * z : sx,
+            y: hasCamera ? cam.cy * height + (sy - cam.cy * height) * z : sy,
+            w: sw * z,
+            h: sh * z,
+            fontSize: layout.fontSize * anim.scale * z,
+          });
+        }
+
         ctx.textBaseline = 'top';
         ctx.textAlign = 'left';
 
@@ -2335,6 +2371,35 @@ function renderSingleScene(
       const { ox, oy } = getAnchorOffsets(layer.anchor, maxWidthPx, totalBlockH);
 
       ctx.font = `${stylePrefix}${fontWeight} ${layout.fontSize}px ${resolvedLayerFont}`;
+
+      if (onTextBox) {
+        let maxLineW = 0;
+        for (const l of visibleLines) {
+          const mw = ctx.measureText(l).width;
+          if (mw > maxLineW) maxLineW = mw;
+        }
+        const rawW = Math.max(4, maxLineW);
+        const rawX =
+          align === 'left'
+            ? px + ox
+            : align === 'right'
+              ? px + ox + maxWidthPx - rawW
+              : px + ox + (maxWidthPx - rawW) / 2;
+        const rawY = py + oy;
+        const sx = px + (rawX - px) * anim.scale;
+        const sy = py + (rawY - py) * anim.scale;
+        const sw = rawW * anim.scale;
+        const sh = totalBlockH * anim.scale;
+        const z = hasCamera ? cam.zoom : 1;
+        onTextBox({
+          layerId: layer.id,
+          x: hasCamera ? cam.cx * width + (sx - cam.cx * width) * z : sx,
+          y: hasCamera ? cam.cy * height + (sy - cam.cy * height) * z : sy,
+          w: sw * z,
+          h: sh * z,
+          fontSize: layout.fontSize * anim.scale * z,
+        });
+      }
       ctx.fillStyle = layer.gradient
         ? getOrCreateGradient(
             ctx,
@@ -2526,6 +2591,22 @@ function renderSingleScene(
       const shiftY = clampedCy - py;
       const bx = shiftX - boxW / 2;
       const by = shiftY - boxH / 2;
+
+      if (onTextBox) {
+        const sx = px + bx * anim.scale;
+        const sy = py + by * anim.scale;
+        const sw = boxW * anim.scale;
+        const sh = boxH * anim.scale;
+        const z = hasCamera ? cam.zoom : 1;
+        onTextBox({
+          layerId: layer.id,
+          x: hasCamera ? cam.cx * width + (sx - cam.cx * width) * z : sx,
+          y: hasCamera ? cam.cy * height + (sy - cam.cy * height) * z : sy,
+          w: sw * z,
+          h: sh * z,
+          fontSize: layout.fontSize * anim.scale * z,
+        });
+      }
 
       const bubbleKind = layer.kind ?? 'speech';
       const fillCol = layer.fill || '#FFFFFF';
@@ -2767,7 +2848,8 @@ export function renderFrame(
       sceneDoc.meta.palette,
       options.images,
       cache,
-      lowEndMode
+      lowEndMode,
+      options.onTextBox
     );
     return;
   }

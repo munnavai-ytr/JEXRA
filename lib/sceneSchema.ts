@@ -282,6 +282,7 @@ export const SceneMetaSchema = z.object({
   palette: z.array(z.string()).min(1).default(['#09090b', '#F5C451', '#60A5FA', '#F8FAFC']),
   fontFamily: z.string().default('Inter'),
   style: z.string().optional(),
+  look: z.string().optional(),
   cast: z.array(CharacterSpecSchema).optional(),
 });
 
@@ -526,6 +527,7 @@ export function normalizeAndClampSceneDocument(
       palette,
       fontFamily: doc.meta.fontFamily || 'Inter',
       style: doc.meta.style,
+      look: doc.meta.look,
       cast: doc.meta.cast?.map((c, idx) => sanitizeCharacterSpec(c, idx)),
     },
     scenes,

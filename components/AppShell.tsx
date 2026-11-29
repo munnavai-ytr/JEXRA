@@ -374,9 +374,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <Link
                 href="/new"
                 aria-label="New Project"
-                className={`w-12 h-12 rounded-2xl jexra-gradient text-zinc-950 flex items-center justify-center shadow-lg shadow-[#F5C451]/15 transition-transform duration-150 active:scale-95 ${
-                  isNew ? 'ring-2 ring-[#F5C451]/60 ring-offset-2 ring-offset-[#09090b]' : ''
-                }`}
+                className="w-12 h-12 rounded-full jexra-gradient flex items-center justify-center transition-transform duration-150 active:scale-95"
               >
                 <Plus className="w-6 h-6 stroke-[2.5]" />
               </Link>

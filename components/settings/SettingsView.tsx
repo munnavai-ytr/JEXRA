@@ -51,7 +51,6 @@ import { useAppStore } from '@/store/useAppStore';
 import { ThemePreference, VideoFps, VideoResolution } from '@/lib/types';
 import type { DiagnosticExportResult } from '@/services/mp4Exporter';
 import { PWAInstallButton } from '@/components/PWAInstallButton';
-import { DebugStyleTools } from './DebugStyleTools';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -71,6 +70,7 @@ export function SettingsView() {
   const recentAccounts = useAppStore((s) => s.recentAccounts);
   const lastSaveError = useAppStore((s) => s.lastSaveError);
   const lastExportError = useAppStore((s) => s.lastExportError);
+  const lastGenerationReport = useAppStore((s) => s.lastGenerationReport);
   const draft = useAppStore((s) => s.draft);
 
   const setHasApiKey = useAppStore((s) => s.setHasApiKey);
@@ -1291,7 +1291,42 @@ export function SettingsView() {
               )}
             </div>
 
-            <DebugStyleTools lowEndMode={settings.lowEndMode} />
+            <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.06] space-y-2.5">
+              <p className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                Last generation report
+              </p>
+              {!lastGenerationReport ? (
+                <p className="text-xs text-zinc-500">
+                  No generation recorded yet in this session.
+                </p>
+              ) : (
+                <div className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-3.5 text-xs font-mono text-zinc-700 dark:text-zinc-300 space-y-1">
+                  <p>
+                    Model: {lastGenerationReport.modelUsed} · Look: {lastGenerationReport.look}
+                  </p>
+                  <p>
+                    Gemini calls: {lastGenerationReport.calls} · Tokens: prompt=
+                    {lastGenerationReport.promptTokens}, output=
+                    {lastGenerationReport.outputTokens}, total=
+                    {lastGenerationReport.totalTokens}
+                  </p>
+                  <p>
+                    Stage times (ms):{' '}
+                    {Object.entries(lastGenerationReport.stageTimesMs)
+                      .map(([k, v]) => `${k}=${v}`)
+                      .join(', ') || 'n/a'}
+                  </p>
+                  <p>
+                    Shots per kit:{' '}
+                    {Object.entries(lastGenerationReport.shotsPerKit)
+                      .map(([k, v]) => `${k}=${v}`)
+                      .join(', ') || 'none'}{' '}
+                    · Custom: {lastGenerationReport.customShotsCount} · Quality fixes:{' '}
+                    {lastGenerationReport.qualityFixes}
+                  </p>
+                </div>
+              )}
+            </div>
           </div>
         )}
       </section>

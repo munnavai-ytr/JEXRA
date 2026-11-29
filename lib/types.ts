@@ -69,6 +69,20 @@ export interface ExportErrorInfo {
   timestamp: string;
 }
 
+export interface GenerationReport {
+  calls: number;
+  promptTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  stageTimesMs: Record<string, number>;
+  shotsPerKit: Record<string, number>;
+  customShotsCount: number;
+  qualityFixes: number;
+  look: string;
+  modelUsed: string;
+  createdAt: string;
+}
+
 export interface ExportedVideoRecord {
   id: string;
   projectId: string;

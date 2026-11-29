@@ -1,4 +1,5 @@
 export type VideoStyleId =
+  | 'director'
   | 'auto'
   | 'kinetic-typography'
   | 'animated-infographic'
@@ -304,6 +305,15 @@ export const CHARACTER_2D_PALETTES: StylePalette[] = [
 
 export const VIDEO_STYLES: VideoStyleDefinition[] = [
   {
+    id: 'director',
+    name: 'AI Director',
+    tagBn: 'একটি ভিডিওতে সব স্টাইলের সেরা সমন্বয়',
+    tags: ['Director', 'Mixed'],
+    status: 'ready',
+    palettes: [],
+    templates: [],
+  },
+  {
     id: 'auto',
     name: 'Auto',
     tagBn: 'টপিক দেখে AI নিজেই স্টাইল বাছবে',
@@ -379,7 +389,7 @@ export const VIDEO_STYLES: VideoStyleDefinition[] = [
 
 export const READY_VIDEO_STYLE_IDS: ReadyVideoStyleId[] = VIDEO_STYLES.filter(
   (s): s is VideoStyleDefinition & { id: ReadyVideoStyleId } =>
-    s.id !== 'auto' && s.status === 'ready'
+    s.id !== 'auto' && s.id !== 'director' && s.status === 'ready'
 ).map((s) => s.id);
 
 export function isValidStyleId(val: unknown): val is VideoStyleId {

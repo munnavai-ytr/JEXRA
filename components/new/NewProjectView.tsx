@@ -7,35 +7,27 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
-  CheckCircle2,
   ChevronDown,
-  ChevronUp,
-  Clock,
   Download,
-  Edit3,
   FileText,
-  Film,
   Image as ImageIcon,
   KeyRound,
-  Layers,
-  LayoutList,
-  Lightbulb,
   Loader2,
-  Play,
+  Monitor,
+  Paperclip,
+  RectangleVertical,
   RefreshCw,
   RotateCcw,
   Save,
+  Smartphone,
   Sparkles,
-  Trash2,
+  Square,
   Upload,
-  Wand2,
   X,
 } from 'lucide-react';
 import {
   AspectRatio,
-  DurationPreset,
   ExportedVideoRecord,
-  ProjectMode,
   ProjectSceneData,
 } from '@/lib/types';
 import {
@@ -62,132 +54,42 @@ import {
 import { saveProjectWithLocalMirror } from '@/services/supabase';
 import { renderSceneThumbnailDataUrl } from '@/src/lib/renderer';
 import { useAppStore } from '@/store/useAppStore';
-import { CharacterSpec, drawCharacter } from '@/lib/characters';
-import { getStyleById, VideoStyleId } from '@/lib/styles';
+import { getStyleById } from '@/lib/styles';
 import { PreviewPlayer } from '@/components/preview/PreviewPlayer';
 import { ExportModal } from '@/components/preview/ExportModal';
 import { SceneListEditor } from '@/components/preview/SceneListEditor';
-import { StylePicker } from './StylePicker';
+import { ProjectSettingsList, ProjectSettingRow } from './ProjectSettingsList';
 
-const ASPECT_OPTIONS: { value: AspectRatio; label: string; hint: string }[] = [
-  { value: '9:16', label: '9:16', hint: 'Vertical' },
-  { value: '16:9', label: '16:9', hint: 'Landscape' },
-  { value: '1:1', label: '1:1', hint: 'Square' },
-  { value: '4:5', label: '4:5', hint: 'Portrait' },
+const ASPECT_OPTIONS: {
+  value: AspectRatio;
+  label: string;
+  Icon: typeof Smartphone;
+}[] = [
+  { value: '9:16', label: '9:16', Icon: Smartphone },
+  { value: '16:9', label: '16:9', Icon: Monitor },
+  { value: '1:1', label: '1:1', Icon: Square },
+  { value: '4:5', label: '4:5', Icon: RectangleVertical },
 ];
 
-const DURATION_OPTIONS: { value: DurationPreset; label: string }[] = [
-  { value: 'auto', label: 'Auto' },
-  { value: '15s', label: '15s' },
-  { value: '30s', label: '30s' },
-  { value: '60s', label: '60s' },
-  { value: 'custom', label: 'Custom' },
-];
+type LengthOptionKey = 'auto' | '30s' | '1m' | '2m' | 'custom';
 
-const MODE_TABS: { value: ProjectMode; label: string }[] = [
-  { value: 'idea', label: 'Idea' },
-  { value: 'script', label: 'Script' },
+const LENGTH_OPTIONS: { key: LengthOptionKey; label: string }[] = [
+  { key: 'auto', label: 'Auto' },
+  { key: '30s', label: '30s' },
+  { key: '1m', label: '1 min' },
+  { key: '2m', label: '2 min' },
+  { key: 'custom', label: 'Custom' },
 ];
 
 const MAX_TEXT_BYTES = 200 * 1024; // 200 KB
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MB
 
-const PIPELINE_STEPS = [
-  {
-    id: 'analyse',
-    label: 'Analysing idea',
-    subtitle: 'Understanding topic, mood & pacing',
-    Icon: Lightbulb,
-  },
-  {
-    id: 'plan',
-    label: 'Planning scenes',
-    subtitle: 'Structuring story beats & narration',
-    Icon: LayoutList,
-  },
-  {
-    id: 'scenes',
-    label: 'Building layers',
-    subtitle: 'Composing typography, shapes & motion',
-    Icon: Layers,
-  },
-  {
-    id: 'preview',
-    label: 'Finalising preview',
-    subtitle: 'Preparing interactive Canvas playback',
-    Icon: Play,
-  },
+const DIRECTOR_CHECKLIST_STEPS = [
+  { id: 'understand', label: 'Understanding your idea' },
+  { id: 'plan', label: 'Planning the shots' },
+  { id: 'build', label: 'Building scenes' },
+  { id: 'polish', label: 'Polishing' },
 ] as const;
-
-function CastPortraitMini({
-  spec,
-  lowEndMode,
-}: {
-  spec: CharacterSpec;
-  lowEndMode: boolean;
-}) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const size = 64;
-    let rafId = 0;
-    let lastTs = 0;
-    const startTs = performance.now();
-
-    const drawAt = (t: number) => {
-      ctx.clearRect(0, 0, size, size);
-      ctx.save();
-      ctx.translate(size / 2, size - 4);
-      drawCharacter(ctx, {
-        cast: spec,
-        pose: 'idle',
-        expression: 'happy',
-        facing: 'right',
-        localTime: t,
-        heightPx: 54,
-        anchor: 'bottomCenter',
-        lowEndMode,
-        seedKey: spec.id || spec.name,
-      });
-      ctx.restore();
-    };
-
-    drawAt(0.4);
-    if (lowEndMode) return;
-
-    const tick = (now: number) => {
-      rafId = requestAnimationFrame(tick);
-      if (now - lastTs < 1000 / 20) return;
-      lastTs = now;
-      drawAt((now - startTs) / 1000);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => {
-      if (rafId) cancelAnimationFrame(rafId);
-    };
-  }, [spec, lowEndMode]);
-
-  return (
-    <div className="flex flex-col items-center gap-1">
-      <canvas
-        ref={canvasRef}
-        width={64}
-        height={64}
-        className="w-10 h-10 rounded-full bg-white/[0.04] border border-white/[0.08]"
-      />
-      {spec.name && (
-        <span className="text-[10px] text-zinc-400 max-w-[56px] truncate">
-          {spec.name}
-        </span>
-      )}
-    </div>
-  );
-}
 
 export function NewProjectView() {
   const user = useAppStore((s) => s.user);
@@ -226,6 +128,12 @@ export function NewProjectView() {
   // UI-only disclosure & screen state
   const [generating, setGenerating] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [customLengthOpen, setCustomLengthOpen] = useState(
+    draft.duration === '15s' ||
+      (draft.duration === 'custom' && draft.customDurationSeconds !== 120)
+  );
+  const [genElapsedSec, setGenElapsedSec] = useState(0);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [aiEditPrompt, setAiEditPrompt] = useState('');
   const [isAiEditing, setIsAiEditing] = useState(false);
@@ -238,6 +146,18 @@ export function NewProjectView() {
       });
     }
   }, [genProgress.stage, draft.generatedScene]);
+
+  useEffect(() => {
+    if (!generating || genProgress.stage === 'error') {
+      return;
+    }
+    const startedAt = Date.now();
+    Promise.resolve().then(() => setGenElapsedSec(0));
+    const id = setInterval(() => {
+      setGenElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [generating, genProgress.stage]);
 
   const refreshProjectExports = useCallback((projectId?: string) => {
     if (!projectId) {
@@ -339,7 +259,7 @@ export function NewProjectView() {
         resolution: settings.defaultResolution,
         fps: settings.defaultFps,
         templateId: latestDraft.templateId,
-        style: latestDraft.style ?? 'auto',
+        style: latestDraft.style ?? 'director',
         paletteId: latestDraft.paletteId || undefined,
         pace: latestDraft.pace ?? 'normal',
         generatedScene: sceneDoc ?? undefined,
@@ -631,7 +551,7 @@ export function NewProjectView() {
         duration: draft.duration,
         customDurationSeconds: draft.customDurationSeconds,
         resolution: settings.defaultResolution,
-        style: draft.style ?? 'auto',
+        style: draft.style ?? 'director',
         paletteId: draft.paletteId || undefined,
         pace: draft.pace ?? 'normal',
         model: activeModel || undefined,
@@ -837,18 +757,6 @@ Rules:
     }
   };
 
-  const handleStyleSelect = (styleId: VideoStyleId) => {
-    const def = getStyleById(styleId);
-    const hasCurrentPalette = def.palettes.some((p) => p.id === draft.paletteId);
-    const nextPaletteId =
-      def.palettes.length > 0
-        ? hasCurrentPalette
-          ? draft.paletteId
-          : def.palettes[0].id
-        : '';
-    setDraft({ style: styleId, paletteId: nextPaletteId });
-  };
-
   const isGenerating =
     genProgress.stage === 'plan' ||
     genProgress.stage === 'scenes' ||
@@ -856,18 +764,96 @@ Rules:
 
   const imagePreviewSrc = draft.uploadedImageDataUrl || indexedDbPreviewUrl;
 
-  const activePipelineStep = useMemo(() => {
-    if (genProgress.stage === 'preview') return 3;
-    if (genProgress.stage === 'scenes') return 2;
-    if (genProgress.stage === 'plan') {
-      const msg = genProgress.message.toLowerCase();
-      if (msg.includes('plan') || msg.includes('scene') || msg.includes('story')) {
-        return 1;
-      }
-      return 0;
+  const activeChecklistStep = useMemo(() => {
+    const pct = genProgress.percent ?? 0;
+    if (pct >= 82) return 3;
+    if (pct >= 60) return 2;
+    if (pct >= 10) return 1;
+    return 0;
+  }, [genProgress.percent]);
+
+  const activeInputText = draft.mode === 'script' ? draft.scriptText : draft.promptText;
+
+  const handleCreativeTextChange = (val: string) => {
+    if (draft.mode === 'script') {
+      setDraft({ scriptText: val });
+    } else {
+      setDraft({ promptText: val });
     }
-    return -1;
-  }, [genProgress.stage, genProgress.message]);
+    const el = textareaRef.current;
+    if (el) {
+      el.style.height = 'auto';
+      el.style.height = `${Math.min(320, Math.max(120, el.scrollHeight))}px`;
+    }
+  };
+
+  const activeLengthKey: LengthOptionKey = useMemo(() => {
+    if (customLengthOpen) return 'custom';
+    if (draft.duration === 'auto') return 'auto';
+    if (draft.duration === '30s') return '30s';
+    if (draft.duration === '60s') return '1m';
+    if (draft.duration === 'custom' && draft.customDurationSeconds === 120) return '2m';
+    return 'custom';
+  }, [customLengthOpen, draft.duration, draft.customDurationSeconds]);
+
+  const selectLengthOption = (key: LengthOptionKey) => {
+    if (key === 'auto') {
+      setCustomLengthOpen(false);
+      setDraft({ duration: 'auto' });
+    } else if (key === '30s') {
+      setCustomLengthOpen(false);
+      setDraft({ duration: '30s' });
+    } else if (key === '1m') {
+      setCustomLengthOpen(false);
+      setDraft({ duration: '60s' });
+    } else if (key === '2m') {
+      setCustomLengthOpen(false);
+      setDraft({ duration: 'custom', customDurationSeconds: 120 });
+    } else {
+      setCustomLengthOpen(true);
+      const nextVal =
+        draft.duration === '15s'
+          ? 15
+          : Math.min(180, Math.max(10, draft.customDurationSeconds || 45));
+      setDraft({ duration: 'custom', customDurationSeconds: nextVal });
+    }
+  };
+
+  const estimatedGenerationLabel = useMemo(() => {
+    const text = (
+      activeInputText ||
+      draft.uploadedTextContent ||
+      ''
+    ).trim();
+    const words = text.split(/\s+/).filter(Boolean).length;
+    const isScriptInput =
+      draft.mode === 'script' ||
+      draft.uploadedFileType === 'text' ||
+      (text.length >= 180 && (text.match(/[.!?।؟\n]+/g)?.length ?? 0) >= 3);
+
+    let targetSec = 45;
+    if (draft.duration === '15s') targetSec = 15;
+    else if (draft.duration === '30s') targetSec = 30;
+    else if (draft.duration === '60s') targetSec = 60;
+    else if (draft.duration === 'custom') {
+      targetSec = Math.min(180, Math.max(10, draft.customDurationSeconds || 45));
+    } else {
+      targetSec = isScriptInput ? Math.min(180, Math.max(15, Math.round(words / 2.4))) : 45;
+    }
+
+    const estSec = Math.round(10 + 0.35 * targetSec);
+    if (estSec >= 60) {
+      return `About ${Math.max(1, Math.round(estSec / 60))} min`;
+    }
+    return `About ${estSec} seconds`;
+  }, [
+    activeInputText,
+    draft.uploadedTextContent,
+    draft.mode,
+    draft.uploadedFileType,
+    draft.duration,
+    draft.customDurationSeconds,
+  ]);
 
   const hasCreativeInput = Boolean(
     draft.promptText.trim() ||
@@ -878,134 +864,136 @@ Rules:
 
   if (generating) {
     const isErrorStage = genProgress.stage === 'error';
-    const cardSizeClass =
+    const pct = Math.max(0, Math.min(100, genProgress.percent ?? 0));
+    const remainingSec =
+      !isErrorStage && pct >= 5 && pct < 100 && genElapsedSec > 0
+        ? Math.max(1, Math.round((genElapsedSec * (100 - pct)) / pct))
+        : null;
+
+    const frameSizeClass =
       draft.aspect === '16:9'
-        ? 'w-72 h-48'
+        ? 'w-64 h-36'
         : draft.aspect === '1:1'
-          ? 'w-64 h-64'
-          : 'w-48 h-80';
+          ? 'w-44 h-44'
+          : draft.aspect === '4:5'
+            ? 'w-40 h-50'
+            : 'w-36 h-64';
+
+    const errMsg = genError || genProgress.message || 'Could not finish creating your video.';
+    const isKeyOrQuotaErr = /key|quota|429|403|permission|settings/i.test(errMsg);
 
     return (
-      <div className="fixed inset-0 z-50 bg-[#09090b] flex flex-col items-center justify-center p-6 gap-8">
-        {/* [1] TOP BAR */}
-        <div className="absolute top-0 left-0 right-0 flex items-center justify-between px-6 py-5">
-          <span className="text-xs font-mono text-zinc-600 tracking-wider">JEXRA</span>
+      <div className="fixed inset-0 z-50 bg-[var(--jx-page)] text-[var(--jx-text)] flex flex-col items-center justify-center p-6 gap-7">
+        {/* Top bar */}
+        <div className="absolute top-0 left-0 right-0 flex items-center justify-between px-6 py-5 max-w-2xl mx-auto">
+          <span className="text-xs font-mono text-[var(--jx-text-3)] tracking-wider">
+            JEXRA
+          </span>
           <button
             type="button"
             onClick={() => {
               handleCancelGeneration();
               setGenerating(false);
             }}
-            className="text-xs text-zinc-500 border border-white/[0.08] rounded-xl px-4 py-2 hover:text-zinc-200 transition-colors"
+            className="text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] px-3 py-2 transition-colors duration-150 ease-out"
           >
             Cancel
           </button>
         </div>
 
-        {/* [2] MAIN VIDEO PREVIEW CARD */}
+        {/* Aspect-matched calm skeleton frame */}
         <div
-          className={`${cardSizeClass} rounded-[20px] bg-[#13141a] border border-white/[0.08] overflow-hidden relative shrink-0`}
+          className={`${frameSizeClass} rounded-[16px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden relative shrink-0`}
         >
-          <div className="absolute inset-0 bg-gradient-to-br from-zinc-800 via-zinc-700 to-zinc-800 animate-pulse" />
-          <div className="absolute inset-0 bg-[#09090b]/60" />
-
-          <div className="absolute top-3 right-3 bg-black/60 backdrop-blur-sm rounded-lg px-2 py-1 font-mono text-sm text-white font-bold">
-            {genProgress.percent ?? 0}%
+          <div className="absolute inset-0 bg-[var(--jx-surface-2)] animate-pulse" />
+          <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-[var(--jx-text-2)] truncate">
+              {draft.title || 'New video'}
+            </span>
+            <span className="text-[11px] font-mono text-[var(--jx-text)] shrink-0">
+              {pct}%
+            </span>
           </div>
-
-          <div className="absolute bottom-3 left-3 text-white text-xs font-medium truncate max-w-[80%]">
-            {draft.title || 'Untitled Video'}
-          </div>
-
-          <div className="absolute bottom-0 left-0 right-0 bg-white/10 w-full h-1">
+          <div className="absolute bottom-0 left-0 right-0 h-1 bg-[var(--jx-border)]">
             <div
-              className="h-1 jexra-gradient transition-all duration-500"
-              style={{ width: `${genProgress.percent ?? 0}%` }}
+              className="h-1 jexra-gradient transition-all duration-300 ease-out"
+              style={{ width: `${pct}%` }}
             />
           </div>
         </div>
 
-        {/* [3] STEP INDICATOR */}
-        <div className="flex items-center gap-6" aria-label="Generation progress">
-          {PIPELINE_STEPS.map((step, idx) => {
-            const done = !isErrorStage && activePipelineStep > idx;
-            const active = !isErrorStage && activePipelineStep === idx;
-            const label = (['Analyse', 'Plan', 'Build', 'Ready'] as const)[idx];
+        {/* Vertical 4-stage checklist */}
+        <div className="w-full max-w-xs space-y-2.5" aria-label="Generation progress">
+          {DIRECTOR_CHECKLIST_STEPS.map((step, idx) => {
+            const done = !isErrorStage && (pct >= 100 || activeChecklistStep > idx);
+            const active = !isErrorStage && pct < 100 && activeChecklistStep === idx;
             return (
-              <div key={step.id} className="flex flex-col items-center gap-2">
-                <div className="h-3 flex items-center justify-center">
-                  <span
-                    className={
-                      done
-                        ? 'w-2 h-2 rounded-full bg-emerald-500 transition-all duration-200'
-                        : active
-                          ? 'w-3 h-3 rounded-full jexra-gradient scale-110 animate-pulse transition-all duration-200'
-                          : 'w-2 h-2 rounded-full bg-white/15 transition-all duration-200'
-                    }
-                  />
-                </div>
-                <span className="text-[10px] text-zinc-600">{label}</span>
+              <div
+                key={step.id}
+                className="flex items-center gap-3 text-sm transition-colors duration-150 ease-out"
+              >
+                <span className="w-5 h-5 flex items-center justify-center shrink-0">
+                  {done ? (
+                    <Check className="w-4 h-4 text-[var(--jx-accent)]" />
+                  ) : active ? (
+                    <span className="w-2.5 h-2.5 rounded-full bg-[var(--jx-accent)] animate-pulse" />
+                  ) : (
+                    <span className="w-2 h-2 rounded-full bg-[var(--jx-border)]" />
+                  )}
+                </span>
+                <span
+                  className={
+                    done || active
+                      ? 'font-medium text-[var(--jx-text)]'
+                      : 'text-[var(--jx-text-3)]'
+                  }
+                >
+                  {step.label}
+                </span>
               </div>
             );
           })}
         </div>
 
-        {/* [4] STATUS TEXT */}
-        <p className="text-sm text-zinc-300 text-center max-w-xs">
-          {genProgress.message || 'AI is working on your video...'}
-        </p>
-
-        {/* [5] MODEL BADGE */}
-        <div className="flex flex-wrap items-center justify-center gap-2">
-          <span className="font-mono text-[11px] text-zinc-600 bg-white/[0.04] border border-white/[0.06] px-3 py-1 rounded-full">
-            {genProgress.modelUsed || activeModel || 'Gemini'}
-          </span>
-          {genProgress.resolvedStyleName && (
-            <span className="text-[11px] text-[#F5C451] bg-[#F5C451]/10 border border-[#F5C451]/25 px-3 py-1 rounded-full">
-              {draft.style === 'auto'
-                ? `Auto → ${genProgress.resolvedStyleName}`
-                : genProgress.resolvedStyleName}
-            </span>
-          )}
-        </div>
-
-        {/* [5b] CAST PORTRAITS (2D Character Animation) */}
-        {genProgress.cast && genProgress.cast.length > 0 && (
-          <div className="flex items-center justify-center gap-3 pt-1">
-            {genProgress.cast.map((c, ci) => (
-              <CastPortraitMini
-                key={c.id || ci}
-                spec={c}
-                lowEndMode={settings.lowEndMode}
-              />
-            ))}
+        {/* Percent + remaining time + model name */}
+        {!isErrorStage && (
+          <div className="text-center space-y-1">
+            <p className="text-xs text-[var(--jx-text-2)]">
+              {pct}% complete
+              {remainingSec !== null ? ` · ~${remainingSec}s remaining` : ''}
+            </p>
+            <p className="font-mono text-[11px] text-[var(--jx-text-3)]">
+              {genProgress.modelUsed || activeModel || 'Gemini'}
+            </p>
           </div>
         )}
 
-        {/* [6] ERROR STATE */}
+        {/* Calm error card */}
         {isErrorStage && (
           <div
             role="alert"
-            className="w-full max-w-sm rounded-2xl bg-rose-500/10 border border-rose-500/20 p-4 space-y-3 text-center"
+            className="w-full max-w-sm rounded-[16px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3 text-center"
           >
-            <div className="flex items-center justify-center gap-2 text-rose-400">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <p className="text-xs sm:text-sm font-medium">
-                {genError || genProgress.message || 'Video generation failed.'}
+            <div className="flex items-start justify-center gap-2 text-[var(--jx-text)]">
+              <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+              <p className="text-xs sm:text-sm text-[var(--jx-text-2)] text-left">
+                {errMsg}
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
                 onClick={() => handleGenerate()}
-                className="min-h-[44px] px-4 rounded-xl jexra-gradient text-zinc-950 text-xs font-semibold inline-flex items-center gap-1.5"
+                className="min-h-[44px] px-4 rounded-xl jexra-gradient text-xs font-semibold inline-flex items-center gap-1.5"
               >
-                <RotateCcw className="w-4 h-4" />
-                <span>Retry</span>
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Try again</span>
               </button>
               <Link
                 href="/settings"
-                className="min-h-[44px] px-4 rounded-xl bg-white/[0.06] border border-white/[0.1] text-xs font-semibold text-[#F5C451] inline-flex items-center"
+                className={`min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] text-xs font-medium inline-flex items-center ${
+                  isKeyOrQuotaErr ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-2)]'
+                }`}
               >
                 Open Settings
               </Link>
@@ -1017,41 +1005,111 @@ Rules:
   }
 
   if (!draft.generatedScene || showEditorPane) {
+    const settingRows: ProjectSettingRow[] = [
+      {
+        id: 'length',
+        label: 'Length',
+        control: (
+          <div className="inline-flex flex-wrap items-center gap-1">
+            {LENGTH_OPTIONS.map((opt) => {
+              const active = activeLengthKey === opt.key;
+              return (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => selectLengthOption(opt.key)}
+                  className={`min-h-[36px] px-2.5 rounded-lg text-xs transition-colors duration-150 ease-out ${
+                    active
+                      ? 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] font-medium'
+                      : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        ),
+        extra:
+          activeLengthKey === 'custom' ? (
+            <div className="flex items-center justify-end gap-2 pt-0.5">
+              <input
+                type="number"
+                min={10}
+                max={180}
+                aria-label="Custom length in seconds"
+                value={draft.duration === '15s' ? 15 : draft.customDurationSeconds}
+                onChange={(e) => {
+                  const raw = Number(e.target.value);
+                  setDraft({
+                    duration: 'custom',
+                    customDurationSeconds: Number.isFinite(raw) ? raw : 45,
+                  });
+                }}
+                onBlur={() => {
+                  const cur =
+                    draft.duration === '15s' ? 15 : draft.customDurationSeconds;
+                  const clamped = Math.min(180, Math.max(10, Math.round(cur || 45)));
+                  if (clamped !== draft.customDurationSeconds || draft.duration === '15s') {
+                    setDraft({ duration: 'custom', customDurationSeconds: clamped });
+                  }
+                }}
+                className="w-20 min-h-[38px] px-2.5 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-mono text-[var(--jx-text)] focus:outline-none"
+              />
+              <span className="text-xs text-[var(--jx-text-3)]">sec (10–180)</span>
+            </div>
+          ) : undefined,
+      },
+      {
+        id: 'format',
+        label: 'Format',
+        control: (
+          <div className="inline-flex flex-wrap items-center gap-1">
+            {ASPECT_OPTIONS.map((opt) => {
+              const active = draft.aspect === opt.value;
+              const Icon = opt.Icon;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => handleAspectChange(opt.value)}
+                  className={`min-h-[36px] px-2.5 rounded-lg text-xs inline-flex items-center gap-1.5 transition-colors duration-150 ease-out ${
+                    active
+                      ? 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] font-medium'
+                      : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span>{opt.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        ),
+      },
+    ];
+
     return (
-      <div className="min-h-screen flex flex-col gap-4 pb-8">
-        {/* [1] MODEL BAR */}
+      <div className="max-w-2xl mx-auto flex flex-col gap-5 pb-10">
+        {/* Flat Model Bar */}
         <section
           aria-label="Model Select Bar"
-          className="rounded-2xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] px-4 py-2.5 flex items-center justify-between gap-2.5"
+          className="rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3.5 py-2 flex items-center justify-between gap-2.5"
         >
           <div className="flex items-center gap-2 min-w-0">
-            <span
-              className={`w-2 h-2 rounded-full shrink-0 ${
-                hasApiKey && activeModel ? 'bg-emerald-500' : 'bg-amber-500'
-              }`}
-            />
-            <span
-              className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-bold uppercase shrink-0 ${
-                settings.keyType === 'free'
-                  ? 'bg-emerald-500/10 text-emerald-500 border border-emerald-500/20'
-                  : 'bg-[#60A5FA]/10 text-[#60A5FA] border border-[#60A5FA]/20'
-              }`}
-            >
-              {settings.keyType === 'free' ? 'FREE' : 'PAID'}
-            </span>
-            <span className="text-[11px] text-zinc-500 hidden sm:inline truncate">
-              Gemini Engine
+            <span className="px-2 py-0.5 rounded-md bg-[var(--jx-surface-2)] text-[11px] font-medium text-[var(--jx-text-2)] shrink-0">
+              {settings.keyType === 'free' ? 'Free' : 'Paid'}
             </span>
           </div>
 
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0">
             {eligibleModels.length > 0 ? (
-              <div className="relative min-w-0 max-w-[200px] sm:max-w-[240px]">
+              <div className="relative min-w-0 max-w-[200px] sm:max-w-[260px]">
                 <select
                   aria-label="Select Gemini Model"
                   value={activeModel}
                   onChange={(e) => updateSettings({ selectedModel: e.target.value })}
-                  className="w-full min-h-[44px] appearance-none rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] pl-3 pr-8 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-[#F5C451]/50"
+                  className="w-full min-h-[38px] appearance-none rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] pl-3 pr-7 font-mono text-xs text-[var(--jx-text)] focus:outline-none"
                 >
                   {eligibleModels.map((model) => (
                     <option key={model.id} value={model.id}>
@@ -1059,15 +1117,15 @@ Rules:
                     </option>
                   ))}
                 </select>
-                <ChevronDown className="w-3.5 h-3.5 text-zinc-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <ChevronDown className="w-3.5 h-3.5 text-[var(--jx-text-3)] absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" />
               </div>
             ) : (
               <Link
                 href="/settings"
-                className="min-h-[44px] px-3 rounded-xl bg-[#F5C451]/10 border border-[#F5C451]/30 text-xs font-semibold text-[#F5C451] inline-flex items-center gap-1.5 whitespace-nowrap"
+                className="min-h-[38px] px-3 rounded-lg bg-[var(--jx-surface-2)] text-xs font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 whitespace-nowrap"
               >
-                <KeyRound className="w-3.5 h-3.5" />
-                <span>{hasApiKey ? 'Load Models' : 'Configure Key'}</span>
+                <KeyRound className="w-3.5 h-3.5 text-[var(--jx-text-2)]" />
+                <span>{hasApiKey ? 'Load models' : 'Add API key'}</span>
               </Link>
             )}
 
@@ -1077,179 +1135,98 @@ Rules:
                 onClick={handleRefreshModels}
                 disabled={modelsLoading}
                 aria-label="Refresh available Gemini models"
-                className="min-h-[44px] min-w-[44px] rounded-xl bg-zinc-100 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200 shrink-0 disabled:opacity-50"
+                className="min-h-[38px] min-w-[38px] rounded-lg bg-[var(--jx-surface-2)] flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] shrink-0 disabled:opacity-50 transition-colors duration-150 ease-out"
               >
-                <RefreshCw className={`w-4 h-4 ${modelsLoading ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`w-3.5 h-3.5 ${modelsLoading ? 'animate-spin' : ''}`} />
               </button>
             )}
           </div>
         </section>
 
-        {/* [2] HERO INPUT CARD */}
-        <section className="rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] p-5 space-y-4">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-[#F5C451]" />
-              <span className="text-xs font-semibold text-zinc-400 uppercase tracking-widest">
-                Your video
-              </span>
-            </div>
+        {/* Page Heading */}
+        <header className="space-y-1 pt-1">
+          <p className="text-xs font-medium text-[var(--jx-text-3)]">New video</p>
+          <h1 className="text-[18px] font-medium text-[var(--jx-text)] tracking-tight">
+            What&apos;s your video about?
+          </h1>
+        </header>
 
-            <div className="flex items-center gap-1.5" role="tablist" aria-label="Input mode">
-              {MODE_TABS.map((tab) => {
-                const active =
-                  draft.mode === tab.value || (tab.value === 'idea' && draft.mode === 'upload');
-                return (
-                  <button
-                    key={tab.value}
-                    role="tab"
-                    aria-selected={active}
-                    type="button"
-                    onClick={() => setDraft({ mode: tab.value })}
-                    className={`min-h-[44px] px-3.5 rounded-xl text-xs transition-colors ${
-                      active
-                        ? 'bg-[#F5C451]/10 border border-[#F5C451]/40 text-[#F5C451] font-semibold'
-                        : 'bg-zinc-100 dark:bg-white/[0.04] border border-zinc-200 dark:border-white/[0.06] text-zinc-500'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+        {/* Flat Hero Input Card */}
+        <section className="rounded-[16px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".txt,.md,.srt,.vtt,image/png,image/jpeg,image/webp"
+            onChange={handleFileUpload}
+            className="hidden"
+          />
 
           <input
             id="proj-title"
             type="text"
-            placeholder="Project title (optional)"
+            placeholder="Title (optional)"
             value={draft.title}
             onChange={(e) => setDraft({ title: e.target.value })}
-            className="w-full min-h-[44px] rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] px-3.5 py-2.5 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#F5C451]/50"
+            className="w-full min-h-[38px] bg-transparent border-b border-[var(--jx-border)] pb-2 text-sm text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] focus:outline-none"
           />
 
-          {draft.mode === 'script' ? (
-            <div className="space-y-1.5">
-              <textarea
-                id="proj-script"
-                rows={7}
-                placeholder="Paste your full script here — AI will follow it closely..."
-                value={draft.scriptText}
-                onChange={(e) => setDraft({ scriptText: e.target.value })}
-                className="w-full rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-3.5 text-sm font-mono text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-500 leading-relaxed resize-none focus:outline-none focus:ring-2 focus:ring-[#F5C451]/50"
-              />
-              <p className="text-right font-mono text-[11px] text-zinc-500">
-                {draft.scriptText.length} / 12000
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-1.5">
-              <textarea
-                id="proj-idea"
-                rows={6}
-                placeholder={
-                  'Describe your video — topic, story, mood, style...\nযেকোনো ভাষায় লিখুন। AI বুঝবে।\nकिसी भी भाषा में लिखें।'
-                }
-                value={draft.promptText}
-                onChange={(e) => setDraft({ promptText: e.target.value })}
-                className="w-full rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-3.5 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-500 leading-relaxed resize-none focus:outline-none focus:ring-2 focus:ring-[#F5C451]/50"
-              />
-              <p className="text-right font-mono text-[11px] text-zinc-500">
-                {draft.promptText.length} / 12000
-              </p>
-            </div>
-          )}
-        </section>
+          <textarea
+            ref={textareaRef}
+            id="proj-input"
+            rows={5}
+            maxLength={12000}
+            placeholder="Type an idea, a topic or paste a full script"
+            value={activeInputText}
+            onChange={(e) => handleCreativeTextChange(e.target.value)}
+            className="w-full min-h-[120px] max-h-[320px] bg-transparent text-sm text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] leading-relaxed resize-none focus:outline-none"
+          />
 
-        {/* [3] UPLOAD ROW */}
-        <section className="rounded-xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] overflow-hidden">
-          <div className="px-4 py-1 flex items-center justify-between gap-2 min-h-[44px]">
-            <button
-              type="button"
-              onClick={() => setUploadOpen((v) => !v)}
-              aria-expanded={uploadOpen}
-              className="flex-1 min-h-[44px] flex items-center gap-2.5 text-left min-w-0"
-            >
-              <Upload className="w-4 h-4 text-zinc-500 shrink-0" />
-              <span className="text-[13px] text-zinc-400 shrink-0">Reference file</span>
-              {draft.uploadedFileName && (
-                <span className="px-2 py-0.5 rounded-md bg-[#F5C451]/10 border border-[#F5C451]/30 text-[#F5C451] text-xs font-medium truncate">
-                  {draft.uploadedFileName}
-                </span>
-              )}
-            </button>
-
-            <div className="flex items-center gap-1 shrink-0">
-              {draft.uploadedFileName && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIndexedDbPreviewUrl('');
-                    setDraft({
-                      mode: draft.mode === 'upload' ? 'idea' : draft.mode,
-                      uploadedFileName: '',
-                      uploadedFileType: null,
-                      uploadedImageId: '',
-                      uploadedTextContent: '',
-                      uploadedImageDataUrl: '',
-                    });
-                  }}
-                  aria-label="Remove uploaded file"
-                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-400 hover:text-rose-400"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setUploadOpen((v) => !v)}
-                aria-label={uploadOpen ? 'Collapse reference file' : 'Expand reference file'}
-                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-400"
-              >
-                {uploadOpen ? (
-                  <ChevronUp className="w-4 h-4" />
-                ) : (
-                  <ChevronDown className="w-4 h-4" />
-                )}
-              </button>
-            </div>
-          </div>
-
-          {uploadOpen && (
-            <div className="px-4 pb-4 pt-2 border-t border-zinc-200 dark:border-white/[0.06] space-y-3">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".txt,.md,.srt,.vtt,image/png,image/jpeg,image/webp"
-                onChange={handleFileUpload}
-                className="hidden"
-              />
-
+          {/* Attached file preview if present or upload drawer opened */}
+          {(draft.uploadedFileName || uploadOpen) && (
+            <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3 space-y-2.5">
               {!draft.uploadedFileName ? (
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="w-full min-h-[128px] rounded-xl border-2 border-dashed border-zinc-300 dark:border-white/[0.12] hover:border-[#F5C451]/60 bg-zinc-50 dark:bg-[#1a1b23] p-4 flex flex-col items-center justify-center text-center transition-colors"
+                  className="w-full min-h-[84px] rounded-lg border border-dashed border-[var(--jx-border)] flex flex-col items-center justify-center text-center gap-1 p-3 hover:border-[var(--jx-text-3)] transition-colors duration-150 ease-out"
                 >
-                  <Upload className="w-5 h-5 text-[#F5C451] mb-2" />
-                  <p className="text-xs sm:text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                    Tap to upload a script or reference image
-                  </p>
-                  <p className="mt-1 text-[11px] text-zinc-500">
-                    .txt, .md, .srt, .vtt (200 KB) · PNG, JPG, WebP (4 MB)
-                  </p>
+                  <Upload className="w-4 h-4 text-[var(--jx-text-2)]" />
+                  <span className="text-xs font-medium text-[var(--jx-text)]">
+                    Choose script (.txt, .md, .srt) or image
+                  </span>
                 </button>
               ) : (
-                <div className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-3.5 space-y-3">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    {draft.uploadedFileType === 'image' ? (
-                      <ImageIcon className="w-4 h-4 text-[#60A5FA] shrink-0" />
-                    ) : (
-                      <FileText className="w-4 h-4 text-[#F5C451] shrink-0" />
-                    )}
-                    <span className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">
-                      {draft.uploadedFileName}
-                    </span>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {draft.uploadedFileType === 'image' ? (
+                        <ImageIcon className="w-4 h-4 text-[var(--jx-text-2)] shrink-0" />
+                      ) : (
+                        <FileText className="w-4 h-4 text-[var(--jx-text-2)] shrink-0" />
+                      )}
+                      <span className="text-xs font-medium text-[var(--jx-text)] truncate">
+                        {draft.uploadedFileName}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIndexedDbPreviewUrl('');
+                        setUploadOpen(false);
+                        setDraft({
+                          mode: draft.mode === 'upload' ? 'idea' : draft.mode,
+                          uploadedFileName: '',
+                          uploadedFileType: null,
+                          uploadedImageId: '',
+                          uploadedTextContent: '',
+                          uploadedImageDataUrl: '',
+                        });
+                      }}
+                      aria-label="Remove uploaded file"
+                      className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-[var(--jx-text-3)] hover:text-[var(--jx-text)]"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
                   </div>
 
                   {draft.uploadedFileType === 'image' && imagePreviewSrc && (
@@ -1258,12 +1235,12 @@ Rules:
                       src={imagePreviewSrc}
                       alt={draft.uploadedFileName}
                       referrerPolicy="no-referrer"
-                      className="w-full max-h-52 object-contain rounded-xl bg-black/40"
+                      className="w-full max-h-40 object-contain rounded-lg bg-black/20"
                     />
                   )}
 
                   {draft.uploadedFileType === 'text' && draft.uploadedTextContent && (
-                    <pre className="max-h-40 overflow-y-auto rounded-xl bg-white dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.06] p-3 text-xs font-mono text-zinc-700 dark:text-zinc-300 whitespace-pre-wrap">
+                    <pre className="max-h-32 overflow-y-auto rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] p-2.5 text-xs font-mono text-[var(--jx-text-2)] whitespace-pre-wrap">
                       {draft.uploadedTextContent}
                     </pre>
                   )}
@@ -1271,103 +1248,35 @@ Rules:
               )}
             </div>
           )}
-        </section>
 
-        {/* [4] VIDEO SETTINGS CARD */}
-        <section className="rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] px-4 py-4 space-y-3.5">
-          {/* Row 1: Aspect */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[10px] font-semibold uppercase tracking-widest text-zinc-500">
-              Aspect
+          {/* Card footer: Add file (left) + char counter (right) */}
+          <div className="flex items-center justify-between pt-1 border-t border-[var(--jx-border)]">
+            <button
+              type="button"
+              onClick={() => {
+                if (draft.uploadedFileName) {
+                  setUploadOpen((v) => !v);
+                } else {
+                  fileInputRef.current?.click();
+                }
+              }}
+              className="min-h-[36px] px-2 -ml-2 rounded-lg text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5 transition-colors duration-150 ease-out"
+            >
+              <Paperclip className="w-3.5 h-3.5" />
+              <span>{draft.uploadedFileName ? 'Attached file' : 'Add file'}</span>
+            </button>
+
+            <span className="font-mono text-[11px] text-[var(--jx-text-3)]">
+              {activeInputText.length} / 12000
             </span>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {ASPECT_OPTIONS.map((opt) => {
-                const active = draft.aspect === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => handleAspectChange(opt.value)}
-                    className={`min-h-[44px] px-3 rounded-lg font-mono text-xs transition-colors ${
-                      active
-                        ? 'bg-[#F5C451]/10 border border-[#F5C451]/40 text-[#F5C451] font-semibold'
-                        : 'bg-zinc-100 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.06] text-zinc-500'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
           </div>
-
-          {/* Row 2: Duration */}
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[10px] font-semibold uppercase tracking-widest text-zinc-500">
-                Duration
-              </span>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {DURATION_OPTIONS.map((opt) => {
-                  const active = draft.duration === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() => setDraft({ duration: opt.value })}
-                      className={`min-h-[44px] px-3 rounded-lg font-mono text-xs transition-colors ${
-                        active
-                          ? 'bg-[#F5C451]/10 border border-[#F5C451]/40 text-[#F5C451] font-semibold'
-                          : 'bg-zinc-100 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.06] text-zinc-500'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {draft.duration === 'custom' && (
-              <div className="flex items-center justify-end gap-2">
-                <Clock className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-                <input
-                  type="number"
-                  min={5}
-                  max={180}
-                  aria-label="Custom duration in seconds"
-                  value={draft.customDurationSeconds}
-                  onChange={(e) =>
-                    setDraft({ customDurationSeconds: Number(e.target.value) || 30 })
-                  }
-                  className="px-2 py-1 w-20 min-h-[44px] rounded-lg bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] text-xs font-mono text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-[#F5C451]/50"
-                />
-                <span className="text-xs text-zinc-500">sec</span>
-              </div>
-            )}
-          </div>
-
-          {/* Row 3: Video Style Picker */}
-          <StylePicker
-            selectedStyle={draft.style ?? 'auto'}
-            selectedPaletteId={draft.paletteId ?? ''}
-            selectedPace={draft.pace ?? 'normal'}
-            aspect={draft.aspect}
-            lowEndMode={settings.lowEndMode}
-            onSelectStyle={handleStyleSelect}
-            onSelectPalette={(paletteId) => setDraft({ paletteId })}
-            onSelectPace={(pace) => setDraft({ pace })}
-            onToast={addToast}
-          />
-
-          {/* Row 4: Output Info */}
-          <p className="text-[11px] text-zinc-500 dark:text-zinc-600 font-mono text-right">
-            Output: {settings.defaultResolution} · {settings.defaultFps}fps · {draft.aspect}
-          </p>
         </section>
 
-        {/* [5] GENERATE BUTTON */}
-        <div className="space-y-2.5">
+        {/* Hairline Settings List */}
+        <ProjectSettingsList rows={settingRows} />
+
+        {/* Create Video CTA + Estimate */}
+        <div className="space-y-2.5 pt-1">
           <button
             type="button"
             disabled={isGenerating || !hasApiKey || !hasCreativeInput}
@@ -1375,37 +1284,36 @@ Rules:
               setGenerating(true);
               handleGenerate();
             }}
-            className="w-full min-h-[56px] rounded-2xl jexra-gradient text-zinc-950 font-bold text-base flex items-center justify-center transition-opacity disabled:opacity-60 disabled:cursor-not-allowed"
+            className="w-full min-h-[48px] rounded-xl jexra-gradient font-semibold text-sm flex items-center justify-center transition-opacity duration-150 ease-out disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {isGenerating ? (
               <>
-                <Loader2 className="w-5 h-5 mr-2 animate-spin" />
-                <span>Generating...</span>
+                <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                <span>Creating video...</span>
               </>
             ) : (
-              <>
-                <Wand2 className="w-5 h-5 mr-2" />
-                <span>{draft.generatedScene ? 'Regenerate Preview' : 'Generate Video'}</span>
-              </>
+              <span>Create video</span>
             )}
           </button>
 
-          {!hasApiKey ? (
-            <p className="text-center text-xs text-rose-400">
-              <Link href="/settings" className="hover:underline">
-                No API key — add in Settings ↗
+          <p className="text-center text-xs text-[var(--jx-text-3)]">
+            {!hasApiKey ? (
+              <Link href="/settings" className="hover:underline text-[var(--jx-text-2)]">
+                Add your Gemini API key in Settings to create a video
               </Link>
-            </p>
-          ) : !hasCreativeInput ? (
-            <p className="text-center text-xs text-zinc-500">Add your topic above</p>
-          ) : null}
+            ) : !hasCreativeInput ? (
+              estimatedGenerationLabel
+            ) : (
+              estimatedGenerationLabel
+            )}
+          </p>
 
           <div className="flex justify-center">
             <button
               type="button"
               onClick={handleSaveDraft}
               disabled={savingDraft || autosaving}
-              className="min-h-[44px] px-4 rounded-xl text-xs font-medium text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200 inline-flex items-center gap-1.5 disabled:opacity-50"
+              className="min-h-[36px] px-3 rounded-lg text-xs font-medium text-[var(--jx-text-3)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-50 transition-colors duration-150 ease-out"
             >
               <Save className="w-3.5 h-3.5" />
               <span>

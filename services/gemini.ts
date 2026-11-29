@@ -101,6 +101,7 @@ export interface CallGeminiOptions {
   systemInstruction?: string;
   temperature?: number;
   maxOutputTokens?: number;
+  thinkingBudget?: number;
   responseMimeType?: string;
   responseSchema?: Record<string, unknown>;
   signal?: AbortSignal;
@@ -224,6 +225,8 @@ export async function callGemini(
     const isFallbackModel = modelIdx > 0;
     const attemptsForThisModel = isFallbackModel ? 1 : 1 + maxRetries;
 
+    let allowThinkingConfig = options.thinkingBudget !== undefined;
+
     for (let attempt = 0; attempt < attemptsForThisModel; attempt++) {
       totalAttempts += 1;
       let timedOut = false;
@@ -241,6 +244,9 @@ export async function callGemini(
             ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
             ...(options.maxOutputTokens !== undefined
               ? { maxOutputTokens: options.maxOutputTokens }
+              : {}),
+            ...(allowThinkingConfig && options.thinkingBudget !== undefined
+              ? { thinkingConfig: { thinkingBudget: options.thinkingBudget } }
               : {}),
             ...(options.responseMimeType ? { responseMimeType: options.responseMimeType } : {}),
             ...(options.responseSchema ? { responseSchema: options.responseSchema } : {}),
@@ -284,6 +290,16 @@ export async function callGemini(
           clearTimeout(timeoutId);
           timeoutId = undefined;
           lastError = new Error(errMsg);
+
+          if (
+            res.status === 400 &&
+            allowThinkingConfig &&
+            errMsg.toLowerCase().includes('thinking')
+          ) {
+            allowThinkingConfig = false;
+            attempt -= 1;
+            continue;
+          }
 
           if (isRetryableStatus(res.status) && attempt < attemptsForThisModel - 1) {
             const backoffMs = 600 * Math.pow(2, attempt) + Math.floor(Math.random() * 200);
