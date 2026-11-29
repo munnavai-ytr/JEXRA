@@ -2,6 +2,7 @@
 
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
 import type { SceneDocument } from '@/lib/sceneSchema';
+import type { ExportPhase } from '@/lib/types';
 import {
   AnyImageSource,
   createRendererCache,
@@ -14,6 +15,7 @@ export interface WorkerStartMessage {
   width: number;
   height: number;
   fps: number;
+  lowEndMode: boolean;
   codecConfig: VideoEncoderConfig;
   imageEntries: { id: string; bitmap: ImageBitmap }[];
 }
@@ -40,10 +42,40 @@ export type WorkerOutboundMessage =
     }
   | {
       type: 'error';
+      phase: ExportPhase;
+      frameIndex: number;
+      errorName: string;
       message: string;
     };
 
+class WorkerPhaseError extends Error {
+  phase: ExportPhase;
+  frameIndex: number;
+  errorName: string;
+
+  constructor(phase: ExportPhase, frameIndex: number, errorName: string, message: string) {
+    super(message);
+    this.name = errorName;
+    this.phase = phase;
+    this.frameIndex = frameIndex;
+    this.errorName = errorName;
+  }
+}
+
+function toWorkerPhaseError(
+  phase: ExportPhase,
+  frameIndex: number,
+  err: unknown
+): WorkerPhaseError {
+  if (err instanceof WorkerPhaseError) return err;
+  if (err instanceof Error) {
+    return new WorkerPhaseError(phase, frameIndex, err.name || 'Error', err.message || String(err));
+  }
+  return new WorkerPhaseError(phase, frameIndex, 'Error', String(err || 'Unknown worker error'));
+}
+
 let cancelled = false;
+let activeReject: ((err: Error) => void) | null = null;
 
 async function tryLoadWorkerFonts(): Promise<void> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) return;
@@ -89,35 +121,80 @@ async function tryLoadWorkerFonts(): Promise<void> {
   }
 }
 
+function waitInterruptible(ms: number): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (activeReject === onInterrupt) activeReject = null;
+      resolve();
+    }, ms);
+    const onInterrupt = (err: Error) => {
+      clearTimeout(timer);
+      if (activeReject === onInterrupt) activeReject = null;
+      reject(err);
+    };
+    activeReject = onInterrupt;
+  });
+}
+
 self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
   const msg = event.data;
   if (msg.type === 'cancel') {
     cancelled = true;
+    activeReject?.(new DOMException('Export cancelled', 'AbortError'));
+    activeReject = null;
     return;
   }
 
   if (msg.type !== 'start') return;
   cancelled = false;
+  activeReject = null;
 
-  const { sceneDoc, width, height, fps, codecConfig, imageEntries } = msg;
+  const { sceneDoc, width, height, fps, lowEndMode, codecConfig, imageEntries } = msg;
   const imageMap = new Map<string, AnyImageSource>();
   for (const entry of imageEntries) {
     imageMap.set(entry.id, entry.bitmap);
   }
 
   let encoder: VideoEncoder | null = null;
+  let currentPhase: ExportPhase = 'configure';
+  let currentFrameIndex = -1;
+  let encoderError: Error | null = null;
 
   try {
+    currentPhase = 'configure';
     await tryLoadWorkerFonts();
 
+    if (cancelled) {
+      self.postMessage({ type: 'cancelled' } satisfies WorkerOutboundMessage);
+      return;
+    }
+
     if (typeof OffscreenCanvas === 'undefined') {
-      throw new Error('OffscreenCanvas is not supported in this browser worker.');
+      throw new WorkerPhaseError(
+        'configure',
+        -1,
+        'UnsupportedError',
+        'OffscreenCanvas is not supported in this browser worker.'
+      );
+    }
+    if (typeof VideoEncoder === 'undefined') {
+      throw new WorkerPhaseError(
+        'configure',
+        -1,
+        'UnsupportedError',
+        'VideoEncoder is not available in this browser worker.'
+      );
     }
 
     const canvas = new OffscreenCanvas(width, height);
     const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) {
-      throw new Error('Could not acquire 2D context on OffscreenCanvas.');
+      throw new WorkerPhaseError(
+        'configure',
+        -1,
+        'CanvasError',
+        'Could not acquire 2D context on OffscreenCanvas.'
+      );
     }
 
     const totalDuration = Math.max(
@@ -125,7 +202,9 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
       sceneDoc.scenes.reduce((acc, s) => acc + s.duration, 0)
     );
     const totalFrames = Math.max(1, Math.ceil(totalDuration * fps));
-    const frameDurationUs = Math.round(1_000_000 / fps);
+    const frameDurationUs = Math.max(1, Math.round(1_000_000 / fps));
+    const keyframeInterval = Math.max(1, Math.round(fps * 2));
+    const maxQueueSize = lowEndMode ? 2 : 4;
 
     const muxer = new Muxer({
       target: new ArrayBufferTarget(),
@@ -139,30 +218,47 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
       firstTimestampBehavior: 'offset',
     });
 
-    let encoderError: Error | null = null;
+    const failFromCallback = (err: unknown) => {
+      const wrapped = toWorkerPhaseError(currentPhase, currentFrameIndex, err);
+      if (!encoderError) {
+        encoderError = wrapped;
+      }
+      activeReject?.(wrapped);
+      activeReject = null;
+    };
 
     encoder = new VideoEncoder({
       output: (chunk, meta) => {
-        muxer.addVideoChunk(chunk, meta);
+        try {
+          muxer.addVideoChunk(chunk, meta);
+        } catch (err) {
+          failFromCallback(err);
+        }
       },
       error: (err) => {
-        encoderError = err instanceof Error ? err : new Error(String(err));
+        failFromCallback(err);
       },
     });
 
-    encoder.configure(codecConfig);
+    try {
+      encoder.configure(codecConfig);
+    } catch (err) {
+      throw toWorkerPhaseError('configure', -1, err);
+    }
 
+    if (encoderError) {
+      throw encoderError;
+    }
+
+    currentPhase = 'encode';
     const cache = createRendererCache();
     const startMs = performance.now();
     let lastProgressReportMs = 0;
 
     for (let i = 0; i < totalFrames; i++) {
+      currentFrameIndex = i;
+
       if (cancelled) {
-        try {
-          encoder.close();
-        } catch {
-          // Ignore close errors on cancel
-        }
         self.postMessage({ type: 'cancelled' } satisfies WorkerOutboundMessage);
         return;
       }
@@ -171,38 +267,53 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
         throw encoderError;
       }
 
-      // Respect VideoEncoder backpressure
-      while (encoder.encodeQueueSize >= 4) {
+      // Respect VideoEncoder backpressure (tighter queue threshold in low-end mode)
+      while (encoder.encodeQueueSize >= maxQueueSize) {
         if (cancelled) {
-          try {
-            encoder.close();
-          } catch {
-            // Ignore
-          }
           self.postMessage({ type: 'cancelled' } satisfies WorkerOutboundMessage);
           return;
         }
         if (encoderError) {
           throw encoderError;
         }
-        await new Promise((resolve) => setTimeout(resolve, 4));
+        await waitInterruptible(4);
+      }
+
+      if (cancelled) {
+        self.postMessage({ type: 'cancelled' } satisfies WorkerOutboundMessage);
+        return;
+      }
+      if (encoderError) {
+        throw encoderError;
       }
 
       const timeSec = i / fps;
       renderFrame(ctx, sceneDoc, timeSec, width, height, {
         images: imageMap,
         cache,
+        lowEndMode,
       });
 
-      const timestampUs = Math.round((i * 1_000_000) / fps);
+      const timestampUs = Math.trunc((i * 1_000_000) / fps);
+      const isKeyFrame = i % keyframeInterval === 0;
       const frame = new VideoFrame(canvas, {
         timestamp: timestampUs,
         duration: frameDurationUs,
       });
 
-      const isKeyFrame = i % (fps * 2) === 0;
-      encoder.encode(frame, { keyFrame: isKeyFrame });
-      frame.close();
+      try {
+        encoder.encode(frame, { keyFrame: isKeyFrame });
+      } finally {
+        try {
+          frame.close();
+        } catch {
+          // Ignore frame close errors
+        }
+      }
+
+      if (encoderError) {
+        throw encoderError;
+      }
 
       const now = performance.now();
       if (now - lastProgressReportMs >= 60 || i === totalFrames - 1) {
@@ -222,38 +333,122 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
       }
     }
 
-    await encoder.flush();
-    encoder.close();
-    encoder = null;
+    currentPhase = 'flush';
+    currentFrameIndex = totalFrames - 1;
 
+    if (cancelled) {
+      self.postMessage({ type: 'cancelled' } satisfies WorkerOutboundMessage);
+      return;
+    }
     if (encoderError) {
       throw encoderError;
     }
 
-    muxer.finalize();
-    const buffer = muxer.target.buffer;
-    self.postMessage(
-      { type: 'done', buffer } satisfies WorkerOutboundMessage,
-      [buffer]
-    );
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const flushTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (activeReject === onInterrupt) activeReject = null;
+        reject(
+          new WorkerPhaseError(
+            'flush',
+            currentFrameIndex,
+            'TimeoutError',
+            'VideoEncoder.flush() timed out after 30 seconds.'
+          )
+        );
+      }, 30_000);
+
+      const onInterrupt = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(flushTimer);
+        if (activeReject === onInterrupt) activeReject = null;
+        reject(err);
+      };
+      activeReject = onInterrupt;
+
+      encoder!
+        .flush()
+        .then(() => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(flushTimer);
+          if (activeReject === onInterrupt) activeReject = null;
+          resolve();
+        })
+        .catch((err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(flushTimer);
+          if (activeReject === onInterrupt) activeReject = null;
+          reject(toWorkerPhaseError('flush', currentFrameIndex, err));
+        });
+    });
+
+    if (cancelled) {
+      self.postMessage({ type: 'cancelled' } satisfies WorkerOutboundMessage);
+      return;
+    }
+    if (encoderError) {
+      throw encoderError;
+    }
+
+    try {
+      encoder.close();
+    } catch {
+      // Ignore close error after flush
+    }
+    encoder = null;
+
+    let buffer: ArrayBuffer;
+    try {
+      currentPhase = 'finalize';
+      muxer.finalize();
+      buffer = muxer.target.buffer;
+    } catch (err) {
+      throw toWorkerPhaseError('finalize', currentFrameIndex, err);
+    }
+
+    try {
+      currentPhase = 'transfer';
+      self.postMessage(
+        { type: 'done', buffer } satisfies WorkerOutboundMessage,
+        [buffer]
+      );
+    } catch (err) {
+      throw toWorkerPhaseError('transfer', currentFrameIndex, err);
+    }
   } catch (err) {
+    if (cancelled || (err instanceof DOMException && err.name === 'AbortError')) {
+      self.postMessage({ type: 'cancelled' } satisfies WorkerOutboundMessage);
+      return;
+    }
+
+    const wrapped = toWorkerPhaseError(currentPhase, currentFrameIndex, err);
+    self.postMessage({
+      type: 'error',
+      phase: wrapped.phase,
+      frameIndex: wrapped.frameIndex,
+      errorName: wrapped.errorName,
+      message: wrapped.message,
+    } satisfies WorkerOutboundMessage);
+  } finally {
+    activeReject = null;
     if (encoder) {
       try {
         encoder.close();
       } catch {
         // Ignore cleanup error
       }
+      encoder = null;
     }
-    self.postMessage({
-      type: 'error',
-      message: err instanceof Error ? err.message : 'MP4 worker encoding failed.',
-    } satisfies WorkerOutboundMessage);
-  } finally {
     for (const entry of imageEntries) {
       try {
         entry.bitmap.close();
       } catch {
-        // Ignore
+        // Ignore bitmap cleanup error
       }
     }
   }

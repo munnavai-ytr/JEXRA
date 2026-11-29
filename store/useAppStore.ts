@@ -4,6 +4,7 @@ import { create } from 'zustand';
 import type { User } from '@supabase/supabase-js';
 import {
   AppSettings,
+  ExportErrorInfo,
   GeminiModel,
   NewProjectDraft,
   Profile,
@@ -80,6 +81,7 @@ interface AppState {
   projects: ProjectRecord[];
   projectsLoading: boolean;
   lastSaveError: SaveErrorInfo | null;
+  lastExportError: ExportErrorInfo | null;
 
   // Settings & Draft
   settings: AppSettings;
@@ -98,6 +100,7 @@ interface AppState {
   setProjects: (projects: ProjectRecord[]) => void;
   setProjectsLoading: (loading: boolean) => void;
   setLastSaveError: (err: SaveErrorInfo | null) => void;
+  setLastExportError: (err: ExportErrorInfo | null) => void;
   updateSettings: (partial: Partial<AppSettings>) => void;
   setDraft: (partial: Partial<NewProjectDraft>) => void;
   prefillFromTemplate: (template: VideoTemplate) => void;
@@ -142,6 +145,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   projects: [],
   projectsLoading: false,
   lastSaveError: null,
+  lastExportError: null,
 
   settings: DEFAULT_SETTINGS,
   draft: DEFAULT_DRAFT,
@@ -258,6 +262,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   setProjects: (projects) => set({ projects }),
   setProjectsLoading: (projectsLoading) => set({ projectsLoading }),
   setLastSaveError: (lastSaveError) => set({ lastSaveError }),
+  setLastExportError: (lastExportError) => set({ lastExportError }),
 
   updateSettings: (partial) => {
     set((state) => {

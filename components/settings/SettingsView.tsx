@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   AlertCircle,
@@ -49,6 +49,7 @@ import {
 } from '@/services/supabase';
 import { useAppStore } from '@/store/useAppStore';
 import { ThemePreference, VideoFps, VideoResolution } from '@/lib/types';
+import type { DiagnosticExportResult } from '@/services/mp4Exporter';
 import { PWAInstallButton } from '@/components/PWAInstallButton';
 
 function formatBytes(bytes: number): string {
@@ -68,14 +69,19 @@ export function SettingsView() {
   const settings = useAppStore((s) => s.settings);
   const recentAccounts = useAppStore((s) => s.recentAccounts);
   const lastSaveError = useAppStore((s) => s.lastSaveError);
+  const lastExportError = useAppStore((s) => s.lastExportError);
+  const draft = useAppStore((s) => s.draft);
 
   const setHasApiKey = useAppStore((s) => s.setHasApiKey);
   const setModels = useAppStore((s) => s.setModels);
   const setModelsLoading = useAppStore((s) => s.setModelsLoading);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const setAuthSession = useAppStore((s) => s.setAuthSession);
+  const setLastExportError = useAppStore((s) => s.setLastExportError);
   const clearLocalCaches = useAppStore((s) => s.clearLocalCaches);
   const addToast = useAppStore((s) => s.addToast);
+
+  const diagAbortRef = useRef<AbortController | null>(null);
 
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [showKey, setShowKey] = useState(false);
@@ -93,6 +99,9 @@ export function SettingsView() {
     message: string;
     code?: string;
   } | null>(null);
+  const [testingExport, setTestingExport] = useState(false);
+  const [exportDiagStatus, setExportDiagStatus] = useState('');
+  const [diagResult, setDiagResult] = useState<DiagnosticExportResult | null>(null);
 
   // UI-only collapsible states (collapsed by default)
   const [dataOpen, setDataOpen] = useState(false);
@@ -125,6 +134,10 @@ export function SettingsView() {
         setUnsyncedLocalCount(rows.filter((r) => !r.synced).length);
       });
     }
+
+    return () => {
+      diagAbortRef.current?.abort();
+    };
   }, [user?.id]);
 
   const eligibleModels = useMemo(
@@ -292,6 +305,54 @@ export function SettingsView() {
       addToast({ type: 'error', title: 'Test insert error', message: msg });
     } finally {
       setTestingInsert(false);
+    }
+  };
+
+  const handleTestExport3s = async () => {
+    diagAbortRef.current?.abort();
+    const controller = new AbortController();
+    diagAbortRef.current = controller;
+
+    setTestingExport(true);
+    setDiagResult(null);
+    setExportDiagStatus('Starting 3s diagnostic export...');
+
+    try {
+      const { runDiagnosticExport } = await import('@/services/mp4Exporter');
+      const res = await runDiagnosticExport({
+        sceneDoc: draft.generatedScene,
+        resolution: settings.defaultResolution,
+        fps: settings.defaultFps,
+        lowEndMode: settings.lowEndMode,
+        signal: controller.signal,
+        onProgress: (p) => {
+          if (!controller.signal.aborted) {
+            setExportDiagStatus(`${p.attemptLabel} (${p.percent}%)`);
+          }
+        },
+        onError: (errInfo) => {
+          setLastExportError(errInfo);
+        },
+      });
+      if (controller.signal.aborted) return;
+      setDiagResult(res);
+      addToast({
+        type: res.success ? 'success' : 'error',
+        title: res.success ? '3s test export passed' : '3s test export failed',
+        message: res.success
+          ? `Completed in ${(res.timeTakenMs / 1000).toFixed(2)}s (${res.engine})`
+          : `${res.failingPhase ?? 'unknown'}: ${res.errorMessage ?? 'Export error'}`,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        addToast({ type: 'info', title: 'Diagnostic export cancelled' });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      addToast({ type: 'error', title: 'Diagnostic export error', message: msg });
+    } finally {
+      setTestingExport(false);
+      setExportDiagStatus('');
     }
   };
 
@@ -1083,6 +1144,21 @@ export function SettingsView() {
               </div>
             )}
 
+            {lastExportError && (
+              <div className="rounded-xl bg-rose-500/10 border border-rose-500/20 p-3 text-xs font-mono text-rose-500 dark:text-rose-400 space-y-1 break-all">
+                <p className="font-semibold">
+                  Last Export Error ({lastExportError.phase} · frame{' '}
+                  {lastExportError.frameIndex >= 0 ? lastExportError.frameIndex : 'n/a'})
+                </p>
+                <p>
+                  {lastExportError.errorName}: {lastExportError.errorMessage}
+                </p>
+                {lastExportError.attemptLabel && (
+                  <p className="text-[11px] opacity-80">{lastExportError.attemptLabel}</p>
+                )}
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-3">
               <button
                 type="button"
@@ -1112,6 +1188,104 @@ export function SettingsView() {
                     {testInsertResult.code ? `[${testInsertResult.code}] ` : ''}
                     {testInsertResult.message}
                   </span>
+                </div>
+              )}
+            </div>
+
+            {/* 3-Second Diagnostic Export Tool */}
+            <div className="pt-3 border-t border-zinc-200 dark:border-white/[0.08] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleTestExport3s()}
+                    disabled={testingExport}
+                    className="min-h-[44px] px-4 rounded-xl bg-zinc-900 dark:bg-white/[0.08] border border-zinc-900 dark:border-white/[0.12] text-white dark:text-zinc-100 text-xs font-semibold inline-flex items-center gap-2 hover:opacity-90 disabled:opacity-60 transition-all duration-150"
+                  >
+                    {testingExport && <Loader2 className="w-4 h-4 animate-spin" />}
+                    <span>{testingExport ? 'Exporting 3s...' : 'Test export (3 seconds)'}</span>
+                  </button>
+                  {testingExport && (
+                    <button
+                      type="button"
+                      onClick={() => diagAbortRef.current?.abort()}
+                      className="min-h-[44px] px-3 rounded-xl bg-zinc-100 dark:bg-white/[0.06] text-xs font-medium text-zinc-700 dark:text-zinc-200"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+                <span className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
+                  {draft.generatedScene ? 'Uses first 3s of current project' : 'Uses 3s sample scene'}
+                </span>
+              </div>
+
+              {testingExport && exportDiagStatus && (
+                <p className="text-xs font-mono text-zinc-500 dark:text-zinc-400">
+                  {exportDiagStatus}
+                </p>
+              )}
+
+              {diagResult && (
+                <div
+                  className={`rounded-xl border p-3.5 space-y-2.5 text-xs font-mono ${
+                    diagResult.success
+                      ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-rose-500/10 border-rose-500/20 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-sans font-semibold">
+                      {diagResult.success ? (
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-4 h-4 shrink-0" />
+                      )}
+                      {diagResult.success ? 'Diagnostic Export Passed' : 'Diagnostic Export Failed'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(JSON.stringify(diagResult, null, 2));
+                        addToast({ type: 'success', title: 'Diagnostic report copied' });
+                      }}
+                      className="min-h-[36px] px-2.5 rounded-lg bg-black/10 dark:bg-white/10 text-[11px] inline-flex items-center gap-1"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>Copy</span>
+                    </button>
+                  </div>
+
+                  <div className="space-y-1 text-[11px] break-all">
+                    <p>
+                      Time taken: {(diagResult.timeTakenMs / 1000).toFixed(2)}s
+                      {diagResult.attemptUsed ? ` · Attempt ${diagResult.attemptUsed}/4` : ''}
+                      {diagResult.engine ? ` · ${diagResult.engine}` : ''}
+                      {diagResult.outputSizeBytes !== null
+                        ? ` · ${formatBytes(diagResult.outputSizeBytes)}`
+                        : ''}
+                    </p>
+                    <p>
+                      Failing phase: {diagResult.failingPhase ?? 'none'}
+                      {diagResult.frameIndex !== null && diagResult.frameIndex >= 0
+                        ? ` (frame ${diagResult.frameIndex})`
+                        : ''}
+                    </p>
+                    {diagResult.errorMessage && (
+                      <p>
+                        Error: {diagResult.errorName}: {diagResult.errorMessage}
+                      </p>
+                    )}
+                    <p className="pt-1 opacity-90">
+                      Device: cores={diagResult.deviceInfo.hardwareConcurrency ?? 'n/a'} · mem=
+                      {diagResult.deviceInfo.deviceMemory ?? 'n/a'}GB · isConfigSupported=
+                      {String(diagResult.deviceInfo.isConfigSupported.supported)}
+                      {diagResult.deviceInfo.chosenConfig
+                        ? ` (${diagResult.deviceInfo.chosenConfig.codec} ${diagResult.deviceInfo.chosenConfig.width}x${diagResult.deviceInfo.chosenConfig.height})`
+                        : ''}
+                    </p>
+                    <p className="opacity-75">UA: {diagResult.deviceInfo.userAgent}</p>
+                  </div>
                 </div>
               )}
             </div>

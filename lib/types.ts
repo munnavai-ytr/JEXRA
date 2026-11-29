@@ -56,6 +56,19 @@ export interface SaveErrorInfo {
   timestamp: string;
 }
 
+export type ExportPhase = 'configure' | 'encode' | 'flush' | 'finalize' | 'transfer';
+
+export interface ExportErrorInfo {
+  phase: ExportPhase;
+  frameIndex: number;
+  errorName: string;
+  errorMessage: string;
+  attempt?: number;
+  attemptLabel?: string;
+  codec?: string;
+  timestamp: string;
+}
+
 export interface ExportedVideoRecord {
   id: string;
   projectId: string;

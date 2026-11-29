@@ -2,7 +2,7 @@
 
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
 import { getDimensionsForAspect, SceneDocument } from '@/lib/sceneSchema';
-import { VideoFps, VideoResolution } from '@/lib/types';
+import { ExportErrorInfo, ExportPhase, VideoFps, VideoResolution } from '@/lib/types';
 import {
   createRendererCache,
   ensureRendererFontsLoaded,
@@ -29,6 +29,11 @@ export interface ExportProgress {
   height: number;
   fps: number;
   statusMessage: string;
+  attempt: number;
+  totalAttempts: number;
+  attemptLabel: string;
+  lastFailureReason?: string;
+  attemptErrors: ExportErrorInfo[];
 }
 
 export interface ExportResult {
@@ -42,6 +47,8 @@ export interface ExportResult {
   fps: number;
   duration: number;
   engine: ExportEngineKind;
+  attemptUsed: number;
+  attemptErrors: ExportErrorInfo[];
 }
 
 export interface ExportOptions {
@@ -52,6 +59,61 @@ export interface ExportOptions {
   lowEndMode: boolean;
   signal: AbortSignal;
   onProgress: (progress: ExportProgress) => void;
+  onError?: (err: ExportErrorInfo) => void;
+}
+
+export interface DiagnosticDeviceInfo {
+  userAgent: string;
+  hardwareConcurrency: number | null;
+  deviceMemory: number | null;
+  chosenConfig: VideoEncoderConfig | null;
+  isConfigSupported: {
+    supported: boolean;
+    config?: VideoEncoderConfig;
+    error?: string;
+  };
+}
+
+export interface DiagnosticExportResult {
+  success: boolean;
+  failingPhase: ExportPhase | null;
+  frameIndex: number | null;
+  errorName: string | null;
+  errorMessage: string | null;
+  timeTakenMs: number;
+  engine: ExportEngineKind | null;
+  attemptUsed: number | null;
+  outputSizeBytes: number | null;
+  attemptErrors: ExportErrorInfo[];
+  deviceInfo: DiagnosticDeviceInfo;
+}
+
+export class ExportPhaseError extends Error {
+  phase: ExportPhase;
+  frameIndex: number;
+  errorName: string;
+
+  constructor(phase: ExportPhase, frameIndex: number, errorName: string, message: string) {
+    super(message);
+    this.name = errorName;
+    this.phase = phase;
+    this.frameIndex = frameIndex;
+    this.errorName = errorName;
+  }
+}
+
+export class ExportAggregateError extends Error {
+  lastError: ExportErrorInfo;
+  attemptErrors: ExportErrorInfo[];
+
+  constructor(lastError: ExportErrorInfo, attemptErrors: ExportErrorInfo[]) {
+    super(
+      `Export failed at ${lastError.phase} (frame ${lastError.frameIndex >= 0 ? lastError.frameIndex : 'n/a'}): ${lastError.errorName}: ${lastError.errorMessage}`
+    );
+    this.name = 'ExportAggregateError';
+    this.lastError = lastError;
+    this.attemptErrors = attemptErrors;
+  }
 }
 
 function toEvenDimension(val: number): number {
@@ -78,6 +140,36 @@ function sanitizeFilename(title: string, ext: string): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 48);
   return `${clean || 'jexra-video'}.${ext}`;
+}
+
+function toPhaseError(
+  fallbackPhase: ExportPhase,
+  fallbackFrameIndex: number,
+  err: unknown
+): ExportPhaseError {
+  if (err instanceof ExportPhaseError) return err;
+  if (err instanceof Error) {
+    return new ExportPhaseError(
+      fallbackPhase,
+      fallbackFrameIndex,
+      err.name || 'Error',
+      err.message || String(err)
+    );
+  }
+  return new ExportPhaseError(
+    fallbackPhase,
+    fallbackFrameIndex,
+    'Error',
+    String(err || 'Unknown export error')
+  );
+}
+
+function formatShortReason(info: ExportErrorInfo): string {
+  const framePart = info.frameIndex >= 0 ? ` @ frame ${info.frameIndex}` : '';
+  const msg = info.errorMessage.length > 90
+    ? `${info.errorMessage.slice(0, 87)}...`
+    : info.errorMessage;
+  return `${info.phase}${framePart}: ${msg}`;
 }
 
 async function findSupportedH264Config(
@@ -134,22 +226,83 @@ async function findSupportedH264Config(
   return null;
 }
 
+async function findSafeSoftwareH264Config(
+  width: number,
+  height: number,
+  fps: number,
+  reducedBitrate: number
+): Promise<VideoEncoderConfig | null> {
+  if (typeof VideoEncoder === 'undefined' || typeof VideoEncoder.isConfigSupported !== 'function') {
+    return null;
+  }
+
+  // Baseline-compatible AVC profiles with software encoder preference and 40% lower bitrate
+  const baselineCodecs = [
+    'avc1.42001f', // Baseline L3.1
+    'avc1.42E01E', // Constrained Baseline L3.0
+    'avc1.420028', // Baseline L4.0
+    'avc1.42001e', // Baseline L3.0
+  ];
+
+  for (const codec of baselineCodecs) {
+    const candidate: VideoEncoderConfig = {
+      codec,
+      width,
+      height,
+      bitrate: reducedBitrate,
+      framerate: fps,
+      hardwareAcceleration: 'prefer-software',
+      avc: { format: 'avc' },
+    };
+
+    try {
+      const result = await VideoEncoder.isConfigSupported(candidate);
+      if (result.supported) {
+        return {
+          ...candidate,
+          ...(result.config ?? {}),
+          hardwareAcceleration: 'prefer-software',
+          bitrate: reducedBitrate,
+        };
+      }
+    } catch {
+      // Try next baseline profile
+    }
+  }
+
+  return null;
+}
+
+interface AttemptContext {
+  attempt: number;
+  totalAttempts: number;
+  attemptLabel: string;
+  lastFailureReason?: string;
+  attemptErrors: ExportErrorInfo[];
+}
+
 async function encodeViaWorker(
   sceneDoc: SceneDocument,
   width: number,
   height: number,
   fps: number,
+  lowEndMode: boolean,
   codecConfig: VideoEncoderConfig,
+  attemptCtx: AttemptContext,
   signal: AbortSignal,
   onProgress: (progress: ExportProgress) => void
 ): Promise<Blob> {
-  const bitmapsMap = await preloadSceneImageBitmaps(sceneDoc);
-  const imageEntries: { id: string; bitmap: ImageBitmap }[] = [];
+  let imageEntries: { id: string; bitmap: ImageBitmap }[] = [];
   const transferables: Transferable[] = [];
 
-  for (const [id, bitmap] of bitmapsMap.entries()) {
-    imageEntries.push({ id, bitmap });
-    transferables.push(bitmap);
+  try {
+    const bitmapsMap = await preloadSceneImageBitmaps(sceneDoc);
+    for (const [id, bitmap] of bitmapsMap.entries()) {
+      imageEntries.push({ id, bitmap });
+      transferables.push(bitmap);
+    }
+  } catch (err) {
+    throw toPhaseError('configure', -1, err);
   }
 
   return new Promise<Blob>((resolve, reject) => {
@@ -166,7 +319,8 @@ async function encodeViaWorker(
           // Ignore
         }
       }
-      reject(err instanceof Error ? err : new Error('Worker creation failed.'));
+      imageEntries = [];
+      reject(toPhaseError('configure', -1, err));
       return;
     }
 
@@ -213,6 +367,11 @@ async function encodeViaWorker(
           height,
           fps,
           statusMessage: 'Encoding H.264 MP4 frames in background worker...',
+          attempt: attemptCtx.attempt,
+          totalAttempts: attemptCtx.totalAttempts,
+          attemptLabel: attemptCtx.attemptLabel,
+          lastFailureReason: attemptCtx.lastFailureReason,
+          attemptErrors: attemptCtx.attemptErrors,
         });
         return;
       }
@@ -234,7 +393,14 @@ async function encodeViaWorker(
       if (msg.type === 'error') {
         settled = true;
         cleanup();
-        reject(new Error(msg.message));
+        reject(
+          new ExportPhaseError(
+            msg.phase,
+            msg.frameIndex,
+            msg.errorName || 'WorkerError',
+            msg.message || 'Background export worker failed.'
+          )
+        );
       }
     };
 
@@ -242,7 +408,28 @@ async function encodeViaWorker(
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error(err.message || 'Background export worker failed.'));
+      reject(
+        new ExportPhaseError(
+          'transfer',
+          -1,
+          'WorkerError',
+          err.message || 'Background export worker crashed.'
+        )
+      );
+    };
+
+    worker.onmessageerror = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(
+        new ExportPhaseError(
+          'transfer',
+          -1,
+          'MessageError',
+          'Failed to deserialize message from export worker.'
+        )
+      );
     };
 
     const startPayload: WorkerStartMessage = {
@@ -251,11 +438,27 @@ async function encodeViaWorker(
       width,
       height,
       fps,
+      lowEndMode,
       codecConfig,
       imageEntries,
     };
 
-    worker.postMessage(startPayload, transferables);
+    try {
+      worker.postMessage(startPayload, transferables);
+    } catch (err) {
+      for (const entry of imageEntries) {
+        try {
+          entry.bitmap.close();
+        } catch {
+          // Ignore
+        }
+      }
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(toPhaseError('transfer', -1, err));
+      }
+    }
   });
 }
 
@@ -264,77 +467,151 @@ async function encodeViaMainThreadWebCodecs(
   width: number,
   height: number,
   fps: number,
+  lowEndMode: boolean,
   codecConfig: VideoEncoderConfig,
+  attemptCtx: AttemptContext,
   signal: AbortSignal,
   onProgress: (progress: ExportProgress) => void
 ): Promise<Blob> {
-  await ensureRendererFontsLoaded();
-  const images = await preloadSceneImages(sceneDoc);
+  let currentPhase: ExportPhase = 'configure';
+  let currentFrameIndex = -1;
+  let encoder: VideoEncoder | null = null;
+  let encoderError: ExportPhaseError | null = null;
+  let activeReject: ((err: Error) => void) | null = null;
 
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d', { alpha: false });
-  if (!ctx) {
-    throw new Error('Could not create 2D canvas context for export.');
+  const onSignalAbort = () => {
+    activeReject?.(new DOMException('Export cancelled', 'AbortError'));
+    activeReject = null;
+  };
+
+  if (signal.aborted) {
+    throw new DOMException('Export cancelled', 'AbortError');
   }
+  signal.addEventListener('abort', onSignalAbort, { once: true });
 
-  const totalDuration = Math.max(
-    0.5,
-    sceneDoc.scenes.reduce((acc, s) => acc + s.duration, 0)
-  );
-  const totalFrames = Math.max(1, Math.ceil(totalDuration * fps));
-  const frameDurationUs = Math.round(1_000_000 / fps);
-
-  const muxer = new Muxer({
-    target: new ArrayBufferTarget(),
-    video: {
-      codec: 'avc',
-      width,
-      height,
-      frameRate: fps,
-    },
-    fastStart: 'in-memory',
-    firstTimestampBehavior: 'offset',
-  });
-
-  let encoderError: Error | null = null;
-  const encoder = new VideoEncoder({
-    output: (chunk, meta) => {
-      muxer.addVideoChunk(chunk, meta);
-    },
-    error: (err) => {
-      encoderError = err instanceof Error ? err : new Error(String(err));
-    },
-  });
-
-  encoder.configure(codecConfig);
-  const cache = createRendererCache();
-  const startMs = performance.now();
+  const waitInterruptible = (ms: number) =>
+    new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (activeReject === onInterrupt) activeReject = null;
+        resolve();
+      }, ms);
+      const onInterrupt = (err: Error) => {
+        clearTimeout(timer);
+        if (activeReject === onInterrupt) activeReject = null;
+        reject(err);
+      };
+      activeReject = onInterrupt;
+    });
 
   try {
-    for (let i = 0; i < totalFrames; i++) {
-      if (signal.aborted) {
-        throw new DOMException('Export cancelled', 'AbortError');
+    currentPhase = 'configure';
+    await ensureRendererFontsLoaded();
+    if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
+
+    const images = await preloadSceneImages(sceneDoc);
+    if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) {
+      throw new ExportPhaseError(
+        'configure',
+        -1,
+        'CanvasError',
+        'Could not create 2D canvas context for export.'
+      );
+    }
+
+    const totalDuration = Math.max(
+      0.5,
+      sceneDoc.scenes.reduce((acc, s) => acc + s.duration, 0)
+    );
+    const totalFrames = Math.max(1, Math.ceil(totalDuration * fps));
+    const frameDurationUs = Math.max(1, Math.round(1_000_000 / fps));
+    const keyframeInterval = Math.max(1, Math.round(fps * 2));
+    const maxQueueSize = lowEndMode ? 2 : 4;
+
+    const muxer = new Muxer({
+      target: new ArrayBufferTarget(),
+      video: {
+        codec: 'avc',
+        width,
+        height,
+        frameRate: fps,
+      },
+      fastStart: 'in-memory',
+      firstTimestampBehavior: 'offset',
+    });
+
+    const failFromCallback = (err: unknown) => {
+      const wrapped = toPhaseError(currentPhase, currentFrameIndex, err);
+      if (!encoderError) {
+        encoderError = wrapped;
       }
+      activeReject?.(wrapped);
+      activeReject = null;
+    };
+
+    encoder = new VideoEncoder({
+      output: (chunk, meta) => {
+        try {
+          muxer.addVideoChunk(chunk, meta);
+        } catch (err) {
+          failFromCallback(err);
+        }
+      },
+      error: (err) => {
+        failFromCallback(err);
+      },
+    });
+
+    try {
+      encoder.configure(codecConfig);
+    } catch (err) {
+      throw toPhaseError('configure', -1, err);
+    }
+    if (encoderError) throw encoderError;
+
+    currentPhase = 'encode';
+    const cache = createRendererCache();
+    const startMs = performance.now();
+
+    for (let i = 0; i < totalFrames; i++) {
+      currentFrameIndex = i;
+      if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
       if (encoderError) throw encoderError;
 
-      while (encoder.encodeQueueSize >= 4) {
+      while (encoder.encodeQueueSize >= maxQueueSize) {
         if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
         if (encoderError) throw encoderError;
-        await new Promise((resolve) => setTimeout(resolve, 4));
+        await waitInterruptible(4);
       }
 
-      const t = i / fps;
-      renderFrame(ctx, sceneDoc, t, width, height, { images, cache });
+      if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
+      if (encoderError) throw encoderError;
 
+      const t = i / fps;
+      renderFrame(ctx, sceneDoc, t, width, height, { images, cache, lowEndMode });
+
+      const timestampUs = Math.trunc((i * 1_000_000) / fps);
       const frame = new VideoFrame(canvas, {
-        timestamp: Math.round((i * 1_000_000) / fps),
+        timestamp: timestampUs,
         duration: frameDurationUs,
       });
 
-      encoder.encode(frame, { keyFrame: i % (fps * 2) === 0 });
-      frame.close();
+      try {
+        encoder.encode(frame, { keyFrame: i % keyframeInterval === 0 });
+      } finally {
+        try {
+          frame.close();
+        } catch {
+          // Ignore frame close errors
+        }
+      }
+
+      if (encoderError) throw encoderError;
 
       if (i % 4 === 0 || i === totalFrames - 1) {
         const elapsedSec = (performance.now() - startMs) / 1000;
@@ -350,22 +627,98 @@ async function encodeViaMainThreadWebCodecs(
           width,
           height,
           fps,
-          statusMessage: 'Encoding H.264 MP4 frames...',
+          statusMessage: 'Encoding H.264 MP4 frames (main thread)...',
+          attempt: attemptCtx.attempt,
+          totalAttempts: attemptCtx.totalAttempts,
+          attemptLabel: attemptCtx.attemptLabel,
+          lastFailureReason: attemptCtx.lastFailureReason,
+          attemptErrors: attemptCtx.attemptErrors,
         });
         // Yield to UI thread so Cancel button stays responsive
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await waitInterruptible(0);
       }
     }
 
-    await encoder.flush();
+    currentPhase = 'flush';
+    currentFrameIndex = totalFrames - 1;
+    if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
     if (encoderError) throw encoderError;
-    muxer.finalize();
-    return new Blob([muxer.target.buffer], { type: 'video/mp4' });
-  } finally {
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const flushTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (activeReject === onInterrupt) activeReject = null;
+        reject(
+          new ExportPhaseError(
+            'flush',
+            currentFrameIndex,
+            'TimeoutError',
+            'VideoEncoder.flush() timed out after 30 seconds.'
+          )
+        );
+      }, 30_000);
+
+      const onInterrupt = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(flushTimer);
+        if (activeReject === onInterrupt) activeReject = null;
+        reject(err);
+      };
+      activeReject = onInterrupt;
+
+      encoder!
+        .flush()
+        .then(() => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(flushTimer);
+          if (activeReject === onInterrupt) activeReject = null;
+          resolve();
+        })
+        .catch((err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(flushTimer);
+          if (activeReject === onInterrupt) activeReject = null;
+          reject(toPhaseError('flush', currentFrameIndex, err));
+        });
+    });
+
+    if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
+    if (encoderError) throw encoderError;
+
+    let buffer: ArrayBuffer;
     try {
-      encoder.close();
-    } catch {
-      // Ignore close errors
+      currentPhase = 'finalize';
+      muxer.finalize();
+      buffer = muxer.target.buffer;
+    } catch (err) {
+      throw toPhaseError('finalize', currentFrameIndex, err);
+    }
+
+    try {
+      currentPhase = 'transfer';
+      return new Blob([buffer], { type: 'video/mp4' });
+    } catch (err) {
+      throw toPhaseError('transfer', currentFrameIndex, err);
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    throw toPhaseError(currentPhase, currentFrameIndex, err);
+  } finally {
+    activeReject = null;
+    signal.removeEventListener('abort', onSignalAbort);
+    if (encoder) {
+      try {
+        encoder.close();
+      } catch {
+        // Ignore close errors
+      }
     }
   }
 }
@@ -391,22 +744,39 @@ async function encodeViaMediaRecorderFallback(
   height: number,
   fps: number,
   bitrate: number,
+  lowEndMode: boolean,
+  attemptCtx: AttemptContext,
   signal: AbortSignal,
   onProgress: (progress: ExportProgress) => void
 ): Promise<{ blob: Blob; mimeType: string }> {
   if (typeof MediaRecorder === 'undefined') {
-    throw new Error('Neither WebCodecs nor MediaRecorder is supported in this browser.');
+    throw new ExportPhaseError(
+      'configure',
+      -1,
+      'UnsupportedError',
+      'MediaRecorder is not supported in this browser.'
+    );
   }
 
+  let currentFrameIndex = -1;
+
   await ensureRendererFontsLoaded();
+  if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
+
   const images = await preloadSceneImages(sceneDoc);
+  if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx || typeof canvas.captureStream !== 'function') {
-    throw new Error('Canvas stream capture is not supported in this browser.');
+    throw new ExportPhaseError(
+      'configure',
+      -1,
+      'UnsupportedError',
+      'Canvas stream capture is not supported in this browser.'
+    );
   }
 
   const totalDuration = Math.max(
@@ -417,10 +787,16 @@ async function encodeViaMediaRecorderFallback(
 
   const mimeType = pickMediaRecorderMimeType();
   const stream = canvas.captureStream(fps);
-  const recorder = new MediaRecorder(
-    stream,
-    mimeType ? { mimeType, videoBitsPerSecond: bitrate } : { videoBitsPerSecond: bitrate }
-  );
+  let recorder: MediaRecorder;
+  try {
+    recorder = new MediaRecorder(
+      stream,
+      mimeType ? { mimeType, videoBitsPerSecond: bitrate } : { videoBitsPerSecond: bitrate }
+    );
+  } catch (err) {
+    stream.getTracks().forEach((t) => t.stop());
+    throw toPhaseError('configure', -1, err);
+  }
 
   const chunks: BlobPart[] = [];
   recorder.ondataavailable = (e) => {
@@ -428,7 +804,7 @@ async function encodeViaMediaRecorderFallback(
   };
 
   const cache = createRendererCache();
-  renderFrame(ctx, sceneDoc, 0, width, height, { images, cache });
+  renderFrame(ctx, sceneDoc, 0, width, height, { images, cache, lowEndMode });
 
   return new Promise<{ blob: Blob; mimeType: string }>((resolve, reject) => {
     let rafId = 0;
@@ -459,25 +835,45 @@ async function encodeViaMediaRecorderFallback(
 
     signal.addEventListener('abort', onAbort, { once: true });
 
-    recorder.onerror = () => {
+    recorder.onerror = (ev) => {
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error('Real-time MediaRecorder fallback failed while recording canvas.'));
+      const recErr = (ev as unknown as { error?: Error }).error;
+      reject(
+        new ExportPhaseError(
+          'encode',
+          currentFrameIndex,
+          recErr?.name || 'MediaRecorderError',
+          recErr?.message || 'Real-time MediaRecorder fallback failed while recording canvas.'
+        )
+      );
     };
 
     recorder.onstop = () => {
       if (settled) return;
       settled = true;
       cleanup();
-      const outType = recorder.mimeType || mimeType || 'video/webm';
-      resolve({
-        blob: new Blob(chunks, { type: outType }),
-        mimeType: outType,
-      });
+      try {
+        const outType = recorder.mimeType || mimeType || 'video/webm';
+        resolve({
+          blob: new Blob(chunks, { type: outType }),
+          mimeType: outType,
+        });
+      } catch (err) {
+        reject(toPhaseError('finalize', currentFrameIndex, err));
+      }
     };
 
-    recorder.start(250);
+    try {
+      recorder.start(250);
+    } catch (err) {
+      settled = true;
+      cleanup();
+      reject(toPhaseError('configure', -1, err));
+      return;
+    }
+
     const startMs = performance.now();
     const minIntervalMs = 1000 / fps;
     let lastDrawMs = 0;
@@ -489,9 +885,24 @@ async function encodeViaMediaRecorderFallback(
       if (now - lastDrawMs >= minIntervalMs - 2) {
         lastDrawMs = now;
         const clamped = Math.min(totalDuration, elapsedSec);
-        renderFrame(ctx, sceneDoc, clamped, width, height, { images, cache });
+        const frameIdx = Math.min(totalFrames - 1, Math.max(0, Math.floor(clamped * fps)));
+        currentFrameIndex = frameIdx;
 
-        const currentFrame = Math.min(totalFrames, Math.max(1, Math.round(clamped * fps)));
+        try {
+          renderFrame(ctx, sceneDoc, clamped, width, height, { images, cache, lowEndMode });
+        } catch (err) {
+          settled = true;
+          try {
+            if (recorder.state !== 'inactive') recorder.stop();
+          } catch {
+            // Ignore
+          }
+          cleanup();
+          reject(toPhaseError('encode', frameIdx, err));
+          return;
+        }
+
+        const currentFrame = Math.min(totalFrames, frameIdx + 1);
         const percent = Math.min(99, Math.round((clamped / totalDuration) * 100));
         const etaSec = Math.max(0, totalDuration - clamped);
 
@@ -505,13 +916,21 @@ async function encodeViaMediaRecorderFallback(
           width,
           height,
           fps,
-          statusMessage:
-            'WebCodecs H.264 unavailable — recording in real time via MediaRecorder...',
+          statusMessage: 'Real-time mode, takes as long as the video — keep this tab active.',
+          attempt: attemptCtx.attempt,
+          totalAttempts: attemptCtx.totalAttempts,
+          attemptLabel: attemptCtx.attemptLabel,
+          lastFailureReason: attemptCtx.lastFailureReason,
+          attemptErrors: attemptCtx.attemptErrors,
         });
       }
 
       if (elapsedSec >= totalDuration) {
-        renderFrame(ctx, sceneDoc, totalDuration - 0.001, width, height, { images, cache });
+        renderFrame(ctx, sceneDoc, totalDuration - 0.001, width, height, {
+          images,
+          cache,
+          lowEndMode,
+        });
         if (recorder.state !== 'inactive') {
           recorder.stop();
         }
@@ -526,7 +945,7 @@ async function encodeViaMediaRecorderFallback(
 }
 
 export async function exportSceneToVideo(options: ExportOptions): Promise<ExportResult> {
-  const { projectId, sceneDoc, resolution, fps, lowEndMode, signal, onProgress } = options;
+  const { projectId, sceneDoc, resolution, fps, lowEndMode, signal, onProgress, onError } = options;
 
   // Enforce Low-end mode caps: max 720p and max 24fps
   const effectiveResolution: VideoResolution =
@@ -543,14 +962,83 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
     sceneDoc.scenes.reduce((acc, s) => acc + s.duration, 0)
   );
   const totalFrames = Math.max(1, Math.ceil(totalDuration * effectiveFps));
+  const totalAttempts = 4;
 
-  const h264Config = await findSupportedH264Config(width, height, effectiveFps, bitrate);
+  const attemptErrors: ExportErrorInfo[] = [];
+  let lastFailureReason = '';
 
-  let blob: Blob;
+  const recordFailure = (
+    attempt: number,
+    attemptLabel: string,
+    codec: string | undefined,
+    err: unknown
+  ): ExportErrorInfo => {
+    const phaseErr = toPhaseError('configure', -1, err);
+    const info: ExportErrorInfo = {
+      phase: phaseErr.phase,
+      frameIndex: phaseErr.frameIndex,
+      errorName: phaseErr.errorName,
+      errorMessage: phaseErr.message,
+      attempt,
+      attemptLabel,
+      codec,
+      timestamp: new Date().toISOString(),
+    };
+    console.error('[JEXRA Export]', {
+      attempt,
+      attemptLabel,
+      phase: info.phase,
+      frameIndex: info.frameIndex,
+      errorName: info.errorName,
+      errorMessage: info.errorMessage,
+      codec,
+      error: err,
+    });
+    attemptErrors.push(info);
+    onError?.(info);
+    lastFailureReason = formatShortReason(info);
+    return info;
+  };
+
+  let blob: Blob | null = null;
   let mimeType = 'video/mp4';
   let engine: ExportEngineKind = 'webcodecs';
+  let attemptUsed = 1;
 
-  if (h264Config) {
+  const hasWorkerSupport =
+    typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined';
+
+  // -------------------------------------------------------------------------
+  // ATTEMPT 1: Worker with current H.264 config
+  // -------------------------------------------------------------------------
+  const attempt1Label = 'Attempt 1 of 4 — Background worker (H.264)';
+  const h264Config = await findSupportedH264Config(width, height, effectiveFps, bitrate);
+
+  if (!hasWorkerSupport) {
+    recordFailure(
+      1,
+      attempt1Label,
+      h264Config?.codec,
+      new ExportPhaseError(
+        'configure',
+        -1,
+        'UnsupportedError',
+        'Web Worker or OffscreenCanvas unavailable'
+      )
+    );
+  } else if (!h264Config) {
+    recordFailure(
+      1,
+      attempt1Label,
+      undefined,
+      new ExportPhaseError(
+        'configure',
+        -1,
+        'NotSupportedError',
+        'No supported WebCodecs H.264 profile found'
+      )
+    );
+  } else {
     onProgress({
       engine: 'webcodecs',
       isRealtimeFallback: false,
@@ -561,66 +1049,205 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
       width,
       height,
       fps: effectiveFps,
-      statusMessage: 'Initializing H.264 WebCodecs encoder...',
+      statusMessage: 'Initializing H.264 worker encoder...',
+      attempt: 1,
+      totalAttempts,
+      attemptLabel: attempt1Label,
+      attemptErrors: [...attemptErrors],
     });
 
     try {
-      if (typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined') {
+      blob = await encodeViaWorker(
+        sceneDoc,
+        width,
+        height,
+        effectiveFps,
+        lowEndMode,
+        h264Config,
+        {
+          attempt: 1,
+          totalAttempts,
+          attemptLabel: attempt1Label,
+          attemptErrors: [...attemptErrors],
+        },
+        signal,
+        onProgress
+      );
+      attemptUsed = 1;
+      engine = 'webcodecs';
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      recordFailure(1, attempt1Label, h264Config.codec, err);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // ATTEMPT 2: Worker with prefer-software, baseline AVC, bitrate -40%
+  // -------------------------------------------------------------------------
+  const reducedBitrate = Math.max(400_000, Math.round(bitrate * 0.6));
+  let safeSoftwareConfig: VideoEncoderConfig | null = null;
+
+  if (!blob) {
+    if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
+    const attempt2Label = `Attempt 2 of 4 — switching to a safer mode because: ${lastFailureReason}`;
+    safeSoftwareConfig = await findSafeSoftwareH264Config(
+      width,
+      height,
+      effectiveFps,
+      reducedBitrate
+    );
+
+    if (!hasWorkerSupport) {
+      recordFailure(
+        2,
+        attempt2Label,
+        safeSoftwareConfig?.codec,
+        new ExportPhaseError(
+          'configure',
+          -1,
+          'UnsupportedError',
+          'Web Worker or OffscreenCanvas unavailable'
+        )
+      );
+    } else if (!safeSoftwareConfig) {
+      recordFailure(
+        2,
+        attempt2Label,
+        undefined,
+        new ExportPhaseError(
+          'configure',
+          -1,
+          'NotSupportedError',
+          'Software baseline H.264 config unsupported'
+        )
+      );
+    } else {
+      onProgress({
+        engine: 'webcodecs',
+        isRealtimeFallback: false,
+        percent: 0,
+        currentFrame: 0,
+        totalFrames,
+        etaSec: totalDuration,
+        width,
+        height,
+        fps: effectiveFps,
+        statusMessage: 'Trying software baseline H.264 in worker...',
+        attempt: 2,
+        totalAttempts,
+        attemptLabel: attempt2Label,
+        lastFailureReason,
+        attemptErrors: [...attemptErrors],
+      });
+
+      try {
         blob = await encodeViaWorker(
           sceneDoc,
           width,
           height,
           effectiveFps,
-          h264Config,
+          lowEndMode,
+          safeSoftwareConfig,
+          {
+            attempt: 2,
+            totalAttempts,
+            attemptLabel: attempt2Label,
+            lastFailureReason,
+            attemptErrors: [...attemptErrors],
+          },
           signal,
           onProgress
         );
-      } else {
-        blob = await encodeViaMainThreadWebCodecs(
-          sceneDoc,
-          width,
-          height,
-          effectiveFps,
-          h264Config,
-          signal,
-          onProgress
-        );
+        attemptUsed = 2;
+        engine = 'webcodecs';
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        recordFailure(2, attempt2Label, safeSoftwareConfig.codec, err);
       }
-    } catch (workerErr) {
-      if (workerErr instanceof DOMException && workerErr.name === 'AbortError') {
-        throw workerErr;
-      }
-      // Fallback to main-thread WebCodecs if Worker fails due to CSP/bundler
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // ATTEMPT 3: Main-thread WebCodecs with the Attempt 2 config
+  // -------------------------------------------------------------------------
+  if (!blob) {
+    if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
+    const attempt3Label = `Attempt 3 of 4 — switching to a safer mode because: ${lastFailureReason}`;
+
+    if (!safeSoftwareConfig) {
+      safeSoftwareConfig = await findSafeSoftwareH264Config(
+        width,
+        height,
+        effectiveFps,
+        reducedBitrate
+      );
+    }
+
+    if (!safeSoftwareConfig) {
+      recordFailure(
+        3,
+        attempt3Label,
+        undefined,
+        new ExportPhaseError(
+          'configure',
+          -1,
+          'NotSupportedError',
+          'Main-thread software baseline H.264 config unsupported'
+        )
+      );
+    } else {
+      onProgress({
+        engine: 'webcodecs',
+        isRealtimeFallback: false,
+        percent: 0,
+        currentFrame: 0,
+        totalFrames,
+        etaSec: totalDuration,
+        width,
+        height,
+        fps: effectiveFps,
+        statusMessage: 'Encoding software baseline H.264 on main thread...',
+        attempt: 3,
+        totalAttempts,
+        attemptLabel: attempt3Label,
+        lastFailureReason,
+        attemptErrors: [...attemptErrors],
+      });
+
       try {
         blob = await encodeViaMainThreadWebCodecs(
           sceneDoc,
           width,
           height,
           effectiveFps,
-          h264Config,
+          lowEndMode,
+          safeSoftwareConfig,
+          {
+            attempt: 3,
+            totalAttempts,
+            attemptLabel: attempt3Label,
+            lastFailureReason,
+            attemptErrors: [...attemptErrors],
+          },
           signal,
           onProgress
         );
-      } catch (webcodecsErr) {
-        if (webcodecsErr instanceof DOMException && webcodecsErr.name === 'AbortError') {
-          throw webcodecsErr;
-        }
-        engine = 'mediarecorder';
-        const fallback = await encodeViaMediaRecorderFallback(
-          sceneDoc,
-          width,
-          height,
-          effectiveFps,
-          bitrate,
-          signal,
-          onProgress
-        );
-        blob = fallback.blob;
-        mimeType = fallback.mimeType;
+        attemptUsed = 3;
+        engine = 'webcodecs';
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        recordFailure(3, attempt3Label, safeSoftwareConfig.codec, err);
       }
     }
-  } else {
-    engine = 'mediarecorder';
+  }
+
+  // -------------------------------------------------------------------------
+  // ATTEMPT 4: MediaRecorder real-time fallback
+  // -------------------------------------------------------------------------
+  if (!blob) {
+    if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
+    const attempt4Label = `Attempt 4 of 4 — switching to a safer mode because: ${lastFailureReason} (real-time mode, takes as long as the video)`;
+
     onProgress({
       engine: 'mediarecorder',
       isRealtimeFallback: true,
@@ -631,20 +1258,53 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
       width,
       height,
       fps: effectiveFps,
-      statusMessage:
-        'WebCodecs H.264 unavailable — recording in real time via MediaRecorder...',
+      statusMessage: 'Real-time mode, takes as long as the video — keep this tab active.',
+      attempt: 4,
+      totalAttempts,
+      attemptLabel: attempt4Label,
+      lastFailureReason,
+      attemptErrors: [...attemptErrors],
     });
-    const fallback = await encodeViaMediaRecorderFallback(
-      sceneDoc,
-      width,
-      height,
-      effectiveFps,
-      bitrate,
-      signal,
-      onProgress
-    );
-    blob = fallback.blob;
-    mimeType = fallback.mimeType;
+
+    try {
+      const fallback = await encodeViaMediaRecorderFallback(
+        sceneDoc,
+        width,
+        height,
+        effectiveFps,
+        reducedBitrate,
+        lowEndMode,
+        {
+          attempt: 4,
+          totalAttempts,
+          attemptLabel: attempt4Label,
+          lastFailureReason,
+          attemptErrors: [...attemptErrors],
+        },
+        signal,
+        onProgress
+      );
+      blob = fallback.blob;
+      mimeType = fallback.mimeType;
+      engine = 'mediarecorder';
+      attemptUsed = 4;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      const last = recordFailure(4, attempt4Label, pickMediaRecorderMimeType() || undefined, err);
+      throw new ExportAggregateError(last, attemptErrors);
+    }
+  }
+
+  if (!blob) {
+    const last =
+      attemptErrors[attemptErrors.length - 1] ?? {
+        phase: 'configure' as ExportPhase,
+        frameIndex: -1,
+        errorName: 'ExportError',
+        errorMessage: 'All export attempts failed.',
+        timestamp: new Date().toISOString(),
+      };
+    throw new ExportAggregateError(last, attemptErrors);
   }
 
   const ext = mimeType.includes('webm') ? 'webm' : 'mp4';
@@ -662,6 +1322,14 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
     height,
     fps: effectiveFps,
     statusMessage: 'Saving export to IndexedDB...',
+    attempt: attemptUsed,
+    totalAttempts,
+    attemptLabel:
+      attemptUsed === 1
+        ? attempt1Label
+        : `Completed on Attempt ${attemptUsed} of ${totalAttempts}`,
+    lastFailureReason: lastFailureReason || undefined,
+    attemptErrors: [...attemptErrors],
   });
 
   if (projectId) {
@@ -693,5 +1361,264 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
     fps: effectiveFps,
     duration: totalDuration,
     engine,
+    attemptUsed,
+    attemptErrors,
   };
+}
+
+export function sliceSceneDocToDuration(
+  sceneDoc: SceneDocument,
+  maxSeconds = 3
+): SceneDocument {
+  const slicedScenes: SceneDocument['scenes'] = [];
+  let remaining = Math.max(0.5, maxSeconds);
+
+  for (const scene of sceneDoc.scenes) {
+    if (remaining <= 0.05) break;
+    const take = Math.min(scene.duration, remaining);
+    const cloned = {
+      ...scene,
+      duration: Number(Math.max(0.5, take).toFixed(2)),
+      transitionOut: {
+        ...scene.transitionOut,
+        duration: Math.min(scene.transitionOut.duration, Math.max(0.15, take * 0.25)),
+      },
+    };
+    slicedScenes.push(cloned);
+    remaining -= take;
+  }
+
+  if (slicedScenes.length === 0 && sceneDoc.scenes[0]) {
+    slicedScenes.push({
+      ...sceneDoc.scenes[0],
+      duration: maxSeconds,
+    });
+  }
+
+  const totalDuration = Number(
+    slicedScenes.reduce((acc, s) => acc + s.duration, 0).toFixed(2)
+  );
+
+  return {
+    ...sceneDoc,
+    meta: {
+      ...sceneDoc.meta,
+      totalDuration,
+    },
+    scenes: slicedScenes,
+  };
+}
+
+export function buildDiagnosticSampleScene(
+  resolution: VideoResolution,
+  fps: VideoFps
+): SceneDocument {
+  const { width, height } = getDimensionsForAspect('9:16', resolution);
+  return {
+    meta: {
+      title: 'JEXRA 3s Diagnostic Export',
+      aspect: '9:16',
+      width,
+      height,
+      fps,
+      totalDuration: 3,
+      language: 'en',
+      palette: ['#09090b', '#F5C451', '#60A5FA', '#F8FAFC'],
+      fontFamily: 'Inter',
+    },
+    scenes: [
+      {
+        id: 'diag_scene_1',
+        duration: 3,
+        background: {
+          type: 'gradient',
+          colors: ['#09090b', '#171a26'],
+          angle: 135,
+          vignette: true,
+        },
+        narration: 'Diagnostic export test',
+        transitionOut: { type: 'fade', duration: 0.3 },
+        layers: [
+          {
+            id: 'diag_ring',
+            type: 'shape',
+            shape: 'roundRect',
+            x: 0.5,
+            y: 0.5,
+            w: 0.78,
+            h: 0.34,
+            anchor: 'center',
+            fill: '#13141a',
+            stroke: '#F5C451',
+            strokeWidth: 4,
+            radius: 28,
+            start: 0,
+            end: 3,
+            animations: [{ preset: 'popIn', start: 0, duration: 0.5, easing: 'backOut' }],
+          },
+          {
+            id: 'diag_title',
+            type: 'text',
+            text: 'JEXRA Diagnostic Export',
+            fontSize: 54,
+            fontWeight: 800,
+            color: '#F8FAFC',
+            align: 'center',
+            maxWidth: 0.7,
+            x: 0.5,
+            y: 0.47,
+            anchor: 'center',
+            start: 0,
+            end: 3,
+            animations: [{ preset: 'fadeIn', start: 0.1, duration: 0.4, easing: 'easeOut' }],
+          },
+          {
+            id: 'diag_sub',
+            type: 'text',
+            text: '3 second H.264 pipeline check',
+            fontSize: 30,
+            fontWeight: 600,
+            color: '#F5C451',
+            align: 'center',
+            maxWidth: 0.7,
+            x: 0.5,
+            y: 0.57,
+            anchor: 'center',
+            start: 0.15,
+            end: 3,
+            animations: [{ preset: 'slideUp', start: 0.15, duration: 0.4, easing: 'easeOut' }],
+          },
+        ],
+      },
+    ],
+  };
+}
+
+export async function runDiagnosticExport(params: {
+  sceneDoc?: SceneDocument | null;
+  resolution: VideoResolution;
+  fps: VideoFps;
+  lowEndMode: boolean;
+  signal: AbortSignal;
+  onProgress?: (progress: ExportProgress) => void;
+  onError?: (err: ExportErrorInfo) => void;
+}): Promise<DiagnosticExportResult> {
+  const { resolution, fps, lowEndMode, signal, onProgress, onError } = params;
+  const baseDoc = params.sceneDoc ?? buildDiagnosticSampleScene(resolution, fps);
+  const slicedDoc = sliceSceneDocToDuration(baseDoc, 3);
+
+  const effectiveResolution: VideoResolution =
+    lowEndMode && resolution === '1080p' ? '720p' : resolution;
+  const effectiveFps: VideoFps = lowEndMode ? 24 : fps;
+  const rawDims = getDimensionsForAspect(slicedDoc.meta.aspect, effectiveResolution);
+  const width = toEvenDimension(rawDims.width);
+  const height = toEvenDimension(rawDims.height);
+  const bitrate = getBitrateForResolution(effectiveResolution);
+
+  const nav = typeof navigator !== 'undefined'
+    ? (navigator as Navigator & { deviceMemory?: number })
+    : null;
+
+  const candidateConfig: VideoEncoderConfig = {
+    codec: Math.max(width, height) > 1280 ? 'avc1.64002a' : 'avc1.4d001f',
+    width,
+    height,
+    bitrate,
+    framerate: effectiveFps,
+    avc: { format: 'avc' },
+  };
+
+  let supportedInfo: DiagnosticDeviceInfo['isConfigSupported'] = {
+    supported: false,
+    error: 'VideoEncoder unavailable',
+  };
+  let chosenConfig: VideoEncoderConfig | null = candidateConfig;
+
+  if (typeof VideoEncoder !== 'undefined' && typeof VideoEncoder.isConfigSupported === 'function') {
+    const found = await findSupportedH264Config(width, height, effectiveFps, bitrate);
+    const configToCheck = found ?? candidateConfig;
+    chosenConfig = configToCheck;
+    try {
+      const check = await VideoEncoder.isConfigSupported(configToCheck);
+      supportedInfo = {
+        supported: Boolean(check.supported),
+        config: check.config,
+      };
+    } catch (err) {
+      supportedInfo = {
+        supported: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  const deviceInfo: DiagnosticDeviceInfo = {
+    userAgent: nav?.userAgent ?? 'Unknown',
+    hardwareConcurrency:
+      typeof nav?.hardwareConcurrency === 'number' ? nav.hardwareConcurrency : null,
+    deviceMemory: typeof nav?.deviceMemory === 'number' ? nav.deviceMemory : null,
+    chosenConfig,
+    isConfigSupported: supportedInfo,
+  };
+
+  const startedAt = performance.now();
+  try {
+    const res = await exportSceneToVideo({
+      sceneDoc: slicedDoc,
+      resolution,
+      fps,
+      lowEndMode,
+      signal,
+      onProgress: onProgress ?? (() => {}),
+      onError,
+    });
+    const timeTakenMs = Math.round(performance.now() - startedAt);
+    return {
+      success: true,
+      failingPhase: null,
+      frameIndex: null,
+      errorName: null,
+      errorMessage: null,
+      timeTakenMs,
+      engine: res.engine,
+      attemptUsed: res.attemptUsed,
+      outputSizeBytes: res.sizeBytes,
+      attemptErrors: res.attemptErrors,
+      deviceInfo,
+    };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    const timeTakenMs = Math.round(performance.now() - startedAt);
+    if (err instanceof ExportAggregateError) {
+      return {
+        success: false,
+        failingPhase: err.lastError.phase,
+        frameIndex: err.lastError.frameIndex,
+        errorName: err.lastError.errorName,
+        errorMessage: err.lastError.errorMessage,
+        timeTakenMs,
+        engine: null,
+        attemptUsed: null,
+        outputSizeBytes: null,
+        attemptErrors: err.attemptErrors,
+        deviceInfo,
+      };
+    }
+    const phaseErr = toPhaseError('configure', -1, err);
+    return {
+      success: false,
+      failingPhase: phaseErr.phase,
+      frameIndex: phaseErr.frameIndex,
+      errorName: phaseErr.errorName,
+      errorMessage: phaseErr.message,
+      timeTakenMs,
+      engine: null,
+      attemptUsed: null,
+      outputSizeBytes: null,
+      attemptErrors: [],
+      deviceInfo,
+    };
+  }
 }

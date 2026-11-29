@@ -4,6 +4,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Copy,
   Download,
   Film,
   Loader2,
@@ -12,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type { SceneDocument } from '@/lib/sceneSchema';
+import type { ExportErrorInfo } from '@/lib/types';
 import type { ExportProgress, ExportResult } from '@/services/mp4Exporter';
 import { useAppStore } from '@/store/useAppStore';
 
@@ -37,6 +41,43 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function buildTechnicalDetailsText(
+  errors: ExportErrorInfo[],
+  resolution: string,
+  fps: number,
+  lowEndMode: boolean
+): string {
+  const nav = typeof navigator !== 'undefined'
+    ? (navigator as Navigator & { deviceMemory?: number })
+    : null;
+
+  const header = [
+    'JEXRA Export Technical Details',
+    `Resolution: ${resolution} · FPS: ${fps} · Low-end mode: ${lowEndMode ? 'on' : 'off'}`,
+    `User Agent: ${nav?.userAgent ?? 'unknown'}`,
+    `CPU Cores: ${nav?.hardwareConcurrency ?? 'unknown'} · Memory (GB): ${nav?.deviceMemory ?? 'unknown'}`,
+    '',
+    'Attempts:',
+  ];
+
+  const lines = errors.map((err, idx) => {
+    const attemptNum = err.attempt ?? idx + 1;
+    const frameLabel = err.frameIndex >= 0 ? String(err.frameIndex) : 'n/a';
+    return [
+      `#${attemptNum} (${err.attemptLabel || 'Export attempt'})`,
+      `  Phase: ${err.phase}`,
+      `  Frame Index: ${frameLabel}`,
+      `  Error: ${err.errorName}: ${err.errorMessage}`,
+      err.codec ? `  Codec: ${err.codec}` : '',
+      `  Time: ${err.timestamp}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+  });
+
+  return [...header, ...lines].join('\n');
+}
+
 export function ExportModal({
   open,
   projectId,
@@ -46,6 +87,7 @@ export function ExportModal({
 }: ExportModalProps) {
   const settings = useAppStore((s) => s.settings);
   const addToast = useAppStore((s) => s.addToast);
+  const setLastExportError = useAppStore((s) => s.setLastExportError);
 
   const abortRef = useRef<AbortController | null>(null);
   const objectUrlRef = useRef<string | null>(null);
@@ -55,6 +97,8 @@ export function ExportModal({
   const [result, setResult] = useState<ExportResult | null>(null);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const [attemptErrors, setAttemptErrors] = useState<ExportErrorInfo[]>([]);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [sharing, setSharing] = useState(false);
 
   const revokeUrl = useCallback(() => {
@@ -74,12 +118,15 @@ export function ExportModal({
 
     setStatus('exporting');
     setErrorMsg('');
+    setAttemptErrors([]);
+    setDetailsOpen(false);
     setResult(null);
     setProgress(null);
 
     try {
       // Lazy-load export engine + mp4-muxer only when user exports
       const { exportSceneToVideo } = await import('@/services/mp4Exporter');
+
       const res = await exportSceneToVideo({
         projectId,
         sceneDoc,
@@ -90,7 +137,14 @@ export function ExportModal({
         onProgress: (p) => {
           if (!controller.signal.aborted) {
             setProgress(p);
+            if (p.attemptErrors.length > 0) {
+              setAttemptErrors(p.attemptErrors);
+            }
           }
+        },
+        onError: (errInfo) => {
+          setLastExportError(errInfo);
+          setAttemptErrors((prev) => [...prev, errInfo]);
         },
       });
 
@@ -100,6 +154,7 @@ export function ExportModal({
       objectUrlRef.current = url;
       setDownloadUrl(url);
       setResult(res);
+      setAttemptErrors(res.attemptErrors);
       setStatus('done');
       onExportSaved?.(res);
       addToast({
@@ -111,12 +166,42 @@ export function ExportModal({
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
       }
+
+      const { ExportAggregateError, ExportPhaseError } = await import('@/services/mp4Exporter');
+      if (err instanceof ExportAggregateError) {
+        setLastExportError(err.lastError);
+        setAttemptErrors(err.attemptErrors);
+        setErrorMsg(
+          `Video export failed after ${err.attemptErrors.length} attempts (${err.lastError.phase} phase): ${err.lastError.errorMessage}`
+        );
+      } else if (err instanceof ExportPhaseError) {
+        const info: ExportErrorInfo = {
+          phase: err.phase,
+          frameIndex: err.frameIndex,
+          errorName: err.errorName,
+          errorMessage: err.message,
+          timestamp: new Date().toISOString(),
+        };
+        setLastExportError(info);
+        setAttemptErrors((prev) => (prev.length > 0 ? prev : [info]));
+        setErrorMsg(`${err.phase} error: ${err.message}`);
+      } else {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Your browser could not encode this video. Try 720p or 480p in Settings.';
+        const info: ExportErrorInfo = {
+          phase: 'configure',
+          frameIndex: -1,
+          errorName: err instanceof Error ? err.name : 'Error',
+          errorMessage: msg,
+          timestamp: new Date().toISOString(),
+        };
+        setLastExportError(info);
+        setAttemptErrors((prev) => (prev.length > 0 ? prev : [info]));
+        setErrorMsg(msg);
+      }
       setStatus('error');
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Your browser could not encode this video. Try 720p or 480p in Settings.'
-      );
     }
   }, [
     projectId,
@@ -127,6 +212,7 @@ export function ExportModal({
     revokeUrl,
     onExportSaved,
     addToast,
+    setLastExportError,
   ]);
 
   useEffect(() => {
@@ -157,6 +243,21 @@ export function ExportModal({
     document.body.appendChild(a);
     a.click();
     a.remove();
+  };
+
+  const handleCopyDetails = async () => {
+    const text = buildTechnicalDetailsText(
+      attemptErrors,
+      settings.defaultResolution,
+      settings.defaultFps,
+      settings.lowEndMode
+    );
+    try {
+      await navigator.clipboard?.writeText(text);
+      addToast({ type: 'success', title: 'Technical details copied' });
+    } catch {
+      addToast({ type: 'error', title: 'Could not copy to clipboard' });
+    }
   };
 
   const handleShare = async () => {
@@ -213,7 +314,7 @@ export function ExportModal({
       aria-labelledby="export-modal-title"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
     >
-      <div className="w-full max-w-md rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.1] p-5 sm:p-6 shadow-2xl space-y-5">
+      <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.1] p-5 sm:p-6 shadow-2xl space-y-5">
         {/* Header */}
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
@@ -246,9 +347,15 @@ export function ExportModal({
         {/* Exporting State */}
         {status === 'exporting' && (
           <div className="space-y-4">
+            {progress?.attemptLabel && (
+              <div className="rounded-xl bg-zinc-100 dark:bg-white/[0.05] border border-zinc-200 dark:border-white/[0.08] px-3.5 py-2.5 text-xs font-medium text-zinc-800 dark:text-zinc-200">
+                {progress.attemptLabel}
+              </div>
+            )}
+
             {progress?.isRealtimeFallback && (
               <div className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-3.5 py-2.5 text-xs text-amber-600 dark:text-amber-300">
-                Your browser does not support WebCodecs H.264. Using real-time MediaRecorder fallback — please keep this tab active.
+                Real-time mode, takes as long as the video — please keep this tab active.
               </div>
             )}
 
@@ -281,6 +388,38 @@ export function ExportModal({
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
               {progress?.statusMessage ?? 'Preparing frame renderer...'}
             </p>
+
+            {attemptErrors.length > 0 && (
+              <div className="rounded-xl border border-zinc-200 dark:border-white/[0.08] bg-zinc-50 dark:bg-[#1a1b23] overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setDetailsOpen((v) => !v)}
+                  className="w-full min-h-[44px] px-3.5 flex items-center justify-between text-xs font-medium text-zinc-600 dark:text-zinc-300"
+                >
+                  <span>Technical details ({attemptErrors.length})</span>
+                  {detailsOpen ? (
+                    <ChevronUp className="w-4 h-4 text-zinc-400" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-zinc-400" />
+                  )}
+                </button>
+                {detailsOpen && (
+                  <div className="px-3.5 pb-3 pt-1 border-t border-zinc-200 dark:border-white/[0.06] space-y-2 max-h-40 overflow-y-auto font-mono text-[11px] text-zinc-600 dark:text-zinc-400">
+                    {attemptErrors.map((item, idx) => (
+                      <div key={`${item.timestamp}-${idx}`} className="space-y-0.5">
+                        <p className="text-zinc-800 dark:text-zinc-200 font-semibold">
+                          Attempt {item.attempt ?? idx + 1} · {item.phase} · frame{' '}
+                          {item.frameIndex >= 0 ? item.frameIndex : 'n/a'}
+                        </p>
+                        <p className="break-all">
+                          {item.errorName}: {item.errorMessage}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             <button
               type="button"
@@ -348,21 +487,73 @@ export function ExportModal({
           <div className="space-y-4">
             <div className="rounded-xl bg-rose-500/10 border border-rose-500/20 p-3.5 flex items-start gap-2.5 text-xs text-rose-600 dark:text-rose-400">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <p className="leading-relaxed">{errorMsg}</p>
+              <p className="leading-relaxed break-words">{errorMsg}</p>
             </div>
 
-            <div className="grid grid-cols-2 gap-2.5">
+            {attemptErrors.length > 0 && (
+              <div className="rounded-xl border border-zinc-200 dark:border-white/[0.08] bg-zinc-50 dark:bg-[#1a1b23] overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setDetailsOpen((v) => !v)}
+                  aria-expanded={detailsOpen}
+                  className="w-full min-h-[44px] px-3.5 flex items-center justify-between text-xs font-medium text-zinc-700 dark:text-zinc-200"
+                >
+                  <span>Technical details ({attemptErrors.length})</span>
+                  {detailsOpen ? (
+                    <ChevronUp className="w-4 h-4 text-zinc-400" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-zinc-400" />
+                  )}
+                </button>
+
+                {detailsOpen && (
+                  <div className="px-3.5 pb-3.5 pt-2 border-t border-zinc-200 dark:border-white/[0.06] space-y-2.5 max-h-48 overflow-y-auto font-mono text-[11px] text-zinc-600 dark:text-zinc-400">
+                    {attemptErrors.map((item, idx) => (
+                      <div
+                        key={`${item.timestamp}-${idx}`}
+                        className="rounded-lg bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.06] p-2.5 space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-zinc-900 dark:text-zinc-100 font-semibold">
+                          <span>Attempt {item.attempt ?? idx + 1}</span>
+                          <span>
+                            {item.phase} · frame {item.frameIndex >= 0 ? item.frameIndex : 'n/a'}
+                          </span>
+                        </div>
+                        <p className="text-rose-600 dark:text-rose-400 break-all">
+                          {item.errorName}: {item.errorMessage}
+                        </p>
+                        {item.codec && (
+                          <p className="text-[10px] text-zinc-500">Codec: {item.codec}</p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-2.5">
+              {attemptErrors.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyDetails()}
+                  className="min-h-[44px] px-3.5 rounded-xl bg-zinc-100 dark:bg-white/[0.08] text-xs font-medium text-zinc-800 dark:text-zinc-200 inline-flex items-center justify-center gap-1.5"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copy details</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onClose}
-                className="min-h-[44px] rounded-xl bg-zinc-100 dark:bg-white/[0.08] text-sm font-medium text-zinc-800 dark:text-zinc-200"
+                className="flex-1 min-h-[44px] rounded-xl bg-zinc-100 dark:bg-white/[0.08] text-sm font-medium text-zinc-800 dark:text-zinc-200"
               >
                 Close
               </button>
               <button
                 type="button"
                 onClick={() => void startExport()}
-                className="min-h-[44px] rounded-xl jexra-gradient text-zinc-950 text-sm font-semibold inline-flex items-center justify-center gap-1.5"
+                className="flex-1 min-h-[44px] rounded-xl jexra-gradient text-zinc-950 text-sm font-semibold inline-flex items-center justify-center gap-1.5"
               >
                 <RotateCcw className="w-4 h-4" />
                 <span>Retry</span>
