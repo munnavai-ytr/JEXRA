@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { callGemini } from './gemini';
+import { CharacterSpec } from '@/lib/characters';
 import {
   getDimensionsForAspect,
   normalizeAndClampScene,
@@ -11,6 +12,7 @@ import {
   SceneTransition,
   SINGLE_SCENE_RESPONSE_SCHEMA,
 } from '@/lib/sceneSchema';
+import { sanitizeSetName, SET_NAMES, SetName } from '@/lib/sets';
 import {
   getPaceMultiplier,
   getPaletteForStyle,
@@ -42,6 +44,7 @@ export interface GenerationProgress {
   repairAttempt?: number;
   resolvedStyle?: ReadyVideoStyleId;
   resolvedStyleName?: string;
+  cast?: CharacterSpec[];
 }
 
 export interface GenerateVideoInput {
@@ -69,6 +72,7 @@ export interface GenerateVideoInput {
 const BeatSchema = z.object({
   template: z.string().min(1),
   idea: z.string().min(1),
+  set: z.string().optional(),
 });
 
 const StylePlanSchema = z.object({
@@ -78,6 +82,7 @@ const StylePlanSchema = z.object({
     .string()
     .optional()
     .transform((v) => (isReadyConcreteStyleId(v) ? v : undefined)),
+  cast: z.array(z.unknown()).optional(),
   beats: z.array(BeatSchema).min(1).max(24),
 });
 
@@ -87,7 +92,8 @@ export interface VideoPlan {
   resolvedStyle: ReadyVideoStyleId;
   totalDuration: number;
   palette: string[];
-  beats: { template: string; idea: string }[];
+  cast?: CharacterSpec[];
+  beats: { template: string; idea: string; set?: SetName }[];
 }
 
 const PLAN_RESPONSE_SCHEMA: Record<string, unknown> = {
@@ -100,6 +106,26 @@ const PLAN_RESPONSE_SCHEMA: Record<string, unknown> = {
       type: 'STRING',
       enum: [...READY_VIDEO_STYLE_IDS],
     },
+    cast: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          id: { type: 'STRING' },
+          name: { type: 'STRING' },
+          age: { type: 'STRING', enum: ['child', 'adult', 'elder'] },
+          gender: { type: 'STRING', enum: ['male', 'female'] },
+          skin: { type: 'INTEGER' },
+          hair: { type: 'STRING', enum: ['short', 'long', 'bun', 'curly', 'bald'] },
+          hairColor: { type: 'STRING', enum: ['black', 'brown', 'gray', 'white', 'red', 'blonde'] },
+          beard: { type: 'STRING', enum: ['none', 'short', 'full'] },
+          headwear: { type: 'STRING', enum: ['none', 'cap', 'turban', 'scarf', 'hat'] },
+          outfit: { type: 'STRING', enum: ['tunic', 'shirt', 'dress', 'robe', 'suit'] },
+          topColor: { type: 'STRING' },
+          bottomColor: { type: 'STRING' },
+        },
+      },
+    },
     beats: {
       type: 'ARRAY',
       items: {
@@ -108,6 +134,7 @@ const PLAN_RESPONSE_SCHEMA: Record<string, unknown> = {
         properties: {
           template: { type: 'STRING' },
           idea: { type: 'STRING' },
+          set: { type: 'STRING' },
         },
       },
     },
@@ -179,20 +206,24 @@ function normalizeTemplateForStyle(
 
 function normalizeBeatsSequence(
   style: ReadyVideoStyleId,
-  rawBeats: { template: string; idea: string }[],
-  targetCount: number
-): { template: string; idea: string }[] {
+  rawBeats: { template: string; idea: string; set?: string }[],
+  targetCount: number,
+  usesCast = false
+): { template: string; idea: string; set?: SetName }[] {
   const kit = getStyleKit(style);
   const beats = rawBeats.slice(0, targetCount).map((b) => ({
     template: b.template,
     idea: b.idea.trim() || 'Key point',
+    ...(usesCast ? { set: sanitizeSetName(b.set) } : {}),
   }));
 
   while (beats.length < targetCount) {
-    const fallbackIdea = beats[beats.length - 1]?.idea || 'Key insight';
+    const prev = beats[beats.length - 1];
+    const fallbackIdea = prev?.idea || 'Key insight';
     beats.push({
       template: kit.fallbackTemplate,
       idea: fallbackIdea,
+      ...(usesCast ? { set: prev?.set ?? 'town-square' } : {}),
     });
   }
 
@@ -201,6 +232,7 @@ function normalizeBeatsSequence(
   const normalized = beats.map((beat, idx) => ({
     template: normalizeTemplateForStyle(style, beat.template, idx, beats.length),
     idea: beat.idea,
+    ...(beat.set ? { set: beat.set } : {}),
   }));
 
   // Prevent 3 identical consecutive templates in middle beats
@@ -244,8 +276,10 @@ function computeSceneDuration(
   const textDuration = 2.4 + chars / 22;
   const kitMin = kit.minDuration(template, slots);
   const base = Math.max(textDuration, kitMin);
-  const scaled = Math.min(7.8, Math.max(2.4, base)) * paceMul;
-  return Number(Math.min(8.8, Math.max(2.2, scaled)).toFixed(2));
+  const maxUnscaled = Math.max(7.8, kitMin);
+  const maxScaled = Math.max(8.8, kitMin * paceMul);
+  const scaled = Math.min(maxUnscaled, Math.max(2.4, base)) * paceMul;
+  return Number(Math.min(maxScaled, Math.max(2.2, scaled)).toFixed(2));
 }
 
 function getTemplateSpecPrompt(style: ReadyVideoStyleId): string {
@@ -354,6 +388,13 @@ export async function generateVideoProject(
     )
     .join('\n');
 
+  const anyCastKit = visibleKits.some((k) => Boolean(k.usesCast));
+  const castRules = anyCastKit
+    ? `\n- If resolvedStyle is "2d-character", ALSO include:
+  * "cast": 1-4 consistent characters ({ "id": "c1", "name": "...", "age": "child"|"adult"|"elder", "gender": "male"|"female", "skin": 1..6, "hair": "short"|"long"|"bun"|"curly"|"bald", "hairColor": "black"|"brown"|"gray"|"white"|"red"|"blonde", "beard": "none"|"short"|"full", "headwear": "none"|"cap"|"turban"|"scarf"|"hat", "outfit": "tunic"|"shirt"|"dress"|"robe"|"suit", "topColor": "#hex", "bottomColor": "#hex" }) with distinct outfit colors.
+  * "set" on each beat from (${SET_NAMES.join(', ')}).`
+    : '';
+
   const planSystem = `You are a senior motion-graphics video director for JEXRA.
 Plan exactly ${targetSceneCount} concise visual beats for a short video. Do NOT design layers, coordinates, or CSS.
 
@@ -362,7 +403,7 @@ RULES:
 - When writing Bengali ("bn"), write natural crisp Bengali without adding emojis inside text.
 ${selectionRules}
 - Available templates:
-${templatesRules}
+${templatesRules}${castRules}
 - Never repeat the same template 3 times in a row.
 ${
   isScriptSource
@@ -406,7 +447,16 @@ ${
   const kit = getStyleKit(resolvedStyle);
   const styleDef = getStyleById(resolvedStyle);
   const palette = getPaletteForStyle(resolvedStyle, input.paletteId);
-  const beats = normalizeBeatsSequence(resolvedStyle, parsedPlan.data.beats, targetSceneCount);
+  const resolvedCast: CharacterSpec[] | undefined =
+    kit.usesCast && kit.validateCast
+      ? kit.validateCast(parsedPlan.data.cast, palette)
+      : undefined;
+  const beats = normalizeBeatsSequence(
+    resolvedStyle,
+    parsedPlan.data.beats,
+    targetSceneCount,
+    Boolean(kit.usesCast)
+  );
   const language = parsedPlan.data.language || 'en';
   const planTitle = input.title.trim() || parsedPlan.data.title;
 
@@ -425,6 +475,7 @@ ${
     modelUsed: planRes.modelUsed,
     resolvedStyle,
     resolvedStyleName: styleDef.name,
+    ...(resolvedCast ? { cast: resolvedCast } : {}),
   });
 
   // =========================================================================
@@ -434,6 +485,12 @@ ${
   const filledEntries: { template: string; slots: Record<string, unknown>; narration: string }[] = [];
   let lastModelUsed = planRes.modelUsed;
   let usedFallbackLayout = false;
+
+  const castPromptSection = resolvedCast
+    ? `\nCAST MEMBERS (always reference these exact "id" values in slots):\n${JSON.stringify(
+        resolvedCast.map((c) => ({ id: c.id, name: c.name, age: c.age, gender: c.gender }))
+      )}\n`
+    : '';
 
   const fillSystem = `You are filling concise copy slots for ${styleDef.name} video templates.
 Do NOT output coordinates, colors, fonts, or layers. Output ONLY valid JSON:
@@ -447,7 +504,7 @@ Do NOT output coordinates, colors, fonts, or layers. Output ONLY valid JSON:
     }
   ]
 }
-
+${castPromptSection}
 ${getTemplateSpecPrompt(resolvedStyle)}
 
 CRITICAL COPY RULES:
@@ -472,11 +529,13 @@ CRITICAL COPY RULES:
       modelUsed: lastModelUsed,
       resolvedStyle,
       resolvedStyleName: styleDef.name,
+      ...(resolvedCast ? { cast: resolvedCast } : {}),
     });
 
     const batchPayload = batch.map((beat, offset) => ({
       sceneNumber: startIdx + offset + 1,
       template: beat.template,
+      ...(beat.set ? { set: beat.set } : {}),
       idea: beat.idea,
     }));
 
@@ -511,7 +570,8 @@ ${JSON.stringify(batchPayload, null, 2)}`;
             resolvedStyle,
             requestedTpl,
             entry?.slots ?? {},
-            beat.idea
+            beat.idea,
+            resolvedCast ? { cast: resolvedCast, beatSet: beat.set } : undefined
           );
           return {
             template: validated.template,
@@ -536,7 +596,8 @@ ${JSON.stringify(batchPayload, null, 2)}`;
           resolvedStyle,
           simpleTemplate,
           fallbackSlots,
-          beat.idea
+          beat.idea,
+          resolvedCast ? { cast: resolvedCast, beatSet: beat.set } : undefined
         );
         return {
           template: validated.template,
@@ -556,6 +617,7 @@ ${JSON.stringify(batchPayload, null, 2)}`;
       modelUsed: lastModelUsed,
       resolvedStyle,
       resolvedStyleName: styleDef.name,
+      ...(resolvedCast ? { cast: resolvedCast } : {}),
     });
   }
 
@@ -609,6 +671,8 @@ ${JSON.stringify(batchPayload, null, 2)}`;
       sceneIndex: idx,
       narration: entry.narration,
       uploadedImageId: input.uploadedImageId || undefined,
+      cast: resolvedCast,
+      set: beats[idx]?.set,
       transitionOut: {
         type: transitionType,
         duration: transitionDuration,
@@ -620,7 +684,7 @@ ${JSON.stringify(batchPayload, null, 2)}`;
       input.uploadedImageId &&
         scene.layers.some((l) => l.type === 'image' && l.imageId === input.uploadedImageId)
     );
-    if (input.uploadedImageId && !alreadyFeatured && idx === Math.min(1, filledEntries.length - 1)) {
+    if (input.uploadedImageId && !alreadyFeatured && !kit.usesCast && idx === Math.min(1, filledEntries.length - 1)) {
       scene.background = {
         type: 'image',
         colors: palette.bg,
@@ -663,6 +727,7 @@ ${JSON.stringify(batchPayload, null, 2)}`;
       palette: [palette.bg[0], palette.accent, palette.accent2, palette.text],
       fontFamily: kit.defaultFontFamily,
       style: resolvedStyle,
+      ...(resolvedCast ? { cast: resolvedCast } : {}),
     },
     scenes: builtScenes,
   };
@@ -686,6 +751,7 @@ ${JSON.stringify(batchPayload, null, 2)}`;
     resolvedStyle,
     totalDuration,
     palette: assembledDoc.meta.palette,
+    ...(resolvedCast ? { cast: resolvedCast } : {}),
     beats,
   };
 
@@ -696,6 +762,7 @@ ${JSON.stringify(batchPayload, null, 2)}`;
     modelUsed: lastModelUsed,
     resolvedStyle,
     resolvedStyleName: styleDef.name,
+    ...(resolvedCast ? { cast: resolvedCast } : {}),
   });
 
   input.onProgress?.({
@@ -705,6 +772,7 @@ ${JSON.stringify(batchPayload, null, 2)}`;
     modelUsed: lastModelUsed,
     resolvedStyle,
     resolvedStyleName: styleDef.name,
+    ...(resolvedCast ? { cast: resolvedCast } : {}),
   });
 
   return {
@@ -732,14 +800,24 @@ export async function regenerateSingleScene(params: {
   // Template-aware fast regeneration for Video Style scenes
   if (target.template) {
     const resolvedStyle: ReadyVideoStyleId = resolveReadyStyleId(sceneDoc.meta.style);
+    const kit = getStyleKit(resolvedStyle);
     const pace: VideoPace = params.pace ?? 'normal';
     const palette = params.paletteId
       ? getPaletteForStyle(resolvedStyle, params.paletteId)
       : findMatchingPaletteFromMeta(resolvedStyle, sceneDoc.meta.palette);
+    const cast =
+      kit.usesCast && kit.validateCast
+        ? kit.validateCast(sceneDoc.meta.cast, palette)
+        : undefined;
+    const castHint = cast
+      ? `\nCAST (keep exact character ids): ${JSON.stringify(
+          cast.map((c) => ({ id: c.id, name: c.name }))
+        )}`
+      : '';
 
     const systemInstruction = `You are regenerating ONE scene for a ${getStyleById(resolvedStyle).name} video in JEXRA.
 Return ONLY valid JSON: { "slots": { ... }, "narration": "..." }
-Use template "${target.template}".
+Use template "${target.template}".${castHint}
 ${getTemplateSpecPrompt(resolvedStyle)}
 Keep language consistent ("${sceneDoc.meta.language}"). No emojis inside Bengali text.`;
 
@@ -764,11 +842,13 @@ Current narration: ${target.narration || '(none)'}`;
         target.narration ||
         target.layers.find((l) => l.type === 'text' && l.text)?.text ||
         sceneDoc.meta.title;
+      const beatSet = target.background.set?.name;
       const validated = validateAndClampTemplateSlots(
         resolvedStyle,
         target.template,
         parsed.slots ?? {},
-        fallbackIdea
+        fallbackIdea,
+        cast ? { cast, beatSet } : undefined
       );
 
       const rebuilt = buildScene(resolvedStyle, validated.template, validated.slots, {
@@ -781,6 +861,8 @@ Current narration: ${target.narration || '(none)'}`;
         duration: target.duration,
         sceneIndex,
         uploadedImageId: params.uploadedImageId,
+        cast,
+        set: beatSet,
         narration:
           typeof parsed.narration === 'string' && parsed.narration.trim()
             ? parsed.narration.trim()

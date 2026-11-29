@@ -1,4 +1,10 @@
 import { z } from 'zod';
+import {
+  CHARACTER_EXPRESSIONS,
+  CHARACTER_POSES,
+  sanitizeCharacterSpec,
+} from './characters';
+import { SET_NAMES, SET_PROP_NAMES } from './sets';
 import { AspectRatio, VideoResolution } from './types';
 
 export const AspectRatioSchema = z.enum(['9:16', '16:9', '1:1', '4:5']);
@@ -47,6 +53,8 @@ export const LayerTypeSchema = z.enum([
   'particles',
   'icon',
   'path',
+  'character',
+  'bubble',
 ]);
 export const ShapeKindSchema = z.enum(['rect', 'roundRect', 'circle']);
 export const TextAlignSchema = z.enum(['left', 'center', 'right']);
@@ -101,6 +109,57 @@ export const PathPenSchema = z.object({
   color: z.string(),
 });
 
+export const CharacterPoseSchema = z.enum(CHARACTER_POSES);
+export const CharacterExpressionSchema = z.enum(CHARACTER_EXPRESSIONS);
+
+export const CharacterSpecSchema = z.object({
+  id: z.string().optional(),
+  name: z.string().optional(),
+  age: z.enum(['child', 'adult', 'elder']).default('adult'),
+  gender: z.enum(['male', 'female']).default('male'),
+  skin: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6)]).default(3),
+  hair: z.enum(['short', 'long', 'bun', 'curly', 'bald']).default('short'),
+  hairColor: z.enum(['black', 'brown', 'gray', 'white', 'red', 'blonde']).default('black'),
+  beard: z.enum(['none', 'short', 'full']).default('none'),
+  headwear: z.enum(['none', 'cap', 'turban', 'scarf', 'hat']).default('none'),
+  outfit: z.enum(['tunic', 'shirt', 'dress', 'robe', 'suit']).default('tunic'),
+  topColor: z.string().default('#D94E41'),
+  bottomColor: z.string().default('#2B3A55'),
+});
+
+export const CharacterPoseKeyframeSchema = z.object({
+  t: z.number().min(0),
+  pose: CharacterPoseSchema,
+  expression: CharacterExpressionSchema.optional(),
+});
+
+export const BubbleTailSchema = z.object({
+  x: z.number(),
+  y: z.number(),
+});
+
+export const SetNameSchema = z.enum(SET_NAMES);
+export const SetPropNameSchema = z.enum(SET_PROP_NAMES);
+
+export const SetConfigSchema = z.object({
+  name: SetNameSchema,
+  sky: z.string().optional(),
+  ground: z.string().optional(),
+  accent: z.string().optional(),
+  accent2: z.string().optional(),
+  outline: z.boolean().optional(),
+  seed: z.number().optional(),
+  props: z
+    .array(
+      z.object({
+        kind: SetPropNameSchema,
+        x: z.number(),
+        scale: z.number().optional(),
+      })
+    )
+    .optional(),
+});
+
 export const SceneLayerSchema = z.object({
   id: z.string().min(1),
   type: LayerTypeSchema,
@@ -145,6 +204,18 @@ export const SceneLayerSchema = z.object({
   lineCap: z.enum(['round', 'butt', 'square']).optional(),
   wobble: z.number().min(0).max(1).optional(),
   pen: PathPenSchema.optional(),
+  // 2D Character properties
+  cast: CharacterSpecSchema.optional(),
+  pose: CharacterPoseSchema.optional(),
+  expression: CharacterExpressionSchema.optional(),
+  facing: z.enum(['left', 'right']).optional(),
+  poseTimeline: z.array(CharacterPoseKeyframeSchema).optional(),
+  speak: z.array(z.tuple([z.number(), z.number()])).optional(),
+  outline: z.boolean().optional(),
+  outlineColor: z.string().optional(),
+  // Speech / Thought bubble properties
+  kind: z.enum(['speech', 'thought']).optional(),
+  tail: BubbleTailSchema.optional(),
   // Normalized positioning (0-1)
   x: z.number(),
   y: z.number(),
@@ -172,6 +243,7 @@ export const SceneBackgroundSchema = z.object({
   vignette: z.boolean().optional(),
   drift: z.boolean().optional(),
   blobs: z.array(BackgroundBlobSchema).optional(),
+  set: SetConfigSchema.optional(),
 });
 
 export const CameraKeyframeSchema = z.object({
@@ -210,6 +282,7 @@ export const SceneMetaSchema = z.object({
   palette: z.array(z.string()).min(1).default(['#09090b', '#F5C451', '#60A5FA', '#F8FAFC']),
   fontFamily: z.string().default('Inter'),
   style: z.string().optional(),
+  cast: z.array(CharacterSpecSchema).optional(),
 });
 
 export const SceneDocumentSchema = z.object({
@@ -299,11 +372,11 @@ export function normalizeAndClampScene(
     const x =
       layer.type === 'text'
         ? clamp(layer.x, 0.05, 0.95)
-        : clamp(layer.x, 0, 1);
+        : clamp(layer.x, -0.2, 1.2);
     const y =
       layer.type === 'text'
         ? clamp(layer.y, 0.05, 0.95)
-        : clamp(layer.y, 0, 1);
+        : clamp(layer.y, 0, 1.1);
 
     const fontSize =
       layer.fontSize !== undefined ? clamp(layer.fontSize, 16, 180) : 48;
@@ -335,15 +408,26 @@ export function normalizeAndClampScene(
       w,
       h,
       opacity: layer.opacity !== undefined ? clamp(layer.opacity, 0, 1) : undefined,
-      size: layer.size !== undefined ? clamp(layer.size, 12, 640) : undefined,
+      size: layer.size !== undefined ? clamp(layer.size, 12, 960) : undefined,
       strokeWidth: layer.strokeWidth !== undefined ? clamp(layer.strokeWidth, 0.5, 40) : undefined,
       wobble: layer.wobble !== undefined ? clamp(layer.wobble, 0, 1) : undefined,
       pen: layer.pen
         ? { color: sanitizeColor(layer.pen.color, palette[1] ?? '#F5C451') }
         : undefined,
+      cast: layer.cast ? sanitizeCharacterSpec(layer.cast, lIdx) : undefined,
+      poseTimeline: layer.poseTimeline?.map((pk) => ({
+        t: clamp(pk.t, 0, duration),
+        pose: pk.pose,
+        expression: pk.expression,
+      })),
+      speak: layer.speak?.map(([s, e]) => [clamp(s, 0, duration), clamp(e, 0, duration)] as [number, number]),
+      outlineColor: layer.outlineColor ? sanitizeColor(layer.outlineColor, '#1C1917') : undefined,
+      tail: layer.tail
+        ? { x: clamp(layer.tail.x, 0.02, 0.98), y: clamp(layer.tail.y, 0.02, 0.98) }
+        : undefined,
       motion: layer.motion?.map((m) => ({
         t: clamp(m.t, 0, duration),
-        x: clamp(m.x, -0.2, 1.2),
+        x: clamp(m.x, -0.25, 1.25),
         y: clamp(m.y, -0.2, 1.2),
         easing: m.easing ?? 'easeInOut',
       })),
@@ -394,6 +478,7 @@ export function normalizeAndClampScene(
         color: sanitizeColor(b.color, palette[1] ?? '#F5C451'),
         opacity: b.opacity !== undefined ? clamp(b.opacity, 0, 1) : 0.16,
       })),
+      set: scene.background.set,
     },
     narration: (scene.narration ?? '').trim(),
     transitionOut: {
@@ -441,6 +526,7 @@ export function normalizeAndClampSceneDocument(
       palette,
       fontFamily: doc.meta.fontFamily || 'Inter',
       style: doc.meta.style,
+      cast: doc.meta.cast?.map((c, idx) => sanitizeCharacterSpec(c, idx)),
     },
     scenes,
   };

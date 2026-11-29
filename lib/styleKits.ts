@@ -1,14 +1,26 @@
 import { z } from 'zod';
+import { CharacterSpec } from '@/lib/characters';
 import { ILLUSTRATION_NAMES } from '@/lib/illustrations';
 import { getDimensionsForAspect, SceneDocument, SceneItem } from '@/lib/sceneSchema';
+import { SET_NAMES } from '@/lib/sets';
 import {
   getPaletteForStyle,
   isReadyConcreteStyleId,
   READY_VIDEO_STYLE_IDS,
   ReadyVideoStyleId,
+  StylePalette,
   VideoStyleId,
 } from '@/lib/styles';
 import { AspectRatio } from '@/lib/types';
+import {
+  buildCharacter2dSampleDoc,
+  buildCharacter2dScene,
+  CHARACTER_2D_TEMPLATES,
+  Character2dValidateContext,
+  minDurationCharacter2d,
+  validateCastSpecs,
+  validateCharacter2dSlots,
+} from './templates/character2d';
 import { buildInfographicScene } from './templates/infographic';
 import { buildKineticScene } from './templates/kinetic';
 import {
@@ -42,12 +54,15 @@ export interface StyleKit {
   lastBeat: string;
   fallbackTemplate: string;
   defaultFontFamily: string;
+  usesCast?: boolean;
+  validateCast?: (rawCast: unknown, palette?: StylePalette) => CharacterSpec[];
   selectionHint: string;
   specPrompt: string;
   validateSlots: (
     templateId: string,
     rawSlots: unknown,
-    fallbackIdea: string
+    fallbackIdea: string,
+    context?: Character2dValidateContext
   ) => { template: string; slots: Record<string, unknown> };
   buildFallbackSlots: (idea: string) => Record<string, unknown>;
   buildScene: (
@@ -538,6 +553,38 @@ AVAILABLE TEMPLATES AND EXACT SLOTS:
     buildScene: buildScreencastScene,
     minDuration: minDurationScreencast,
     buildSampleDoc: buildScreencastSampleDoc,
+  },
+
+  '2d-character': {
+    id: '2d-character',
+    templates: CHARACTER_2D_TEMPLATES,
+    middleTemplates: ['dialogue', 'monologue', 'thought', 'reaction', 'walk', 'crowd'],
+    firstBeat: 'establishing',
+    lastBeat: 'monologue',
+    fallbackTemplate: 'monologue',
+    defaultFontFamily: 'Inter',
+    usesCast: true,
+    validateCast: validateCastSpecs,
+    selectionHint:
+      'Choose "2d-character" for stories, parables, historical scenes, character dialogues, everyday scenarios, or kids\' stories.',
+    specPrompt: `STYLE: 2D Character Animation (Consistent cast across sets + speech/thought bubbles)
+AVAILABLE SETS: ${SET_NAMES.join(', ')}
+AVAILABLE POSES: idle, talk, point, think, wave, walk, sit, shrug, surprised, cheer
+AVAILABLE EXPRESSIONS: neutral, happy, sad, surprised, angry, worried
+
+AVAILABLE TEMPLATES AND EXACT SLOTS (use character "id" from CAST for "who"):
+1. "establishing": { "set": set name, "title": string (<= 9 words with **highlight**), "who": charId, "who2"?: charId, "caption"?: string (<= 14 words) }
+2. "dialogue": { "set": set name, "leftWho": charId, "rightWho": charId, "lines": [{ "who": charId, "text": string (<= 14 words), "pose"?: pose, "expression"?: expression }] (2 to 3 short exchanges), "caption"?: string (<= 14 words) }
+3. "monologue": { "set": set name, "who": charId, "line": string (<= 14 words speech bubble), "pose"?: pose, "expression"?: expression, "caption": string (<= 15 words bottom summary with **highlight**) }
+4. "thought": { "set": set name, "who": charId, "thought": string (<= 14 words thought bubble), "expression"?: expression, "caption"?: string (<= 14 words) }
+5. "reaction": { "set": set name, "who": charId, "pose": "surprised"|"shrug"|"cheer"|"idle", "expression": expression, "bubble"?: string (<= 10 words), "caption": string (<= 14 words) }
+6. "walk": { "set": set name, "who": charId, "direction"?: "left"|"right", "bubble"?: string (<= 12 words), "caption": string (<= 14 words) }
+7. "crowd": { "set": set name, "who": charId, "bubble"?: string (<= 12 words), "caption": string (<= 14 words) }`,
+    validateSlots: validateCharacter2dSlots,
+    buildFallbackSlots: (idea) => ({ set: 'town-square', line: idea, caption: idea }),
+    buildScene: buildCharacter2dScene,
+    minDuration: minDurationCharacter2d,
+    buildSampleDoc: buildCharacter2dSampleDoc,
   },
 };
 

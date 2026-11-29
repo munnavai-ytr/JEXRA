@@ -1,7 +1,16 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Layers, Shapes } from 'lucide-react';
+import { Layers, Shapes, Users } from 'lucide-react';
+import {
+  CHARACTER_EXPRESSIONS,
+  CHARACTER_POSES,
+  CharacterExpression,
+  CharacterPose,
+  CharacterSpec,
+  DEFAULT_SAMPLE_CAST,
+  drawCharacter,
+} from '@/lib/characters';
 import { IllustrationDef, ILLUSTRATIONS } from '@/lib/illustrations';
 import { SceneDocument } from '@/lib/sceneSchema';
 import { getAllStyleKits } from '@/lib/styleKits';
@@ -149,13 +158,119 @@ function IllustrationDualPreview({ illo }: { illo: IllustrationDef }) {
   );
 }
 
+function CharacterTileCanvas({
+  cast,
+  pose,
+  expression,
+  facing,
+  outline,
+  speaking,
+  lowEndMode,
+}: {
+  cast: CharacterSpec;
+  pose: CharacterPose;
+  expression: CharacterExpression;
+  facing: 'left' | 'right';
+  outline: boolean;
+  speaking: boolean;
+  lowEndMode: boolean;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = 132;
+    const h = 148;
+    let visible = true;
+    let rafId = 0;
+    let lastTs = 0;
+    const startTs = performance.now();
+
+    const observer =
+      typeof IntersectionObserver !== 'undefined'
+        ? new IntersectionObserver(
+            (entries) => {
+              visible = Boolean(entries[0]?.isIntersecting);
+            },
+            { threshold: 0.05 }
+          )
+        : null;
+    observer?.observe(canvas);
+
+    const drawAt = (t: number) => {
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = outline ? '#F7EFE2' : '#13141a';
+      ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = outline ? '#D5BFA0' : '#1E2230';
+      ctx.fillRect(0, h - 22, w, 22);
+
+      ctx.save();
+      ctx.translate(w / 2, h - 20);
+      drawCharacter(ctx, {
+        cast,
+        pose,
+        expression,
+        facing,
+        speak: speaking ? [[0, 999]] : undefined,
+        localTime: t,
+        heightPx: 112,
+        anchor: 'bottomCenter',
+        outline,
+        lowEndMode,
+        seedKey: `${cast.id}_${pose}_${expression}`,
+      });
+      ctx.restore();
+    };
+
+    drawAt(0.7);
+    if (lowEndMode) {
+      return () => observer?.disconnect();
+    }
+
+    const tick = (now: number) => {
+      rafId = requestAnimationFrame(tick);
+      if (!visible) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (now - lastTs < 1000 / 24) return;
+      lastTs = now;
+      drawAt((now - startTs) / 1000);
+    };
+    rafId = requestAnimationFrame(tick);
+
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      observer?.disconnect();
+    };
+  }, [cast, pose, expression, facing, outline, speaking, lowEndMode]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      width={132}
+      height={148}
+      className="w-full aspect-[132/148] rounded-lg border border-white/[0.08]"
+    />
+  );
+}
+
+const SAMPLE_LABELS = ['Child', 'Adult M', 'Adult F', 'Elder M', 'Elder F', 'Turban'];
+
 const ASPECT_LIST: AspectRatio[] = ['9:16', '16:9', '1:1', '4:5'];
 
 export function DebugStyleTools({ lowEndMode }: { lowEndMode: boolean }) {
-  const [activeTab, setActiveTab] = useState<'none' | 'illustrations' | 'sampler'>('none');
+  const [activeTab, setActiveTab] = useState<'none' | 'illustrations' | 'sampler' | 'characters'>('none');
   const [samplerAspect, setSamplerAspect] = useState<AspectRatio>('9:16');
+  const [charMode, setCharMode] = useState<'idle' | 'walk' | 'talk'>('idle');
+  const [charFacing, setCharFacing] = useState<'right' | 'left'>('right');
+  const [charOutline, setCharOutline] = useState(false);
+  const [selectedCharIdx, setSelectedCharIdx] = useState(1);
 
   const kits = useMemo(() => getAllStyleKits(), []);
+  const selectedChar = DEFAULT_SAMPLE_CAST[selectedCharIdx] ?? DEFAULT_SAMPLE_CAST[0];
 
   return (
     <div className="pt-3 border-t border-zinc-200 dark:border-white/[0.08] space-y-3">
@@ -186,6 +301,19 @@ export function DebugStyleTools({ lowEndMode }: { lowEndMode: boolean }) {
         >
           <Layers className="w-4 h-4" />
           <span>Style sampler ({kits.length})</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab((prev) => (prev === 'characters' ? 'none' : 'characters'))}
+          className={`min-h-[44px] px-3.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-2 transition-colors ${
+            activeTab === 'characters'
+              ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-400'
+              : 'bg-zinc-100 dark:bg-white/[0.06] border-zinc-200 dark:border-white/[0.1] text-zinc-800 dark:text-zinc-200'
+          }`}
+        >
+          <Users className="w-4 h-4" />
+          <span>Character gallery ({DEFAULT_SAMPLE_CAST.length})</span>
         </button>
       </div>
 
@@ -256,6 +384,142 @@ export function DebugStyleTools({ lowEndMode }: { lowEndMode: boolean }) {
           </div>
         </div>
       )}
+
+      {activeTab === 'characters' && (
+        <div className="space-y-4 pt-1">
+          {/* Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              {(['idle', 'walk', 'talk'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setCharMode(m)}
+                  className={`min-h-[36px] px-3 rounded-lg font-mono text-xs border transition-colors ${
+                    charMode === m
+                      ? 'bg-[#F5C451]/15 border-[#F5C451]/50 text-[#F5C451] font-semibold'
+                      : 'bg-zinc-100 dark:bg-[#1a1b23] border-zinc-200 dark:border-white/[0.08] text-zinc-500'
+                  }`}
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setCharFacing((f) => (f === 'right' ? 'left' : 'right'))}
+                className="min-h-[36px] px-3 rounded-lg font-mono text-xs border bg-zinc-100 dark:bg-[#1a1b23] border-zinc-200 dark:border-white/[0.08] text-zinc-700 dark:text-zinc-300"
+              >
+                facing: {charFacing}
+              </button>
+              <button
+                type="button"
+                onClick={() => setCharOutline((o) => !o)}
+                className={`min-h-[36px] px-3 rounded-lg font-mono text-xs border transition-colors ${
+                  charOutline
+                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-400 font-semibold'
+                    : 'bg-zinc-100 dark:bg-[#1a1b23] border-zinc-200 dark:border-white/[0.08] text-zinc-500'
+                }`}
+              >
+                outline: {charOutline ? 'on' : 'off'}
+              </button>
+            </div>
+          </div>
+
+          {/* 6 Sample Characters */}
+          <div className="space-y-1.5">
+            <span className="text-[11px] font-mono text-zinc-500">
+              6 Sample Characters (tap one to inspect poses & expressions)
+            </span>
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+              {DEFAULT_SAMPLE_CAST.map((c, idx) => (
+                <button
+                  key={c.id || idx}
+                  type="button"
+                  onClick={() => setSelectedCharIdx(idx)}
+                  className={`rounded-xl p-1.5 border text-center space-y-1 transition-colors ${
+                    selectedCharIdx === idx
+                      ? 'bg-[#F5C451]/10 border-[#F5C451]/60'
+                      : 'bg-zinc-50 dark:bg-[#1a1b23] border-zinc-200 dark:border-white/[0.08]'
+                  }`}
+                >
+                  <CharacterTileCanvas
+                    cast={c}
+                    pose={charMode}
+                    expression="neutral"
+                    facing={charFacing}
+                    outline={charOutline}
+                    speaking={charMode === 'talk'}
+                    lowEndMode={lowEndMode}
+                  />
+                  <span className="block text-[10px] font-mono text-zinc-600 dark:text-zinc-300 truncate">
+                    {SAMPLE_LABELS[idx]}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* All 10 Poses */}
+          <div className="space-y-1.5">
+            <span className="text-[11px] font-mono text-zinc-500">
+              All 10 Poses ({SAMPLE_LABELS[selectedCharIdx]})
+            </span>
+            <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
+              {CHARACTER_POSES.map((pose) => (
+                <div
+                  key={pose}
+                  className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-1.5 text-center space-y-1"
+                >
+                  <CharacterTileCanvas
+                    cast={selectedChar}
+                    pose={pose}
+                    expression={pose === 'surprised' ? 'surprised' : pose === 'cheer' ? 'happy' : 'neutral'}
+                    facing={charFacing}
+                    outline={charOutline}
+                    speaking={pose === 'talk'}
+                    lowEndMode={lowEndMode}
+                  />
+                  <span className="block text-[10px] font-mono text-zinc-500 dark:text-zinc-400">
+                    {pose}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* All 6 Expressions */}
+          <div className="space-y-1.5">
+            <span className="text-[11px] font-mono text-zinc-500">
+              All 6 Expressions ({SAMPLE_LABELS[selectedCharIdx]})
+            </span>
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+              {CHARACTER_EXPRESSIONS.map((expr) => (
+                <div
+                  key={expr}
+                  className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-1.5 text-center space-y-1"
+                >
+                  <CharacterTileCanvas
+                    cast={selectedChar}
+                    pose="idle"
+                    expression={expr}
+                    facing={charFacing}
+                    outline={charOutline}
+                    speaking={charMode === 'talk'}
+                    lowEndMode={lowEndMode}
+                  />
+                  <span className="block text-[10px] font-mono text-zinc-500 dark:text-zinc-400">
+                    {expr}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
+

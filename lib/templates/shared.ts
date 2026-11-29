@@ -1,4 +1,6 @@
+import { CharacterSpec } from '@/lib/characters';
 import { SceneBackground, SceneLayer, SceneTransition, TextRun } from '@/lib/sceneSchema';
+import { SetName } from '@/lib/sets';
 import { getPaceMultiplier, StylePalette, VideoPace } from '@/lib/styles';
 import { AspectRatio } from '@/lib/types';
 
@@ -14,6 +16,8 @@ export interface TemplateBuildContext {
   narration?: string;
   transitionOut?: SceneTransition;
   uploadedImageId?: string;
+  cast?: CharacterSpec[];
+  set?: SetName;
 }
 
 export function clampStr(val: unknown, maxLen: number, fallback = ''): string {

@@ -13,7 +13,8 @@ export type ReadyVideoStyleId =
   | 'animated-infographic'
   | 'line-art'
   | 'whiteboard'
-  | 'screencast';
+  | 'screencast'
+  | '2d-character';
 
 export type VideoPace = 'calm' | 'normal' | 'fast';
 
@@ -26,6 +27,9 @@ export interface StylePalette {
   accent: string;
   accent2: string;
   card: string;
+  outline?: boolean;
+  sky?: string;
+  ground?: string;
 }
 
 export interface VideoStyleDefinition {
@@ -243,6 +247,61 @@ export const SCREENCAST_PALETTES: StylePalette[] = [
   },
 ];
 
+export const CHARACTER_2D_PALETTES: StylePalette[] = [
+  {
+    id: 'sunset-bazaar',
+    name: 'Sunset Bazaar',
+    bg: ['#F9A86A', '#FDE1A9'],
+    sky: '#F9A86A',
+    ground: '#C78652',
+    text: '#1E1B18',
+    muted: '#6B4F3B',
+    accent: '#D94E41',
+    accent2: '#2A7B76',
+    card: '#FFF8ED',
+    outline: false,
+  },
+  {
+    id: 'cream-storybook',
+    name: 'Cream Storybook',
+    bg: ['#F7EFE2', '#E8DBC5'],
+    sky: '#F7EFE2',
+    ground: '#D5BFA0',
+    text: '#1C1917',
+    muted: '#57534E',
+    accent: '#C2410C',
+    accent2: '#0F766E',
+    card: '#FFFDF9',
+    outline: true,
+  },
+  {
+    id: 'night-story',
+    name: 'Night Story',
+    bg: ['#11182C', '#1D2947'],
+    sky: '#11182C',
+    ground: '#26324D',
+    text: '#F8FAFC',
+    muted: '#94A3B8',
+    accent: '#F5C451',
+    accent2: '#38BDF8',
+    card: '#1D2842',
+    outline: false,
+  },
+  {
+    id: 'fresh-day',
+    name: 'Fresh Day',
+    bg: ['#BAE6FD', '#E0F2FE'],
+    sky: '#BAE6FD',
+    ground: '#86B87A',
+    text: '#0F172A',
+    muted: '#475569',
+    accent: '#EA580C',
+    accent2: '#2563EB',
+    card: '#FFFFFF',
+    outline: false,
+  },
+];
+
 export const VIDEO_STYLES: VideoStyleDefinition[] = [
   {
     id: 'auto',
@@ -303,9 +362,9 @@ export const VIDEO_STYLES: VideoStyleDefinition[] = [
     name: '2D Character Animation',
     tagBn: 'আঁকা চরিত্রের গল্প',
     tags: ['Story', 'Character'],
-    status: 'soon',
-    palettes: [],
-    templates: [],
+    status: 'ready',
+    palettes: CHARACTER_2D_PALETTES,
+    templates: ['establishing', 'dialogue', 'monologue', 'thought', 'reaction', 'walk', 'crowd'],
   },
   {
     id: 'documentary',

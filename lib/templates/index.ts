@@ -2,6 +2,7 @@ import { SceneDocument, SceneItem } from '@/lib/sceneSchema';
 import { getStyleKit } from '@/lib/styleKits';
 import { ReadyVideoStyleId, VideoStyleId } from '@/lib/styles';
 import { AspectRatio } from '@/lib/types';
+import { Character2dValidateContext } from './character2d';
 import { TemplateBuildContext } from './shared';
 
 export type { TemplateBuildContext } from './shared';
@@ -19,9 +20,10 @@ export function validateAndClampTemplateSlots(
   styleId: ReadyVideoStyleId | string,
   templateId: string,
   rawSlots: unknown,
-  fallbackIdea: string
+  fallbackIdea: string,
+  context?: Character2dValidateContext
 ): { template: string; slots: Record<string, unknown> } {
-  return getStyleKit(styleId).validateSlots(templateId, rawSlots, fallbackIdea);
+  return getStyleKit(styleId).validateSlots(templateId, rawSlots, fallbackIdea, context);
 }
 
 export function buildSampleDoc(

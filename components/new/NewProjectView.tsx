@@ -62,6 +62,7 @@ import {
 import { saveProjectWithLocalMirror } from '@/services/supabase';
 import { renderSceneThumbnailDataUrl } from '@/src/lib/renderer';
 import { useAppStore } from '@/store/useAppStore';
+import { CharacterSpec, drawCharacter } from '@/lib/characters';
 import { getStyleById, VideoStyleId } from '@/lib/styles';
 import { PreviewPlayer } from '@/components/preview/PreviewPlayer';
 import { ExportModal } from '@/components/preview/ExportModal';
@@ -117,6 +118,76 @@ const PIPELINE_STEPS = [
     Icon: Play,
   },
 ] as const;
+
+function CastPortraitMini({
+  spec,
+  lowEndMode,
+}: {
+  spec: CharacterSpec;
+  lowEndMode: boolean;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const size = 64;
+    let rafId = 0;
+    let lastTs = 0;
+    const startTs = performance.now();
+
+    const drawAt = (t: number) => {
+      ctx.clearRect(0, 0, size, size);
+      ctx.save();
+      ctx.translate(size / 2, size - 4);
+      drawCharacter(ctx, {
+        cast: spec,
+        pose: 'idle',
+        expression: 'happy',
+        facing: 'right',
+        localTime: t,
+        heightPx: 54,
+        anchor: 'bottomCenter',
+        lowEndMode,
+        seedKey: spec.id || spec.name,
+      });
+      ctx.restore();
+    };
+
+    drawAt(0.4);
+    if (lowEndMode) return;
+
+    const tick = (now: number) => {
+      rafId = requestAnimationFrame(tick);
+      if (now - lastTs < 1000 / 20) return;
+      lastTs = now;
+      drawAt((now - startTs) / 1000);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [spec, lowEndMode]);
+
+  return (
+    <div className="flex flex-col items-center gap-1">
+      <canvas
+        ref={canvasRef}
+        width={64}
+        height={64}
+        className="w-10 h-10 rounded-full bg-white/[0.04] border border-white/[0.08]"
+      />
+      {spec.name && (
+        <span className="text-[10px] text-zinc-400 max-w-[56px] truncate">
+          {spec.name}
+        </span>
+      )}
+    </div>
+  );
+}
 
 export function NewProjectView() {
   const user = useAppStore((s) => s.user);
@@ -897,6 +968,19 @@ Rules:
             </span>
           )}
         </div>
+
+        {/* [5b] CAST PORTRAITS (2D Character Animation) */}
+        {genProgress.cast && genProgress.cast.length > 0 && (
+          <div className="flex items-center justify-center gap-3 pt-1">
+            {genProgress.cast.map((c, ci) => (
+              <CastPortraitMini
+                key={c.id || ci}
+                spec={c}
+                lowEndMode={settings.lowEndMode}
+              />
+            ))}
+          </div>
+        )}
 
         {/* [6] ERROR STATE */}
         {isErrorStage && (
