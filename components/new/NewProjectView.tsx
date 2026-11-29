@@ -62,9 +62,11 @@ import {
 import { saveProjectWithLocalMirror } from '@/services/supabase';
 import { renderSceneThumbnailDataUrl } from '@/src/lib/renderer';
 import { useAppStore } from '@/store/useAppStore';
+import { getStyleById, VideoStyleId } from '@/lib/styles';
 import { PreviewPlayer } from '@/components/preview/PreviewPlayer';
 import { ExportModal } from '@/components/preview/ExportModal';
 import { SceneListEditor } from '@/components/preview/SceneListEditor';
+import { StylePicker } from './StylePicker';
 
 const ASPECT_OPTIONS: { value: AspectRatio; label: string; hint: string }[] = [
   { value: '9:16', label: '9:16', hint: 'Vertical' },
@@ -266,6 +268,9 @@ export function NewProjectView() {
         resolution: settings.defaultResolution,
         fps: settings.defaultFps,
         templateId: latestDraft.templateId,
+        style: latestDraft.style ?? 'auto',
+        paletteId: latestDraft.paletteId || undefined,
+        pace: latestDraft.pace ?? 'normal',
         generatedScene: sceneDoc ?? undefined,
         generatedModelUsed:
           overrides?.modelUsed ?? latestDraft.generatedModelUsed ?? (activeModel || undefined),
@@ -555,9 +560,13 @@ export function NewProjectView() {
         duration: draft.duration,
         customDurationSeconds: draft.customDurationSeconds,
         resolution: settings.defaultResolution,
+        style: draft.style ?? 'auto',
+        paletteId: draft.paletteId || undefined,
+        pace: draft.pace ?? 'normal',
         model: activeModel || undefined,
         signal: controller.signal,
         onProgress: (p) => setGenProgress(p),
+        onToast: addToast,
       });
 
       setDraft({
@@ -714,6 +723,8 @@ Rules:
         sceneDoc: draft.generatedScene,
         sceneIndex: index,
         uploadedImageId: draft.uploadedImageId || undefined,
+        pace: draft.pace ?? 'normal',
+        paletteId: draft.paletteId || undefined,
         model: activeModel || undefined,
       });
       const nextScenes = draft.generatedScene.scenes.map((s, i) =>
@@ -753,6 +764,18 @@ Rules:
       setDraft({ aspect, generatedScene: nextDoc });
       scheduleAutosave(nextDoc);
     }
+  };
+
+  const handleStyleSelect = (styleId: VideoStyleId) => {
+    const def = getStyleById(styleId);
+    const hasCurrentPalette = def.palettes.some((p) => p.id === draft.paletteId);
+    const nextPaletteId =
+      def.palettes.length > 0
+        ? hasCurrentPalette
+          ? draft.paletteId
+          : def.palettes[0].id
+        : '';
+    setDraft({ style: styleId, paletteId: nextPaletteId });
   };
 
   const isGenerating =
@@ -1231,7 +1254,20 @@ Rules:
             )}
           </div>
 
-          {/* Row 3: Output Info */}
+          {/* Row 3: Video Style Picker */}
+          <StylePicker
+            selectedStyle={draft.style ?? 'auto'}
+            selectedPaletteId={draft.paletteId ?? ''}
+            selectedPace={draft.pace ?? 'normal'}
+            aspect={draft.aspect}
+            lowEndMode={settings.lowEndMode}
+            onSelectStyle={handleStyleSelect}
+            onSelectPalette={(paletteId) => setDraft({ paletteId })}
+            onSelectPace={(pace) => setDraft({ pace })}
+            onToast={addToast}
+          />
+
+          {/* Row 4: Output Info */}
           <p className="text-[11px] text-zinc-500 dark:text-zinc-600 font-mono text-right">
             Output: {settings.defaultResolution} · {settings.defaultFps}fps · {draft.aspect}
           </p>

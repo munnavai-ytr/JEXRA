@@ -8,12 +8,22 @@ export const AnimationPresetSchema = z.enum([
   'fadeOut',
   'slideUp',
   'slideLeft',
+  'slideRight',
+  'slideDown',
   'zoomIn',
   'popIn',
+  'bounceIn',
   'typewriter',
   'float',
   'pulse',
   'spin',
+  'wordByWord',
+  'highlightSweep',
+  'countUp',
+  'drawOn',
+  'growBar',
+  'shake',
+  'blurIn',
 ]);
 
 export const EasingTypeSchema = z.enum(['linear', 'easeOut', 'easeInOut', 'backOut']);
@@ -25,7 +35,7 @@ export const LayerAnimationSchema = z.object({
   easing: EasingTypeSchema.default('easeOut'),
 });
 
-export const LayerTypeSchema = z.enum(['text', 'shape', 'image', 'line', 'particles']);
+export const LayerTypeSchema = z.enum(['text', 'shape', 'image', 'line', 'particles', 'icon']);
 export const ShapeKindSchema = z.enum(['rect', 'roundRect', 'circle']);
 export const TextAlignSchema = z.enum(['left', 'center', 'right']);
 export const AnchorSchema = z
@@ -40,11 +50,51 @@ export const AnchorSchema = z
   ])
   .default('center');
 
+export const TextRunSchema = z.object({
+  text: z.string(),
+  color: z.string().optional(),
+  weight: z.union([z.number(), z.string()]).optional(),
+  bg: z.string().optional(),
+});
+
+export const TextCounterSchema = z.object({
+  from: z.number(),
+  to: z.number(),
+  prefix: z.string().optional(),
+  suffix: z.string().optional(),
+  digits: z.enum(['en', 'bn']).optional(),
+  decimals: z.number().int().min(0).max(4).optional(),
+});
+
+export const LayerShadowSchema = z.object({
+  blur: z.number().min(0).optional(),
+  color: z.string().optional(),
+  y: z.number().optional(),
+  x: z.number().optional(),
+});
+
+export const LayerGradientSchema = z.object({
+  colors: z.array(z.string()).min(1),
+  angle: z.number().optional(),
+});
+
 export const SceneLayerSchema = z.object({
   id: z.string().min(1),
   type: LayerTypeSchema,
+  // Common visual extensions
+  opacity: z.number().min(0).max(1).optional(),
+  rotation: z.number().optional(),
+  shadow: LayerShadowSchema.optional(),
+  glow: z.string().optional(),
+  gradient: LayerGradientSchema.optional(),
+  strokeWidth: z.number().min(0).optional(),
+  letterSpacing: z.number().optional(),
+  lineHeight: z.number().min(0.8).max(3).optional(),
+  italic: z.boolean().optional(),
   // Text properties
   text: z.string().optional(),
+  runs: z.array(TextRunSchema).optional(),
+  counter: TextCounterSchema.optional(),
   fontSize: z.number().optional(),
   fontWeight: z.union([z.number(), z.string()]).optional(),
   color: z.string().optional(),
@@ -58,6 +108,12 @@ export const SceneLayerSchema = z.object({
   stroke: z.string().optional(),
   radius: z.number().optional(),
   imageId: z.string().optional(),
+  // Line endpoint properties
+  x2: z.number().optional(),
+  y2: z.number().optional(),
+  // Icon properties
+  name: z.string().optional(),
+  size: z.number().optional(),
   // Normalized positioning (0-1)
   x: z.number(),
   y: z.number(),
@@ -68,15 +124,27 @@ export const SceneLayerSchema = z.object({
   animations: z.array(LayerAnimationSchema).default([]),
 });
 
+export const BackgroundBlobSchema = z.object({
+  x: z.number(),
+  y: z.number(),
+  r: z.number().positive(),
+  color: z.string(),
+  opacity: z.number().min(0).max(1).optional(),
+});
+
 export const SceneBackgroundSchema = z.object({
   type: z.enum(['solid', 'gradient', 'image']),
   colors: z.array(z.string()).default(['#09090b', '#18181b']),
   angle: z.number().optional(),
   imageId: z.string().optional(),
+  pattern: z.enum(['none', 'dots', 'grid']).optional(),
+  vignette: z.boolean().optional(),
+  drift: z.boolean().optional(),
+  blobs: z.array(BackgroundBlobSchema).optional(),
 });
 
 export const SceneTransitionSchema = z.object({
-  type: z.enum(['fade', 'slide', 'zoom', 'wipe', 'none']),
+  type: z.enum(['fade', 'slide', 'zoom', 'wipe', 'push', 'none']),
   duration: z.number().min(0).max(2.5).default(0.5),
 });
 
@@ -87,6 +155,8 @@ export const SceneItemSchema = z.object({
   narration: z.string().default(''),
   transitionOut: SceneTransitionSchema.default({ type: 'fade', duration: 0.45 }),
   layers: z.array(SceneLayerSchema).min(1),
+  template: z.string().optional(),
+  slots: z.record(z.string(), z.unknown()).optional(),
 });
 
 export const SceneMetaSchema = z.object({
@@ -99,6 +169,7 @@ export const SceneMetaSchema = z.object({
   language: z.string().default('en'),
   palette: z.array(z.string()).min(1).default(['#09090b', '#F5C451', '#60A5FA', '#F8FAFC']),
   fontFamily: z.string().default('Inter'),
+  style: z.string().optional(),
 });
 
 export const SceneDocumentSchema = z.object({
@@ -112,6 +183,11 @@ export type LayerAnimation = z.infer<typeof LayerAnimationSchema>;
 export type LayerType = z.infer<typeof LayerTypeSchema>;
 export type ShapeKind = z.infer<typeof ShapeKindSchema>;
 export type AnchorType = z.infer<typeof AnchorSchema>;
+export type TextRun = z.infer<typeof TextRunSchema>;
+export type TextCounter = z.infer<typeof TextCounterSchema>;
+export type LayerShadow = z.infer<typeof LayerShadowSchema>;
+export type LayerGradient = z.infer<typeof LayerGradientSchema>;
+export type BackgroundBlob = z.infer<typeof BackgroundBlobSchema>;
 export type SceneLayer = z.infer<typeof SceneLayerSchema>;
 export type SceneBackground = z.infer<typeof SceneBackgroundSchema>;
 export type SceneTransition = z.infer<typeof SceneTransitionSchema>;
@@ -179,20 +255,20 @@ export function normalizeAndClampScene(
 
     const x =
       layer.type === 'text'
-        ? clamp(layer.x, 0.08, 0.92)
+        ? clamp(layer.x, 0.05, 0.95)
         : clamp(layer.x, 0, 1);
     const y =
       layer.type === 'text'
-        ? clamp(layer.y, 0.08, 0.92)
+        ? clamp(layer.y, 0.05, 0.95)
         : clamp(layer.y, 0, 1);
 
     const fontSize =
-      layer.fontSize !== undefined ? clamp(layer.fontSize, 18, 120) : 48;
+      layer.fontSize !== undefined ? clamp(layer.fontSize, 16, 180) : 48;
     const maxWidth =
-      layer.maxWidth !== undefined ? clamp(layer.maxWidth, 0.2, 0.92) : 0.84;
+      layer.maxWidth !== undefined ? clamp(layer.maxWidth, 0.12, 0.94) : 0.84;
 
-    const w = layer.w !== undefined ? clamp(layer.w, 0.01, 1.2) : undefined;
-    const h = layer.h !== undefined ? clamp(layer.h, 0.004, 1.2) : undefined;
+    const w = layer.w !== undefined ? clamp(layer.w, 0.004, 1.2) : undefined;
+    const h = layer.h !== undefined ? clamp(layer.h, 0.002, 1.2) : undefined;
 
     const animations = (layer.animations ?? []).map((anim) => ({
       preset: anim.preset,
@@ -206,6 +282,8 @@ export function normalizeAndClampScene(
       id: layer.id || `scene_${index + 1}_layer_${lIdx + 1}`,
       x,
       y,
+      x2: layer.x2 !== undefined ? clamp(layer.x2, 0, 1) : undefined,
+      y2: layer.y2 !== undefined ? clamp(layer.y2, 0, 1) : undefined,
       anchor: layer.anchor ?? 'center',
       start,
       end,
@@ -213,9 +291,33 @@ export function normalizeAndClampScene(
       maxWidth,
       w,
       h,
+      opacity: layer.opacity !== undefined ? clamp(layer.opacity, 0, 1) : undefined,
+      size: layer.size !== undefined ? clamp(layer.size, 12, 320) : undefined,
+      strokeWidth: layer.strokeWidth !== undefined ? clamp(layer.strokeWidth, 0.5, 40) : undefined,
+      lineHeight: layer.lineHeight !== undefined ? clamp(layer.lineHeight, 0.85, 2.5) : undefined,
       color: layer.color ? sanitizeColor(layer.color, palette[3] ?? '#F8FAFC') : undefined,
       fill: layer.fill ? sanitizeColor(layer.fill, palette[1] ?? '#F5C451') : undefined,
       stroke: layer.stroke ? sanitizeColor(layer.stroke, palette[2] ?? '#60A5FA') : undefined,
+      glow: layer.glow ? sanitizeColor(layer.glow, palette[1] ?? '#F5C451') : undefined,
+      shadow: layer.shadow
+        ? {
+            ...layer.shadow,
+            color: layer.shadow.color
+              ? sanitizeColor(layer.shadow.color, 'rgba(0,0,0,0.35)')
+              : undefined,
+          }
+        : undefined,
+      gradient: layer.gradient
+        ? {
+            colors: layer.gradient.colors.map((c) => sanitizeColor(c, palette[1] ?? '#F5C451')),
+            angle: layer.gradient.angle,
+          }
+        : undefined,
+      runs: layer.runs?.map((r) => ({
+        ...r,
+        color: r.color ? sanitizeColor(r.color, palette[3] ?? '#F8FAFC') : undefined,
+        bg: r.bg ? sanitizeColor(r.bg, palette[1] ?? '#F5C451') : undefined,
+      })),
       radius: layer.radius !== undefined ? clamp(layer.radius, 0, 200) : undefined,
       animations,
     };
@@ -229,6 +331,16 @@ export function normalizeAndClampScene(
       colors: bgColors,
       angle: scene.background.angle !== undefined ? clamp(scene.background.angle, 0, 360) : 135,
       imageId: scene.background.imageId,
+      pattern: scene.background.pattern,
+      vignette: scene.background.vignette,
+      drift: scene.background.drift,
+      blobs: scene.background.blobs?.map((b) => ({
+        x: clamp(b.x, -0.3, 1.3),
+        y: clamp(b.y, -0.3, 1.3),
+        r: clamp(b.r, 0.05, 1.5),
+        color: sanitizeColor(b.color, palette[1] ?? '#F5C451'),
+        opacity: b.opacity !== undefined ? clamp(b.opacity, 0, 1) : 0.16,
+      })),
     },
     narration: (scene.narration ?? '').trim(),
     transitionOut: {
@@ -236,6 +348,8 @@ export function normalizeAndClampScene(
       duration: transDur,
     },
     layers,
+    template: scene.template,
+    slots: scene.slots,
   };
 }
 
@@ -266,13 +380,14 @@ export function normalizeAndClampSceneDocument(
       language: doc.meta.language || 'en',
       palette,
       fontFamily: doc.meta.fontFamily || 'Inter',
+      style: doc.meta.style,
     },
     scenes,
   };
 }
 
 /**
- * Gemini REST API JSON Schema (Type enum strings) for Stage 2 Scene JSON output.
+ * Gemini REST API JSON Schema (Type enum strings) for legacy single-scene regeneration.
  */
 export const SCENE_RESPONSE_SCHEMA: Record<string, unknown> = {
   type: 'OBJECT',
@@ -316,7 +431,7 @@ export const SCENE_RESPONSE_SCHEMA: Record<string, unknown> = {
             type: 'OBJECT',
             required: ['type', 'duration'],
             properties: {
-              type: { type: 'STRING', enum: ['fade', 'slide', 'zoom', 'wipe', 'none'] },
+              type: { type: 'STRING', enum: ['fade', 'slide', 'zoom', 'wipe', 'push', 'none'] },
               duration: { type: 'NUMBER' },
             },
           },
@@ -327,7 +442,7 @@ export const SCENE_RESPONSE_SCHEMA: Record<string, unknown> = {
               required: ['id', 'type', 'x', 'y', 'start', 'animations'],
               properties: {
                 id: { type: 'STRING' },
-                type: { type: 'STRING', enum: ['text', 'shape', 'image', 'line', 'particles'] },
+                type: { type: 'STRING', enum: ['text', 'shape', 'image', 'line', 'particles', 'icon'] },
                 text: { type: 'STRING' },
                 fontSize: { type: 'NUMBER' },
                 fontWeight: { type: 'STRING' },
@@ -362,8 +477,11 @@ export const SCENE_RESPONSE_SCHEMA: Record<string, unknown> = {
                           'fadeOut',
                           'slideUp',
                           'slideLeft',
+                          'slideRight',
+                          'slideDown',
                           'zoomIn',
                           'popIn',
+                          'bounceIn',
                           'typewriter',
                           'float',
                           'pulse',
@@ -390,3 +508,4 @@ export const SINGLE_SCENE_RESPONSE_SCHEMA: Record<string, unknown> =
     string,
     unknown
   >;
+

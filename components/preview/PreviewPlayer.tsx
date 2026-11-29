@@ -111,6 +111,7 @@ export function PreviewPlayer({
       renderFrame(ctx, sceneDoc, t, targetW, targetH, {
         images: imagesRef.current,
         cache: cacheRef.current,
+        lowEndMode,
       });
     },
     [sceneDoc, lowEndMode]

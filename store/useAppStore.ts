@@ -14,6 +14,7 @@ import {
   VideoTemplate,
 } from '@/lib/types';
 import { SceneDocumentSchema } from '@/lib/sceneSchema';
+import { isValidStyleId } from '@/lib/styles';
 import { loadCachedValue, saveCachedValue } from '@/lib/cryptoVault';
 
 const SETTINGS_STORAGE_KEY = 'jexra_app_settings_v1';
@@ -54,6 +55,9 @@ const DEFAULT_DRAFT: NewProjectDraft = {
   uploadedImageId: '',
   uploadedTextContent: '',
   uploadedImageDataUrl: '',
+  style: 'auto',
+  paletteId: '',
+  pace: 'normal',
   generatedScene: null,
   generatedModelUsed: null,
 };
@@ -331,6 +335,12 @@ export const useAppStore = create<AppState>((set, get) => ({
           typeof sceneObj.uploadedTextPreview === 'string' ? sceneObj.uploadedTextPreview : '',
         uploadedImageDataUrl:
           typeof sceneObj.uploadedImagePreview === 'string' ? sceneObj.uploadedImagePreview : '',
+        style: isValidStyleId(sceneObj.style) ? sceneObj.style : 'auto',
+        paletteId: typeof sceneObj.paletteId === 'string' ? sceneObj.paletteId : '',
+        pace:
+          sceneObj.pace === 'calm' || sceneObj.pace === 'fast' || sceneObj.pace === 'normal'
+            ? sceneObj.pace
+            : 'normal',
         generatedScene: parsedGenerated?.success ? parsedGenerated.data : null,
         generatedModelUsed:
           typeof sceneObj.generatedModelUsed === 'string'

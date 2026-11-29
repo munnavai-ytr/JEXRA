@@ -1,4 +1,5 @@
 import type { SceneDocument } from './sceneSchema';
+import type { VideoPace, VideoStyleId } from './styles';
 
 export type AspectRatio = '9:16' | '16:9' | '1:1' | '4:5';
 export type DurationPreset = 'auto' | '15s' | '30s' | '60s' | 'custom';
@@ -27,6 +28,9 @@ export interface ProjectSceneData {
   resolution?: VideoResolution;
   fps?: VideoFps;
   templateId?: string;
+  style?: VideoStyleId;
+  paletteId?: string;
+  pace?: VideoPace;
   generatedScene?: SceneDocument;
   generatedModelUsed?: string;
 }
@@ -136,6 +140,9 @@ export interface NewProjectDraft {
   uploadedTextContent: string;
   uploadedImageDataUrl: string;
   templateId?: string;
+  style?: VideoStyleId;
+  paletteId?: string;
+  pace?: VideoPace;
   generatedScene: SceneDocument | null;
   generatedModelUsed: string | null;
 }

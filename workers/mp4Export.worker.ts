@@ -52,9 +52,9 @@ async function tryLoadWorkerFonts(): Promise<void> {
 
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 1600);
+    const timer = setTimeout(() => controller.abort(), 3500);
     const cssUrl =
-      'https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=Noto+Sans+Bengali:wght@400;600;700&family=Noto+Sans+Devanagari:wght@400;600;700&display=swap';
+      'https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@600;700&family=Inter:wght@400;600;700;800&family=Noto+Naskh+Arabic:wght@400;600;700&family=Noto+Sans+Bengali:wght@400;600;700;800&family=Noto+Sans+Devanagari:wght@400;600;700&display=swap';
     const res = await fetch(cssUrl, { signal: controller.signal });
     clearTimeout(timer);
     if (!res.ok) return;
@@ -66,17 +66,24 @@ async function tryLoadWorkerFonts(): Promise<void> {
       const body = match[1];
       const familyMatch = body.match(/font-family:\s*['"]?([^;'"]+)['"]?/i);
       const weightMatch = body.match(/font-weight:\s*(\d+)/i);
+      const styleMatch = body.match(/font-style:\s*([a-z]+)/i);
+      const rangeMatch = body.match(/unicode-range:\s*([^;]+)/i);
       const urlMatch = body.match(/url\((https:\/\/[^)]+\.woff2)\)/i);
       if (familyMatch && urlMatch) {
         const ff = new FontFace(familyMatch[1].trim(), `url(${urlMatch[1]})`, {
           weight: weightMatch ? weightMatch[1] : '400',
+          style: styleMatch ? styleMatch[1] : 'normal',
+          ...(rangeMatch ? { unicodeRange: rangeMatch[1].trim() } : {}),
         });
         fontSet.add(ff);
         loads.push(ff.load());
       }
-      if (loads.length >= 12) break;
+      if (loads.length >= 48) break;
     }
     await Promise.allSettled(loads);
+    if ('ready' in fontSet) {
+      await fontSet.ready.catch(() => undefined);
+    }
   } catch {
     // Fallback cleanly to built-in system fonts when offline
   }
