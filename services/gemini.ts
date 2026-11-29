@@ -96,14 +96,34 @@ export async function fetchGeminiModels(apiKey: string): Promise<GeminiModel[]> 
   return models;
 }
 
+export type GeminiThinkingMode = 'off' | 'low';
+
+export interface GeminiContentPart {
+  text?: string;
+  inlineData?: {
+    mimeType: string;
+    data: string;
+  };
+}
+
+export interface GeminiUsageStats {
+  prompt: number;
+  output: number;
+  thoughts: number;
+  total: number;
+}
+
 export interface CallGeminiOptions {
   model?: string;
   systemInstruction?: string;
   temperature?: number;
   maxOutputTokens?: number;
+  thinking?: GeminiThinkingMode;
   thinkingBudget?: number;
   responseMimeType?: string;
   responseSchema?: Record<string, unknown>;
+  parts?: GeminiContentPart[];
+  suppressToast?: boolean;
   signal?: AbortSignal;
   // Runtime overrides (optional; otherwise pulled from persisted store/settings)
   apiKey?: string;
@@ -120,7 +140,43 @@ export interface CallGeminiResult {
   modelUsed: string;
   usedFallback: boolean;
   attempts: number;
+  finishReason: string;
+  usage: GeminiUsageStats;
   raw: unknown;
+}
+
+function buildThinkingConfig(
+  modelId: string,
+  thinking?: GeminiThinkingMode,
+  thinkingBudget?: number
+): Record<string, unknown> | undefined {
+  if (thinkingBudget !== undefined && !thinking) {
+    return { thinkingBudget };
+  }
+  if (!thinking) return undefined;
+
+  const lower = modelId.toLowerCase();
+  const isFlash = lower.includes('flash') || lower.includes('lite') || lower.includes('hydrogen');
+  const isPro = lower.includes('pro') || lower.includes('neon') || lower.includes('argon') || lower.includes('carbon');
+
+  if (lower.includes('gemini-3') || lower.includes('gemini-4')) {
+    if (isFlash) {
+      return { thinkingLevel: thinking === 'low' ? 'LOW' : 'MINIMAL' };
+    }
+    if (isPro) {
+      return { thinkingLevel: 'LOW' };
+    }
+    return { thinkingLevel: thinking === 'low' ? 'LOW' : 'MINIMAL' };
+  }
+
+  if (lower.includes('2.5') || lower.includes('2-5')) {
+    if (isPro) {
+      return { thinkingBudget: 128 };
+    }
+    return { thinkingBudget: thinking === 'low' ? 128 : 0 };
+  }
+
+  return { thinkingBudget: thinking === 'low' ? 128 : 0 };
 }
 
 function isRetryableStatus(status: number): boolean {
@@ -225,7 +281,8 @@ export async function callGemini(
     const isFallbackModel = modelIdx > 0;
     const attemptsForThisModel = isFallbackModel ? 1 : 1 + maxRetries;
 
-    let allowThinkingConfig = options.thinkingBudget !== undefined;
+    let allowThinkingConfig =
+      options.thinking !== undefined || options.thinkingBudget !== undefined;
 
     for (let attempt = 0; attempt < attemptsForThisModel; attempt++) {
       totalAttempts += 1;
@@ -233,11 +290,18 @@ export async function callGemini(
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
       try {
         const endpoint = `${GEMINI_API_BASE}/models/${encodeURIComponent(currentModel)}:generateContent`;
+        const thinkingCfg = allowThinkingConfig
+          ? buildThinkingConfig(currentModel, options.thinking, options.thinkingBudget)
+          : undefined;
+        const userParts: GeminiContentPart[] =
+          options.parts && options.parts.length > 0
+            ? [...options.parts, ...(prompt ? [{ text: prompt }] : [])]
+            : [{ text: prompt }];
         const body: Record<string, unknown> = {
           contents: [
             {
               role: 'user',
-              parts: [{ text: prompt }],
+              parts: userParts,
             },
           ],
           generationConfig: {
@@ -245,9 +309,7 @@ export async function callGemini(
             ...(options.maxOutputTokens !== undefined
               ? { maxOutputTokens: options.maxOutputTokens }
               : {}),
-            ...(allowThinkingConfig && options.thinkingBudget !== undefined
-              ? { thinkingConfig: { thinkingBudget: options.thinkingBudget } }
-              : {}),
+            ...(thinkingCfg ? { thinkingConfig: thinkingCfg } : {}),
             ...(options.responseMimeType ? { responseMimeType: options.responseMimeType } : {}),
             ...(options.responseSchema ? { responseSchema: options.responseSchema } : {}),
           },
@@ -312,20 +374,39 @@ export async function callGemini(
 
         const json = (await res.json()) as {
           candidates?: Array<{
-            content?: { parts?: Array<{ text?: string }> };
+            finishReason?: string;
+            content?: { parts?: Array<{ text?: string; thought?: boolean }> };
           }>;
+          usageMetadata?: {
+            promptTokenCount?: number;
+            candidatesTokenCount?: number;
+            thoughtsTokenCount?: number;
+            totalTokenCount?: number;
+          };
         };
         clearTimeout(timeoutId);
         timeoutId = undefined;
 
+        const firstCandidate = json.candidates?.[0];
+        const finishReason = firstCandidate?.finishReason || 'STOP';
         const text =
-          json.candidates?.[0]?.content?.parts
-            ?.map((part) => part.text ?? '')
+          firstCandidate?.content?.parts
+            ?.filter((part) => !part.thought)
+            .map((part) => part.text ?? '')
             .join('')
             .trim() ?? '';
 
-        if (!text) {
-          lastError = new Error(`Model ${currentModel} returned an empty response.`);
+        const usage: GeminiUsageStats = {
+          prompt: json.usageMetadata?.promptTokenCount ?? 0,
+          output: json.usageMetadata?.candidatesTokenCount ?? 0,
+          thoughts: json.usageMetadata?.thoughtsTokenCount ?? 0,
+          total: json.usageMetadata?.totalTokenCount ?? 0,
+        };
+
+        if (!text && finishReason !== 'MAX_TOKENS') {
+          lastError = new Error(
+            `Model ${currentModel} returned an empty response (finishReason=${finishReason}).`
+          );
           if (attempt < attemptsForThisModel - 1) {
             const backoffMs = 600 * Math.pow(2, attempt) + Math.floor(Math.random() * 200);
             await sleep(backoffMs, options.signal);
@@ -334,19 +415,23 @@ export async function callGemini(
           break;
         }
 
-        notify({
-          type: isFallbackModel ? 'warning' : 'success',
-          title: isFallbackModel ? `Switched to backup model` : `Model used: ${currentModel}`,
-          message: isFallbackModel
-            ? `Primary model failed; completed with ${currentModel}.`
-            : undefined,
-        });
+        if (!options.suppressToast) {
+          notify({
+            type: isFallbackModel ? 'warning' : 'success',
+            title: isFallbackModel ? `Switched to backup model` : `Model used: ${currentModel}`,
+            message: isFallbackModel
+              ? `Primary model failed; completed with ${currentModel}.`
+              : undefined,
+          });
+        }
 
         return {
           text,
           modelUsed: currentModel,
           usedFallback: isFallbackModel,
           attempts: totalAttempts,
+          finishReason,
+          usage,
           raw: json,
         };
       } catch (err) {

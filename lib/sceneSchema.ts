@@ -255,6 +255,9 @@ export const SceneItemSchema = z.object({
   transitionOut: SceneTransitionSchema.default({ type: 'fade', duration: 0.45 }),
   layers: z.array(SceneLayerSchema).min(1),
   camera: z.array(CameraKeyframeSchema).optional(),
+  kind: z.string().optional(),
+  tree: z.unknown().optional(),
+  fx: z.unknown().optional(),
   template: z.string().optional(),
   slots: z.record(z.string(), z.unknown()).optional(),
 });
@@ -482,6 +485,9 @@ export function normalizeAndClampScene(
       cy: clamp(k.cy, 0, 1),
       easing: k.easing ?? 'easeInOut',
     })),
+    kind: scene.kind,
+    tree: scene.tree,
+    fx: scene.fx,
     template: scene.template,
     slots: scene.slots,
   };

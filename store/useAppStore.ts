@@ -4,6 +4,7 @@ import { create } from 'zustand';
 import type { User } from '@supabase/supabase-js';
 import {
   AppSettings,
+  EngineGenerationReport,
   ExportErrorInfo,
   GeminiModel,
   NewProjectDraft,
@@ -39,6 +40,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   defaultFps: 24,
   lowEndMode: false,
   lowEndAutoDetected: false,
+  reviewWithAi: false,
   theme: 'dark',
 };
 
@@ -78,6 +80,7 @@ interface AppState {
   projectsLoading: boolean;
   lastSaveError: SaveErrorInfo | null;
   lastExportError: ExportErrorInfo | null;
+  lastGenerationReport: EngineGenerationReport | null;
 
   // Settings & Draft
   settings: AppSettings;
@@ -97,6 +100,7 @@ interface AppState {
   setProjectsLoading: (loading: boolean) => void;
   setLastSaveError: (err: SaveErrorInfo | null) => void;
   setLastExportError: (err: ExportErrorInfo | null) => void;
+  setLastGenerationReport: (report: EngineGenerationReport | null) => void;
   updateSettings: (partial: Partial<AppSettings>) => void;
   setDraft: (partial: Partial<NewProjectDraft>) => void;
   prefillFromTemplate: (template: VideoTemplate) => void;
@@ -142,6 +146,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   projectsLoading: false,
   lastSaveError: null,
   lastExportError: null,
+  lastGenerationReport: null,
 
   settings: DEFAULT_SETTINGS,
   draft: DEFAULT_DRAFT,
@@ -259,6 +264,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   setProjectsLoading: (projectsLoading) => set({ projectsLoading }),
   setLastSaveError: (lastSaveError) => set({ lastSaveError }),
   setLastExportError: (lastExportError) => set({ lastExportError }),
+  setLastGenerationReport: (lastGenerationReport) => set({ lastGenerationReport }),
 
   updateSettings: (partial) => {
     set((state) => {

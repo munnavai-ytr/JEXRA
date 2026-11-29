@@ -50,6 +50,7 @@ import {
 import { useAppStore } from '@/store/useAppStore';
 import { ThemePreference, VideoFps, VideoResolution } from '@/lib/types';
 import type { DiagnosticExportResult } from '@/services/mp4Exporter';
+import type { EngineSelfTestReport } from '@/lib/engine/selfTest';
 import { PWAInstallButton } from '@/components/PWAInstallButton';
 
 function formatBytes(bytes: number): string {
@@ -70,6 +71,7 @@ export function SettingsView() {
   const recentAccounts = useAppStore((s) => s.recentAccounts);
   const lastSaveError = useAppStore((s) => s.lastSaveError);
   const lastExportError = useAppStore((s) => s.lastExportError);
+  const lastGenerationReport = useAppStore((s) => s.lastGenerationReport);
   const draft = useAppStore((s) => s.draft);
 
   const setHasApiKey = useAppStore((s) => s.setHasApiKey);
@@ -78,6 +80,8 @@ export function SettingsView() {
   const updateSettings = useAppStore((s) => s.updateSettings);
   const setAuthSession = useAppStore((s) => s.setAuthSession);
   const setLastExportError = useAppStore((s) => s.setLastExportError);
+  const setLastGenerationReport = useAppStore((s) => s.setLastGenerationReport);
+  const setDraft = useAppStore((s) => s.setDraft);
   const clearLocalCaches = useAppStore((s) => s.clearLocalCaches);
   const addToast = useAppStore((s) => s.addToast);
 
@@ -102,6 +106,9 @@ export function SettingsView() {
   const [testingExport, setTestingExport] = useState(false);
   const [exportDiagStatus, setExportDiagStatus] = useState('');
   const [diagResult, setDiagResult] = useState<DiagnosticExportResult | null>(null);
+  const [runningSelfTest, setRunningSelfTest] = useState(false);
+  const [selfTestResult, setSelfTestResult] = useState<EngineSelfTestReport | null>(null);
+  const [openingSample, setOpeningSample] = useState(false);
 
   // UI-only collapsible states (collapsed by default)
   const [dataOpen, setDataOpen] = useState(false);
@@ -353,6 +360,73 @@ export function SettingsView() {
     } finally {
       setTestingExport(false);
       setExportDiagStatus('');
+    }
+  };
+
+  const handleRunEngineSelfTest = async () => {
+    setRunningSelfTest(true);
+    try {
+      const { runEngineSelfTest } = await import('@/lib/engine/selfTest');
+      const report = await runEngineSelfTest();
+      setSelfTestResult(report);
+      addToast({
+        type: report.allPassed ? 'success' : 'error',
+        title: report.allPassed ? 'Engine self-test passed (4/4 aspects)' : 'Engine self-test found issues',
+        message: `Completed in ${report.totalTimeMs}ms`,
+      });
+    } catch (err) {
+      addToast({
+        type: 'error',
+        title: 'Engine self-test error',
+        message: err instanceof Error ? err.message : 'Unexpected failure',
+      });
+    } finally {
+      setRunningSelfTest(false);
+    }
+  };
+
+  const handleOpenSampleVideo = async () => {
+    setOpeningSample(true);
+    try {
+      const [{ SAMPLE_YOUTUBE_BLUEPRINT }, { compileAndPolishBlueprint }, { ReportAccumulator }] =
+        await Promise.all([
+          import('@/lib/engine/sampleBlueprint'),
+          import('@/services/engine'),
+          import('@/services/engine/reliableGemini'),
+        ]);
+      const reportAcc = new ReportAccumulator();
+      reportAcc.modelUsed = 'sample-blueprint';
+      const compiled = await compileAndPolishBlueprint({
+        blueprint: SAMPLE_YOUTUBE_BLUEPRINT,
+        aspect: draft.aspect || '9:16',
+        resolution: settings.defaultResolution,
+        targetSeconds: 45,
+        report: reportAcc,
+      });
+      for (const s of compiled.sceneDoc.scenes) {
+        const k = s.kind || 'statement';
+        reportAcc.shotsPerKind[k] = (reportAcc.shotsPerKind[k] ?? 0) + 1;
+      }
+      setLastGenerationReport(reportAcc.toReport());
+      setDraft({
+        title: compiled.sceneDoc.meta.title,
+        generatedScene: compiled.sceneDoc,
+        generatedModelUsed: 'sample-blueprint',
+      });
+      addToast({
+        type: 'success',
+        title: 'Sample video compiled',
+        message: `${compiled.sceneDoc.scenes.length} shots ready in Preview (0 tokens used).`,
+      });
+      router.push('/new');
+    } catch (err) {
+      addToast({
+        type: 'error',
+        title: 'Failed to open sample video',
+        message: err instanceof Error ? err.message : 'Unexpected error',
+      });
+    } finally {
+      setOpeningSample(false);
     }
   };
 
@@ -1286,6 +1360,107 @@ export function SettingsView() {
                     </p>
                     <p className="opacity-75">UA: {diagResult.deviceInfo.userAgent}</p>
                   </div>
+                </div>
+              )}
+            </div>
+
+            <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.06] space-y-2.5">
+              <p className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                Last generation report
+              </p>
+              {!lastGenerationReport ? (
+                <p className="text-xs text-zinc-500">
+                  No generation recorded yet in this session.
+                </p>
+              ) : (
+                <div className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-3.5 text-xs font-mono text-zinc-700 dark:text-zinc-300 space-y-1 break-all">
+                  <p>
+                    Model: {lastGenerationReport.modelUsed} · Look: {lastGenerationReport.look} ·
+                    Finish: {lastGenerationReport.finishReason}
+                  </p>
+                  <p>
+                    Calls: {lastGenerationReport.calls} · Tokens: prompt=
+                    {lastGenerationReport.promptTokens}, output=
+                    {lastGenerationReport.outputTokens}, thoughts=
+                    {lastGenerationReport.thoughtTokens}, total=
+                    {lastGenerationReport.totalTokens}
+                  </p>
+                  <p>
+                    Stage times (ms):{' '}
+                    {Object.entries(lastGenerationReport.stageTimesMs)
+                      .map(([k, v]) => `${k}=${v}`)
+                      .join(', ') || 'n/a'}
+                  </p>
+                  <p>
+                    Shots per kind:{' '}
+                    {Object.entries(lastGenerationReport.shotsPerKind)
+                      .map(([k, v]) => `${k}=${v}`)
+                      .join(', ') || 'none'}{' '}
+                    · Quality fixes: {lastGenerationReport.qualityFixes}
+                  </p>
+                  <p>
+                    Components:{' '}
+                    {Object.entries(lastGenerationReport.componentsUsed)
+                      .map(([k, v]) => `${k}=${v}`)
+                      .join(', ') || 'none'}
+                  </p>
+                  {lastGenerationReport.lastError && (
+                    <p className="text-rose-500 dark:text-rose-400">
+                      Last error: {lastGenerationReport.lastError}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.06] space-y-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => void handleRunEngineSelfTest()}
+                  disabled={runningSelfTest}
+                  className="min-h-[44px] px-4 rounded-xl bg-zinc-900 dark:bg-white/[0.08] border border-zinc-900 dark:border-white/[0.12] text-white dark:text-zinc-100 text-xs font-semibold inline-flex items-center gap-2 hover:opacity-90 disabled:opacity-60 transition-all duration-150"
+                >
+                  {runningSelfTest && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>{runningSelfTest ? 'Running self-test...' : 'Engine self-test'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenSampleVideo()}
+                  disabled={openingSample}
+                  className="min-h-[44px] px-4 rounded-xl bg-zinc-100 dark:bg-white/[0.06] border border-zinc-200 dark:border-white/[0.1] text-zinc-800 dark:text-zinc-100 text-xs font-semibold inline-flex items-center gap-2 hover:opacity-90 disabled:opacity-60 transition-all duration-150"
+                >
+                  {openingSample && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>{openingSample ? 'Compiling sample...' : 'Open sample video'}</span>
+                </button>
+              </div>
+
+              {selfTestResult && (
+                <div
+                  className={`rounded-xl border p-3.5 space-y-2 text-xs font-mono ${
+                    selfTestResult.allPassed
+                      ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-rose-500/10 border-rose-500/20 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  <p className="font-sans font-semibold">
+                    {selfTestResult.allPassed
+                      ? `All 4 aspects passed (${selfTestResult.totalTimeMs}ms)`
+                      : `Self-test failed (${selfTestResult.totalTimeMs}ms)`}
+                  </p>
+                  {selfTestResult.aspects.map((a) => (
+                    <div key={a.aspect} className="space-y-0.5 text-[11px]">
+                      <p>
+                        {a.aspect}: {a.passed ? 'PASS' : 'FAIL'} · {a.sceneCount} scenes ·{' '}
+                        {a.durationSec}s · fixes={a.qualityFixes} · {a.timeMs}ms
+                      </p>
+                      {a.failures.length > 0 && (
+                        <p className="text-rose-500 dark:text-rose-400 break-all">
+                          {a.failures.join(' | ')}
+                        </p>
+                      )}
+                    </div>
+                  ))}
                 </div>
               )}
             </div>

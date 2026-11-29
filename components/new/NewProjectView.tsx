@@ -1078,6 +1078,33 @@ Rules:
           </div>
         ),
       },
+      {
+        id: 'review-ai',
+        label: 'Review with AI',
+        control: (
+          <div className="flex items-center gap-2.5">
+            <span className="text-[11px] text-[var(--jx-text-3)]">Uses more tokens</span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={Boolean(settings.reviewWithAi)}
+              aria-label="Review with AI"
+              onClick={() => updateSettings({ reviewWithAi: !settings.reviewWithAi })}
+              className={`w-10 h-6 rounded-full p-0.5 transition-colors duration-150 ${
+                settings.reviewWithAi
+                  ? 'bg-emerald-500'
+                  : 'bg-[var(--jx-surface-2)] border border-[var(--jx-border)]'
+              }`}
+            >
+              <span
+                className={`block w-5 h-5 rounded-full bg-white shadow transition-transform duration-150 ${
+                  settings.reviewWithAi ? 'translate-x-4' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
+        ),
+      },
     ];
 
     return (

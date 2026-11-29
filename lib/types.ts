@@ -69,6 +69,25 @@ export interface ExportErrorInfo {
   timestamp: string;
 }
 
+export interface EngineGenerationReport {
+  calls: number;
+  promptTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  finishReason: string;
+  stageTimesMs: Record<string, number>;
+  modelUsed: string;
+  look: string;
+  shotsPerKind: Record<string, number>;
+  componentsUsed: Record<string, number>;
+  qualityFixes: number;
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+  lastError?: string;
+  createdAt: string;
+}
+
 export interface ExportedVideoRecord {
   id: string;
   projectId: string;
@@ -135,6 +154,7 @@ export interface AppSettings {
   defaultFps: VideoFps;
   lowEndMode: boolean;
   lowEndAutoDetected: boolean;
+  reviewWithAi: boolean;
   theme: ThemePreference;
 }
 

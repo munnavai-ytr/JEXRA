@@ -1,0 +1,206 @@
+import { SceneLayer, TextRun } from '@/lib/sceneSchema';
+import { Box, ComponentCompileContext } from '../types';
+
+export function clamp(val: number, min: number, max: number): number {
+  if (!Number.isFinite(val)) return min;
+  return Math.min(max, Math.max(min, val));
+}
+
+export function nextId(ctx: ComponentCompileContext, prefix: string): string {
+  ctx.layerCounter.count += 1;
+  return `${prefix}_${ctx.layerCounter.count}`;
+}
+
+export function trackComponent(ctx: ComponentCompileContext, name: string): void {
+  ctx.usedComponents[name] = (ctx.usedComponents[name] ?? 0) + 1;
+}
+
+export function aspectY(normW: number, canvasWidth: number, canvasHeight: number): number {
+  if (!canvasHeight) return normW;
+  return (normW * canvasWidth) / canvasHeight;
+}
+
+export function boxCenter(box: Box): { cx: number; cy: number } {
+  return { cx: box.x + box.w / 2, cy: box.y + box.h / 2 };
+}
+
+export function shortenTextForLevel(raw: string, level: number): string {
+  const clean = raw.trim();
+  if (level <= 0 || !clean) return clean;
+  const maxChars = level === 1 ? 78 : 48;
+  const maxWords = level === 1 ? 11 : 7;
+  const words = clean.split(/\s+/);
+  let out = words.length > maxWords ? `${words.slice(0, maxWords).join(' ')}...` : clean;
+  if (out.length > maxChars) {
+    out = `${out.slice(0, maxChars - 3).trim()}...`;
+  }
+  return out;
+}
+
+export function parseHighlightRuns(
+  rawText: string,
+  baseColor: string,
+  accentColor: string
+): { text: string; runs?: TextRun[] } {
+  if (!rawText.includes('**')) {
+    return { text: rawText };
+  }
+  const parts = rawText.split(/(\*\*[^*]+\*\*)/g).filter(Boolean);
+  if (parts.length === 0) return { text: rawText.replace(/\*\*/g, '') };
+
+  const runs: TextRun[] = parts.map((part) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return {
+        text: part.slice(2, -2),
+        color: accentColor,
+        weight: '800',
+      };
+    }
+    return {
+      text: part.replace(/\*\*/g, ''),
+      color: baseColor,
+    };
+  });
+
+  return {
+    text: runs.map((r) => r.text).join(''),
+    runs,
+  };
+}
+
+const VALID_RENDERER_ICONS = new Set([
+  'ear', 'mic', 'play', 'star', 'check', 'cross', 'bulb', 'clock',
+  'book', 'heart', 'lock', 'moon', 'chart', 'user', 'phone', 'globe',
+  'arrow', 'target', 'trophy', 'fire', 'sparkles', 'warning', 'question', 'coin',
+]);
+
+export function normalizeIconName(name?: unknown): string {
+  const raw = String(name || 'sparkles').trim().toLowerCase();
+  if (VALID_RENDERER_ICONS.has(raw)) return raw;
+  if (raw.includes('light') || raw.includes('idea')) return 'bulb';
+  if (raw.includes('spark') || raw.includes('magic') || raw.includes('ai')) return 'sparkles';
+  if (raw.includes('flame') || raw.includes('hot')) return 'fire';
+  if (raw.includes('arrow') || raw.includes('next') || raw.includes('right')) return 'arrow';
+  if (raw.includes('rocket') || raw.includes('launch') || raw.includes('award')) return 'trophy';
+  if (raw.includes('shield') || raw.includes('secur')) return 'lock';
+  if (raw.includes('graph') || raw.includes('trend') || raw.includes('grow')) return 'chart';
+  if (raw.includes('time') || raw.includes('watch')) return 'clock';
+  if (raw.includes('video') || raw.includes('youtube') || raw.includes('media')) return 'play';
+  if (raw.includes('money') || raw.includes('dollar') || raw.includes('price')) return 'coin';
+  if (raw.includes('person') || raw.includes('profile') || raw.includes('avatar')) return 'user';
+  if (raw.includes('mobile') || raw.includes('app')) return 'phone';
+  if (raw.includes('web') || raw.includes('world') || raw.includes('net')) return 'globe';
+  if (raw.includes('ok') || raw.includes('done') || raw.includes('tick')) return 'check';
+  if (raw.includes('alert') || raw.includes('warn')) return 'warning';
+  if (raw.includes('search') || raw.includes('help') || raw.includes('why')) return 'question';
+  return 'sparkles';
+}
+
+export function estimateWords(value: unknown): number {
+  if (typeof value !== 'string') return 0;
+  return value.replace(/\*\*/g, '').trim().split(/\s+/).filter(Boolean).length;
+}
+
+export function parseRgb(hex: string): [number, number, number] | null {
+  const c = hex.trim().replace('#', '');
+  if (/^[0-9a-f]{3}$/i.test(c)) {
+    return [
+      parseInt(c[0] + c[0], 16),
+      parseInt(c[1] + c[1], 16),
+      parseInt(c[2] + c[2], 16),
+    ];
+  }
+  if (/^[0-9a-f]{6,8}$/i.test(c)) {
+    return [
+      parseInt(c.slice(0, 2), 16),
+      parseInt(c.slice(2, 4), 16),
+      parseInt(c.slice(4, 6), 16),
+    ];
+  }
+  return null;
+}
+
+export function relativeLuminance([r, g, b]: [number, number, number]): number {
+  const ch = [r, g, b].map((v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+}
+
+export function wcagContrast(fgHex: string, bgHex: string): number {
+  const a = parseRgb(fgHex);
+  const b = parseRgb(bgHex);
+  if (!a || !b) return 7;
+  const la = relativeLuminance(a);
+  const lb = relativeLuminance(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+export function ensureReadableColor(
+  fgHex: string | undefined,
+  bgHex: string,
+  minRatio = 4.5,
+  fallback = '#F8FAFC'
+): string {
+  const candidate = fgHex || fallback;
+  if (wcagContrast(candidate, bgHex) >= minRatio) return candidate;
+  const bgRgb = parseRgb(bgHex);
+  const isLight = bgRgb ? relativeLuminance(bgRgb) >= 0.35 : false;
+  return isLight ? '#111827' : '#FFFFFF';
+}
+
+export function makeTextLayer(
+  ctx: ComponentCompileContext,
+  opts: {
+    idPrefix: string;
+    text: string;
+    box: Box;
+    fontSize: number;
+    fontWeight?: string;
+    color?: string;
+    align?: 'left' | 'center' | 'right';
+    start?: number;
+    preset?: SceneLayer['animations'][number]['preset'];
+    italic?: boolean;
+    bgForContrast?: string;
+  }
+): SceneLayer {
+  const raw = shortenTextForLevel(opts.text, ctx.shortenLevel);
+  const baseColor = ensureReadableColor(
+    opts.color || ctx.look.text,
+    opts.bgForContrast || ctx.look.bg[0],
+    opts.fontSize >= 24 ? 3.2 : 4.5,
+    ctx.look.text
+  );
+  const parsed = parseHighlightRuns(raw, baseColor, ctx.look.accent);
+  const { cx, cy } = boxCenter(opts.box);
+  const start = clamp(opts.start ?? ctx.delay, 0, Math.max(0, ctx.duration - 0.3));
+  const scaledFont = Math.max(16, Math.round(opts.fontSize * ctx.fontScale));
+
+  return {
+    id: nextId(ctx, opts.idPrefix),
+    type: 'text',
+    text: parsed.text,
+    ...(parsed.runs ? { runs: parsed.runs } : {}),
+    fontSize: scaledFont,
+    fontWeight: opts.fontWeight ?? '700',
+    color: baseColor,
+    align: opts.align ?? 'center',
+    maxWidth: clamp(opts.box.w, 0.14, 0.92),
+    italic: opts.italic,
+    x: clamp(cx, 0.05, 0.95),
+    y: clamp(cy, 0.05, 0.95),
+    anchor: 'center',
+    start,
+    end: ctx.duration,
+    animations: [
+      {
+        preset: opts.preset ?? 'slideUp',
+        start,
+        duration: 0.45,
+        easing: 'easeOut',
+      },
+    ],
+  };
+}
