@@ -51,6 +51,7 @@ import { useAppStore } from '@/store/useAppStore';
 import { ThemePreference, VideoFps, VideoResolution } from '@/lib/types';
 import type { DiagnosticExportResult } from '@/services/mp4Exporter';
 import { PWAInstallButton } from '@/components/PWAInstallButton';
+import { DebugStyleTools } from './DebugStyleTools';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -1289,6 +1290,8 @@ export function SettingsView() {
                 </div>
               )}
             </div>
+
+            <DebugStyleTools lowEndMode={settings.lowEndMode} />
           </div>
         )}
       </section>

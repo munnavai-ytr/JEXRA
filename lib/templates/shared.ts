@@ -13,6 +13,7 @@ export interface TemplateBuildContext {
   duration?: number;
   narration?: string;
   transitionOut?: SceneTransition;
+  uploadedImageId?: string;
 }
 
 export function clampStr(val: unknown, maxLen: number, fallback = ''): string {

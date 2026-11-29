@@ -885,9 +885,18 @@ Rules:
         </p>
 
         {/* [5] MODEL BADGE */}
-        <span className="font-mono text-[11px] text-zinc-600 bg-white/[0.04] border border-white/[0.06] px-3 py-1 rounded-full">
-          {genProgress.modelUsed || activeModel || 'Gemini'}
-        </span>
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <span className="font-mono text-[11px] text-zinc-600 bg-white/[0.04] border border-white/[0.06] px-3 py-1 rounded-full">
+            {genProgress.modelUsed || activeModel || 'Gemini'}
+          </span>
+          {genProgress.resolvedStyleName && (
+            <span className="text-[11px] text-[#F5C451] bg-[#F5C451]/10 border border-[#F5C451]/25 px-3 py-1 rounded-full">
+              {draft.style === 'auto'
+                ? `Auto → ${genProgress.resolvedStyleName}`
+                : genProgress.resolvedStyleName}
+            </span>
+          )}
+        </div>
 
         {/* [6] ERROR STATE */}
         {isErrorStage && (
@@ -1357,6 +1366,11 @@ Rules:
           <span className="text-sm font-medium text-zinc-300 truncate max-w-[140px]">
             {draft.title || 'Preview'}
           </span>
+          {draft.generatedScene.meta.style && (
+            <span className="hidden sm:inline-flex items-center text-[10px] font-mono text-[#F5C451] bg-[#F5C451]/10 border border-[#F5C451]/20 px-2 py-0.5 rounded-full truncate">
+              {getStyleById(draft.generatedScene.meta.style).name}
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-2">

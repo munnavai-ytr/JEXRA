@@ -8,7 +8,12 @@ export type VideoStyleId =
   | 'screencast'
   | 'documentary';
 
-export type ReadyVideoStyleId = 'kinetic-typography' | 'animated-infographic';
+export type ReadyVideoStyleId =
+  | 'kinetic-typography'
+  | 'animated-infographic'
+  | 'line-art'
+  | 'whiteboard'
+  | 'screencast';
 
 export type VideoPace = 'calm' | 'normal' | 'fast';
 
@@ -119,6 +124,125 @@ export const INFOGRAPHIC_PALETTES: StylePalette[] = [
   },
 ];
 
+export const LINE_ART_PALETTES: StylePalette[] = [
+  {
+    id: 'parchment',
+    name: 'Parchment',
+    bg: ['#F7F1E3', '#ECE2CC'],
+    text: '#1F2421',
+    muted: '#6B6E68',
+    accent: '#B85D3B',
+    accent2: '#2F6F5E',
+    card: '#FFFDF7',
+  },
+  {
+    id: 'moon-night',
+    name: 'Moon Night',
+    bg: ['#0D1321', '#162033'],
+    text: '#F4F1EA',
+    muted: '#94A3B8',
+    accent: '#F5C451',
+    accent2: '#7DD3FC',
+    card: '#192438',
+  },
+  {
+    id: 'sage',
+    name: 'Sage',
+    bg: ['#EEF3EC', '#DCE7D9'],
+    text: '#1A2E22',
+    muted: '#556B5D',
+    accent: '#2D6A4F',
+    accent2: '#B07D4F',
+    card: '#F9FCF8',
+  },
+  {
+    id: 'blush',
+    name: 'Blush',
+    bg: ['#FAF0EE', '#F1DFDC'],
+    text: '#2B1D20',
+    muted: '#785E63',
+    accent: '#C85A6A',
+    accent2: '#6D597A',
+    card: '#FFF9F8',
+  },
+];
+
+export const WHITEBOARD_PALETTES: StylePalette[] = [
+  {
+    id: 'classic',
+    name: 'Classic',
+    bg: ['#FFFFFF', '#F3F4F6'],
+    text: '#111827',
+    muted: '#6B7280',
+    accent: '#DC2626',
+    accent2: '#2563EB',
+    card: '#FFFFFF',
+  },
+  {
+    id: 'chalkboard',
+    name: 'Chalkboard',
+    bg: ['#16241F', '#1E3029'],
+    text: '#F8FAFC',
+    muted: '#A7C4B5',
+    accent: '#FBBF24',
+    accent2: '#34D399',
+    card: '#21352E',
+  },
+  {
+    id: 'warm-paper',
+    name: 'Warm Paper',
+    bg: ['#FDF8EE', '#F3E9D4'],
+    text: '#1C1917',
+    muted: '#78716C',
+    accent: '#EA580C',
+    accent2: '#0D9488',
+    card: '#FFFDF8',
+  },
+];
+
+export const SCREENCAST_PALETTES: StylePalette[] = [
+  {
+    id: 'midnight-ui',
+    name: 'Midnight UI',
+    bg: ['#09090B', '#141620'],
+    text: '#F8FAFC',
+    muted: '#94A3B8',
+    accent: '#60A5FA',
+    accent2: '#F5C451',
+    card: '#181A24',
+  },
+  {
+    id: 'clean-light',
+    name: 'Clean Light',
+    bg: ['#F8FAFC', '#E2E8F0'],
+    text: '#0F172A',
+    muted: '#64748B',
+    accent: '#2563EB',
+    accent2: '#0EA5E9',
+    card: '#FFFFFF',
+  },
+  {
+    id: 'neon-dev',
+    name: 'Neon Dev',
+    bg: ['#070B14', '#101729'],
+    text: '#E2E8F0',
+    muted: '#94A3B8',
+    accent: '#22D3EE',
+    accent2: '#A855F7',
+    card: '#131C31',
+  },
+  {
+    id: 'warm-product',
+    name: 'Warm',
+    bg: ['#1A1412', '#281E1A'],
+    text: '#FAF5F0',
+    muted: '#B8A99A',
+    accent: '#F97316',
+    accent2: '#FBBF24',
+    card: '#2E221D',
+  },
+];
+
 export const VIDEO_STYLES: VideoStyleDefinition[] = [
   {
     id: 'auto',
@@ -148,37 +272,37 @@ export const VIDEO_STYLES: VideoStyleDefinition[] = [
     templates: ['title', 'stat', 'compare', 'bars', 'steps', 'takeaway'],
   },
   {
-    id: 'whiteboard',
-    name: 'Whiteboard',
-    tagBn: 'হাত দিয়ে আঁকার মতো করে বোঝানো',
-    tags: ['Sketch', 'Explainer'],
-    status: 'soon',
-    palettes: [],
-    templates: [],
-  },
-  {
     id: 'line-art',
     name: 'Line Art',
     tagBn: 'সরল রেখার শান্ত আঁকা',
     tags: ['Minimal', 'Calm'],
-    status: 'soon',
-    palettes: [],
-    templates: [],
+    status: 'ready',
+    palettes: LINE_ART_PALETTES,
+    templates: ['title', 'scene', 'quote', 'list', 'question', 'closing'],
   },
   {
-    id: '2d-character',
-    name: '2D Character Animation',
-    tagBn: 'আঁকা চরিত্রের গল্প',
-    tags: ['Story', 'Character'],
-    status: 'soon',
-    palettes: [],
-    templates: [],
+    id: 'whiteboard',
+    name: 'Whiteboard',
+    tagBn: 'হাত দিয়ে আঁকার মতো করে বোঝানো',
+    tags: ['Sketch', 'Explainer'],
+    status: 'ready',
+    palettes: WHITEBOARD_PALETTES,
+    templates: ['title', 'point', 'diagram', 'list', 'compare', 'summary'],
   },
   {
     id: 'screencast',
     name: 'Screencast / App Demo',
     tagBn: 'অ্যাপ বা ওয়েবসাইট দেখানো',
     tags: ['UI Demo', 'Product'],
+    status: 'ready',
+    palettes: SCREENCAST_PALETTES,
+    templates: ['intro', 'phone', 'browser', 'feature', 'steps', 'tools', 'cta'],
+  },
+  {
+    id: '2d-character',
+    name: '2D Character Animation',
+    tagBn: 'আঁকা চরিত্রের গল্প',
+    tags: ['Story', 'Character'],
     status: 'soon',
     palettes: [],
     templates: [],
@@ -194,10 +318,10 @@ export const VIDEO_STYLES: VideoStyleDefinition[] = [
   },
 ];
 
-export const READY_VIDEO_STYLE_IDS: ReadyVideoStyleId[] = [
-  'kinetic-typography',
-  'animated-infographic',
-];
+export const READY_VIDEO_STYLE_IDS: ReadyVideoStyleId[] = VIDEO_STYLES.filter(
+  (s): s is VideoStyleDefinition & { id: ReadyVideoStyleId } =>
+    s.id !== 'auto' && s.status === 'ready'
+).map((s) => s.id);
 
 export function isValidStyleId(val: unknown): val is VideoStyleId {
   return (
@@ -207,7 +331,10 @@ export function isValidStyleId(val: unknown): val is VideoStyleId {
 }
 
 export function isReadyConcreteStyleId(val: unknown): val is ReadyVideoStyleId {
-  return val === 'kinetic-typography' || val === 'animated-infographic';
+  return (
+    typeof val === 'string' &&
+    READY_VIDEO_STYLE_IDS.includes(val as ReadyVideoStyleId)
+  );
 }
 
 export function getStyleById(styleId?: string | null): VideoStyleDefinition {
@@ -223,9 +350,7 @@ export function getPaletteForStyle(
   const pool =
     style.palettes.length > 0
       ? style.palettes
-      : styleId === 'animated-infographic'
-        ? INFOGRAPHIC_PALETTES
-        : KINETIC_PALETTES;
+      : KINETIC_PALETTES;
   if (paletteId) {
     const match = pool.find((p) => p.id === paletteId);
     if (match) return match;

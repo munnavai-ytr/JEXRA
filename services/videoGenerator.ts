@@ -15,13 +15,14 @@ import {
   getPaceMultiplier,
   getPaletteForStyle,
   getStyleById,
-  INFOGRAPHIC_PALETTES,
-  KINETIC_PALETTES,
+  isReadyConcreteStyleId,
+  READY_VIDEO_STYLE_IDS,
   ReadyVideoStyleId,
   StylePalette,
   VideoPace,
   VideoStyleId,
 } from '@/lib/styles';
+import { getAllStyleKits, getStyleKit, resolveReadyStyleId } from '@/lib/styleKits';
 import { buildScene, validateAndClampTemplateSlots } from '@/lib/templates/index';
 import {
   AspectRatio,
@@ -39,6 +40,8 @@ export interface GenerationProgress {
   percent: number;
   modelUsed?: string;
   repairAttempt?: number;
+  resolvedStyle?: ReadyVideoStyleId;
+  resolvedStyleName?: string;
 }
 
 export interface GenerateVideoInput {
@@ -71,7 +74,10 @@ const BeatSchema = z.object({
 const StylePlanSchema = z.object({
   title: z.string().min(1),
   language: z.string().default('en'),
-  resolvedStyle: z.enum(['kinetic-typography', 'animated-infographic']).optional(),
+  resolvedStyle: z
+    .string()
+    .optional()
+    .transform((v) => (isReadyConcreteStyleId(v) ? v : undefined)),
   beats: z.array(BeatSchema).min(1).max(24),
 });
 
@@ -92,7 +98,7 @@ const PLAN_RESPONSE_SCHEMA: Record<string, unknown> = {
     language: { type: 'STRING' },
     resolvedStyle: {
       type: 'STRING',
-      enum: ['kinetic-typography', 'animated-infographic'],
+      enum: [...READY_VIDEO_STYLE_IDS],
     },
     beats: {
       type: 'ARRAY',
@@ -118,9 +124,6 @@ const FillSceneEntrySchema = z.object({
 const BatchFillResponseSchema = z.object({
   scenes: z.array(FillSceneEntrySchema).min(1),
 });
-
-const KINETIC_TEMPLATES = ['hook', 'statement', 'list', 'quote', 'emphasis', 'cta'] as const;
-const INFOGRAPHIC_TEMPLATES = ['title', 'stat', 'compare', 'bars', 'steps', 'takeaway'] as const;
 
 const TRANSITION_CYCLE: SceneTransition['type'][] = ['slide', 'push', 'wipe', 'fade', 'zoom'];
 
@@ -166,17 +169,12 @@ function normalizeTemplateForStyle(
   index: number,
   total: number
 ): string {
+  const kit = getStyleKit(style);
   const clean = rawTemplate.trim().toLowerCase();
-  if (style === 'kinetic-typography') {
-    if (index === 0) return 'hook';
-    if (index === total - 1 && total > 1) return 'cta';
-    if ((KINETIC_TEMPLATES as readonly string[]).includes(clean)) return clean;
-    return 'statement';
-  }
-  if (index === 0) return 'title';
-  if (index === total - 1 && total > 1) return 'takeaway';
-  if ((INFOGRAPHIC_TEMPLATES as readonly string[]).includes(clean)) return clean;
-  return 'stat';
+  if (index === 0) return kit.firstBeat;
+  if (index === total - 1 && total > 1) return kit.lastBeat;
+  if (kit.templates.includes(clean)) return clean;
+  return kit.fallbackTemplate;
 }
 
 function normalizeBeatsSequence(
@@ -184,6 +182,7 @@ function normalizeBeatsSequence(
   rawBeats: { template: string; idea: string }[],
   targetCount: number
 ): { template: string; idea: string }[] {
+  const kit = getStyleKit(style);
   const beats = rawBeats.slice(0, targetCount).map((b) => ({
     template: b.template,
     idea: b.idea.trim() || 'Key point',
@@ -192,15 +191,12 @@ function normalizeBeatsSequence(
   while (beats.length < targetCount) {
     const fallbackIdea = beats[beats.length - 1]?.idea || 'Key insight';
     beats.push({
-      template: style === 'animated-infographic' ? 'steps' : 'statement',
+      template: kit.fallbackTemplate,
       idea: fallbackIdea,
     });
   }
 
-  const middlePool =
-    style === 'kinetic-typography'
-      ? ['statement', 'list', 'emphasis', 'quote']
-      : ['stat', 'compare', 'bars', 'steps'];
+  const middlePool = kit.middleTemplates;
 
   const normalized = beats.map((beat, idx) => ({
     template: normalizeTemplateForStyle(style, beat.template, idx, beats.length),
@@ -237,49 +233,31 @@ function estimateSlotsTextLength(slots: Record<string, unknown>, narration: stri
 }
 
 function computeSceneDuration(
+  style: ReadyVideoStyleId,
   template: string,
   slots: Record<string, unknown>,
   narration: string,
   paceMul: number
 ): number {
+  const kit = getStyleKit(style);
   const chars = estimateSlotsTextLength(slots, narration);
-  let base = 2.4 + chars / 22;
-  if (template === 'list' || template === 'steps' || template === 'compare' || template === 'bars') {
-    base = Math.max(base, 3.8);
-  } else if (template === 'hook' || template === 'title' || template === 'emphasis') {
-    base = Math.max(base, 2.8);
-  }
-  const scaled = Math.min(7.5, Math.max(2.4, base)) * paceMul;
-  return Number(Math.min(8.5, Math.max(2.2, scaled)).toFixed(2));
+  const textDuration = 2.4 + chars / 22;
+  const kitMin = kit.minDuration(template, slots);
+  const base = Math.max(textDuration, kitMin);
+  const scaled = Math.min(7.8, Math.max(2.4, base)) * paceMul;
+  return Number(Math.min(8.8, Math.max(2.2, scaled)).toFixed(2));
 }
 
 function getTemplateSpecPrompt(style: ReadyVideoStyleId): string {
-  if (style === 'kinetic-typography') {
-    return `STYLE: Kinetic Typography
-AVAILABLE TEMPLATES AND EXACT SLOTS:
-1. "hook": { "text": string (short punchy opener <= 10 words; wrap 1-2 key words in **double asterisks**) }
-2. "statement": { "text": string (<= 16 words; use **double asterisks** around the focal phrase) }
-3. "list": { "title"?: string (<= 7 words), "items": string[] (2 to 4 crisp points, <= 8 words each) }
-4. "quote": { "text": string (<= 18 words), "author"?: string (<= 5 words) }
-5. "emphasis": { "word": string (1-2 bold hero words), "sub"?: string (<= 12 words supporting line) }
-6. "cta": { "text": string (<= 10 words closing call-to-action with **highlight**), "sub"?: string (<= 12 words), "icon"?: "sparkles"|"arrow"|"play"|"check"|"star"|"trophy"|"fire"|"target" }`;
-  }
-
-  return `STYLE: Animated Infographic
-AVAILABLE TEMPLATES AND EXACT SLOTS:
-1. "title": { "title": string (<= 10 words, wrap key word in **double asterisks**), "subtitle"?: string (<= 12 words), "icon"?: "chart"|"bulb"|"book"|"globe"|"target"|"sparkles"|"clock" }
-2. "stat": { "value": number (numeric only, e.g. 85 or 3), "prefix"?: string (e.g. "$" or "+"), "suffix"?: string (e.g. "%" or "x" or "+"), "label": string (<= 12 words), "icon"?: "chart"|"trophy"|"clock"|"coin"|"user"|"fire"|"target" }
-3. "compare": { "leftTitle": string (<= 4 words), "leftPoints": string[] (2-3 items, <= 6 words each), "rightTitle": string (<= 4 words), "rightPoints": string[] (2-3 items, <= 6 words each) }
-4. "bars": { "title"?: string (<= 8 words), "items": [{ "label": string (<= 4 words), "value": number (10 to 100) }] (3 to 4 items) }
-5. "steps": { "title"?: string (<= 8 words), "steps": string[] (3 to 4 concise sequential steps, <= 9 words each) }
-6. "takeaway": { "text": string (<= 16 words clear conclusion with **highlight**), "icon"?: "check"|"bulb"|"star"|"trophy"|"target"|"sparkles" }`;
+  return getStyleKit(style).specPrompt;
 }
 
 function findMatchingPaletteFromMeta(
   styleId: ReadyVideoStyleId,
   metaPalette: string[]
 ): StylePalette {
-  const pool = styleId === 'animated-infographic' ? INFOGRAPHIC_PALETTES : KINETIC_PALETTES;
+  const styleDef = getStyleById(styleId);
+  const pool = styleDef.palettes.length > 0 ? styleDef.palettes : [getPaletteForStyle(styleId)];
   const bg0 = metaPalette[0]?.toLowerCase();
   const accent = metaPalette[1]?.toLowerCase();
   const exact = pool.find(
@@ -346,10 +324,11 @@ export async function generateVideoProject(
   const pace: VideoPace = input.pace ?? 'normal';
   const paceMul = getPaceMultiplier(pace);
 
-  const forcedStyle: ReadyVideoStyleId | null =
-    input.style === 'kinetic-typography' || input.style === 'animated-infographic'
-      ? input.style
-      : null;
+  const forcedStyle: ReadyVideoStyleId | null = isReadyConcreteStyleId(input.style)
+    ? input.style
+    : null;
+  const allKits = getAllStyleKits();
+  const visibleKits = forcedStyle ? [getStyleKit(forcedStyle)] : allKits;
 
   // =========================================================================
   // STAGE 1: PLAN (beats + style resolution, maxOutputTokens: 2048)
@@ -362,20 +341,28 @@ export async function generateVideoProject(
 
   const isScriptSource = input.mode === 'script' || input.uploadedFileType === 'text';
 
+  const selectionRules = forcedStyle
+    ? `- Set resolvedStyle to "${forcedStyle}".`
+    : `- Choose resolvedStyle from (${READY_VIDEO_STYLE_IDS.join(', ')}):\n${allKits
+        .map((k) => `  * ${k.selectionHint}`)
+        .join('\n')}`;
+
+  const templatesRules = visibleKits
+    .map(
+      (k) =>
+        `  * For "${k.id}": ${k.templates.join(', ')}. (First beat MUST be "${k.firstBeat}"; last beat MUST be "${k.lastBeat}".)`
+    )
+    .join('\n');
+
   const planSystem = `You are a senior motion-graphics video director for JEXRA.
 Plan exactly ${targetSceneCount} concise visual beats for a short video. Do NOT design layers, coordinates, or CSS.
 
 RULES:
 - Preserve the user's exact language (e.g. Bengali, Hindi, Arabic, English). Detect the main language code ("bn", "hi", "ar", "en", etc.).
 - When writing Bengali ("bn"), write natural crisp Bengali without adding emojis inside text.
-${
-  forcedStyle
-    ? `- Set resolvedStyle to "${forcedStyle}".`
-    : `- Choose resolvedStyle: pick "animated-infographic" when the topic explains data, comparisons, processes, steps, numbers, or how-to concepts; pick "kinetic-typography" for motivation, quotes, storytelling, opinions, or punchy tips.`
-}
+${selectionRules}
 - Available templates:
-  * For "kinetic-typography": hook, statement, list, quote, emphasis, cta. (First beat MUST be "hook"; last beat MUST be "cta".)
-  * For "animated-infographic": title, stat, compare, bars, steps, takeaway. (First beat MUST be "title"; last beat MUST be "takeaway".)
+${templatesRules}
 - Never repeat the same template 3 times in a row.
 ${
   isScriptSource
@@ -416,17 +403,28 @@ ${
 
   const resolvedStyle: ReadyVideoStyleId =
     forcedStyle ?? parsedPlan.data.resolvedStyle ?? 'kinetic-typography';
+  const kit = getStyleKit(resolvedStyle);
   const styleDef = getStyleById(resolvedStyle);
   const palette = getPaletteForStyle(resolvedStyle, input.paletteId);
   const beats = normalizeBeatsSequence(resolvedStyle, parsedPlan.data.beats, targetSceneCount);
   const language = parsedPlan.data.language || 'en';
   const planTitle = input.title.trim() || parsedPlan.data.title;
 
+  if (!forcedStyle) {
+    input.onToast?.({
+      type: 'info',
+      title: `Auto picked ${styleDef.name}`,
+      message: styleDef.tagBn,
+    });
+  }
+
   input.onProgress?.({
     stage: 'plan',
     message: `Story plan ready (${styleDef.name}, ${beats.length} scenes)...`,
     percent: 25,
     modelUsed: planRes.modelUsed,
+    resolvedStyle,
+    resolvedStyleName: styleDef.name,
   });
 
   // =========================================================================
@@ -472,6 +470,8 @@ CRITICAL COPY RULES:
       message: `Building ${styleDef.name} scenes (${doneBefore + 1}/${beats.length})...`,
       percent: batchPct,
       modelUsed: lastModelUsed,
+      resolvedStyle,
+      resolvedStyleName: styleDef.name,
     });
 
     const batchPayload = batch.map((beat, offset) => ({
@@ -529,12 +529,9 @@ ${JSON.stringify(batchPayload, null, 2)}`;
 
     if (!batchResolved) {
       usedFallbackLayout = true;
-      const simpleTemplate = resolvedStyle === 'animated-infographic' ? 'title' : 'statement';
+      const simpleTemplate = kit.fallbackTemplate;
       batchResolved = batch.map((beat) => {
-        const fallbackSlots =
-          simpleTemplate === 'title'
-            ? { title: beat.idea }
-            : { text: beat.idea };
+        const fallbackSlots = kit.buildFallbackSlots(beat.idea);
         const validated = validateAndClampTemplateSlots(
           resolvedStyle,
           simpleTemplate,
@@ -557,6 +554,8 @@ ${JSON.stringify(batchPayload, null, 2)}`;
       message: `Building ${styleDef.name} scenes (${doneAfter}/${beats.length})...`,
       percent: 25 + Math.round((doneAfter / beats.length) * 50),
       modelUsed: lastModelUsed,
+      resolvedStyle,
+      resolvedStyleName: styleDef.name,
     });
   }
 
@@ -571,7 +570,7 @@ ${JSON.stringify(batchPayload, null, 2)}`;
   // STAGE 3: ASSEMBLE SCENES FROM TEMPLATES & SCALE DURATIONS
   // =========================================================================
   const rawDurations = filledEntries.map((entry) =>
-    computeSceneDuration(entry.template, entry.slots, entry.narration, paceMul)
+    computeSceneDuration(resolvedStyle, entry.template, entry.slots, entry.narration, paceMul)
   );
 
   let finalDurations = rawDurations;
@@ -609,14 +608,19 @@ ${JSON.stringify(batchPayload, null, 2)}`;
       duration: finalDurations[idx],
       sceneIndex: idx,
       narration: entry.narration,
+      uploadedImageId: input.uploadedImageId || undefined,
       transitionOut: {
         type: transitionType,
         duration: transitionDuration,
       },
     });
 
-    // If user uploaded a reference image, feature it cleanly as a dimmed backdrop on hero scene 1 (or 0)
-    if (input.uploadedImageId && idx === Math.min(1, filledEntries.length - 1)) {
+    // If user uploaded a reference image and this scene doesn't already feature it inside a frame, feature it cleanly as a dimmed backdrop on hero scene 1 (or 0)
+    const alreadyFeatured = Boolean(
+      input.uploadedImageId &&
+        scene.layers.some((l) => l.type === 'image' && l.imageId === input.uploadedImageId)
+    );
+    if (input.uploadedImageId && !alreadyFeatured && idx === Math.min(1, filledEntries.length - 1)) {
       scene.background = {
         type: 'image',
         colors: palette.bg,
@@ -657,7 +661,7 @@ ${JSON.stringify(batchPayload, null, 2)}`;
       totalDuration,
       language,
       palette: [palette.bg[0], palette.accent, palette.accent2, palette.text],
-      fontFamily: 'Inter',
+      fontFamily: kit.defaultFontFamily,
       style: resolvedStyle,
     },
     scenes: builtScenes,
@@ -690,6 +694,8 @@ ${JSON.stringify(batchPayload, null, 2)}`;
     message: 'Preparing canvas preview and fonts...',
     percent: 90,
     modelUsed: lastModelUsed,
+    resolvedStyle,
+    resolvedStyleName: styleDef.name,
   });
 
   input.onProgress?.({
@@ -697,6 +703,8 @@ ${JSON.stringify(batchPayload, null, 2)}`;
     message: 'Video ready',
     percent: 100,
     modelUsed: lastModelUsed,
+    resolvedStyle,
+    resolvedStyleName: styleDef.name,
   });
 
   return {
@@ -723,10 +731,7 @@ export async function regenerateSingleScene(params: {
 
   // Template-aware fast regeneration for Video Style scenes
   if (target.template) {
-    const resolvedStyle: ReadyVideoStyleId =
-      sceneDoc.meta.style === 'animated-infographic'
-        ? 'animated-infographic'
-        : 'kinetic-typography';
+    const resolvedStyle: ReadyVideoStyleId = resolveReadyStyleId(sceneDoc.meta.style);
     const pace: VideoPace = params.pace ?? 'normal';
     const palette = params.paletteId
       ? getPaletteForStyle(resolvedStyle, params.paletteId)
@@ -775,6 +780,7 @@ Current narration: ${target.narration || '(none)'}`;
         language: sceneDoc.meta.language,
         duration: target.duration,
         sceneIndex,
+        uploadedImageId: params.uploadedImageId,
         narration:
           typeof parsed.narration === 'string' && parsed.narration.trim()
             ? parsed.narration.trim()

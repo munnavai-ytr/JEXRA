@@ -24,6 +24,10 @@ export const AnimationPresetSchema = z.enum([
   'growBar',
   'shake',
   'blurIn',
+  'writeOn',
+  'ripple',
+  'press',
+  'strokeIn',
 ]);
 
 export const EasingTypeSchema = z.enum(['linear', 'easeOut', 'easeInOut', 'backOut']);
@@ -35,7 +39,15 @@ export const LayerAnimationSchema = z.object({
   easing: EasingTypeSchema.default('easeOut'),
 });
 
-export const LayerTypeSchema = z.enum(['text', 'shape', 'image', 'line', 'particles', 'icon']);
+export const LayerTypeSchema = z.enum([
+  'text',
+  'shape',
+  'image',
+  'line',
+  'particles',
+  'icon',
+  'path',
+]);
 export const ShapeKindSchema = z.enum(['rect', 'roundRect', 'circle']);
 export const TextAlignSchema = z.enum(['left', 'center', 'right']);
 export const AnchorSchema = z
@@ -78,6 +90,17 @@ export const LayerGradientSchema = z.object({
   angle: z.number().optional(),
 });
 
+export const LayerMotionKeyframeSchema = z.object({
+  t: z.number().min(0),
+  x: z.number(),
+  y: z.number(),
+  easing: EasingTypeSchema.default('easeInOut'),
+});
+
+export const PathPenSchema = z.object({
+  color: z.string(),
+});
+
 export const SceneLayerSchema = z.object({
   id: z.string().min(1),
   type: LayerTypeSchema,
@@ -91,6 +114,8 @@ export const SceneLayerSchema = z.object({
   letterSpacing: z.number().optional(),
   lineHeight: z.number().min(0.8).max(3).optional(),
   italic: z.boolean().optional(),
+  fontFamily: z.string().optional(),
+  motion: z.array(LayerMotionKeyframeSchema).optional(),
   // Text properties
   text: z.string().optional(),
   runs: z.array(TextRunSchema).optional(),
@@ -114,6 +139,12 @@ export const SceneLayerSchema = z.object({
   // Icon properties
   name: z.string().optional(),
   size: z.number().optional(),
+  // Vector path properties
+  d: z.string().optional(),
+  viewBox: z.string().optional(),
+  lineCap: z.enum(['round', 'butt', 'square']).optional(),
+  wobble: z.number().min(0).max(1).optional(),
+  pen: PathPenSchema.optional(),
   // Normalized positioning (0-1)
   x: z.number(),
   y: z.number(),
@@ -137,10 +168,18 @@ export const SceneBackgroundSchema = z.object({
   colors: z.array(z.string()).default(['#09090b', '#18181b']),
   angle: z.number().optional(),
   imageId: z.string().optional(),
-  pattern: z.enum(['none', 'dots', 'grid']).optional(),
+  pattern: z.enum(['none', 'dots', 'grid', 'paper', 'board']).optional(),
   vignette: z.boolean().optional(),
   drift: z.boolean().optional(),
   blobs: z.array(BackgroundBlobSchema).optional(),
+});
+
+export const CameraKeyframeSchema = z.object({
+  t: z.number().min(0),
+  zoom: z.number().min(0.5).max(3),
+  cx: z.number().min(0).max(1),
+  cy: z.number().min(0).max(1),
+  easing: EasingTypeSchema.default('easeInOut'),
 });
 
 export const SceneTransitionSchema = z.object({
@@ -155,6 +194,7 @@ export const SceneItemSchema = z.object({
   narration: z.string().default(''),
   transitionOut: SceneTransitionSchema.default({ type: 'fade', duration: 0.45 }),
   layers: z.array(SceneLayerSchema).min(1),
+  camera: z.array(CameraKeyframeSchema).optional(),
   template: z.string().optional(),
   slots: z.record(z.string(), z.unknown()).optional(),
 });
@@ -187,6 +227,9 @@ export type TextRun = z.infer<typeof TextRunSchema>;
 export type TextCounter = z.infer<typeof TextCounterSchema>;
 export type LayerShadow = z.infer<typeof LayerShadowSchema>;
 export type LayerGradient = z.infer<typeof LayerGradientSchema>;
+export type LayerMotionKeyframe = z.infer<typeof LayerMotionKeyframeSchema>;
+export type PathPen = z.infer<typeof PathPenSchema>;
+export type CameraKeyframe = z.infer<typeof CameraKeyframeSchema>;
 export type BackgroundBlob = z.infer<typeof BackgroundBlobSchema>;
 export type SceneLayer = z.infer<typeof SceneLayerSchema>;
 export type SceneBackground = z.infer<typeof SceneBackgroundSchema>;
@@ -292,8 +335,18 @@ export function normalizeAndClampScene(
       w,
       h,
       opacity: layer.opacity !== undefined ? clamp(layer.opacity, 0, 1) : undefined,
-      size: layer.size !== undefined ? clamp(layer.size, 12, 320) : undefined,
+      size: layer.size !== undefined ? clamp(layer.size, 12, 640) : undefined,
       strokeWidth: layer.strokeWidth !== undefined ? clamp(layer.strokeWidth, 0.5, 40) : undefined,
+      wobble: layer.wobble !== undefined ? clamp(layer.wobble, 0, 1) : undefined,
+      pen: layer.pen
+        ? { color: sanitizeColor(layer.pen.color, palette[1] ?? '#F5C451') }
+        : undefined,
+      motion: layer.motion?.map((m) => ({
+        t: clamp(m.t, 0, duration),
+        x: clamp(m.x, -0.2, 1.2),
+        y: clamp(m.y, -0.2, 1.2),
+        easing: m.easing ?? 'easeInOut',
+      })),
       lineHeight: layer.lineHeight !== undefined ? clamp(layer.lineHeight, 0.85, 2.5) : undefined,
       color: layer.color ? sanitizeColor(layer.color, palette[3] ?? '#F8FAFC') : undefined,
       fill: layer.fill ? sanitizeColor(layer.fill, palette[1] ?? '#F5C451') : undefined,
@@ -348,6 +401,13 @@ export function normalizeAndClampScene(
       duration: transDur,
     },
     layers,
+    camera: scene.camera?.map((k) => ({
+      t: clamp(k.t, 0, duration),
+      zoom: clamp(k.zoom, 1, 2.5),
+      cx: clamp(k.cx, 0, 1),
+      cy: clamp(k.cy, 0, 1),
+      easing: k.easing ?? 'easeInOut',
+    })),
     template: scene.template,
     slots: scene.slots,
   };

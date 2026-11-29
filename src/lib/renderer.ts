@@ -55,6 +55,18 @@ interface StyledWrappedLayout {
   totalWords: number;
 }
 
+export interface FlattenedSubpath {
+  points: { x: number; y: number }[];
+  segLengths: number[];
+  totalLength: number;
+  closed: boolean;
+}
+
+export interface FlattenedPathData {
+  subpaths: FlattenedSubpath[];
+  totalLength: number;
+}
+
 export interface RendererCache {
   offscreenA: AnyCanvas | null;
   offscreenCtxA: AnyCanvasContext | null;
@@ -64,6 +76,8 @@ export interface RendererCache {
   particles: Map<string, ParticleSeed[]>;
   textLayouts: Map<string, WrappedLayout>;
   styledLayouts: Map<string, StyledWrappedLayout>;
+  flattenedPaths: Map<string, FlattenedPathData>;
+  paperGrainCanvas: AnyCanvas | null;
   resolvedFontStack: string;
 }
 
@@ -77,6 +91,8 @@ export function createRendererCache(): RendererCache {
     particles: new Map(),
     textLayouts: new Map(),
     styledLayouts: new Map(),
+    flattenedPaths: new Map(),
+    paperGrainCanvas: null,
     resolvedFontStack: '',
   };
 }
@@ -128,8 +144,10 @@ function applyEasing(t: number, easing: EasingType): number {
 }
 
 function getFontStackFromDOM(primaryFont?: string): string {
+  const cleanPrimary = primaryFont?.trim();
   const families = [
-    primaryFont && primaryFont !== 'Inter' ? `'${primaryFont}'` : '',
+    cleanPrimary && cleanPrimary !== 'Inter' ? `'${cleanPrimary}'` : '',
+    cleanPrimary === 'Atma' ? "'Hind Siliguri'" : '',
     "'Inter'",
     "'Noto Sans Bengali'",
     "'Hind Siliguri'",
@@ -141,7 +159,7 @@ function getFontStackFromDOM(primaryFont?: string): string {
     'sans-serif',
   ].filter(Boolean);
 
-  return families.join(', ');
+  return Array.from(new Set(families)).join(', ');
 }
 
 let fontsLoadPromise: Promise<void> | null = null;
@@ -159,6 +177,9 @@ export function ensureRendererFontsLoaded(): Promise<void> {
     document.fonts.load(`400 32px 'Inter'`, 'Hello'),
     document.fonts.load(`700 32px 'Inter'`, 'Hello'),
     document.fonts.load(`800 32px 'Inter'`, 'Hello'),
+    document.fonts.load(`400 32px 'Atma'`, 'বাংলা Hello'),
+    document.fonts.load(`600 32px 'Atma'`, 'বাংলা Hello'),
+    document.fonts.load(`700 32px 'Atma'`, 'বাংলা Hello'),
     document.fonts.load(`400 32px 'Noto Sans Bengali'`, 'বাংলা'),
     document.fonts.load(`700 32px 'Noto Sans Bengali'`, 'বাংলা'),
     document.fonts.load(`800 32px 'Noto Sans Bengali'`, 'বাংলা'),
@@ -338,6 +359,562 @@ function getIconPath2D(name?: string): Path2D | null {
   const path = new Path2D(d);
   iconPathCache.set(key, path);
   return path;
+}
+
+// ============================================================================
+// PURE-TS SVG PATH PARSER, FLATTENER, WOBBLE & PROGRESSIVE DRAW
+// ============================================================================
+
+function parseViewBox(raw?: string): { minX: number; minY: number; vw: number; vh: number } {
+  if (!raw) return { minX: 0, minY: 0, vw: 100, vh: 100 };
+  const dims = raw.trim().match(/^(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)$/i);
+  if (dims) {
+    return {
+      minX: 0,
+      minY: 0,
+      vw: Math.max(1, Number(dims[1]) || 100),
+      vh: Math.max(1, Number(dims[2]) || 100),
+    };
+  }
+  const nums = raw.trim().split(/[\s,]+/).map(Number).filter((n) => Number.isFinite(n));
+  if (nums.length >= 4) {
+    return {
+      minX: nums[0],
+      minY: nums[1],
+      vw: Math.max(1, nums[2]),
+      vh: Math.max(1, nums[3]),
+    };
+  }
+  return { minX: 0, minY: 0, vw: 100, vh: 100 };
+}
+
+function tokenizeSvgPath(d: string): string[] {
+  const tokens: string[] = [];
+  const re = /([a-zA-Z])|([-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(d)) !== null) {
+    tokens.push(m[0]);
+  }
+  return tokens;
+}
+
+function flattenCubicBezier(
+  p0: { x: number; y: number },
+  p1: { x: number; y: number },
+  p2: { x: number; y: number },
+  p3: { x: number; y: number },
+  tol: number,
+  out: { x: number; y: number }[]
+) {
+  const chord = Math.hypot(p3.x - p0.x, p3.y - p0.y);
+  const net =
+    Math.hypot(p1.x - p0.x, p1.y - p0.y) +
+    Math.hypot(p2.x - p1.x, p2.y - p1.y) +
+    Math.hypot(p3.x - p2.x, p3.y - p2.y);
+  const steps = Math.max(2, Math.min(28, Math.ceil((net - chord + chord * 0.15) / Math.max(0.25, tol * 2)) + 3));
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const mt = 1 - t;
+    out.push({
+      x: mt * mt * mt * p0.x + 3 * mt * mt * t * p1.x + 3 * mt * t * t * p2.x + t * t * t * p3.x,
+      y: mt * mt * mt * p0.y + 3 * mt * mt * t * p1.y + 3 * mt * t * t * p2.y + t * t * t * p3.y,
+    });
+  }
+}
+
+function flattenQuadBezier(
+  p0: { x: number; y: number },
+  p1: { x: number; y: number },
+  p2: { x: number; y: number },
+  tol: number,
+  out: { x: number; y: number }[]
+) {
+  const net = Math.hypot(p1.x - p0.x, p1.y - p0.y) + Math.hypot(p2.x - p1.x, p2.y - p1.y);
+  const steps = Math.max(2, Math.min(22, Math.ceil(net / Math.max(0.5, tol * 6))));
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const mt = 1 - t;
+    out.push({
+      x: mt * mt * p0.x + 2 * mt * t * p1.x + t * t * p2.x,
+      y: mt * mt * p0.y + 2 * mt * t * p1.y + t * t * p2.y,
+    });
+  }
+}
+
+function flattenSvgArc(
+  x1: number,
+  y1: number,
+  rxIn: number,
+  ryIn: number,
+  xAxisRotationDeg: number,
+  largeArcFlag: number,
+  sweepFlag: number,
+  x2: number,
+  y2: number,
+  tol: number,
+  out: { x: number; y: number }[]
+) {
+  if (Math.hypot(x2 - x1, y2 - y1) < 1e-4) return;
+  let rx = Math.abs(rxIn);
+  let ry = Math.abs(ryIn);
+  if (rx < 1e-4 || ry < 1e-4) {
+    out.push({ x: x2, y: y2 });
+    return;
+  }
+
+  const phi = (xAxisRotationDeg * Math.PI) / 180;
+  const cosPhi = Math.cos(phi);
+  const sinPhi = Math.sin(phi);
+
+  const dx2 = (x1 - x2) / 2;
+  const dy2 = (y1 - y2) / 2;
+  const x1p = cosPhi * dx2 + sinPhi * dy2;
+  const y1p = -sinPhi * dx2 + cosPhi * dy2;
+
+  const rxSq = rx * rx;
+  const rySq = ry * ry;
+  const x1pSq = x1p * x1p;
+  const y1pSq = y1p * y1p;
+  const lambda = x1pSq / rxSq + y1pSq / rySq;
+  if (lambda > 1) {
+    const s = Math.sqrt(lambda);
+    rx *= s;
+    ry *= s;
+  }
+
+  const rx2 = rx * rx;
+  const ry2 = ry * ry;
+  const num = Math.max(0, rx2 * ry2 - rx2 * y1pSq - ry2 * x1pSq);
+  const den = rx2 * y1pSq + ry2 * x1pSq || 1e-6;
+  const factor = (largeArcFlag === sweepFlag ? -1 : 1) * Math.sqrt(num / den);
+  const cxp = (factor * rx * y1p) / ry;
+  const cyp = (-factor * ry * x1p) / rx;
+
+  const cx = cosPhi * cxp - sinPhi * cyp + (x1 + x2) / 2;
+  const cy = sinPhi * cxp + cosPhi * cyp + (y1 + y2) / 2;
+
+  const angleVec = (ux: number, uy: number, vx: number, vy: number) => {
+    const dot = ux * vx + uy * vy;
+    const len = Math.hypot(ux, uy) * Math.hypot(vx, vy) || 1;
+    const ratio = Math.max(-1, Math.min(1, dot / len));
+    const ang = Math.acos(ratio);
+    return ux * vy - uy * vx < 0 ? -ang : ang;
+  };
+
+  const ux = (x1p - cxp) / rx;
+  const uy = (y1p - cyp) / ry;
+  const vx = (-x1p - cxp) / rx;
+  const vy = (-y1p - cyp) / ry;
+
+  const theta1 = angleVec(1, 0, ux, uy);
+  let dTheta = angleVec(ux, uy, vx, vy);
+  if (!sweepFlag && dTheta > 0) dTheta -= Math.PI * 2;
+  if (sweepFlag && dTheta < 0) dTheta += Math.PI * 2;
+
+  const arcLenEstimate = Math.abs(dTheta) * Math.max(rx, ry);
+  const steps = Math.max(4, Math.min(36, Math.ceil(arcLenEstimate / Math.max(1.2, tol * 5))));
+  for (let i = 1; i <= steps; i++) {
+    const theta = theta1 + (dTheta * i) / steps;
+    const cosT = Math.cos(theta);
+    const sinT = Math.sin(theta);
+    out.push({
+      x: cx + cosPhi * rx * cosT - sinPhi * ry * sinT,
+      y: sinPhi * rx * cosT + cosPhi * ry * sinT,
+    });
+  }
+}
+
+function getFlattenedPath(
+  cache: RendererCache,
+  d: string,
+  layerId: string,
+  wobble: number,
+  lowEndMode: boolean
+): FlattenedPathData {
+  const tol = lowEndMode ? 1.5 : 0.45;
+  const wVal = Math.max(0, Math.min(1, wobble));
+  const key = `${d}|${tol}|${wVal.toFixed(2)}|${wVal > 0 ? layerId : ''}`;
+  const cached = cache.flattenedPaths.get(key);
+  if (cached) return cached;
+
+  const tokens = tokenizeSvgPath(d);
+  let idx = 0;
+  let cmd = '';
+  let cx = 0;
+  let cy = 0;
+  let sx = 0;
+  let sy = 0;
+  let lastCpX = 0;
+  let lastCpY = 0;
+  let lastCmd = '';
+
+  const rawSubpaths: { points: { x: number; y: number }[]; closed: boolean }[] = [];
+  let currentPts: { x: number; y: number }[] = [];
+
+  const isCmdToken = (t: string | undefined) => Boolean(t && /^[a-zA-Z]$/.test(t));
+  const nextNum = (): number => {
+    if (idx >= tokens.length || isCmdToken(tokens[idx])) return 0;
+    return Number(tokens[idx++]) || 0;
+  };
+  const nextFlag = (): number => {
+    if (idx >= tokens.length || isCmdToken(tokens[idx])) return 0;
+    return Number(tokens[idx++]) ? 1 : 0;
+  };
+
+  const commitCurrent = (closed: boolean) => {
+    if (currentPts.length > 0) {
+      rawSubpaths.push({ points: currentPts, closed });
+      currentPts = [];
+    }
+  };
+
+  while (idx < tokens.length) {
+    if (isCmdToken(tokens[idx])) {
+      cmd = tokens[idx++];
+    } else if (!cmd) {
+      idx++;
+      continue;
+    }
+
+    switch (cmd) {
+      case 'M':
+      case 'm': {
+        commitCurrent(false);
+        const nx = (cmd === 'm' ? cx : 0) + nextNum();
+        const ny = (cmd === 'm' ? cy : 0) + nextNum();
+        cx = nx;
+        cy = ny;
+        sx = nx;
+        sy = ny;
+        currentPts = [{ x: cx, y: cy }];
+        lastCmd = cmd;
+        cmd = cmd === 'm' ? 'l' : 'L';
+        break;
+      }
+      case 'L':
+      case 'l': {
+        const nx = (cmd === 'l' ? cx : 0) + nextNum();
+        const ny = (cmd === 'l' ? cy : 0) + nextNum();
+        cx = nx;
+        cy = ny;
+        currentPts.push({ x: cx, y: cy });
+        lastCmd = cmd;
+        break;
+      }
+      case 'H':
+      case 'h': {
+        const nx = (cmd === 'h' ? cx : 0) + nextNum();
+        cx = nx;
+        currentPts.push({ x: cx, y: cy });
+        lastCmd = cmd;
+        break;
+      }
+      case 'V':
+      case 'v': {
+        const ny = (cmd === 'v' ? cy : 0) + nextNum();
+        cy = ny;
+        currentPts.push({ x: cx, y: cy });
+        lastCmd = cmd;
+        break;
+      }
+      case 'C':
+      case 'c': {
+        const rel = cmd === 'c';
+        const x1 = (rel ? cx : 0) + nextNum();
+        const y1 = (rel ? cy : 0) + nextNum();
+        const x2 = (rel ? cx : 0) + nextNum();
+        const y2 = (rel ? cy : 0) + nextNum();
+        const nx = (rel ? cx : 0) + nextNum();
+        const ny = (rel ? cy : 0) + nextNum();
+        flattenCubicBezier(
+          { x: cx, y: cy },
+          { x: x1, y: y1 },
+          { x: x2, y: y2 },
+          { x: nx, y: ny },
+          tol,
+          currentPts
+        );
+        lastCpX = x2;
+        lastCpY = y2;
+        cx = nx;
+        cy = ny;
+        lastCmd = cmd;
+        break;
+      }
+      case 'S':
+      case 's': {
+        const rel = cmd === 's';
+        const hasPrevC = /[cCsS]/.test(lastCmd);
+        const x1 = hasPrevC ? 2 * cx - lastCpX : cx;
+        const y1 = hasPrevC ? 2 * cy - lastCpY : cy;
+        const x2 = (rel ? cx : 0) + nextNum();
+        const y2 = (rel ? cy : 0) + nextNum();
+        const nx = (rel ? cx : 0) + nextNum();
+        const ny = (rel ? cy : 0) + nextNum();
+        flattenCubicBezier(
+          { x: cx, y: cy },
+          { x: x1, y: y1 },
+          { x: x2, y: y2 },
+          { x: nx, y: ny },
+          tol,
+          currentPts
+        );
+        lastCpX = x2;
+        lastCpY = y2;
+        cx = nx;
+        cy = ny;
+        lastCmd = cmd;
+        break;
+      }
+      case 'Q':
+      case 'q': {
+        const rel = cmd === 'q';
+        const x1 = (rel ? cx : 0) + nextNum();
+        const y1 = (rel ? cy : 0) + nextNum();
+        const nx = (rel ? cx : 0) + nextNum();
+        const ny = (rel ? cy : 0) + nextNum();
+        flattenQuadBezier({ x: cx, y: cy }, { x: x1, y: y1 }, { x: nx, y: ny }, tol, currentPts);
+        lastCpX = x1;
+        lastCpY = y1;
+        cx = nx;
+        cy = ny;
+        lastCmd = cmd;
+        break;
+      }
+      case 'T':
+      case 't': {
+        const rel = cmd === 't';
+        const hasPrevQ = /[qQtT]/.test(lastCmd);
+        const x1 = hasPrevQ ? 2 * cx - lastCpX : cx;
+        const y1 = hasPrevQ ? 2 * cy - lastCpY : cy;
+        const nx = (rel ? cx : 0) + nextNum();
+        const ny = (rel ? cy : 0) + nextNum();
+        flattenQuadBezier({ x: cx, y: cy }, { x: x1, y: y1 }, { x: nx, y: ny }, tol, currentPts);
+        lastCpX = x1;
+        lastCpY = y1;
+        cx = nx;
+        cy = ny;
+        lastCmd = cmd;
+        break;
+      }
+      case 'A':
+      case 'a': {
+        const rel = cmd === 'a';
+        const rx = nextNum();
+        const ry = nextNum();
+        const rot = nextNum();
+        const largeArc = nextFlag();
+        const sweep = nextFlag();
+        const nx = (rel ? cx : 0) + nextNum();
+        const ny = (rel ? cy : 0) + nextNum();
+        flattenSvgArc(cx, cy, rx, ry, rot, largeArc, sweep, nx, ny, tol, currentPts);
+        cx = nx;
+        cy = ny;
+        lastCmd = cmd;
+        break;
+      }
+      case 'Z':
+      case 'z': {
+        if (currentPts.length > 0 && (Math.hypot(cx - sx, cy - sy) > 0.01)) {
+          currentPts.push({ x: sx, y: sy });
+        }
+        cx = sx;
+        cy = sy;
+        commitCurrent(true);
+        lastCmd = cmd;
+        cmd = '';
+        break;
+      }
+      default:
+        cmd = '';
+        break;
+    }
+  }
+  commitCurrent(false);
+
+  const subpaths: FlattenedSubpath[] = [];
+  let totalLength = 0;
+
+  for (let si = 0; si < rawSubpaths.length; si++) {
+    const raw = rawSubpaths[si];
+    let pts = raw.points;
+    if (pts.length < 2) continue;
+
+    // Subdivide long segments slightly when wobble > 0 so straight lines look hand-sketched
+    if (wVal > 0.02) {
+      const wobbled: { x: number; y: number }[] = [];
+      const stepDist = lowEndMode ? 12 : 6;
+      for (let pi = 0; pi < pts.length - 1; pi++) {
+        const a = pts[pi];
+        const b = pts[pi + 1];
+        const segD = Math.hypot(b.x - a.x, b.y - a.y);
+        const divs = Math.max(1, Math.min(12, Math.floor(segD / stepDist)));
+        for (let k = 0; k < divs; k++) {
+          const t = k / divs;
+          wobbled.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+        }
+      }
+      wobbled.push(pts[pts.length - 1]);
+
+      pts = wobbled.map((pt, pi) => {
+        if (pi === 0 || (pi === wobbled.length - 1 && !raw.closed)) return pt;
+        const h1 = hashString(`${layerId}:${si}:${pi}:x`);
+        const h2 = hashString(`${layerId}:${si}:${pi}:y`);
+        const jx = ((h1 % 1000) / 1000 - 0.5) * 1.5 * wVal;
+        const jy = ((h2 % 1000) / 1000 - 0.5) * 1.5 * wVal;
+        return { x: pt.x + jx, y: pt.y + jy };
+      });
+      if (raw.closed && pts.length > 2) {
+        pts[pts.length - 1] = { ...pts[0] };
+      }
+    }
+
+    const segLengths: number[] = [];
+    let subLen = 0;
+    for (let i = 1; i < pts.length; i++) {
+      const l = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+      segLengths.push(l);
+      subLen += l;
+    }
+    if (subLen > 0.01) {
+      subpaths.push({ points: pts, segLengths, totalLength: subLen, closed: raw.closed });
+      totalLength += subLen;
+    }
+  }
+
+  const data: FlattenedPathData = { subpaths, totalLength };
+  if (cache.flattenedPaths.size > 400) {
+    cache.flattenedPaths.clear();
+  }
+  cache.flattenedPaths.set(key, data);
+  return data;
+}
+
+function drawFlattenedPathProgress(
+  ctx: AnyCanvasContext,
+  data: FlattenedPathData,
+  drawProgress: number,
+  options: {
+    strokeColor: string;
+    lineWidth: number;
+    lineCap: 'round' | 'butt' | 'square';
+    fillColor?: string;
+  }
+): { endX: number; endY: number } | null {
+  const { subpaths, totalLength } = data;
+  if (subpaths.length === 0 || totalLength <= 0.01) return null;
+
+  const progress = clamp01(drawProgress);
+  if (options.fillColor && progress > 0.55) {
+    const fillAlpha = progress >= 0.99 ? 1 : clamp01((progress - 0.55) / 0.44);
+    ctx.save();
+    ctx.globalAlpha *= fillAlpha;
+    ctx.fillStyle = options.fillColor;
+    ctx.beginPath();
+    for (const sp of subpaths) {
+      ctx.moveTo(sp.points[0].x, sp.points[0].y);
+      for (let i = 1; i < sp.points.length; i++) {
+        ctx.lineTo(sp.points[i].x, sp.points[i].y);
+      }
+      if (sp.closed) ctx.closePath();
+    }
+    ctx.fill();
+    ctx.restore();
+  }
+
+  if (progress <= 0.002) {
+    return null;
+  }
+
+  const targetLen = totalLength * progress;
+  let remaining = targetLen;
+  let endPoint: { endX: number; endY: number } | null = null;
+
+  ctx.strokeStyle = options.strokeColor;
+  ctx.lineWidth = options.lineWidth;
+  ctx.lineCap = options.lineCap;
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+
+  for (const sp of subpaths) {
+    if (remaining <= 0) break;
+    ctx.moveTo(sp.points[0].x, sp.points[0].y);
+
+    if (remaining >= sp.totalLength) {
+      for (let i = 1; i < sp.points.length; i++) {
+        ctx.lineTo(sp.points[i].x, sp.points[i].y);
+      }
+      if (sp.closed) ctx.closePath();
+      remaining -= sp.totalLength;
+      const last = sp.points[sp.points.length - 1];
+      endPoint = { endX: last.x, endY: last.y };
+    } else {
+      for (let i = 0; i < sp.segLengths.length; i++) {
+        const segL = sp.segLengths[i];
+        const p0 = sp.points[i];
+        const p1 = sp.points[i + 1];
+        if (remaining >= segL) {
+          ctx.lineTo(p1.x, p1.y);
+          remaining -= segL;
+          endPoint = { endX: p1.x, endY: p1.y };
+        } else {
+          const frac = segL > 0 ? remaining / segL : 0;
+          const ex = p0.x + (p1.x - p0.x) * frac;
+          const ey = p0.y + (p1.y - p0.y) * frac;
+          ctx.lineTo(ex, ey);
+          endPoint = { endX: ex, endY: ey };
+          remaining = 0;
+          break;
+        }
+      }
+      break;
+    }
+  }
+
+  ctx.stroke();
+  return endPoint;
+}
+
+function drawMarkerPen(
+  ctx: AnyCanvasContext,
+  tipX: number,
+  tipY: number,
+  penColor: string,
+  scaleFactor: number
+) {
+  const s = Math.max(0.45, scaleFactor);
+  ctx.save();
+  ctx.translate(tipX, tipY);
+  ctx.rotate(-0.68);
+
+  // Colored nib touching tipX, tipY
+  ctx.fillStyle = penColor;
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(10 * s, -4.5 * s);
+  ctx.lineTo(10 * s, 4.5 * s);
+  ctx.closePath();
+  ctx.fill();
+
+  // Dark grip collar
+  ctx.fillStyle = '#18181b';
+  drawRoundedRectPath(ctx, 10 * s, -6 * s, 10 * s, 12 * s, 2 * s);
+  ctx.fill();
+
+  // Marker barrel
+  ctx.fillStyle = '#f4f4f5';
+  ctx.strokeStyle = '#3f3f46';
+  ctx.lineWidth = Math.max(1, 1.8 * s);
+  drawRoundedRectPath(ctx, 20 * s, -7 * s, 44 * s, 14 * s, 5 * s);
+  ctx.fill();
+  ctx.stroke();
+
+  // Color cap / band on barrel
+  ctx.fillStyle = penColor;
+  drawRoundedRectPath(ctx, 50 * s, -7 * s, 14 * s, 14 * s, 4 * s);
+  ctx.fill();
+
+  ctx.restore();
 }
 
 // ============================================================================
@@ -823,6 +1400,7 @@ interface LayerAnimTransform {
   rotation: number;
   typewriterProgress: number;
   wordProgress: number;
+  writeProgress: number;
   highlightProgress: number;
   countProgress: number;
   drawProgress: number;
@@ -844,6 +1422,7 @@ function evaluateAnimations(
   let rotation = ((layer.rotation ?? 0) * Math.PI) / 180;
   let typewriterProgress = 1;
   let wordProgress = 1;
+  let writeProgress = 1;
   let highlightProgress = 1;
   let countProgress = 1;
   let drawProgress = 1;
@@ -901,6 +1480,9 @@ function evaluateAnimations(
       case 'wordByWord':
         wordProgress = Math.min(wordProgress, clamp01(tRaw));
         break;
+      case 'writeOn':
+        writeProgress = Math.min(writeProgress, clamp01(tRaw));
+        break;
       case 'highlightSweep':
         highlightProgress = Math.min(highlightProgress, p);
         break;
@@ -908,11 +1490,24 @@ function evaluateAnimations(
         countProgress = Math.min(countProgress, p);
         break;
       case 'drawOn':
+      case 'strokeIn':
         drawProgress = Math.min(drawProgress, p);
         break;
       case 'growBar':
         barProgress = Math.min(barProgress, p);
         break;
+      case 'press': {
+        const rawClamped = clamp01(tRaw);
+        if (rawClamped > 0 && rawClamped < 1) {
+          scale *= 1 - Math.sin(rawClamped * Math.PI) * 0.2;
+        }
+        break;
+      }
+      case 'ripple': {
+        scale *= 0.28 + 1.6 * p;
+        opacity *= p <= 0.01 ? 0 : 1 - p;
+        break;
+      }
       case 'shake': {
         const rawClamped = clamp01(tRaw);
         if (rawClamped > 0 && rawClamped < 1) {
@@ -951,12 +1546,76 @@ function evaluateAnimations(
     rotation,
     typewriterProgress,
     wordProgress,
+    writeProgress,
     highlightProgress,
     countProgress,
     drawProgress,
     barProgress,
     blurPx,
   };
+}
+
+function evaluateCamera(
+  camera: SceneItem['camera'],
+  localTime: number
+): { zoom: number; cx: number; cy: number } {
+  if (!camera || camera.length === 0) {
+    return { zoom: 1, cx: 0.5, cy: 0.5 };
+  }
+  const sorted = camera.length === 1 ? camera : [...camera].sort((a, b) => a.t - b.t);
+  if (localTime <= sorted[0].t) {
+    return { zoom: sorted[0].zoom, cx: sorted[0].cx, cy: sorted[0].cy };
+  }
+  const last = sorted[sorted.length - 1];
+  if (localTime >= last.t) {
+    return { zoom: last.zoom, cx: last.cx, cy: last.cy };
+  }
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i];
+    const b = sorted[i + 1];
+    if (localTime >= a.t && localTime <= b.t) {
+      const span = Math.max(0.001, b.t - a.t);
+      const p = applyEasing((localTime - a.t) / span, b.easing ?? 'easeInOut');
+      return {
+        zoom: a.zoom + (b.zoom - a.zoom) * p,
+        cx: a.cx + (b.cx - a.cx) * p,
+        cy: a.cy + (b.cy - a.cy) * p,
+      };
+    }
+  }
+  return { zoom: 1, cx: 0.5, cy: 0.5 };
+}
+
+function evaluateLayerMotion(
+  motion: SceneLayer['motion'],
+  defaultX: number,
+  defaultY: number,
+  localTime: number
+): { x: number; y: number } {
+  if (!motion || motion.length === 0) {
+    return { x: defaultX, y: defaultY };
+  }
+  const sorted = motion.length === 1 ? motion : [...motion].sort((a, b) => a.t - b.t);
+  if (localTime <= sorted[0].t) {
+    return { x: sorted[0].x, y: sorted[0].y };
+  }
+  const last = sorted[sorted.length - 1];
+  if (localTime >= last.t) {
+    return { x: last.x, y: last.y };
+  }
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i];
+    const b = sorted[i + 1];
+    if (localTime >= a.t && localTime <= b.t) {
+      const span = Math.max(0.001, b.t - a.t);
+      const p = applyEasing((localTime - a.t) / span, b.easing ?? 'easeInOut');
+      return {
+        x: a.x + (b.x - a.x) * p,
+        y: a.y + (b.y - a.y) * p,
+      };
+    }
+  }
+  return { x: defaultX, y: defaultY };
 }
 
 function getAnchorOffsets(
@@ -1107,7 +1766,7 @@ function renderSingleScene(
     }
   }
 
-  // 1c. Background pattern ('dots' | 'grid')
+  // 1c. Background pattern ('dots' | 'grid' | 'paper' | 'board')
   if (bg.pattern && bg.pattern !== 'none') {
     ctx.save();
     if (bg.pattern === 'dots') {
@@ -1135,6 +1794,85 @@ function renderSingleScene(
         ctx.lineTo(width, gy);
       }
       ctx.stroke();
+    } else if (bg.pattern === 'paper' && !lowEndMode) {
+      if (!cache.paperGrainCanvas) {
+        const tileSize = 180;
+        const surf = createOffscreenSurface(tileSize, tileSize);
+        if (surf?.ctx) {
+          const pctx = surf.ctx;
+          const rand = mulberry32(0x50415045);
+          for (let i = 0; i < 420; i++) {
+            const gx = rand() * tileSize;
+            const gy = rand() * tileSize;
+            const dark = rand() > 0.45;
+            pctx.fillStyle = dark ? 'rgba(40, 32, 20, 0.045)' : 'rgba(255, 255, 255, 0.06)';
+            pctx.fillRect(gx, gy, 1.2, 1.2);
+          }
+          pctx.lineWidth = 0.7;
+          for (let i = 0; i < 36; i++) {
+            const fx = rand() * tileSize;
+            const fy = rand() * tileSize;
+            const ang = rand() * Math.PI * 2;
+            const len = 4 + rand() * 9;
+            pctx.strokeStyle = rand() > 0.5 ? 'rgba(60, 48, 30, 0.035)' : 'rgba(255, 255, 255, 0.045)';
+            pctx.beginPath();
+            pctx.moveTo(fx, fy);
+            pctx.lineTo(fx + Math.cos(ang) * len, fy + Math.sin(ang) * len);
+            pctx.stroke();
+          }
+          cache.paperGrainCanvas = surf.canvas;
+        }
+      }
+      if (cache.paperGrainCanvas) {
+        const tileW = cache.paperGrainCanvas.width;
+        const tileH = cache.paperGrainCanvas.height;
+        ctx.globalAlpha = brightBg ? 0.85 : 0.45;
+        for (let ty = 0; ty < height; ty += tileH) {
+          for (let tx = 0; tx < width; tx += tileW) {
+            ctx.drawImage(cache.paperGrainCanvas, tx, ty);
+          }
+        }
+      }
+    } else if (bg.pattern === 'board') {
+      // Gloss sheen
+      const gx = width * 0.28;
+      const gy = height * 0.22;
+      const gr = Math.max(width, height) * 0.72;
+      const sheen = ctx.createRadialGradient(gx, gy, 0, gx, gy, gr);
+      sheen.addColorStop(0, brightBg ? 'rgba(255, 255, 255, 0.55)' : 'rgba(255, 255, 255, 0.06)');
+      sheen.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = sheen;
+      ctx.fillRect(0, 0, width, height);
+
+      // Subtle marker / chalk smudges (deterministic)
+      if (!lowEndMode) {
+        const smudges = [
+          { x: 0.2, y: 0.34, rx: 0.09, ry: 0.04, rot: -0.25 },
+          { x: 0.78, y: 0.62, rx: 0.11, ry: 0.05, rot: 0.35 },
+          { x: 0.48, y: 0.82, rx: 0.07, ry: 0.03, rot: -0.1 },
+        ];
+        ctx.fillStyle = brightBg ? 'rgba(15, 23, 42, 0.018)' : 'rgba(255, 255, 255, 0.025)';
+        for (const sm of smudges) {
+          ctx.beginPath();
+          ctx.ellipse(
+            sm.x * width,
+            sm.y * height,
+            sm.rx * width,
+            sm.ry * height,
+            sm.rot,
+            0,
+            Math.PI * 2
+          );
+          ctx.fill();
+        }
+      }
+
+      // Faint inner board frame edge
+      const inset = Math.max(8, Math.round(16 * scaleFactor));
+      ctx.strokeStyle = brightBg ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.09)';
+      ctx.lineWidth = Math.max(1.5, 2.2 * scaleFactor);
+      drawRoundedRectPath(ctx, inset, inset, width - inset * 2, height - inset * 2, 14 * scaleFactor);
+      ctx.stroke();
     }
     ctx.restore();
   }
@@ -1157,7 +1895,17 @@ function renderSingleScene(
     'filter' in ctx &&
     typeof (ctx as CanvasRenderingContext2D).filter === 'string';
 
-  // 2. Layers
+  // 2. Camera transform around layers only (not background)
+  const cam = evaluateCamera(scene.camera, localTime);
+  const hasCamera = Math.abs(cam.zoom - 1) > 0.001;
+  if (hasCamera) {
+    ctx.save();
+    ctx.translate(cam.cx * width, cam.cy * height);
+    ctx.scale(cam.zoom, cam.zoom);
+    ctx.translate(-cam.cx * width, -cam.cy * height);
+  }
+
+  // 2b. Layers
   for (const layer of scene.layers) {
     const lStart = layer.start ?? 0;
     const lEnd = layer.end ?? scene.duration;
@@ -1166,8 +1914,9 @@ function renderSingleScene(
     const anim = evaluateAnimations(layer, localTime, width, height, scaleFactor);
     if (anim.opacity <= 0.005) continue;
 
-    const px = layer.x * width + anim.offsetX;
-    const py = layer.y * height + anim.offsetY;
+    const motionPos = evaluateLayerMotion(layer.motion, layer.x, layer.y, localTime);
+    const px = motionPos.x * width + anim.offsetX;
+    const py = motionPos.y * height + anim.offsetY;
 
     ctx.save();
     ctx.globalAlpha = clamp01(anim.opacity);
@@ -1188,36 +1937,99 @@ function renderSingleScene(
         const twinkle = 0.55 + 0.45 * Math.sin(localTime * 2.4 + p.phase);
         ctx.globalAlpha = clamp01(anim.opacity * p.alpha * twinkle);
         ctx.beginPath();
-        ctx.arc((dx - layer.x) * width, (dy - layer.y) * height, p.r * shortSide, 0, Math.PI * 2);
+        ctx.arc((dx - motionPos.x) * width, (dy - motionPos.y) * height, p.r * shortSide, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
       continue;
     }
 
-    // ICON
+    // PATH (SVG d string on custom viewBox, deterministic wobble, drawOn/strokeIn, optional marker pen)
+    if (layer.type === 'path' && layer.d) {
+      const vb = parseViewBox(layer.viewBox);
+      const sizePx = Math.max(12, (layer.size ?? 140) * scaleFactor);
+      const fitScale = sizePx / Math.max(vb.vw, vb.vh);
+      const wobble = layer.wobble ?? 0;
+      const flattened = getFlattenedPath(cache, layer.d, layer.id, wobble, lowEndMode);
+      const strokeColor = layer.stroke || layer.color || palette[3] || '#1F2421';
+      const strokeW = Math.max(1.2, (layer.strokeWidth ?? 2.8) * scaleFactor) / fitScale;
+
+      applyShadowAndGlow(ctx, layer, scaleFactor, lowEndMode, false);
+
+      ctx.save();
+      ctx.scale(fitScale, fitScale);
+      ctx.translate(-(vb.minX + vb.vw / 2), -(vb.minY + vb.vh / 2));
+
+      const tip = drawFlattenedPathProgress(ctx, flattened, anim.drawProgress, {
+        strokeColor,
+        lineWidth: strokeW,
+        lineCap: layer.lineCap ?? 'round',
+        fillColor: layer.fill,
+      });
+
+      ctx.restore();
+
+      if (
+        layer.pen &&
+        tip &&
+        anim.drawProgress > 0.01 &&
+        anim.drawProgress < 0.995
+      ) {
+        const tipX = (tip.endX - (vb.minX + vb.vw / 2)) * fitScale;
+        const tipY = (tip.endY - (vb.minY + vb.vh / 2)) * fitScale;
+        ctx.shadowColor = 'transparent';
+        ctx.shadowBlur = 0;
+        drawMarkerPen(
+          ctx,
+          tipX,
+          tipY,
+          layer.pen.color || strokeColor,
+          scaleFactor
+        );
+      }
+
+      ctx.restore();
+      continue;
+    }
+
+    // ICON (supports drawOn / strokeIn progressively via SVG flattener)
     if (layer.type === 'icon') {
-      const path = getIconPath2D(layer.name);
+      const key = (layer.name || '').trim().toLowerCase();
+      const iconD = ICON_PATHS[key] ?? FALLBACK_ICON_PATH;
       const sizePx = Math.max(12, (layer.size ?? 64) * scaleFactor);
       const color = layer.color || layer.stroke || layer.fill || palette[1] || '#F5C451';
       applyShadowAndGlow(ctx, layer, scaleFactor, lowEndMode, false);
 
-      if (path) {
+      if (anim.drawProgress < 0.999) {
+        const flattened = getFlattenedPath(cache, iconD, layer.id, 0, lowEndMode);
         ctx.save();
         ctx.translate(-sizePx / 2, -sizePx / 2);
         ctx.scale(sizePx / 24, sizePx / 24);
-        ctx.strokeStyle = color;
-        ctx.lineWidth = layer.strokeWidth ?? 2;
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        ctx.stroke(path);
+        drawFlattenedPathProgress(ctx, flattened, anim.drawProgress, {
+          strokeColor: color,
+          lineWidth: layer.strokeWidth ?? 2,
+          lineCap: 'round',
+        });
         ctx.restore();
       } else {
-        ctx.strokeStyle = color;
-        ctx.lineWidth = Math.max(2, (layer.strokeWidth ?? 2) * (sizePx / 24));
-        ctx.beginPath();
-        ctx.arc(0, 0, sizePx * 0.38, 0, Math.PI * 2);
-        ctx.stroke();
+        const path = getIconPath2D(layer.name);
+        if (path) {
+          ctx.save();
+          ctx.translate(-sizePx / 2, -sizePx / 2);
+          ctx.scale(sizePx / 24, sizePx / 24);
+          ctx.strokeStyle = color;
+          ctx.lineWidth = layer.strokeWidth ?? 2;
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.stroke(path);
+          ctx.restore();
+        } else {
+          ctx.strokeStyle = color;
+          ctx.lineWidth = Math.max(2, (layer.strokeWidth ?? 2) * (sizePx / 24));
+          ctx.beginPath();
+          ctx.arc(0, 0, sizePx * 0.38, 0, Math.PI * 2);
+          ctx.stroke();
+        }
       }
       ctx.restore();
       continue;
@@ -1334,23 +2146,25 @@ function renderSingleScene(
       continue;
     }
 
-    // TEXT (supports counter, rich runs, wordByWord, highlightSweep, typewriter, gradient)
+    // TEXT (supports counter, rich runs, writeOn, wordByWord, highlightSweep, typewriter, gradient)
     if (layer.type === 'text' && (layer.counter || (layer.runs && layer.runs.length > 0) || layer.text)) {
       const baseFontPx = Math.max(14, (layer.fontSize ?? 48) * scaleFactor);
       const fontWeight = String(layer.fontWeight ?? '600');
+      const resolvedLayerFont = layer.fontFamily ? getFontStackFromDOM(layer.fontFamily) : fontFamily;
       const maxWidthPx = Math.max(80, (layer.maxWidth ?? 0.84) * width);
       const maxHeightPx = height * 0.76;
       const align = layer.align || 'center';
       const stylePrefix = layer.italic ? 'italic ' : '';
       const lineHeightMul = layer.lineHeight ?? 1.24;
       const letterSpacingPx = (layer.letterSpacing ?? 0) * scaleFactor;
+      const isWriteOn = anim.writeProgress < 0.999;
 
       // 1) RICH RUNS RENDERING
       if (layer.runs && layer.runs.length > 0 && !layer.counter) {
         const runsSig = layer.runs
           .map((r) => `${r.text}|${r.color ?? ''}|${r.weight ?? ''}|${r.bg ?? ''}`)
           .join('§');
-        const layoutKey = `runs:${layer.id}:${width}x${height}:${fontWeight}:${baseFontPx}:${maxWidthPx}:${lineHeightMul}:${layer.italic ? 1 : 0}:${runsSig}`;
+        const layoutKey = `runs:${layer.id}:${width}x${height}:${layer.fontFamily ?? ''}:${fontWeight}:${baseFontPx}:${maxWidthPx}:${lineHeightMul}:${layer.italic ? 1 : 0}:${runsSig}`;
 
         const layout = computeFittedStyledLayout(
           ctx,
@@ -1359,7 +2173,7 @@ function renderSingleScene(
           layer.runs,
           baseFontPx,
           fontWeight,
-          fontFamily,
+          resolvedLayerFont,
           maxWidthPx,
           maxHeightPx,
           language,
@@ -1380,6 +2194,11 @@ function renderSingleScene(
 
         for (let li = 0; li < layout.lines.length; li++) {
           const line = layout.lines[li];
+          const lineProgress = isWriteOn
+            ? clamp01(anim.writeProgress * layout.lines.length - li)
+            : 1;
+          if (lineProgress <= 0.002) continue;
+
           let cursorX =
             align === 'left'
               ? ox
@@ -1387,6 +2206,21 @@ function renderSingleScene(
                 ? ox + maxWidthPx - line.totalWidth
                 : ox + (maxWidthPx - line.totalWidth) / 2;
           const lineY = oy + li * layout.lineHeight;
+          const lineStartX = cursorX;
+
+          const clipNeeded = isWriteOn && lineProgress < 0.999;
+          if (clipNeeded) {
+            ctx.save();
+            const pad = Math.max(8, layout.fontSize * 0.25);
+            ctx.beginPath();
+            ctx.rect(
+              lineStartX - pad,
+              lineY - pad * 0.6,
+              (line.totalWidth + pad * 2) * lineProgress,
+              layout.lineHeight + pad * 1.2
+            );
+            ctx.clip();
+          }
 
           for (const seg of line.segments) {
             let wordAlpha = 1;
@@ -1426,7 +2260,7 @@ function renderSingleScene(
 
             ctx.save();
             ctx.globalAlpha = clamp01(anim.opacity * wordAlpha);
-            ctx.font = `${stylePrefix}${String(seg.weight ?? fontWeight)} ${layout.fontSize}px ${fontFamily}`;
+            ctx.font = `${stylePrefix}${String(seg.weight ?? fontWeight)} ${layout.fontSize}px ${resolvedLayerFont}`;
             ctx.fillStyle = seg.color || defaultColor;
             if (!seg.bg) {
               applyShadowAndGlow(ctx, layer, scaleFactor, lowEndMode, true);
@@ -1435,6 +2269,10 @@ function renderSingleScene(
             ctx.restore();
 
             cursorX += seg.width;
+          }
+
+          if (clipNeeded) {
+            ctx.restore();
           }
         }
 
@@ -1452,7 +2290,7 @@ function renderSingleScene(
         ? formatCounterText(layer.counter, 1)
         : resolvedText;
 
-      const layoutKey = `${layer.id}:${width}x${height}:${fontWeight}:${baseFontPx}:${maxWidthPx}:${lineHeightMul}:${layer.italic ? 1 : 0}:${layoutTextForSizing}`;
+      const layoutKey = `${layer.id}:${width}x${height}:${layer.fontFamily ?? ''}:${fontWeight}:${baseFontPx}:${maxWidthPx}:${lineHeightMul}:${layer.italic ? 1 : 0}:${layoutTextForSizing}`;
 
       const layout = computeFittedTextLayout(
         ctx,
@@ -1461,7 +2299,7 @@ function renderSingleScene(
         layoutTextForSizing,
         baseFontPx,
         fontWeight,
-        fontFamily,
+        resolvedLayerFont,
         maxWidthPx,
         maxHeightPx,
         language,
@@ -1480,7 +2318,7 @@ function renderSingleScene(
       const totalBlockH = visibleLines.length * layout.lineHeight;
       const { ox, oy } = getAnchorOffsets(layer.anchor, maxWidthPx, totalBlockH);
 
-      ctx.font = `${stylePrefix}${fontWeight} ${layout.fontSize}px ${fontFamily}`;
+      ctx.font = `${stylePrefix}${fontWeight} ${layout.fontSize}px ${resolvedLayerFont}`;
       ctx.fillStyle = layer.gradient
         ? getOrCreateGradient(
             ctx,
@@ -1552,13 +2390,42 @@ function renderSingleScene(
         }
       } else {
         for (let li = 0; li < visibleLines.length; li++) {
-          drawTextWithOptionalSpacing(
-            ctx,
-            visibleLines[li],
-            drawX,
-            oy + li * layout.lineHeight,
-            letterSpacingPx
-          );
+          const lineStr = visibleLines[li];
+          const lineY = oy + li * layout.lineHeight;
+          const lineProgress = isWriteOn
+            ? clamp01(anim.writeProgress * visibleLines.length - li)
+            : 1;
+          if (lineProgress <= 0.002) continue;
+
+          if (isWriteOn && lineProgress < 0.999) {
+            const lineW = Math.max(8, ctx.measureText(lineStr).width);
+            const lineLeft =
+              align === 'left'
+                ? ox
+                : align === 'right'
+                  ? ox + maxWidthPx - lineW
+                  : ox + (maxWidthPx - lineW) / 2;
+            const pad = Math.max(8, layout.fontSize * 0.25);
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(
+              lineLeft - pad,
+              lineY - pad * 0.6,
+              (lineW + pad * 2) * lineProgress,
+              layout.lineHeight + pad * 1.2
+            );
+            ctx.clip();
+            drawTextWithOptionalSpacing(ctx, lineStr, drawX, lineY, letterSpacingPx);
+            ctx.restore();
+          } else {
+            drawTextWithOptionalSpacing(
+              ctx,
+              lineStr,
+              drawX,
+              lineY,
+              letterSpacingPx
+            );
+          }
         }
       }
 
@@ -1566,6 +2433,10 @@ function renderSingleScene(
       continue;
     }
 
+    ctx.restore();
+  }
+
+  if (hasCamera) {
     ctx.restore();
   }
 }

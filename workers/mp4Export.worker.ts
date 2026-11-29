@@ -86,7 +86,7 @@ async function tryLoadWorkerFonts(): Promise<void> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3500);
     const cssUrl =
-      'https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@600;700&family=Inter:wght@400;600;700;800&family=Noto+Naskh+Arabic:wght@400;600;700&family=Noto+Sans+Bengali:wght@400;600;700;800&family=Noto+Sans+Devanagari:wght@400;600;700&display=swap';
+      'https://fonts.googleapis.com/css2?family=Atma:wght@400;500;600;700&family=Hind+Siliguri:wght@600;700&family=Inter:wght@400;600;700;800&family=Noto+Naskh+Arabic:wght@400;600;700&family=Noto+Sans+Bengali:wght@400;600;700;800&family=Noto+Sans+Devanagari:wght@400;600;700&display=swap';
     const res = await fetch(cssUrl, { signal: controller.signal });
     clearTimeout(timer);
     if (!res.ok) return;
@@ -110,7 +110,7 @@ async function tryLoadWorkerFonts(): Promise<void> {
         fontSet.add(ff);
         loads.push(ff.load());
       }
-      if (loads.length >= 48) break;
+      if (loads.length >= 96) break;
     }
     await Promise.allSettled(loads);
     if ('ready' in fontSet) {
