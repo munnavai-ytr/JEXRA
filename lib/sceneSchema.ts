@@ -1,10 +1,4 @@
 import { z } from 'zod';
-import {
-  CHARACTER_EXPRESSIONS,
-  CHARACTER_POSES,
-  sanitizeCharacterSpec,
-} from './characters';
-import { SET_NAMES, SET_PROP_NAMES } from './sets';
 import { AspectRatio, VideoResolution } from './types';
 
 export const AspectRatioSchema = z.enum(['9:16', '16:9', '1:1', '4:5']);
@@ -109,28 +103,26 @@ export const PathPenSchema = z.object({
   color: z.string(),
 });
 
-export const CharacterPoseSchema = z.enum(CHARACTER_POSES);
-export const CharacterExpressionSchema = z.enum(CHARACTER_EXPRESSIONS);
-
-export const CharacterSpecSchema = z.object({
+// Legacy optional schemas kept only so older saved projects still validate on open
+export const LegacyCharacterSpecSchema = z.object({
   id: z.string().optional(),
   name: z.string().optional(),
-  age: z.enum(['child', 'adult', 'elder']).default('adult'),
-  gender: z.enum(['male', 'female']).default('male'),
-  skin: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6)]).default(3),
-  hair: z.enum(['short', 'long', 'bun', 'curly', 'bald']).default('short'),
-  hairColor: z.enum(['black', 'brown', 'gray', 'white', 'red', 'blonde']).default('black'),
-  beard: z.enum(['none', 'short', 'full']).default('none'),
-  headwear: z.enum(['none', 'cap', 'turban', 'scarf', 'hat']).default('none'),
-  outfit: z.enum(['tunic', 'shirt', 'dress', 'robe', 'suit']).default('tunic'),
-  topColor: z.string().default('#D94E41'),
-  bottomColor: z.string().default('#2B3A55'),
-});
+  age: z.string().optional(),
+  gender: z.string().optional(),
+  skin: z.number().optional(),
+  hair: z.string().optional(),
+  hairColor: z.string().optional(),
+  beard: z.string().optional(),
+  headwear: z.string().optional(),
+  outfit: z.string().optional(),
+  topColor: z.string().optional(),
+  bottomColor: z.string().optional(),
+}).passthrough();
 
-export const CharacterPoseKeyframeSchema = z.object({
+export const LegacyPoseKeyframeSchema = z.object({
   t: z.number().min(0),
-  pose: CharacterPoseSchema,
-  expression: CharacterExpressionSchema.optional(),
+  pose: z.string(),
+  expression: z.string().optional(),
 });
 
 export const BubbleTailSchema = z.object({
@@ -138,11 +130,8 @@ export const BubbleTailSchema = z.object({
   y: z.number(),
 });
 
-export const SetNameSchema = z.enum(SET_NAMES);
-export const SetPropNameSchema = z.enum(SET_PROP_NAMES);
-
 export const SetConfigSchema = z.object({
-  name: SetNameSchema,
+  name: z.string(),
   sky: z.string().optional(),
   ground: z.string().optional(),
   accent: z.string().optional(),
@@ -152,13 +141,13 @@ export const SetConfigSchema = z.object({
   props: z
     .array(
       z.object({
-        kind: SetPropNameSchema,
+        kind: z.string(),
         x: z.number(),
         scale: z.number().optional(),
       })
     )
     .optional(),
-});
+}).passthrough();
 
 export const SceneLayerSchema = z.object({
   id: z.string().min(1),
@@ -204,16 +193,15 @@ export const SceneLayerSchema = z.object({
   lineCap: z.enum(['round', 'butt', 'square']).optional(),
   wobble: z.number().min(0).max(1).optional(),
   pen: PathPenSchema.optional(),
-  // 2D Character properties
-  cast: CharacterSpecSchema.optional(),
-  pose: CharacterPoseSchema.optional(),
-  expression: CharacterExpressionSchema.optional(),
+  // Legacy optional fields kept for reading old saved projects
+  cast: LegacyCharacterSpecSchema.optional(),
+  pose: z.string().optional(),
+  expression: z.string().optional(),
   facing: z.enum(['left', 'right']).optional(),
-  poseTimeline: z.array(CharacterPoseKeyframeSchema).optional(),
+  poseTimeline: z.array(LegacyPoseKeyframeSchema).optional(),
   speak: z.array(z.tuple([z.number(), z.number()])).optional(),
   outline: z.boolean().optional(),
   outlineColor: z.string().optional(),
-  // Speech / Thought bubble properties
   kind: z.enum(['speech', 'thought']).optional(),
   tail: BubbleTailSchema.optional(),
   // Normalized positioning (0-1)
@@ -283,7 +271,7 @@ export const SceneMetaSchema = z.object({
   fontFamily: z.string().default('Inter'),
   style: z.string().optional(),
   look: z.string().optional(),
-  cast: z.array(CharacterSpecSchema).optional(),
+  cast: z.array(LegacyCharacterSpecSchema).optional(),
 });
 
 export const SceneDocumentSchema = z.object({
@@ -415,7 +403,7 @@ export function normalizeAndClampScene(
       pen: layer.pen
         ? { color: sanitizeColor(layer.pen.color, palette[1] ?? '#F5C451') }
         : undefined,
-      cast: layer.cast ? sanitizeCharacterSpec(layer.cast, lIdx) : undefined,
+      cast: layer.cast,
       poseTimeline: layer.poseTimeline?.map((pk) => ({
         t: clamp(pk.t, 0, duration),
         pose: pk.pose,
@@ -528,7 +516,7 @@ export function normalizeAndClampSceneDocument(
       fontFamily: doc.meta.fontFamily || 'Inter',
       style: doc.meta.style,
       look: doc.meta.look,
-      cast: doc.meta.cast?.map((c, idx) => sanitizeCharacterSpec(c, idx)),
+      cast: doc.meta.cast,
     },
     scenes,
   };

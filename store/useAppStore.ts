@@ -6,7 +6,6 @@ import {
   AppSettings,
   ExportErrorInfo,
   GeminiModel,
-  GenerationReport,
   NewProjectDraft,
   Profile,
   ProjectRecord,
@@ -16,7 +15,6 @@ import {
   VideoTemplate,
 } from '@/lib/types';
 import { SceneDocumentSchema } from '@/lib/sceneSchema';
-import { isValidStyleId } from '@/lib/styles';
 import { loadCachedValue, saveCachedValue } from '@/lib/cryptoVault';
 
 const SETTINGS_STORAGE_KEY = 'jexra_app_settings_v1';
@@ -57,9 +55,6 @@ const DEFAULT_DRAFT: NewProjectDraft = {
   uploadedImageId: '',
   uploadedTextContent: '',
   uploadedImageDataUrl: '',
-  style: 'director',
-  paletteId: '',
-  pace: 'normal',
   generatedScene: null,
   generatedModelUsed: null,
 };
@@ -83,7 +78,6 @@ interface AppState {
   projectsLoading: boolean;
   lastSaveError: SaveErrorInfo | null;
   lastExportError: ExportErrorInfo | null;
-  lastGenerationReport: GenerationReport | null;
 
   // Settings & Draft
   settings: AppSettings;
@@ -103,7 +97,6 @@ interface AppState {
   setProjectsLoading: (loading: boolean) => void;
   setLastSaveError: (err: SaveErrorInfo | null) => void;
   setLastExportError: (err: ExportErrorInfo | null) => void;
-  setLastGenerationReport: (report: GenerationReport | null) => void;
   updateSettings: (partial: Partial<AppSettings>) => void;
   setDraft: (partial: Partial<NewProjectDraft>) => void;
   prefillFromTemplate: (template: VideoTemplate) => void;
@@ -149,7 +142,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   projectsLoading: false,
   lastSaveError: null,
   lastExportError: null,
-  lastGenerationReport: null,
 
   settings: DEFAULT_SETTINGS,
   draft: DEFAULT_DRAFT,
@@ -267,7 +259,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   setProjectsLoading: (projectsLoading) => set({ projectsLoading }),
   setLastSaveError: (lastSaveError) => set({ lastSaveError }),
   setLastExportError: (lastExportError) => set({ lastExportError }),
-  setLastGenerationReport: (lastGenerationReport) => set({ lastGenerationReport }),
 
   updateSettings: (partial) => {
     set((state) => {
@@ -345,12 +336,6 @@ export const useAppStore = create<AppState>((set, get) => ({
           typeof sceneObj.uploadedTextPreview === 'string' ? sceneObj.uploadedTextPreview : '',
         uploadedImageDataUrl:
           typeof sceneObj.uploadedImagePreview === 'string' ? sceneObj.uploadedImagePreview : '',
-        style: isValidStyleId(sceneObj.style) ? sceneObj.style : 'director',
-        paletteId: typeof sceneObj.paletteId === 'string' ? sceneObj.paletteId : '',
-        pace:
-          sceneObj.pace === 'calm' || sceneObj.pace === 'fast' || sceneObj.pace === 'normal'
-            ? sceneObj.pace
-            : 'normal',
         generatedScene: parsedGenerated?.success ? parsedGenerated.data : null,
         generatedModelUsed:
           typeof sceneObj.generatedModelUsed === 'string'

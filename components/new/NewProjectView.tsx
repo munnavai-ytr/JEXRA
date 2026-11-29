@@ -54,7 +54,6 @@ import {
 import { saveProjectWithLocalMirror } from '@/services/supabase';
 import { renderSceneThumbnailDataUrl } from '@/src/lib/renderer';
 import { useAppStore } from '@/store/useAppStore';
-import { getStyleById } from '@/lib/styles';
 import { PreviewPlayer } from '@/components/preview/PreviewPlayer';
 import { ExportModal } from '@/components/preview/ExportModal';
 import { SceneListEditor } from '@/components/preview/SceneListEditor';
@@ -84,7 +83,7 @@ const LENGTH_OPTIONS: { key: LengthOptionKey; label: string }[] = [
 const MAX_TEXT_BYTES = 200 * 1024; // 200 KB
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MB
 
-const DIRECTOR_CHECKLIST_STEPS = [
+const GENERATION_CHECKLIST_STEPS = [
   { id: 'understand', label: 'Understanding your idea' },
   { id: 'plan', label: 'Planning the shots' },
   { id: 'build', label: 'Building scenes' },
@@ -259,9 +258,6 @@ export function NewProjectView() {
         resolution: settings.defaultResolution,
         fps: settings.defaultFps,
         templateId: latestDraft.templateId,
-        style: latestDraft.style ?? 'director',
-        paletteId: latestDraft.paletteId || undefined,
-        pace: latestDraft.pace ?? 'normal',
         generatedScene: sceneDoc ?? undefined,
         generatedModelUsed:
           overrides?.modelUsed ?? latestDraft.generatedModelUsed ?? (activeModel || undefined),
@@ -551,9 +547,6 @@ export function NewProjectView() {
         duration: draft.duration,
         customDurationSeconds: draft.customDurationSeconds,
         resolution: settings.defaultResolution,
-        style: draft.style ?? 'director',
-        paletteId: draft.paletteId || undefined,
-        pace: draft.pace ?? 'normal',
         model: activeModel || undefined,
         signal: controller.signal,
         onProgress: (p) => setGenProgress(p),
@@ -714,8 +707,6 @@ Rules:
         sceneDoc: draft.generatedScene,
         sceneIndex: index,
         uploadedImageId: draft.uploadedImageId || undefined,
-        pace: draft.pace ?? 'normal',
-        paletteId: draft.paletteId || undefined,
         model: activeModel || undefined,
       });
       const nextScenes = draft.generatedScene.scenes.map((s, i) =>
@@ -924,7 +915,7 @@ Rules:
 
         {/* Vertical 4-stage checklist */}
         <div className="w-full max-w-xs space-y-2.5" aria-label="Generation progress">
-          {DIRECTOR_CHECKLIST_STEPS.map((step, idx) => {
+          {GENERATION_CHECKLIST_STEPS.map((step, idx) => {
             const done = !isErrorStage && (pct >= 100 || activeChecklistStep > idx);
             const active = !isErrorStage && pct < 100 && activeChecklistStep === idx;
             return (
@@ -1358,11 +1349,6 @@ Rules:
           <span className="text-sm font-medium text-zinc-300 truncate max-w-[140px]">
             {draft.title || 'Preview'}
           </span>
-          {draft.generatedScene.meta.style && (
-            <span className="hidden sm:inline-flex items-center text-[10px] font-mono text-[#F5C451] bg-[#F5C451]/10 border border-[#F5C451]/20 px-2 py-0.5 rounded-full truncate">
-              {getStyleById(draft.generatedScene.meta.style).name}
-            </span>
-          )}
         </div>
 
         <div className="flex items-center gap-2">

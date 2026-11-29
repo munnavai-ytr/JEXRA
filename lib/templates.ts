@@ -67,7 +67,7 @@ export const VIDEO_TEMPLATES: VideoTemplate[] = [
     accentHex: '#EAB308',
   },
   {
-    id: 'kinetic-explainer',
+    id: 'concept-explainer',
     title: '60s Concept Explainer',
     subtitle: 'Structured three-act breakdown for complex ideas',
     category: 'Education',
