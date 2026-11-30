@@ -1,5 +1,6 @@
 import { SceneDocument, SceneItem } from '@/lib/sceneSchema';
 import {
+  generateBasicFallbackProject as generateBasicFallbackStudioProject,
   GenerateVideoInput,
   GenerationProgress,
   GenerationStage,
@@ -22,6 +23,12 @@ export function formatGeneratorError(err: unknown): string {
   if (lower.includes('429') || lower.includes('quota') || lower.includes('resource_exhausted')) {
     return 'Gemini rate limit reached (429). Switch to a Flash model or enable Backup Model fallback in Settings.';
   }
+  if (lower.includes('stalled') || lower.includes('idle')) {
+    return msg;
+  }
+  if (lower.includes('budget') || lower.includes('per-call cap') || lower.includes('timeout')) {
+    return msg;
+  }
   if (lower.includes('failed to fetch') || lower.includes('network')) {
     return 'Network request failed while reaching Gemini. Check your connection and retry.';
   }
@@ -32,6 +39,12 @@ export async function generateVideoProject(
   input: GenerateVideoInput
 ): Promise<{ sceneDoc: SceneDocument; plan: VideoPlan; modelUsed: string }> {
   return runStudioEngine(input);
+}
+
+export async function generateBasicFallbackProject(
+  input: GenerateVideoInput
+): Promise<{ sceneDoc: SceneDocument; plan: VideoPlan; modelUsed: string }> {
+  return generateBasicFallbackStudioProject(input);
 }
 
 export async function regenerateSingleScene(params: {

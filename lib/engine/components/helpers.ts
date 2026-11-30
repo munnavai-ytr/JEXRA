@@ -176,7 +176,17 @@ export function makeTextLayer(
   const parsed = parseHighlightRuns(raw, baseColor, ctx.look.accent);
   const { cx, cy } = boxCenter(opts.box);
   const start = clamp(opts.start ?? ctx.delay, 0, Math.max(0, ctx.duration - 0.3));
-  const scaledFont = Math.max(16, Math.round(opts.fontSize * ctx.fontScale));
+  const shortSide720 = 720;
+  const minFloor =
+    opts.idPrefix === 'title' || opts.idPrefix === 'fb_main'
+      ? Math.ceil(shortSide720 * 0.065) // >= 47px (6.5% of shorter side)
+      : opts.idPrefix === 'text' ||
+          opts.idPrefix === 'quote_txt' ||
+          opts.idPrefix === 'chk_txt' ||
+          opts.idPrefix === 'step_txt'
+        ? Math.ceil(shortSide720 * 0.04) // >= 29px (4% of shorter side)
+        : 18;
+  const scaledFont = Math.max(minFloor, Math.round(opts.fontSize * ctx.fontScale));
 
   return {
     id: nextId(ctx, opts.idPrefix),

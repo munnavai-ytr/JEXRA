@@ -38,6 +38,7 @@ import {
 import { fetchGeminiModels, filterModelsByKeyType } from '@/services/gemini';
 import {
   formatGeneratorError,
+  generateBasicFallbackProject,
   generateVideoProject,
   GenerationProgress,
   regenerateSingleScene,
@@ -126,6 +127,7 @@ export function NewProjectView() {
 
   // UI-only disclosure & screen state
   const [generating, setGenerating] = useState(false);
+  const [makingBasicVersion, setMakingBasicVersion] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [customLengthOpen, setCustomLengthOpen] = useState(
     draft.duration === '15s' ||
@@ -605,6 +607,65 @@ export function NewProjectView() {
     abortRef.current?.abort();
   };
 
+  const handleMakeBasicVersion = async () => {
+    if (makingBasicVersion) return;
+    setMakingBasicVersion(true);
+    try {
+      const { sceneDoc, modelUsed } = await generateBasicFallbackProject({
+        title: draft.title,
+        mode: draft.mode,
+        promptText: draft.promptText,
+        scriptText: draft.scriptText,
+        uploadedFileName: draft.uploadedFileName,
+        uploadedFileType: draft.uploadedFileType,
+        uploadedImageId: draft.uploadedImageId,
+        uploadedTextContent: draft.uploadedTextContent,
+        aspect: draft.aspect,
+        duration: draft.duration,
+        customDurationSeconds: draft.customDurationSeconds,
+        resolution: settings.defaultResolution,
+      });
+
+      setDraft({
+        title: draft.title.trim() || sceneDoc.meta.title,
+        generatedScene: sceneDoc,
+        generatedModelUsed: modelUsed,
+      });
+      setCurrentTime(0);
+      setShowEditorPane(false);
+      setGenError('');
+      setGenProgress({ stage: 'idle', message: '', percent: 100, modelUsed });
+      setGenerating(false);
+
+      addToast({
+        type: 'info',
+        title: 'Created basic version',
+        message: `${sceneDoc.scenes.length} clean scenes built locally.`,
+      });
+
+      if (user) {
+        try {
+          await persistProjectToSupabase({
+            title: draft.title.trim() || sceneDoc.meta.title,
+            generatedScene: sceneDoc,
+            modelUsed,
+            status: 'ready',
+          });
+        } catch {
+          // Local mirror already saved
+        }
+      }
+    } catch (err) {
+      addToast({
+        type: 'error',
+        title: 'Could not build basic version',
+        message: err instanceof Error ? err.message : 'Unexpected error',
+      });
+    } finally {
+      setMakingBasicVersion(false);
+    }
+  };
+
   const handleAiEdit = async () => {
     if (!aiEditPrompt.trim() || !draft.generatedScene || isAiEditing) return;
     setIsAiEditing(true);
@@ -757,9 +818,9 @@ Rules:
 
   const activeChecklistStep = useMemo(() => {
     const pct = genProgress.percent ?? 0;
-    if (pct >= 82) return 3;
-    if (pct >= 60) return 2;
-    if (pct >= 10) return 1;
+    if (pct >= 85) return 3;
+    if (pct >= 15) return 2;
+    if (pct >= 5) return 1;
     return 0;
   }, [genProgress.percent]);
 
@@ -829,7 +890,11 @@ Rules:
     else if (draft.duration === 'custom') {
       targetSec = Math.min(180, Math.max(10, draft.customDurationSeconds || 45));
     } else {
-      targetSec = isScriptInput ? Math.min(180, Math.max(15, Math.round(words / 2.4))) : 45;
+      targetSec = isScriptInput
+        ? Math.min(180, Math.max(15, Math.round(words / 2.4)))
+        : words < 12
+          ? 30
+          : 45;
     }
 
     const estSec = Math.round(10 + 0.35 * targetSec);
@@ -857,8 +922,12 @@ Rules:
     const isErrorStage = genProgress.stage === 'error';
     const pct = Math.max(0, Math.min(100, genProgress.percent ?? 0));
     const remainingSec =
-      !isErrorStage && pct >= 5 && pct < 100 && genElapsedSec > 0
-        ? Math.max(1, Math.round((genElapsedSec * (100 - pct)) / pct))
+      !isErrorStage && pct < 100
+        ? genProgress.estimatedRemainingSec !== undefined
+          ? genProgress.estimatedRemainingSec
+          : pct >= 5 && genElapsedSec > 0
+            ? Math.max(1, Math.round((genElapsedSec * (100 - pct)) / pct))
+            : null
         : null;
 
     const frameSizeClass =
@@ -949,6 +1018,11 @@ Rules:
         {/* Percent + remaining time + model name */}
         {!isErrorStage && (
           <div className="text-center space-y-1">
+            {genProgress.message && (
+              <p className="text-xs font-medium text-[var(--jx-text)]">
+                {genProgress.message}
+              </p>
+            )}
             <p className="text-xs text-[var(--jx-text-2)]">
               {pct}% complete
               {remainingSec !== null ? ` · ~${remainingSec}s remaining` : ''}
@@ -963,7 +1037,7 @@ Rules:
         {isErrorStage && (
           <div
             role="alert"
-            className="w-full max-w-sm rounded-[16px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3 text-center"
+            className="w-full max-w-md rounded-[16px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3 text-center"
           >
             <div className="flex items-start justify-center gap-2 text-[var(--jx-text)]">
               <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
@@ -979,6 +1053,15 @@ Rules:
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>Try again</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleMakeBasicVersion()}
+                disabled={makingBasicVersion}
+                className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-60"
+              >
+                {makingBasicVersion && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{makingBasicVersion ? 'Building...' : 'Make a basic version'}</span>
               </button>
               <Link
                 href="/settings"

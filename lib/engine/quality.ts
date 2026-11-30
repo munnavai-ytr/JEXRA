@@ -125,9 +125,23 @@ export function inspectSceneQuality(
     if (overlapping) break;
   }
 
-  // Font size check: minimum 16px at 720p
+  // Typography floor at 720p base: headlines >= 6.5% (46.8px), body >= 4% (28.8px), UI labels >= 16px
   const to720Scale = 720 / Math.min(w, h);
-  const tinyFont = boxes.some((b) => b.fontSize * to720Scale < 15.5);
+  const tinyFont = boxes.some((b) => {
+    const scaled = b.fontSize * to720Scale;
+    if (b.layerId.startsWith('title_') || b.layerId.startsWith('fb_main_')) {
+      return scaled < 46.5;
+    }
+    if (
+      b.layerId.startsWith('text_') ||
+      b.layerId.startsWith('quote_txt_') ||
+      b.layerId.startsWith('chk_txt_') ||
+      b.layerId.startsWith('step_txt_')
+    ) {
+      return scaled < 28.5;
+    }
+    return scaled < 15.5;
+  });
 
   // Contrast check against containing shape fill/gradient (if any) or scene base background
   const baseBgHex = scene.background.colors[0] || '#0B0B10';
@@ -199,11 +213,18 @@ function fixLayerGeometryAndOverlap(scene: SceneItem): SceneItem {
         ny = clamp(prevY + 0.1, SAFE_MARGIN + 0.05, 1 - SAFE_MARGIN - 0.04);
       }
     }
+    const isHeadline = cur.id.startsWith('title_') || cur.id.startsWith('fb_main_');
+    const isBody =
+      cur.id.startsWith('text_') ||
+      cur.id.startsWith('quote_txt_') ||
+      cur.id.startsWith('chk_txt_') ||
+      cur.id.startsWith('step_txt_');
+    const floorPx = isHeadline ? 47 : isBody ? 29 : 18;
     fixedTextIds.set(cur.id, {
       x: clamp(cur.x, SAFE_MARGIN + 0.06, 1 - SAFE_MARGIN - 0.06),
       y: ny,
-      maxWidth: clamp(cur.maxWidth ?? 0.82, 0.2, 1 - SAFE_MARGIN * 2),
-      fontSize: Math.max(18, cur.fontSize ?? 32),
+      maxWidth: clamp(Math.max(cur.maxWidth ?? 0.82, 0.72), 0.2, 1 - SAFE_MARGIN * 2),
+      fontSize: Math.max(floorPx, cur.fontSize ?? 32),
     });
   }
   return {

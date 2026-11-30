@@ -1,6 +1,6 @@
 import { analyzeEngineInput } from '@/lib/engine/analysis';
 import { editBlueprintShots } from '@/lib/engine/editor';
-import { buildFullLengthLocalFallback } from '@/lib/engine/fallback';
+import { buildSmartFallbackDocument } from '@/lib/engine/fallback';
 import { compileShotToScene } from '@/lib/engine/layout';
 import { fontForLanguageAndLook, LookId, resolveLook } from '@/lib/engine/looks';
 import { inspectSceneQuality, runQualityPass } from '@/lib/engine/quality';
@@ -22,7 +22,7 @@ import { AspectRatio, DurationPreset, ProjectMode, ToastItem, VideoResolution } 
 import { useAppStore } from '@/store/useAppStore';
 import { generateBlueprint, regenerateSingleShotBlueprint, sanitizeBlueprintShot } from './blueprint';
 import { resolveBlueprintArt } from './illustrator';
-import { ReportAccumulator } from './reliableGemini';
+import { GeminiStreamTransport, GlobalDeadline, ReportAccumulator } from './reliableGemini';
 import { reviewRenderedVideoWithAi } from './reviewer';
 
 export type GenerationStage = 'idle' | 'plan' | 'scenes' | 'preview' | 'error';
@@ -34,6 +34,7 @@ export interface GenerationProgress {
   currentScene?: number;
   totalScenes?: number;
   modelUsed?: string;
+  estimatedRemainingSec?: number;
 }
 
 export interface VideoPlan {
@@ -60,6 +61,8 @@ export interface GenerateVideoInput {
   signal?: AbortSignal;
   onProgress?: (progress: GenerationProgress) => void;
   onToast?: (toast: Omit<ToastItem, 'id'>) => void;
+  transport?: GeminiStreamTransport;
+  deadlineOverrideMs?: number;
 }
 
 export async function compileAndPolishBlueprint(params: {
@@ -88,8 +91,13 @@ export async function compileAndPolishBlueprint(params: {
     usedComponents,
   });
   if (params.report) {
-    params.report.recordStageTime('editor', (typeof performance !== 'undefined' ? performance.now() : 0) - tEdit0);
+    params.report.recordStageTime(
+      'editor',
+      (typeof performance !== 'undefined' ? performance.now() : 0) - tEdit0
+    );
     params.report.look = look.id;
+    params.report.textOnlyBeforePercent = edited.textOnlyBeforePercent;
+    params.report.textOnlyAfterPercent = edited.textOnlyAfterPercent;
   }
 
   const totalDur = Number(edited.scenes.reduce((acc, s) => acc + s.duration, 0).toFixed(2));
@@ -123,7 +131,10 @@ export async function compileAndPolishBlueprint(params: {
     usedComponents,
   });
   if (params.report) {
-    params.report.recordStageTime('quality', (typeof performance !== 'undefined' ? performance.now() : 0) - tQual0);
+    params.report.recordStageTime(
+      'quality',
+      (typeof performance !== 'undefined' ? performance.now() : 0) - tQual0
+    );
     params.report.qualityFixes += quality.qualityFixes;
     params.report.componentsUsed = { ...usedComponents };
   }
@@ -149,6 +160,12 @@ export async function runStudioEngine(
 
   const analysis = analyzeEngineInput(input);
   report.recordStageTime('analysis', performance.now() - tAnalysis0);
+
+  const deadline = input.deadlineOverrideMs
+    ? new GlobalDeadline(input.deadlineOverrideMs)
+    : GlobalDeadline.forTargetSeconds(analysis.targetSeconds);
+  report.deadlineMs = deadline.budgetMs;
+
   input.onProgress?.({ stage: 'plan', message: 'Planning visual story...', percent: 5 });
 
   let sceneDoc: SceneDocument;
@@ -162,31 +179,63 @@ export async function runStudioEngine(
       model: input.model,
       signal: input.signal,
       report,
-      onProgress: (fraction, message) => {
-        const pct = Math.round(5 + fraction * 50);
-        input.onProgress?.({ stage: 'plan', message, percent: pct });
+      deadline,
+      transport: input.transport,
+      onProgress: (ev) => {
+        if (ev.phase === 'plan') {
+          const pct = Math.min(15, Math.max(5, Math.round(5 + ev.fraction * 10)));
+          input.onProgress?.({
+            stage: 'plan',
+            message: ev.message,
+            percent: pct,
+            estimatedRemainingSec: ev.estimatedRemainingSec,
+          });
+        } else {
+          const pct = Math.min(85, Math.max(15, Math.round(15 + ev.fraction * 70)));
+          input.onProgress?.({
+            stage: 'scenes',
+            message: ev.message,
+            percent: pct,
+            totalScenes: analysis.shotCount,
+            estimatedRemainingSec: ev.estimatedRemainingSec,
+          });
+        }
       },
     });
     report.recordStageTime('blueprint', performance.now() - tBp0);
     modelUsed = bpRes.modelUsed;
 
+    if (bpRes.partialFallbackCount > 0) {
+      const shortReason = bpRes.partialFallbackReason || 'Time limit reached on remaining sections.';
+      report.fallbackUsed = true;
+      report.fallbackReason = shortReason;
+      input.onToast?.({
+        type: 'warning',
+        title: `${bpRes.partialFallbackCount} shots used a simple layout`,
+        message: shortReason,
+      });
+    }
+
     const look = resolveLook(bpRes.blueprint.look, bpRes.blueprint.accent);
-    const tArt0 = performance.now();
-    const artMap = await resolveBlueprintArt({
-      blueprint: bpRes.blueprint,
-      look,
-      model: input.model,
-      signal: input.signal,
-      report,
-    });
-    if (artMap.size > 0) {
-      report.recordStageTime('illustrator', performance.now() - tArt0);
+    let artMap: Map<string, ArtElement[]> | undefined;
+    if (!deadline.isExpired(4000) && !input.transport) {
+      const tArt0 = performance.now();
+      artMap = await resolveBlueprintArt({
+        blueprint: bpRes.blueprint,
+        look,
+        model: input.model,
+        signal: input.signal,
+        report,
+      });
+      if (artMap.size > 0) {
+        report.recordStageTime('illustrator', performance.now() - tArt0);
+      }
     }
 
     input.onProgress?.({
       stage: 'scenes',
-      message: 'Composing layouts, pacing & quality checks...',
-      percent: 62,
+      message: 'Composing layouts, motion & quality checks...',
+      percent: 87,
       totalScenes: bpRes.blueprint.shots.length,
       modelUsed,
     });
@@ -201,11 +250,15 @@ export async function runStudioEngine(
     });
     sceneDoc = compiled.sceneDoc;
 
-    if (useAppStore.getState().settings.reviewWithAi) {
+    if (
+      useAppStore.getState().settings.reviewWithAi &&
+      !deadline.isExpired(5000) &&
+      !input.transport
+    ) {
       input.onProgress?.({
         stage: 'scenes',
         message: 'Reviewing rendered frames with AI...',
-        percent: 92,
+        percent: 93,
         currentScene: sceneDoc.scenes.length,
         totalScenes: sceneDoc.scenes.length,
         modelUsed,
@@ -233,23 +286,10 @@ export async function runStudioEngine(
     });
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
-    const reason = err instanceof Error ? err.message : String(err);
     report.recordError(err);
-    report.fallbackUsed = true;
-    report.fallbackReason = reason;
-    modelUsed = 'local-fallback';
-    input.onToast?.({
-      type: 'warning',
-      title: 'Used local video layout',
-      message: reason,
-    });
-    sceneDoc = buildFullLengthLocalFallback({
-      title: input.title,
-      analysis,
-      aspect: input.aspect,
-      resolution: input.resolution,
-      lookId: 'midnight',
-    });
+    report.fallbackUsed = false;
+    useAppStore.getState().setLastGenerationReport(report.toReport());
+    throw err;
   }
 
   for (const s of sceneDoc.scenes) {
@@ -275,6 +315,52 @@ export async function runStudioEngine(
       sceneCount: sceneDoc.scenes.length,
     },
     modelUsed,
+  };
+}
+
+export async function generateBasicFallbackProject(
+  input: Pick<
+    GenerateVideoInput,
+    | 'title'
+    | 'mode'
+    | 'promptText'
+    | 'scriptText'
+    | 'uploadedFileType'
+    | 'uploadedTextContent'
+    | 'aspect'
+    | 'duration'
+    | 'customDurationSeconds'
+    | 'resolution'
+  >
+): Promise<{ sceneDoc: SceneDocument; plan: VideoPlan; modelUsed: string }> {
+  const analysis = analyzeEngineInput(input);
+  const sceneDoc = await buildSmartFallbackDocument({
+    title: input.title,
+    analysis,
+    aspect: input.aspect,
+    resolution: input.resolution,
+    lookId: 'midnight',
+  });
+
+  const report = new ReportAccumulator();
+  report.modelUsed = 'smart-fallback';
+  report.fallbackUsed = true;
+  report.fallbackReason = 'Created basic local version by user choice';
+  for (const s of sceneDoc.scenes) {
+    const k = s.kind || 'statement';
+    report.shotsPerKind[k] = (report.shotsPerKind[k] ?? 0) + 1;
+  }
+  useAppStore.getState().setLastGenerationReport(report.toReport());
+
+  return {
+    sceneDoc,
+    plan: {
+      title: sceneDoc.meta.title,
+      language: sceneDoc.meta.language,
+      targetDuration: sceneDoc.meta.totalDuration,
+      sceneCount: sceneDoc.scenes.length,
+    },
+    modelUsed: 'smart-fallback',
   };
 }
 

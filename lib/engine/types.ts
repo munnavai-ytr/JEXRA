@@ -52,6 +52,7 @@ export interface BlueprintShot {
   k: SceneKind;
   say: string;
   tree: SceneTreeNode;
+  slots?: Record<string, unknown>;
   fx?: ShotFxItem[];
   needsArt?: NeedsArtItem[];
 }

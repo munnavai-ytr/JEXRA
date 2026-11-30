@@ -32,8 +32,8 @@ export function compileTextOrDataComponent(
       trackComponent(ctx, 'title');
       const text = String(p.text || p.title || 'Key Idea');
       const sizeKey = String(p.size || 'lg').toLowerCase();
-      const basePx = sizeKey === 'xl' ? 68 : sizeKey === 'md' ? 46 : sizeKey === 'sm' ? 38 : 56;
-      const fontSize = isPortrait ? basePx * 0.92 : basePx;
+      const basePx = sizeKey === 'xl' ? 68 : sizeKey === 'md' ? 52 : sizeKey === 'sm' ? 48 : 58;
+      const fontSize = Math.max(48, isPortrait ? Math.round(basePx * 0.94) : basePx);
       const layer = makeTextLayer(ctx, {
         idPrefix: 'title',
         text,

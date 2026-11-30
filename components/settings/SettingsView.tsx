@@ -1373,7 +1373,7 @@ export function SettingsView() {
                   No generation recorded yet in this session.
                 </p>
               ) : (
-                <div className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-3.5 text-xs font-mono text-zinc-700 dark:text-zinc-300 space-y-1 break-all">
+                <div className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-3.5 text-xs font-mono text-zinc-700 dark:text-zinc-300 space-y-1.5 break-all">
                   <p>
                     Model: {lastGenerationReport.modelUsed} · Look: {lastGenerationReport.look} ·
                     Finish: {lastGenerationReport.finishReason}
@@ -1385,6 +1385,21 @@ export function SettingsView() {
                     {lastGenerationReport.thoughtTokens}, total=
                     {lastGenerationReport.totalTokens}
                   </p>
+                  {(lastGenerationReport.totalDurationMs !== undefined ||
+                    lastGenerationReport.textOnlyBeforePercent !== undefined) && (
+                    <p>
+                      Duration:{' '}
+                      {lastGenerationReport.totalDurationMs !== undefined
+                        ? `${(lastGenerationReport.totalDurationMs / 1000).toFixed(1)}s`
+                        : 'n/a'}
+                      {lastGenerationReport.deadlineMs !== undefined
+                        ? ` / ${(lastGenerationReport.deadlineMs / 1000).toFixed(0)}s budget`
+                        : ''}
+                      {lastGenerationReport.textOnlyBeforePercent !== undefined
+                        ? ` · Text-only shots: ${lastGenerationReport.textOnlyBeforePercent}% -> ${lastGenerationReport.textOnlyAfterPercent ?? lastGenerationReport.textOnlyBeforePercent}%`
+                        : ''}
+                    </p>
+                  )}
                   <p>
                     Stage times (ms):{' '}
                     {Object.entries(lastGenerationReport.stageTimesMs)
@@ -1404,6 +1419,26 @@ export function SettingsView() {
                       .map(([k, v]) => `${k}=${v}`)
                       .join(', ') || 'none'}
                   </p>
+                  {lastGenerationReport.callTimeline && lastGenerationReport.callTimeline.length > 0 && (
+                    <div className="pt-2 mt-1 border-t border-zinc-200 dark:border-white/[0.08] space-y-1">
+                      <p className="text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
+                        Call Timeline ({lastGenerationReport.callTimeline.length})
+                      </p>
+                      {lastGenerationReport.callTimeline.map((c) => (
+                        <p key={c.id} className="text-[11px] leading-snug">
+                          +{Math.round(c.startMs)}ms [{c.label}] {c.status.toUpperCase()} in{' '}
+                          {c.durationMs}ms · {c.model} · in={c.promptTokens}/out={c.outputTokens}/th=
+                          {c.thoughtTokens} · {c.finishReason}
+                          {c.error ? ` · err=${c.error}` : ''}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                  {lastGenerationReport.fallbackUsed && lastGenerationReport.fallbackReason && (
+                    <p className="text-amber-500 dark:text-amber-400">
+                      Partial/Fallback: {lastGenerationReport.fallbackReason}
+                    </p>
+                  )}
                   {lastGenerationReport.lastError && (
                     <p className="text-rose-500 dark:text-rose-400">
                       Last error: {lastGenerationReport.lastError}
@@ -1445,7 +1480,7 @@ export function SettingsView() {
                 >
                   <p className="font-sans font-semibold">
                     {selfTestResult.allPassed
-                      ? `All 4 aspects passed (${selfTestResult.totalTimeMs}ms)`
+                      ? `All Studio Engine checks passed (${selfTestResult.totalTimeMs}ms)`
                       : `Self-test failed (${selfTestResult.totalTimeMs}ms)`}
                   </p>
                   {selfTestResult.aspects.map((a) => (
@@ -1461,6 +1496,15 @@ export function SettingsView() {
                       )}
                     </div>
                   ))}
+                  {selfTestResult.v2Suites && selfTestResult.v2Suites.length > 0 && (
+                    <div className="pt-2 mt-1 border-t border-current/15 space-y-1 text-[11px]">
+                      {selfTestResult.v2Suites.map((suite) => (
+                        <p key={suite.name} className={suite.passed ? '' : 'text-rose-500 dark:text-rose-400'}>
+                          {suite.name}: {suite.passed ? 'PASS' : 'FAIL'} · {suite.detail}
+                        </p>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

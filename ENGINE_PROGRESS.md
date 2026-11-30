@@ -30,3 +30,22 @@
 - [x] 5b. Run self-test across `9:16`, `16:9`, `1:1`, `4:5` (via Node/Chromium or verified test runner + UI wiring) and fix every layout/overlap/margin/contrast/blank-frame failure until all 4 aspects pass.
 - [x] 5c. Walk through Acceptance Checklist (1–7), fix anything failing, verify `compile_applet`, `lint_applet`, `npx tsc --noEmit`.
 - [x] 5d. Confirm percent plan, Debug report, PART 1d fallback, old projects, export, and AI Edit bar compatibility.
+
+## V2 FIX — Studio Engine v2: fast, reliable, never junk
+- [ ] V2-1a. `services/gemini.ts`: `callGeminiStream(prompt, options)` via `:streamGenerateContent?alt=sse` + `ReadableStream`, `onChunk`, 25s idle timeout, 70s per-call cap, `AbortSignal`, keep `callGemini`.
+- [ ] V2-1b. `services/gemini.ts` & `services/engine/reliableGemini.ts`: max 2 attempts per logical call (2nd only on transient errors + next backup model if enabled, backoff only on 429/503), remove doubled tokens & split-half retries.
+- [ ] V2-1c. `services/engine/reliableGemini.ts`: global deadline (90s <=60s videos, 150s longer), shorten waits, stop calling Gemini on expiry and finish with completed sections + smart fallback for remaining beats.
+- [ ] V2-1d. `lib/engine/salvage.ts`: balanced-brace partial JSON salvage for truncated/broken responses + request only missing shots on truncation.
+- [ ] V2-1e. Per-call timeline report (`startMs`, `durationMs`, `model`, tokens, `finishReason`, `status`, `error`) + remaining time estimate in `SettingsView.tsx` & `NewProjectView.tsx`.
+- [ ] V2-2a. `lib/engine/slots.ts`: compact flat slot contract per kind + `slotsToTree(kind, slots, look, lang)` (`ui-demo` and optional `custom` may carry tree/blocks).
+- [ ] V2-2b. `lib/engine/iconPicker.ts`: 40+ EN/BN concept keyword mapping to 24 built-in icons + hero visual first, never text-only shot.
+- [ ] V2-2c. Remove giant unrolled schema; use `application/json` with flat/no schema, `thinking: 'off'`, `maxOutputTokens = clamp(shots * 150 + 600, 1000, 6000)`.
+- [ ] V2-2d. `services/engine/blueprint.ts`: rewrite ~40% shorter blueprint prompt with flat slot shapes + 3 short examples (`ui-demo`, `stat`, `compare`).
+- [ ] V2-3a. Plan + parallel sections: <=8 shots in 1 call; >8 shots in 1 small Plan call + sections of 6 beats (max 2 in parallel).
+- [ ] V2-3b. Failed section policy: retry only failed section once if deadline allows, else smart fallback for just those beats; never discard completed sections.
+- [ ] V2-3c. Percent plan: plan 0-15, sections 15-85, compile/editor/quality 85-97, finish 100, informative messages.
+- [ ] V2-3d. `lib/engine/analysis.ts`: <12-word Auto idea defaults to 30s; explicit 2m expands cleanly via Gemini without stretching thin fallback.
+- [ ] V2-4a/b. `lib/engine/fallback.ts`: remove word-chopping/repeats; smart sentence/clause fallback with large typography (>=7% title, >=4.5% body), varied kinds, short (3-6 shots, <=20s) for <3 sentences.
+- [ ] V2-4c. Honest failure in `services/engine/index.ts` & `NewProjectView.tsx`: total failure shows real reason + "Try again" + "Make a basic version"; partial fallback shows warning toast.
+- [ ] V2-5a/b/c. Visual richness gate (`<=30%` text-only before/after tracking), typography floors (`>=6.5%` headline, `>=4%` body), and consistent gentle motion language.
+- [ ] V2-6a/b/c. Extended self-test (salvage, all kinds x 4 aspects, mock transport timeouts/429/truncation/deadline, smart fallback, percent liveness), live-path audit, compile + lint + `tsc --noEmit`.

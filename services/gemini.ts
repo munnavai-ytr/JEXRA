@@ -463,3 +463,426 @@ export async function callGemini(
 
   throw lastError;
 }
+
+export interface CallGeminiStreamOptions extends CallGeminiOptions {
+  onChunk?: (textSoFar: string) => void;
+  idleTimeoutMs?: number;
+  timeoutMs?: number;
+  maxAttempts?: number;
+}
+
+export class GeminiApiError extends Error {
+  status?: number;
+  isTransient: boolean;
+  isIdleTimeout: boolean;
+  isCallTimeout: boolean;
+  model?: string;
+
+  constructor(
+    message: string,
+    opts?: {
+      status?: number;
+      isTransient?: boolean;
+      isIdleTimeout?: boolean;
+      isCallTimeout?: boolean;
+      model?: string;
+    }
+  ) {
+    super(message);
+    this.name = 'GeminiApiError';
+    this.status = opts?.status;
+    this.isTransient = Boolean(opts?.isTransient);
+    this.isIdleTimeout = Boolean(opts?.isIdleTimeout);
+    this.isCallTimeout = Boolean(opts?.isCallTimeout);
+    this.model = opts?.model;
+  }
+}
+
+interface GeminiStreamChunkPayload {
+  candidates?: Array<{
+    finishReason?: string;
+    content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+  }>;
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    thoughtsTokenCount?: number;
+    totalTokenCount?: number;
+  };
+}
+
+/**
+ * Streaming BYOK Gemini call via :streamGenerateContent?alt=sse.
+ * - 25s idle timeout between chunks (configurable)
+ * - 70s overall per-call cap (configurable)
+ * - At most 2 attempts per logical call: 2nd only on transient error (429/503/network/idle timeout),
+ *   switching to next backup model if enabled; exponential backoff only on 429/503.
+ */
+export async function callGeminiStream(
+  prompt: string,
+  options: CallGeminiStreamOptions = {}
+): Promise<CallGeminiResult> {
+  const apiKey = (options.apiKey ?? (await loadEncryptedApiKey()))?.trim();
+  if (!apiKey) {
+    throw new GeminiApiError('No Gemini API key configured. Add your key in Settings.', {
+      isTransient: false,
+    });
+  }
+
+  const { useAppStore } = await import('@/store/useAppStore');
+  const state = useAppStore.getState();
+
+  const keyType = options.keyType ?? state.settings.keyType;
+  const allModels = options.availableModels ?? state.models;
+  const eligibleModels = filterModelsByKeyType(allModels, keyType);
+  const eligibleIds = new Set(eligibleModels.map((m) => m.id));
+
+  const backupEnabled = options.backupEnabled ?? state.settings.backupEnabled;
+  const notify = options.onToast ?? state.addToast;
+
+  const primaryCandidate = normalizeModelId(
+    options.model || state.settings.selectedModel || eligibleModels[0]?.id || ''
+  );
+
+  if (!primaryCandidate) {
+    throw new GeminiApiError(
+      'No compatible Gemini model available. Refresh your model list in Settings.',
+      { isTransient: false }
+    );
+  }
+
+  const primaryModel =
+    eligibleIds.size === 0 || eligibleIds.has(primaryCandidate)
+      ? primaryCandidate
+      : eligibleModels[0]?.id;
+
+  if (!primaryModel) {
+    throw new GeminiApiError(
+      keyType === 'free'
+        ? 'No free-tier-friendly models found. Switch Key Type to Paid or refresh models in Settings.'
+        : 'No models available. Refresh your model list in Settings.',
+      { isTransient: false }
+    );
+  }
+
+  const candidateQueue: string[] = [primaryModel];
+  if (backupEnabled) {
+    const rawFallbacks = options.fallbackOrder ?? state.settings.fallbackOrder;
+    for (const fb of rawFallbacks) {
+      const normalized = normalizeModelId(fb);
+      if (!normalized || candidateQueue.includes(normalized)) continue;
+      if (eligibleIds.size === 0 || eligibleIds.has(normalized)) {
+        candidateQueue.push(normalized);
+      }
+    }
+    for (const m of eligibleModels) {
+      if (!candidateQueue.includes(m.id)) {
+        candidateQueue.push(m.id);
+      }
+    }
+  }
+
+  const maxAttempts = Math.min(2, Math.max(1, options.maxAttempts ?? 2));
+  const idleTimeoutMs = Math.max(500, options.idleTimeoutMs ?? 25_000);
+  const overallCapMs = Math.max(1000, options.timeoutMs ?? 70_000);
+  const callStartedAt = Date.now();
+
+  let allowThinkingConfig =
+    options.thinking !== undefined || options.thinkingBudget !== undefined;
+  let lastError: Error = new GeminiApiError('Gemini stream failed.', { isTransient: false });
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const elapsedTotal = Date.now() - callStartedAt;
+    const remainingCapMs = overallCapMs - elapsedTotal;
+    if (remainingCapMs <= 400) {
+      throw new GeminiApiError(
+        `Request exceeded per-call cap (${Math.round(overallCapMs / 1000)}s).`,
+        { isTransient: false, isCallTimeout: true }
+      );
+    }
+
+    const modelIdx =
+      attempt === 0 ? 0 : backupEnabled && candidateQueue.length > 1 ? 1 : 0;
+    const currentModel = candidateQueue[modelIdx];
+    const isFallbackModel = modelIdx > 0;
+
+    let idleTimedOut = false;
+    let callTimedOut = false;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let capTimer: ReturnType<typeof setTimeout> | undefined;
+    const attemptAbort = new AbortController();
+
+    const resetIdleTimer = () => {
+      if (idleTimer !== undefined) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        idleTimedOut = true;
+        attemptAbort.abort();
+      }, Math.min(idleTimeoutMs, remainingCapMs));
+    };
+
+    const clearTimers = () => {
+      if (idleTimer !== undefined) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
+      if (capTimer !== undefined) {
+        clearTimeout(capTimer);
+        capTimer = undefined;
+      }
+    };
+
+    try {
+      const endpoint = `${GEMINI_API_BASE}/models/${encodeURIComponent(currentModel)}:streamGenerateContent?alt=sse`;
+      const thinkingCfg = allowThinkingConfig
+        ? buildThinkingConfig(currentModel, options.thinking, options.thinkingBudget)
+        : undefined;
+      const userParts: GeminiContentPart[] =
+        options.parts && options.parts.length > 0
+          ? [...options.parts, ...(prompt ? [{ text: prompt }] : [])]
+          : [{ text: prompt }];
+
+      const body: Record<string, unknown> = {
+        contents: [{ role: 'user', parts: userParts }],
+        generationConfig: {
+          ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+          ...(options.maxOutputTokens !== undefined
+            ? { maxOutputTokens: options.maxOutputTokens }
+            : {}),
+          ...(thinkingCfg ? { thinkingConfig: thinkingCfg } : {}),
+          ...(options.responseMimeType ? { responseMimeType: options.responseMimeType } : {}),
+          ...(options.responseSchema ? { responseSchema: options.responseSchema } : {}),
+        },
+      };
+
+      if (options.systemInstruction) {
+        body.systemInstruction = { parts: [{ text: options.systemInstruction }] };
+      }
+
+      capTimer = setTimeout(() => {
+        callTimedOut = true;
+        attemptAbort.abort();
+      }, remainingCapMs);
+      resetIdleTimer();
+
+      const combinedSignal = AbortSignal.any(
+        [attemptAbort.signal, options.signal].filter((s): s is AbortSignal => Boolean(s))
+      );
+
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify(body),
+        signal: combinedSignal,
+      });
+
+      if (!res.ok) {
+        let errMsg = `Model ${currentModel} failed (${res.status})`;
+        try {
+          const errBody = (await res.json()) as { error?: { message?: string } };
+          if (errBody?.error?.message) errMsg = errBody.error.message;
+        } catch {
+          // Keep status message
+        }
+        clearTimers();
+
+        const isThinkingErr =
+          res.status === 400 &&
+          allowThinkingConfig &&
+          errMsg.toLowerCase().includes('thinking');
+        if (isThinkingErr) {
+          allowThinkingConfig = false;
+        }
+
+        const isRateOrServer = res.status === 429 || res.status === 503;
+        const transient = isRetryableStatus(res.status) || isThinkingErr;
+        lastError = new GeminiApiError(errMsg, {
+          status: res.status,
+          isTransient: transient,
+          model: currentModel,
+        });
+
+        if (transient && attempt < maxAttempts - 1) {
+          if (isRateOrServer) {
+            const backoffMs = Math.min(
+              remainingCapMs - 500,
+              900 * Math.pow(2, attempt) + Math.floor(Math.random() * 250)
+            );
+            if (backoffMs > 100) {
+              await sleep(backoffMs, options.signal);
+            }
+          }
+          continue;
+        }
+        throw lastError;
+      }
+
+      let accumulated = '';
+      let finishReason = 'STOP';
+      let usage: GeminiUsageStats = { prompt: 0, output: 0, thoughts: 0, total: 0 };
+      let lastPayload: unknown = null;
+
+      const applyPayload = (payload: GeminiStreamChunkPayload) => {
+        lastPayload = payload;
+        const cand = payload.candidates?.[0];
+        if (cand?.finishReason) {
+          finishReason = cand.finishReason;
+        }
+        const chunkText =
+          cand?.content?.parts
+            ?.filter((part) => !part.thought)
+            .map((part) => part.text ?? '')
+            .join('') ?? '';
+        if (chunkText) {
+          accumulated += chunkText;
+          options.onChunk?.(accumulated);
+        }
+        if (payload.usageMetadata) {
+          usage = {
+            prompt: payload.usageMetadata.promptTokenCount ?? usage.prompt,
+            output: payload.usageMetadata.candidatesTokenCount ?? usage.output,
+            thoughts: payload.usageMetadata.thoughtsTokenCount ?? usage.thoughts,
+            total: payload.usageMetadata.totalTokenCount ?? usage.total,
+          };
+        }
+      };
+
+      if (res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        const processLine = (line: string) => {
+          const trimmedLine = line.trim();
+          if (!trimmedLine || !trimmedLine.startsWith('data:')) return;
+          const dataStr = trimmedLine.slice(5).trim();
+          if (!dataStr || dataStr === '[DONE]') return;
+          try {
+            const parsed = JSON.parse(dataStr) as GeminiStreamChunkPayload;
+            applyPayload(parsed);
+          } catch {
+            // Ignore partial or non-JSON keepalive SSE line
+          }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          resetIdleTimer();
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() ?? '';
+          for (const line of lines) {
+            processLine(line);
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const tailLine of buffer.split(/\r?\n/)) {
+            processLine(tailLine);
+          }
+        }
+      } else {
+        const rawText = await res.text();
+        try {
+          const parsed = JSON.parse(rawText) as
+            | GeminiStreamChunkPayload
+            | GeminiStreamChunkPayload[];
+          if (Array.isArray(parsed)) {
+            for (const item of parsed) applyPayload(item);
+          } else {
+            applyPayload(parsed);
+          }
+        } catch {
+          accumulated = rawText;
+          options.onChunk?.(accumulated);
+        }
+      }
+
+      clearTimers();
+      const finalText = accumulated.trim();
+
+      if (!finalText && finishReason !== 'MAX_TOKENS') {
+        lastError = new GeminiApiError(
+          `Model ${currentModel} returned an empty stream (finishReason=${finishReason}).`,
+          { isTransient: true, model: currentModel }
+        );
+        if (attempt < maxAttempts - 1) {
+          continue;
+        }
+        throw lastError;
+      }
+
+      if (!options.suppressToast) {
+        notify({
+          type: isFallbackModel ? 'warning' : 'success',
+          title: isFallbackModel ? `Switched to backup model` : `Model used: ${currentModel}`,
+          message: isFallbackModel
+            ? `Primary model failed; completed with ${currentModel}.`
+            : undefined,
+        });
+      }
+
+      return {
+        text: finalText,
+        modelUsed: currentModel,
+        usedFallback: isFallbackModel,
+        attempts: attempt + 1,
+        finishReason,
+        usage,
+        raw: lastPayload,
+      };
+    } catch (err) {
+      clearTimers();
+
+      if (options.signal?.aborted) {
+        throw err instanceof DOMException && err.name === 'AbortError'
+          ? err
+          : new DOMException('Aborted', 'AbortError');
+      }
+
+      if (callTimedOut) {
+        throw new GeminiApiError(
+          `Model ${currentModel} exceeded per-call cap (${Math.round(overallCapMs / 1000)}s).`,
+          { isTransient: false, isCallTimeout: true, model: currentModel }
+        );
+      }
+
+      if (idleTimedOut) {
+        lastError = new GeminiApiError(
+          `Stream stalled — no data from ${currentModel} for ${Math.round(idleTimeoutMs / 1000)}s.`,
+          { isTransient: true, isIdleTimeout: true, model: currentModel }
+        );
+        if (attempt < maxAttempts - 1) {
+          continue;
+        }
+        throw lastError;
+      }
+
+      if (err instanceof GeminiApiError) {
+        lastError = err;
+        if (!err.isTransient || attempt >= maxAttempts - 1) {
+          throw err;
+        }
+        continue;
+      }
+
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+
+      lastError = new GeminiApiError(
+        err instanceof Error ? err.message : 'Network error streaming Gemini API.',
+        { isTransient: true, model: currentModel }
+      );
+      if (attempt < maxAttempts - 1) {
+        continue;
+      }
+      throw lastError;
+    }
+  }
+
+  throw lastError;
+}

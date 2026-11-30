@@ -69,6 +69,20 @@ export interface ExportErrorInfo {
   timestamp: string;
 }
 
+export interface EngineCallLogItem {
+  id: string;
+  label: string;
+  startMs: number;
+  durationMs: number;
+  model: string;
+  promptTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  finishReason: string;
+  status: 'ok' | 'salvaged' | 'error' | 'timeout' | 'aborted';
+  error?: string;
+}
+
 export interface EngineGenerationReport {
   calls: number;
   promptTokens: number;
@@ -85,6 +99,11 @@ export interface EngineGenerationReport {
   fallbackUsed: boolean;
   fallbackReason?: string;
   lastError?: string;
+  textOnlyBeforePercent?: number;
+  textOnlyAfterPercent?: number;
+  deadlineMs?: number;
+  totalDurationMs?: number;
+  callTimeline: EngineCallLogItem[];
   createdAt: string;
 }
 

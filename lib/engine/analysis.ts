@@ -66,6 +66,8 @@ export function analyzeEngineInput(params: {
     targetSeconds = clamp(Math.round(params.customDurationSeconds || 45), 10, 180);
   } else if (isScript) {
     targetSeconds = clamp(Math.round(wordCount / wordsPerSecond), 15, 180);
+  } else {
+    targetSeconds = wordCount < 12 ? 30 : 45;
   }
 
   const shotCount = clamp(Math.round(targetSeconds / 4), 4, 45);
