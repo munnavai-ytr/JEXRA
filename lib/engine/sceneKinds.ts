@@ -179,8 +179,9 @@ export function adaptShotKind(shot: BlueprintShot, targetKind: SceneKind): Bluep
     case 'title':
       tree = {
         n: 'stack',
-        p: { gap: 0.03, align: 'center' },
+        p: { gap: 'sm', align: 'center' },
         c: [
+          { n: 'icon', p: { name: 'sparkles', role: 'hero', hero: true } },
           { n: 'badge', p: { text: targetKind === 'hook' ? 'START HERE' : 'OVERVIEW' } },
           { n: 'title', p: { text: headline, size: 'xl' } },
           ...(body && body !== headline ? [{ n: 'caption', p: { text: body } }] : []),
@@ -190,9 +191,9 @@ export function adaptShotKind(shot: BlueprintShot, targetKind: SceneKind): Bluep
     case 'cta':
       tree = {
         n: 'stack',
-        p: { gap: 0.035, align: 'center' },
+        p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: 'sparkles', size: 64 } },
+          { n: 'icon', p: { name: 'sparkles', role: 'hero', hero: true } },
           { n: 'title', p: { text: headline, size: 'lg' } },
           { n: 'badge', p: { text: body !== headline && body ? body.slice(0, 32) : 'Take Action' } },
         ],
@@ -201,14 +202,17 @@ export function adaptShotKind(shot: BlueprintShot, targetKind: SceneKind): Bluep
     case 'quote':
       tree = {
         n: 'stack',
-        p: { gap: 0.025, align: 'center' },
-        c: [{ n: 'quote', p: { text: headline, author: body !== headline ? body.slice(0, 40) : undefined } }],
+        p: { gap: 'sm', align: 'center' },
+        c: [
+          { n: 'icon', p: { name: 'sparkles', role: 'hero', hero: true } },
+          { n: 'quote', p: { text: headline, author: body !== headline ? body.slice(0, 40) : undefined } },
+        ],
       };
       break;
     case 'checklist':
       tree = {
         n: 'stack',
-        p: { gap: 0.03 },
+        p: { gap: 'xs' },
         c: [
           { n: 'title', p: { text: headline, size: 'md' } },
           { n: 'checklist', p: { items: points.map((pt) => pt.slice(0, 48)) } },
@@ -218,7 +222,7 @@ export function adaptShotKind(shot: BlueprintShot, targetKind: SceneKind): Bluep
     case 'steps':
       tree = {
         n: 'stack',
-        p: { gap: 0.03 },
+        p: { gap: 'xs' },
         c: [
           { n: 'title', p: { text: headline, size: 'md' } },
           { n: 'steps', p: { items: points.map((pt) => ({ title: pt.slice(0, 46) })) } },
@@ -232,13 +236,13 @@ export function adaptShotKind(shot: BlueprintShot, targetKind: SceneKind): Bluep
           {
             n: 'card',
             c: [
-              { n: 'icon', p: { name: 'target', size: 78 } },
+              { n: 'icon', p: { name: 'target', role: 'hero', hero: true } },
               { n: 'caption', p: { text: shot.k.toUpperCase() } },
             ],
           },
           {
             n: 'stack',
-            p: { gap: 0.025 },
+            p: { gap: 'xs' },
             c: [
               { n: 'title', p: { text: headline, size: 'md' } },
               { n: 'text', p: { text: body || shot.say } },
@@ -250,9 +254,9 @@ export function adaptShotKind(shot: BlueprintShot, targetKind: SceneKind): Bluep
     default:
       tree = {
         n: 'stack',
-        p: { gap: 0.03, align: 'center' },
+        p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: 'bulb', size: 58 } },
+          { n: 'icon', p: { name: 'bulb', role: 'hero', hero: true } },
           { n: 'title', p: { text: headline, size: 'lg' } },
           ...(body && body !== headline ? [{ n: 'text', p: { text: body } }] : []),
         ],

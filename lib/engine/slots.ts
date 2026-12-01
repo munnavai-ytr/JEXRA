@@ -87,7 +87,7 @@ export function ensureTreeHasVisual(
 ): SceneTreeNode {
   if (hasVisualInTree(tree)) return tree;
   const iconName = pickIcon(textHint, lang, kind);
-  const iconNode: SceneTreeNode = { n: 'icon', p: { name: iconName, size: 68 } };
+  const iconNode: SceneTreeNode = { n: 'icon', p: { name: iconName, role: 'hero', hero: true } };
 
   if (tree.n === 'stack' && Array.isArray(tree.c)) {
     return {
@@ -97,7 +97,7 @@ export function ensureTreeHasVisual(
   }
   return {
     n: 'stack',
-    p: { gap: 0.025, align: 'center' },
+    p: { gap: 'sm', align: 'center' },
     c: [iconNode, tree],
   };
 }
@@ -150,9 +150,9 @@ export function slotsToTree(
     case 'hook': {
       return {
         n: 'stack',
-        p: { gap: 0.026, align: 'center' },
+        p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: heroIcon, size: 68 } },
+          { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
           { n: 'title', p: { text: headline, size: 'xl' } },
           ...(sub && sub !== headline ? [{ n: 'text', p: { text: sub } }] : []),
         ],
@@ -162,9 +162,9 @@ export function slotsToTree(
     case 'title': {
       return {
         n: 'stack',
-        p: { gap: 0.026, align: 'center' },
+        p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: heroIcon, size: 64 } },
+          { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
           { n: 'badge', p: { text: 'OVERVIEW' } },
           { n: 'title', p: { text: headline, size: 'xl' } },
           ...(sub && sub !== headline ? [{ n: 'text', p: { text: sub } }] : []),
@@ -175,9 +175,9 @@ export function slotsToTree(
     case 'statement': {
       return {
         n: 'stack',
-        p: { gap: 0.028, align: 'center' },
+        p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: heroIcon, size: 66 } },
+          { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
           { n: 'title', p: { text: headline, size: 'lg' } },
           ...(sub && sub !== headline ? [{ n: 'text', p: { text: sub } }] : []),
         ],
@@ -187,11 +187,11 @@ export function slotsToTree(
     case 'cta': {
       return {
         n: 'stack',
-        p: { gap: 0.028, align: 'center' },
+        p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: heroIcon, size: 70 } },
+          { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
           { n: 'title', p: { text: headline, size: 'lg' } },
-          { n: 'badge', p: { text: sub && sub !== headline ? sub.slice(0, 34) : 'Start Now' } },
+          { n: 'badge', p: { text: sub && sub !== headline ? sub.slice(0, 32) : 'Start Now' } },
         ],
       };
     }
@@ -217,7 +217,7 @@ export function slotsToTree(
 
       return {
         n: 'stack',
-        p: { gap: 0.025 },
+        p: { gap: 'xs' },
         c: [
           { n: 'title', p: { text: headline, size: 'md' } },
           { n: 'steps', p: { items: safeItems } },
@@ -253,9 +253,9 @@ export function slotsToTree(
       const label = asString(slots.label) || sub || headline;
       return {
         n: 'stack',
-        p: { gap: 0.024, align: 'center' },
+        p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: heroIcon, size: 54 } },
+          { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
           ...(slots.h && slots.h !== label ? [{ n: 'badge', p: { text: slots.h.slice(0, 32) } }] : []),
           {
             n: 'number',
@@ -325,7 +325,7 @@ export function slotsToTree(
         .slice(0, 4);
       return {
         n: 'stack',
-        p: { gap: 0.025 },
+        p: { gap: 'xs' },
         c: [
           { n: 'title', p: { text: headline, size: 'md' } },
           {
@@ -351,7 +351,7 @@ export function slotsToTree(
         : normalizeTextItems(slots.items).slice(0, 4);
       return {
         n: 'stack',
-        p: { gap: 0.025 },
+        p: { gap: 'xs' },
         c: [
           { n: 'title', p: { text: headline, size: 'md' } },
           {
@@ -368,7 +368,7 @@ export function slotsToTree(
       const items = normalizeTextItems(slots.items).slice(0, 4);
       return {
         n: 'stack',
-        p: { gap: 0.025 },
+        p: { gap: 'xs' },
         c: [
           { n: 'title', p: { text: headline, size: 'md' } },
           {
@@ -386,9 +386,9 @@ export function slotsToTree(
       const by = asString(slots.by) || sub;
       return {
         n: 'stack',
-        p: { gap: 0.024, align: 'center' },
+        p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: heroIcon, size: 52 } },
+          { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
           { n: 'quote', p: { text: quoteText, ...(by ? { author: by } : {}) } },
         ],
       };
@@ -409,13 +409,13 @@ export function slotsToTree(
             n: 'card',
             p: { accent: true },
             c: [
-              { n: 'icon', p: { name: heroIcon, size: 78 } },
+              { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
               { n: 'badge', p: { text: (items[0] || 'KEY POINT').slice(0, 22) } },
             ],
           },
           {
             n: 'stack',
-            p: { gap: 0.02 },
+            p: { gap: 'xs' },
             c: rightChildren,
           },
         ],
@@ -427,13 +427,13 @@ export function slotsToTree(
       const cards = (items.length > 0 ? items : [headline, sub || 'Visual clarity']).map((label) => ({
         n: 'card',
         c: [
-          { n: 'icon', p: { name: pickIcon(label, lang, 'gallery'), size: 44 } },
+          { n: 'icon', p: { name: pickIcon(label, lang, 'gallery'), role: 'card', inline: true } },
           { n: 'text', p: { text: label } },
         ],
       }));
       return {
         n: 'stack',
-        p: { gap: 0.024 },
+        p: { gap: 'xs' },
         c: [
           { n: 'title', p: { text: headline, size: 'md' } },
           { n: 'grid', p: { cols: cards.length >= 3 ? 2 : cards.length }, c: cards },
@@ -503,9 +503,9 @@ export function slotsToTree(
     default: {
       return {
         n: 'stack',
-        p: { gap: 0.028, align: 'center' },
+        p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: heroIcon, size: 64 } },
+          { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
           { n: 'title', p: { text: headline, size: 'lg' } },
           ...(sub && sub !== headline ? [{ n: 'text', p: { text: sub } }] : []),
         ],

@@ -95,10 +95,18 @@ export const SAMPLE_YOUTUBE_BLUEPRINT: BlueprintDocument = {
         n: 'phone',
         c: [
           { n: 'app-bar', p: { title: 'Mobile Preview', icon: 'play' } },
-          { n: 'banner', p: { title: 'Tech Daily', subtitle: 'Weekly 3-Min Guides' } },
+          {
+            n: 'banner',
+            id: 'banner_preview',
+            p: { title: 'Tech Daily', subtitle: 'Weekly 3-Min Guides' },
+          },
           { n: 'notification', p: { title: 'Banner Saved', text: 'Looks sharp on mobile' } },
         ],
       },
+      fx: [
+        { t: 0.85, to: 'banner_preview', act: 'click' },
+        { t: 0.8, focus: 'banner_preview', zoom: 1.5 },
+      ],
     },
     {
       k: 'compare',

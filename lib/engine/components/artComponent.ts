@@ -1,4 +1,5 @@
 import { SceneLayer } from '@/lib/sceneSchema';
+import { px, REFERENCE_S, sizeFor, TOKENS } from '../tokens';
 import { ArtElement, Box, ComponentCompileContext, ComponentOutput } from '../types';
 import { aspectY, boxCenter, clamp, nextId, normalizeIconName, trackComponent } from './helpers';
 
@@ -61,6 +62,7 @@ export function compileArtComponent(
   trackComponent(ctx, 'art');
   const { cx, cy } = boxCenter(box);
   const start = ctx.delay;
+  const heroScale = ctx.heroScale ?? 1;
   const artId = String(p.id || nodeId || '').trim();
   const brief = String(p.brief || p.title || '');
   const rawElements = Array.isArray(p.elements)
@@ -70,10 +72,12 @@ export function compileArtComponent(
       : undefined;
 
   if (rawElements && rawElements.length > 0) {
-    const shortSide = Math.min(ctx.width, ctx.height);
-    const scaleFactor = shortSide / 1080;
-    const targetPx = Math.min(box.w * ctx.width, box.h * ctx.height) * 0.88;
-    const size = Math.max(80, targetPx / scaleFactor);
+    const scaleFactor = ctx.S / REFERENCE_S;
+    const targetPx = Math.min(box.w * ctx.width, box.h * ctx.height) * 0.9;
+    const size = Math.max(
+      px(TOKENS.hero.artMinW),
+      Math.round((targetPx / Math.max(0.15, scaleFactor)) * clamp(heroScale, 1, 1.35))
+    );
     const layers: SceneLayer[] = [];
 
     rawElements.slice(0, 24).forEach((el, idx) => {
@@ -98,7 +102,7 @@ export function compileArtComponent(
         size,
         fill: el.fill,
         stroke: el.stroke || (!el.fill ? ctx.look.accent : undefined),
-        strokeWidth: el.strokeWidth ?? (el.fill ? 0 : 3.5),
+        strokeWidth: el.strokeWidth ?? (el.fill ? 0 : sizeFor('stroke', ctx)),
         opacity: el.opacity !== undefined ? clamp(el.opacity, 0.1, 1) : 1,
         lineCap: 'round',
         x: cx,
@@ -106,7 +110,7 @@ export function compileArtComponent(
         anchor: 'center',
         start: delay,
         end: ctx.duration,
-        animations: [{ preset, start: delay, duration: preset === 'drawOn' ? 0.65 : 0.45, easing: 'easeOut' }],
+        animations: [{ preset, start: delay, duration: preset === 'drawOn' ? 0.65 : 0.45, easing: 'backOut' }],
       });
     });
 
@@ -115,9 +119,9 @@ export function compileArtComponent(
     }
   }
 
-  // Graceful fallback to built-in icon + accent shapes
+  // Graceful fallback to bold built-in icon + accent halo >= 50% S
   const iconName = normalizeIconName(brief || p.icon || 'sparkles');
-  const ringW = clamp(Math.min(box.w, box.h) * 0.72, 0.16, 0.42);
+  const ringW = clamp(Math.min(box.w, box.h) * 0.85, (TOKENS.hero.artMinW * ctx.S) / ctx.width, box.w);
   return {
     layers: [
       {
@@ -127,10 +131,10 @@ export function compileArtComponent(
         x: cx,
         y: cy,
         w: ringW,
-        h: aspectY(ringW, ctx.width, ctx.height),
+        h: Math.min(box.h * 0.92, aspectY(ringW, ctx.width, ctx.height)),
         fill: ctx.look.surfaceAlt,
         stroke: ctx.look.accent,
-        strokeWidth: 2.5,
+        strokeWidth: sizeFor('stroke', ctx),
         anchor: 'center',
         start,
         end: ctx.duration,
@@ -140,14 +144,22 @@ export function compileArtComponent(
         id: nextId(ctx, 'art_fb_ico'),
         type: 'icon',
         name: iconName,
-        size: 64,
+        size: Math.round(sizeFor('hero-icon', ctx, box) * clamp(heroScale, 1, 1.35)),
         color: ctx.look.accent,
         x: cx,
         y: cy,
         anchor: 'center',
-        start: start + 0.08,
+        start: start + 0.06,
         end: ctx.duration,
-        animations: [{ preset: 'popIn', start: start + 0.08, duration: 0.35, easing: 'backOut' }],
+        animations: [
+          { preset: 'popIn', start: start + 0.06, duration: 0.35, easing: 'backOut' },
+          {
+            preset: 'pulse',
+            start: clamp(start + 0.65, 0.4, Math.max(0.45, ctx.duration - 0.85)),
+            duration: 0.48,
+            easing: 'easeInOut',
+          },
+        ],
       },
     ],
     minDuration: 2.2,

@@ -7,6 +7,7 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  BarChart3,
   Bug,
   Check,
   CheckCircle2,
@@ -51,6 +52,7 @@ import { useAppStore } from '@/store/useAppStore';
 import { ThemePreference, VideoFps, VideoResolution } from '@/lib/types';
 import type { DiagnosticExportResult } from '@/services/mp4Exporter';
 import type { EngineSelfTestReport } from '@/lib/engine/selfTest';
+import type { VisualMetricsReport } from '@/lib/engine/benchmark';
 import { PWAInstallButton } from '@/components/PWAInstallButton';
 
 function formatBytes(bytes: number): string {
@@ -109,10 +111,12 @@ export function SettingsView() {
   const [runningSelfTest, setRunningSelfTest] = useState(false);
   const [selfTestResult, setSelfTestResult] = useState<EngineSelfTestReport | null>(null);
   const [openingSample, setOpeningSample] = useState(false);
+  const [runningVisualMetrics, setRunningVisualMetrics] = useState(false);
+  const [visualMetrics, setVisualMetrics] = useState<VisualMetricsReport | null>(null);
 
   // UI-only collapsible states (collapsed by default)
   const [dataOpen, setDataOpen] = useState(false);
-  const [debugOpen, setDebugOpen] = useState(false);
+  const [developerOpen, setDeveloperOpen] = useState(false);
 
   useEffect(() => {
     loadEncryptedApiKey().then((stored) => {
@@ -427,6 +431,28 @@ export function SettingsView() {
       });
     } finally {
       setOpeningSample(false);
+    }
+  };
+
+  const handleRunVisualMetrics = async () => {
+    setRunningVisualMetrics(true);
+    try {
+      const { computeVisualMetrics } = await import('@/lib/engine/benchmark');
+      const report = await computeVisualMetrics();
+      setVisualMetrics(report);
+      addToast({
+        type: 'success',
+        title: 'Visual metrics computed',
+        message: `Avg ink ${(report.after.inkCoverage * 100).toFixed(1)}% · ${report.timeMs}ms`,
+      });
+    } catch (err) {
+      addToast({
+        type: 'error',
+        title: 'Visual metrics failed',
+        message: err instanceof Error ? err.message : 'Unexpected failure',
+      });
+    } finally {
+      setRunningVisualMetrics(false);
     }
   };
 
@@ -1130,12 +1156,12 @@ export function SettingsView() {
         )}
       </section>
 
-      {/* 7. DEBUG CARD (collapsed by default) */}
+      {/* 7. DEVELOPER CARD (collapsed by default) */}
       <section className="rounded-2xl bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.08] overflow-hidden shadow-sm">
         <button
           type="button"
-          onClick={() => setDebugOpen((v) => !v)}
-          aria-expanded={debugOpen}
+          onClick={() => setDeveloperOpen((v) => !v)}
+          aria-expanded={developerOpen}
           className="w-full min-h-[60px] p-5 flex items-center justify-between gap-3 text-left hover:bg-zinc-50 dark:hover:bg-white/[0.02] transition-all duration-150"
         >
           <div className="flex items-center gap-3 min-w-0">
@@ -1144,10 +1170,10 @@ export function SettingsView() {
             </div>
             <div className="min-w-0">
               <h2 className="text-base font-display font-semibold text-zinc-900 dark:text-zinc-50">
-                Debug &amp; Sync Diagnostics
+                Developer
               </h2>
               <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
-                Session status, user ID, and Supabase write test
+                Sync diagnostics, generation report, self-test, sample video, and visual metrics
               </p>
             </div>
           </div>
@@ -1158,7 +1184,7 @@ export function SettingsView() {
                 sessionStatus === 'Active session' ? 'bg-emerald-500' : 'bg-amber-500'
               }`}
             />
-            {debugOpen ? (
+            {developerOpen ? (
               <ChevronUp className="w-4 h-4 text-zinc-400" />
             ) : (
               <ChevronDown className="w-4 h-4 text-zinc-400" />
@@ -1166,7 +1192,7 @@ export function SettingsView() {
           </div>
         </button>
 
-        {debugOpen && (
+        {developerOpen && (
           <div className="px-5 pb-5 pt-2 border-t border-zinc-200 dark:border-white/[0.08] space-y-3.5">
             <div className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-3.5 space-y-2.5 text-xs font-mono">
               <div className="flex items-center justify-between gap-2">
@@ -1468,6 +1494,19 @@ export function SettingsView() {
                   {openingSample && <Loader2 className="w-4 h-4 animate-spin" />}
                   <span>{openingSample ? 'Compiling sample...' : 'Open sample video'}</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => void handleRunVisualMetrics()}
+                  disabled={runningVisualMetrics}
+                  className="min-h-[44px] px-4 rounded-xl bg-zinc-100 dark:bg-white/[0.06] border border-zinc-200 dark:border-white/[0.1] text-zinc-800 dark:text-zinc-100 text-xs font-semibold inline-flex items-center gap-2 hover:opacity-90 disabled:opacity-60 transition-all duration-150"
+                >
+                  {runningVisualMetrics ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <BarChart3 className="w-4 h-4 text-[#60A5FA]" />
+                  )}
+                  <span>{runningVisualMetrics ? 'Measuring...' : 'Visual metrics'}</span>
+                </button>
               </div>
 
               {selfTestResult && (
@@ -1503,6 +1542,138 @@ export function SettingsView() {
                           {suite.name}: {suite.passed ? 'PASS' : 'FAIL'} · {suite.detail}
                         </p>
                       ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {visualMetrics && (
+                <div className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-3.5 space-y-3 text-xs font-mono text-zinc-700 dark:text-zinc-200">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="font-sans font-semibold text-zinc-900 dark:text-zinc-50">
+                      Visual Metrics — BEFORE vs AFTER ({visualMetrics.timeMs}ms)
+                    </p>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-[11px] border-collapse">
+                      <thead>
+                        <tr className="border-b border-zinc-200 dark:border-white/[0.08] text-zinc-500 dark:text-zinc-400">
+                          <th className="py-1.5 pr-3">Metric</th>
+                          <th className="py-1.5 pr-3">BEFORE</th>
+                          <th className="py-1.5 pr-3">AFTER</th>
+                          <th className="py-1.5">Target</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-200/70 dark:divide-white/[0.05]">
+                        <tr>
+                          <td className="py-1.5 pr-3">Headline size / S</td>
+                          <td className="py-1.5 pr-3">{(visualMetrics.before.headlineRatio * 100).toFixed(1)}%</td>
+                          <td className="py-1.5 pr-3 text-emerald-600 dark:text-emerald-400 font-semibold">
+                            {(visualMetrics.after.headlineRatio * 100).toFixed(1)}%
+                          </td>
+                          <td className="py-1.5">&gt;= 7.0%</td>
+                        </tr>
+                        <tr>
+                          <td className="py-1.5 pr-3">Body size / S</td>
+                          <td className="py-1.5 pr-3">{(visualMetrics.before.bodyRatio * 100).toFixed(1)}%</td>
+                          <td className="py-1.5 pr-3 text-emerald-600 dark:text-emerald-400 font-semibold">
+                            {(visualMetrics.after.bodyRatio * 100).toFixed(1)}%
+                          </td>
+                          <td className="py-1.5">&gt;= 4.0%</td>
+                        </tr>
+                        <tr>
+                          <td className="py-1.5 pr-3">Hero element size</td>
+                          <td className="py-1.5 pr-3">{(visualMetrics.before.heroSizeRatio * 100).toFixed(1)}%</td>
+                          <td className="py-1.5 pr-3 text-emerald-600 dark:text-emerald-400 font-semibold">
+                            {(visualMetrics.after.heroSizeRatio * 100).toFixed(1)}%
+                          </td>
+                          <td className="py-1.5">&gt;= 28%</td>
+                        </tr>
+                        <tr>
+                          <td className="py-1.5 pr-3">Ink coverage</td>
+                          <td className="py-1.5 pr-3">{(visualMetrics.before.inkCoverage * 100).toFixed(1)}%</td>
+                          <td className="py-1.5 pr-3 text-emerald-600 dark:text-emerald-400 font-semibold">
+                            {(visualMetrics.after.inkCoverage * 100).toFixed(1)}%
+                          </td>
+                          <td className="py-1.5">18%–55%</td>
+                        </tr>
+                        <tr>
+                          <td className="py-1.5 pr-3">Text-only shots</td>
+                          <td className="py-1.5 pr-3">{(visualMetrics.before.textOnlyShare * 100).toFixed(0)}%</td>
+                          <td className="py-1.5 pr-3 text-emerald-600 dark:text-emerald-400 font-semibold">
+                            {(visualMetrics.after.textOnlyShare * 100).toFixed(0)}%
+                          </td>
+                          <td className="py-1.5">0%</td>
+                        </tr>
+                        <tr>
+                          <td className="py-1.5 pr-3">Motion types / shot</td>
+                          <td className="py-1.5 pr-3">{visualMetrics.before.motionTypesAvg.toFixed(1)}</td>
+                          <td className="py-1.5 pr-3 text-emerald-600 dark:text-emerald-400 font-semibold">
+                            {visualMetrics.after.motionTypesAvg.toFixed(1)}
+                          </td>
+                          <td className="py-1.5">&gt;= 3.0</td>
+                        </tr>
+                        <tr>
+                          <td className="py-1.5 pr-3">Shot kinds</td>
+                          <td className="py-1.5 pr-3">{visualMetrics.before.kindVariety}</td>
+                          <td className="py-1.5 pr-3 text-emerald-600 dark:text-emerald-400 font-semibold">
+                            {visualMetrics.after.kindVariety}
+                          </td>
+                          <td className="py-1.5">&gt;= 10</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="pt-2 border-t border-zinc-200 dark:border-white/[0.08] space-y-1 text-[11px]">
+                    <p className="font-sans font-semibold text-zinc-600 dark:text-zinc-300">
+                      Per-aspect summary
+                    </p>
+                    {visualMetrics.aspects.map((a) => (
+                      <p key={a.aspect}>
+                        {a.aspect}: {a.passedCount}/{a.shotCount} pass · head=
+                        {(a.avgHeadlineRatio * 100).toFixed(1)}% · ink=
+                        {(a.avgInkCoverage * 100).toFixed(1)}% · motion={a.avgMotionTypes} · max1st=
+                        {a.maxFirstChangeSec}s
+                      </p>
+                    ))}
+                  </div>
+
+                  {visualMetrics.aspects[0] && (
+                    <div className="pt-2 border-t border-zinc-200 dark:border-white/[0.08] overflow-x-auto">
+                      <p className="font-sans font-semibold text-[11px] text-zinc-600 dark:text-zinc-300 mb-1">
+                        Per-shot ({visualMetrics.aspects[0].aspect})
+                      </p>
+                      <table className="w-full text-left text-[10px] border-collapse">
+                        <thead>
+                          <tr className="border-b border-zinc-200 dark:border-white/[0.08] text-zinc-500">
+                            <th className="py-1 pr-2">#</th>
+                            <th className="py-1 pr-2">Kind</th>
+                            <th className="py-1 pr-2">Head</th>
+                            <th className="py-1 pr-2">Hero</th>
+                            <th className="py-1 pr-2">Ink</th>
+                            <th className="py-1 pr-2">Mot</th>
+                            <th className="py-1 pr-2">1stChg</th>
+                            <th className="py-1">OK</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-zinc-200/50 dark:divide-white/[0.04]">
+                          {visualMetrics.aspects[0].shots.map((s) => (
+                            <tr key={s.index}>
+                              <td className="py-1 pr-2">{s.index}</td>
+                              <td className="py-1 pr-2">{s.kind}</td>
+                              <td className="py-1 pr-2">
+                                {s.headlineRatio !== null ? `${(s.headlineRatio * 100).toFixed(1)}%` : '—'}
+                              </td>
+                              <td className="py-1 pr-2">{(s.heroSizeRatio * 100).toFixed(0)}%</td>
+                              <td className="py-1 pr-2">{(s.inkCoverage * 100).toFixed(1)}%</td>
+                              <td className="py-1 pr-2">{s.motionTypes}</td>
+                              <td className="py-1 pr-2">{s.firstChangeSec}s</td>
+                              <td className="py-1">{s.passed ? 'PASS' : 'FAIL'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
                     </div>
                   )}
                 </div>

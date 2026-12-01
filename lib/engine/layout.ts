@@ -6,6 +6,7 @@ import { compileUiShellChrome } from './components/uiKit';
 import { compileShotFx } from './fxCompiler';
 import { EngineLook } from './looks';
 import { SCENE_KIND_SPECS, normalizeSceneKind } from './sceneKinds';
+import { buildDesignTokens, sizeFor, spaceY, TOKENS } from './tokens';
 import {
   ArtElement,
   BlueprintShot,
@@ -15,13 +16,73 @@ import {
   SceneTreeNode,
 } from './types';
 
-export const SAFE_MARGIN = 0.092;
+export const SAFE_MARGIN = 0.08;
 export const SAFE_BOX: Box = {
   x: SAFE_MARGIN,
   y: SAFE_MARGIN,
   w: 1 - SAFE_MARGIN * 2,
   h: 1 - SAFE_MARGIN * 2,
 };
+
+export function resolveGap(rawGap: unknown, ctx: ComponentCompileContext, fallbackToken: number): number {
+  if (rawGap === 'xs' || rawGap === 'sm' || rawGap === 'md' || rawGap === 'lg') {
+    return clamp(spaceY(TOKENS.space[rawGap], ctx), 0.008, 0.08);
+  }
+  const num = Number(rawGap);
+  if (Number.isFinite(num) && num > 0) {
+    return clamp(num, 0.008, 0.08);
+  }
+  return clamp(spaceY(fallbackToken, ctx), 0.008, 0.08);
+}
+
+/**
+ * Computes dedicated Hero + Text regions:
+ * - Portrait (9:16, 4:5): hero occupies upper ~48% of SAFE_BOX, text fills lower ~49%.
+ * - Landscape / Square (16:9, 1:1): alternating left/right split (42% hero / 54% text).
+ */
+export function heroBox(
+  kind: SceneKind,
+  aspect: AspectRatio,
+  index: number
+): { hero: Box; text: Box; heroOnLeft: boolean } {
+  const isPortrait = aspect === '9:16' || aspect === '4:5';
+  if (isPortrait) {
+    const heroRatio = kind === 'stat' || kind === 'cta' || kind === 'hook' ? 0.48 : 0.46;
+    const gap = 0.03;
+    const heroH = SAFE_BOX.h * heroRatio;
+    return {
+      hero: { x: SAFE_BOX.x, y: SAFE_BOX.y, w: SAFE_BOX.w, h: heroH },
+      text: {
+        x: SAFE_BOX.x,
+        y: SAFE_BOX.y + heroH + gap,
+        w: SAFE_BOX.w,
+        h: Math.max(0.24, SAFE_BOX.h - heroH - gap),
+      },
+      heroOnLeft: true,
+    };
+  }
+  const heroOnLeft = index % 2 === 0;
+  const gap = 0.04;
+  const heroW = SAFE_BOX.w * 0.42;
+  const textW = SAFE_BOX.w - heroW - gap;
+  return heroOnLeft
+    ? {
+        hero: { x: SAFE_BOX.x, y: SAFE_BOX.y, w: heroW, h: SAFE_BOX.h },
+        text: { x: SAFE_BOX.x + heroW + gap, y: SAFE_BOX.y, w: textW, h: SAFE_BOX.h },
+        heroOnLeft: true,
+      }
+    : {
+        text: { x: SAFE_BOX.x, y: SAFE_BOX.y, w: textW, h: SAFE_BOX.h },
+        hero: { x: SAFE_BOX.x + textW + gap, y: SAFE_BOX.y, w: heroW, h: SAFE_BOX.h },
+        heroOnLeft: false,
+      };
+}
+
+function isHeroAnchorNode(node: SceneTreeNode | undefined): boolean {
+  if (!node) return false;
+  const name = (node.n || '').trim().toLowerCase();
+  return name === 'icon' || name === 'art' || name === 'blob' || name === 'shape' || name === 'donut';
+}
 
 function asProps(p: unknown): Record<string, unknown> {
   return p && typeof p === 'object' && !Array.isArray(p) ? (p as Record<string, unknown>) : {};
@@ -54,7 +115,9 @@ function estimateNodeWeight(node: SceneTreeNode, isPortrait: boolean): number {
       return 0.24;
     case 'title': {
       const words = estimateWords(p.text || p.title);
-      return words > 6 ? 0.28 : 0.21;
+      const isXl = String(p.size || '').toLowerCase() === 'xl';
+      if (isXl || words > 5) return 0.34;
+      return words > 3 ? 0.28 : 0.22;
     }
     case 'text': {
       const words = estimateWords(p.text || p.body);
@@ -206,13 +269,38 @@ export function layoutAndCompileNode(
     if (children.length === 0) {
       return { layers: [], minDuration: 1.5, readingWords: 0 };
     }
-    const gap = clamp(Number(p.gap) || 0.024, 0.01, 0.055);
+    // Depth-0 hero anchor layout: put icon/art hero cleanly in heroBox and remaining stack in textBox
+    if (depth === 0 && children.length >= 2 && isHeroAnchorNode(children[0])) {
+      const hb = heroBox('statement', ctx.aspect, ctx.shotIndex ?? 0);
+      const heroNode: SceneTreeNode =
+        children[0].n.toLowerCase() === 'icon'
+          ? { ...children[0], p: { ...asProps(children[0].p), role: 'hero', hero: true } }
+          : children[0];
+      const textKids = children.slice(1);
+      const textNode: SceneTreeNode =
+        textKids.length === 1
+          ? textKids[0]
+          : { n: 'stack', p: { gap: p.gap ?? 'sm', align: p.align ?? 'center' }, c: textKids };
+      const heroRes = layoutAndCompileNode(heroNode, hb.hero, ctx, depth + 1);
+      const prevDelay = ctx.delay;
+      ctx.delay = prevDelay + 0.1;
+      const textRes = layoutAndCompileNode(textNode, hb.text, ctx, depth + 1);
+      ctx.delay = prevDelay;
+      return {
+        layers: [...heroRes.layers, ...textRes.layers],
+        minDuration: Math.max(heroRes.minDuration, textRes.minDuration),
+        readingWords: heroRes.readingWords + textRes.readingWords,
+      };
+    }
+
+    const gap = resolveGap(p.gap, ctx, depth === 0 && children.length <= 4 ? TOKENS.space.sm : TOKENS.space.xs);
     const totalGap = gap * Math.max(0, children.length - 1);
     const availH = Math.max(0.12, safeBox.h - totalGap);
     const weights = children.map((ch) => estimateNodeWeight(ch, isPortrait));
     const sumWeights = Math.max(0.1, weights.reduce((a, b) => a + b, 0));
     const isTopLevelCentered = depth === 0 || p.align === 'center';
-    const naturalFill = isTopLevelCentered ? clamp(sumWeights * 0.85, 0.35, 1) : 1;
+    const minFill = depth === 0 ? 0.74 : 0.56;
+    const naturalFill = isTopLevelCentered ? clamp(sumWeights * 1.05, minFill, 1) : 1;
     const usedH = availH * naturalFill;
     let cursorY = safeBox.y + (availH - usedH) / 2;
 
@@ -221,7 +309,7 @@ export function layoutAndCompileNode(
     let readingWords = 0;
 
     children.forEach((child, idx) => {
-      const sliceH = Math.max(0.055, usedH * (weights[idx] / sumWeights));
+      const sliceH = Math.max(0.06, usedH * (weights[idx] / sumWeights));
       const childBox: Box = {
         x: safeBox.x,
         y: cursorY,
@@ -319,17 +407,22 @@ export function layoutAndCompileNode(
     if (!second) return layoutAndCompileNode(first, safeBox, ctx, depth + 1);
 
     const verticalSplit = ctx.aspect === '9:16' || ctx.aspect === '4:5';
-    const gap = 0.03;
-    const box1: Box = verticalSplit
-      ? { x: safeBox.x, y: safeBox.y, w: safeBox.w, h: safeBox.h * 0.44 }
-      : { x: safeBox.x, y: safeBox.y, w: safeBox.w * 0.46, h: safeBox.h };
-    const box2: Box = verticalSplit
-      ? { x: safeBox.x, y: safeBox.y + safeBox.h * 0.44 + gap, w: safeBox.w, h: safeBox.h * 0.56 - gap }
-      : { x: safeBox.x + safeBox.w * 0.46 + gap, y: safeBox.y, w: safeBox.w * 0.54 - gap, h: safeBox.h };
+    const gap = 0.032;
+    const hb = depth === 0 ? heroBox('split', ctx.aspect, ctx.shotIndex ?? 0) : null;
+    const box1: Box = hb
+      ? hb.hero
+      : verticalSplit
+        ? { x: safeBox.x, y: safeBox.y, w: safeBox.w, h: safeBox.h * 0.45 }
+        : { x: safeBox.x, y: safeBox.y, w: safeBox.w * 0.44, h: safeBox.h };
+    const box2: Box = hb
+      ? hb.text
+      : verticalSplit
+        ? { x: safeBox.x, y: safeBox.y + safeBox.h * 0.45 + gap, w: safeBox.w, h: safeBox.h * 0.55 - gap }
+        : { x: safeBox.x + safeBox.w * 0.44 + gap, y: safeBox.y, w: safeBox.w * 0.56 - gap, h: safeBox.h };
 
     const r1 = layoutAndCompileNode(first, box1, ctx, depth + 1);
     const prevDelay = ctx.delay;
-    ctx.delay = prevDelay + 0.14;
+    ctx.delay = prevDelay + 0.12;
     const r2 = layoutAndCompileNode(second, box2, ctx, depth + 1);
     ctx.delay = prevDelay;
 
@@ -353,10 +446,10 @@ export function layoutAndCompileNode(
       y: cy,
       w: safeBox.w,
       h: safeBox.h,
-      radius: n === 'frame' ? 24 : 20,
+      radius: sizeFor(n === 'frame' ? 'radius' : 'radius-sm', ctx),
       fill: bgFill,
       stroke: p.accent ? ctx.look.accent : ctx.look.line,
-      strokeWidth: p.accent ? 2.5 : 1.5,
+      strokeWidth: sizeFor(p.accent ? 'stroke' : 'stroke-thin', ctx),
       anchor: 'center',
       start: ctx.delay,
       end: ctx.duration,
@@ -453,7 +546,7 @@ export function layoutAndCompileNode(
           idPrefix: 'fallback_txt',
           text: fallbackText,
           box: safeBox,
-          fontSize: 34,
+          fontSize: sizeFor('title', ctx, safeBox),
           fontWeight: '700',
           color: ctx.look.text,
           align: 'center',
@@ -465,7 +558,7 @@ export function layoutAndCompileNode(
     };
   }
   return (
-    compileLeafComponent('icon', { name: 'sparkles', size: 64 }, safeBox, ctx) ?? {
+    compileLeafComponent('icon', { name: 'sparkles', role: 'hero', hero: true }, safeBox, ctx) ?? {
       layers: [],
       minDuration: 1.5,
       readingWords: 0,
@@ -482,30 +575,118 @@ export interface CompiledShotResult {
 }
 
 export function buildLookBackground(look: EngineLook, index: number): SceneBackground {
-  const angle = 128 + ((index * 19) % 44);
+  const angle = 124 + ((index * 23) % 52);
+  const flip = index % 2 === 0;
   return {
     type: 'gradient',
     colors: [look.bg[0], look.bg[1]],
     angle,
-    pattern: look.isLight ? 'paper' : index % 2 === 0 ? 'dots' : 'none',
+    pattern: 'paper',
     vignette: true,
     drift: true,
     blobs: [
       {
-        x: index % 2 === 0 ? 0.16 : 0.84,
-        y: index % 3 === 0 ? 0.2 : 0.78,
-        r: 0.36,
+        x: flip ? 0.16 : 0.84,
+        y: index % 3 === 0 ? 0.18 : 0.78,
+        r: 0.4,
         color: look.accent,
-        opacity: 0.11,
+        opacity: 0.13,
       },
       {
-        x: index % 2 === 0 ? 0.82 : 0.18,
-        y: index % 3 === 0 ? 0.82 : 0.24,
-        r: 0.3,
+        x: flip ? 0.84 : 0.16,
+        y: index % 3 === 0 ? 0.8 : 0.22,
+        r: 0.34,
         color: look.accent2,
-        opacity: 0.08,
+        opacity: 0.1,
+      },
+      {
+        x: 0.5 + ((index % 3) - 1) * 0.14,
+        y: flip ? 0.52 : 0.44,
+        r: 0.32,
+        color: look.accent,
+        opacity: 0.06,
       },
     ],
+  };
+}
+
+function buildEdgeMotifLayers(
+  ctx: ComponentCompileContext,
+  index: number,
+  extraMotif?: boolean
+): SceneLayer[] {
+  const corner = index % 4;
+  const motifColor = index % 2 === 0 ? ctx.look.accent : ctx.look.accent2;
+  const barW = ctx.width < ctx.height ? 0.14 : 0.09;
+  const xPos = corner === 0 || corner === 2 ? 0.04 + barW / 2 : 0.96 - barW / 2;
+  const yPos = corner < 2 ? 0.042 : 0.958;
+  const layers: SceneLayer[] = [
+    {
+      id: nextId(ctx, 'motif_edge'),
+      type: 'line',
+      x: xPos,
+      y: yPos,
+      w: barW,
+      h: 0.006,
+      fill: motifColor,
+      opacity: 0.45,
+      anchor: 'center',
+      start: 0.04,
+      end: ctx.duration,
+      animations: [{ preset: 'drawOn', start: 0.04, duration: 0.45, easing: 'easeOut' }],
+    },
+  ];
+  if (extraMotif) {
+    const oppX = corner === 0 || corner === 2 ? 0.92 : 0.08;
+    const oppY = corner < 2 ? 0.92 : 0.08;
+    layers.push({
+      id: nextId(ctx, 'motif_extra'),
+      type: 'shape',
+      shape: 'circle',
+      x: oppX,
+      y: oppY,
+      w: 0.12,
+      h: ((0.12 * ctx.width) / Math.max(1, ctx.height)),
+      fill: ctx.look.accent2,
+      stroke: ctx.look.accent,
+      strokeWidth: sizeFor('stroke-thin', ctx),
+      opacity: 0.28,
+      anchor: 'center',
+      start: 0.06,
+      end: ctx.duration,
+      animations: [{ preset: 'popIn', start: 0.06, duration: 0.4, easing: 'backOut' }],
+    });
+  }
+  return layers;
+}
+
+function buildTextBackdropLayer(
+  ctx: ComponentCompileContext,
+  layers: SceneLayer[]
+): SceneLayer | null {
+  const textLayers = layers.filter((l) => l.type === 'text');
+  if (textLayers.length === 0) return null;
+  const minY = Math.min(...textLayers.map((l) => l.y));
+  const maxY = Math.max(...textLayers.map((l) => l.y));
+  const cardCy = clamp((minY + maxY) / 2, 0.2, 0.82);
+  const cardH = clamp(maxY - minY + 0.22, 0.26, 0.56);
+  return {
+    id: nextId(ctx, 'ink_backdrop'),
+    type: 'shape',
+    shape: 'roundRect',
+    x: 0.5,
+    y: cardCy,
+    w: 0.84,
+    h: cardH,
+    radius: sizeFor('radius', ctx),
+    fill: ctx.look.surface,
+    stroke: ctx.look.line,
+    strokeWidth: sizeFor('stroke-thin', ctx),
+    opacity: 0.82,
+    anchor: 'center',
+    start: 0.04,
+    end: ctx.duration,
+    animations: [{ preset: 'popIn', start: 0.04, duration: 0.36, easing: 'backOut' }],
   };
 }
 
@@ -521,6 +702,9 @@ export function compileShotToScene(
     duration?: number;
     fontScale?: number;
     shortenLevel?: number;
+    heroScale?: number;
+    addBackdrop?: boolean;
+    addExtraMotif?: boolean;
     artMap?: Map<string, ArtElement[]>;
     usedComponents?: Record<string, number>;
   }
@@ -528,16 +712,21 @@ export function compileShotToScene(
   const kind = normalizeSceneKind(shot.k);
   const spec = SCENE_KIND_SPECS[kind];
   const initialDur = options.duration ?? Math.max(spec.minDuration, 3.6);
+  const tokens = buildDesignTokens(options.width, options.height);
   const ctx: ComponentCompileContext = {
     look: options.look,
     aspect: options.aspect,
     width: options.width,
     height: options.height,
+    S: tokens.S,
+    tokens,
     language: options.language,
     duration: initialDur,
     delay: 0.08,
     fontScale: options.fontScale ?? 1,
     shortenLevel: options.shortenLevel ?? 0,
+    heroScale: options.heroScale,
+    shotIndex: index,
     artMap: options.artMap,
     nodeBoxes: new Map<string, Box>(),
     usedComponents: options.usedComponents ?? {},
@@ -565,7 +754,14 @@ export function compileShotToScene(
 
   const compiled = layoutAndCompileNode(rootTree, SAFE_BOX, ctx, 0);
   const fxCompiled = compileShotFx(shot.fx, ctx);
-  const allLayers = [...compiled.layers, ...fxCompiled.extraLayers];
+  const motifLayers = buildEdgeMotifLayers(ctx, index, options.addExtraMotif);
+  const backdropLayer = options.addBackdrop ? buildTextBackdropLayer(ctx, compiled.layers) : null;
+  const allLayers = [
+    ...motifLayers,
+    ...(backdropLayer ? [backdropLayer] : []),
+    ...compiled.layers,
+    ...fxCompiled.extraLayers,
+  ];
 
   const layers: SceneLayer[] =
     allLayers.length > 0
@@ -575,7 +771,7 @@ export function compileShotToScene(
             idPrefix: 'fallback',
             text: shot.say || 'Key Point',
             box: SAFE_BOX,
-            fontSize: 42,
+            fontSize: sizeFor('headline', ctx, SAFE_BOX),
             fontWeight: '700',
             color: options.look.text,
             align: 'center',

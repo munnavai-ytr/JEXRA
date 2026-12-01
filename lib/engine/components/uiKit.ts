@@ -1,4 +1,5 @@
 import { SceneLayer } from '@/lib/sceneSchema';
+import { sizeFor, TOKENS } from '../tokens';
 import { Box, ComponentCompileContext, ComponentOutput } from '../types';
 import {
   aspectY,
@@ -24,8 +25,17 @@ export function compileUiShellChrome(
   const layers: SceneLayer[] = [];
   let words = 0;
 
+  // Ensure UI shells always fill >= 70% of frame width when unconstrained while leaving clean outer air (<60% ink)
+  const targetMinW = Math.min(box.w, TOKENS.hero.uiFrameMinW + 0.02);
+  const shellH = clamp(box.h * 0.72, 0.44, 0.62);
+  const shellY = cy - shellH / 2;
+
   if (kind === 'phone') {
-    const phoneW = Math.min(box.w, ctx.width > ctx.height ? box.w * 0.56 : box.w * 0.9);
+    const phoneW = clamp(
+      box.w * (ctx.width > ctx.height ? 0.86 : 0.9),
+      targetMinW,
+      Math.min(box.w, 0.76)
+    );
     const phoneX = cx - phoneW / 2;
     layers.push({
       id: nextId(ctx, 'phone_shell'),
@@ -34,26 +44,25 @@ export function compileUiShellChrome(
       x: cx,
       y: cy,
       w: phoneW,
-      h: box.h,
-      radius: 34,
+      h: shellH,
+      radius: sizeFor('radius', ctx),
       fill: ctx.look.surface,
       stroke: ctx.look.line,
-      strokeWidth: 3,
+      strokeWidth: sizeFor('stroke', ctx),
       anchor: 'center',
       start,
       end: ctx.duration,
       animations: [{ preset: 'popIn', start, duration: 0.4, easing: 'backOut' }],
     });
-    // Notch / status pill
     layers.push({
       id: nextId(ctx, 'phone_notch'),
       type: 'shape',
       shape: 'roundRect',
       x: cx,
-      y: box.y + 0.025,
+      y: shellY + 0.022,
       w: phoneW * 0.28,
-      h: 0.016,
-      radius: 10,
+      h: 0.015,
+      radius: sizeFor('radius-xs', ctx),
       fill: ctx.look.bg[0],
       anchor: 'center',
       start: start + 0.05,
@@ -63,44 +72,46 @@ export function compileUiShellChrome(
     return {
       layers,
       innerBox: {
-        x: phoneX + phoneW * 0.06,
-        y: box.y + 0.052,
-        w: phoneW * 0.88,
-        h: Math.max(0.14, box.h - 0.08),
+        x: phoneX + phoneW * 0.055,
+        y: shellY + 0.05,
+        w: phoneW * 0.89,
+        h: Math.max(0.16, shellH - 0.078),
       },
       readingWords: 0,
     };
   }
 
-  // Browser or Window chrome
+  // Browser or Window chrome (fills >= 70% frame width, sleek bounded height)
+  const shellW = clamp(box.w * 0.92, targetMinW, Math.min(box.w, 0.78));
+  const shellX = cx - shellW / 2;
   layers.push({
     id: nextId(ctx, `${kind}_shell`),
     type: 'shape',
     shape: 'roundRect',
     x: cx,
     y: cy,
-    w: box.w,
-    h: box.h,
-    radius: 22,
+    w: shellW,
+    h: shellH,
+    radius: sizeFor('radius-sm', ctx),
     fill: ctx.look.surface,
     stroke: ctx.look.line,
-    strokeWidth: 2,
+    strokeWidth: sizeFor('stroke-thin', ctx),
     anchor: 'center',
     start,
     end: ctx.duration,
     animations: [{ preset: 'popIn', start, duration: 0.4, easing: 'backOut' }],
   });
 
-  const barH = Math.min(0.068, box.h * 0.14);
+  const barH = Math.min(0.068, shellH * 0.15);
   layers.push({
     id: nextId(ctx, `${kind}_top`),
     type: 'shape',
     shape: 'roundRect',
     x: cx,
-    y: box.y + barH / 2 + 0.008,
-    w: box.w - 0.016,
+    y: shellY + barH / 2 + 0.008,
+    w: shellW - 0.016,
     h: barH,
-    radius: 14,
+    radius: sizeFor('radius-xs', ctx),
     fill: ctx.look.surfaceAlt,
     anchor: 'center',
     start: start + 0.04,
@@ -114,8 +125,8 @@ export function compileUiShellChrome(
       id: nextId(ctx, `${kind}_dot`),
       type: 'shape',
       shape: 'circle',
-      x: box.x + 0.032 + i * 0.022,
-      y: box.y + barH / 2 + 0.008,
+      x: shellX + 0.032 + i * 0.022,
+      y: shellY + barH / 2 + 0.008,
       w: 0.014,
       h: aspectY(0.014, ctx.width, ctx.height),
       fill: col,
@@ -135,12 +146,12 @@ export function compileUiShellChrome(
       idPrefix: `${kind}_url`,
       text: barTitle,
       box: {
-        x: box.x + 0.105,
-        y: box.y + 0.008,
-        w: Math.max(0.16, box.w - 0.13),
+        x: shellX + 0.105,
+        y: shellY + 0.008,
+        w: Math.max(0.18, shellW - 0.13),
         h: barH,
       },
-      fontSize: 20,
+      fontSize: sizeFor('ui-caption', ctx),
       fontWeight: '600',
       color: ctx.look.muted,
       align: 'left',
@@ -153,10 +164,10 @@ export function compileUiShellChrome(
   return {
     layers,
     innerBox: {
-      x: box.x + 0.024,
-      y: box.y + barH + 0.024,
-      w: Math.max(0.16, box.w - 0.048),
-      h: Math.max(0.14, box.h - barH - 0.044),
+      x: shellX + shellW * 0.045,
+      y: shellY + barH + 0.024,
+      w: shellW * 0.91,
+      h: Math.max(0.16, shellH - barH - 0.044),
     },
     readingWords: words,
   };
@@ -186,11 +197,11 @@ export function compileUiComponent(
           x: cx,
           y: cy,
           w: box.w,
-          h: Math.min(box.h, 0.085),
-          radius: 14,
+          h: Math.min(box.h, 0.092),
+          radius: sizeFor('radius-xs', ctx),
           fill: ctx.look.surfaceAlt,
           stroke: ctx.look.line,
-          strokeWidth: 1.5,
+          strokeWidth: sizeFor('stroke-thin', ctx),
           anchor: 'center',
           start,
           end: ctx.duration,
@@ -199,8 +210,8 @@ export function compileUiComponent(
         makeTextLayer(ctx, {
           idPrefix: 'appbar_t',
           text: title,
-          box: { x: box.x + 0.03, y: box.y, w: Math.max(0.18, box.w - 0.12), h: box.h },
-          fontSize: 25,
+          box: { x: box.x + 0.03, y: box.y, w: Math.max(0.2, box.w - 0.12), h: box.h },
+          fontSize: sizeFor('ui-title', ctx),
           fontWeight: '700',
           color: ctx.look.text,
           align: 'left',
@@ -211,7 +222,7 @@ export function compileUiComponent(
           id: nextId(ctx, 'appbar_ico'),
           type: 'icon',
           name: normalizeIconName(p.icon || 'user'),
-          size: 28,
+          size: sizeFor('ui-icon', ctx),
           color: ctx.look.accent,
           x: box.x + box.w - 0.045,
           y: cy,
@@ -229,8 +240,8 @@ export function compileUiComponent(
       const label = String(p.text || p.label || 'Create Channel').slice(0, 28);
       const isSecondary = p.kind === 'secondary';
       const fill = isSecondary ? ctx.look.surfaceAlt : ctx.look.accent;
-      const btnW = clamp(Math.min(box.w, Math.max(0.28, label.length * 0.02 + 0.14)), 0.24, box.w);
-      const btnH = clamp(Math.min(box.h * 0.86, 0.082), 0.05, 0.095);
+      const btnW = clamp(Math.min(box.w, Math.max(0.32, label.length * 0.022 + 0.16)), 0.28, box.w);
+      const btnH = clamp(Math.min(box.h * 0.88, 0.092), 0.056, 0.105);
       const anims: SceneLayer['animations'] = [
         { preset: 'popIn', start, duration: 0.35, easing: 'backOut' },
       ];
@@ -247,10 +258,10 @@ export function compileUiComponent(
             y: cy,
             w: btnW,
             h: btnH,
-            radius: 24,
+            radius: sizeFor('radius-pill', ctx),
             fill,
             stroke: isSecondary ? ctx.look.line : undefined,
-            strokeWidth: isSecondary ? 1.5 : 0,
+            strokeWidth: isSecondary ? sizeFor('stroke-thin', ctx) : 0,
             anchor: 'center',
             start,
             end: ctx.duration,
@@ -259,8 +270,8 @@ export function compileUiComponent(
           makeTextLayer(ctx, {
             idPrefix: 'btn_lbl',
             text: label,
-            box: { x: cx - btnW * 0.45, y: cy - btnH * 0.42, w: btnW * 0.9, h: btnH * 0.84 },
-            fontSize: 25,
+            box: { x: cx - btnW * 0.45, y: cy - btnH * 0.44, w: btnW * 0.9, h: btnH * 0.88 },
+            fontSize: sizeFor('ui-body', ctx),
             fontWeight: '800',
             color: isSecondary ? ctx.look.text : ensureReadableColor('#0B0B10', fill, 4.5, '#111827'),
             align: 'center',
@@ -280,7 +291,7 @@ export function compileUiComponent(
       const placeholder = String(p.placeholder || p.label || 'Type here...');
       const typed = typingTarget?.text || (typeof p.text === 'string' ? p.text : '');
       const display = typed || placeholder;
-      const boxH = clamp(Math.min(box.h * 0.88, 0.088), 0.052, 0.1);
+      const boxH = clamp(Math.min(box.h * 0.9, 0.096), 0.058, 0.105);
       const typeStart = typingTarget?.t ?? start + 0.15;
       return {
         layers: [
@@ -292,10 +303,10 @@ export function compileUiComponent(
             y: cy,
             w: box.w,
             h: boxH,
-            radius: name === 'search-bar' ? 26 : 14,
+            radius: name === 'search-bar' ? sizeFor('radius-pill', ctx) : sizeFor('radius-xs', ctx),
             fill: ctx.look.bg[0],
             stroke: typingTarget ? ctx.look.accent : ctx.look.line,
-            strokeWidth: typingTarget ? 2.2 : 1.5,
+            strokeWidth: typingTarget ? sizeFor('stroke', ctx) : sizeFor('stroke-thin', ctx),
             anchor: 'center',
             start,
             end: ctx.duration,
@@ -307,7 +318,7 @@ export function compileUiComponent(
                   id: nextId(ctx, 'srch_ico'),
                   type: 'icon' as const,
                   name: 'question',
-                  size: 26,
+                  size: sizeFor('ui-icon', ctx),
                   color: ctx.look.muted,
                   x: box.x + 0.04,
                   y: cy,
@@ -323,11 +334,11 @@ export function compileUiComponent(
             text: display,
             box: {
               x: box.x + (name === 'search-bar' ? 0.075 : 0.025),
-              y: cy - boxH * 0.42,
-              w: Math.max(0.18, box.w - (name === 'search-bar' ? 0.1 : 0.05)),
-              h: boxH * 0.84,
+              y: cy - boxH * 0.44,
+              w: Math.max(0.2, box.w - (name === 'search-bar' ? 0.1 : 0.05)),
+              h: boxH * 0.88,
             },
-            fontSize: 24,
+            fontSize: sizeFor('ui-body', ctx),
             fontWeight: typed ? '600' : '500',
             color: typed ? ctx.look.text : ctx.look.muted,
             align: 'left',
@@ -346,7 +357,7 @@ export function compileUiComponent(
       const label = String(p.label || p.text || 'Enable feature');
       const checked = p.checked !== false;
       const trackW = 0.11;
-      const trackH = Math.min(0.052, box.h * 0.68);
+      const trackH = Math.min(0.056, box.h * 0.72);
       const trackX = box.x + box.w - trackW / 2 - 0.015;
       const knobX = checked ? trackX + trackW * 0.24 : trackX - trackW * 0.24;
       return {
@@ -354,8 +365,8 @@ export function compileUiComponent(
           makeTextLayer(ctx, {
             idPrefix: 'tog_lbl',
             text: label,
-            box: { x: box.x, y: box.y, w: Math.max(0.18, box.w - trackW - 0.03), h: box.h },
-            fontSize: 24,
+            box: { x: box.x, y: box.y, w: Math.max(0.2, box.w - trackW - 0.03), h: box.h },
+            fontSize: sizeFor('ui-body', ctx),
             fontWeight: '600',
             color: ctx.look.text,
             align: 'left',
@@ -369,10 +380,10 @@ export function compileUiComponent(
             y: cy,
             w: trackW,
             h: trackH,
-            radius: 20,
+            radius: sizeFor('radius-pill', ctx),
             fill: checked ? ctx.look.accent : ctx.look.surfaceAlt,
             stroke: ctx.look.line,
-            strokeWidth: 1.5,
+            strokeWidth: sizeFor('stroke-thin', ctx),
             anchor: 'center',
             start,
             end: ctx.duration,
@@ -422,8 +433,8 @@ export function compileUiComponent(
             x: tx + colW / 2,
             y: cy,
             w: colW * 0.9,
-            h: Math.min(box.h * 0.85, 0.066),
-            radius: 14,
+            h: Math.min(box.h * 0.85, 0.068),
+            radius: sizeFor('radius-xs', ctx),
             fill: ctx.look.accent,
             anchor: 'center',
             start,
@@ -436,7 +447,7 @@ export function compileUiComponent(
             idPrefix: 'tab_txt',
             text: tab,
             box: { x: tx + 0.01, y: box.y, w: Math.max(0.08, colW - 0.02), h: box.h },
-            fontSize: 22,
+            fontSize: sizeFor('ui-caption', ctx),
             fontWeight: isActive ? '800' : '600',
             color: isActive ? ensureReadableColor('#0B0B10', ctx.look.accent, 4.5, '#111827') : ctx.look.muted,
             align: 'center',
@@ -455,8 +466,8 @@ export function compileUiComponent(
       const btnText = String(p.button || 'Customize');
       const bannerH = Math.min(box.h * 0.3, 0.14);
       const avatarY = box.y + bannerH + 0.05;
-      const btnW = Math.min(box.w * 0.82, 0.44);
-      const btnH = 0.064;
+      const btnW = Math.min(box.w * 0.82, 0.46);
+      const btnH = 0.068;
       const btnCenterY = Math.max(box.y + bannerH + 0.17, box.y + box.h - 0.04);
       const layers: SceneLayer[] = [
         {
@@ -467,7 +478,7 @@ export function compileUiComponent(
           y: box.y + bannerH / 2,
           w: box.w,
           h: bannerH,
-          radius: 16,
+          radius: sizeFor('radius-sm', ctx),
           gradient: { colors: [ctx.look.accent, ctx.look.accent2], angle: 120 },
           anchor: 'center',
           start,
@@ -484,7 +495,7 @@ export function compileUiComponent(
           h: aspectY(0.11, ctx.width, ctx.height),
           fill: ctx.look.surfaceAlt,
           stroke: ctx.look.bg[0],
-          strokeWidth: 4,
+          strokeWidth: sizeFor('stroke', ctx),
           anchor: 'center',
           start: start + 0.08,
           end: ctx.duration,
@@ -494,7 +505,7 @@ export function compileUiComponent(
           id: nextId(ctx, 'prof_ico'),
           type: 'icon',
           name: 'user',
-          size: 34,
+          size: sizeFor('ui-icon', ctx),
           color: ctx.look.accent,
           x: box.x + 0.085,
           y: avatarY,
@@ -506,8 +517,8 @@ export function compileUiComponent(
         makeTextLayer(ctx, {
           idPrefix: 'prof_name',
           text: title,
-          box: { x: box.x + 0.16, y: box.y + bannerH + 0.012, w: Math.max(0.2, box.w - 0.18), h: 0.052 },
-          fontSize: 27,
+          box: { x: box.x + 0.16, y: box.y + bannerH + 0.012, w: Math.max(0.22, box.w - 0.18), h: 0.056 },
+          fontSize: sizeFor('ui-title', ctx),
           fontWeight: '800',
           color: ctx.look.text,
           align: 'left',
@@ -516,8 +527,8 @@ export function compileUiComponent(
         makeTextLayer(ctx, {
           idPrefix: 'prof_sub',
           text: sub,
-          box: { x: box.x + 0.16, y: box.y + bannerH + 0.074, w: Math.max(0.2, box.w - 0.18), h: 0.048 },
-          fontSize: 20,
+          box: { x: box.x + 0.16, y: box.y + bannerH + 0.074, w: Math.max(0.22, box.w - 0.18), h: 0.052 },
+          fontSize: sizeFor('ui-caption', ctx),
           fontWeight: '500',
           color: ctx.look.muted,
           align: 'left',
@@ -531,7 +542,7 @@ export function compileUiComponent(
           y: btnCenterY,
           w: btnW,
           h: btnH,
-          radius: 22,
+          radius: sizeFor('radius-pill', ctx),
           fill: ctx.look.accent,
           anchor: 'center',
           start: start + 0.2,
@@ -545,7 +556,7 @@ export function compileUiComponent(
           idPrefix: 'prof_btnt',
           text: btnText,
           box: { x: cx - btnW * 0.45, y: btnCenterY - btnH * 0.46, w: btnW * 0.9, h: btnH * 0.92 },
-          fontSize: 21,
+          fontSize: sizeFor('ui-caption', ctx),
           fontWeight: '800',
           color: ensureReadableColor('#0B0B10', ctx.look.accent, 4.5, '#111827'),
           align: 'center',
@@ -572,16 +583,15 @@ export function compileUiComponent(
             y: thumbY,
             w: box.w,
             h: thumbH,
-            radius: 18,
+            radius: sizeFor('radius-sm', ctx),
             gradient: { colors: [ctx.look.surfaceAlt, ctx.look.accent2], angle: 140 },
             stroke: ctx.look.line,
-            strokeWidth: 2,
+            strokeWidth: sizeFor('stroke-thin', ctx),
             anchor: 'center',
             start,
             end: ctx.duration,
             animations: [{ preset: 'popIn', start, duration: 0.4, easing: 'backOut' }],
           },
-          // Generic rounded play badge (no brand marks)
           {
             id: nextId(ctx, 'vc_playbg'),
             type: 'shape',
@@ -589,8 +599,8 @@ export function compileUiComponent(
             x: cx,
             y: thumbY,
             w: 0.13,
-            h: 0.085,
-            radius: 18,
+            h: 0.088,
+            radius: sizeFor('radius-sm', ctx),
             fill: ctx.look.accent,
             anchor: 'center',
             start: start + 0.1,
@@ -601,7 +611,7 @@ export function compileUiComponent(
             id: nextId(ctx, 'vc_playico'),
             type: 'icon',
             name: 'play',
-            size: 34,
+            size: sizeFor('ui-icon', ctx),
             color: ensureReadableColor('#0B0B10', ctx.look.accent, 4.5, '#111827'),
             x: cx,
             y: thumbY,
@@ -614,7 +624,7 @@ export function compileUiComponent(
             idPrefix: 'vc_t',
             text: title,
             box: { x: box.x, y: box.y + thumbH + 0.02, w: box.w, h: box.h * 0.2 },
-            fontSize: 27,
+            fontSize: sizeFor('ui-title', ctx),
             fontWeight: '700',
             color: ctx.look.text,
             align: 'left',
@@ -624,7 +634,7 @@ export function compileUiComponent(
             idPrefix: 'vc_m',
             text: meta,
             box: { x: box.x, y: box.y + thumbH + box.h * 0.22, w: box.w, h: box.h * 0.15 },
-            fontSize: 21,
+            fontSize: sizeFor('ui-caption', ctx),
             fontWeight: '500',
             color: ctx.look.muted,
             align: 'left',
@@ -660,10 +670,10 @@ export function compileUiComponent(
             y: b1.y + b1.h / 2,
             w: b1.w,
             h: b1.h,
-            radius: 18,
+            radius: sizeFor('radius-sm', ctx),
             fill: ctx.look.surface,
             stroke: '#EF4444',
-            strokeWidth: 2,
+            strokeWidth: sizeFor('stroke-thin', ctx),
             anchor: 'center',
             start,
             end: ctx.duration,
@@ -673,7 +683,7 @@ export function compileUiComponent(
             id: nextId(ctx, 'tc_lx'),
             type: 'icon',
             name: 'cross',
-            size: 38,
+            size: sizeFor('inline-icon', ctx),
             color: '#EF4444',
             x: b1.x + b1.w / 2,
             y: b1.y + b1.h * 0.34,
@@ -686,7 +696,7 @@ export function compileUiComponent(
             idPrefix: 'tc_lt',
             text: weakTitle,
             box: { x: b1.x + 0.02, y: b1.y + b1.h * 0.52, w: b1.w - 0.04, h: b1.h * 0.42 },
-            fontSize: 25,
+            fontSize: sizeFor('ui-body', ctx),
             fontWeight: '700',
             color: ctx.look.text,
             align: 'center',
@@ -701,10 +711,10 @@ export function compileUiComponent(
             y: b2.y + b2.h / 2,
             w: b2.w,
             h: b2.h,
-            radius: 18,
+            radius: sizeFor('radius-sm', ctx),
             fill: ctx.look.surfaceAlt,
             stroke: '#10B981',
-            strokeWidth: 2.5,
+            strokeWidth: sizeFor('stroke', ctx),
             anchor: 'center',
             start: start + 0.18,
             end: ctx.duration,
@@ -714,20 +724,28 @@ export function compileUiComponent(
             id: nextId(ctx, 'tc_rc'),
             type: 'icon',
             name: 'check',
-            size: 38,
+            size: sizeFor('inline-icon', ctx),
             color: '#10B981',
             x: b2.x + b2.w / 2,
             y: b2.y + b2.h * 0.34,
             anchor: 'center',
             start: start + 0.25,
             end: ctx.duration,
-            animations: [{ preset: 'popIn', start: start + 0.25, duration: 0.3, easing: 'backOut' }],
+            animations: [
+              { preset: 'popIn', start: start + 0.25, duration: 0.3, easing: 'backOut' },
+              {
+                preset: 'pulse',
+                start: clamp(start + 0.75, 0.4, Math.max(0.45, ctx.duration - 0.85)),
+                duration: 0.45,
+                easing: 'easeInOut',
+              },
+            ],
           },
           makeTextLayer(ctx, {
             idPrefix: 'tc_rt',
             text: strongTitle,
             box: { x: b2.x + 0.02, y: b2.y + b2.h * 0.52, w: b2.w - 0.04, h: b2.h * 0.42 },
-            fontSize: 25,
+            fontSize: sizeFor('ui-body', ctx),
             fontWeight: '800',
             color: ctx.look.accent,
             align: 'center',
@@ -760,7 +778,7 @@ export function compileUiComponent(
         const sub = typeof o.sub === 'string' ? o.sub : typeof o.desc === 'string' ? o.desc : '';
         words += estimateWords(title) + estimateWords(sub);
         const ry = box.y + idx * rowH;
-        const delay = start + idx * 0.16;
+        const delay = start + idx * 0.12;
 
         layers.push({
           id: nextId(ctx, 'lst_bg'),
@@ -770,20 +788,20 @@ export function compileUiComponent(
           y: ry + rowH / 2,
           w: box.w,
           h: rowH * 0.84,
-          radius: 14,
+          radius: sizeFor('radius-xs', ctx),
           fill: ctx.look.surfaceAlt,
           stroke: ctx.look.line,
-          strokeWidth: 1.2,
+          strokeWidth: sizeFor('stroke-thin', ctx),
           anchor: 'center',
           start: delay,
           end: ctx.duration,
-          animations: [{ preset: 'slideUp', start: delay, duration: 0.3, easing: 'easeOut' }],
+          animations: [{ preset: 'slideRight', start: delay, duration: 0.35, easing: 'easeOut' }],
         });
         layers.push({
           id: nextId(ctx, 'lst_ico'),
           type: 'icon',
           name: normalizeIconName(o.icon || (name === 'settings-panel' ? 'check' : 'sparkles')),
-          size: 26,
+          size: sizeFor('ui-icon', ctx),
           color: ctx.look.accent,
           x: box.x + 0.045,
           y: ry + rowH / 2,
@@ -796,12 +814,13 @@ export function compileUiComponent(
           makeTextLayer(ctx, {
             idPrefix: 'lst_t',
             text: sub ? `${title} · ${sub}` : title,
-            box: { x: box.x + 0.09, y: ry, w: Math.max(0.18, box.w - 0.12), h: rowH },
-            fontSize: 24,
+            box: { x: box.x + 0.09, y: ry, w: Math.max(0.2, box.w - 0.12), h: rowH },
+            fontSize: sizeFor('ui-body', ctx),
             fontWeight: '600',
             color: ctx.look.text,
             align: 'left',
             start: delay + 0.06,
+            preset: 'slideRight',
             bgForContrast: ctx.look.surfaceAlt,
           })
         );
@@ -822,11 +841,11 @@ export function compileUiComponent(
             x: cx,
             y: cy,
             w: box.w,
-            h: Math.min(box.h, 0.14),
-            radius: 18,
+            h: Math.min(box.h, 0.15),
+            radius: sizeFor('radius-sm', ctx),
             fill: ctx.look.surfaceAlt,
             stroke: ctx.look.accent,
-            strokeWidth: 2,
+            strokeWidth: sizeFor('stroke-thin', ctx),
             anchor: 'center',
             start,
             end: ctx.duration,
@@ -836,7 +855,7 @@ export function compileUiComponent(
             id: nextId(ctx, 'notif_ico'),
             type: 'icon',
             name: normalizeIconName(p.icon || 'sparkles'),
-            size: 32,
+            size: sizeFor('ui-icon', ctx),
             color: ctx.look.accent,
             x: box.x + 0.05,
             y: cy,
@@ -848,8 +867,8 @@ export function compileUiComponent(
           makeTextLayer(ctx, {
             idPrefix: 'notif_txt',
             text: `${title} — ${text}`,
-            box: { x: box.x + 0.095, y: box.y, w: Math.max(0.18, box.w - 0.12), h: box.h },
-            fontSize: 24,
+            box: { x: box.x + 0.095, y: box.y, w: Math.max(0.2, box.w - 0.12), h: box.h },
+            fontSize: sizeFor('ui-body', ctx),
             fontWeight: '700',
             color: ctx.look.text,
             align: 'left',
@@ -883,7 +902,7 @@ export function compileUiComponent(
         const bx = isRight ? box.x + box.w - bw : box.x;
         const ry = box.y + idx * rowH;
         const fill = isRight ? ctx.look.accent : ctx.look.surfaceAlt;
-        const delay = start + idx * 0.25;
+        const delay = start + idx * 0.12;
         layers.push({
           id: nextId(ctx, 'chat_b'),
           type: 'shape',
@@ -892,7 +911,7 @@ export function compileUiComponent(
           y: ry + rowH / 2,
           w: bw,
           h: rowH * 0.78,
-          radius: 18,
+          radius: sizeFor('radius-sm', ctx),
           fill,
           anchor: 'center',
           start: delay,
@@ -904,7 +923,7 @@ export function compileUiComponent(
             idPrefix: 'chat_t',
             text: txt,
             box: { x: bx + 0.02, y: ry, w: Math.max(0.16, bw - 0.04), h: rowH },
-            fontSize: 23,
+            fontSize: sizeFor('ui-caption', ctx),
             fontWeight: '600',
             color: isRight ? ensureReadableColor('#0B0B10', fill, 4.5, '#111827') : ctx.look.text,
             align: 'left',
@@ -942,7 +961,7 @@ export function compileUiComponent(
             idPrefix: 'pbar_l',
             text: `${label} ${Math.round(pct)}%`,
             box: { x: box.x, y: box.y, w: box.w, h: box.h * 0.45 },
-            fontSize: 22,
+            fontSize: sizeFor('ui-caption', ctx),
             fontWeight: '600',
             color: ctx.look.text,
             align: 'left',
@@ -955,8 +974,8 @@ export function compileUiComponent(
             x: cx,
             y: box.y + box.h * 0.72,
             w: box.w,
-            h: 0.026,
-            radius: 12,
+            h: 0.032,
+            radius: sizeFor('radius-xs', ctx),
             fill: ctx.look.bg[0],
             anchor: 'center',
             start,
@@ -970,8 +989,8 @@ export function compileUiComponent(
             x: box.x + fillW / 2,
             y: box.y + box.h * 0.72,
             w: fillW,
-            h: 0.026,
-            radius: 12,
+            h: 0.032,
+            radius: sizeFor('radius-xs', ctx),
             fill: ctx.look.accent,
             anchor: 'center',
             start: start + 0.08,
@@ -998,7 +1017,7 @@ export function compileUiComponent(
             y: cy,
             w: box.w,
             h: box.h,
-            radius: 18,
+            radius: sizeFor('radius-sm', ctx),
             gradient: { colors: [ctx.look.accent, ctx.look.accent2], angle: 125 },
             anchor: 'center',
             start,
@@ -1008,8 +1027,8 @@ export function compileUiComponent(
           makeTextLayer(ctx, {
             idPrefix: 'ban_t',
             text: title,
-            box: { x: box.x + 0.03, y: box.y + box.h * 0.14, w: Math.max(0.18, box.w - 0.06), h: box.h * 0.44 },
-            fontSize: 32,
+            box: { x: box.x + 0.03, y: box.y + box.h * 0.14, w: Math.max(0.2, box.w - 0.06), h: box.h * 0.44 },
+            fontSize: sizeFor('ui-title', ctx),
             fontWeight: '800',
             color: ensureReadableColor('#0B0B10', ctx.look.accent, 4.5, '#FFFFFF'),
             align: 'center',
@@ -1019,8 +1038,8 @@ export function compileUiComponent(
           makeTextLayer(ctx, {
             idPrefix: 'ban_s',
             text: sub,
-            box: { x: box.x + 0.03, y: box.y + box.h * 0.58, w: Math.max(0.18, box.w - 0.06), h: box.h * 0.32 },
-            fontSize: 22,
+            box: { x: box.x + 0.03, y: box.y + box.h * 0.58, w: Math.max(0.2, box.w - 0.06), h: box.h * 0.32 },
+            fontSize: sizeFor('ui-caption', ctx),
             fontWeight: '600',
             color: ensureReadableColor('#0B0B10', ctx.look.accent, 4.5, '#FFFFFF'),
             align: 'center',

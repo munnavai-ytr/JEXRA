@@ -1,77 +1,46 @@
-import { CameraKeyframe, SceneItem, SceneTransition } from '@/lib/sceneSchema';
+import { SceneItem, SceneTransition } from '@/lib/sceneSchema';
 import { AspectRatio } from '@/lib/types';
 import { clamp } from './components/helpers';
 import { CompiledShotResult, compileShotToScene } from './layout';
-import { EngineLook } from './looks';
+import { EngineLook, fontForLanguageAndLook } from './looks';
+import {
+  MotionCategory,
+  computeTextOnlyPercent,
+  countDistinctMotionTypes,
+  ensureSceneMotionLanguage,
+  getEarliestForegroundChange,
+  getMotionTypes,
+  isTextOnlyScene,
+} from './motionUtils';
+import { measureInkCoverage } from './quality';
 import { SCENE_KIND_SPECS, adaptShotKind, normalizeSceneKind } from './sceneKinds';
 import { ArtElement, BlueprintShot, SceneKind } from './types';
 
+export {
+  computeTextOnlyPercent,
+  countDistinctMotionTypes,
+  ensureSceneMotionLanguage,
+  getEarliestForegroundChange,
+  getMotionTypes,
+  isTextOnlyScene,
+};
+export type { MotionCategory };
+
+const TRANSITION_CYCLE = ['push', 'slide', 'zoom', 'wipe', 'fade'] as const;
+
 function pickTransition(
-  prevKind: SceneKind,
-  nextKind: SceneKind,
-  index: number
+  index: number,
+  prevType?: SceneTransition['type']
 ): SceneTransition {
-  const sameFamily = SCENE_KIND_SPECS[prevKind].family === SCENE_KIND_SPECS[nextKind].family;
-  if (sameFamily) {
-    return {
-      type: index % 2 === 0 ? 'push' : 'slide',
-      duration: 0.38,
-    };
+  let candidate = TRANSITION_CYCLE[index % TRANSITION_CYCLE.length];
+  if (candidate === prevType) {
+    candidate = TRANSITION_CYCLE[(index + 1) % TRANSITION_CYCLE.length];
   }
+  const dur = candidate === 'push' || candidate === 'slide' ? 0.38 : 0.44;
   return {
-    type: index % 3 === 0 ? 'zoom' : 'fade',
-    duration: 0.48,
+    type: candidate,
+    duration: dur,
   };
-}
-
-function buildDefaultCamera(kind: SceneKind, duration: number, index: number): CameraKeyframe[] {
-  const mode = SCENE_KIND_SPECS[kind].defaultCamera;
-  if (mode === 'pushIn') {
-    return [
-      { t: 0, zoom: 1.0, cx: 0.5, cy: 0.5, easing: 'easeOut' },
-      { t: duration, zoom: 1.03, cx: 0.5, cy: 0.49, easing: 'easeInOut' },
-    ];
-  }
-  if (mode === 'driftLeft') {
-    return [
-      { t: 0, zoom: 1.015, cx: 0.51, cy: 0.5, easing: 'easeInOut' },
-      { t: duration, zoom: 1.03, cx: 0.49, cy: 0.5, easing: 'easeInOut' },
-    ];
-  }
-  if (mode === 'driftRight') {
-    return [
-      { t: 0, zoom: 1.015, cx: 0.49, cy: 0.5, easing: 'easeInOut' },
-      { t: duration, zoom: 1.03, cx: 0.51, cy: 0.5, easing: 'easeInOut' },
-    ];
-  }
-  return index % 2 === 0
-    ? [
-        { t: 0, zoom: 1.0, cx: 0.5, cy: 0.5, easing: 'easeInOut' },
-        { t: duration, zoom: 1.028, cx: 0.5, cy: 0.5, easing: 'easeInOut' },
-      ]
-    : [
-        { t: 0, zoom: 1.028, cx: 0.5, cy: 0.5, easing: 'easeInOut' },
-        { t: duration, zoom: 1.0, cx: 0.5, cy: 0.5, easing: 'easeInOut' },
-      ];
-}
-
-export function isTextOnlyScene(scene: SceneItem): boolean {
-  return !scene.layers.some(
-    (l) =>
-      l.type === 'icon' ||
-      l.type === 'shape' ||
-      l.type === 'line' ||
-      l.type === 'path' ||
-      l.type === 'character' ||
-      l.type === 'bubble' ||
-      l.type === 'image'
-  );
-}
-
-export function computeTextOnlyPercent(scenes: SceneItem[]): number {
-  if (scenes.length === 0) return 0;
-  const count = scenes.filter(isTextOnlyScene).length;
-  return Math.round((count / scenes.length) * 100);
 }
 
 function upgradeTextOnlyShot(
@@ -86,9 +55,9 @@ function upgradeTextOnlyShot(
       k: 'stat',
       tree: {
         n: 'stack',
-        p: { gap: 0.024, align: 'center' },
+        p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: 'chart', size: 54 } },
+          { n: 'icon', p: { name: 'chart', role: 'hero', hero: true } },
           {
             n: 'number',
             p: {
@@ -140,7 +109,8 @@ function upgradeTextOnlyShot(
               : language === 'bn'
                 ? 'bulb'
                 : 'sparkles',
-      size: 64,
+      role: 'hero',
+      hero: true,
     },
   };
   return {
@@ -148,7 +118,7 @@ function upgradeTextOnlyShot(
     tree:
       existingTree.n === 'stack' && Array.isArray(existingTree.c)
         ? { ...existingTree, c: [heroIcon, ...existingTree.c] }
-        : { n: 'stack', p: { gap: 0.025, align: 'center' }, c: [heroIcon, existingTree] },
+        : { n: 'stack', p: { gap: 'sm', align: 'center' }, c: [heroIcon, existingTree] },
   };
 }
 
@@ -175,6 +145,7 @@ export function editBlueprintShots(params: {
   scenes: SceneItem[];
   textOnlyBeforePercent: number;
   textOnlyAfterPercent: number;
+  inkUpgradeLogs: string[];
 } {
   let workingShots: BlueprintShot[] = params.shots.map((s) => ({
     ...s,
@@ -296,46 +267,64 @@ export function editBlueprintShots(params: {
     })
   );
 
+  let prevTransitionType: SceneTransition['type'] | undefined;
   const scenes: SceneItem[] = finalCompiled.map((c, idx) => {
-    const nextKind = finalCompiled[idx + 1]?.kind ?? c.kind;
     const transitionOut =
       idx === finalCompiled.length - 1
         ? { type: 'none' as const, duration: 0 }
-        : pickTransition(c.kind, nextKind, idx);
-    const camera =
-      c.scene.camera && c.scene.camera.length > 0
-        ? c.scene.camera
-        : buildDefaultCamera(c.kind, c.scene.duration, idx);
-
-    // Ensure staggered gentle entrance on any layer without animations
-    const layers = c.scene.layers.map((layer, lIdx) => {
-      if (layer.animations && layer.animations.length > 0) return layer;
-      const st = clamp(layer.start || lIdx * 0.07, 0, Math.max(0, c.scene.duration - 0.4));
-      return {
-        ...layer,
-        animations: [{ preset: 'fadeIn' as const, start: st, duration: 0.35, easing: 'easeOut' as const }],
-      };
-    });
-
-    return {
-      ...c.scene,
-      background: {
-        ...c.scene.background,
-        drift: true,
-      },
-      layers,
-      transitionOut,
-      camera,
-    };
+        : pickTransition(idx, prevTransitionType);
+    prevTransitionType = transitionOut.type;
+    return ensureSceneMotionLanguage(c.scene, c.kind, idx, transitionOut);
   });
 
-  const textOnlyAfterPercent = computeTextOnlyPercent(scenes);
+  const inkMeta = {
+    aspect: params.aspect,
+    width: params.width,
+    height: params.height,
+    fps: 30,
+    fontFamily: fontForLanguageAndLook(params.language, params.look),
+  };
+
+  const inkUpgradeLogs: string[] = [];
+  const upgradedScenes: SceneItem[] = scenes.map((scene, idx) => {
+    const beforeInk = measureInkCoverage(inkMeta, scene);
+    if (beforeInk >= 0.16) return scene;
+
+    const upgraded = compileShotToScene(workingShots[idx], idx, {
+      look: params.look,
+      aspect: params.aspect,
+      width: params.width,
+      height: params.height,
+      language: params.language,
+      duration: scene.duration,
+      heroScale: 1.35,
+      addBackdrop: true,
+      addExtraMotif: true,
+      artMap: params.artMap,
+      usedComponents: {},
+    });
+    const nextScene = ensureSceneMotionLanguage(
+      upgraded.scene,
+      finalCompiled[idx].kind,
+      idx,
+      scene.transitionOut
+    );
+    const afterInk = measureInkCoverage(inkMeta, nextScene);
+    inkUpgradeLogs.push(
+      `Shot ${idx + 1} (${scene.kind ?? 'scene'}): ink ${beforeInk.toFixed(2)} -> ${afterInk.toFixed(2)} [hero 1.35x, backdrop, extra motif]`
+    );
+    return nextScene;
+  });
+
+  const textOnlyAfterPercent = computeTextOnlyPercent(upgradedScenes);
 
   return {
     shots: workingShots,
     compiled: finalCompiled,
-    scenes,
+    scenes: upgradedScenes,
     textOnlyBeforePercent,
     textOnlyAfterPercent,
+    inkUpgradeLogs,
   };
 }
+

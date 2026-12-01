@@ -1,5 +1,29 @@
 import { SceneLayer, TextRun } from '@/lib/sceneSchema';
+import { px, TOKENS } from '../tokens';
 import { Box, ComponentCompileContext } from '../types';
+
+export function isUiMockPrefix(idOrPrefix: string): boolean {
+  return /^(appbar|btn|inp|srch|tog|tab|prof|vc|tc|lst|notif|chat|pbar|ban|browser|phone|window)_/.test(
+    idOrPrefix
+  );
+}
+
+export function classifyTextRole(
+  idOrPrefix: string
+): 'display' | 'headline' | 'title' | 'body' | 'uiMock' | 'caption' {
+  if (/^stat_num(_|$)/.test(idOrPrefix)) return 'display';
+  if (/^(title|fb_main|fallback|fallback_txt|sg_val)(_|$)/.test(idOrPrefix)) return 'headline';
+  if (/^(quote_txt|donut_pct)(_|$)/.test(idOrPrefix)) return 'title';
+  if (isUiMockPrefix(idOrPrefix)) return 'uiMock';
+  if (
+    /^(text|chk_txt|step_txt|stat_lbl|bchart_t|lchart_t|donut_lbl|prog_lbl|cmp_ab|cmp_bb|cmp_at|cmp_bt|tl_lbl|tl_top|tl_bot|flow_t)(_|$)/.test(
+      idOrPrefix
+    )
+  ) {
+    return 'body';
+  }
+  return 'caption';
+}
 
 export function clamp(val: number, min: number, max: number): number {
   if (!Number.isFinite(val)) return min;
@@ -27,8 +51,8 @@ export function boxCenter(box: Box): { cx: number; cy: number } {
 export function shortenTextForLevel(raw: string, level: number): string {
   const clean = raw.trim();
   if (level <= 0 || !clean) return clean;
-  const maxChars = level === 1 ? 78 : 48;
-  const maxWords = level === 1 ? 11 : 7;
+  const maxChars = level === 1 ? 72 : 44;
+  const maxWords = level === 1 ? 10 : 6;
   const words = clean.split(/\s+/);
   let out = words.length > maxWords ? `${words.slice(0, maxWords).join(' ')}...` : clean;
   if (out.length > maxChars) {
@@ -164,29 +188,44 @@ export function makeTextLayer(
     preset?: SceneLayer['animations'][number]['preset'];
     italic?: boolean;
     bgForContrast?: string;
+    extraAnimations?: SceneLayer['animations'];
   }
 ): SceneLayer {
   const raw = shortenTextForLevel(opts.text, ctx.shortenLevel);
   const baseColor = ensureReadableColor(
     opts.color || ctx.look.text,
     opts.bgForContrast || ctx.look.bg[0],
-    opts.fontSize >= 24 ? 3.2 : 4.5,
+    opts.fontSize >= px(TOKENS.floors.body) ? 3.2 : 4.5,
     ctx.look.text
   );
   const parsed = parseHighlightRuns(raw, baseColor, ctx.look.accent);
   const { cx, cy } = boxCenter(opts.box);
   const start = clamp(opts.start ?? ctx.delay, 0, Math.max(0, ctx.duration - 0.3));
-  const shortSide720 = 720;
-  const minFloor =
-    opts.idPrefix === 'title' || opts.idPrefix === 'fb_main'
-      ? Math.ceil(shortSide720 * 0.065) // >= 47px (6.5% of shorter side)
-      : opts.idPrefix === 'text' ||
-          opts.idPrefix === 'quote_txt' ||
-          opts.idPrefix === 'chk_txt' ||
-          opts.idPrefix === 'step_txt'
-        ? Math.ceil(shortSide720 * 0.04) // >= 29px (4% of shorter side)
-        : 18;
+  const role = classifyTextRole(opts.idPrefix);
+  const floorToken =
+    role === 'display'
+      ? TOKENS.floors.display
+      : role === 'headline'
+        ? TOKENS.floors.headline
+        : role === 'title'
+          ? TOKENS.floors.title
+          : role === 'body'
+            ? TOKENS.floors.body
+            : role === 'uiMock'
+              ? TOKENS.floors.uiMock
+              : TOKENS.floors.caption;
+  const minFloor = px(floorToken);
   const scaledFont = Math.max(minFloor, Math.round(opts.fontSize * ctx.fontScale));
+
+  const animations: SceneLayer['animations'] = [
+    {
+      preset: opts.preset ?? 'slideUp',
+      start,
+      duration: 0.48,
+      easing: 'easeOut',
+    },
+    ...(opts.extraAnimations ?? []),
+  ];
 
   return {
     id: nextId(ctx, opts.idPrefix),
@@ -204,13 +243,7 @@ export function makeTextLayer(
     anchor: 'center',
     start,
     end: ctx.duration,
-    animations: [
-      {
-        preset: opts.preset ?? 'slideUp',
-        start,
-        duration: 0.45,
-        easing: 'easeOut',
-      },
-    ],
+    animations,
   };
 }
+

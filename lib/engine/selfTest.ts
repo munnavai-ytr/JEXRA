@@ -1,12 +1,17 @@
 import { AspectRatio } from '@/lib/types';
 import { analyzeEngineInput } from './analysis';
-import { computeTextOnlyPercent } from './editor';
+import {
+  computeTextOnlyPercent,
+  countDistinctMotionTypes,
+  getEarliestForegroundChange,
+} from './editor';
 import { buildSmartFallbackDocument } from './fallback';
 import { resolveLook } from './looks';
-import { inspectSceneQuality } from './quality';
+import { inspectSceneQuality, SceneQualityCheck } from './quality';
 import { salvageBlueprintEnvelope, salvagePlanEnvelope } from './salvage';
 import { SAMPLE_YOUTUBE_BLUEPRINT } from './sampleBlueprint';
 import { FlatShotSlots, slotsToTree } from './slots';
+import { px, TOKENS } from './tokens';
 import { BlueprintDocument, SCENE_KINDS, SceneKind } from './types';
 import { compileAndPolishBlueprint, runStudioEngine } from '@/services/engine';
 import { GeminiStreamTransport } from '@/services/engine/reliableGemini';
@@ -34,6 +39,23 @@ export interface EngineSelfTestReport {
   totalTimeMs: number;
   aspects: AspectSelfTestResult[];
   v2Suites: V2SelfTestSuiteResult[];
+}
+
+function formatQualityFlags(q: SceneQualityCheck): string {
+  return [
+    q.clipped ? 'clipped' : '',
+    q.overlapping ? 'overlap' : '',
+    q.tinyFont ? 'tinyFont' : '',
+    q.lowContrast ? 'lowContrast' : '',
+    q.blankFrame ? 'blankFrame' : '',
+    q.tooShort ? 'tooShort' : '',
+    q.inkOutOfRange ? `ink=${q.inkCoverage}` : '',
+    q.heroMissingOrSmall ? 'heroSmall' : '',
+    q.weakMotion ? 'weakMotion' : '',
+    q.textOnly ? 'textOnly' : '',
+  ]
+    .filter(Boolean)
+    .join(',');
 }
 
 const ALL_ASPECTS: AspectRatio[] = ['9:16', '16:9', '1:1', '4:5'];
@@ -218,12 +240,17 @@ async function runSlotsAllKindsSuite(): Promise<V2SelfTestSuiteResult> {
     if (textOnlyPct > 0) {
       failures.push(`${aspect}: ${textOnlyPct}% text-only shots (expected 0%)`);
     }
+    let prevTransition: string | undefined;
     for (let i = 0; i < compiled.sceneDoc.scenes.length; i++) {
       const sc = compiled.sceneDoc.scenes[i];
       const q = inspectSceneQuality(compiled.sceneDoc.meta, sc);
       if (!q.passed) {
-        failures.push(`${aspect} #${i + 1}(${sc.kind}): clipped=${q.clipped} overlap=${q.overlapping} tiny=${q.tinyFont}`);
+        failures.push(`${aspect} #${i + 1}(${sc.kind}): ${formatQualityFlags(q)}`);
       }
+      if (i < compiled.sceneDoc.scenes.length - 1 && prevTransition && sc.transitionOut.type === prevTransition) {
+        failures.push(`${aspect} #${i + 1}: repeated transition ${prevTransition}`);
+      }
+      prevTransition = sc.transitionOut.type;
     }
   }
 
@@ -284,11 +311,11 @@ async function runSmartFallbackSuite(): Promise<V2SelfTestSuiteResult> {
   }
   for (const sc of doc3.scenes) {
     for (const l of sc.layers) {
-      if (l.type === 'text' && l.id.startsWith('title_') && (l.fontSize ?? 0) < 47) {
-        failures.push(`3-sentence headline below 6.5% floor: ${l.fontSize}px`);
+      if (l.type === 'text' && l.id.startsWith('title_') && (l.fontSize ?? 0) < px(TOKENS.floors.headline)) {
+        failures.push(`3-sentence headline below 7% floor: ${l.fontSize}px < ${px(TOKENS.floors.headline)}px`);
       }
-      if (l.type === 'text' && l.id.startsWith('text_') && (l.fontSize ?? 0) < 29) {
-        failures.push(`3-sentence body below 4% floor: ${l.fontSize}px`);
+      if (l.type === 'text' && l.id.startsWith('text_') && (l.fontSize ?? 0) < px(TOKENS.floors.body)) {
+        failures.push(`3-sentence body below 4% floor: ${l.fontSize}px < ${px(TOKENS.floors.body)}px`);
       }
     }
     const q = inspectSceneQuality(doc3.meta, sc);
@@ -542,7 +569,7 @@ async function runMockTransportAndPercentSuite(): Promise<V2SelfTestSuiteResult[
       };
     }
     // Second section fails after deadline expires
-    await new Promise((r) => setTimeout(r, 1100));
+    await new Promise((r) => setTimeout(r, 1300));
     throw new GeminiApiError('Section 2 timed out', { isTransient: false, isCallTimeout: true });
   };
 
@@ -553,9 +580,10 @@ async function runMockTransportAndPercentSuite(): Promise<V2SelfTestSuiteResult[
     promptText: 'Deep guide to building reliable creative software systems step by step',
     scriptText: '',
     aspect: '16:9',
-    duration: '60s',
+    duration: 'custom',
+    customDurationSeconds: 48,
     resolution: '720p',
-    deadlineOverrideMs: 1200,
+    deadlineOverrideMs: 2400,
     transport: deadlineTransport,
     onToast: (t) => {
       if (t.type === 'warning' && t.title.includes('simple layout')) {
@@ -638,22 +666,37 @@ export async function runEngineSelfTest(): Promise<EngineSelfTestReport> {
       qualityFixes = compiled.qualityFixes;
       durationSec = compiled.sceneDoc.meta.totalDuration;
 
+      const textOnlyPct = computeTextOnlyPercent(compiled.sceneDoc.scenes);
+      if (textOnlyPct > 0) {
+        failures.push(`textOnly=${textOnlyPct}% (expected 0%)`);
+      }
+
+      let inkSum = 0;
+      let prevTransition: string | undefined;
       for (let i = 0; i < compiled.sceneDoc.scenes.length; i++) {
         const sc = compiled.sceneDoc.scenes[i];
         const q = inspectSceneQuality(compiled.sceneDoc.meta, sc);
+        inkSum += q.inkCoverage;
         if (!q.passed) {
-          const flags = [
-            q.clipped ? 'clipped' : '',
-            q.overlapping ? 'overlap' : '',
-            q.tinyFont ? 'tinyFont' : '',
-            q.lowContrast ? 'lowContrast' : '',
-            q.blankFrame ? 'blankFrame' : '',
-            q.tooShort ? 'tooShort' : '',
-          ]
-            .filter(Boolean)
-            .join(',');
-          failures.push(`Scene ${i + 1} (${sc.kind || 'unknown'}): ${flags}`);
+          failures.push(`Scene ${i + 1} (${sc.kind || 'unknown'}): ${formatQualityFlags(q)}`);
         }
+        const motCount = countDistinctMotionTypes(sc);
+        const firstChg = getEarliestForegroundChange(sc);
+        if (motCount < 3) {
+          failures.push(`Scene ${i + 1} (${sc.kind || 'unknown'}): motionTypes=${motCount} (<3)`);
+        }
+        if (firstChg > 0.3) {
+          failures.push(`Scene ${i + 1} (${sc.kind || 'unknown'}): firstChange=${firstChg.toFixed(2)}s (>0.3s)`);
+        }
+        if (i < compiled.sceneDoc.scenes.length - 1 && prevTransition && sc.transitionOut.type === prevTransition) {
+          failures.push(`Scene ${i + 1}: repeated transition ${prevTransition}`);
+        }
+        prevTransition = sc.transitionOut.type;
+      }
+
+      const avgInk = inkSum / Math.max(1, compiled.sceneDoc.scenes.length);
+      if (avgInk < 0.18 || avgInk > 0.55) {
+        failures.push(`avgInk=${avgInk.toFixed(3)} outside [0.18, 0.55]`);
       }
     } catch (err) {
       failures.push(err instanceof Error ? err.message : String(err));

@@ -32,20 +32,29 @@
 - [x] 5d. Confirm percent plan, Debug report, PART 1d fallback, old projects, export, and AI Edit bar compatibility.
 
 ## V2 FIX — Studio Engine v2: fast, reliable, never junk
-- [ ] V2-1a. `services/gemini.ts`: `callGeminiStream(prompt, options)` via `:streamGenerateContent?alt=sse` + `ReadableStream`, `onChunk`, 25s idle timeout, 70s per-call cap, `AbortSignal`, keep `callGemini`.
-- [ ] V2-1b. `services/gemini.ts` & `services/engine/reliableGemini.ts`: max 2 attempts per logical call (2nd only on transient errors + next backup model if enabled, backoff only on 429/503), remove doubled tokens & split-half retries.
-- [ ] V2-1c. `services/engine/reliableGemini.ts`: global deadline (90s <=60s videos, 150s longer), shorten waits, stop calling Gemini on expiry and finish with completed sections + smart fallback for remaining beats.
-- [ ] V2-1d. `lib/engine/salvage.ts`: balanced-brace partial JSON salvage for truncated/broken responses + request only missing shots on truncation.
-- [ ] V2-1e. Per-call timeline report (`startMs`, `durationMs`, `model`, tokens, `finishReason`, `status`, `error`) + remaining time estimate in `SettingsView.tsx` & `NewProjectView.tsx`.
-- [ ] V2-2a. `lib/engine/slots.ts`: compact flat slot contract per kind + `slotsToTree(kind, slots, look, lang)` (`ui-demo` and optional `custom` may carry tree/blocks).
-- [ ] V2-2b. `lib/engine/iconPicker.ts`: 40+ EN/BN concept keyword mapping to 24 built-in icons + hero visual first, never text-only shot.
-- [ ] V2-2c. Remove giant unrolled schema; use `application/json` with flat/no schema, `thinking: 'off'`, `maxOutputTokens = clamp(shots * 150 + 600, 1000, 6000)`.
-- [ ] V2-2d. `services/engine/blueprint.ts`: rewrite ~40% shorter blueprint prompt with flat slot shapes + 3 short examples (`ui-demo`, `stat`, `compare`).
-- [ ] V2-3a. Plan + parallel sections: <=8 shots in 1 call; >8 shots in 1 small Plan call + sections of 6 beats (max 2 in parallel).
-- [ ] V2-3b. Failed section policy: retry only failed section once if deadline allows, else smart fallback for just those beats; never discard completed sections.
-- [ ] V2-3c. Percent plan: plan 0-15, sections 15-85, compile/editor/quality 85-97, finish 100, informative messages.
-- [ ] V2-3d. `lib/engine/analysis.ts`: <12-word Auto idea defaults to 30s; explicit 2m expands cleanly via Gemini without stretching thin fallback.
-- [ ] V2-4a/b. `lib/engine/fallback.ts`: remove word-chopping/repeats; smart sentence/clause fallback with large typography (>=7% title, >=4.5% body), varied kinds, short (3-6 shots, <=20s) for <3 sentences.
-- [ ] V2-4c. Honest failure in `services/engine/index.ts` & `NewProjectView.tsx`: total failure shows real reason + "Try again" + "Make a basic version"; partial fallback shows warning toast.
-- [ ] V2-5a/b/c. Visual richness gate (`<=30%` text-only before/after tracking), typography floors (`>=6.5%` headline, `>=4%` body), and consistent gentle motion language.
-- [ ] V2-6a/b/c. Extended self-test (salvage, all kinds x 4 aspects, mock transport timeouts/429/truncation/deadline, smart fallback, percent liveness), live-path audit, compile + lint + `tsc --noEmit`.
+- [x] V2-1a. `services/gemini.ts`: `callGeminiStream(prompt, options)` via `:streamGenerateContent?alt=sse` + `ReadableStream`, `onChunk`, 25s idle timeout, 70s per-call cap, `AbortSignal`, keep `callGemini`.
+- [x] V2-1b. `services/gemini.ts` & `services/engine/reliableGemini.ts`: max 2 attempts per logical call (2nd only on transient errors + next backup model if enabled, backoff only on 429/503), remove doubled tokens & split-half retries.
+- [x] V2-1c. `services/engine/reliableGemini.ts`: global deadline (90s <=60s videos, 150s longer), shorten waits, stop calling Gemini on expiry and finish with completed sections + smart fallback for remaining beats.
+- [x] V2-1d. `lib/engine/salvage.ts`: balanced-brace partial JSON salvage for truncated/broken responses + request only missing shots on truncation.
+- [x] V2-1e. Per-call timeline report (`startMs`, `durationMs`, `model`, tokens, `finishReason`, `status`, `error`) + remaining time estimate in `SettingsView.tsx` & `NewProjectView.tsx`.
+- [x] V2-2a. `lib/engine/slots.ts`: compact flat slot contract per kind + `slotsToTree(kind, slots, look, lang)` (`ui-demo` and optional `custom` may carry tree/blocks).
+- [x] V2-2b. `lib/engine/iconPicker.ts`: 40+ EN/BN concept keyword mapping to 24 built-in icons + hero visual first, never text-only shot.
+- [x] V2-2c. Remove giant unrolled schema; use `application/json` with flat/no schema, `thinking: 'off'`, `maxOutputTokens = clamp(shots * 150 + 600, 1000, 6000)`.
+- [x] V2-2d. `services/engine/blueprint.ts`: rewrite ~40% shorter blueprint prompt with flat slot shapes + 3 short examples (`ui-demo`, `stat`, `compare`).
+- [x] V2-3a. Plan + parallel sections: <=8 shots in 1 call; >8 shots in 1 small Plan call + sections of 6 beats (max 2 in parallel).
+- [x] V2-3b. Failed section policy: retry only failed section once if deadline allows, else smart fallback for just those beats; never discard completed sections.
+- [x] V2-3c. Percent plan: plan 0-15, sections 15-85, compile/editor/quality 85-97, finish 100, informative messages.
+- [x] V2-3d. `lib/engine/analysis.ts`: <12-word Auto idea defaults to 30s; explicit 2m expands cleanly via Gemini without stretching thin fallback.
+- [x] V2-4a/b. `lib/engine/fallback.ts`: remove word-chopping/repeats; smart sentence/clause fallback with large typography (>=7% title, >=4.5% body), varied kinds, short (3-6 shots, <=20s) for <3 sentences.
+- [x] V2-4c. Honest failure in `services/engine/index.ts` & `NewProjectView.tsx`: total failure shows real reason + "Try again" + "Make a basic version"; partial fallback shows warning toast.
+- [x] V2-5a/b/c. Visual richness gate (`<=30%` text-only before/after tracking), typography floors (`>=6.5%` headline, `>=4%` body), and consistent gentle motion language.
+- [x] V2-6a/b/c. Extended self-test (all suites passing after CRAFT typography & Test C deadline fix), compile + lint + `tsc --noEmit`.
+
+## CRAFT 1 — Professional Video Craft Upgrade
+- [x] CRAFT-1. Design tokens (`lib/engine/tokens.ts`), `px(token)` & `sizeFor(role, ctx)`, update `types.ts`, replace all hard-coded `fontSize`/`size`/`radius`/`strokeWidth` literals in `components/*`, `slots.ts`, `fallback.ts`, `layout.ts`, `sceneKinds.ts`, raise `quality.ts` floors to token floors (`>= 0.07 S` headline, `>= 0.04 S` body, `>= 0.032 S` caption, `>= 0.028 S` UI mock in `>= 70%` width frame).
+- [x] CRAFT-2. Hero & density: `heroBox()` in `layout.ts` (portrait upper hero / lower text filling ~12%-88% height, landscape alternating left/right split), dominant hero sizing (`icon >= 0.28 S`, `number` display `0.115 S`, chart/UI `>= 60%/70%` width, art `>= 50%` width), rich deterministic backgrounds (2-3 drifting blobs, `paper`/dot grain skipped in `lowEndMode`, vignette, edge accent motif), and Ink Coverage metric (`0.18-0.55` target; auto-upgrade `< 0.16`).
+- [x] CRAFT-3. Motion language: role-based entrance presets (`wordByWord`/`highlightSweep` headline, `popIn` `backOut` hero, `countUp` number, `slideRight` `0.12s` stagger lists, `drawOn`/`growBar` charts, cursor + `ripple` UI, `drawOn` connectors), first visible change `<= 0.3s`, emphasis beat, camera `1.00->1.08` alternating drift with `0.8s` calm hold, `>= 3` distinct motion types/shot, non-repeating transitions (`push->slide->zoom->wipe->fade`).
+- [x] CRAFT-4. Quality checker V2 (`lib/engine/quality.ts`): token font floors via `onTextBox`, ink coverage `0.16-0.60`, hero presence & size, `>= 3` motion types, 0 text-only shots, ordered auto-fix ladder + before/after tracking.
+- [x] CRAFT-5. Settings cleanup (`components/settings/SettingsView.tsx`): consolidate ALL developer tools (`Last generation report`, `Engine self-test`, `Open sample video`, `Test export (3 seconds)`, `Visual metrics`, debug sync) inside ONE collapsed-by-default `"Developer"` section; zero dev tools visible outside it.
+- [x] CRAFT-6. Metrics & self-check (`lib/engine/benchmark.ts`, `sampleBlueprint.ts`, `selfTest.ts`): Visual metrics table (BEFORE vs AFTER per-shot & averages in Settings > Developer), upgraded `sampleBlueprint.ts`, extended `selfTest.ts` across all 4 aspects passing 100%, final compile + lint + `tsc --noEmit`.
+

@@ -1,4 +1,5 @@
 import { SceneLayer } from '@/lib/sceneSchema';
+import { px, REFERENCE_S, sizeFor, TOKENS } from '../tokens';
 import { Box, ComponentCompileContext, ComponentOutput } from '../types';
 import {
   aspectY,
@@ -25,15 +26,21 @@ export function compileTextOrDataComponent(
 ): ComponentOutput | null {
   const { cx, cy } = boxCenter(box);
   const start = ctx.delay;
-  const isPortrait = ctx.width < ctx.height;
+  const heroScale = ctx.heroScale ?? 1;
 
   switch (name) {
     case 'title': {
       trackComponent(ctx, 'title');
       const text = String(p.text || p.title || 'Key Idea');
       const sizeKey = String(p.size || 'lg').toLowerCase();
-      const basePx = sizeKey === 'xl' ? 68 : sizeKey === 'md' ? 52 : sizeKey === 'sm' ? 48 : 58;
-      const fontSize = Math.max(48, isPortrait ? Math.round(basePx * 0.94) : basePx);
+      const role =
+        sizeKey === 'xl'
+          ? 'headline-xl'
+          : sizeKey === 'md' || sizeKey === 'sm'
+            ? 'headline-md'
+            : 'headline-lg';
+      const fontSize = sizeFor(role, ctx, box);
+      const hasAccentRun = text.includes('**');
       const layer = makeTextLayer(ctx, {
         idPrefix: 'title',
         text,
@@ -43,7 +50,17 @@ export function compileTextOrDataComponent(
         color: ctx.look.text,
         align: textAlignFromProp(p, 'center'),
         start,
-        preset: text.includes('**') ? 'highlightSweep' : 'slideUp',
+        preset: hasAccentRun ? 'highlightSweep' : 'wordByWord',
+        extraAnimations: hasAccentRun
+          ? [
+              {
+                preset: 'pulse',
+                start: clamp(start + 0.55, 0.25, Math.max(0.3, ctx.duration - 0.9)),
+                duration: 0.45,
+                easing: 'easeInOut',
+              },
+            ]
+          : undefined,
       });
       return { layers: [layer], minDuration: 2.2, readingWords: estimateWords(text) };
     }
@@ -55,12 +72,12 @@ export function compileTextOrDataComponent(
         idPrefix: 'text',
         text,
         box,
-        fontSize: isPortrait ? 34 : 36,
+        fontSize: sizeFor('body', ctx, box),
         fontWeight: '600',
         color: ctx.look.text,
         align: textAlignFromProp(p, 'center'),
         start,
-        preset: 'fadeIn',
+        preset: 'slideUp',
       });
       return { layers: [layer], minDuration: 2.2, readingWords: estimateWords(text) };
     }
@@ -72,8 +89,8 @@ export function compileTextOrDataComponent(
         idPrefix: 'cap',
         text,
         box,
-        fontSize: 26,
-        fontWeight: '500',
+        fontSize: sizeFor('caption', ctx, box),
+        fontWeight: '600',
         color: ctx.look.muted,
         align: textAlignFromProp(p, 'center'),
         start,
@@ -85,8 +102,8 @@ export function compileTextOrDataComponent(
     case 'badge': {
       trackComponent(ctx, 'badge');
       const text = String(p.text || p.label || 'HIGHLIGHT').slice(0, 32);
-      const pillW = clamp(Math.max(0.24, Math.min(box.w, text.length * 0.022 + 0.14)), 0.22, box.w);
-      const pillH = clamp(Math.min(box.h, 0.068), 0.045, 0.09);
+      const pillW = clamp(Math.max(0.3, Math.min(box.w, text.length * 0.026 + 0.16)), 0.28, box.w);
+      const pillH = clamp(Math.min(box.h, 0.075), 0.052, 0.095);
       const shapeLayer: SceneLayer = {
         id: nextId(ctx, 'badge_bg'),
         type: 'shape',
@@ -95,20 +112,28 @@ export function compileTextOrDataComponent(
         y: cy,
         w: pillW,
         h: pillH,
-        radius: 26,
+        radius: sizeFor('radius-pill', ctx),
         fill: ctx.look.surface,
         stroke: ctx.look.accent,
-        strokeWidth: 2,
+        strokeWidth: sizeFor('stroke-thin', ctx),
         anchor: 'center',
         start,
         end: ctx.duration,
-        animations: [{ preset: 'popIn', start, duration: 0.35, easing: 'backOut' }],
+        animations: [
+          { preset: 'popIn', start, duration: 0.35, easing: 'backOut' },
+          {
+            preset: 'pulse',
+            start: clamp(start + 0.5, 0.3, Math.max(0.35, ctx.duration - 0.9)),
+            duration: 0.45,
+            easing: 'easeInOut',
+          },
+        ],
       };
       const labelLayer = makeTextLayer(ctx, {
         idPrefix: 'badge_txt',
         text,
-        box: { x: cx - pillW * 0.44, y: cy - pillH * 0.4, w: pillW * 0.88, h: pillH * 0.8 },
-        fontSize: 24,
+        box: { x: cx - pillW * 0.44, y: cy - pillH * 0.42, w: pillW * 0.88, h: pillH * 0.84 },
+        fontSize: sizeFor('badge', ctx),
         fontWeight: '700',
         color: ctx.look.accent,
         align: 'center',
@@ -127,34 +152,34 @@ export function compileTextOrDataComponent(
         id: nextId(ctx, 'quote_bar'),
         type: 'shape',
         shape: 'roundRect',
-        x: box.x + 0.02,
+        x: box.x + 0.022,
         y: cy,
-        w: 0.012,
-        h: Math.min(box.h * 0.78, 0.26),
-        radius: 6,
+        w: 0.014,
+        h: Math.min(box.h * 0.82, 0.32),
+        radius: sizeFor('radius-xs', ctx),
         fill: ctx.look.accent,
         anchor: 'center',
         start,
         end: ctx.duration,
-        animations: [{ preset: 'growBar', start, duration: 0.45, easing: 'easeOut' }],
+        animations: [{ preset: 'growBar', start, duration: 0.48, easing: 'easeOut' }],
       };
       const textBox: Box = {
-        x: box.x + 0.05,
+        x: box.x + 0.055,
         y: box.y,
-        w: Math.max(0.3, box.w - 0.06),
+        w: Math.max(0.32, box.w - 0.065),
         h: author ? box.h * 0.72 : box.h,
       };
       const quoteLayer = makeTextLayer(ctx, {
         idPrefix: 'quote_txt',
         text: `"${text.replace(/^["']|["']$/g, '')}"`,
         box: textBox,
-        fontSize: isPortrait ? 40 : 44,
+        fontSize: sizeFor('title', ctx),
         fontWeight: '700',
         color: ctx.look.text,
         align: 'left',
         italic: true,
-        start: start + 0.06,
-        preset: 'slideUp',
+        start: start + 0.05,
+        preset: 'highlightSweep',
       });
       const layers: SceneLayer[] = [barLayer, quoteLayer];
       if (author) {
@@ -163,12 +188,12 @@ export function compileTextOrDataComponent(
             idPrefix: 'quote_auth',
             text: `— ${author}`,
             box: { x: textBox.x, y: box.y + box.h * 0.74, w: textBox.w, h: box.h * 0.24 },
-            fontSize: 25,
+            fontSize: sizeFor('caption', ctx),
             fontWeight: '600',
             color: ctx.look.accent,
             align: 'left',
-            start: start + 0.22,
-            preset: 'fadeIn',
+            start: start + 0.2,
+            preset: 'slideRight',
           })
         );
       }
@@ -189,8 +214,9 @@ export function compileTextOrDataComponent(
       const label = typeof p.label === 'string' ? p.label : '';
       const decimals = Number.isInteger(p.decimals) ? clamp(Number(p.decimals), 0, 2) : toVal % 1 !== 0 ? 1 : 0;
       const numBox: Box = label
-        ? { x: box.x, y: box.y, w: box.w, h: box.h * 0.64 }
+        ? { x: box.x, y: box.y, w: box.w, h: box.h * 0.6 }
         : box;
+      const numFont = Math.round(sizeFor('display', ctx) * clamp(heroScale, 1, 1.25));
       const numLayer: SceneLayer = {
         id: nextId(ctx, 'stat_num'),
         type: 'text',
@@ -202,17 +228,25 @@ export function compileTextOrDataComponent(
           digits: ctx.language === 'bn' ? 'bn' : 'en',
           decimals,
         },
-        fontSize: Math.max(40, Math.round((isPortrait ? 86 : 96) * ctx.fontScale)),
+        fontSize: numFont,
         fontWeight: '800',
         color: ctx.look.accent,
         align: 'center',
-        maxWidth: clamp(numBox.w, 0.2, 0.9),
+        maxWidth: clamp(numBox.w, 0.25, 0.92),
         x: cx,
         y: numBox.y + numBox.h / 2,
         anchor: 'center',
         start,
         end: ctx.duration,
-        animations: [{ preset: 'countUp', start, duration: 1.1, easing: 'easeOut' }],
+        animations: [
+          { preset: 'countUp', start, duration: 1.05, easing: 'easeOut' },
+          {
+            preset: 'pulse',
+            start: clamp(start + 1.05, 0.4, Math.max(0.45, ctx.duration - 0.85)),
+            duration: 0.45,
+            easing: 'easeInOut',
+          },
+        ],
       };
       const layers: SceneLayer[] = [numLayer];
       if (label) {
@@ -220,13 +254,13 @@ export function compileTextOrDataComponent(
           makeTextLayer(ctx, {
             idPrefix: 'stat_lbl',
             text: label,
-            box: { x: box.x, y: box.y + box.h * 0.66, w: box.w, h: box.h * 0.34 },
-            fontSize: 30,
-            fontWeight: '600',
+            box: { x: box.x, y: box.y + box.h * 0.62, w: box.w, h: box.h * 0.36 },
+            fontSize: sizeFor('body', ctx),
+            fontWeight: '700',
             color: ctx.look.text,
             align: 'center',
-            start: start + 0.2,
-            preset: 'fadeIn',
+            start: start + 0.16,
+            preset: 'slideUp',
           })
         );
       }
@@ -254,48 +288,89 @@ export function compileTextOrDataComponent(
       const layers: SceneLayer[] = [];
       let totalWords = 0;
 
-      if (typeof p.title === 'string' && p.title.trim()) {
+      const hasTitle = typeof p.title === 'string' && p.title.trim().length > 0;
+      const cardH = clamp(
+        items.length * 0.135 + (hasTitle ? 0.16 : 0.08),
+        0.34,
+        Math.min(box.h, ctx.width > ctx.height ? 0.62 : 0.56)
+      );
+      const cardW = clamp(box.w * 0.96, Math.min(box.w, TOKENS.hero.chartMinW), box.w);
+      const cardBox: Box = {
+        x: cx - cardW / 2,
+        y: cy - cardH / 2,
+        w: cardW,
+        h: cardH,
+      };
+
+      layers.push({
+        id: nextId(ctx, 'bchart_bg'),
+        type: 'shape',
+        shape: 'roundRect',
+        x: cardBox.x + cardBox.w / 2,
+        y: cardBox.y + cardBox.h / 2,
+        w: cardBox.w,
+        h: cardBox.h,
+        radius: sizeFor('radius', ctx),
+        fill: ctx.look.surface,
+        stroke: ctx.look.line,
+        strokeWidth: sizeFor('stroke-thin', ctx),
+        anchor: 'center',
+        start,
+        end: ctx.duration,
+        animations: [{ preset: 'popIn', start, duration: 0.35, easing: 'backOut' }],
+      });
+
+      const padX = 0.032;
+      const padY = 0.032;
+      const innerX = cardBox.x + padX;
+      const innerW = Math.max(0.24, cardBox.w - padX * 2);
+
+      if (hasTitle) {
         totalWords += estimateWords(p.title);
         layers.push(
           makeTextLayer(ctx, {
             idPrefix: 'bchart_t',
-            text: p.title,
-            box: { x: box.x, y: box.y, w: box.w, h: box.h * 0.16 },
-            fontSize: 32,
-            fontWeight: '700',
+            text: String(p.title),
+            box: { x: innerX, y: cardBox.y + padY, w: innerW, h: Math.max(0.08, cardBox.h * 0.2) },
+            fontSize: sizeFor('title', ctx),
+            fontWeight: '800',
             color: ctx.look.text,
             align: 'left',
             start,
+            preset: 'wordByWord',
+            bgForContrast: ctx.look.surface,
           })
         );
       }
 
-      const chartTop = typeof p.title === 'string' && p.title.trim() ? box.y + box.h * 0.2 : box.y;
-      const chartH = box.y + box.h - chartTop;
+      const chartTop = hasTitle ? cardBox.y + padY + Math.max(0.095, cardBox.h * 0.24) : cardBox.y + padY;
+      const chartH = Math.max(0.14, cardBox.y + cardBox.h - padY - chartTop);
       const rowH = chartH / items.length;
 
       items.forEach((item, idx) => {
         totalWords += estimateWords(item.label) + 1;
         const rowY = chartTop + idx * rowH;
-        const barDelay = start + 0.12 + idx * 0.14;
-        const labelW = clamp(box.w * 0.28, 0.18, 0.32);
-        const valW = 0.14;
-        const trackX = box.x + labelW + 0.02;
-        const trackW = Math.max(0.14, box.w - labelW - valW - 0.065);
-        const fillW = Math.max(0.04, trackW * (item.value / maxVal));
-        const barColor = idx === items.length - 1 ? ctx.look.accent : ctx.look.accent2;
+        const barDelay = start + 0.1 + idx * 0.12;
+        const labelW = clamp(innerW * 0.25, 0.15, 0.23);
+        const valW = 0.1;
+        const trackX = innerX + labelW + 0.015;
+        const trackW = Math.max(0.18, innerW - labelW - valW - 0.035);
+        const fillW = Math.max(0.05, trackW * (item.value / maxVal));
+        const isLast = idx === items.length - 1;
+        const barColor = isLast ? ctx.look.accent : ctx.look.accent2;
 
         layers.push(
           makeTextLayer(ctx, {
             idPrefix: 'bchart_l',
             text: item.label,
-            box: { x: box.x, y: rowY, w: labelW, h: rowH },
-            fontSize: 24,
+            box: { x: innerX, y: rowY, w: labelW, h: rowH },
+            fontSize: sizeFor('caption', ctx),
             fontWeight: '600',
             color: ctx.look.text,
             align: 'left',
             start: barDelay,
-            preset: 'fadeIn',
+            preset: 'slideRight',
+            bgForContrast: ctx.look.surface,
           })
         );
         layers.push({
@@ -305,9 +380,9 @@ export function compileTextOrDataComponent(
           x: trackX + trackW / 2,
           y: rowY + rowH / 2,
           w: trackW,
-          h: Math.min(rowH * 0.42, 0.042),
-          radius: 12,
-          fill: ctx.look.surface,
+          h: Math.min(rowH * 0.5, 0.052),
+          radius: sizeFor('radius-xs', ctx),
+          fill: ctx.look.surfaceAlt,
           anchor: 'center',
           start: barDelay,
           end: ctx.duration,
@@ -317,31 +392,42 @@ export function compileTextOrDataComponent(
           id: nextId(ctx, 'bchart_bar'),
           type: 'shape',
           shape: 'roundRect',
-          x: trackX,
+          x: trackX + fillW / 2,
           y: rowY + rowH / 2,
           w: fillW,
-          h: Math.min(rowH * 0.42, 0.042),
-          radius: 12,
+          h: Math.min(rowH * 0.5, 0.052),
+          radius: sizeFor('radius-xs', ctx),
           fill: barColor,
           anchor: 'center',
-          start: barDelay + 0.05,
+          start: barDelay + 0.04,
           end: ctx.duration,
-          animations: [{ preset: 'growBar', start: barDelay + 0.05, duration: 0.65, easing: 'easeOut' }],
+          animations: [
+            { preset: 'growBar', start: barDelay + 0.04, duration: 0.65, easing: 'easeOut' },
+            ...(isLast
+              ? [
+                  {
+                    preset: 'pulse' as const,
+                    start: clamp(barDelay + 0.72, 0.4, Math.max(0.45, ctx.duration - 0.85)),
+                    duration: 0.42,
+                    easing: 'easeInOut' as const,
+                  },
+                ]
+              : []),
+          ],
         });
-        // Correct anchor to left-aligned origin for growBar
-        layers[layers.length - 1].x = trackX + fillW / 2;
 
         layers.push(
           makeTextLayer(ctx, {
             idPrefix: 'bchart_v',
             text: `${item.value}${item.suffix}`,
-            box: { x: trackX + trackW + 0.012, y: rowY, w: valW, h: rowH },
-            fontSize: 24,
+            box: { x: trackX + trackW + 0.01, y: rowY, w: valW, h: rowH },
+            fontSize: sizeFor('caption', ctx),
             fontWeight: '800',
             color: barColor,
             align: 'right',
-            start: barDelay + 0.15,
-            preset: 'fadeIn',
+            start: barDelay + 0.14,
+            preset: 'popIn',
+            bgForContrast: ctx.look.surface,
           })
         );
       });
@@ -359,27 +445,35 @@ export function compileTextOrDataComponent(
       const layers: SceneLayer[] = [];
       let words = 0;
 
-      if (typeof p.title === 'string' && p.title.trim()) {
+      const hasTitle = typeof p.title === 'string' && p.title.trim().length > 0;
+      const innerX = box.x + 0.015;
+      const innerW = Math.max(0.24, box.w - 0.03);
+      if (hasTitle) {
         words += estimateWords(p.title);
         layers.push(
           makeTextLayer(ctx, {
             idPrefix: 'lchart_t',
-            text: p.title,
-            box: { x: box.x + 0.01, y: box.y, w: Math.max(0.2, box.w - 0.02), h: box.h * 0.18 },
-            fontSize: 30,
-            fontWeight: '700',
+            text: String(p.title),
+            box: { x: innerX, y: box.y, w: innerW, h: Math.max(0.08, box.h * 0.22) },
+            fontSize: sizeFor('title', ctx),
+            fontWeight: '800',
             color: ctx.look.text,
             align: 'left',
             start,
+            preset: 'wordByWord',
           })
         );
       }
 
+      const rawH = hasTitle ? box.h * 0.74 : box.h;
+      const cardH = clamp(rawH, 0.18, ctx.width > ctx.height ? 0.38 : 0.42);
+      const cardY = hasTitle ? box.y + Math.max(0.09, box.h * 0.24) : cy - cardH / 2;
+      const cardW = clamp(innerW * 0.92, Math.min(innerW, TOKENS.hero.chartMinW), innerW);
       const cardBox: Box = {
-        x: box.x,
-        y: typeof p.title === 'string' && p.title.trim() ? box.y + box.h * 0.2 : box.y,
-        w: box.w,
-        h: typeof p.title === 'string' && p.title.trim() ? box.h * 0.76 : box.h,
+        x: cx - cardW / 2,
+        y: cardY,
+        w: cardW,
+        h: Math.min(cardH, box.y + box.h - cardY),
       };
       layers.push({
         id: nextId(ctx, 'lchart_bg'),
@@ -389,25 +483,27 @@ export function compileTextOrDataComponent(
         y: cardBox.y + cardBox.h / 2,
         w: cardBox.w,
         h: cardBox.h,
-        radius: 22,
+        radius: sizeFor('radius-sm', ctx),
         fill: ctx.look.surface,
         stroke: ctx.look.line,
-        strokeWidth: 2,
+        strokeWidth: sizeFor('stroke-thin', ctx),
         anchor: 'center',
         start,
         end: ctx.duration,
-        animations: [{ preset: 'fadeIn', start, duration: 0.3, easing: 'easeOut' }],
+        animations: [{ preset: 'popIn', start, duration: 0.35, easing: 'backOut' }],
       });
 
       const dCoords = pts.map((v, i) => {
-        const px = 10 + (i / (pts.length - 1)) * 80;
+        const pxCoord = 10 + (i / (pts.length - 1)) * 80;
         const norm = (v - minV) / (maxV - minV);
-        const py = 82 - norm * 62;
-        return `${i === 0 ? 'M' : 'L'} ${px.toFixed(1)} ${py.toFixed(1)}`;
+        const pyCoord = 82 - norm * 60;
+        return `${i === 0 ? 'M' : 'L'} ${pxCoord.toFixed(1)} ${pyCoord.toFixed(1)}`;
       });
-      const shortSide = Math.min(ctx.width, ctx.height);
-      const scaleFactor = shortSide / 1080;
-      const pathSize = (Math.min(cardBox.w * ctx.width, cardBox.h * ctx.height) * 0.84) / scaleFactor;
+      const scaleFactor = ctx.S / REFERENCE_S;
+      const pathSize = Math.max(
+        px(TOKENS.hero.artMinW),
+        (Math.min(cardBox.w * ctx.width, cardBox.h * ctx.height) * 0.86) / Math.max(0.15, scaleFactor)
+      );
 
       layers.push({
         id: nextId(ctx, 'lchart_curve'),
@@ -416,14 +512,14 @@ export function compileTextOrDataComponent(
         viewBox: '0 0 100 100',
         size: pathSize,
         stroke: ctx.look.accent,
-        strokeWidth: 5,
+        strokeWidth: sizeFor('stroke-thick', ctx),
         lineCap: 'round',
         x: cardBox.x + cardBox.w / 2,
         y: cardBox.y + cardBox.h / 2,
         anchor: 'center',
-        start: start + 0.15,
+        start: start + 0.12,
         end: ctx.duration,
-        animations: [{ preset: 'drawOn', start: start + 0.15, duration: 1.2, easing: 'easeInOut' }],
+        animations: [{ preset: 'drawOn', start: start + 0.12, duration: 1.15, easing: 'easeInOut' }],
       });
 
       const endLabel = typeof p.endLabel === 'string' ? p.endLabel : `${pts[pts.length - 1]}`;
@@ -432,14 +528,22 @@ export function compileTextOrDataComponent(
         makeTextLayer(ctx, {
           idPrefix: 'lchart_end',
           text: endLabel,
-          box: { x: cardBox.x + cardBox.w * 0.56, y: cardBox.y + cardBox.h * 0.1, w: cardBox.w * 0.36, h: 0.08 },
-          fontSize: 28,
+          box: { x: cardBox.x + cardBox.w * 0.5, y: cardBox.y + cardBox.h * 0.08, w: cardBox.w * 0.42, h: 0.1 },
+          fontSize: sizeFor('body-compact', ctx),
           fontWeight: '800',
           color: ctx.look.accent,
           align: 'right',
-          start: start + 0.8,
+          start: start + 0.72,
           preset: 'popIn',
           bgForContrast: ctx.look.surface,
+          extraAnimations: [
+            {
+              preset: 'pulse',
+              start: clamp(start + 1.1, 0.4, Math.max(0.45, ctx.duration - 0.85)),
+              duration: 0.45,
+              easing: 'easeInOut',
+            },
+          ],
         })
       );
       return { layers, minDuration: 3.1, readingWords: words };
@@ -450,11 +554,9 @@ export function compileTextOrDataComponent(
       const pct = clamp(Number(p.percent ?? p.value ?? 75) || 75, 1, 100);
       const label = String(p.label || `${pct}%`);
       const ringSizePx = Math.min(box.w * ctx.width, box.h * ctx.height * 0.72);
-      const shortSide = Math.min(ctx.width, ctx.height);
-      const scaleFactor = shortSide / 1080;
-      const pathSize = Math.max(80, ringSizePx / scaleFactor);
+      const scaleFactor = ctx.S / REFERENCE_S;
+      const pathSize = Math.max(px(TOKENS.hero.iconMin), ringSizePx / Math.max(0.15, scaleFactor));
 
-      // Arc from -90 deg clockwise by pct%
       const angle = (pct / 100) * Math.PI * 2;
       const r = 38;
       const cxSvg = 50;
@@ -467,6 +569,7 @@ export function compileTextOrDataComponent(
           ? `M 50 12 A 38 38 0 1 1 49.9 12`
           : `M 50 12 A 38 38 0 ${largeArc} 1 ${endX.toFixed(2)} ${endY.toFixed(2)}`;
 
+      const ringStroke = Math.round(sizeFor('stroke-thick', ctx) * 1.4);
       const layers: SceneLayer[] = [
         {
           id: nextId(ctx, 'donut_track'),
@@ -475,7 +578,7 @@ export function compileTextOrDataComponent(
           viewBox: '0 0 100 100',
           size: pathSize,
           stroke: ctx.look.surface,
-          strokeWidth: 10,
+          strokeWidth: ringStroke,
           lineCap: 'round',
           x: cx,
           y: box.y + box.h * 0.42,
@@ -491,36 +594,36 @@ export function compileTextOrDataComponent(
           viewBox: '0 0 100 100',
           size: pathSize,
           stroke: ctx.look.accent,
-          strokeWidth: 10,
+          strokeWidth: ringStroke,
           lineCap: 'round',
           x: cx,
           y: box.y + box.h * 0.42,
           anchor: 'center',
-          start: start + 0.1,
+          start: start + 0.08,
           end: ctx.duration,
-          animations: [{ preset: 'drawOn', start: start + 0.1, duration: 1.0, easing: 'easeOut' }],
+          animations: [{ preset: 'drawOn', start: start + 0.08, duration: 1.0, easing: 'easeOut' }],
         },
         makeTextLayer(ctx, {
           idPrefix: 'donut_pct',
           text: `${Math.round(pct)}%`,
-          box: { x: cx - 0.16, y: box.y + box.h * 0.32, w: 0.32, h: 0.2 },
-          fontSize: 42,
+          box: { x: cx - 0.18, y: box.y + box.h * 0.3, w: 0.36, h: 0.24 },
+          fontSize: sizeFor('title', ctx),
           fontWeight: '800',
           color: ctx.look.text,
           align: 'center',
-          start: start + 0.25,
+          start: start + 0.2,
           preset: 'popIn',
         }),
         makeTextLayer(ctx, {
           idPrefix: 'donut_lbl',
           text: label,
-          box: { x: box.x, y: box.y + box.h * 0.78, w: box.w, h: box.h * 0.2 },
-          fontSize: 28,
+          box: { x: box.x, y: box.y + box.h * 0.76, w: box.w, h: box.h * 0.22 },
+          fontSize: sizeFor('body-compact', ctx),
           fontWeight: '600',
           color: ctx.look.muted,
           align: 'center',
-          start: start + 0.3,
-          preset: 'fadeIn',
+          start: start + 0.26,
+          preset: 'slideUp',
         }),
       ];
       return { layers, minDuration: 2.8, readingWords: 1 + estimateWords(label) };
@@ -530,31 +633,33 @@ export function compileTextOrDataComponent(
       trackComponent(ctx, 'progress');
       const pct = clamp(Number(p.percent ?? p.value ?? 70) || 70, 5, 100);
       const label = String(p.label || 'Progress');
-      const trackW = Math.max(0.24, box.w);
-      const fillW = Math.max(0.04, trackW * (pct / 100));
-      const barY = box.y + box.h * 0.62;
-      const barH = Math.min(0.046, box.h * 0.34);
+      const trackW = Math.max(0.3, box.w);
+      const fillW = Math.max(0.05, trackW * (pct / 100));
+      const barY = box.y + box.h * 0.66;
+      const barH = Math.min(0.052, box.h * 0.36);
 
       const layers: SceneLayer[] = [
         makeTextLayer(ctx, {
           idPrefix: 'prog_lbl',
           text: label,
-          box: { x: box.x, y: box.y, w: box.w * 0.75, h: box.h * 0.45 },
-          fontSize: 28,
-          fontWeight: '600',
+          box: { x: box.x, y: box.y, w: box.w * 0.72, h: box.h * 0.45 },
+          fontSize: sizeFor('body-compact', ctx),
+          fontWeight: '700',
           color: ctx.look.text,
           align: 'left',
           start,
+          preset: 'slideRight',
         }),
         makeTextLayer(ctx, {
           idPrefix: 'prog_pct',
           text: `${Math.round(pct)}%`,
-          box: { x: box.x + box.w * 0.75, y: box.y, w: box.w * 0.25, h: box.h * 0.45 },
-          fontSize: 28,
+          box: { x: box.x + box.w * 0.72, y: box.y, w: box.w * 0.28, h: box.h * 0.45 },
+          fontSize: sizeFor('body-compact', ctx),
           fontWeight: '800',
           color: ctx.look.accent,
           align: 'right',
-          start: start + 0.1,
+          start: start + 0.08,
+          preset: 'popIn',
         }),
         {
           id: nextId(ctx, 'prog_track'),
@@ -564,7 +669,7 @@ export function compileTextOrDataComponent(
           y: barY,
           w: trackW,
           h: barH,
-          radius: 14,
+          radius: sizeFor('radius-xs', ctx),
           fill: ctx.look.surface,
           anchor: 'center',
           start,
@@ -579,12 +684,12 @@ export function compileTextOrDataComponent(
           y: barY,
           w: fillW,
           h: barH,
-          radius: 14,
+          radius: sizeFor('radius-xs', ctx),
           fill: ctx.look.accent,
           anchor: 'center',
-          start: start + 0.1,
+          start: start + 0.08,
           end: ctx.duration,
-          animations: [{ preset: 'growBar', start: start + 0.1, duration: 0.8, easing: 'easeOut' }],
+          animations: [{ preset: 'growBar', start: start + 0.08, duration: 0.85, easing: 'easeOut' }],
         },
       ];
       return { layers, minDuration: 2.4, readingWords: 1 + estimateWords(label) };
@@ -617,12 +722,12 @@ export function compileTextOrDataComponent(
           y: y + rowH / 2,
           w: box.w,
           h: rowH * 0.88,
-          radius: 10,
+          radius: sizeFor('radius-xs', ctx),
           fill,
           anchor: 'center',
           start: start + rIdx * 0.1,
           end: ctx.duration,
-          animations: [{ preset: 'fadeIn', start: start + rIdx * 0.1, duration: 0.3, easing: 'easeOut' }],
+          animations: [{ preset: 'slideRight', start: start + rIdx * 0.1, duration: 0.35, easing: 'easeOut' }],
         });
         for (let c = 0; c < cols; c++) {
           const val = String(cells[c] ?? '').slice(0, 24);
@@ -635,7 +740,7 @@ export function compileTextOrDataComponent(
               idPrefix: 'tbl_cell',
               text: val,
               box: { x: box.x + c * colW + 0.015, y, w: Math.max(0.08, colW - 0.03), h: rowH },
-              fontSize: isHeader ? 23 : 22,
+              fontSize: sizeFor('caption', ctx),
               fontWeight: isHeader ? '800' : '600',
               color,
               align: c === 0 ? 'left' : 'right',

@@ -7,12 +7,14 @@ import {
 } from '@/lib/sceneSchema';
 import { AspectRatio, VideoResolution } from '@/lib/types';
 import { InputAnalysis } from './analysis';
+import { classifyTextRole } from './components/helpers';
 import { editBlueprintShots } from './editor';
 import { pickIcon } from './iconPicker';
 import { fontForLanguageAndLook, resolveLook, EngineLook } from './looks';
 import { runQualityPass } from './quality';
 import { normalizeSceneKind } from './sceneKinds';
 import { FlatShotSlots, slotsToTree } from './slots';
+import { px, TOKENS } from './tokens';
 import { BlueprintShot, SceneKind } from './types';
 
 export interface BeatInput {
@@ -346,12 +348,23 @@ export async function buildSmartFallbackDocument(params: {
     usedComponents,
   });
 
-  // Enforce >=7% headline (>=51px at 720p) and >=4.5% body (>=33px at 720p) on smart fallback
+  // Enforce semantic token floors from Design Tokens
   const boostedScenes: SceneItem[] = edited.scenes.map((scene) => {
     const layers = scene.layers.map((l) => {
       if (l.type !== 'text') return l;
-      const isTitle = l.id.startsWith('title_') || l.id.startsWith('stat_num_');
-      const minSize = isTitle ? 54 : 33;
+      const role = classifyTextRole(l.id);
+      const minSize =
+        role === 'display'
+          ? px(TOKENS.floors.display)
+          : role === 'headline'
+            ? px(TOKENS.floors.headline)
+            : role === 'title'
+              ? px(TOKENS.floors.title)
+              : role === 'body'
+                ? px(TOKENS.floors.body)
+                : role === 'uiMock'
+                  ? px(TOKENS.floors.uiMock)
+                  : px(TOKENS.floors.caption);
       return {
         ...l,
         fontSize: Math.max(minSize, l.fontSize ?? minSize),
