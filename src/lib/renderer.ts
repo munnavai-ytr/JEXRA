@@ -57,6 +57,7 @@ interface StyledSegment {
   color?: string;
   weight?: number | string;
   bg?: string;
+  underline?: string;
   isSpace: boolean;
   wordIndex: number;
 }
@@ -949,7 +950,8 @@ function formatCounterText(
   counter: NonNullable<SceneLayer['counter']>,
   progress: number
 ): string {
-  const val = counter.from + (counter.to - counter.from) * clamp01(progress);
+  const clampedCount = Math.max(0, Math.min(1.18, progress));
+  const val = counter.from + (counter.to - counter.from) * clampedCount;
   const decimals =
     counter.decimals !== undefined
       ? counter.decimals
@@ -1132,6 +1134,7 @@ function wrapStyledRunsAtFontSize(
             color: run.color,
             weight: run.weight,
             bg: run.bg,
+            underline: run.underline,
             isSpace,
             wordIndex: isSpace ? -1 : wordCounter++,
           });
@@ -1146,6 +1149,7 @@ function wrapStyledRunsAtFontSize(
               color: run.color,
               weight: run.weight,
               bg: run.bg,
+              underline: run.underline,
               isSpace: false,
               wordIndex: wordCounter++,
             });
@@ -1163,6 +1167,7 @@ function wrapStyledRunsAtFontSize(
                   color: run.color,
                   weight: run.weight,
                   bg: run.bg,
+                  underline: run.underline,
                   isSpace: false,
                   wordIndex: wordCounter++,
                 });
@@ -1181,6 +1186,7 @@ function wrapStyledRunsAtFontSize(
                 color: run.color,
                 weight: run.weight,
                 bg: run.bg,
+                underline: run.underline,
                 isSpace: false,
                 wordIndex: wordCounter++,
               });
@@ -1201,6 +1207,7 @@ function wrapStyledRunsAtFontSize(
                 color: run.color,
                 weight: run.weight,
                 bg: run.bg,
+                underline: run.underline,
                 isSpace: false,
                 wordIndex: wordCounter++,
               });
@@ -1219,6 +1226,7 @@ function wrapStyledRunsAtFontSize(
               color: run.color,
               weight: run.weight,
               bg: run.bg,
+              underline: run.underline,
               isSpace: false,
               wordIndex: wordCounter++,
             });
@@ -1504,9 +1512,13 @@ function evaluateAnimations(
       case 'highlightSweep':
         highlightProgress = Math.min(highlightProgress, p);
         break;
-      case 'countUp':
-        countProgress = Math.min(countProgress, p);
+      case 'countUp': {
+        const rawC = clamp01(tRaw);
+        const overshootWave = rawC >= 1 ? 0 : Math.sin(rawC * Math.PI) * 0.065 * (1 - rawC);
+        const settled = rawC >= 1 ? 1 : p + overshootWave;
+        countProgress = Math.min(countProgress, settled);
         break;
+      }
       case 'drawOn':
       case 'strokeIn':
         drawProgress = Math.min(drawProgress, p);
@@ -1767,12 +1779,13 @@ function renderSingleScene(
     ctx.fillRect(0, 0, width, height);
   }
 
-  // 1b. Background blobs
+  // 1b. Background blobs with per-blob parallax speed
   if (bg.blobs && bg.blobs.length > 0 && !lowEndMode) {
     for (let bi = 0; bi < bg.blobs.length; bi++) {
       const blob = bg.blobs[bi];
-      const driftX = bg.drift ? Math.sin(localTime * 0.55 + bi * 1.9) * 0.025 : 0;
-      const driftY = bg.drift ? Math.cos(localTime * 0.45 + bi * 1.3) * 0.025 : 0;
+      const speed = blob.speed ?? 0.55 + bi * 0.35;
+      const driftX = bg.drift ? Math.sin(localTime * 0.55 * speed + bi * 1.9) * 0.03 : 0;
+      const driftY = bg.drift ? Math.cos(localTime * 0.45 * speed + bi * 1.3) * 0.03 : 0;
       const bx = (blob.x + driftX) * width;
       const by = (blob.y + driftY) * height;
       const br = Math.max(12, blob.r * shortSide);
@@ -1896,6 +1909,38 @@ function renderSingleScene(
     ctx.restore();
   }
 
+  // 1c-2. Subtle deterministic film/paper grain when requested (skipped in lowEndMode)
+  if (bg.grain && bg.pattern !== 'paper' && !lowEndMode) {
+    if (!cache.paperGrainCanvas) {
+      const tileSize = 180;
+      const surf = createOffscreenSurface(tileSize, tileSize);
+      if (surf?.ctx) {
+        const pctx = surf.ctx;
+        const rand = mulberry32(0x50415045);
+        for (let i = 0; i < 420; i++) {
+          const gx = rand() * tileSize;
+          const gy = rand() * tileSize;
+          const dark = rand() > 0.45;
+          pctx.fillStyle = dark ? 'rgba(40, 32, 20, 0.045)' : 'rgba(255, 255, 255, 0.06)';
+          pctx.fillRect(gx, gy, 1.2, 1.2);
+        }
+        cache.paperGrainCanvas = surf.canvas;
+      }
+    }
+    if (cache.paperGrainCanvas) {
+      ctx.save();
+      const tileW = cache.paperGrainCanvas.width;
+      const tileH = cache.paperGrainCanvas.height;
+      ctx.globalAlpha = brightBg ? 0.72 : 0.42;
+      for (let ty = 0; ty < height; ty += tileH) {
+        for (let tx = 0; tx < width; tx += tileW) {
+          ctx.drawImage(cache.paperGrainCanvas, tx, ty);
+        }
+      }
+      ctx.restore();
+    }
+  }
+
   // 1d. Background vignette
   if (bg.vignette) {
     const cx = width / 2;
@@ -1907,6 +1952,47 @@ function renderSingleScene(
     vig.addColorStop(1, brightBg ? 'rgba(15, 23, 42, 0.14)' : 'rgba(0, 0, 0, 0.42)');
     ctx.fillStyle = vig;
     ctx.fillRect(0, 0, width, height);
+  }
+
+  // 1e. Edge-anchored subtle geometric motif (concentric rings or corner dot grid)
+  if (bg.motif) {
+    const corner = bg.motif.corner ?? 'tr';
+    const mx = corner === 'tl' || corner === 'bl' ? width * 0.06 : width * 0.94;
+    const my = corner === 'tl' || corner === 'tr' ? height * 0.06 : height * 0.94;
+    const motifCol = bg.motif.color || palette[1] || (brightBg ? '#0F172A' : '#FFFFFF');
+    const motifAlpha = clamp01(bg.motif.opacity ?? (brightBg ? 0.14 : 0.12));
+    const pulse = bg.drift ? 1 + Math.sin(localTime * 0.7) * 0.05 : 1;
+
+    ctx.save();
+    ctx.strokeStyle = motifCol;
+    ctx.fillStyle = motifCol;
+    ctx.globalAlpha = motifAlpha;
+
+    if (bg.motif.kind === 'dots') {
+      const cols = 4;
+      const spacing = Math.max(10, Math.round(24 * scaleFactor * pulse));
+      const dotR = Math.max(1.2, 2.5 * scaleFactor);
+      const dirX = corner === 'tl' || corner === 'bl' ? 1 : -1;
+      const dirY = corner === 'tl' || corner === 'tr' ? 1 : -1;
+      for (let row = 0; row < cols; row++) {
+        for (let col = 0; col < cols; col++) {
+          ctx.beginPath();
+          ctx.arc(mx + dirX * col * spacing, my + dirY * row * spacing, dotR, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    } else {
+      ctx.lineWidth = Math.max(1.2, 2 * scaleFactor);
+      const rot = bg.drift ? localTime * 0.09 : 0;
+      for (let rIdx = 0; rIdx < 3; rIdx++) {
+        const radius = (0.085 + rIdx * 0.052) * shortSide * pulse;
+        const arcOffset = rot * (rIdx % 2 === 0 ? 1 : -1) + rIdx * 0.6;
+        ctx.beginPath();
+        ctx.arc(mx, my, radius, arcOffset, arcOffset + Math.PI * 1.45);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
   }
 
   const canFilter =
@@ -2181,7 +2267,7 @@ function renderSingleScene(
       // 1) RICH RUNS RENDERING
       if (layer.runs && layer.runs.length > 0 && !layer.counter) {
         const runsSig = layer.runs
-          .map((r) => `${r.text}|${r.color ?? ''}|${r.weight ?? ''}|${r.bg ?? ''}`)
+          .map((r) => `${r.text}|${r.color ?? ''}|${r.weight ?? ''}|${r.bg ?? ''}|${r.underline ?? ''}`)
           .join('§');
         const layoutKey = `runs:${layer.id}:${width}x${height}:${layer.fontFamily ?? ''}:${fontWeight}:${baseFontPx}:${maxWidthPx}:${lineHeightMul}:${layer.italic ? 1 : 0}:${runsSig}`;
 
@@ -2269,6 +2355,7 @@ function renderSingleScene(
           for (const seg of line.segments) {
             let wordAlpha = 1;
             let wordOffsetY = 0;
+            let wordScale = 1;
 
             if (isWordReveal && !seg.isSpace && seg.wordIndex >= 0) {
               const wordT = clamp01(revealedFloat - seg.wordIndex);
@@ -2276,41 +2363,77 @@ function renderSingleScene(
                 cursorX += seg.width;
                 continue;
               }
+              const easedW = applyEasing(wordT, 'backOut');
               wordAlpha = Math.min(1, wordT * 1.4);
-              wordOffsetY = (1 - applyEasing(wordT, 'backOut')) * 10 * scaleFactor;
+              wordOffsetY = (1 - easedW) * 10 * scaleFactor;
+              wordScale = 0.92 + 0.08 * easedW;
             }
 
-            if (seg.bg && !seg.isSpace) {
-              const padX = Math.max(4, layout.fontSize * 0.22);
-              const padY = Math.max(2, layout.fontSize * 0.09);
-              const pillW = (seg.width + padX * 2) * anim.highlightProgress;
-              const pillH = layout.fontSize * 1.16 + padY * 2;
-              if (pillW > 1) {
-                ctx.save();
-                ctx.globalAlpha = clamp01(anim.opacity * wordAlpha);
-                ctx.fillStyle = seg.bg;
-                drawRoundedRectPath(
-                  ctx,
-                  cursorX - padX,
-                  lineY + wordOffsetY - padY * 0.5,
-                  pillW,
-                  pillH,
-                  Math.max(4, layout.fontSize * 0.18)
-                );
-                ctx.fill();
-                ctx.restore();
+            const drawSegAt = (drawSegX: number, drawSegY: number) => {
+              if (seg.bg && !seg.isSpace) {
+                const padX = Math.max(4, layout.fontSize * 0.22);
+                const padY = Math.max(2, layout.fontSize * 0.09);
+                const pillW = (seg.width + padX * 2) * anim.highlightProgress;
+                const pillH = layout.fontSize * 1.16 + padY * 2;
+                if (pillW > 1) {
+                  ctx.save();
+                  ctx.globalAlpha = clamp01(anim.opacity * wordAlpha);
+                  ctx.fillStyle = seg.bg;
+                  drawRoundedRectPath(
+                    ctx,
+                    drawSegX - padX,
+                    drawSegY - padY * 0.5,
+                    pillW,
+                    pillH,
+                    Math.max(4, layout.fontSize * 0.18)
+                  );
+                  ctx.fill();
+                  ctx.restore();
+                }
               }
-            }
 
-            ctx.save();
-            ctx.globalAlpha = clamp01(anim.opacity * wordAlpha);
-            ctx.font = `${stylePrefix}${String(seg.weight ?? fontWeight)} ${layout.fontSize}px ${resolvedLayerFont}`;
-            ctx.fillStyle = seg.color || defaultColor;
-            if (!seg.bg) {
-              applyShadowAndGlow(ctx, layer, scaleFactor, lowEndMode, true);
+              if (seg.underline && !seg.isSpace) {
+                const ulH = Math.max(2, layout.fontSize * 0.1);
+                const ulW = seg.width * anim.highlightProgress;
+                if (ulW > 1) {
+                  ctx.save();
+                  ctx.globalAlpha = clamp01(anim.opacity * wordAlpha * 0.92);
+                  ctx.fillStyle = seg.underline;
+                  drawRoundedRectPath(
+                    ctx,
+                    drawSegX,
+                    drawSegY + layout.fontSize * 1.04,
+                    ulW,
+                    ulH,
+                    ulH / 2
+                  );
+                  ctx.fill();
+                  ctx.restore();
+                }
+              }
+
+              ctx.save();
+              ctx.globalAlpha = clamp01(anim.opacity * wordAlpha);
+              ctx.font = `${stylePrefix}${String(seg.weight ?? fontWeight)} ${layout.fontSize}px ${resolvedLayerFont}`;
+              ctx.fillStyle = seg.color || defaultColor;
+              if (!seg.bg) {
+                applyShadowAndGlow(ctx, layer, scaleFactor, lowEndMode, true);
+              }
+              drawTextWithOptionalSpacing(ctx, seg.text, drawSegX, drawSegY, letterSpacingPx);
+              ctx.restore();
+            };
+
+            if (Math.abs(wordScale - 1) > 0.002) {
+              const segCx = cursorX + seg.width / 2;
+              const segCy = lineY + wordOffsetY + layout.fontSize * 0.55;
+              ctx.save();
+              ctx.translate(segCx, segCy);
+              ctx.scale(wordScale, wordScale);
+              drawSegAt(-seg.width / 2, -layout.fontSize * 0.55);
+              ctx.restore();
+            } else {
+              drawSegAt(cursorX, lineY + wordOffsetY);
             }
-            drawTextWithOptionalSpacing(ctx, seg.text, cursorX, lineY + wordOffsetY, letterSpacingPx);
-            ctx.restore();
 
             cursorX += seg.width;
           }
@@ -2453,9 +2576,19 @@ function renderSingleScene(
             const wordT = clamp01(revealedFloat - wIdx);
             wIdx += 1;
             if (wordT > 0.01) {
+              const easedW = applyEasing(wordT, 'backOut');
+              const lift = (1 - easedW) * 10 * scaleFactor;
+              const wordScale = 0.92 + 0.08 * easedW;
+              ctx.save();
               ctx.globalAlpha = clamp01(anim.opacity * Math.min(1, wordT * 1.4));
-              const lift = (1 - applyEasing(wordT, 'backOut')) * 10 * scaleFactor;
-              drawTextWithOptionalSpacing(ctx, tok, cursorX, lineY + lift, letterSpacingPx);
+              if (Math.abs(wordScale - 1) > 0.002) {
+                ctx.translate(cursorX + tokW / 2, lineY + lift + layout.fontSize * 0.55);
+                ctx.scale(wordScale, wordScale);
+                drawTextWithOptionalSpacing(ctx, tok, -tokW / 2, -layout.fontSize * 0.55, letterSpacingPx);
+              } else {
+                drawTextWithOptionalSpacing(ctx, tok, cursorX, lineY + lift, letterSpacingPx);
+              }
+              ctx.restore();
             }
             cursorX += tokW;
           }
@@ -2736,6 +2869,54 @@ export function renderFrame(
       const inScale = 0.92 + 0.08 * progress;
       ctx.save();
       ctx.globalAlpha = progress;
+      ctx.translate(width / 2, height / 2);
+      ctx.scale(inScale, inScale);
+      ctx.drawImage(offscreen.canvasB, -width / 2, -height / 2, width, height);
+      ctx.restore();
+      break;
+    }
+    case 'accent-wipe': {
+      const leadX = progress * (width + width * 0.22);
+      const slant = width * 0.12;
+      const bandW = Math.max(12, width * 0.085);
+      const accentCol = sceneDoc.meta.palette[1] || prevScene.background.colors[1] || '#F5C451';
+      ctx.drawImage(offscreen.canvasA, 0, 0, width, height);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(leadX, 0);
+      ctx.lineTo(leadX - slant, height);
+      ctx.lineTo(0, height);
+      ctx.closePath();
+      ctx.clip();
+      ctx.drawImage(offscreen.canvasB, 0, 0, width, height);
+      ctx.restore();
+
+      ctx.save();
+      ctx.fillStyle = accentCol;
+      ctx.beginPath();
+      ctx.moveTo(leadX - bandW, 0);
+      ctx.lineTo(leadX, 0);
+      ctx.lineTo(leadX - slant, height);
+      ctx.lineTo(leadX - slant - bandW, height);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+      break;
+    }
+    case 'scale-through': {
+      const outScale = 1 + 0.34 * progress;
+      ctx.save();
+      ctx.globalAlpha = clamp01(1 - progress * 1.15);
+      ctx.translate(width / 2, height / 2);
+      ctx.scale(outScale, outScale);
+      ctx.drawImage(offscreen.canvasA, -width / 2, -height / 2, width, height);
+      ctx.restore();
+
+      const inScale = 0.86 + 0.14 * progress;
+      ctx.save();
+      ctx.globalAlpha = clamp01(progress);
       ctx.translate(width / 2, height / 2);
       ctx.scale(inScale, inScale);
       ctx.drawImage(offscreen.canvasB, -width / 2, -height / 2, width, height);

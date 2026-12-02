@@ -14,8 +14,15 @@ import {
   isTextOnlyScene,
 } from './motionUtils';
 import { measureInkCoverage, measureLongestStaticRun } from './quality';
-import { SCENE_KIND_SPECS, adaptShotKind, normalizeSceneKind } from './sceneKinds';
-import { ArtElement, BlueprintShot, SceneKind } from './types';
+import {
+  SCENE_KIND_SPECS,
+  adaptShotKind,
+  getShotTextSeed,
+  isCardFreeFamily,
+  normalizeSceneKind,
+  pickLayoutVariant,
+} from './sceneKinds';
+import { ArtElement, BlueprintShot, LayoutFamily, SceneKind } from './types';
 import {
   computeShotWordBudget,
   countPrimaryWords,
@@ -48,7 +55,15 @@ export function getDurationBounds(targetSeconds: number): {
   };
 }
 
-const TRANSITION_CYCLE = ['push', 'slide', 'zoom', 'wipe', 'fade'] as const;
+const TRANSITION_CYCLE = [
+  'accent-wipe',
+  'push',
+  'scale-through',
+  'slide',
+  'zoom',
+  'wipe',
+  'fade',
+] as const;
 
 function pickTransition(
   index: number,
@@ -58,7 +73,12 @@ function pickTransition(
   if (candidate === prevType) {
     candidate = TRANSITION_CYCLE[(index + 1) % TRANSITION_CYCLE.length];
   }
-  const dur = candidate === 'push' || candidate === 'slide' ? 0.38 : 0.44;
+  const dur =
+    candidate === 'push' || candidate === 'slide'
+      ? 0.38
+      : candidate === 'accent-wipe' || candidate === 'scale-through'
+        ? 0.42
+        : 0.44;
   return {
     type: candidate,
     duration: dur,
@@ -224,9 +244,157 @@ function fitDurationsToMax(
   };
 }
 
+function assignLayoutDiversity(
+  shots: BlueprintShot[],
+  language: string
+): BlueprintShot[] {
+  if (shots.length === 0) return [];
+  const result: BlueprintShot[] = [];
+
+  for (let i = 0; i < shots.length; i++) {
+    let shot = shots[i];
+    const kind = normalizeSceneKind(shot.k);
+    const seed = getShotTextSeed(shot);
+    const prevFamily = i > 0 ? result[i - 1].layoutFamily : undefined;
+    const prev2Family = i > 1 ? result[i - 2].layoutFamily : undefined;
+
+    const disallow = new Set<LayoutFamily>();
+    if (prevFamily) disallow.add(prevFamily);
+    // Guarantee >= 1 card-free shot in every sliding window of 3
+    if (prevFamily === 'card' && prev2Family === 'card') {
+      disallow.add('card');
+    }
+
+    // Prefer families not yet seen in the trailing 7 shots so 8-shot windows hit >= 3 distinct families
+    const winStart = Math.max(0, i - 7);
+    const seenInWin = new Set(
+      result.slice(winStart).map((r) => r.layoutFamily).filter(Boolean) as LayoutFamily[]
+    );
+    const allFamilies: LayoutFamily[] = [
+      'poster',
+      'color-split',
+      'numeral-list',
+      'stat-poster',
+      'versus',
+      'card',
+    ];
+    const preferFamilies = allFamilies.filter((f) => !seenInWin.has(f) && !disallow.has(f));
+
+    let picked = pickLayoutVariant(kind, i, seed, {
+      disallowFamilies: disallow,
+      preferFamilies,
+      tree: shot.tree,
+    });
+
+    // If the kind only offers disallowed families (e.g. consecutive chart/ui-demo -> 'card'),
+    // adapt to a similar visual kind that yields an allowed card-free family.
+    if (disallow.has(picked.family)) {
+      const candidateKinds: SceneKind[] = [
+        ...SCENE_KIND_SPECS[kind].similarKinds,
+        'stat',
+        'compare',
+        'steps',
+        'split',
+        'statement',
+        'quote',
+      ];
+      for (const cand of candidateKinds) {
+        if (cand === (i > 0 ? result[i - 1].k : undefined)) continue;
+        const candVar = pickLayoutVariant(cand, i, seed, {
+          disallowFamilies: disallow,
+          preferFamilies,
+        });
+        if (!disallow.has(candVar.family)) {
+          shot = adaptShotKind(shot, cand, language);
+          picked = candVar;
+          break;
+        }
+      }
+    }
+
+    result.push({
+      ...shot,
+      layoutFamily: picked.family,
+      layoutVariant: picked.variantIndex,
+    });
+  }
+
+  // Sliding window guarantee: every window of min(8, len) shots (for len >= 3) has >= 3 distinct families
+  if (result.length >= 3) {
+    const winSize = Math.min(8, result.length);
+    for (let start = 0; start <= result.length - winSize; start++) {
+      const slice = result.slice(start, start + winSize);
+      const counts = new Map<LayoutFamily, number>();
+      for (const s of slice) {
+        const fam = s.layoutFamily ?? 'poster';
+        counts.set(fam, (counts.get(fam) ?? 0) + 1);
+      }
+      if (counts.size >= 3) continue;
+
+      // Replace an over-represented interior shot in the window
+      const candidateIndices: number[] = [];
+      for (let j = start + winSize - 1; j >= start; j--) {
+        if ((counts.get(result[j].layoutFamily ?? 'poster') ?? 0) > 1) {
+          candidateIndices.push(j);
+        }
+      }
+      for (const j of candidateIndices) {
+        const curFam = result[j].layoutFamily;
+        const prevFam = j > 0 ? result[j - 1].layoutFamily : undefined;
+        const nextFam = j + 1 < result.length ? result[j + 1].layoutFamily : undefined;
+        const winFamilies = new Set(
+          result.slice(start, start + winSize).map((s) => s.layoutFamily).filter(Boolean) as LayoutFamily[]
+        );
+        const seed = getShotTextSeed(result[j]);
+        const disallow = new Set<LayoutFamily>();
+        if (prevFam) disallow.add(prevFam);
+        if (nextFam) disallow.add(nextFam);
+        disallow.add('card');
+
+        const prefer = (
+          ['stat-poster', 'versus', 'numeral-list', 'color-split', 'poster'] as LayoutFamily[]
+        ).filter((f) => !winFamilies.has(f) && !disallow.has(f));
+        if (prefer.length === 0) continue;
+
+        const curSpec = SCENE_KIND_SPECS[result[j].k];
+        const directVar = curSpec.variants.find((v) => prefer.includes(v.family));
+        if (directVar) {
+          result[j] = {
+            ...result[j],
+            layoutFamily: directVar.family,
+            layoutVariant: directVar.variantIndex,
+          };
+          break;
+        }
+
+        const swapKinds: SceneKind[] = ['stat', 'compare', 'steps', 'split', 'statement'];
+        let swapped = false;
+        for (const sk of swapKinds) {
+          if (sk === (j > 0 ? result[j - 1].k : undefined)) continue;
+          if (sk === (j + 1 < result.length ? result[j + 1].k : undefined)) continue;
+          const v = pickLayoutVariant(sk, j, seed, { disallowFamilies: disallow, preferFamilies: prefer });
+          if (prefer.includes(v.family) && v.family !== curFam) {
+            const adapted = adaptShotKind(result[j], sk, language);
+            result[j] = {
+              ...adapted,
+              layoutFamily: v.family,
+              layoutVariant: v.variantIndex,
+            };
+            swapped = true;
+            break;
+          }
+        }
+        if (swapped) break;
+      }
+    }
+  }
+
+  return result;
+}
+
 /**
  * Pure-code Editor pass:
- * 1. Variety rules: no 2 consecutive identical kinds, max 2 identical kinds in any window of 6.
+ * 1. Variety rules: no 2 consecutive identical kinds/families, max 2 identical kinds per 6, >=3 families per 8, >=1 card-free per 3.
  * 2. Word-budget enforcement using primary on-screen words only (never shot.say).
  * 3. Length contract: [0.92T, 1.03T] for T >= 20s, [T-1, min(T+1, 1.03T)] for shorter videos.
  * 4. Tightening -> middle-shot drops (never hook/CTA) -> +40% extend -> <= 7s cap.
@@ -258,7 +426,7 @@ export function editBlueprintShots(params: {
     k: normalizeSceneKind(s.k),
   }));
 
-  // 1) Enforce variety rules
+  // 1) Enforce scene-kind variety rules
   for (let i = 1; i < workingShots.length; i++) {
     const prevK = workingShots[i - 1].k;
     const windowKinds = workingShots.slice(Math.max(0, i - 5), i).map((s) => s.k);
@@ -283,6 +451,9 @@ export function editBlueprintShots(params: {
     }
   }
 
+  // 1b) Enforce layout family diversity (0 consecutive same-family, >=3 per 8, >=1 card-free per 3)
+  workingShots = assignLayoutDiversity(workingShots, params.language);
+
   // 2) Step 0: Enforce per-shot word budgets before first compile
   let wordBudgetTrims = 0;
   let budgets = workingShots.map((shot, idx) =>
@@ -302,6 +473,8 @@ export function editBlueprintShots(params: {
         width: params.width,
         height: params.height,
         language: params.language,
+        layoutFamily: shot.layoutFamily,
+        layoutVariant: shot.layoutVariant,
         artMap: params.artMap,
         usedComponents: {},
       })
@@ -316,8 +489,9 @@ export function editBlueprintShots(params: {
       const upgraded = upgradeTextOnlyShot(shot, params.language);
       const rebudgeted = enforceWordBudget(upgraded, budgets[idx]);
       if (rebudgeted.trimmed) wordBudgetTrims += 1;
-      return rebudgeted.shot;
+      return { ...rebudgeted.shot, layoutFamily: undefined, layoutVariant: undefined };
     });
+    workingShots = assignLayoutDiversity(workingShots, params.language);
     probeCompiled = compileProbe(workingShots);
   }
 
@@ -437,6 +611,17 @@ export function editBlueprintShots(params: {
     durations[maxIdx] = Number((durations[maxIdx] - cut).toFixed(2));
   }
 
+  // Re-verify layout family diversity if middle shots were dropped
+  if (lengthDropsCount > 0) {
+    workingShots = assignLayoutDiversity(workingShots, params.language);
+    workingShots = workingShots.map((shot, idx) =>
+      enforceWordBudget(
+        shot,
+        computeShotWordBudget(shot.k, idx, workingShots.length, params.targetSeconds, params.language)
+      ).shot
+    );
+  }
+
   // Final compile pass with settled durations + recompiled cursor/camera fx
   const finalCompiled = workingShots.map((shot, idx) =>
     compileShotToScene(shot, idx, {
@@ -446,6 +631,8 @@ export function editBlueprintShots(params: {
       height: params.height,
       language: params.language,
       duration: durations[idx],
+      layoutFamily: shot.layoutFamily,
+      layoutVariant: shot.layoutVariant,
       artMap: params.artMap,
       usedComponents: params.usedComponents,
     })
@@ -474,6 +661,7 @@ export function editBlueprintShots(params: {
     let workingScene = scene;
     const beforeInk = measureInkCoverage(inkMeta, workingScene);
     if (beforeInk < 0.16) {
+      const cardFree = isCardFreeFamily(workingShots[idx].layoutFamily);
       const upgraded = compileShotToScene(workingShots[idx], idx, {
         look: params.look,
         aspect: params.aspect,
@@ -482,8 +670,10 @@ export function editBlueprintShots(params: {
         language: params.language,
         duration: workingScene.duration,
         heroScale: 1.35,
-        addBackdrop: true,
+        addBackdrop: !cardFree,
         addExtraMotif: true,
+        layoutFamily: workingShots[idx].layoutFamily,
+        layoutVariant: workingShots[idx].layoutVariant,
         artMap: params.artMap,
         usedComponents: {},
       });
@@ -495,7 +685,7 @@ export function editBlueprintShots(params: {
       );
       const afterInk = measureInkCoverage(inkMeta, workingScene);
       inkUpgradeLogs.push(
-        `Shot ${idx + 1} (${workingScene.kind ?? 'scene'}): ink ${beforeInk.toFixed(2)} -> ${afterInk.toFixed(2)} [hero 1.35x, backdrop, extra motif]`
+        `Shot ${idx + 1} (${workingScene.kind ?? 'scene'}): ink ${beforeInk.toFixed(2)} -> ${afterInk.toFixed(2)} [hero 1.35x${cardFree ? ', extra motif' : ', backdrop, extra motif'}]`
       );
     }
 

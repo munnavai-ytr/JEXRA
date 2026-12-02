@@ -10,9 +10,9 @@ import {
   getEarliestForegroundChange,
   isTextOnlyScene,
 } from './motionUtils';
-import { adaptShotKind, normalizeSceneKind } from './sceneKinds';
+import { adaptShotKind, isCardFreeFamily, normalizeSceneKind } from './sceneKinds';
 import { px, TOKENS } from './tokens';
-import { ArtElement, BlueprintShot } from './types';
+import { ArtElement, BlueprintShot, LAYOUT_FAMILIES, LayoutFamily } from './types';
 
 export interface MeasuredTextBox {
   layerId: string;
@@ -306,13 +306,17 @@ function checkHeroMissingOrSmall(scene: SceneItem): boolean {
   );
   if (hasHeroArtOrChart) return false;
 
-  // Structured multi-card components (checklist, steps, compare, timeline, flow, gallery, stat-grid)
-  const structuredCards = scene.layers.filter(
+  // Structured multi-card OR card-free layout families
+  const structuredOrFamilyHero = scene.layers.filter(
     (l) =>
-      (l.type === 'shape' && /^(chk_bg|step_card|cmp_a|tc_l|flow_n|sg_card|card|frame|pill_bg|tbl_row)_/.test(l.id)) ||
-      (l.type === 'line' && /^tl_line_/.test(l.id))
+      (l.type === 'shape' &&
+        /^(chk_bg|step_card|cmp_a|tc_l|flow_n|sg_card|card|frame|pill_bg|tbl_row|vs_zone|csplit_top|poster_accent|cmp_vs_bg)_/.test(
+          l.id
+        )) ||
+      (l.type === 'line' && /^(tl_line|div_numlist)_/.test(l.id)) ||
+      (l.type === 'text' && /^numlist_num_/.test(l.id))
   );
-  if (structuredCards.length >= 1) return false;
+  if (structuredOrFamilyHero.length >= 1) return false;
 
   return true;
 }
@@ -410,6 +414,15 @@ export function inspectSceneQuality(
   );
   const tinyFont = boxes.some((b) => {
     const ratio = b.fontSize / shortSide;
+    if (
+      (scene.layoutFamily === 'stat-poster' && /^stat_num(_|$)/.test(b.layerId)) ||
+      (scene.layoutFamily === 'stat-poster' && classifyTextRole(b.layerId) === 'display')
+    ) {
+      return ratio < 0.2 - 0.002;
+    }
+    if (scene.layoutFamily === 'poster' && /^title_poster(_|$)/.test(b.layerId)) {
+      return ratio < 0.09 - 0.002;
+    }
     const role = classifyTextRole(b.layerId);
     if (role === 'display' || role === 'headline') {
       return ratio < TOKENS.floors.headline - 0.002;
@@ -427,7 +440,7 @@ export function inspectSceneQuality(
     return ratio < TOKENS.floors.caption - 0.002;
   });
 
-  // Contrast check against containing shape fill/gradient (if any) or scene base background
+  // Contrast check against containing opaque shape fill/gradient (if any) or scene base background
   const baseBgHex = scene.background.colors[0] || '#0B0B10';
   const lowContrast = scene.layers.some((layer, idx) => {
     if (layer.type !== 'text' || !layer.color) return false;
@@ -435,7 +448,7 @@ export function inspectSceneQuality(
     for (let j = idx - 1; j >= 0; j--) {
       const bgLayer = scene.layers[j];
       const bgColor = bgLayer.fill || bgLayer.gradient?.colors?.[0];
-      if (bgLayer.type === 'shape' && bgColor && bgLayer.w && bgLayer.h) {
+      if (bgLayer.type === 'shape' && (bgLayer.opacity ?? 1) >= 0.45 && bgColor && bgLayer.w && bgLayer.h) {
         const halfW = bgLayer.w / 2;
         const halfH = bgLayer.h / 2;
         if (
@@ -505,7 +518,7 @@ function findEnclosingShapeColor(layers: SceneLayer[], idx: number, baseBg: stri
   for (let j = idx - 1; j >= 0; j--) {
     const bgLayer = layers[j];
     const bgColor = bgLayer.fill || bgLayer.gradient?.colors?.[0];
-    if (bgLayer.type === 'shape' && bgColor && bgLayer.w && bgLayer.h) {
+    if (bgLayer.type === 'shape' && (bgLayer.opacity ?? 1) >= 0.45 && bgColor && bgLayer.w && bgLayer.h) {
       const halfW = bgLayer.w / 2;
       const halfH = bgLayer.h / 2;
       if (
@@ -677,17 +690,21 @@ function fixLayerGeometryAndOverlap(scene: SceneItem): SceneItem {
 
     const role = classifyTextRole(cur.id);
     const floorPx =
-      role === 'display'
-        ? px(TOKENS.floors.display)
-        : role === 'headline'
-          ? px(TOKENS.floors.headline)
-          : role === 'title'
-            ? px(TOKENS.floors.title)
-            : role === 'body'
-              ? px(TOKENS.floors.body)
-              : role === 'uiMock'
-                ? px(TOKENS.floors.uiMock)
-                : px(TOKENS.floors.caption);
+      scene.layoutFamily === 'stat-poster' && role === 'display'
+        ? px(0.205)
+        : scene.layoutFamily === 'poster' && /^title_poster(_|$)/.test(cur.id)
+          ? px(0.092)
+          : role === 'display'
+            ? px(TOKENS.floors.display)
+            : role === 'headline'
+              ? px(TOKENS.floors.headline)
+              : role === 'title'
+                ? px(TOKENS.floors.title)
+                : role === 'body'
+                  ? px(TOKENS.floors.body)
+                  : role === 'uiMock'
+                    ? px(TOKENS.floors.uiMock)
+                    : px(TOKENS.floors.caption);
     fixedTextIds.set(cur.id, {
       x: nx,
       y: ny,
@@ -749,8 +766,14 @@ export async function runQualityPass(params: {
 
     if (!check.passed && shot) {
       const actions: string[] = [];
+      const sceneFam = LAYOUT_FAMILIES.includes(scene.layoutFamily as LayoutFamily)
+        ? (scene.layoutFamily as LayoutFamily)
+        : undefined;
+      const activeFamily: LayoutFamily | undefined = shot.layoutFamily ?? sceneFam;
+      const activeVariant = shot.layoutVariant ?? scene.layoutVariant;
+      const cardFree = isCardFreeFamily(activeFamily);
 
-      // 1. Scale hero / add backdrop + motif if hero missing/small or ink < 0.16
+      // 1. Scale hero / add motif (and backdrop only on card scenes) if hero missing/small or ink < 0.16
       if (check.heroMissingOrSmall || check.inkCoverage < 0.16) {
         const recompiled = compileShotToScene(shot, i, {
           look: params.look,
@@ -760,8 +783,10 @@ export async function runQualityPass(params: {
           language: params.language,
           duration: scene.duration,
           heroScale: 1.32,
-          addBackdrop: check.inkCoverage < 0.16,
+          addBackdrop: !cardFree && check.inkCoverage < 0.16,
           addExtraMotif: check.inkCoverage < 0.16,
+          layoutFamily: activeFamily,
+          layoutVariant: activeVariant,
           artMap: params.artMap,
           usedComponents: params.usedComponents,
         });
@@ -792,7 +817,9 @@ export async function runQualityPass(params: {
             fontScale: 0.9,
             shortenLevel,
             heroScale: 1.25,
-            addBackdrop: check.inkCoverage < 0.16,
+            addBackdrop: !cardFree && check.inkCoverage < 0.16,
+            layoutFamily: activeFamily,
+            layoutVariant: activeVariant,
             artMap: params.artMap,
             usedComponents: params.usedComponents,
           });
@@ -804,7 +831,7 @@ export async function runQualityPass(params: {
         }
       }
 
-      // 4. Add backdrop/motif if ink still < 0.16, or trim if > 0.60
+      // 4. Add motif (and backdrop on cards) if ink still < 0.16, or trim if > 0.60
       if (check.inkOutOfRange) {
         const recompiled = compileShotToScene(shot, i, {
           look: params.look,
@@ -814,14 +841,16 @@ export async function runQualityPass(params: {
           language: params.language,
           duration: scene.duration,
           heroScale: check.inkCoverage < 0.16 ? 1.35 : 1.0,
-          addBackdrop: check.inkCoverage < 0.16,
+          addBackdrop: !cardFree && check.inkCoverage < 0.16,
           addExtraMotif: check.inkCoverage < 0.16,
+          layoutFamily: activeFamily,
+          layoutVariant: activeVariant,
           artMap: params.artMap,
           usedComponents: params.usedComponents,
         });
         scene = ensureSceneMotionLanguage(recompiled.scene, kind, i, scene.transitionOut);
         qualityFixes += 1;
-        actions.push(check.inkCoverage < 0.16 ? 'addBackdrop+Motif' : 'trimOverInk');
+        actions.push(check.inkCoverage < 0.16 ? 'addMotif' : 'trimOverInk');
         check = inspectSceneQuality(params.meta, scene);
       }
 
@@ -833,7 +862,7 @@ export async function runQualityPass(params: {
             ...scene,
             background: {
               ...scene.background,
-              colors: [params.look.bg[0], params.look.bg[1]],
+              colors: [params.look.bg[0], params.look.bg[1], params.look.bg[2]],
             },
           };
         }
@@ -860,6 +889,8 @@ export async function runQualityPass(params: {
           height: params.height,
           language: params.language,
           duration: scene.duration,
+          layoutFamily: activeFamily,
+          layoutVariant: activeVariant,
           artMap: params.artMap,
           usedComponents: params.usedComponents,
         });
@@ -914,6 +945,9 @@ export async function runQualityPass(params: {
           await new Promise((resolve) => setTimeout(resolve, 0));
           continue;
         }
+      } else if (initialCheck.longStaticHold && !check.longStaticHold) {
+        staticFixes += 1;
+        actions.push('staticResolvedByRecompile');
       }
 
       // 7. Extend duration ONLY if budget headroom permits (never exceeding 1.03*T or 7.0s)
@@ -941,6 +975,21 @@ export async function runQualityPass(params: {
         const adapted = adaptShotKind(shot, 'statement', params.language);
         const sceneCap = headroomForScene(i, scene.duration);
         const safeDur = clamp(scene.duration, 1.8, sceneCap);
+        const prevFam = outScenes[outScenes.length - 1]?.layoutFamily;
+        const nextFam = params.scenes[i + 1]?.layoutFamily ?? params.shots[i + 1]?.layoutFamily;
+        const fallbackCandidates: LayoutFamily[] =
+          check.inkCoverage > 0.6
+            ? ['poster', 'stat-poster', 'color-split']
+            : ['color-split', 'poster', 'stat-poster'];
+        const fallbackFamily: LayoutFamily =
+          (activeFamily &&
+          activeFamily !== 'card' &&
+          activeFamily !== prevFam &&
+          activeFamily !== nextFam &&
+          check.inkCoverage <= 0.6
+            ? activeFamily
+            : fallbackCandidates.find((f) => f !== prevFam && f !== nextFam)) ??
+          (prevFam === 'poster' ? 'color-split' : 'poster');
         let recompiled = compileShotToScene(adapted, i, {
           look: params.look,
           aspect: params.aspect,
@@ -950,9 +999,11 @@ export async function runQualityPass(params: {
           duration: safeDur,
           fontScale: 0.94,
           shortenLevel: 1,
-          heroScale: 1.25,
-          addBackdrop: true,
-          addExtraMotif: true,
+          heroScale: check.inkCoverage > 0.6 ? 1.0 : 1.25,
+          addBackdrop: false,
+          addExtraMotif: check.inkCoverage < 0.16,
+          layoutFamily: fallbackFamily,
+          layoutVariant: 0,
           usedComponents: params.usedComponents,
         });
         const neededWords = estimateSceneWords(recompiled.scene);
@@ -988,9 +1039,11 @@ export async function runQualityPass(params: {
             duration: finalDur,
             fontScale: 0.94,
             shortenLevel: 1,
-            heroScale: 1.25,
+            heroScale: 1.2,
             addBackdrop: false,
             addExtraMotif: false,
+            layoutFamily: fallbackFamily,
+            layoutVariant: 0,
             usedComponents: params.usedComponents,
           });
           baseScene =

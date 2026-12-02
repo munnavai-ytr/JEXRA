@@ -17,11 +17,10 @@ import {
 
 function stagedDelay(start: number, idx: number, count: number, duration: number): number {
   if (count <= 1) return start;
-  const maxSpan =
-    duration > 5
-      ? Math.max(0.4, duration * 0.72 - start)
-      : Math.min(Math.max(0.4, duration * 0.46 - start), count * 0.55);
-  return Number((start + (idx / Math.max(1, count - 1)) * maxSpan).toFixed(2));
+  const perItemStep = duration > 5 ? 0.1 : 0.085;
+  const maxSpan = Math.max(0.2, duration * 0.64 - start);
+  const span = Math.min(maxSpan, (count - 1) * perItemStep);
+  return Number((start + (idx / Math.max(1, count - 1)) * span).toFixed(2));
 }
 
 export function compileStructureOrVisualComponent(

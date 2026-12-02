@@ -1752,7 +1752,7 @@ export function SettingsView() {
                 <div className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-3.5 space-y-3 text-xs font-mono text-zinc-700 dark:text-zinc-200">
                   <div className="flex items-center justify-between gap-2">
                     <p className="font-sans font-semibold text-zinc-900 dark:text-zinc-50">
-                      Visual Metrics — BEFORE vs AFTER ({visualMetrics.timeMs}ms)
+                      Visual Metrics — BEFORE vs AFTER ({visualMetrics.timeMs}ms · look={visualMetrics.activeLookId})
                     </p>
                   </div>
                   <div className="overflow-x-auto">
@@ -1775,6 +1775,22 @@ export function SettingsView() {
                           <td className="py-1.5">&gt;= 7.0%</td>
                         </tr>
                         <tr>
+                          <td className="py-1.5 pr-3">Poster headline / S</td>
+                          <td className="py-1.5 pr-3">{(visualMetrics.before.posterHeadlineRatio * 100).toFixed(1)}%</td>
+                          <td className="py-1.5 pr-3 text-emerald-600 dark:text-emerald-400 font-semibold">
+                            {(visualMetrics.after.posterHeadlineRatio * 100).toFixed(1)}%
+                          </td>
+                          <td className="py-1.5">&gt;= 9.0%</td>
+                        </tr>
+                        <tr>
+                          <td className="py-1.5 pr-3">Stat numeral / S</td>
+                          <td className="py-1.5 pr-3">{(visualMetrics.before.statNumeralRatio * 100).toFixed(1)}%</td>
+                          <td className="py-1.5 pr-3 text-emerald-600 dark:text-emerald-400 font-semibold">
+                            {(visualMetrics.after.statNumeralRatio * 100).toFixed(1)}%
+                          </td>
+                          <td className="py-1.5">&gt;= 20.0%</td>
+                        </tr>
+                        <tr>
                           <td className="py-1.5 pr-3">Body size / S</td>
                           <td className="py-1.5 pr-3">{(visualMetrics.before.bodyRatio * 100).toFixed(1)}%</td>
                           <td className="py-1.5 pr-3 text-emerald-600 dark:text-emerald-400 font-semibold">
@@ -1789,6 +1805,38 @@ export function SettingsView() {
                             {(visualMetrics.after.heroSizeRatio * 100).toFixed(1)}%
                           </td>
                           <td className="py-1.5">&gt;= 28%</td>
+                        </tr>
+                        <tr>
+                          <td className="py-1.5 pr-3">Card-free share</td>
+                          <td className="py-1.5 pr-3">{(visualMetrics.before.cardFreeShare * 100).toFixed(0)}%</td>
+                          <td className="py-1.5 pr-3 text-emerald-600 dark:text-emerald-400 font-semibold">
+                            {(visualMetrics.after.cardFreeShare * 100).toFixed(0)}%
+                          </td>
+                          <td className="py-1.5">&gt;= 33%</td>
+                        </tr>
+                        <tr>
+                          <td className="py-1.5 pr-3">Families / 8 shots</td>
+                          <td className="py-1.5 pr-3">{visualMetrics.before.minFamiliesPer8}</td>
+                          <td className="py-1.5 pr-3 text-emerald-600 dark:text-emerald-400 font-semibold">
+                            {visualMetrics.after.minFamiliesPer8}
+                          </td>
+                          <td className="py-1.5">&gt;= 3</td>
+                        </tr>
+                        <tr>
+                          <td className="py-1.5 pr-3">Consec. family repeats</td>
+                          <td className="py-1.5 pr-3">{visualMetrics.before.consecutiveFamilyRepeats}</td>
+                          <td className="py-1.5 pr-3 text-emerald-600 dark:text-emerald-400 font-semibold">
+                            {visualMetrics.after.consecutiveFamilyRepeats}
+                          </td>
+                          <td className="py-1.5">0</td>
+                        </tr>
+                        <tr>
+                          <td className="py-1.5 pr-3">Min look contrast (10)</td>
+                          <td className="py-1.5 pr-3">{visualMetrics.before.minLookContrast.toFixed(1)}:1</td>
+                          <td className="py-1.5 pr-3 text-emerald-600 dark:text-emerald-400 font-semibold">
+                            {visualMetrics.after.minLookContrast.toFixed(1)}:1
+                          </td>
+                          <td className="py-1.5">&gt;= 4.5:1</td>
                         </tr>
                         <tr>
                           <td className="py-1.5 pr-3">Ink coverage</td>
@@ -1832,10 +1880,10 @@ export function SettingsView() {
                     </p>
                     {visualMetrics.aspects.map((a) => (
                       <p key={a.aspect}>
-                        {a.aspect}: {a.passedCount}/{a.shotCount} pass · head=
-                        {(a.avgHeadlineRatio * 100).toFixed(1)}% · ink=
-                        {(a.avgInkCoverage * 100).toFixed(1)}% · motion={a.avgMotionTypes} · max1st=
-                        {a.maxFirstChangeSec}s
+                        {a.aspect}: {a.passedCount}/{a.shotCount} pass · cardFree=
+                        {(a.cardFreeShare * 100).toFixed(0)}% · fam/8={a.minFamiliesPer8} · rep=
+                        {a.consecutiveFamilyRepeats} · ink={(a.avgInkCoverage * 100).toFixed(1)}% · motion=
+                        {a.avgMotionTypes}
                       </p>
                     ))}
                   </div>
@@ -1850,6 +1898,7 @@ export function SettingsView() {
                           <tr className="border-b border-zinc-200 dark:border-white/[0.08] text-zinc-500">
                             <th className="py-1 pr-2">#</th>
                             <th className="py-1 pr-2">Kind</th>
+                            <th className="py-1 pr-2">Family</th>
                             <th className="py-1 pr-2">Head</th>
                             <th className="py-1 pr-2">Hero</th>
                             <th className="py-1 pr-2">Ink</th>
@@ -1863,6 +1912,7 @@ export function SettingsView() {
                             <tr key={s.index}>
                               <td className="py-1 pr-2">{s.index}</td>
                               <td className="py-1 pr-2">{s.kind}</td>
+                              <td className="py-1 pr-2">{s.layoutFamily}</td>
                               <td className="py-1 pr-2">
                                 {s.headlineRatio !== null ? `${(s.headlineRatio * 100).toFixed(1)}%` : '—'}
                               </td>

@@ -20,13 +20,21 @@ import {
   getEarliestForegroundChange,
 } from './editor';
 import { buildSmartFallbackDocument } from './fallback';
-import { resolveLook } from './looks';
+import {
+  ENGINE_LOOKS,
+  LOOK_IDS,
+  measureMinLookSurfaceContrast,
+  pickNonRepeatingLook,
+  rememberLookUsed,
+  resolveLook,
+} from './looks';
 import { inspectSceneQuality, measureLongestStaticRun, runQualityPass, SceneQualityCheck } from './quality';
 import { salvageBlueprintEnvelope, salvagePlanEnvelope } from './salvage';
 import { SAMPLE_YOUTUBE_BLUEPRINT } from './sampleBlueprint';
+import { CARD_ALLOWED_KINDS, isCardFreeFamily } from './sceneKinds';
 import { FlatShotSlots, slotsToTree } from './slots';
-import { px, TOKENS } from './tokens';
-import { BlueprintDocument, BlueprintShot, SCENE_KINDS, SceneKind } from './types';
+import { px, REFERENCE_S, TOKENS } from './tokens';
+import { BlueprintDocument, BlueprintShot, LAYOUT_FAMILIES, SCENE_KINDS, SceneKind } from './types';
 import {
   countPrimaryWords,
   countTextWords,
@@ -1823,6 +1831,460 @@ async function runFix3aOfflineSuites(): Promise<V2SelfTestSuiteResult[]> {
   return results;
 }
 
+async function runArt3bOfflineSuites(): Promise<V2SelfTestSuiteResult[]> {
+  const results: V2SelfTestSuiteResult[] = [];
+
+  const checkFamilyDiversity = (
+    label: string,
+    scenes: Array<{
+      kind?: string;
+      layoutFamily?: string;
+      cardFree?: boolean;
+      layers: Array<{ id: string }>;
+    }>,
+    failures: string[],
+    opts?: { minCardFreeCount?: number }
+  ) => {
+    const families = scenes.map((s) => s.layoutFamily || 'poster');
+    for (let i = 1; i < families.length; i++) {
+      if (families[i] === families[i - 1]) {
+        failures.push(`${label}: consecutive same layoutFamily "${families[i]}" at shots ${i} & ${i + 1}`);
+      }
+    }
+    if (scenes.length >= 8) {
+      for (let i = 0; i <= scenes.length - 8; i++) {
+        const distinct = new Set(families.slice(i, i + 8)).size;
+        if (distinct < 3) {
+          failures.push(`${label}: 8-shot window [${i + 1}..${i + 8}] has only ${distinct} families (<3)`);
+        }
+      }
+    } else if (scenes.length >= 3) {
+      const distinct = new Set(families).size;
+      if (distinct < 2) {
+        failures.push(`${label}: short sequence (${scenes.length} shots) has only ${distinct} family (<2)`);
+      }
+    }
+
+    if (scenes.length >= 3) {
+      for (let i = 0; i <= scenes.length - 3; i++) {
+        const windowScenes = scenes.slice(i, i + 3);
+        const hasCardFree = windowScenes.some((s) => s.cardFree ?? isCardFreeFamily(s.layoutFamily));
+        if (!hasCardFree) {
+          failures.push(`${label}: 3-shot window [${i + 1}..${i + 3}] has 0 card-free shots`);
+        }
+      }
+    }
+
+    for (let i = 0; i < scenes.length; i++) {
+      const s = scenes[i];
+      if (s.layoutFamily === 'card' && s.kind && !CARD_ALLOWED_KINDS.has(s.kind as SceneKind)) {
+        failures.push(`${label}: shot ${i + 1} kind "${s.kind}" used card family (only allowed on ui-demo/chart/flow)`);
+      }
+    }
+
+    if (opts?.minCardFreeCount) {
+      const cfCount = scenes.filter((s) => s.cardFree ?? isCardFreeFamily(s.layoutFamily)).length;
+      if (cfCount < opts.minCardFreeCount) {
+        failures.push(`${label}: cardFree count=${cfCount} (<${opts.minCardFreeCount})`);
+      }
+    }
+  };
+
+  // 1) Sample + Dense + Sparse blueprints across all 4 aspects: layout diversity & card-free share
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+
+    // Sample video (12 shots) across all 4 aspects
+    for (const aspect of ALL_ASPECTS) {
+      const compiled = await compileAndPolishBlueprint({
+        blueprint: SAMPLE_YOUTUBE_BLUEPRINT,
+        aspect,
+        resolution: '720p',
+        targetSeconds: 56,
+      });
+      checkFamilyDiversity(`sample ${aspect}`, compiled.sceneDoc.scenes, failures, {
+        minCardFreeCount: 4,
+      });
+    }
+
+    // Dense blueprint (13 shots with consecutive repeated kinds & charts)
+    const denseKinds: SceneKind[] = [
+      'hook',
+      'statement',
+      'statement',
+      'ui-demo',
+      'chart',
+      'ui-demo',
+      'chart',
+      'steps',
+      'checklist',
+      'compare',
+      'stat',
+      'quote',
+      'cta',
+    ];
+    const denseBlueprint: BlueprintDocument = {
+      t: 'Dense Diversity Stress Test',
+      lang: 'en',
+      look: 'indigo-pop',
+      shots: denseKinds.map((k, idx) => {
+        const { say, slots } = makeSlotsForKind(k);
+        return {
+          k,
+          say: `${say} Beat ${idx + 1}.`,
+          tree: slotsToTree(k, slots, resolveLook('indigo-pop'), 'en'),
+        };
+      }),
+    };
+    for (const aspect of ALL_ASPECTS) {
+      const compiled = await compileAndPolishBlueprint({
+        blueprint: denseBlueprint,
+        aspect,
+        resolution: '720p',
+        targetSeconds: 48,
+      });
+      checkFamilyDiversity(`dense ${aspect}`, compiled.sceneDoc.scenes, failures, {
+        minCardFreeCount: 6,
+      });
+      for (let i = 0; i < compiled.sceneDoc.scenes.length; i++) {
+        const sc = compiled.sceneDoc.scenes[i];
+        const q = inspectSceneQuality(compiled.sceneDoc.meta, sc);
+        if (!q.passed) {
+          failures.push(`dense ${aspect} shot ${i + 1} (${sc.kind}/${sc.layoutFamily}): ${formatQualityFlags(q)}`);
+        }
+      }
+    }
+
+    // Sparse blueprint (3 shots) across all 4 aspects
+    const sparseBlueprint: BlueprintDocument = {
+      t: 'Quick Focus Boost',
+      lang: 'en',
+      look: 'paper-pop',
+      shots: (['hook', 'stat', 'cta'] as SceneKind[]).map((k) => {
+        const { say, slots } = makeSlotsForKind(k);
+        return { k, say, tree: slotsToTree(k, slots, resolveLook('paper-pop'), 'en') };
+      }),
+    };
+    for (const aspect of ALL_ASPECTS) {
+      const compiled = await compileAndPolishBlueprint({
+        blueprint: sparseBlueprint,
+        aspect,
+        resolution: '720p',
+        targetSeconds: 12,
+      });
+      checkFamilyDiversity(`sparse ${aspect}`, compiled.sceneDoc.scenes, failures, {
+        minCardFreeCount: 2,
+      });
+      for (let i = 0; i < compiled.sceneDoc.scenes.length; i++) {
+        const sc = compiled.sceneDoc.scenes[i];
+        const q = inspectSceneQuality(compiled.sceneDoc.meta, sc);
+        if (!q.passed) {
+          failures.push(`sparse ${aspect} shot ${i + 1}: ${formatQualityFlags(q)}`);
+        }
+      }
+    }
+
+    results.push({
+      name: 'ART 3B: Layout Diversity & Card-Free Share (4 Aspects)',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? '0 consecutive family repeats, >=3 families/8 shots, >=1 card-free/3 shots, >=4/12 sample card-free across all 4 aspects'
+          : failures.slice(0, 4).join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 2) ART 3B Typography floors (poster >=0.09S, stat >=0.20S), highlights (pill/underline), UI >=70% width & stagger budget
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+    let checkedPosterHeadlines = 0;
+    let checkedStatNumerals = 0;
+    let checkedUiShells = 0;
+    let highlightRunsCount = 0;
+
+    for (const aspect of ALL_ASPECTS) {
+      const compiled = await compileAndPolishBlueprint({
+        blueprint: SAMPLE_YOUTUBE_BLUEPRINT,
+        aspect,
+        resolution: '720p',
+        targetSeconds: 56,
+      });
+
+      for (const sc of compiled.sceneDoc.scenes) {
+        if (sc.layoutFamily === 'poster') {
+          for (const l of sc.layers) {
+            if (l.type === 'text' && /^title_poster(_|$)/.test(l.id) && l.fontSize) {
+              checkedPosterHeadlines += 1;
+              const ratio = l.fontSize / REFERENCE_S;
+              if (ratio < 0.09 - 0.002) {
+                failures.push(`${aspect} ${sc.id} poster headline ratio=${ratio.toFixed(3)} (<0.09)`);
+              }
+            }
+          }
+        }
+        if (sc.layoutFamily === 'stat-poster') {
+          for (const l of sc.layers) {
+            if (l.type === 'text' && /^stat_num(_|$)/.test(l.id) && l.fontSize) {
+              checkedStatNumerals += 1;
+              const ratio = l.fontSize / REFERENCE_S;
+              if (ratio < 0.2 - 0.002) {
+                failures.push(`${aspect} ${sc.id} stat numeral ratio=${ratio.toFixed(3)} (<0.20)`);
+              }
+            }
+          }
+        }
+        if (sc.kind === 'ui-demo') {
+          const shell = sc.layers.find(
+            (l) => l.type === 'shape' && /^(phone|browser|window)_shell/.test(l.id)
+          );
+          if (shell && shell.w) {
+            checkedUiShells += 1;
+            if (shell.w < TOKENS.hero.uiFrameMinW - 0.02) {
+              failures.push(`${aspect} ${sc.id} UI shell w=${shell.w} (<${TOKENS.hero.uiFrameMinW})`);
+            }
+          }
+        }
+
+        // Highlights (**phrase**) produce runs with bg pill or underline sweep
+        for (const l of sc.layers) {
+          if (l.type === 'text' && l.runs?.some((r) => Boolean(r.bg) || Boolean(r.underline))) {
+            highlightRunsCount += 1;
+          }
+        }
+
+        // Stagger budget: <=3 simultaneous foreground starts in any 0.05s bucket
+        const bucketMap = new Map<number, number>();
+        for (const l of sc.layers) {
+          if (l.id.startsWith('motif_')) continue;
+          const b = Math.round((l.start ?? 0) * 20);
+          bucketMap.set(b, (bucketMap.get(b) ?? 0) + 1);
+        }
+        for (const [b, cnt] of bucketMap.entries()) {
+          if (cnt > 3 && sc.duration >= 2.6) {
+            failures.push(`${aspect} ${sc.id} stagger bucket ${(b / 20).toFixed(2)}s has ${cnt} layers (>3)`);
+          }
+        }
+      }
+    }
+
+    if (checkedPosterHeadlines === 0) failures.push('No poster headlines tested');
+    if (checkedStatNumerals === 0) failures.push('No stat-poster numerals tested');
+    if (checkedUiShells === 0) failures.push('No UI shells tested');
+    if (highlightRunsCount === 0) failures.push('No **highlight** pill/underline runs emitted');
+
+    results.push({
+      name: 'ART 3B: Type Floors, Highlights, UI Framing & Stagger Budget',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? `${checkedPosterHeadlines} posters >=0.09S, ${checkedStatNumerals} stats >=0.20S, ${checkedUiShells} UI shells >=70%w, ${highlightRunsCount} highlight runs, stagger <=3/bucket`
+          : failures.slice(0, 4).join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 3) All 10 Looks: 3-stop gradients, 3 surface tones, moods, WCAG >=4.5, non-repetition, & all card-free families passing
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+
+    if (LOOK_IDS.length !== 10) {
+      failures.push(`Expected 10 looks, found ${LOOK_IDS.length}`);
+    }
+    for (const req of ['paper-pop', 'indigo-pop', 'mono-bold', 'mint-fresh'] as const) {
+      if (!ENGINE_LOOKS[req]) failures.push(`Missing look ${req}`);
+    }
+
+    for (const id of LOOK_IDS) {
+      const look = ENGINE_LOOKS[id];
+      if (!look.mood || look.mood.trim().length < 15) {
+        failures.push(`Look ${id}: missing mood description`);
+      }
+      if (look.bg.length !== 3) {
+        failures.push(`Look ${id}: expected 3-stop bg, got ${look.bg.length}`);
+      }
+      if (!look.surface || !look.surfaceAlt || !look.surface3) {
+        failures.push(`Look ${id}: missing 3 surface tones`);
+      }
+      const minC = measureMinLookSurfaceContrast(look);
+      if (minC < 4.5) {
+        failures.push(`Look ${id}: min surface contrast ${minC} (<4.5)`);
+      }
+
+      // Verify non-repeating picker avoids repeating same look on ambiguous prompt
+      const picked = pickNonRepeatingLook(id, 'general learning tips for creators', id);
+      if (picked === id) {
+        failures.push(`pickNonRepeatingLook repeated ${id} without strong mood anchor`);
+      }
+    }
+
+    // Verify rememberLookUsed is safe in both Node/browser
+    rememberLookUsed('indigo-pop');
+
+    // Compile all 5 card-free families across ALL 10 looks
+    const showcaseShots: Array<{ k: SceneKind; slots: FlatShotSlots; say: string }> = [
+      { k: 'hook', ...makeSlotsForKind('hook') },
+      { k: 'checklist', ...makeSlotsForKind('checklist') },
+      { k: 'compare', ...makeSlotsForKind('compare') },
+      { k: 'stat', ...makeSlotsForKind('stat') },
+      { k: 'split', ...makeSlotsForKind('split') },
+    ];
+    for (const id of LOOK_IDS) {
+      const look = resolveLook(id);
+      const bp: BlueprintDocument = {
+        t: `Look ${id} Showcase`,
+        lang: 'en',
+        look: id,
+        shots: showcaseShots.map((s) => ({
+          k: s.k,
+          say: s.say,
+          tree: slotsToTree(s.k, s.slots, look, 'en'),
+        })),
+      };
+      const compiled = await compileAndPolishBlueprint({
+        blueprint: bp,
+        aspect: '9:16',
+        resolution: '720p',
+        targetSeconds: 20,
+      });
+      for (let i = 0; i < compiled.sceneDoc.scenes.length; i++) {
+        const sc = compiled.sceneDoc.scenes[i];
+        const q = inspectSceneQuality(compiled.sceneDoc.meta, sc);
+        if (!q.passed) {
+          failures.push(`Look ${id} shot ${i + 1} (${sc.kind}/${sc.layoutFamily}): ${formatQualityFlags(q)}`);
+        }
+      }
+    }
+
+    // Verify LAYOUT_FAMILIES exported cleanly
+    if (LAYOUT_FAMILIES.length < 6) {
+      failures.push(`Expected 6 layout families, got ${LAYOUT_FAMILIES.length}`);
+    }
+
+    results.push({
+      name: 'ART 3B: All 10 Looks, Moods, Contrast & Card-Free Families',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? 'All 10 looks have 3-stop bg, 3 surfaces, mood, >=4.5:1 contrast, non-repeating selection & 100% quality pass across card-free families'
+          : failures.slice(0, 4).join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 4) Background Depth (3-stop gradient, blob speed, grain, motif) & Transitions ('accent-wipe' & 'scale-through') 24fps Continuity
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+    const compiled = await compileAndPolishBlueprint({
+      blueprint: SAMPLE_YOUTUBE_BLUEPRINT,
+      aspect: '9:16',
+      resolution: '480p',
+      targetSeconds: 56,
+    });
+    const doc = compiled.sceneDoc;
+
+    let accentWipeIdx = -1;
+    let scaleThroughIdx = -1;
+
+    for (let i = 0; i < doc.scenes.length; i++) {
+      const sc = doc.scenes[i];
+      if (sc.background.colors.length < 3) {
+        failures.push(`Scene ${i + 1}: background has ${sc.background.colors.length} stops (<3)`);
+      }
+      if (!sc.background.grain) {
+        failures.push(`Scene ${i + 1}: background.grain is not enabled`);
+      }
+      if (!sc.background.motif || (sc.background.motif.kind !== 'rings' && sc.background.motif.kind !== 'dots')) {
+        failures.push(`Scene ${i + 1}: missing background.motif (rings/dots)`);
+      }
+      if (!sc.background.blobs?.every((b) => typeof b.speed === 'number' && b.speed > 0)) {
+        failures.push(`Scene ${i + 1}: blob parallax speed missing`);
+      }
+
+      if (i < doc.scenes.length - 1) {
+        const tr = sc.transitionOut;
+        if (tr.duration < 0.35 || tr.duration > 0.5) {
+          failures.push(`Scene ${i + 1}: transitionOut duration=${tr.duration}s outside [0.35, 0.50]`);
+        }
+        if (tr.type === doc.scenes[i + 1].transitionOut.type && i + 1 < doc.scenes.length - 1) {
+          failures.push(`Scenes ${i + 1}/${i + 2}: repeated transition "${tr.type}"`);
+        }
+        if (tr.type === 'accent-wipe' && accentWipeIdx === -1) accentWipeIdx = i + 1;
+        if (tr.type === 'scale-through' && scaleThroughIdx === -1) scaleThroughIdx = i + 1;
+      }
+    }
+
+    if (accentWipeIdx === -1) failures.push('No accent-wipe transition generated in 12-scene sample');
+    if (scaleThroughIdx === -1) failures.push('No scale-through transition generated in 12-scene sample');
+
+    const w = 180;
+    const h = 320;
+    const canvas =
+      typeof OffscreenCanvas !== 'undefined'
+        ? new OffscreenCanvas(w, h)
+        : typeof document !== 'undefined'
+          ? Object.assign(document.createElement('canvas'), { width: w, height: h })
+          : null;
+    const ctx = canvas?.getContext('2d') as
+      | CanvasRenderingContext2D
+      | OffscreenCanvasRenderingContext2D
+      | null
+      | undefined;
+
+    if (!ctx) {
+      failures.push('Canvas context unavailable for transition test');
+    } else {
+      const starts = getSceneStartTimes(doc);
+      const cache = createRendererCache();
+      for (const bIdx of [accentWipeIdx, scaleThroughIdx].filter((x) => x > 0)) {
+        const bTime = starts[bIdx];
+        const trName = doc.scenes[bIdx - 1].transitionOut.type;
+        let sawTransition = false;
+        let prevLocal = -1;
+        for (let t = Math.max(0, bTime - 0.15); t <= bTime + 0.9; t += 1 / 24) {
+          let info: FrameInfoReport | undefined;
+          renderFrame(ctx, doc, t, w, h, {
+            cache,
+            onFrameInfo: (fi) => {
+              info = fi;
+            },
+          });
+          if (!info) {
+            failures.push(`${trName} bIdx=${bIdx}: onFrameInfo missing`);
+            break;
+          }
+          if (info.activeIdx === bIdx) {
+            if (info.inTransition) sawTransition = true;
+            if (info.localTime + 1e-6 < prevLocal) {
+              failures.push(`${trName} bIdx=${bIdx}: localTime reversed (${prevLocal} -> ${info.localTime})`);
+            }
+            prevLocal = info.localTime;
+          }
+        }
+        if (!sawTransition) {
+          failures.push(`${trName} bIdx=${bIdx}: inTransition never fired`);
+        }
+      }
+    }
+
+    results.push({
+      name: 'ART 3B: Background Depth & Accent-Wipe / Scale-Through Transitions',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? `3-stop gradients, grain, blob speed, motif & 24fps accent-wipe (idx ${accentWipeIdx}) + scale-through (idx ${scaleThroughIdx}) verified`
+          : failures.slice(0, 4).join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  return results;
+}
+
 export async function runEngineSelfTest(): Promise<EngineSelfTestReport> {
   const tStart = performance.now();
   const aspects: AspectSelfTestResult[] = [];
@@ -1904,6 +2366,7 @@ export async function runEngineSelfTest(): Promise<EngineSelfTestReport> {
   v2Suites.push(...(await runMockTransportAndPercentSuite()));
   v2Suites.push(...(await runBrain2OfflineSuites()));
   v2Suites.push(...(await runFix3aOfflineSuites()));
+  v2Suites.push(...(await runArt3bOfflineSuites()));
 
   return {
     allPassed: aspects.every((a) => a.passed) && v2Suites.every((s) => s.passed),

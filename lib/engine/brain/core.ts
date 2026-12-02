@@ -1,3 +1,5 @@
+import { LOOK_IDS, formatLooksForPrompt } from '../looks';
+
 export const BRAIN_CORE = `You are a video director, scriptwriter and visual designer.
 You are making a short vertical or horizontal motion-graphics video
 from the user's input.
@@ -31,9 +33,13 @@ LANGUAGE & INTEGRITY RULES (STRICT):
 export const OUTPUT_JSON_RULE = `OUTPUT CONTRACT (STRICT JSON ONLY — no markdown fences, no prose):
 Return valid JSON matching the requested envelope.`;
 
+const LOOK_ENUM_STR = LOOK_IDS.join('|');
+const LOOK_MOOD_GUIDE = `LOOKS (pick one matching the topic tone — mix light/bold looks, don't default to dark):\n${formatLooksForPrompt()}`;
+
 export const PLAN_CONTRACT = `${OUTPUT_JSON_RULE}
 Plan JSON shape:
-{"t":"Short title","lang":"en|bn|hi|ar","look":"midnight|paper|fresh|bold|ocean|sunset","beats":[{"k":"hook|statement|steps|compare|stat|chart|timeline|flow|checklist|quote|split|gallery|title|cta|ui-demo|free","idea":"6-12 word beat in target language"}]}
+{"t":"Short title","lang":"en|bn|hi|ar","look":"${LOOK_ENUM_STR}","beats":[{"k":"hook|statement|steps|compare|stat|chart|timeline|flow|checklist|quote|split|gallery|title|cta|ui-demo|free","idea":"6-12 word beat in target language"}]}
+${LOOK_MOOD_GUIDE}
 Plan Rules:
 - Beat 1 MUST be "hook" (never a dry title card). Final beat MUST be "cta".
 - Alternate visual families across beats (hero, editorial, data, process, ui); never repeat identical kinds back-to-back.
@@ -41,7 +47,8 @@ Plan Rules:
 
 export const SHOTS_CONTRACT = `${OUTPUT_JSON_RULE}
 Blueprint Envelope:
-{"t":"Title","lang":"en|bn|hi|ar","look":"midnight|paper|fresh|bold|ocean|sunset","shots":[...]}
+{"t":"Title","lang":"en|bn|hi|ar","look":"${LOOK_ENUM_STR}","shots":[...]}
+${LOOK_MOOD_GUIDE}
 
 PREFERRED COMPACT FLAT SLOTS (no pixel coordinates):
 - hook | title | statement | cta: {"k":"...","say":"narration","h":"Headline <=8 words (wrap emphasis in **words**)","sub":"short subline","icon":"optional-icon"}

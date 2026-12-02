@@ -28,16 +28,16 @@ export function compileUiShellChrome(
   const layers: SceneLayer[] = [];
   let words = 0;
 
-  // Ensure UI shells always fill >= 70% of frame width when unconstrained while leaving clean outer air (<60% ink)
-  const targetMinW = Math.min(box.w, TOKENS.hero.uiFrameMinW + 0.02);
-  const shellH = clamp(box.h * 0.72, 0.44, 0.62);
+  // Ensure UI shells fill >= 70% of frame width with bold mockup presence while leaving clean outer air (<60% ink)
+  const targetMinW = Math.min(box.w, TOKENS.hero.uiFrameMinW + 0.04);
+  const shellH = clamp(box.h * 0.78, 0.48, 0.66);
   const shellY = cy - shellH / 2;
 
   if (kind === 'phone') {
     const phoneW = clamp(
-      box.w * (ctx.width > ctx.height ? 0.86 : 0.9),
+      box.w * (ctx.width > ctx.height ? 0.9 : 0.94),
       targetMinW,
-      Math.min(box.w, 0.76)
+      Math.min(box.w, 0.8)
     );
     const phoneX = cx - phoneW / 2;
     layers.push({
@@ -85,7 +85,7 @@ export function compileUiShellChrome(
   }
 
   // Browser or Window chrome (fills >= 70% frame width, sleek bounded height)
-  const shellW = clamp(box.w * 0.92, targetMinW, Math.min(box.w, 0.78));
+  const shellW = clamp(box.w * 0.94, targetMinW, Math.min(box.w, 0.84));
   const shellX = cx - shellW / 2;
   layers.push({
     id: nextId(ctx, `${kind}_shell`),
@@ -472,7 +472,7 @@ export function compileUiComponent(
       const avatarY = box.y + bannerH + 0.05;
       const btnW = Math.min(box.w * 0.82, 0.46);
       const btnH = 0.068;
-      const btnCenterY = Math.max(box.y + bannerH + 0.17, box.y + box.h - 0.04);
+      const btnCenterY = Math.max(box.y + bannerH + 0.195, box.y + box.h - 0.036);
       const layers: SceneLayer[] = [
         {
           id: nextId(ctx, 'prof_ban'),
@@ -521,7 +521,7 @@ export function compileUiComponent(
         makeTextLayer(ctx, {
           idPrefix: 'prof_name',
           text: title,
-          box: { x: box.x + 0.16, y: box.y + bannerH + 0.012, w: Math.max(0.22, box.w - 0.18), h: 0.056 },
+          box: { x: box.x + 0.16, y: box.y + bannerH + 0.008, w: Math.max(0.22, box.w - 0.18), h: 0.048 },
           fontSize: sizeFor('ui-title', ctx),
           fontWeight: '800',
           color: ctx.look.text,
@@ -531,7 +531,7 @@ export function compileUiComponent(
         makeTextLayer(ctx, {
           idPrefix: 'prof_sub',
           text: sub,
-          box: { x: box.x + 0.16, y: box.y + bannerH + 0.074, w: Math.max(0.22, box.w - 0.18), h: 0.052 },
+          box: { x: box.x + 0.16, y: box.y + bannerH + 0.086, w: Math.max(0.22, box.w - 0.18), h: 0.064 },
           fontSize: sizeFor('ui-caption', ctx),
           fontWeight: '500',
           color: ctx.look.muted,

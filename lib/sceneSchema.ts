@@ -69,6 +69,7 @@ export const TextRunSchema = z.object({
   color: z.string().optional(),
   weight: z.union([z.number(), z.string()]).optional(),
   bg: z.string().optional(),
+  underline: z.string().optional(),
 });
 
 export const TextCounterSchema = z.object({
@@ -220,6 +221,14 @@ export const BackgroundBlobSchema = z.object({
   r: z.number().positive(),
   color: z.string(),
   opacity: z.number().min(0).max(1).optional(),
+  speed: z.number().min(0.1).max(3).optional(),
+});
+
+export const BackgroundMotifSchema = z.object({
+  kind: z.enum(['rings', 'dots']),
+  corner: z.enum(['tl', 'tr', 'bl', 'br']).optional(),
+  color: z.string().optional(),
+  opacity: z.number().min(0).max(1).optional(),
 });
 
 export const SceneBackgroundSchema = z.object({
@@ -230,6 +239,8 @@ export const SceneBackgroundSchema = z.object({
   pattern: z.enum(['none', 'dots', 'grid', 'paper', 'board']).optional(),
   vignette: z.boolean().optional(),
   drift: z.boolean().optional(),
+  grain: z.boolean().optional(),
+  motif: BackgroundMotifSchema.optional(),
   blobs: z.array(BackgroundBlobSchema).optional(),
   set: SetConfigSchema.optional(),
 });
@@ -243,7 +254,7 @@ export const CameraKeyframeSchema = z.object({
 });
 
 export const SceneTransitionSchema = z.object({
-  type: z.enum(['fade', 'slide', 'zoom', 'wipe', 'push', 'none']),
+  type: z.enum(['fade', 'slide', 'zoom', 'wipe', 'push', 'accent-wipe', 'scale-through', 'none']),
   duration: z.number().min(0).max(2.5).default(0.5),
 });
 
@@ -256,6 +267,9 @@ export const SceneItemSchema = z.object({
   layers: z.array(SceneLayerSchema).min(1),
   camera: z.array(CameraKeyframeSchema).optional(),
   kind: z.string().optional(),
+  layoutFamily: z.string().optional(),
+  layoutVariant: z.number().int().min(0).max(10).optional(),
+  cardFree: z.boolean().optional(),
   tree: z.unknown().optional(),
   fx: z.unknown().optional(),
   template: z.string().optional(),
@@ -371,7 +385,7 @@ export function normalizeAndClampScene(
         : clamp(layer.y, 0, 1.1);
 
     const fontSize =
-      layer.fontSize !== undefined ? clamp(layer.fontSize, 16, 180) : 48;
+      layer.fontSize !== undefined ? clamp(layer.fontSize, 16, 320) : 48;
     const maxWidth =
       layer.maxWidth !== undefined ? clamp(layer.maxWidth, 0.12, 0.94) : 0.84;
 
@@ -446,6 +460,7 @@ export function normalizeAndClampScene(
         ...r,
         color: r.color ? sanitizeColor(r.color, palette[3] ?? '#F8FAFC') : undefined,
         bg: r.bg ? sanitizeColor(r.bg, palette[1] ?? '#F5C451') : undefined,
+        underline: r.underline ? sanitizeColor(r.underline, palette[1] ?? '#F5C451') : undefined,
       })),
       radius: layer.radius !== undefined ? clamp(layer.radius, 0, 200) : undefined,
       animations,
@@ -463,12 +478,27 @@ export function normalizeAndClampScene(
       pattern: scene.background.pattern,
       vignette: scene.background.vignette,
       drift: scene.background.drift,
+      grain: scene.background.grain,
+      motif: scene.background.motif
+        ? {
+            kind: scene.background.motif.kind,
+            corner: scene.background.motif.corner ?? 'tr',
+            color: scene.background.motif.color
+              ? sanitizeColor(scene.background.motif.color, palette[1] ?? '#F5C451')
+              : undefined,
+            opacity:
+              scene.background.motif.opacity !== undefined
+                ? clamp(scene.background.motif.opacity, 0, 1)
+                : 0.16,
+          }
+        : undefined,
       blobs: scene.background.blobs?.map((b) => ({
         x: clamp(b.x, -0.3, 1.3),
         y: clamp(b.y, -0.3, 1.3),
         r: clamp(b.r, 0.05, 1.5),
         color: sanitizeColor(b.color, palette[1] ?? '#F5C451'),
         opacity: b.opacity !== undefined ? clamp(b.opacity, 0, 1) : 0.16,
+        speed: b.speed !== undefined ? clamp(b.speed, 0.1, 3) : undefined,
       })),
       set: scene.background.set,
     },
@@ -486,6 +516,9 @@ export function normalizeAndClampScene(
       easing: k.easing ?? 'easeInOut',
     })),
     kind: scene.kind,
+    layoutFamily: scene.layoutFamily,
+    layoutVariant: scene.layoutVariant,
+    cardFree: scene.cardFree,
     tree: scene.tree,
     fx: scene.fx,
     template: scene.template,
@@ -573,7 +606,10 @@ export const SCENE_RESPONSE_SCHEMA: Record<string, unknown> = {
             type: 'OBJECT',
             required: ['type', 'duration'],
             properties: {
-              type: { type: 'STRING', enum: ['fade', 'slide', 'zoom', 'wipe', 'push', 'none'] },
+              type: {
+                type: 'STRING',
+                enum: ['fade', 'slide', 'zoom', 'wipe', 'push', 'accent-wipe', 'scale-through', 'none'],
+              },
               duration: { type: 'NUMBER' },
             },
           },

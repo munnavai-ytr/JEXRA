@@ -12,11 +12,11 @@ export function classifyTextRole(
   idOrPrefix: string
 ): 'display' | 'headline' | 'title' | 'body' | 'uiMock' | 'caption' {
   if (/^stat_num(_|$)/.test(idOrPrefix)) return 'display';
-  if (/^(title|fb_main|fallback|fallback_txt|sg_val)(_|$)/.test(idOrPrefix)) return 'headline';
+  if (/^(title|fb_main|fallback|fallback_txt|sg_val|numlist_num)(_|$)/.test(idOrPrefix)) return 'headline';
   if (/^(quote_txt|donut_pct)(_|$)/.test(idOrPrefix)) return 'title';
   if (isUiMockPrefix(idOrPrefix)) return 'uiMock';
   if (
-    /^(text|chk_txt|step_txt|stat_lbl|bchart_t|lchart_t|donut_lbl|prog_lbl|cmp_ab|cmp_bb|cmp_at|cmp_bt|tl_lbl|tl_top|tl_bot|flow_t)(_|$)/.test(
+    /^(text|chk_txt|step_txt|stat_lbl|bchart_t|lchart_t|donut_lbl|prog_lbl|cmp_ab|cmp_bb|cmp_at|cmp_bt|tl_lbl|tl_top|tl_bot|flow_t|numlist_txt|quote_auth)(_|$)/.test(
       idOrPrefix
     )
   ) {
@@ -64,7 +64,9 @@ export function shortenTextForLevel(raw: string, level: number): string {
 export function parseHighlightRuns(
   rawText: string,
   baseColor: string,
-  accentColor: string
+  accentColor: string,
+  bgHex = '#0B0B10',
+  useUnderline = false
 ): { text: string; runs?: TextRun[] } {
   if (!rawText.includes('**')) {
     return { text: rawText };
@@ -74,9 +76,19 @@ export function parseHighlightRuns(
 
   const runs: TextRun[] = parts.map((part) => {
     if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      const inner = part.slice(2, -2);
+      if (useUnderline) {
+        return {
+          text: inner,
+          color: ensureReadableColor(accentColor, bgHex, 4.5, baseColor),
+          weight: '800',
+          underline: accentColor,
+        };
+      }
       return {
-        text: part.slice(2, -2),
-        color: accentColor,
+        text: inner,
+        color: ensureReadableColor('#09090B', accentColor, 4.5, '#FFFFFF'),
+        bg: accentColor,
         weight: '800',
       };
     }
@@ -192,13 +204,15 @@ export function makeTextLayer(
   }
 ): SceneLayer {
   const raw = shortenTextForLevel(opts.text, ctx.shortenLevel);
+  const bgHex = opts.bgForContrast || ctx.surfaceBg || ctx.look.bg[0];
   const baseColor = ensureReadableColor(
     opts.color || ctx.look.text,
-    opts.bgForContrast || ctx.surfaceBg || ctx.look.bg[0],
+    bgHex,
     4.5,
     ctx.look.text
   );
-  const parsed = parseHighlightRuns(raw, baseColor, ctx.look.accent);
+  const useUnderline = (ctx.shotIndex ?? 0) % 2 === 1 || ctx.layoutFamily === 'numeral-list';
+  const parsed = parseHighlightRuns(raw, baseColor, ctx.look.accent, bgHex, useUnderline);
   const { cx, cy } = boxCenter(opts.box);
   const start = clamp(opts.start ?? ctx.delay, 0, Math.max(0, ctx.duration - 0.3));
   const role = classifyTextRole(opts.idPrefix);

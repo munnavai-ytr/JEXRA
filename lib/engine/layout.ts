@@ -1,18 +1,26 @@
 import { SceneBackground, SceneItem, SceneLayer } from '@/lib/sceneSchema';
 import { AspectRatio } from '@/lib/types';
 import { compileLeafComponent } from './components';
+import { compileCardFreeFamily } from './components/familyBuilders';
 import { clamp, estimateWords, makeTextLayer, nextId, trackComponent } from './components/helpers';
 import { compileUiShellChrome } from './components/uiKit';
 import { compileShotFx } from './fxCompiler';
 import { getLabels } from './labels';
 import { EngineLook, resolveSurfaceTone } from './looks';
-import { SCENE_KIND_SPECS, normalizeSceneKind } from './sceneKinds';
+import {
+  SCENE_KIND_SPECS,
+  getShotTextSeed,
+  isCardFreeFamily,
+  normalizeSceneKind,
+  pickLayoutVariant,
+} from './sceneKinds';
 import { buildDesignTokens, sizeFor, spaceY, TOKENS } from './tokens';
 import {
   ArtElement,
   BlueprintShot,
   Box,
   ComponentCompileContext,
+  LayoutFamily,
   SceneKind,
   SceneTreeNode,
 } from './types';
@@ -580,21 +588,32 @@ export function layoutAndCompileNode(
 export interface CompiledShotResult {
   scene: SceneItem;
   kind: SceneKind;
+  layoutFamily: LayoutFamily;
+  layoutVariant: number;
   minDuration: number;
   readingWords: number;
   nodeBoxes: Map<string, Box>;
 }
+
+const MOTIF_CORNERS: Array<'tl' | 'tr' | 'bl' | 'br'> = ['tr', 'bl', 'tl', 'br'];
 
 export function buildLookBackground(look: EngineLook, index: number): SceneBackground {
   const angle = 124 + ((index * 23) % 52);
   const flip = index % 2 === 0;
   return {
     type: 'gradient',
-    colors: [look.bg[0], look.bg[1]],
+    colors: [look.bg[0], look.bg[1], look.bg[2]],
     angle,
     pattern: 'paper',
+    grain: true,
     vignette: true,
     drift: true,
+    motif: {
+      kind: index % 2 === 0 ? 'rings' : 'dots',
+      corner: MOTIF_CORNERS[index % MOTIF_CORNERS.length],
+      color: index % 2 === 0 ? look.accent : look.accent2,
+      opacity: look.isLight ? 0.14 : 0.12,
+    },
     blobs: [
       {
         x: flip ? 0.16 : 0.84,
@@ -602,6 +621,7 @@ export function buildLookBackground(look: EngineLook, index: number): SceneBackg
         r: 0.4,
         color: look.accent,
         opacity: 0.13,
+        speed: 0.55,
       },
       {
         x: flip ? 0.84 : 0.16,
@@ -609,6 +629,7 @@ export function buildLookBackground(look: EngineLook, index: number): SceneBackg
         r: 0.34,
         color: look.accent2,
         opacity: 0.1,
+        speed: 0.9,
       },
       {
         x: 0.5 + ((index % 3) - 1) * 0.14,
@@ -616,6 +637,7 @@ export function buildLookBackground(look: EngineLook, index: number): SceneBackg
         r: 0.32,
         color: look.accent,
         opacity: 0.06,
+        speed: 1.25,
       },
     ],
   };
@@ -716,6 +738,8 @@ export function compileShotToScene(
     heroScale?: number;
     addBackdrop?: boolean;
     addExtraMotif?: boolean;
+    layoutFamily?: LayoutFamily;
+    layoutVariant?: number;
     artMap?: Map<string, ArtElement[]>;
     usedComponents?: Record<string, number>;
   }
@@ -724,6 +748,29 @@ export function compileShotToScene(
   const spec = SCENE_KIND_SPECS[kind];
   const initialDur = options.duration ?? Math.max(spec.minDuration, 3.6);
   const tokens = buildDesignTokens(options.width, options.height);
+  const labels = getLabels(options.language);
+  const rootTree: SceneTreeNode =
+    shot.tree && typeof shot.tree === 'object'
+      ? shot.tree
+      : { n: 'title', p: { text: shot.say || labels.keyIdea } };
+
+  const chosenVariant =
+    options.layoutFamily
+      ? {
+          family: options.layoutFamily,
+          variantIndex: options.layoutVariant ?? shot.layoutVariant ?? 0,
+        }
+      : shot.layoutFamily
+        ? {
+            family: shot.layoutFamily,
+            variantIndex: shot.layoutVariant ?? 0,
+          }
+        : pickLayoutVariant(kind, index, getShotTextSeed(shot), { tree: rootTree });
+
+  const layoutFamily: LayoutFamily = chosenVariant.family;
+  const layoutVariant = chosenVariant.variantIndex;
+  const cardFree = isCardFreeFamily(layoutFamily);
+
   const ctx: ComponentCompileContext = {
     look: options.look,
     aspect: options.aspect,
@@ -738,6 +785,8 @@ export function compileShotToScene(
     shortenLevel: options.shortenLevel ?? 0,
     heroScale: options.heroScale,
     shotIndex: index,
+    layoutFamily,
+    layoutVariant,
     artMap: options.artMap,
     nodeBoxes: new Map<string, Box>(),
     usedComponents: options.usedComponents ?? {},
@@ -775,15 +824,23 @@ export function compileShotToScene(
     ctx.screenState = { typingTargets, clickedTargets };
   }
 
-  const labels = getLabels(options.language);
-  const rootTree: SceneTreeNode = shot.tree && typeof shot.tree === 'object'
-    ? shot.tree
-    : { n: 'title', p: { text: shot.say || labels.keyIdea } };
+  // Card-free layout families compile cleanly without enclosing rounded-card wrappers;
+  // explicit `art` shots or `'card'` family (ui-demo / chart / flow / table) use tree compilation.
+  const hasExplicitArt =
+    Boolean(shot.needsArt?.length) && Boolean(options.artMap && options.artMap.size > 0);
+  const compiled =
+    layoutFamily !== 'card' && !hasExplicitArt
+      ? compileCardFreeFamily(layoutFamily, layoutVariant, shot, ctx)
+      : layoutAndCompileNode(rootTree, SAFE_BOX, ctx, 0);
 
-  const compiled = layoutAndCompileNode(rootTree, SAFE_BOX, ctx, 0);
+  if (layoutFamily !== 'card') {
+    trackComponent(ctx, `family:${layoutFamily}`);
+  }
+
   const fxCompiled = compileShotFx(effectiveFx, ctx);
   const motifLayers = buildEdgeMotifLayers(ctx, index, options.addExtraMotif);
-  const backdropLayer = options.addBackdrop ? buildTextBackdropLayer(ctx, compiled.layers) : null;
+  // Never wrap card-free scenes inside an `ink_backdrop` rounded card
+  const backdropLayer = !cardFree && options.addBackdrop ? buildTextBackdropLayer(ctx, compiled.layers) : null;
   const allLayers = [
     ...motifLayers,
     ...(backdropLayer ? [backdropLayer] : []),
@@ -821,6 +878,9 @@ export function compileShotToScene(
     layers: normalizedLayers,
     ...(fxCompiled.camera ? { camera: fxCompiled.camera } : {}),
     kind,
+    layoutFamily,
+    layoutVariant,
+    cardFree,
     tree: rootTree,
     fx: effectiveFx,
   };
@@ -828,6 +888,8 @@ export function compileShotToScene(
   return {
     scene,
     kind,
+    layoutFamily,
+    layoutVariant,
     minDuration: Math.max(spec.minDuration, compiled.minDuration),
     readingWords: Math.max(compiled.readingWords, countPrimaryWords(rootTree)),
     nodeBoxes: ctx.nodeBoxes,

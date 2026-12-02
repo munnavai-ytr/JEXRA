@@ -4,7 +4,13 @@ import { editBlueprintShots } from '@/lib/engine/editor';
 import { buildSmartFallbackDocument } from '@/lib/engine/fallback';
 import { getLabels } from '@/lib/engine/labels';
 import { compileShotToScene } from '@/lib/engine/layout';
-import { fontForLanguageAndLook, LookId, resolveLook } from '@/lib/engine/looks';
+import {
+  fontForLanguageAndLook,
+  LookId,
+  pickNonRepeatingLook,
+  rememberLookUsed,
+  resolveLook,
+} from '@/lib/engine/looks';
 import { inspectSceneQuality, runQualityPass } from '@/lib/engine/quality';
 import {
   ArtElement,
@@ -342,6 +348,7 @@ export async function runStudioEngine(
     const k = s.kind || 'statement';
     report.shotsPerKind[k] = (report.shotsPerKind[k] ?? 0) + 1;
   }
+  rememberLookUsed(resolveLook(sceneDoc.meta.look).id);
   useAppStore.getState().setLastGenerationReport(report.toReport());
 
   input.onProgress?.({
@@ -380,13 +387,15 @@ export async function generateBasicFallbackProject(
   >
 ): Promise<{ sceneDoc: SceneDocument; plan: VideoPlan; modelUsed: string }> {
   const analysis = analyzeEngineInput(input);
+  const chosenFallbackLook = pickNonRepeatingLook(undefined, analysis.sourceText);
   const sceneDoc = await buildSmartFallbackDocument({
     title: input.title,
     analysis,
     aspect: input.aspect,
     resolution: input.resolution,
-    lookId: 'midnight',
+    lookId: chosenFallbackLook,
   });
+  rememberLookUsed(chosenFallbackLook);
 
   const report = new ReportAccumulator();
   report.modelUsed = 'smart-fallback';

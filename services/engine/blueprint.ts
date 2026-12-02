@@ -3,7 +3,7 @@ import { buildBrain } from '@/lib/engine/brain/modules';
 import { ALLOWED_NODE_NAMES, CONTAINER_NODE_NAMES } from '@/lib/engine/components';
 import { buildSmartFallbackShotsForBeats } from '@/lib/engine/fallback';
 import { getLabels } from '@/lib/engine/labels';
-import { LOOK_IDS, LookId, resolveLook } from '@/lib/engine/looks';
+import { getLastUsedLook, LOOK_IDS, LookId, pickNonRepeatingLook, resolveLook } from '@/lib/engine/looks';
 import { salvageBlueprintEnvelope, salvagePlanEnvelope } from '@/lib/engine/salvage';
 import { adaptShotKind, normalizeSceneKind } from '@/lib/engine/sceneKinds';
 import { ensureTreeHasVisual, FlatShotSlots, slotsToTree } from '@/lib/engine/slots';
@@ -52,10 +52,8 @@ function clamp(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, v));
 }
 
-function normalizeLookId(raw: unknown): LookId {
-  const clean = String(raw || '').trim().toLowerCase();
-  if ((LOOK_IDS as readonly string[]).includes(clean)) return clean as LookId;
-  return 'midnight';
+function normalizeLookId(raw: unknown, contextHint = ''): LookId {
+  return pickNonRepeatingLook(typeof raw === 'string' ? raw : '', contextHint);
 }
 
 export function sanitizeFreeTree(
@@ -310,7 +308,12 @@ function buildRangePrompt(params: {
     ? 'Keep the script wording in "say".'
     : 'Write crisp spoken narration in "say" in the target language.';
   const prevNote = prevKinds?.length ? `Do not start with: ${prevKinds.join(', ')}.` : '';
-  const lookRule = lookHint ? `look="${lookHint}".` : 'Pick best look.';
+  const lastLook = getLastUsedLook();
+  const lookRule = lookHint
+    ? `look="${lookHint}".`
+    : lastLook
+      ? `Pick the best look matching topic mood (avoid repeating "${lastLook}" unless topic strongly fits it).`
+      : 'Pick the best look matching the topic mood (mix bright/editorial/bold looks, not always dark).';
 
   return `Create a ${analysis.language} blueprint with EXACTLY ${shotCount} shots (${rangeNote}) for ${analysis.targetSeconds}s total duration.
 Title="${params.title || 'Auto'}". ${lookRule} ${scriptRule} ${prevNote}
@@ -365,7 +368,11 @@ async function runBlueprintShotsCall(params: {
   });
 
   const salvaged = salvageBlueprintEnvelope(res.text);
-  const look = normalizeLookId(salvaged.look || params.defaultLook);
+  const resolvedCandidate =
+    salvaged.look && (LOOK_IDS as readonly string[]).includes(salvaged.look.trim().toLowerCase())
+      ? salvaged.look
+      : params.defaultLook;
+  const look = normalizeLookId(resolvedCandidate, `${params.fallbackTitle} ${params.prompt}`);
   const lang = salvaged.lang?.trim() || params.fallbackLang;
   const L = getLabels(lang);
   const docTitle = salvaged.t?.trim() || params.fallbackTitle || L.untitledVideo;
@@ -493,7 +500,7 @@ export async function generateBlueprint(params: {
       targetShots: analysis.shotCount,
       fallbackTitle: params.title,
       fallbackLang: analysis.language,
-      defaultLook: 'midnight',
+      defaultLook: pickNonRepeatingLook(undefined, analysis.sourceText),
       model: params.model,
       signal: params.signal,
       deadline,
@@ -572,7 +579,7 @@ ${analysis.sourceText.slice(0, 4500)}`,
   const planLang = salvagedPlan.lang?.trim() || analysis.language;
   const planL = getLabels(planLang);
   const planTitle = salvagedPlan.t?.trim() || params.title || planL.untitledVideo;
-  const planLook = normalizeLookId(salvagedPlan.look);
+  const planLook = normalizeLookId(salvagedPlan.look, `${planTitle} ${analysis.sourceText}`);
   const beats: PlannedBeat[] = salvagedPlan.beats
     .map((b, idx) => ({
       k:

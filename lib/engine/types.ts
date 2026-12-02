@@ -23,6 +23,25 @@ export const SCENE_KINDS = [
 
 export type SceneKind = (typeof SCENE_KINDS)[number];
 
+export const LAYOUT_FAMILIES = [
+  'poster',
+  'numeral-list',
+  'versus',
+  'stat-poster',
+  'color-split',
+  'card',
+] as const;
+
+export type LayoutFamily = (typeof LAYOUT_FAMILIES)[number];
+
+export const CARD_FREE_FAMILIES: readonly LayoutFamily[] = [
+  'poster',
+  'numeral-list',
+  'versus',
+  'stat-poster',
+  'color-split',
+];
+
 export interface SceneTreeNode {
   /** Component or container name */
   n: string;
@@ -54,6 +73,8 @@ export interface BlueprintShot {
   say: string;
   tree: SceneTreeNode;
   isFree?: boolean;
+  layoutFamily?: LayoutFamily;
+  layoutVariant?: number;
   slots?: Record<string, unknown>;
   fx?: ShotFxItem[];
   needsArt?: NeedsArtItem[];
@@ -113,6 +134,8 @@ export interface ComponentCompileContext {
   shortenLevel: number;
   heroScale?: number;
   shotIndex?: number;
+  layoutFamily?: LayoutFamily;
+  layoutVariant?: number;
   surfaceBg?: string;
   artMap?: Map<string, ArtElement[]>;
   nodeBoxes: Map<string, Box>;

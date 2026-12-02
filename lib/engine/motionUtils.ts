@@ -231,6 +231,9 @@ export function ensureSceneMotionLanguage(
     }
   }
 
+  // Stagger budget: never let more than 3 foreground layers start in the same 0.05s window
+  layers = enforceStaggerBudget(layers, scene.duration, minIncomingStart);
+
   // Ensure incoming scenes (index > 0) do not start layers/entrance animations before 0.1s inside transition
   if (minIncomingStart > 0) {
     layers = layers.map((l) => ({
@@ -253,4 +256,47 @@ export function ensureSceneMotionLanguage(
     transitionOut: transitionOut ?? scene.transitionOut,
     camera,
   };
+}
+
+function enforceStaggerBudget(
+  layers: SceneItem['layers'],
+  duration: number,
+  minStart: number
+): SceneItem['layers'] {
+  const maxStart = Math.max(minStart + 0.05, duration - 0.55);
+  const bucketCounts = new Map<number, number>();
+  const toBucket = (t: number) => Math.round(t * 20); // 0.05s buckets
+
+  return layers.map((layer) => {
+    if (layer.id.startsWith('motif_')) return layer;
+    let startT = clamp(layer.start ?? minStart, minStart, maxStart);
+    let bucket = toBucket(startT);
+    let count = bucketCounts.get(bucket) ?? 0;
+
+    let attempts = 0;
+    while (count >= 3 && attempts < 12 && startT + 0.08 <= maxStart) {
+      startT = Number(Math.min(maxStart, startT + 0.08).toFixed(2));
+      bucket = toBucket(startT);
+      count = bucketCounts.get(bucket) ?? 0;
+      attempts += 1;
+    }
+
+    bucketCounts.set(bucket, count + 1);
+    const delta = startT - (layer.start ?? startT);
+    if (Math.abs(delta) < 0.005) return layer;
+
+    return {
+      ...layer,
+      start: startT,
+      animations: (layer.animations ?? []).map((a) => {
+        if (ENTRANCE_PRESETS.has(a.preset) && Math.abs(a.start - (layer.start ?? 0)) <= 0.06) {
+          return {
+            ...a,
+            start: clamp(Number((a.start + delta).toFixed(2)), minStart, maxStart),
+          };
+        }
+        return a;
+      }),
+    };
+  });
 }
