@@ -477,6 +477,7 @@ export class GeminiApiError extends Error {
   isIdleTimeout: boolean;
   isCallTimeout: boolean;
   model?: string;
+  usage?: GeminiUsageStats;
 
   constructor(
     message: string,
@@ -486,6 +487,7 @@ export class GeminiApiError extends Error {
       isIdleTimeout?: boolean;
       isCallTimeout?: boolean;
       model?: string;
+      usage?: GeminiUsageStats;
     }
   ) {
     super(message);
@@ -495,6 +497,7 @@ export class GeminiApiError extends Error {
     this.isIdleTimeout = Boolean(opts?.isIdleTimeout);
     this.isCallTimeout = Boolean(opts?.isCallTimeout);
     this.model = opts?.model;
+    this.usage = opts?.usage;
   }
 }
 
@@ -611,6 +614,7 @@ export async function callGeminiStream(
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
     let capTimer: ReturnType<typeof setTimeout> | undefined;
     const attemptAbort = new AbortController();
+    let streamUsage: GeminiUsageStats = { prompt: 0, output: 0, thoughts: 0, total: 0 };
 
     const resetIdleTimer = () => {
       if (idleTimer !== undefined) clearTimeout(idleTimer);
@@ -746,6 +750,7 @@ export async function callGeminiStream(
             thoughts: payload.usageMetadata.thoughtsTokenCount ?? usage.thoughts,
             total: payload.usageMetadata.totalTokenCount ?? usage.total,
           };
+          streamUsage = { ...usage };
         }
       };
 
@@ -843,17 +848,22 @@ export async function callGeminiStream(
           : new DOMException('Aborted', 'AbortError');
       }
 
+      const partialUsage =
+        streamUsage.prompt > 0 || streamUsage.output > 0 || streamUsage.thoughts > 0 || streamUsage.total > 0
+          ? { ...streamUsage }
+          : undefined;
+
       if (callTimedOut) {
         throw new GeminiApiError(
           `Model ${currentModel} exceeded per-call cap (${Math.round(overallCapMs / 1000)}s).`,
-          { isTransient: false, isCallTimeout: true, model: currentModel }
+          { isTransient: false, isCallTimeout: true, model: currentModel, usage: partialUsage }
         );
       }
 
       if (idleTimedOut) {
         lastError = new GeminiApiError(
           `Stream stalled — no data from ${currentModel} for ${Math.round(idleTimeoutMs / 1000)}s.`,
-          { isTransient: true, isIdleTimeout: true, model: currentModel }
+          { isTransient: true, isIdleTimeout: true, model: currentModel, usage: partialUsage }
         );
         if (attempt < maxAttempts - 1) {
           continue;
@@ -862,6 +872,9 @@ export async function callGeminiStream(
       }
 
       if (err instanceof GeminiApiError) {
+        if (partialUsage && !err.usage) {
+          err.usage = partialUsage;
+        }
         lastError = err;
         if (!err.isTransient || attempt >= maxAttempts - 1) {
           throw err;
@@ -875,7 +888,7 @@ export async function callGeminiStream(
 
       lastError = new GeminiApiError(
         err instanceof Error ? err.message : 'Network error streaming Gemini API.',
-        { isTransient: true, model: currentModel }
+        { isTransient: true, model: currentModel, usage: partialUsage }
       );
       if (attempt < maxAttempts - 1) {
         continue;

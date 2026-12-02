@@ -1,6 +1,7 @@
 import { SceneItem, SceneTransition } from '@/lib/sceneSchema';
 import { AspectRatio } from '@/lib/types';
-import { clamp } from './components/helpers';
+import { clamp, estimateWords } from './components/helpers';
+import { getLabels } from './labels';
 import { CompiledShotResult, compileShotToScene } from './layout';
 import { EngineLook, fontForLanguageAndLook } from './looks';
 import {
@@ -87,14 +88,16 @@ function upgradeTextOnlyShot(
           ],
         },
       },
-      'checklist'
+      'checklist',
+      language
     );
   }
 
   // Fallback upgrade: inject relevant hero icon so the shot has a visual anchor
+  const labels = getLabels(language);
   const existingTree = shot.tree && typeof shot.tree === 'object'
     ? shot.tree
-    : { n: 'title', p: { text: shot.say || 'Key Point', size: 'lg' } };
+    : { n: 'title', p: { text: shot.say || labels.keyPoint, size: 'lg' } };
   const heroIcon = {
     n: 'icon',
     p: {
@@ -172,7 +175,7 @@ export function editBlueprintShots(params: {
           windowKinds.filter((k) => k === cand).length < 2
       );
       if (replacement) {
-        workingShots[i] = adaptShotKind(workingShots[i], replacement);
+        workingShots[i] = adaptShotKind(workingShots[i], replacement, params.language);
       }
     }
   }
@@ -220,7 +223,15 @@ export function editBlueprintShots(params: {
     return Math.max(c.readingWords, layerWords);
   });
 
-  // 3) Compute natural durations per shot
+  // 3) Compute natural durations per shot (capped at 7.0s unless narration reading requires longer)
+  const wps = params.language === 'bn' ? 2.2 : 2.5;
+  const maxDurForShot = (idx: number): number => {
+    const narrationDur = estimateWords(workingShots[idx]?.say) / wps + 0.8;
+    const visualDur = probeWords[idx] / 3 + 0.7;
+    const needed = Math.max(narrationDur, visualDur);
+    return needed > 7.0 ? Math.min(16, Number(needed.toFixed(2))) : 7.0;
+  };
+
   let durations = probeCompiled.map((c, idx) => {
     const readingDur = probeWords[idx] / 3 + 0.7;
     let d = Math.max(c.minDuration, readingDur, 2.2);
@@ -228,15 +239,15 @@ export function editBlueprintShots(params: {
       d = clamp(Math.max(d, readingDur), 2.5, 4.2);
     }
     if (idx === probeCompiled.length - 1) {
-      d += 1.2; // Ending hold
+      d += 1.0; // Ending hold (still obeys maxDurForShot)
     }
     if (idx > 0 && Math.abs(d - probeCompiled[idx - 1].minDuration) < 0.2) {
       d += idx % 2 === 0 ? 0.3 : -0.15;
     }
-    return clamp(Number(d.toFixed(2)), 2.2, 16);
+    return clamp(Number(d.toFixed(2)), 2.2, maxDurForShot(idx));
   });
 
-  // Scale toward targetSeconds while keeping total within ±25% and preserving reading floor
+  // Scale toward targetSeconds while keeping total within ±25% and preserving reading floor + <= 7s cap
   const rawTotal = durations.reduce((a, b) => a + b, 0);
   const minTotal = params.targetSeconds * 0.78;
   const maxTotal = params.targetSeconds * 1.22;
@@ -245,8 +256,9 @@ export function editBlueprintShots(params: {
     const scale = clampedTarget / Math.max(1, rawTotal);
     durations = durations.map((d, idx) => {
       const readingFloor = probeWords[idx] / 3 + 0.65;
-      const floorDur = Math.max(2.2, probeCompiled[idx].minDuration * 0.9, readingFloor);
-      const scaled = clamp(Number((d * scale).toFixed(2)), floorDur, 16);
+      const cap = maxDurForShot(idx);
+      const floorDur = Math.min(cap, Math.max(2.2, probeCompiled[idx].minDuration * 0.9, readingFloor));
+      const scaled = clamp(Number((d * scale).toFixed(2)), floorDur, cap);
       return idx === 0 && probeCompiled[0].kind === 'hook'
         ? clamp(Math.max(scaled, readingFloor), 2.5, 4.2)
         : scaled;

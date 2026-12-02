@@ -10,6 +10,7 @@ import { InputAnalysis } from './analysis';
 import { classifyTextRole } from './components/helpers';
 import { editBlueprintShots } from './editor';
 import { pickIcon } from './iconPicker';
+import { getLabels } from './labels';
 import { fontForLanguageAndLook, resolveLook, EngineLook } from './looks';
 import { runQualityPass } from './quality';
 import { normalizeSceneKind } from './sceneKinds';
@@ -87,10 +88,11 @@ function detectBeatKindAndSlots(
   segment: string,
   idx: number,
   total: number,
-  look: EngineLook,
+  _look: EngineLook,
   lang: string,
   preferredKind?: string
 ): { k: SceneKind; slots: FlatShotSlots } {
+  const L = getLabels(lang);
   const trimmed = segment.trim();
   const icon = pickIcon(trimmed, lang);
 
@@ -110,7 +112,7 @@ function detectBeatKindAndSlots(
       k: 'cta',
       slots: {
         h: extractShortHeadline(trimmed),
-        sub: lang === 'bn' ? 'এখনই শুরু করুন' : 'Start Today',
+        sub: L.startToday,
         icon: pickIcon(trimmed, lang, 'cta'),
       },
     };
@@ -186,7 +188,7 @@ function detectBeatKindAndSlots(
           pre,
           suf,
           label: extractShortHeadline(trimmed),
-          h: 'KEY METRIC',
+          h: L.keyMetric,
           icon,
         },
       };
@@ -222,10 +224,11 @@ export function buildSmartFallbackShotsForBeats(params: {
   lookId?: string;
   lang: string;
 }): BlueprintShot[] {
+  const L = getLabels(params.lang);
   const look = resolveLook(params.lookId);
   const total = params.beats.length;
   return params.beats.map((beat, idx) => {
-    const text = (beat.idea || '').trim() || `Key Point ${idx + 1}`;
+    const text = (beat.idea || '').trim() || `${L.keyPoint} ${idx + 1}`;
     const detected = detectBeatKindAndSlots(
       text,
       idx,
@@ -244,14 +247,19 @@ export function buildSmartFallbackShotsForBeats(params: {
   });
 }
 
-function buildGroupedSegmentsForShortOrFullFallback(sourceText: string, maxShots: number): string[] {
+function buildGroupedSegmentsForShortOrFullFallback(
+  sourceText: string,
+  maxShots: number,
+  lang = 'en'
+): string[] {
+  const L = getLabels(lang);
   const rawSentences = sourceText
     .split(/(?<=[.!?।؟])\s+|\n+/)
     .map((s) => s.trim())
     .filter(Boolean);
 
   if (rawSentences.length === 0) {
-    return ['Focus on your core message', 'Keep every frame clean and clear', 'Publish with confidence'];
+    return [L.focusCoreMessage, L.keepFramesClear, L.publishConfidence];
   }
 
   // Less than 3 sentences -> produce a short, honest 3-5 shot sequence (<= 20s) without repeating
@@ -263,15 +271,14 @@ function buildGroupedSegmentsForShortOrFullFallback(sourceText: string, maxShots
     const single = rawSentences.join(' ');
     const words = single.split(/\s+/).filter(Boolean);
     if (words.length <= 10) {
-      // Short topic without stretching or repeating: 3 complementary non-repeating cards
       const titlePhrase = words.join(' ');
+      const phraseLower = lang === 'en' ? titlePhrase.toLowerCase() : titlePhrase;
       return [
         titlePhrase,
-        `Why ${titlePhrase.toLowerCase()} matters`,
-        `Put ${titlePhrase.toLowerCase()} into action`,
+        L.whyPrefix(phraseLower),
+        L.actionPrefixPhrase(phraseLower),
       ];
     }
-    // Split long single sentence cleanly at middle natural word boundary into 3 parts (no overlap/repeats)
     const third = Math.ceil(words.length / 3);
     return [
       words.slice(0, third).join(' '),
@@ -285,7 +292,6 @@ function buildGroupedSegmentsForShortOrFullFallback(sourceText: string, maxShots
     return units;
   }
 
-  // Group adjacent short sentences cleanly rather than chopping or repeating
   const grouped: string[] = [];
   const groupSize = Math.ceil(units.length / maxShots);
   for (let i = 0; i < units.length; i += groupSize) {
@@ -298,10 +304,6 @@ function buildGroupedSegmentsForShortOrFullFallback(sourceText: string, maxShots
 /**
  * Smart deterministic local fallback (used ONLY when explicitly requested via
  * "Make a basic version" or in automated fallback tests).
- * - Never chops words mid-phrase
- * - Never repeats fragments
- * - Short inputs (<3 sentences) stay short (3-5 shots, <= 20s)
- * - Large typography (>=7% title, >=4.5% body at 720p) + varied kinds + icons
  */
 export async function buildSmartFallbackDocument(params: {
   title?: string;
@@ -310,6 +312,7 @@ export async function buildSmartFallbackDocument(params: {
   resolution: VideoResolution;
   lookId?: string;
 }): Promise<SceneDocument> {
+  const L = getLabels(params.analysis.language);
   const look = resolveLook(params.lookId);
   const rawSentenceCount = params.analysis.sourceText
     .split(/(?<=[.!?।؟])\s+|\n+/)
@@ -318,7 +321,11 @@ export async function buildSmartFallbackDocument(params: {
 
   const isVeryShortSource = rawSentenceCount < 3;
   const maxShots = isVeryShortSource ? 5 : Math.min(24, Math.max(4, params.analysis.shotCount));
-  const segments = buildGroupedSegmentsForShortOrFullFallback(params.analysis.sourceText, maxShots);
+  const segments = buildGroupedSegmentsForShortOrFullFallback(
+    params.analysis.sourceText,
+    maxShots,
+    params.analysis.language
+  );
 
   const rawShots: BlueprintShot[] = segments.map((seg, idx) => {
     const detected = detectBeatKindAndSlots(seg, idx, segments.length, look, params.analysis.language);
@@ -348,7 +355,6 @@ export async function buildSmartFallbackDocument(params: {
     usedComponents,
   });
 
-  // Enforce semantic token floors from Design Tokens
   const boostedScenes: SceneItem[] = edited.scenes.map((scene) => {
     const layers = scene.layers.map((l) => {
       if (l.type !== 'text') return l;
@@ -375,7 +381,7 @@ export async function buildSmartFallbackDocument(params: {
 
   const rawTotal = Number(boostedScenes.reduce((acc, s) => acc + s.duration, 0).toFixed(2));
   const meta: SceneDocument['meta'] = {
-    title: params.title?.trim() || extractShortHeadline(segments[0]) || 'Basic Video',
+    title: params.title?.trim() || extractShortHeadline(segments[0]) || L.basicVideo,
     aspect: params.aspect,
     width,
     height,

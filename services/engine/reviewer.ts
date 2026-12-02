@@ -1,35 +1,100 @@
+import { DetectedLanguage, InputAnalysis } from '@/lib/engine/analysis';
+import { buildBrain } from '@/lib/engine/brain/modules';
+import { guardAndRepairBlueprint } from '@/lib/engine/contentGuard';
+import { getLabels, normalizeLabelLang } from '@/lib/engine/labels';
 import { compileShotToScene } from '@/lib/engine/layout';
 import { EngineLook } from '@/lib/engine/looks';
+import { ensureSceneMotionLanguage } from '@/lib/engine/motionUtils';
 import { runQualityPass } from '@/lib/engine/quality';
-import { adaptShotKind, normalizeSceneKind } from '@/lib/engine/sceneKinds';
-import { ArtElement, BlueprintShot, SceneTreeNode } from '@/lib/engine/types';
+import { normalizeSceneKind } from '@/lib/engine/sceneKinds';
+import { ArtElement, BlueprintShot } from '@/lib/engine/types';
+import { LlmContentPart, LlmProvider } from '@/lib/llm/provider';
 import { getDimensionsForAspect, SceneDocument, SceneItem } from '@/lib/sceneSchema';
 import { createRendererCache, renderFrame } from '@/src/lib/renderer';
-import { callGemini, GeminiContentPart } from '@/services/gemini';
-import { extractJsonObjectText, ReportAccumulator } from './reliableGemini';
+import { sanitizeBlueprintShot } from './blueprint';
+import {
+  extractJsonObjectText,
+  GlobalDeadline,
+  ReportAccumulator,
+  resolveProvider,
+} from './reliableGemini';
 
-interface ReviewFeedbackItem {
-  shot: number;
-  ok: boolean;
+export interface ContactSheetSpec {
+  sheetIndex: number;
+  cols: number;
+  rows: number;
+  shotIndices: number[];
+}
+
+export interface RenderedContactSheet extends ContactSheetSpec {
+  width: number;
+  height: number;
+  base64: string;
+}
+
+interface ReviewCritiqueItem {
+  n?: number;
+  shot?: number;
+  ok?: boolean;
   issue?: string;
-  fix?: {
-    kind?: string;
-    shorten?: boolean;
-    recolor?: boolean;
-    icon?: string;
-  };
+  note?: string;
+}
+
+const MAX_FRAMES_PER_SHEET = 12;
+const MAX_SHEETS = 2;
+const CONTACT_SHEET_COLS = 4;
+const MAX_FLAGGED_REWRITES = 4;
+
+/**
+ * Pure layout calculator for packing rendered shot frames into <=2 contact sheets
+ * of 4 columns x up to 3 rows (max 12 frames per sheet, max 24 shots total).
+ */
+export function packContactSheetLayout(shotCount: number): ContactSheetSpec[] {
+  const capped = Math.max(0, Math.min(shotCount, MAX_FRAMES_PER_SHEET * MAX_SHEETS));
+  if (capped === 0) return [];
+
+  const sheets: ContactSheetSpec[] = [];
+  for (let start = 0, sheetIndex = 0; start < capped && sheetIndex < MAX_SHEETS; sheetIndex++) {
+    const end = Math.min(capped, start + MAX_FRAMES_PER_SHEET);
+    const shotIndices: number[] = [];
+    for (let i = start; i < end; i++) shotIndices.push(i);
+    const cols = Math.min(CONTACT_SHEET_COLS, Math.max(1, shotIndices.length));
+    const rows = Math.ceil(shotIndices.length / cols);
+    sheets.push({
+      sheetIndex,
+      cols,
+      rows,
+      shotIndices,
+    });
+    start = end;
+  }
+  return sheets;
+}
+
+function makeScratchCanvas(
+  w: number,
+  h: number
+): HTMLCanvasElement | OffscreenCanvas | null {
+  if (typeof OffscreenCanvas !== 'undefined') {
+    return new OffscreenCanvas(w, h);
+  }
+  if (typeof document !== 'undefined') {
+    return Object.assign(document.createElement('canvas'), { width: w, height: h });
+  }
+  return null;
 }
 
 async function canvasToJpegBase64(
-  canvas: HTMLCanvasElement | OffscreenCanvas
+  canvas: HTMLCanvasElement | OffscreenCanvas,
+  quality = 0.7
 ): Promise<string | null> {
   if ('toDataURL' in canvas && typeof canvas.toDataURL === 'function') {
-    const url = canvas.toDataURL('image/jpeg', 0.7);
+    const url = canvas.toDataURL('image/jpeg', quality);
     const idx = url.indexOf(',');
     return idx >= 0 ? url.slice(idx + 1) : null;
   }
   if ('convertToBlob' in canvas && typeof canvas.convertToBlob === 'function') {
-    const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.7 });
+    const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
     const buf = await blob.arrayBuffer();
     const bytes = new Uint8Array(buf);
     let bin = '';
@@ -39,18 +104,168 @@ async function canvasToJpegBase64(
   return null;
 }
 
-function updateIconsInTree(node: SceneTreeNode | undefined, iconName: string): SceneTreeNode | undefined {
-  if (!node) return node;
-  const next: SceneTreeNode = { ...node };
-  if (next.n === 'icon') {
-    next.p = { ...(next.p || {}), name: iconName };
+/**
+ * Renders 1 representative frame per shot (~256px short side) into 4-column JPEG
+ * contact sheets with crisp corner shot numbers. Max 12 frames/sheet, max 2 sheets.
+ */
+export async function buildContactSheets(
+  sceneDoc: SceneDocument,
+  options?: { shortSide?: number; jpegQuality?: number }
+): Promise<RenderedContactSheet[]> {
+  const shortSide = options?.shortSide ?? 256;
+  const jpegQuality = options?.jpegQuality ?? 0.7;
+  const specs = packContactSheetLayout(sceneDoc.scenes.length);
+  if (specs.length === 0) return [];
+
+  const dims = getDimensionsForAspect(sceneDoc.meta.aspect, '480p');
+  const scale = shortSide / Math.min(dims.width, dims.height);
+  const cellW = Math.max(128, Math.round(dims.width * scale));
+  const cellH = Math.max(128, Math.round(dims.height * scale));
+
+  const cellCanvas = makeScratchCanvas(cellW, cellH);
+  const cellCtx = cellCanvas?.getContext('2d') as
+    | CanvasRenderingContext2D
+    | OffscreenCanvasRenderingContext2D
+    | null
+    | undefined;
+  if (!cellCanvas || !cellCtx) return [];
+
+  const cache = createRendererCache();
+  const sheets: RenderedContactSheet[] = [];
+
+  for (const spec of specs) {
+    const sheetW = spec.cols * cellW;
+    const sheetH = spec.rows * cellH;
+    const sheetCanvas = makeScratchCanvas(sheetW, sheetH);
+    const sheetCtx = sheetCanvas?.getContext('2d') as
+      | CanvasRenderingContext2D
+      | OffscreenCanvasRenderingContext2D
+      | null
+      | undefined;
+    if (!sheetCanvas || !sheetCtx) continue;
+
+    sheetCtx.fillStyle = '#09090B';
+    sheetCtx.fillRect(0, 0, sheetW, sheetH);
+
+    for (let k = 0; k < spec.shotIndices.length; k++) {
+      const idx = spec.shotIndices[k];
+      const scene = sceneDoc.scenes[idx];
+      if (!scene) continue;
+
+      const sampleTime = Math.min(
+        scene.duration * 0.72,
+        Math.max(0.25, scene.duration - 0.1)
+      );
+      const singleDoc: SceneDocument = {
+        meta: { ...sceneDoc.meta, width: cellW, height: cellH, totalDuration: scene.duration },
+        scenes: [{ ...scene, transitionOut: { type: 'none', duration: 0 } }],
+      };
+      renderFrame(cellCtx, singleDoc, sampleTime, cellW, cellH, {
+        cache,
+        lowEndMode: true,
+      });
+
+      const col = k % spec.cols;
+      const row = Math.floor(k / spec.cols);
+      const ox = col * cellW;
+      const oy = row * cellH;
+
+      sheetCtx.drawImage(cellCanvas as CanvasImageSource, ox, oy, cellW, cellH);
+
+      // Subtle 1px divider border around each cell
+      sheetCtx.strokeStyle = 'rgba(255,255,255,0.22)';
+      sheetCtx.lineWidth = 2;
+      sheetCtx.strokeRect(ox + 1, oy + 1, cellW - 2, cellH - 2);
+
+      // Corner number badge
+      const badgeSize = Math.max(24, Math.round(Math.min(cellW, cellH) * 0.12));
+      sheetCtx.fillStyle = 'rgba(0,0,0,0.82)';
+      sheetCtx.fillRect(ox + 6, oy + 6, badgeSize + 10, badgeSize);
+      sheetCtx.fillStyle = '#F8FAFC';
+      sheetCtx.font = `700 ${Math.round(badgeSize * 0.62)}px Inter, sans-serif`;
+      sheetCtx.textAlign = 'center';
+      sheetCtx.textBaseline = 'middle';
+      sheetCtx.fillText(String(idx + 1), ox + 6 + (badgeSize + 10) / 2, oy + 6 + badgeSize / 2);
+    }
+
+    const base64 = await canvasToJpegBase64(sheetCanvas, jpegQuality);
+    if (base64) {
+      sheets.push({
+        ...spec,
+        width: sheetW,
+        height: sheetH,
+        base64,
+      });
+    }
   }
-  if (Array.isArray(next.c)) {
-    next.c = next.c.map((ch) => updateIconsInTree(ch, iconName) || ch);
-  }
-  return next;
+
+  return sheets;
 }
 
+function parseCritiqueItems(rawText: string): ReviewCritiqueItem[] {
+  const clean = extractJsonObjectText(rawText);
+  try {
+    const parsed = JSON.parse(clean) as unknown;
+    if (Array.isArray(parsed)) return parsed as ReviewCritiqueItem[];
+    if (parsed && typeof parsed === 'object') {
+      const obj = parsed as Record<string, unknown>;
+      if (Array.isArray(obj.shots)) return obj.shots as ReviewCritiqueItem[];
+      if (Array.isArray(obj.items)) return obj.items as ReviewCritiqueItem[];
+      if (Array.isArray(obj.reviews)) return obj.reviews as ReviewCritiqueItem[];
+    }
+  } catch {
+    // ignore invalid critique payload
+  }
+  return [];
+}
+
+function parseRewriteItems(
+  rawText: string
+): Array<{ index?: number; n?: number; k?: unknown; say?: unknown; tree?: unknown; fx?: unknown }> {
+  const clean = extractJsonObjectText(rawText);
+  try {
+    const parsed = JSON.parse(clean) as unknown;
+    if (Array.isArray(parsed)) return parsed;
+    if (parsed && typeof parsed === 'object') {
+      const obj = parsed as Record<string, unknown>;
+      if (Array.isArray(obj.shots)) return obj.shots;
+      if (Array.isArray(obj.rewritten)) return obj.rewritten;
+    }
+  } catch {
+    // ignore invalid rewrite payload
+  }
+  return [];
+}
+
+function buildReviewAnalysis(sceneDoc: SceneDocument): InputAnalysis {
+  const lang = normalizeLabelLang(sceneDoc.meta.language) as DetectedLanguage;
+  const sourceText = [
+    sceneDoc.meta.title,
+    ...sceneDoc.scenes.map((s) => s.narration || ''),
+  ]
+    .filter(Boolean)
+    .join('\n');
+  return {
+    language: lang,
+    sourceText,
+    wordCount: sourceText.split(/\s+/).filter(Boolean).length,
+    isScript: sceneDoc.scenes.length > 6,
+    targetSeconds: sceneDoc.meta.totalDuration || 30,
+    shotCount: sceneDoc.scenes.length,
+    wordsPerSecond: lang === 'bn' ? 2.2 : 2.5,
+    hasNumbers: /\d/.test(sourceText),
+    isHowTo: /how to|step|কিভাবে|ধাপ/i.test(sourceText),
+  };
+}
+
+/**
+ * "Best" quality visual review:
+ *   1) Verifies provider vision support.
+ *   2) Builds <= 2 contact sheets (1 frame/shot @ ~256px short side, 4 cols, <=12/sheet, JPEG 0.7).
+ *   3) Sends ONE vision critique call returning compact per-shot pass/fail + reason.
+ *   4) Sends ONE batched rewrite call (<= 4 flagged shots), recompiles only touched shots,
+ *      and runs quality pass once (no second vision loop).
+ */
 export async function reviewRenderedVideoWithAi(params: {
   sceneDoc: SceneDocument;
   shots: BlueprintShot[];
@@ -59,123 +274,195 @@ export async function reviewRenderedVideoWithAi(params: {
   model?: string;
   signal?: AbortSignal;
   report?: ReportAccumulator;
+  provider?: LlmProvider;
+  deadline?: GlobalDeadline;
 }): Promise<SceneDocument> {
   const { sceneDoc, shots, look } = params;
-  const frameCount = Math.min(12, sceneDoc.scenes.length);
-  if (frameCount === 0) return sceneDoc;
-
-  const dims = getDimensionsForAspect(sceneDoc.meta.aspect, '480p');
-  const scale = 320 / Math.min(dims.width, dims.height);
-  const w = Math.max(160, Math.round(dims.width * scale));
-  const h = Math.max(160, Math.round(dims.height * scale));
-
-  const canvas =
-    typeof OffscreenCanvas !== 'undefined'
-      ? new OffscreenCanvas(w, h)
-      : typeof document !== 'undefined'
-        ? Object.assign(document.createElement('canvas'), { width: w, height: h })
-        : null;
-  const ctx = canvas?.getContext('2d') as
-    | CanvasRenderingContext2D
-    | OffscreenCanvasRenderingContext2D
-    | null
-    | undefined;
-  if (!canvas || !ctx) return sceneDoc;
-
-  const parts: GeminiContentPart[] = [];
-  const cache = createRendererCache();
-  for (let i = 0; i < frameCount; i++) {
-    const scene = sceneDoc.scenes[i];
-    const singleDoc: SceneDocument = {
-      meta: { ...sceneDoc.meta, width: w, height: h, totalDuration: scene.duration },
-      scenes: [{ ...scene, transitionOut: { type: 'none', duration: 0 } }],
-    };
-    renderFrame(ctx, singleDoc, Math.min(scene.duration * 0.7, scene.duration - 0.1), w, h, {
-      cache,
-      lowEndMode: true,
-    });
-    const b64 = await canvasToJpegBase64(canvas);
-    if (b64) {
-      parts.push({ inlineData: { mimeType: 'image/jpeg', data: b64 } });
-    }
-  }
-
-  if (parts.length === 0) return sceneDoc;
-
-  parts.push({
-    text: `Inspect these ${parts.length} rendered video frames (shots 1..${parts.length}). Look for clipping, unreadable text, overlap, or mismatched icon.
-Return ONLY JSON array: [{"shot":1,"ok":true},{"shot":2,"ok":false,"issue":"short reason","fix":{"kind":"statement","shorten":true,"recolor":false,"icon":"bulb"}}].
-Only flag shots that genuinely need a fix.`,
-  });
+  const startReviewAt = Date.now();
 
   try {
-    const res = await callGemini('Visual quality review', {
+    if (sceneDoc.scenes.length === 0) return sceneDoc;
+
+    const provider = resolveProvider(params.provider);
+    if (!provider.capabilities.vision) {
+      if (params.report) {
+        params.report.reviewSkippedReason = `Vision review skipped: provider "${provider.name}" has no vision capability.`;
+      }
+      return sceneDoc;
+    }
+
+    const sheets = await buildContactSheets(sceneDoc);
+    if (sheets.length === 0) {
+      if (params.report) {
+        params.report.reviewSkippedReason = 'Vision review skipped: contact sheet rendering unavailable.';
+      }
+      return sceneDoc;
+    }
+
+    const totalInspected = sheets.reduce((acc, s) => acc + s.shotIndices.length, 0);
+    const lang = normalizeLabelLang(sceneDoc.meta.language);
+    const labels = getLabels(lang);
+
+    const critiqueParts: LlmContentPart[] = [
+      ...sheets.map((s) => ({
+        inlineData: { mimeType: 'image/jpeg', data: s.base64 },
+      })),
+      {
+        text: [
+          `Inspect the ${totalInspected} numbered video frames in ${sheets.length} contact sheet(s) for title "${sceneDoc.meta.title}" (language: ${lang}).`,
+          `Check strictly for: clipped/overlapping text, unreadable contrast, canned placeholders ("Key Point", "Step 1"), wrong language script, weak empty visuals, or awkward hierarchy.`,
+          `Return ONLY compact JSON array (one entry per inspected shot 1..${totalInspected}):`,
+          `[{"n":1,"ok":true},{"n":2,"ok":false,"issue":"short defect","note":"concrete fix"}]`,
+          `Only mark "ok":false for shots with real visual or text defects.`,
+        ].join('\n'),
+      },
+    ];
+
+    const cStart = Date.now();
+    const critiqueRes = await provider.generate({
+      prompt: 'Inspect video contact sheet frames.',
       model: params.model,
-      parts,
-      maxOutputTokens: 1500,
+      parts: critiqueParts,
+      maxOutputTokens: 1200,
+      temperature: 0.2,
+      thinking: 'off',
+      responseMimeType: 'application/json',
+      suppressToast: true,
+      signal: params.signal,
+    });
+    params.report?.recordCall(critiqueRes, 'review_critique', cStart);
+    if (params.report) {
+      params.report.reviewTokens +=
+        critiqueRes.usage.total ||
+        critiqueRes.usage.prompt + critiqueRes.usage.output + critiqueRes.usage.thoughts;
+    }
+
+    const items = parseCritiqueItems(critiqueRes.text);
+    const flagged = items
+      .filter((item) => item && item.ok === false)
+      .map((item) => {
+        const shotNum = Number(item.n ?? item.shot);
+        const idx = shotNum - 1;
+        return {
+          idx,
+          n: shotNum,
+          issue: (item.issue || 'visual/text defect').trim(),
+          note: (item.note || 'improve layout and clarity').trim(),
+        };
+      })
+      .filter((f) => Number.isInteger(f.idx) && f.idx >= 0 && f.idx < sceneDoc.scenes.length)
+      .slice(0, MAX_FLAGGED_REWRITES);
+
+    if (flagged.length === 0) {
+      return sceneDoc;
+    }
+
+    if (params.deadline?.isExpired(2500)) {
+      params.report?.addWarning('Best review critique completed; skipped rewrite due to deadline.');
+      return sceneDoc;
+    }
+
+    const updatedShots = [...shots];
+    const updatedScenes: SceneItem[] = [...sceneDoc.scenes];
+    const analysis = buildReviewAnalysis(sceneDoc);
+    const brain = buildBrain(analysis, { mode: 'rewrite' });
+
+    const rewriteRequestItems = flagged.map((f) => {
+      const existingShot = updatedShots[f.idx];
+      const scene = updatedScenes[f.idx];
+      return {
+        index: f.idx,
+        n: f.n,
+        k: existingShot?.k ?? normalizeSceneKind(scene.kind),
+        say: existingShot?.say ?? scene.narration ?? sceneDoc.meta.title,
+        issue: f.issue,
+        note: f.note,
+        tree: existingShot?.tree ?? scene.tree,
+      };
+    });
+
+    const rStart = Date.now();
+    const rewriteRes = await provider.generate({
+      systemInstruction: brain.systemInstruction,
+      prompt: [
+        `REWRITE ONLY THESE ${rewriteRequestItems.length} FLAGGED SHOTS for "${sceneDoc.meta.title}" in language "${lang}".`,
+        `Address every "issue" and "note". Keep strong hero visual contrast and target-language copy.`,
+        `Return ONLY JSON: {"shots":[{"index":0,"k":"...","say":"...","slots":{...}}]} (or "tree" for ui-demo/free).`,
+        JSON.stringify(rewriteRequestItems),
+      ].join('\n'),
+      model: params.model,
+      maxOutputTokens: Math.min(3600, Math.max(1000, rewriteRequestItems.length * 360 + 450)),
       temperature: 0.3,
       thinking: 'off',
       responseMimeType: 'application/json',
       suppressToast: true,
       signal: params.signal,
     });
-    params.report?.recordCall(res);
+    params.report?.recordCall(rewriteRes, 'review_rewrite', rStart);
+    if (params.report) {
+      params.report.reviewTokens +=
+        rewriteRes.usage.total ||
+        rewriteRes.usage.prompt + rewriteRes.usage.output + rewriteRes.usage.thoughts;
+    }
 
-    const parsed = JSON.parse(extractJsonObjectText(res.text)) as unknown;
-    if (!Array.isArray(parsed)) return sceneDoc;
-
+    const rewritten = parseRewriteItems(rewriteRes.text);
     const touchedIndices = new Set<number>();
-    const updatedShots = [...shots];
-    const updatedScenes: SceneItem[] = [...sceneDoc.scenes];
 
-    for (const rawItem of parsed as ReviewFeedbackItem[]) {
-      const idx = Number(rawItem?.shot) - 1;
-      if (!Number.isInteger(idx) || idx < 0 || idx >= updatedScenes.length || rawItem.ok) continue;
-      const fix = rawItem.fix;
-      if (!fix) continue;
+    for (let i = 0; i < rewritten.length; i++) {
+      const cand = rewritten[i];
+      const idx =
+        typeof cand.index === 'number' && cand.index >= 0 && cand.index < updatedScenes.length
+          ? cand.index
+          : typeof cand.n === 'number' && cand.n >= 1 && cand.n <= updatedScenes.length
+            ? cand.n - 1
+            : flagged[i]?.idx;
+      if (idx === undefined || idx < 0 || idx >= updatedScenes.length) continue;
 
-      let shot = updatedShots[idx] || {
-        k: normalizeSceneKind(updatedScenes[idx].kind),
-        say: updatedScenes[idx].narration,
-        tree: { n: 'title', p: { text: updatedScenes[idx].narration || 'Key Point' } },
-      };
+      const prevScene = updatedScenes[idx];
+      const fallbackSay =
+        updatedShots[idx]?.say || prevScene.narration || sceneDoc.meta.title || labels.keyIdea;
+      const sanitized = sanitizeBlueprintShot(cand, fallbackSay, look.id, lang);
 
-      if (fix.kind) {
-        shot = adaptShotKind(shot, normalizeSceneKind(fix.kind));
-      }
-      if (fix.icon) {
-        shot = { ...shot, tree: updateIconsInTree(shot.tree, fix.icon) || shot.tree };
-      }
-
-      const recompiled = compileShotToScene(shot, idx, {
+      // Run 0-token local content guard pass on the rewritten shot
+      const localGuarded = await guardAndRepairBlueprint({
+        blueprint: {
+          t: sceneDoc.meta.title,
+          lang,
+          look: look.id,
+          shots: [sanitized],
+        },
+        analysis,
+        report: undefined,
+      });
+      const cleanShot = localGuarded.blueprint.shots[0] || sanitized;
+      const compiled = compileShotToScene(cleanShot, idx, {
         look,
         aspect: sceneDoc.meta.aspect,
         width: sceneDoc.meta.width,
         height: sceneDoc.meta.height,
-        language: sceneDoc.meta.language,
-        duration: updatedScenes[idx].duration,
-        shortenLevel: fix.shorten ? 1 : 0,
+        language: lang,
+        duration: prevScene.duration,
         artMap: params.artMap,
       });
+      const normalized = ensureSceneMotionLanguage(
+        compiled.scene,
+        cleanShot.k,
+        idx,
+        prevScene.transitionOut
+      );
 
-      const recoloredLayers = fix.recolor
-        ? recompiled.scene.layers.map((l) =>
-            l.type === 'text' ? { ...l, color: look.isLight ? '#111827' : '#FFFFFF', opacity: 1 } : l
-          )
-        : recompiled.scene.layers;
-
-      updatedShots[idx] = shot;
+      updatedShots[idx] = cleanShot;
       updatedScenes[idx] = {
-        ...recompiled.scene,
-        layers: recoloredLayers,
-        transitionOut: updatedScenes[idx].transitionOut,
-        camera: updatedScenes[idx].camera,
+        ...normalized,
+        transitionOut: prevScene.transitionOut,
+        camera: prevScene.camera,
       };
       touchedIndices.add(idx);
     }
 
     if (touchedIndices.size === 0) return sceneDoc;
 
+    // Run quality pass once (no second vision loop)
     const quality = await runQualityPass({
       shots: updatedShots,
       scenes: updatedScenes,
@@ -184,12 +471,13 @@ Only flag shots that genuinely need a fix.`,
       aspect: sceneDoc.meta.aspect,
       width: sceneDoc.meta.width,
       height: sceneDoc.meta.height,
-      language: sceneDoc.meta.language,
+      language: lang,
       artMap: params.artMap,
       usedComponents: {},
     });
     if (params.report) {
       params.report.qualityFixes += quality.qualityFixes;
+      params.report.staticFixes += quality.staticFixes;
     }
 
     return {
@@ -200,5 +488,9 @@ Only flag shots that genuinely need a fix.`,
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
     params.report?.recordError(err);
     return sceneDoc;
+  } finally {
+    if (params.report) {
+      params.report.reviewDurationMs += Math.max(0, Date.now() - startReviewAt);
+    }
   }
 }

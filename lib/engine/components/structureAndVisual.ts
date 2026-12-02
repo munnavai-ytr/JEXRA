@@ -1,4 +1,6 @@
 import { SceneLayer } from '@/lib/sceneSchema';
+import { getLabels } from '../labels';
+import { resolveSurfaceTone } from '../looks';
 import { px, sizeFor, TOKENS } from '../tokens';
 import { Box, ComponentCompileContext, ComponentOutput } from '../types';
 import {
@@ -13,6 +15,12 @@ import {
   trackComponent,
 } from './helpers';
 
+function stagedDelay(start: number, idx: number, count: number, duration: number): number {
+  if (count <= 1) return start;
+  const maxSpan = Math.min(Math.max(0.4, duration * 0.46 - start), count * 0.55);
+  return Number((start + (idx / Math.max(1, count - 1)) * maxSpan).toFixed(2));
+}
+
 export function compileStructureOrVisualComponent(
   name: string,
   p: Record<string, unknown>,
@@ -23,13 +31,14 @@ export function compileStructureOrVisualComponent(
   const start = ctx.delay;
   const isPortrait = ctx.width < ctx.height;
   const heroScale = ctx.heroScale ?? 1;
+  const L = getLabels(ctx.language);
 
   switch (name) {
     case 'checklist': {
       trackComponent(ctx, 'checklist');
       const rawItems = Array.isArray(p.items)
         ? p.items.slice(0, 5)
-        : ['Clear idea', 'Visual proof', 'Strong ending'];
+        : [L.clearIdea, L.visualProof, L.strongEnding];
       const items = rawItems.map((it) =>
         typeof it === 'string'
           ? it
@@ -43,11 +52,12 @@ export function compileStructureOrVisualComponent(
 
       items.forEach((text, idx) => {
         words += estimateWords(text);
-        const delay = start + idx * 0.12;
+        const delay = stagedDelay(start, idx, items.length, ctx.duration);
         const ry = startY + idx * rowH;
         const iconSizeNorm = isPortrait ? 0.068 : 0.042;
         const iconH = Math.min(rowH * 0.72, aspectY(iconSizeNorm, ctx.width, ctx.height));
         const dotX = box.x + iconSizeNorm * 0.85;
+        const cardFill = resolveSurfaceTone(ctx.look, idx);
 
         layers.push({
           id: nextId(ctx, 'chk_bg'),
@@ -58,8 +68,8 @@ export function compileStructureOrVisualComponent(
           w: box.w,
           h: rowH * 0.84,
           radius: sizeFor('radius-sm', ctx),
-          fill: ctx.look.surface,
-          stroke: idx === 0 ? ctx.look.accent : ctx.look.line,
+          fill: cardFill,
+          stroke: idx === 0 ? ctx.look.accent : idx === 1 ? ctx.look.accent2 : ctx.look.line,
           strokeWidth: idx === 0 ? sizeFor('stroke', ctx) : sizeFor('stroke-thin', ctx),
           anchor: 'center',
           start: delay,
@@ -74,7 +84,7 @@ export function compileStructureOrVisualComponent(
           y: ry + rowH / 2,
           w: iconSizeNorm * 0.85,
           h: iconH * 0.85,
-          fill: ctx.look.accent,
+          fill: idx % 2 === 0 ? ctx.look.accent : ctx.look.accent2,
           anchor: 'center',
           start: delay + 0.08,
           end: ctx.duration,
@@ -92,12 +102,13 @@ export function compileStructureOrVisualComponent(
               : []),
           ],
         });
+        const dotFill = idx % 2 === 0 ? ctx.look.accent : ctx.look.accent2;
         layers.push({
           id: nextId(ctx, 'chk_ico'),
           type: 'icon',
           name: 'check',
           size: sizeFor('ui-icon', ctx),
-          color: ensureReadableColor('#0B0B10', ctx.look.accent, 4.5, '#111827'),
+          color: ensureReadableColor('#0B0B10', dotFill, 4.5, '#111827'),
           x: dotX,
           y: ry + rowH / 2,
           anchor: 'center',
@@ -117,7 +128,7 @@ export function compileStructureOrVisualComponent(
             align: 'left',
             start: delay + 0.08,
             preset: 'slideRight',
-            bgForContrast: ctx.look.surface,
+            bgForContrast: cardFill,
           })
         );
       });
@@ -128,12 +139,12 @@ export function compileStructureOrVisualComponent(
       trackComponent(ctx, 'steps');
       const rawItems = Array.isArray(p.items)
         ? p.items.slice(0, 4)
-        : [{ title: 'Plan it' }, { title: 'Design it' }, { title: 'Publish' }];
+        : [{ title: L.planIt }, { title: L.designIt }, { title: L.publish }];
       const items = rawItems.map((it, i) => {
         if (typeof it === 'string') return { title: it, desc: '' };
         const o = (it && typeof it === 'object' ? it : {}) as Record<string, unknown>;
         return {
-          title: String(o.title || o.label || o.text || `Step ${i + 1}`),
+          title: String(o.title || o.label || o.text || `${L.stepWord} ${i + 1}`),
           desc: typeof o.desc === 'string' ? o.desc : typeof o.subtitle === 'string' ? o.subtitle : '',
         };
       });
@@ -145,11 +156,13 @@ export function compileStructureOrVisualComponent(
 
       items.forEach((step, idx) => {
         words += estimateWords(step.title) + estimateWords(step.desc);
-        const delay = start + idx * 0.12;
+        const delay = stagedDelay(start, idx, items.length, ctx.duration);
         const ry = startY + idx * rowH;
         const badgeW = isPortrait ? 0.082 : 0.052;
         const badgeH = Math.min(rowH * 0.72, aspectY(badgeW, ctx.width, ctx.height));
         const badgeX = box.x + badgeW * 0.78;
+        const cardFill = resolveSurfaceTone(ctx.look, idx);
+        const badgeFill = idx % 2 === 0 ? ctx.look.accent : ctx.look.accent2;
 
         layers.push({
           id: nextId(ctx, 'step_card'),
@@ -160,13 +173,25 @@ export function compileStructureOrVisualComponent(
           w: box.w,
           h: rowH * 0.85,
           radius: sizeFor('radius-sm', ctx),
-          fill: ctx.look.surface,
-          stroke: idx === 0 ? ctx.look.accent : ctx.look.line,
+          fill: cardFill,
+          stroke: idx === 0 ? ctx.look.accent : idx === 1 ? ctx.look.accent2 : ctx.look.line,
           strokeWidth: idx === 0 ? sizeFor('stroke', ctx) : sizeFor('stroke-thin', ctx),
           anchor: 'center',
           start: delay,
           end: ctx.duration,
-          animations: [{ preset: 'slideRight', start: delay, duration: 0.38, easing: 'easeOut' }],
+          animations: [
+            { preset: 'slideRight', start: delay, duration: 0.38, easing: 'easeOut' },
+            ...(idx === items.length - 1
+              ? [
+                  {
+                    preset: 'float' as const,
+                    start: clamp(delay + 0.45, 0.4, Math.max(0.45, ctx.duration - 0.8)),
+                    duration: 1.8,
+                    easing: 'easeInOut' as const,
+                  },
+                ]
+              : []),
+          ],
         });
         layers.push({
           id: nextId(ctx, 'step_num_bg'),
@@ -177,7 +202,7 @@ export function compileStructureOrVisualComponent(
           w: badgeW,
           h: badgeH,
           radius: sizeFor('radius-xs', ctx),
-          fill: ctx.look.accent,
+          fill: badgeFill,
           anchor: 'center',
           start: delay + 0.05,
           end: ctx.duration,
@@ -202,11 +227,11 @@ export function compileStructureOrVisualComponent(
             box: { x: badgeX - badgeW / 2, y: ry, w: badgeW, h: rowH },
             fontSize: sizeFor('caption', ctx),
             fontWeight: '800',
-            color: ensureReadableColor('#0B0B10', ctx.look.accent, 4.5, '#111827'),
+            color: ensureReadableColor('#0B0B10', badgeFill, 4.5, '#111827'),
             align: 'center',
             start: delay + 0.07,
             preset: 'popIn',
-            bgForContrast: ctx.look.accent,
+            bgForContrast: badgeFill,
           })
         );
         const txt = step.desc ? `${step.title} — ${step.desc}` : step.title;
@@ -222,7 +247,7 @@ export function compileStructureOrVisualComponent(
             align: 'left',
             start: delay + 0.1,
             preset: 'slideRight',
-            bgForContrast: ctx.look.surface,
+            bgForContrast: cardFill,
           })
         );
       });
@@ -233,10 +258,10 @@ export function compileStructureOrVisualComponent(
       trackComponent(ctx, 'compare');
       const left = (typeof p.left === 'object' && p.left ? p.left : {}) as Record<string, unknown>;
       const right = (typeof p.right === 'object' && p.right ? p.right : {}) as Record<string, unknown>;
-      const leftTitle = String(left.title || p.aTitle || 'Option A');
-      const leftBody = String(left.text || left.body || p.aText || 'Manual approach');
-      const rightTitle = String(right.title || p.bTitle || 'Option B');
-      const rightBody = String(right.text || right.body || p.bText || 'Guided workflow');
+      const leftTitle = String(left.title || p.aTitle || L.optionA);
+      const leftBody = String(left.text || left.body || p.aText || L.manualApproach);
+      const rightTitle = String(right.title || p.bTitle || L.optionB);
+      const rightBody = String(right.text || right.body || p.bText || L.guidedWorkflow);
 
       const cardH = isPortrait ? Math.min(box.h * 0.41, 0.34) : clamp(box.h * 0.58, 0.34, 0.48);
       const cardY = cy - cardH / 2;
@@ -246,6 +271,10 @@ export function compileStructureOrVisualComponent(
       const boxB: Box = isPortrait
         ? { x: box.x, y: cy + 0.035, w: box.w, h: cardH }
         : { x: box.x + box.w * 0.54, y: cardY, w: box.w * 0.46, h: cardH };
+
+      const leftFill = ctx.look.surface;
+      const rightFill = ctx.look.surface3;
+      const rightRevealStart = clamp(start + Math.min(0.45, ctx.duration * 0.16), start + 0.15, Math.max(start + 0.2, ctx.duration * 0.35));
 
       const layers: SceneLayer[] = [
         {
@@ -257,8 +286,8 @@ export function compileStructureOrVisualComponent(
           w: boxA.w,
           h: boxA.h,
           radius: sizeFor('radius-sm', ctx),
-          fill: ctx.look.surface,
-          stroke: ctx.look.line,
+          fill: leftFill,
+          stroke: ctx.look.accent2,
           strokeWidth: sizeFor('stroke-thin', ctx),
           anchor: 'center',
           start,
@@ -271,11 +300,11 @@ export function compileStructureOrVisualComponent(
           box: { x: boxA.x + 0.03, y: boxA.y + 0.02, w: boxA.w - 0.06, h: boxA.h * 0.34 },
           fontSize: sizeFor('body', ctx),
           fontWeight: '800',
-          color: ctx.look.muted,
+          color: ensureReadableColor(ctx.look.accent2, leftFill, 4.5, ctx.look.text),
           align: 'center',
           start: start + 0.08,
           preset: 'slideUp',
-          bgForContrast: ctx.look.surface,
+          bgForContrast: leftFill,
         }),
         makeTextLayer(ctx, {
           idPrefix: 'cmp_ab',
@@ -287,7 +316,7 @@ export function compileStructureOrVisualComponent(
           align: 'center',
           start: start + 0.14,
           preset: 'fadeIn',
-          bgForContrast: ctx.look.surface,
+          bgForContrast: leftFill,
         }),
         {
           id: nextId(ctx, 'cmp_b'),
@@ -298,13 +327,21 @@ export function compileStructureOrVisualComponent(
           w: boxB.w,
           h: boxB.h,
           radius: sizeFor('radius-sm', ctx),
-          fill: ctx.look.surfaceAlt,
+          fill: rightFill,
           stroke: ctx.look.accent,
           strokeWidth: sizeFor('stroke', ctx),
           anchor: 'center',
-          start: start + 0.15,
+          start: rightRevealStart,
           end: ctx.duration,
-          animations: [{ preset: 'slideRight', start: start + 0.15, duration: 0.45, easing: 'easeOut' }],
+          animations: [
+            { preset: 'slideRight', start: rightRevealStart, duration: 0.48, easing: 'easeOut' },
+            {
+              preset: 'float',
+              start: clamp(rightRevealStart + 0.5, 0.5, Math.max(0.55, ctx.duration - 0.8)),
+              duration: 1.8,
+              easing: 'easeInOut',
+            },
+          ],
         },
         makeTextLayer(ctx, {
           idPrefix: 'cmp_bt',
@@ -312,11 +349,11 @@ export function compileStructureOrVisualComponent(
           box: { x: boxB.x + 0.03, y: boxB.y + 0.02, w: boxB.w - 0.06, h: boxB.h * 0.34 },
           fontSize: sizeFor('body', ctx),
           fontWeight: '800',
-          color: ctx.look.accent,
+          color: ensureReadableColor(ctx.look.accent, rightFill, 4.5, ctx.look.text),
           align: 'center',
-          start: start + 0.22,
+          start: rightRevealStart + 0.08,
           preset: 'slideUp',
-          bgForContrast: ctx.look.surfaceAlt,
+          bgForContrast: rightFill,
         }),
         makeTextLayer(ctx, {
           idPrefix: 'cmp_bb',
@@ -326,9 +363,17 @@ export function compileStructureOrVisualComponent(
           fontWeight: '700',
           color: ctx.look.text,
           align: 'center',
-          start: start + 0.28,
+          start: rightRevealStart + 0.14,
           preset: 'fadeIn',
-          bgForContrast: ctx.look.surfaceAlt,
+          bgForContrast: rightFill,
+          extraAnimations: [
+            {
+              preset: 'float',
+              start: clamp(rightRevealStart + 0.5, 0.5, Math.max(0.55, ctx.duration - 0.8)),
+              duration: 1.8,
+              easing: 'easeInOut',
+            },
+          ],
         }),
         {
           id: nextId(ctx, 'cmp_vs_bg'),
@@ -340,13 +385,13 @@ export function compileStructureOrVisualComponent(
           h: aspectY(isPortrait ? 0.105 : 0.075, ctx.width, ctx.height),
           fill: ctx.look.accent,
           anchor: 'center',
-          start: start + 0.2,
+          start: rightRevealStart + 0.06,
           end: ctx.duration,
           animations: [
-            { preset: 'popIn', start: start + 0.2, duration: 0.35, easing: 'backOut' },
+            { preset: 'popIn', start: rightRevealStart + 0.06, duration: 0.35, easing: 'backOut' },
             {
               preset: 'pulse',
-              start: clamp(start + 0.7, 0.35, Math.max(0.4, ctx.duration - 0.85)),
+              start: clamp(rightRevealStart + 0.5, 0.35, Math.max(0.4, ctx.duration - 0.85)),
               duration: 0.45,
               easing: 'easeInOut',
             },
@@ -354,13 +399,13 @@ export function compileStructureOrVisualComponent(
         },
         makeTextLayer(ctx, {
           idPrefix: 'cmp_vs',
-          text: 'VS',
+          text: L.vs,
           box: { x: cx - 0.04, y: cy - 0.03, w: 0.08, h: 0.06 },
           fontSize: sizeFor('caption', ctx),
           fontWeight: '800',
           color: ensureReadableColor('#0B0B10', ctx.look.accent, 4.5, '#111827'),
           align: 'center',
-          start: start + 0.24,
+          start: rightRevealStart + 0.1,
           preset: 'popIn',
           bgForContrast: ctx.look.accent,
         }),
@@ -378,14 +423,14 @@ export function compileStructureOrVisualComponent(
       const rawItems = Array.isArray(p.items)
         ? p.items.slice(0, 4)
         : [
-            { label: 'Day 1', title: 'Launch' },
-            { label: 'Week 2', title: 'Iterate' },
-            { label: 'Month 1', title: 'Scale' },
+            { label: L.day1, title: L.launch },
+            { label: L.week2, title: L.iterate },
+            { label: L.month1, title: L.scale },
           ];
       const items = rawItems.map((it, idx) => {
         const o = (typeof it === 'object' && it ? it : { title: String(it) }) as Record<string, unknown>;
         return {
-          label: String(o.label || o.year || o.time || `Step ${idx + 1}`),
+          label: String(o.label || o.year || o.time || `${L.stepWord} ${idx + 1}`),
           title: String(o.title || o.text || ''),
         };
       });
@@ -538,8 +583,8 @@ export function compileStructureOrVisualComponent(
         ? p.nodes.slice(0, 4).map(toNodeLabel)
         : Array.isArray(p.items)
           ? p.items.slice(0, 4).map(toNodeLabel)
-          : ['Input', 'Process', 'Result'];
-      const nodes = rawNodes.length > 0 ? rawNodes : ['Input', 'Output'];
+          : [L.input, L.process, L.result];
+      const nodes = rawNodes.length > 0 ? rawNodes : [L.input, L.output];
       const layers: SceneLayer[] = [];
       let words = 0;
 
@@ -548,9 +593,10 @@ export function compileStructureOrVisualComponent(
         const cardH = slotH * 0.64;
         nodes.forEach((label, idx) => {
           words += estimateWords(label);
-          const delay = start + idx * 0.12;
+          const delay = stagedDelay(start, idx, nodes.length, ctx.duration);
           const nodeY = box.y + idx * slotH + cardH / 2;
           const isLast = idx === nodes.length - 1;
+          const nodeFill = resolveSurfaceTone(ctx.look, idx);
           layers.push({
             id: nextId(ctx, 'flow_n'),
             type: 'shape',
@@ -560,7 +606,7 @@ export function compileStructureOrVisualComponent(
             w: Math.min(box.w, 0.78),
             h: cardH,
             radius: sizeFor('radius-sm', ctx),
-            fill: ctx.look.surface,
+            fill: nodeFill,
             stroke: isLast ? ctx.look.accent : ctx.look.accent2,
             strokeWidth: sizeFor('stroke', ctx),
             anchor: 'center',
@@ -591,7 +637,7 @@ export function compileStructureOrVisualComponent(
               align: 'center',
               start: delay + 0.05,
               preset: 'slideRight',
-              bgForContrast: ctx.look.surface,
+              bgForContrast: nodeFill,
             })
           );
           if (idx < nodes.length - 1) {
@@ -616,9 +662,10 @@ export function compileStructureOrVisualComponent(
         const cardH = Math.min(box.h * 0.65, 0.24);
         nodes.forEach((label, idx) => {
           words += estimateWords(label);
-          const delay = start + idx * 0.12;
+          const delay = stagedDelay(start, idx, nodes.length, ctx.duration);
           const nodeX = box.x + idx * slotW + cardW / 2;
           const isLast = idx === nodes.length - 1;
+          const nodeFill = resolveSurfaceTone(ctx.look, idx);
           layers.push({
             id: nextId(ctx, 'flow_n'),
             type: 'shape',
@@ -628,7 +675,7 @@ export function compileStructureOrVisualComponent(
             w: cardW,
             h: cardH,
             radius: sizeFor('radius-sm', ctx),
-            fill: ctx.look.surface,
+            fill: nodeFill,
             stroke: isLast ? ctx.look.accent : ctx.look.accent2,
             strokeWidth: sizeFor('stroke', ctx),
             anchor: 'center',
@@ -659,7 +706,7 @@ export function compileStructureOrVisualComponent(
               align: 'center',
               start: delay + 0.05,
               preset: 'slideRight',
-              bgForContrast: ctx.look.surface,
+              bgForContrast: nodeFill,
             })
           );
           if (idx < nodes.length - 1) {
@@ -695,7 +742,7 @@ export function compileStructureOrVisualComponent(
                     it
                 )
           )
-        : ['Fast', 'Clear', 'Visual'];
+        : [L.fast, L.clear, L.visual];
       const cols = isPortrait ? 2 : Math.min(3, items.length);
       const rows = Math.ceil(items.length / cols);
       const cellW = box.w / cols;
@@ -709,7 +756,8 @@ export function compileStructureOrVisualComponent(
         const c = idx % cols;
         const pxPos = box.x + c * cellW + cellW / 2;
         const pyPos = box.y + r * cellH + cellH / 2;
-        const delay = start + idx * 0.12;
+        const delay = stagedDelay(start, idx, items.length, ctx.duration);
+        const pillFill = resolveSurfaceTone(ctx.look, idx);
         layers.push({
           id: nextId(ctx, 'pill_bg'),
           type: 'shape',
@@ -719,7 +767,7 @@ export function compileStructureOrVisualComponent(
           w: cellW * 0.9,
           h: Math.min(cellH * 0.76, 0.095),
           radius: sizeFor('radius-pill', ctx),
-          fill: ctx.look.surface,
+          fill: pillFill,
           stroke: idx === 0 ? ctx.look.accent : ctx.look.line,
           strokeWidth: sizeFor('stroke-thin', ctx),
           anchor: 'center',
@@ -738,7 +786,7 @@ export function compileStructureOrVisualComponent(
             align: 'center',
             start: delay + 0.05,
             preset: 'slideRight',
-            bgForContrast: ctx.look.surface,
+            bgForContrast: pillFill,
           })
         );
       });
@@ -750,8 +798,8 @@ export function compileStructureOrVisualComponent(
       const rawStats = Array.isArray(p.items)
         ? p.items.slice(0, 4)
         : [
-            { value: '10x', label: 'Faster' },
-            { value: '95%', label: 'Retention' },
+            { value: '10x', label: L.faster },
+            { value: '95%', label: L.retention },
           ];
       const cols = isPortrait && rawStats.length > 2 ? 2 : Math.min(rawStats.length, isPortrait ? 2 : 3);
       const rows = Math.ceil(rawStats.length / cols);
@@ -771,7 +819,8 @@ export function compileStructureOrVisualComponent(
         const by = box.y + r * cellH + 0.015;
         const bw = cellW - 0.03;
         const bh = cellH - 0.03;
-        const delay = start + idx * 0.12;
+        const delay = stagedDelay(start, idx, rawStats.length, ctx.duration);
+        const cardFill = resolveSurfaceTone(ctx.look, idx);
         layers.push({
           id: nextId(ctx, 'sg_card'),
           type: 'shape',
@@ -781,8 +830,8 @@ export function compileStructureOrVisualComponent(
           w: bw,
           h: bh,
           radius: sizeFor('radius-sm', ctx),
-          fill: ctx.look.surface,
-          stroke: ctx.look.line,
+          fill: cardFill,
+          stroke: idx % 2 === 0 ? ctx.look.accent : ctx.look.accent2,
           strokeWidth: sizeFor('stroke-thin', ctx),
           anchor: 'center',
           start: delay,
@@ -800,7 +849,7 @@ export function compileStructureOrVisualComponent(
             align: 'center',
             start: delay + 0.06,
             preset: 'popIn',
-            bgForContrast: ctx.look.surface,
+            bgForContrast: cardFill,
           })
         );
         if (lbl) {
@@ -811,11 +860,11 @@ export function compileStructureOrVisualComponent(
               box: { x: bx + 0.015, y: by + bh * 0.56, w: bw - 0.03, h: bh * 0.34 },
               fontSize: sizeFor('caption', ctx),
               fontWeight: '600',
-              color: ctx.look.muted,
+              color: ctx.look.text,
               align: 'center',
               start: delay + 0.1,
               preset: 'fadeIn',
-              bgForContrast: ctx.look.surface,
+              bgForContrast: cardFill,
             })
           );
         }

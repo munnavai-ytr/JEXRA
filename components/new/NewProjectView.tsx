@@ -37,10 +37,12 @@ import {
 } from '@/lib/sceneSchema';
 import { fetchGeminiModels, filterModelsByKeyType } from '@/services/gemini';
 import {
+  describeGeneratorError,
   formatGeneratorError,
   generateBasicFallbackProject,
   generateVideoProject,
   GenerationProgress,
+  GeneratorErrorActionInfo,
   regenerateSingleScene,
 } from '@/services/videoGenerator';
 import {
@@ -123,6 +125,8 @@ export function NewProjectView() {
     percent: 0,
   });
   const [genError, setGenError] = useState('');
+  const [genErrorInfo, setGenErrorInfo] = useState<GeneratorErrorActionInfo | null>(null);
+  const [testingKeyInline, setTestingKeyInline] = useState(false);
   const [indexedDbPreviewUrl, setIndexedDbPreviewUrl] = useState('');
 
   // UI-only disclosure & screen state
@@ -596,10 +600,44 @@ export function NewProjectView() {
         return;
       }
       console.error('[JEXRA Generation Error]', err);
-      const friendly = formatGeneratorError(err);
+      const info = describeGeneratorError(err);
+      const friendly = info.message || formatGeneratorError(err);
       addToast({ type: 'error', title: 'Generation failed', message: friendly });
       setGenError(friendly);
+      setGenErrorInfo(info);
       setGenProgress({ stage: 'error', message: friendly, percent: 0 });
+    }
+  };
+
+  const handleQuickTestKey = async () => {
+    if (testingKeyInline) return;
+    setTestingKeyInline(true);
+    try {
+      const savedKey = await loadEncryptedApiKey();
+      if (!savedKey) {
+        addToast({
+          type: 'warning',
+          title: 'No API key saved',
+          message: 'Open Settings to paste and save your Gemini API key.',
+        });
+        return;
+      }
+      const fetched = await fetchGeminiModels(savedKey);
+      await setModels(fetched);
+      const visible = filterModelsByKeyType(fetched, settings.keyType);
+      addToast({
+        type: 'success',
+        title: 'API key verified',
+        message: `Loaded ${visible.length} compatible models. Tap Try again.`,
+      });
+    } catch (err) {
+      addToast({
+        type: 'error',
+        title: 'Your API key was rejected',
+        message: err instanceof Error ? err.message : 'Open Settings to update your key.',
+      });
+    } finally {
+      setTestingKeyInline(false);
     }
   };
 
@@ -940,7 +978,13 @@ Rules:
             : 'w-36 h-64';
 
     const errMsg = genError || genProgress.message || 'Could not finish creating your video.';
-    const isKeyOrQuotaErr = /key|quota|429|403|permission|settings/i.test(errMsg);
+    const isAuthErr =
+      Boolean(genErrorInfo?.isAuthError) ||
+      /rejected|api key|403|401|permission/i.test(errMsg);
+    const isKeyOrQuotaErr =
+      isAuthErr ||
+      Boolean(genErrorInfo?.isRateLimit) ||
+      /key|quota|429|403|permission|settings/i.test(errMsg);
 
     return (
       <div className="fixed inset-0 z-50 bg-[var(--jx-page)] text-[var(--jx-text)] flex flex-col items-center justify-center p-6 gap-7">
@@ -1046,6 +1090,18 @@ Rules:
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2">
+              {isAuthErr && (
+                <button
+                  type="button"
+                  onClick={() => void handleQuickTestKey()}
+                  disabled={testingKeyInline}
+                  className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-accent)] inline-flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  {testingKeyInline && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>{testingKeyInline ? 'Testing key...' : 'Test key'}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => handleGenerate()}
@@ -1064,7 +1120,7 @@ Rules:
                 <span>{makingBasicVersion ? 'Building...' : 'Make a basic version'}</span>
               </button>
               <Link
-                href="/settings"
+                href={isAuthErr ? '/settings?testKey=1' : '/settings'}
                 className={`min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] text-xs font-medium inline-flex items-center ${
                   isKeyOrQuotaErr ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-2)]'
                 }`}
@@ -1162,30 +1218,41 @@ Rules:
         ),
       },
       {
-        id: 'review-ai',
-        label: 'Review with AI',
+        id: 'quality',
+        label: 'Quality',
         control: (
-          <div className="flex items-center gap-2.5">
-            <span className="text-[11px] text-[var(--jx-text-3)]">Uses more tokens</span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={Boolean(settings.reviewWithAi)}
-              aria-label="Review with AI"
-              onClick={() => updateSettings({ reviewWithAi: !settings.reviewWithAi })}
-              className={`w-10 h-6 rounded-full p-0.5 transition-colors duration-150 ${
-                settings.reviewWithAi
-                  ? 'bg-emerald-500'
-                  : 'bg-[var(--jx-surface-2)] border border-[var(--jx-border)]'
-              }`}
-            >
-              <span
-                className={`block w-5 h-5 rounded-full bg-white shadow transition-transform duration-150 ${
-                  settings.reviewWithAi ? 'translate-x-4' : 'translate-x-0'
-                }`}
-              />
-            </button>
+          <div
+            className="inline-flex items-center gap-1"
+            role="radiogroup"
+            aria-label="Generation quality"
+          >
+            {(['fast', 'best'] as const).map((q) => {
+              const currentQuality =
+                settings.quality ?? (settings.reviewWithAi ? 'best' : 'fast');
+              const active = currentQuality === q;
+              return (
+                <button
+                  key={q}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  onClick={() => updateSettings({ quality: q })}
+                  className={`min-h-[36px] px-3 rounded-lg text-xs transition-colors duration-150 ease-out ${
+                    active
+                      ? 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] font-medium'
+                      : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
+                  }`}
+                >
+                  {q === 'fast' ? 'Fast' : 'Best'}
+                </button>
+              );
+            })}
           </div>
+        ),
+        extra: (
+          <p className="text-[11px] text-[var(--jx-text-3)] text-right">
+            Best checks its own work and uses more tokens
+          </p>
         ),
       },
     ];

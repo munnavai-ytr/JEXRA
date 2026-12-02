@@ -1,4 +1,6 @@
 import { SceneLayer } from '@/lib/sceneSchema';
+import { getLabels } from '../labels';
+import { resolveSurfaceTone } from '../looks';
 import { sizeFor, TOKENS } from '../tokens';
 import { Box, ComponentCompileContext, ComponentOutput } from '../types';
 import {
@@ -20,6 +22,7 @@ export function compileUiShellChrome(
   ctx: ComponentCompileContext
 ): { layers: SceneLayer[]; innerBox: Box; readingWords: number } {
   trackComponent(ctx, kind);
+  const L = getLabels(ctx.language);
   const { cx, cy } = boxCenter(box);
   const start = ctx.delay;
   const layers: SceneLayer[] = [];
@@ -138,7 +141,7 @@ export function compileUiShellChrome(
   });
 
   const barTitle = String(
-    p.url || p.title || (kind === 'browser' ? 'studio.creator.app' : 'Creator Workspace')
+    p.url || p.title || (kind === 'browser' ? 'studio.app' : L.workspace)
   ).slice(0, 36);
   words += estimateWords(barTitle);
   layers.push(
@@ -181,6 +184,7 @@ export function compileUiComponent(
   nodeId?: string
 ): ComponentOutput | null {
   const { cx, cy } = boxCenter(box);
+  const L = getLabels(ctx.language);
   const start = ctx.delay;
   const clickT = nodeId ? ctx.screenState?.clickedTargets.get(nodeId) : undefined;
   const typingTarget = nodeId ? ctx.screenState?.typingTargets.get(nodeId) : undefined;
@@ -188,7 +192,7 @@ export function compileUiComponent(
   switch (name) {
     case 'app-bar': {
       trackComponent(ctx, 'app-bar');
-      const title = String(p.title || p.text || 'Studio');
+      const title = String(p.title || p.text || L.workspace);
       const layers: SceneLayer[] = [
         {
           id: nextId(ctx, 'appbar_bg'),
@@ -237,7 +241,7 @@ export function compileUiComponent(
 
     case 'button': {
       trackComponent(ctx, 'button');
-      const label = String(p.text || p.label || 'Create Channel').slice(0, 28);
+      const label = String(p.text || p.label || L.getStarted).slice(0, 28);
       const isSecondary = p.kind === 'secondary';
       const fill = isSecondary ? ctx.look.surfaceAlt : ctx.look.accent;
       const btnW = clamp(Math.min(box.w, Math.max(0.32, label.length * 0.022 + 0.16)), 0.28, box.w);
@@ -288,7 +292,7 @@ export function compileUiComponent(
     case 'input':
     case 'search-bar': {
       trackComponent(ctx, name);
-      const placeholder = String(p.placeholder || p.label || 'Type here...');
+      const placeholder = String(p.placeholder || p.label || L.typeHere);
       const typed = typingTarget?.text || (typeof p.text === 'string' ? p.text : '');
       const display = typed || placeholder;
       const boxH = clamp(Math.min(box.h * 0.9, 0.096), 0.058, 0.105);
@@ -354,7 +358,7 @@ export function compileUiComponent(
 
     case 'toggle': {
       trackComponent(ctx, 'toggle');
-      const label = String(p.label || p.text || 'Enable feature');
+      const label = String(p.label || p.text || L.enableFeature);
       const checked = p.checked !== false;
       const trackW = 0.11;
       const trackH = Math.min(0.056, box.h * 0.72);
@@ -415,7 +419,7 @@ export function compileUiComponent(
         ? p.tabs.slice(0, 4).map(String)
         : Array.isArray(p.items)
           ? p.items.slice(0, 4).map((it) => (typeof it === 'string' ? it : String((it as Record<string, unknown>)?.label || it)))
-          : ['Home', 'Videos', 'About'];
+          : [L.home, L.videos, L.about];
       const activeIdx = clamp(Number(p.active) || 0, 0, Math.max(0, tabs.length - 1));
       const colW = box.w / Math.max(1, tabs.length);
       const layers: SceneLayer[] = [];
@@ -461,9 +465,9 @@ export function compileUiComponent(
 
     case 'profile': {
       trackComponent(ctx, 'profile');
-      const title = String(p.title || p.name || 'Your Channel');
-      const sub = String(p.handle || p.sub || p.subscribers || '@creator · Ready to launch');
-      const btnText = String(p.button || 'Customize');
+      const title = String(p.title || p.name || L.yourChannel);
+      const sub = String(p.handle || p.sub || p.subscribers || `${L.creatorHandle} · ${L.ready}`);
+      const btnText = String(p.button || L.customize);
       const bannerH = Math.min(box.h * 0.3, 0.14);
       const avatarY = box.y + bannerH + 0.05;
       const btnW = Math.min(box.w * 0.82, 0.46);
@@ -569,8 +573,8 @@ export function compileUiComponent(
 
     case 'video-card': {
       trackComponent(ctx, 'video-card');
-      const title = String(p.title || 'How to Stand Out Fast');
-      const meta = String(p.meta || p.sub || '12K views · 2 hours ago');
+      const title = String(p.title || L.channelArt);
+      const meta = String(p.meta || p.sub || L.justNow);
       const thumbH = box.h * 0.62;
       const thumbY = box.y + thumbH / 2;
       return {
@@ -650,8 +654,8 @@ export function compileUiComponent(
       trackComponent(ctx, 'thumbnail-compare');
       const left = (typeof p.left === 'object' && p.left ? p.left : {}) as Record<string, unknown>;
       const right = (typeof p.right === 'object' && p.right ? p.right : {}) as Record<string, unknown>;
-      const weakTitle = String(left.title || 'Weak Thumbnail');
-      const strongTitle = String(right.title || 'High-CTR Thumbnail');
+      const weakTitle = String(left.title || L.weakThumbnail);
+      const strongTitle = String(right.title || L.strongThumbnail);
       const isPortrait = ctx.width < ctx.height;
       const b1: Box = isPortrait
         ? { x: box.x, y: box.y, w: box.w, h: box.h * 0.45 }
@@ -764,9 +768,9 @@ export function compileUiComponent(
       const rawItems = Array.isArray(p.items)
         ? p.items.slice(0, 4)
         : [
-            { title: 'Channel Name', sub: 'Clear & memorable' },
-            { title: 'Profile Photo', sub: 'High contrast icon' },
-            { title: 'Description', sub: 'Who this helps' },
+            { title: L.channelName, sub: L.clear },
+            { title: L.profilePhoto, sub: L.visual },
+            { title: L.description, sub: L.ready },
           ];
       const rowH = box.h / Math.max(1, rawItems.length);
       const layers: SceneLayer[] = [];
@@ -774,11 +778,12 @@ export function compileUiComponent(
 
       rawItems.forEach((raw, idx) => {
         const o = (typeof raw === 'object' && raw ? raw : { title: String(raw) }) as Record<string, unknown>;
-        const title = String(o.title || o.label || o.text || `Item ${idx + 1}`);
+        const title = String(o.title || o.label || o.text || `${L.itemWord} ${idx + 1}`);
         const sub = typeof o.sub === 'string' ? o.sub : typeof o.desc === 'string' ? o.desc : '';
         words += estimateWords(title) + estimateWords(sub);
         const ry = box.y + idx * rowH;
         const delay = start + idx * 0.12;
+        const rowFill = resolveSurfaceTone(ctx.look, idx + 1);
 
         layers.push({
           id: nextId(ctx, 'lst_bg'),
@@ -789,8 +794,8 @@ export function compileUiComponent(
           w: box.w,
           h: rowH * 0.84,
           radius: sizeFor('radius-xs', ctx),
-          fill: ctx.look.surfaceAlt,
-          stroke: ctx.look.line,
+          fill: rowFill,
+          stroke: idx === 0 ? ctx.look.accent : ctx.look.line,
           strokeWidth: sizeFor('stroke-thin', ctx),
           anchor: 'center',
           start: delay,
@@ -802,7 +807,7 @@ export function compileUiComponent(
           type: 'icon',
           name: normalizeIconName(o.icon || (name === 'settings-panel' ? 'check' : 'sparkles')),
           size: sizeFor('ui-icon', ctx),
-          color: ctx.look.accent,
+          color: idx % 2 === 0 ? ctx.look.accent : ctx.look.accent2,
           x: box.x + 0.045,
           y: ry + rowH / 2,
           anchor: 'center',
@@ -821,7 +826,7 @@ export function compileUiComponent(
             align: 'left',
             start: delay + 0.06,
             preset: 'slideRight',
-            bgForContrast: ctx.look.surfaceAlt,
+            bgForContrast: rowFill,
           })
         );
       });
@@ -830,8 +835,8 @@ export function compileUiComponent(
 
     case 'notification': {
       trackComponent(ctx, 'notification');
-      const title = String(p.title || 'New Milestone!');
-      const text = String(p.text || p.sub || 'Channel setup complete');
+      const title = String(p.title || L.newMilestone);
+      const text = String(p.text || p.sub || L.setupComplete);
       return {
         layers: [
           {
@@ -886,8 +891,8 @@ export function compileUiComponent(
       const rawMsgs = Array.isArray(p.messages || p.items)
         ? ((p.messages || p.items) as unknown[]).slice(0, 4)
         : [
-            { sender: 'viewer', text: 'How do I start?' },
-            { sender: 'creator', text: 'Pick one clear topic!' },
+            { sender: 'viewer', text: L.howToStart },
+            { sender: 'creator', text: L.pickClearTopic },
           ];
       const rowH = box.h / Math.max(1, rawMsgs.length);
       const layers: SceneLayer[] = [];
@@ -937,9 +942,9 @@ export function compileUiComponent(
 
     case 'form': {
       trackComponent(ctx, 'form');
-      const title = String(p.title || 'Channel Details');
-      const fieldText = String(p.label || p.placeholder || 'Name your channel');
-      const btnText = String(p.button || 'Save & Continue');
+      const title = String(p.title || L.channelDetails);
+      const fieldText = String(p.label || p.placeholder || L.nameChannel);
+      const btnText = String(p.button || L.saveContinue);
       const titleOut = compileUiComponent('app-bar', { title }, { x: box.x, y: box.y, w: box.w, h: box.h * 0.26 }, ctx);
       const inpOut = compileUiComponent('input', { text: fieldText }, { x: box.x, y: box.y + box.h * 0.34, w: box.w, h: box.h * 0.28 }, ctx, nodeId);
       const btnOut = compileUiComponent('button', { label: btnText }, { x: box.x, y: box.y + box.h * 0.7, w: box.w, h: box.h * 0.28 }, ctx);
@@ -953,7 +958,7 @@ export function compileUiComponent(
     case 'progress-bar': {
       trackComponent(ctx, 'progress-bar');
       const pct = clamp(Number(p.percent ?? p.value ?? 80) || 80, 5, 100);
-      const label = String(p.label || 'Uploading...');
+      const label = String(p.label || L.uploading);
       const fillW = Math.max(0.05, box.w * (pct / 100));
       return {
         layers: [
@@ -1005,8 +1010,8 @@ export function compileUiComponent(
 
     case 'banner': {
       trackComponent(ctx, 'banner');
-      const title = String(p.title || p.text || 'Channel Art');
-      const sub = String(p.subtitle || p.sub || 'Clean · Readable · Consistent');
+      const title = String(p.title || p.text || L.channelArt);
+      const sub = String(p.subtitle || p.sub || L.cleanReadable);
       return {
         layers: [
           {

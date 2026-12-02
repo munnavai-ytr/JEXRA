@@ -1,6 +1,8 @@
 import { analyzeEngineInput } from '@/lib/engine/analysis';
+import { guardAndRepairBlueprint } from '@/lib/engine/contentGuard';
 import { editBlueprintShots } from '@/lib/engine/editor';
 import { buildSmartFallbackDocument } from '@/lib/engine/fallback';
+import { getLabels } from '@/lib/engine/labels';
 import { compileShotToScene } from '@/lib/engine/layout';
 import { fontForLanguageAndLook, LookId, resolveLook } from '@/lib/engine/looks';
 import { inspectSceneQuality, runQualityPass } from '@/lib/engine/quality';
@@ -18,6 +20,8 @@ import {
   SceneDocumentSchema,
   SceneItem,
 } from '@/lib/sceneSchema';
+import { LlmProvider } from '@/lib/llm/provider';
+import { resolveProvider } from './reliableGemini';
 import { AspectRatio, DurationPreset, ProjectMode, ToastItem, VideoResolution } from '@/lib/types';
 import { useAppStore } from '@/store/useAppStore';
 import { generateBlueprint, regenerateSingleShotBlueprint, sanitizeBlueprintShot } from './blueprint';
@@ -61,6 +65,7 @@ export interface GenerateVideoInput {
   signal?: AbortSignal;
   onProgress?: (progress: GenerationProgress) => void;
   onToast?: (toast: Omit<ToastItem, 'id'>) => void;
+  provider?: LlmProvider;
   transport?: GeminiStreamTransport;
   deadlineOverrideMs?: number;
 }
@@ -103,7 +108,7 @@ export async function compileAndPolishBlueprint(params: {
   const totalDur = Number(edited.scenes.reduce((acc, s) => acc + s.duration, 0).toFixed(2));
   const rawDoc: SceneDocument = {
     meta: {
-      title: blueprint.t || 'Untitled Video',
+      title: blueprint.t || getLabels(blueprint.lang).untitledVideo,
       aspect,
       width,
       height,
@@ -136,6 +141,7 @@ export async function compileAndPolishBlueprint(params: {
       (typeof performance !== 'undefined' ? performance.now() : 0) - tQual0
     );
     params.report.qualityFixes += quality.qualityFixes;
+    params.report.staticFixes += quality.staticFixes;
     params.report.componentsUsed = { ...usedComponents };
   }
 
@@ -154,7 +160,16 @@ export async function compileAndPolishBlueprint(params: {
 export async function runStudioEngine(
   input: GenerateVideoInput
 ): Promise<{ sceneDoc: SceneDocument; plan: VideoPlan; modelUsed: string }> {
+  const provider = resolveProvider(input.provider, input.transport);
+  const storeSettings = useAppStore.getState().settings;
+  const qualityMode =
+    storeSettings.quality === 'best' || storeSettings.reviewWithAi ? 'best' : 'fast';
+
   const report = new ReportAccumulator();
+  report.qualityMode = qualityMode;
+  const resolvedInitialModel = await provider.resolveModel(input.model);
+  report.setRequestedModel(resolvedInitialModel);
+
   const tAnalysis0 = performance.now();
   input.onProgress?.({ stage: 'plan', message: 'Analysing your brief...', percent: 3 });
 
@@ -169,7 +184,7 @@ export async function runStudioEngine(
   input.onProgress?.({ stage: 'plan', message: 'Planning visual story...', percent: 5 });
 
   let sceneDoc: SceneDocument;
-  let modelUsed = input.model || 'gemini';
+  let modelUsed = resolvedInitialModel;
 
   try {
     const tBp0 = performance.now();
@@ -180,6 +195,7 @@ export async function runStudioEngine(
       signal: input.signal,
       report,
       deadline,
+      provider,
       transport: input.transport,
       onProgress: (ev) => {
         if (ev.phase === 'plan') {
@@ -216,16 +232,28 @@ export async function runStudioEngine(
       });
     }
 
-    const look = resolveLook(bpRes.blueprint.look, bpRes.blueprint.accent);
+    const guardRes = await guardAndRepairBlueprint({
+      blueprint: bpRes.blueprint,
+      analysis,
+      provider,
+      model: input.model,
+      report,
+      deadline,
+      signal: input.signal,
+    });
+    const guardedBlueprint = guardRes.blueprint;
+
+    const look = resolveLook(guardedBlueprint.look, guardedBlueprint.accent);
     let artMap: Map<string, ArtElement[]> | undefined;
     if (!deadline.isExpired(4000) && !input.transport) {
       const tArt0 = performance.now();
       artMap = await resolveBlueprintArt({
-        blueprint: bpRes.blueprint,
+        blueprint: guardedBlueprint,
         look,
         model: input.model,
         signal: input.signal,
         report,
+        provider,
       });
       if (artMap.size > 0) {
         report.recordStageTime('illustrator', performance.now() - tArt0);
@@ -236,12 +264,12 @@ export async function runStudioEngine(
       stage: 'scenes',
       message: 'Composing layouts, motion & quality checks...',
       percent: 87,
-      totalScenes: bpRes.blueprint.shots.length,
+      totalScenes: guardedBlueprint.shots.length,
       modelUsed,
     });
 
     const compiled = await compileAndPolishBlueprint({
-      blueprint: bpRes.blueprint,
+      blueprint: guardedBlueprint,
       aspect: input.aspect,
       resolution: input.resolution,
       targetSeconds: analysis.targetSeconds,
@@ -251,7 +279,7 @@ export async function runStudioEngine(
     sceneDoc = compiled.sceneDoc;
 
     if (
-      useAppStore.getState().settings.reviewWithAi &&
+      qualityMode === 'best' &&
       !deadline.isExpired(5000) &&
       !input.transport
     ) {
@@ -272,6 +300,8 @@ export async function runStudioEngine(
         model: input.model,
         signal: input.signal,
         report,
+        provider,
+        deadline,
       });
       report.recordStageTime('review', performance.now() - tRev0);
     }

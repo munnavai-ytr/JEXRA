@@ -36,6 +36,8 @@ export interface SceneQualityCheck {
   heroMissingOrSmall: boolean;
   weakMotion: boolean;
   textOnly: boolean;
+  longestStaticRunSec: number;
+  longStaticHold: boolean;
   boxes: MeasuredTextBox[];
 }
 
@@ -152,6 +154,125 @@ export function measureInkCoverage(
   }
   const total = Math.max(1, w * h);
   return Number((diffPixels / total).toFixed(3));
+}
+
+/**
+ * Measures the longest continuous span (in seconds) within a scene where
+ * consecutive downscaled frames (0.5s apart) change by less than 0.5% of pixels,
+ * ignoring subtle camera/background drift.
+ */
+export function measureLongestStaticRun(
+  docMeta: Pick<SceneDocument['meta'], 'aspect' | 'width' | 'height' | 'fontFamily' | 'fps'>,
+  scene: SceneItem
+): number {
+  const dur = Math.max(0.5, scene.duration);
+  const dims =
+    docMeta.width > 0 && docMeta.height > 0
+      ? { width: docMeta.width, height: docMeta.height }
+      : getDimensionsForAspect(docMeta.aspect, '480p');
+  const shortTarget = 120;
+  const scale = shortTarget / Math.min(dims.width, dims.height);
+  const w = Math.max(72, Math.round(dims.width * scale));
+  const h = Math.max(72, Math.round(dims.height * scale));
+
+  const canvas =
+    typeof OffscreenCanvas !== 'undefined'
+      ? new OffscreenCanvas(w, h)
+      : typeof document !== 'undefined'
+        ? Object.assign(document.createElement('canvas'), { width: w, height: h })
+        : null;
+  const ctx = canvas?.getContext('2d') as
+    | CanvasRenderingContext2D
+    | OffscreenCanvasRenderingContext2D
+    | null
+    | undefined;
+
+  if (!ctx) {
+    // Analytical fallback when canvas 2D context is unavailable
+    const hasIdleFg = scene.layers.some(
+      (l) =>
+        !l.id.startsWith('motif_') &&
+        (l.animations ?? []).some(
+          (a) =>
+            (a.preset === 'float' || a.preset === 'pulse' || a.preset === 'spin') &&
+            a.start <= dur * 0.55
+        )
+    );
+    if (hasIdleFg) return 0.5;
+    let latestAnimEnd = 0;
+    for (const l of scene.layers) {
+      if (l.id.startsWith('motif_')) continue;
+      for (const a of l.animations ?? []) {
+        latestAnimEnd = Math.max(latestAnimEnd, a.start + a.duration);
+      }
+      if (l.motion && l.motion.length > 1) {
+        latestAnimEnd = Math.max(latestAnimEnd, l.motion[l.motion.length - 1].t);
+      }
+    }
+    return Number(Math.max(0.5, dur - latestAnimEnd).toFixed(2));
+  }
+
+  const hasFocusZoom = Boolean(scene.camera?.some((k) => k.zoom > 1.2));
+  const probeScene: SceneItem = {
+    ...scene,
+    background: { ...scene.background, drift: false },
+    camera: hasFocusZoom ? scene.camera : undefined,
+    transitionOut: { type: 'none', duration: 0 },
+  };
+  const probeDoc: SceneDocument = {
+    meta: {
+      title: 'Static Run Probe',
+      aspect: docMeta.aspect,
+      width: w,
+      height: h,
+      fps: docMeta.fps || 30,
+      totalDuration: dur,
+      language: 'en',
+      palette: scene.background.colors,
+      fontFamily: docMeta.fontFamily,
+    },
+    scenes: [probeScene],
+  };
+
+  const cache = createRendererCache();
+  const sampleTimes: number[] = [];
+  for (let t = 0.05; t <= dur - 0.05; t += 0.5) {
+    sampleTimes.push(Number(t.toFixed(2)));
+  }
+  if (sampleTimes.length < 2) return 0.5;
+
+  let prevData: Uint8ClampedArray | null = null;
+  let currentStatic = 0;
+  let maxStatic = 0;
+  const totalPixels = Math.max(1, w * h);
+
+  for (const t of sampleTimes) {
+    renderFrame(ctx, probeDoc, t, w, h, {
+      cache,
+      lowEndMode: true,
+    });
+    const curData = ctx.getImageData(0, 0, w, h).data;
+    if (prevData) {
+      let diff = 0;
+      for (let i = 0; i < curData.length; i += 4) {
+        const delta =
+          Math.abs(curData[i] - prevData[i]) +
+          Math.abs(curData[i + 1] - prevData[i + 1]) +
+          Math.abs(curData[i + 2] - prevData[i + 2]);
+        if (delta > 16) diff += 1;
+      }
+      if (diff / totalPixels < 0.005) {
+        currentStatic += 0.5;
+        if (currentStatic > maxStatic) maxStatic = currentStatic;
+      } else {
+        currentStatic = 0;
+      }
+    }
+    // Copy frame bytes since getImageData returns a snapshot buffer
+    prevData = new Uint8ClampedArray(curData);
+  }
+
+  return Number(maxStatic.toFixed(2));
 }
 
 function checkHeroMissingOrSmall(scene: SceneItem): boolean {
@@ -328,7 +449,7 @@ export function inspectSceneQuality(
         }
       }
     }
-    const minRatio = (layer.fontSize ?? px(TOKENS.floors.caption)) >= px(TOKENS.floors.caption) ? 3.0 : 4.5;
+    const minRatio = 4.5;
     return wcagContrast(layer.color, effectiveBg) < minRatio;
   });
 
@@ -337,13 +458,15 @@ export function inspectSceneQuality(
   const minReadingDur = words / 3 + 0.6;
   const tooShort = scene.duration < minReadingDur - 0.15;
 
-  // V2 checks: Ink Coverage (0.16..0.60), hero presence/size, >=3 distinct motion types & <=0.3s start, 0 text-only
+  // V2 checks: Ink Coverage (0.16..0.60), hero presence/size, >=3 distinct motion types & <=0.3s start, 0 text-only, static hold <= 2.0s
   const inkCoverage = measureInkCoverage(docMeta, scene);
   const inkOutOfRange = inkCoverage < 0.16 || inkCoverage > 0.6;
   const heroMissingOrSmall = checkHeroMissingOrSmall(scene);
   const weakMotion =
     countDistinctMotionTypes(scene) < 3 || getEarliestForegroundChange(scene) > 0.3;
   const textOnly = isTextOnlyScene(scene);
+  const longestStaticRunSec = measureLongestStaticRun(docMeta, scene);
+  const longStaticHold = scene.duration > 2.2 && longestStaticRunSec > 2.0;
 
   const passed =
     !clipped &&
@@ -355,7 +478,8 @@ export function inspectSceneQuality(
     !inkOutOfRange &&
     !heroMissingOrSmall &&
     !weakMotion &&
-    !textOnly;
+    !textOnly &&
+    !longStaticHold;
 
   return {
     passed,
@@ -370,19 +494,42 @@ export function inspectSceneQuality(
     heroMissingOrSmall,
     weakMotion,
     textOnly,
+    longestStaticRunSec,
+    longStaticHold,
     boxes,
   };
 }
 
+function findEnclosingShapeColor(layers: SceneLayer[], idx: number, baseBg: string): string {
+  const layer = layers[idx];
+  for (let j = idx - 1; j >= 0; j--) {
+    const bgLayer = layers[j];
+    const bgColor = bgLayer.fill || bgLayer.gradient?.colors?.[0];
+    if (bgLayer.type === 'shape' && bgColor && bgLayer.w && bgLayer.h) {
+      const halfW = bgLayer.w / 2;
+      const halfH = bgLayer.h / 2;
+      if (
+        layer.x >= bgLayer.x - halfW - 0.02 &&
+        layer.x <= bgLayer.x + halfW + 0.02 &&
+        layer.y >= bgLayer.y - halfH - 0.02 &&
+        layer.y <= bgLayer.y + halfH + 0.02
+      ) {
+        return bgColor;
+      }
+    }
+  }
+  return baseBg;
+}
+
 function fixTextContrast(scene: SceneItem, look: EngineLook): SceneItem {
-  const bgHex = scene.background.colors[0] || look.bg[0];
-  const layers: SceneLayer[] = scene.layers.map((layer) => {
+  const baseBgHex = scene.background.colors[0] || look.bg[0];
+  const layers: SceneLayer[] = scene.layers.map((layer, idx) => {
     if (layer.type !== 'text') return layer;
-    const minRatio = (layer.fontSize ?? px(TOKENS.floors.caption)) >= px(TOKENS.floors.caption) ? 3.0 : 4.5;
-    const fixedColor = ensureReadableColor(layer.color, bgHex, minRatio, look.text);
+    const effectiveBg = findEnclosingShapeColor(scene.layers, idx, baseBgHex);
+    const fixedColor = ensureReadableColor(layer.color, effectiveBg, 4.5, look.text);
     const runs = layer.runs?.map((r) => ({
       ...r,
-      color: ensureReadableColor(r.color ?? fixedColor, r.bg ?? bgHex, 4.2, fixedColor),
+      color: ensureReadableColor(r.color ?? fixedColor, r.bg ?? effectiveBg, 4.5, fixedColor),
     }));
     return {
       ...layer,
@@ -392,6 +539,81 @@ function fixTextContrast(scene: SceneItem, look: EngineLook): SceneItem {
     };
   });
   return { ...scene, layers };
+}
+
+function attachProminentIdleMotion(scene: SceneItem): SceneItem {
+  const candidates = scene.layers
+    .map((layer, idx) => {
+      if (layer.id.startsWith('motif_') || layer.id.startsWith('ink_backdrop')) {
+        return { idx, score: -1 };
+      }
+      if (layer.type === 'text') {
+        return { idx, score: (layer.fontSize ?? 32) / 50 + (layer.maxWidth ?? 0.4) * 2 + 2 };
+      }
+      if (layer.type === 'shape') {
+        const area = (layer.w ?? 0.2) * (layer.h ?? 0.12);
+        return { idx, score: area * 14 + 1.5 };
+      }
+      if (layer.type === 'icon' || layer.type === 'path' || layer.type === 'character') {
+        return { idx, score: (layer.size ?? 100) / 300 + 1 };
+      }
+      return { idx, score: 0.2 };
+    })
+    .filter((c) => c.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 3);
+
+  const chosen = new Set(candidates.map((c) => c.idx));
+  const nextLayers = scene.layers.map((layer, idx) => {
+    if (!chosen.has(idx)) return layer;
+    if ((layer.animations ?? []).some((a) => a.preset === 'float')) {
+      return layer;
+    }
+    const startT = clamp(0.2, 0.15, Math.max(0.2, scene.duration * 0.25));
+    return {
+      ...layer,
+      animations: [
+        ...(layer.animations ?? []),
+        { preset: 'float' as const, start: startT, duration: 1.8, easing: 'easeInOut' as const },
+      ],
+    };
+  });
+
+  return { ...scene, layers: nextLayers };
+}
+
+function splitSceneForStaticHold(scene: SceneItem, index: number): [SceneItem, SceneItem] {
+  const halfDur = Math.max(2.0, Number((scene.duration / 2).toFixed(2)));
+  const firstHalf: SceneItem = attachProminentIdleMotion({
+    ...scene,
+    id: `${scene.id}_a`,
+    duration: halfDur,
+    transitionOut: { type: index % 2 === 0 ? 'slide' : 'push', duration: 0.35 },
+    layers: scene.layers.map((l) => ({
+      ...l,
+      end: halfDur,
+      animations: (l.animations ?? []).map((a) => ({
+        ...a,
+        start: Math.min(a.start, Math.max(0, halfDur - 0.5)),
+      })),
+    })),
+  });
+  const secondHalf: SceneItem = attachProminentIdleMotion({
+    ...scene,
+    id: `${scene.id}_b`,
+    duration: halfDur,
+    transitionOut: scene.transitionOut,
+    layers: scene.layers.map((l, lIdx) => ({
+      ...l,
+      start: Math.min(l.start, 0.22 + lIdx * 0.04),
+      end: halfDur,
+      animations: (l.animations ?? []).map((a) => ({
+        ...a,
+        start: Math.min(a.start, Math.max(0, halfDur - 0.45)),
+      })),
+    })),
+  });
+  return [firstHalf, secondHalf];
 }
 
 function approxHorizOverlap(
@@ -488,9 +710,10 @@ export async function runQualityPass(params: {
   language: string;
   artMap?: Map<string, ArtElement[]>;
   usedComponents: Record<string, number>;
-}): Promise<{ scenes: SceneItem[]; qualityFixes: number; fixLogs: string[] }> {
+}): Promise<{ scenes: SceneItem[]; qualityFixes: number; staticFixes: number; fixLogs: string[] }> {
   const outScenes: SceneItem[] = [];
   let qualityFixes = 0;
+  let staticFixes = 0;
   const fixLogs: string[] = [];
 
   for (let i = 0; i < params.scenes.length; i++) {
@@ -603,6 +826,63 @@ export async function runQualityPass(params: {
         check = inspectSceneQuality(params.meta, scene);
       }
 
+      // 6b. 4-step static-hold fix ladder (stage -> idle motion -> shorten -> split)
+      if (check.longStaticHold) {
+        // Step 1: re-compile with staged timing
+        const restaged = compileShotToScene(shot, i, {
+          look: params.look,
+          aspect: params.aspect,
+          width: params.width,
+          height: params.height,
+          language: params.language,
+          duration: scene.duration,
+          artMap: params.artMap,
+          usedComponents: params.usedComponents,
+        });
+        scene = ensureSceneMotionLanguage(restaged.scene, kind, i, scene.transitionOut);
+        staticFixes += 1;
+        actions.push('staticStage');
+        check = inspectSceneQuality(params.meta, scene);
+
+        // Step 2: attach continuous idle float/pulse motion to prominent foreground layers
+        if (check.longStaticHold) {
+          scene = attachProminentIdleMotion(scene);
+          staticFixes += 1;
+          actions.push('staticIdleMotion');
+          check = inspectSceneQuality(params.meta, scene);
+        }
+
+        // Step 3: shorten duration if reading floor allows
+        if (check.longStaticHold && scene.duration > 4.2) {
+          const minRead = clamp(estimateSceneWords(scene) / 3 + 0.6, 2.4, 6.2);
+          if (minRead < scene.duration - 0.5) {
+            const shorter = clamp(Number(Math.min(scene.duration * 0.72, 6.2).toFixed(2)), minRead, 6.5);
+            scene = {
+              ...scene,
+              duration: shorter,
+              layers: scene.layers.map((l) => ({ ...l, end: shorter })),
+            };
+            staticFixes += 1;
+            actions.push(`staticShorten(${shorter}s)`);
+            check = inspectSceneQuality(params.meta, scene);
+          }
+        }
+
+        // Step 4: split into 2 complementary halves if still > 2.0s static
+        if (check.longStaticHold && scene.duration > 3.6) {
+          const [h1, h2] = splitSceneForStaticHold(scene, i);
+          staticFixes += 1;
+          qualityFixes += 1;
+          actions.push('staticSplit2');
+          fixLogs.push(
+            `Shot ${i + 1} (${kind}): [${actions.join(', ')}] static=${initialCheck.longestStaticRunSec}s -> split`
+          );
+          outScenes.push(h1, h2);
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          continue;
+        }
+      }
+
       // 7. Extend duration if reading time exceeds shot duration
       if (check.tooShort) {
         const needed = clamp(Number((estimateSceneWords(scene) / 3 + 0.8).toFixed(2)), scene.duration, 16);
@@ -616,9 +896,9 @@ export async function runQualityPass(params: {
         check = inspectSceneQuality(params.meta, scene);
       }
 
-      // 8. Replace with clean visual statement shot if still failing
-      if (!check.passed) {
-        const adapted = adaptShotKind(shot, 'statement');
+      // 8. Replace with clean visual statement shot if still failing (non-static issues)
+      if (!check.passed && !check.longStaticHold) {
+        const adapted = adaptShotKind(shot, 'statement', params.language);
         const safeDur = clamp(
           Math.max(scene.duration, estimateWords(shot.say) / 3 + 0.8),
           2.8,
@@ -693,7 +973,7 @@ export async function runQualityPass(params: {
       }
 
       fixLogs.push(
-        `Shot ${i + 1} (${kind}): [${actions.join(', ')}] ink ${initialCheck.inkCoverage.toFixed(2)}->${check.inkCoverage.toFixed(2)} passed=${check.passed}`
+        `Shot ${i + 1} (${kind}): [${actions.join(', ')}] ink ${initialCheck.inkCoverage.toFixed(2)}->${check.inkCoverage.toFixed(2)} static=${initialCheck.longestStaticRunSec}s->${check.longestStaticRunSec}s passed=${check.passed}`
       );
     } else if (!check.passed) {
       if (check.lowContrast || check.blankFrame) {
@@ -708,6 +988,10 @@ export async function runQualityPass(params: {
         scene = ensureSceneMotionLanguage(scene, kind, i, scene.transitionOut);
         qualityFixes += 1;
       }
+      if (check.longStaticHold) {
+        scene = attachProminentIdleMotion(scene);
+        staticFixes += 1;
+      }
     }
 
     outScenes.push(scene);
@@ -715,5 +999,5 @@ export async function runQualityPass(params: {
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
 
-  return { scenes: outScenes, qualityFixes, fixLogs };
+  return { scenes: outScenes, qualityFixes, staticFixes, fixLogs };
 }

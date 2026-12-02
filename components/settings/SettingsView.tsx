@@ -53,6 +53,15 @@ import { ThemePreference, VideoFps, VideoResolution } from '@/lib/types';
 import type { DiagnosticExportResult } from '@/services/mp4Exporter';
 import type { EngineSelfTestReport } from '@/lib/engine/selfTest';
 import type { VisualMetricsReport } from '@/lib/engine/benchmark';
+import {
+  BENCHMARK_BASELINE_STORAGE_KEY,
+  BENCHMARK_TOPICS,
+  formatBenchmarkResultsText,
+  LiveBenchmarkRow,
+  LiveBenchmarkRunSummary,
+  runLiveBenchmarkTopic,
+  summarizeBenchmarkRows,
+} from '@/lib/engine/benchmarkTopics';
 import { PWAInstallButton } from '@/components/PWAInstallButton';
 
 function formatBytes(bytes: number): string {
@@ -113,6 +122,24 @@ export function SettingsView() {
   const [openingSample, setOpeningSample] = useState(false);
   const [runningVisualMetrics, setRunningVisualMetrics] = useState(false);
   const [visualMetrics, setVisualMetrics] = useState<VisualMetricsReport | null>(null);
+  const benchmarkAbortRef = useRef<AbortController | null>(null);
+  const [runningBenchmark, setRunningBenchmark] = useState(false);
+  const [benchmarkProgress, setBenchmarkProgress] = useState<{
+    current: number;
+    total: number;
+    label: string;
+  } | null>(null);
+  const [benchmarkRows, setBenchmarkRows] = useState<LiveBenchmarkRow[]>([]);
+  const [benchmarkSummary, setBenchmarkSummary] = useState<LiveBenchmarkRunSummary | null>(null);
+  const [benchmarkBaseline, setBenchmarkBaseline] = useState<LiveBenchmarkRunSummary | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const raw = window.localStorage.getItem(BENCHMARK_BASELINE_STORAGE_KEY);
+      return raw ? (JSON.parse(raw) as LiveBenchmarkRunSummary) : null;
+    } catch {
+      return null;
+    }
+  });
 
   // UI-only collapsible states (collapsed by default)
   const [dataOpen, setDataOpen] = useState(false);
@@ -120,7 +147,31 @@ export function SettingsView() {
 
   useEffect(() => {
     loadEncryptedApiKey().then((stored) => {
-      if (stored) setApiKeyInput(stored);
+      if (stored) {
+        setApiKeyInput(stored);
+        if (
+          typeof window !== 'undefined' &&
+          new URLSearchParams(window.location.search).get('testKey') === '1'
+        ) {
+          fetchGeminiModels(stored)
+            .then(async (fetched) => {
+              const store = useAppStore.getState();
+              await store.setModels(fetched);
+              store.addToast({
+                type: 'success',
+                title: 'Gemini API key verified',
+                message: `Loaded ${filterModelsByKeyType(fetched, store.settings.keyType).length} models.`,
+              });
+            })
+            .catch((err) => {
+              useAppStore.getState().addToast({
+                type: 'error',
+                title: 'Key verification failed',
+                message: err instanceof Error ? err.message : 'Your API key was rejected.',
+              });
+            });
+        }
+      }
     });
     getStorageMetrics().then((m) =>
       setStorageInfo({ usedBytes: m.usedBytes, quotaBytes: m.quotaBytes })
@@ -453,6 +504,111 @@ export function SettingsView() {
       });
     } finally {
       setRunningVisualMetrics(false);
+    }
+  };
+
+  const handleRunLiveBenchmark = async () => {
+    const key = apiKeyInput.trim() || (await loadEncryptedApiKey()) || '';
+    if (!key) {
+      addToast({
+        type: 'warning',
+        title: 'Gemini API key required',
+        message: 'Save a valid Gemini API key before running the live 10-topic benchmark.',
+      });
+      return;
+    }
+    benchmarkAbortRef.current?.abort();
+    const controller = new AbortController();
+    benchmarkAbortRef.current = controller;
+
+    const qualityMode = settings.quality ?? (settings.reviewWithAi ? 'best' : 'fast');
+    const chosenModel = settings.selectedModel || 'gemini-2.5-flash';
+
+    setRunningBenchmark(true);
+    setBenchmarkRows([]);
+    setBenchmarkSummary(null);
+
+    const collected: LiveBenchmarkRow[] = [];
+    try {
+      for (let i = 0; i < BENCHMARK_TOPICS.length; i++) {
+        if (controller.signal.aborted) break;
+        const topic = BENCHMARK_TOPICS[i];
+        setBenchmarkProgress({
+          current: i + 1,
+          total: BENCHMARK_TOPICS.length,
+          label: topic.label,
+        });
+        const row = await runLiveBenchmarkTopic({
+          topic,
+          resolution: settings.defaultResolution,
+          model: chosenModel,
+          signal: controller.signal,
+        });
+        collected.push(row);
+        setBenchmarkRows([...collected]);
+      }
+
+      if (collected.length > 0) {
+        const summary = summarizeBenchmarkRows(collected, qualityMode, chosenModel);
+        setBenchmarkSummary(summary);
+        if (!benchmarkBaseline) {
+          try {
+            window.localStorage.setItem(BENCHMARK_BASELINE_STORAGE_KEY, JSON.stringify(summary));
+            setBenchmarkBaseline(summary);
+          } catch {
+            // ignore storage quota
+          }
+        }
+        addToast({
+          type: summary.passedCount === summary.completedCount ? 'success' : 'warning',
+          title: `Benchmark finished (${summary.passedCount}/${summary.completedCount} passed)`,
+          message: `${summary.totalTokens} tokens · avg ${summary.avgTimeSec}s/video`,
+        });
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        if (collected.length > 0) {
+          setBenchmarkSummary(summarizeBenchmarkRows(collected, qualityMode, chosenModel));
+        }
+        addToast({
+          type: 'info',
+          title: 'Benchmark cancelled',
+          message: `Completed ${collected.length} of ${BENCHMARK_TOPICS.length} topics.`,
+        });
+      } else {
+        addToast({
+          type: 'error',
+          title: 'Benchmark failed',
+          message: err instanceof Error ? err.message : 'Unexpected failure',
+        });
+      }
+    } finally {
+      setRunningBenchmark(false);
+      setBenchmarkProgress(null);
+      if (benchmarkAbortRef.current === controller) {
+        benchmarkAbortRef.current = null;
+      }
+    }
+  };
+
+  const handleSaveBenchmarkBaseline = () => {
+    if (!benchmarkSummary) return;
+    try {
+      window.localStorage.setItem(BENCHMARK_BASELINE_STORAGE_KEY, JSON.stringify(benchmarkSummary));
+      setBenchmarkBaseline(benchmarkSummary);
+      addToast({ type: 'success', title: 'Benchmark baseline saved' });
+    } catch {
+      addToast({ type: 'error', title: 'Could not save baseline' });
+    }
+  };
+
+  const handleCopyBenchmarkResults = async () => {
+    if (!benchmarkSummary) return;
+    try {
+      await navigator.clipboard.writeText(formatBenchmarkResultsText(benchmarkSummary));
+      addToast({ type: 'success', title: 'Benchmark results copied' });
+    } catch {
+      addToast({ type: 'error', title: 'Clipboard unavailable' });
     }
   };
 
@@ -1401,7 +1557,8 @@ export function SettingsView() {
               ) : (
                 <div className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-3.5 text-xs font-mono text-zinc-700 dark:text-zinc-300 space-y-1.5 break-all">
                   <p>
-                    Model: {lastGenerationReport.modelUsed} · Look: {lastGenerationReport.look} ·
+                    Model: {lastGenerationReport.modelUsed} · Quality:{' '}
+                    {lastGenerationReport.qualityMode ?? 'fast'} · Look: {lastGenerationReport.look} ·
                     Finish: {lastGenerationReport.finishReason}
                   </p>
                   <p>
@@ -1437,14 +1594,45 @@ export function SettingsView() {
                     {Object.entries(lastGenerationReport.shotsPerKind)
                       .map(([k, v]) => `${k}=${v}`)
                       .join(', ') || 'none'}{' '}
-                    · Quality fixes: {lastGenerationReport.qualityFixes}
+                    · Free shots: {lastGenerationReport.freeShotsCount ?? 0} · Quality fixes:{' '}
+                    {lastGenerationReport.qualityFixes} · Static fixes:{' '}
+                    {lastGenerationReport.staticFixes ?? 0}
                   </p>
+                  {lastGenerationReport.contentGuardCounts && (
+                    <p>
+                      Content guard: empty={lastGenerationReport.contentGuardCounts.emptyFixed},
+                      placeholder={lastGenerationReport.contentGuardCounts.placeholderFixed}, lang=
+                      {lastGenerationReport.contentGuardCounts.languageFixed}, rewritten=
+                      {lastGenerationReport.contentGuardCounts.rewrittenShots}, dropped=
+                      {lastGenerationReport.contentGuardCounts.dropped}
+                    </p>
+                  )}
+                  {(lastGenerationReport.reviewTokens !== undefined ||
+                    lastGenerationReport.reviewSkippedReason) && (
+                    <p>
+                      Best review: tokens={lastGenerationReport.reviewTokens ?? 0}, time=
+                      {lastGenerationReport.reviewDurationMs ?? 0}ms
+                      {lastGenerationReport.reviewSkippedReason
+                        ? ` (${lastGenerationReport.reviewSkippedReason})`
+                        : ''}
+                    </p>
+                  )}
                   <p>
                     Components:{' '}
                     {Object.entries(lastGenerationReport.componentsUsed)
                       .map(([k, v]) => `${k}=${v}`)
                       .join(', ') || 'none'}
                   </p>
+                  {lastGenerationReport.warnings && lastGenerationReport.warnings.length > 0 && (
+                    <div className="pt-1 text-amber-600 dark:text-amber-400 space-y-0.5">
+                      <p className="font-semibold">Warnings ({lastGenerationReport.warnings.length}):</p>
+                      {lastGenerationReport.warnings.map((w, idx) => (
+                        <p key={idx} className="text-[11px]">
+                          • {w}
+                        </p>
+                      ))}
+                    </div>
+                  )}
                   {lastGenerationReport.callTimeline && lastGenerationReport.callTimeline.length > 0 && (
                     <div className="pt-2 mt-1 border-t border-zinc-200 dark:border-white/[0.08] space-y-1">
                       <p className="text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
@@ -1467,7 +1655,8 @@ export function SettingsView() {
                   )}
                   {lastGenerationReport.lastError && (
                     <p className="text-rose-500 dark:text-rose-400">
-                      Last error: {lastGenerationReport.lastError}
+                      Last error{lastGenerationReport.errorClass ? ` (${lastGenerationReport.errorClass})` : ''}:{' '}
+                      {lastGenerationReport.lastError}
                     </p>
                   )}
                 </div>
@@ -1678,6 +1867,136 @@ export function SettingsView() {
                   )}
                 </div>
               )}
+
+              <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.06] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                      Live 10-topic benchmark (5 BN + 5 EN)
+                    </p>
+                    <p className="text-[11px] text-zinc-500">
+                      Notice: sends live Gemini API requests and consumes tokens across 10 topics.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!runningBenchmark ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleRunLiveBenchmark()}
+                        className="min-h-[40px] px-3.5 rounded-xl bg-zinc-900 dark:bg-white/[0.08] border border-zinc-900 dark:border-white/[0.12] text-white dark:text-zinc-100 text-xs font-semibold hover:opacity-90 transition-all duration-150"
+                      >
+                        Run benchmark (10 topics)
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => benchmarkAbortRef.current?.abort()}
+                        className="min-h-[40px] px-3.5 rounded-xl bg-rose-600 text-white text-xs font-semibold hover:opacity-90 transition-all duration-150"
+                      >
+                        Cancel ({benchmarkProgress ? `${benchmarkProgress.current}/${benchmarkProgress.total}` : '...'})
+                      </button>
+                    )}
+                    {benchmarkSummary && !runningBenchmark && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={handleSaveBenchmarkBaseline}
+                          className="min-h-[40px] px-3 rounded-xl bg-zinc-100 dark:bg-white/[0.06] border border-zinc-200 dark:border-white/[0.1] text-zinc-800 dark:text-zinc-100 text-xs font-medium hover:opacity-90"
+                        >
+                          Save baseline
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyBenchmarkResults()}
+                          className="min-h-[40px] px-3 rounded-xl bg-zinc-100 dark:bg-white/[0.06] border border-zinc-200 dark:border-white/[0.1] text-zinc-800 dark:text-zinc-100 text-xs font-medium inline-flex items-center gap-1.5 hover:opacity-90"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Copy results</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {runningBenchmark && benchmarkProgress && (
+                  <p className="text-xs font-mono text-zinc-600 dark:text-zinc-300">
+                    Running {benchmarkProgress.current}/{benchmarkProgress.total}: {benchmarkProgress.label}...
+                  </p>
+                )}
+
+                {benchmarkSummary && (
+                  <div className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-3 text-[11px] font-mono text-zinc-700 dark:text-zinc-200 space-y-2">
+                    <p>
+                      Summary ({benchmarkSummary.qualityMode}): {benchmarkSummary.passedCount}/
+                      {benchmarkSummary.completedCount} pass · avg={benchmarkSummary.avgTimeSec}s ·
+                      tokens={benchmarkSummary.totalTokens} · avgInk={benchmarkSummary.avgInkPct}% ·
+                      textOnly={benchmarkSummary.avgTextOnlyPct}% · maxStatic=
+                      {benchmarkSummary.maxStaticRunSec}s · guardIssues=
+                      {benchmarkSummary.totalGuardIssues}
+                    </p>
+                    {benchmarkBaseline && benchmarkBaseline.ranAt !== benchmarkSummary.ranAt && (
+                      <p className="text-zinc-500 dark:text-zinc-400">
+                        vs Baseline ({benchmarkBaseline.qualityMode},{' '}
+                        {new Date(benchmarkBaseline.ranAt).toLocaleDateString()}): pass{' '}
+                        {benchmarkBaseline.passedCount}→{benchmarkSummary.passedCount} · avg{' '}
+                        {benchmarkBaseline.avgTimeSec}s→{benchmarkSummary.avgTimeSec}s · tokens{' '}
+                        {benchmarkBaseline.totalTokens}→{benchmarkSummary.totalTokens} · maxStatic{' '}
+                        {benchmarkBaseline.maxStaticRunSec}s→{benchmarkSummary.maxStaticRunSec}s · guard{' '}
+                        {benchmarkBaseline.totalGuardIssues}→{benchmarkSummary.totalGuardIssues}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {benchmarkRows.length > 0 && (
+                  <div className="overflow-x-auto rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-2.5">
+                    <table className="w-full text-left text-[10px] font-mono border-collapse text-zinc-700 dark:text-zinc-200">
+                      <thead>
+                        <tr className="border-b border-zinc-200 dark:border-white/[0.08] text-zinc-500">
+                          <th className="py-1 pr-2">Topic</th>
+                          <th className="py-1 pr-2">Time</th>
+                          <th className="py-1 pr-2">Calls</th>
+                          <th className="py-1 pr-2">Tok</th>
+                          <th className="py-1 pr-2">Finish</th>
+                          <th className="py-1 pr-2">Shots</th>
+                          <th className="py-1 pr-2">Kinds</th>
+                          <th className="py-1 pr-2">TxtOnly</th>
+                          <th className="py-1 pr-2">Ink</th>
+                          <th className="py-1 pr-2">H/B%</th>
+                          <th className="py-1 pr-2">Static</th>
+                          <th className="py-1 pr-2">Guard</th>
+                          <th className="py-1 pr-2">Fix</th>
+                          <th className="py-1">Error</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-200/50 dark:divide-white/[0.04]">
+                        {benchmarkRows.map((r) => (
+                          <tr key={r.id}>
+                            <td className="py-1 pr-2 whitespace-nowrap">{r.label}</td>
+                            <td className="py-1 pr-2">{r.timeSec}s</td>
+                            <td className="py-1 pr-2">{r.calls}</td>
+                            <td className="py-1 pr-2">{r.tokens}</td>
+                            <td className="py-1 pr-2">{r.finishReason}</td>
+                            <td className="py-1 pr-2">{r.shots}</td>
+                            <td className="py-1 pr-2">{r.kinds}</td>
+                            <td className="py-1 pr-2">{r.textOnlyPct}%</td>
+                            <td className="py-1 pr-2">{r.avgInkPct}%</td>
+                            <td className="py-1 pr-2">
+                              {r.headPct}/{r.bodyPct}
+                            </td>
+                            <td className="py-1 pr-2">{r.longestStaticSec}s</td>
+                            <td className="py-1 pr-2">{r.guardIssues}</td>
+                            <td className="py-1 pr-2">{r.qualityFixes}</td>
+                            <td className="py-1 text-rose-500 dark:text-rose-400 max-w-[180px] truncate">
+                              {r.error || '—'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         )}

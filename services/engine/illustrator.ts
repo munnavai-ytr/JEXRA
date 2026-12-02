@@ -2,6 +2,7 @@ import { loadCachedValue, saveCachedValue } from '@/lib/cryptoVault';
 import { artElementToPathD } from '@/lib/engine/components/artComponent';
 import { EngineLook } from '@/lib/engine/looks';
 import { ArtElement, BlueprintDocument, NeedsArtItem, SceneTreeNode } from '@/lib/engine/types';
+import { LlmProvider } from '@/lib/llm/provider';
 import { createRendererCache, renderFrame } from '@/src/lib/renderer';
 import { callGeminiJsonWithRecovery, ReportAccumulator } from './reliableGemini';
 
@@ -211,6 +212,7 @@ export async function resolveBlueprintArt(params: {
   model?: string;
   signal?: AbortSignal;
   report?: ReportAccumulator;
+  provider?: LlmProvider;
 }): Promise<Map<string, ArtElement[]>> {
   const artMap = new Map<string, ArtElement[]>();
   const requests = collectArtRequests(params.blueprint);
@@ -241,6 +243,7 @@ Return JSON object mapping each id to { "elements": [...] }:
 Items: ${JSON.stringify(uncached)}`;
 
     const res = await callGeminiJsonWithRecovery<Record<string, { elements?: unknown[] }>>({
+      label: 'illustrator',
       prompt,
       model: params.model,
       maxOutputTokens: 4096,
@@ -248,6 +251,7 @@ Items: ${JSON.stringify(uncached)}`;
       signal: params.signal,
       suppressToast: true,
       report: params.report,
+      provider: params.provider,
       validate: (raw) => {
         if (!raw || typeof raw !== 'object') throw new Error('Invalid illustrator response');
         return raw as Record<string, { elements?: unknown[] }>;

@@ -176,6 +176,59 @@ export function ensureSceneMotionLanguage(
     }
   }
 
+  // Guarantee continuous idle ambient motion on prominent foreground elements when duration > 2.2s
+  // so no static hold exceeds ~2.0s. Specifically require at least one 'float' on a major
+  // foreground layer (headline/card/shape) since subtle scale-only pulses can be <0.5% px diff.
+  if (scene.duration > 2.2 && fgLayers.length > 0) {
+    const hasContinuousFloat = layers.some(
+      (l) =>
+        !l.id.startsWith('motif_') &&
+        (l.animations ?? []).some(
+          (a) => a.preset === 'float' && a.start <= Math.min(0.8, scene.duration * 0.45)
+        )
+    );
+    if (!hasContinuousFloat) {
+      const scoreLayer = (l: (typeof layers)[number]): number => {
+        if (l.id.startsWith('motif_') || l.id.startsWith('ink_backdrop')) return -1;
+        if (l.type === 'text') {
+          return (l.fontSize ?? 32) / 60 + (l.maxWidth ?? 0.4) * 2 + 2.0;
+        }
+        if (l.type === 'shape') {
+          return (l.w ?? 0.2) * (l.h ?? 0.12) * 12 + 1.5;
+        }
+        if (l.type === 'icon' || l.type === 'path' || l.type === 'character') {
+          return (l.size ?? 100) / 300 + 1.2;
+        }
+        return 0.5;
+      };
+
+      const candidateIndices = layers
+        .map((l, idx) => ({ idx, score: scoreLayer(l) }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 2);
+
+      for (let c = 0; c < candidateIndices.length; c++) {
+        const targetIdx = candidateIndices[c].idx;
+        const target = layers[targetIdx];
+        const idleStart = clamp(
+          0.2 + c * 0.12,
+          0.15,
+          Math.max(0.25, scene.duration * 0.3)
+        );
+        if (!(target.animations ?? []).some((a) => a.preset === 'float')) {
+          layers[targetIdx] = {
+            ...target,
+            animations: [
+              ...(target.animations ?? []),
+              { preset: 'float', start: idleStart, duration: 1.8, easing: 'easeInOut' as const },
+            ],
+          };
+        }
+      }
+    }
+  }
+
   return {
     ...scene,
     background: {

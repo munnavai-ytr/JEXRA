@@ -1,5 +1,18 @@
 import { AspectRatio } from '@/lib/types';
+import {
+  LlmAuthError,
+  LlmBadResponseError,
+  LlmNetworkError,
+  LlmProvider,
+  LlmRateLimitError,
+  LlmTimeoutError,
+} from '@/lib/llm/provider';
+import { classifyLlmError } from '@/lib/llm/geminiProvider';
+import { useAppStore } from '@/store/useAppStore';
 import { analyzeEngineInput } from './analysis';
+import { BRAIN_CORE } from './brain/core';
+import { buildBrain, describeComponentsForPrompt } from './brain/modules';
+import { guardAndRepairBlueprint, inspectShotContent } from './contentGuard';
 import {
   computeTextOnlyPercent,
   countDistinctMotionTypes,
@@ -7,14 +20,16 @@ import {
 } from './editor';
 import { buildSmartFallbackDocument } from './fallback';
 import { resolveLook } from './looks';
-import { inspectSceneQuality, SceneQualityCheck } from './quality';
+import { inspectSceneQuality, measureLongestStaticRun, runQualityPass, SceneQualityCheck } from './quality';
 import { salvageBlueprintEnvelope, salvagePlanEnvelope } from './salvage';
 import { SAMPLE_YOUTUBE_BLUEPRINT } from './sampleBlueprint';
 import { FlatShotSlots, slotsToTree } from './slots';
 import { px, TOKENS } from './tokens';
-import { BlueprintDocument, SCENE_KINDS, SceneKind } from './types';
+import { BlueprintDocument, BlueprintShot, SCENE_KINDS, SceneKind } from './types';
 import { compileAndPolishBlueprint, runStudioEngine } from '@/services/engine';
-import { GeminiStreamTransport } from '@/services/engine/reliableGemini';
+import { enforceFreeShotCap, sanitizeFreeTree } from '@/services/engine/blueprint';
+import { GeminiStreamTransport, ReportAccumulator } from '@/services/engine/reliableGemini';
+import { buildContactSheets, packContactSheetLayout, reviewRenderedVideoWithAi } from '@/services/engine/reviewer';
 import { callGeminiStream, GeminiApiError } from '@/services/gemini';
 
 export interface AspectSelfTestResult {
@@ -52,6 +67,7 @@ function formatQualityFlags(q: SceneQualityCheck): string {
     q.inkOutOfRange ? `ink=${q.inkCoverage}` : '',
     q.heroMissingOrSmall ? 'heroSmall' : '',
     q.weakMotion ? 'weakMotion' : '',
+    q.longStaticHold ? `static=${q.longestStaticRunSec}s` : '',
     q.textOnly ? 'textOnly' : '',
   ]
     .filter(Boolean)
@@ -644,6 +660,651 @@ async function runMockTransportAndPercentSuite(): Promise<V2SelfTestSuiteResult[
   ];
 }
 
+async function runBrain2OfflineSuites(): Promise<V2SelfTestSuiteResult[]> {
+  const results: V2SelfTestSuiteResult[] = [];
+
+  // 1) Provider & error taxonomy + ReportAccumulator partial usage / model retention
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+
+    const authErr = classifyLlmError(
+      new GeminiApiError('403 API_KEY_INVALID', { status: 403 }),
+      'gemini-2.5-flash'
+    );
+    const rateErr = classifyLlmError(
+      new GeminiApiError('429 Resource Exhausted', { status: 429 }),
+      'gemini-2.5-flash'
+    );
+    const timeoutErr = classifyLlmError(
+      new GeminiApiError('Stream timed out', {
+        isIdleTimeout: true,
+        usage: { prompt: 310, output: 45, thoughts: 0, total: 355 },
+      }),
+      'gemini-2.5-pro'
+    );
+    const badErr = classifyLlmError(new SyntaxError('Unexpected token JSON'), 'gemini-2.5-flash');
+    const netErr = classifyLlmError(new TypeError('Failed to fetch network'), 'gemini-2.5-flash');
+
+    if (!(authErr instanceof LlmAuthError)) failures.push('403 not classified as LlmAuthError');
+    if (!(rateErr instanceof LlmRateLimitError)) failures.push('429 not classified as LlmRateLimitError');
+    if (!(timeoutErr instanceof LlmTimeoutError)) failures.push('idle timeout not classified as LlmTimeoutError');
+    if (!(badErr instanceof LlmBadResponseError)) failures.push('JSON SyntaxError not classified as LlmBadResponseError');
+    if (!(netErr instanceof LlmNetworkError)) failures.push('TypeError fetch not classified as LlmNetworkError');
+
+    const acc = new ReportAccumulator();
+    acc.setRequestedModel('gemini-2.5-pro');
+    acc.recordCallFailure('blueprint', 'unknown', Date.now() - 150, timeoutErr);
+    const rep = acc.toReport();
+    if (rep.modelUsed === 'unknown' || rep.modelUsed !== 'gemini-2.5-pro') {
+      failures.push(`Expected modelUsed=gemini-2.5-pro, got ${rep.modelUsed}`);
+    }
+    if (rep.promptTokens !== 310 || rep.outputTokens !== 45 || rep.totalTokens !== 355) {
+      failures.push(`Expected partial usage retained (355), got ${rep.totalTokens}`);
+    }
+    if (rep.errorClass !== 'LlmTimeoutError') {
+      failures.push(`Expected errorClass=LlmTimeoutError, got ${rep.errorClass}`);
+    }
+
+    results.push({
+      name: 'Provider Taxonomy & Report Retention',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? `5 error classes verified; partial tokens=${rep.totalTokens}, model=${rep.modelUsed}`
+          : failures.join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 2) Content Guard on 6 intentionally broken Bengali shots
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+
+    const brokenDoc: BlueprintDocument = {
+      t: 'YouTube চ্যানেল শুরু করুন',
+      lang: 'bn',
+      look: 'midnight',
+      shots: [
+        // 1: empty title -> local fix from say
+        {
+          k: 'hook',
+          say: 'প্রথম তিন সেকেন্ডেই দর্শকের দৃষ্টি আটকে রাখুন।',
+          tree: {
+            n: 'stack',
+            c: [
+              { n: 'icon', p: { name: 'play', role: 'hero' } },
+              { n: 'title', p: { text: '', size: 'lg' } },
+            ],
+          },
+        },
+        // 2: "Key Point" placeholder -> local fix from say
+        {
+          k: 'statement',
+          say: 'ভিডিওর মূল বার্তা পরিষ্কার রাখুন।',
+          tree: {
+            n: 'stack',
+            c: [
+              { n: 'icon', p: { name: 'bulb', role: 'hero' } },
+              { n: 'title', p: { text: 'Key Point', size: 'lg' } },
+            ],
+          },
+        },
+        // 3: English structural labels inside BN -> local fix
+        {
+          k: 'compare',
+          say: 'নতুন পদ্ধতি পুরনো পদ্ধতির চেয়ে অনেক দ্রুত।',
+          tree: {
+            n: 'compare',
+            p: {
+              a: { title: 'Before', items: ['Manual approach'] },
+              b: { title: 'After', items: ['Guided workflow'] },
+            },
+          },
+        },
+        // 4: untranslated English phrase -> mocked batched rewrite
+        {
+          k: 'statement',
+          say: 'Always use high contrast colors in thumbnails.',
+          tree: {
+            n: 'stack',
+            c: [
+              { n: 'icon', p: { name: 'sparkles', role: 'hero' } },
+              { n: 'title', p: { text: 'High contrast matters', size: 'lg' } },
+            ],
+          },
+        },
+        // 5: allowed brand YouTube Studio inside BN -> preserved intact
+        {
+          k: 'statement',
+          say: 'YouTube Studio খুলে নতুন ভিডিও আপলোড করুন।',
+          tree: {
+            n: 'stack',
+            c: [
+              { n: 'icon', p: { name: 'play', role: 'hero' } },
+              { n: 'title', p: { text: 'YouTube Studio খুলুন', size: 'lg' } },
+            ],
+          },
+        },
+        // 6: unfixable English shot even after rewrite -> dropped
+        {
+          k: 'statement',
+          say: 'Completely untranslated stubborn sentence.',
+          tree: {
+            n: 'stack',
+            c: [
+              { n: 'icon', p: { name: 'warning', role: 'hero' } },
+              { n: 'title', p: { text: 'Stubborn English Title', size: 'lg' } },
+            ],
+          },
+        },
+      ],
+    };
+
+    const bnAnalysis = analyzeEngineInput({
+      title: 'YouTube চ্যানেল শুরু করুন',
+      mode: 'idea',
+      promptText: 'কিভাবে YouTube Studio দিয়ে সফল চ্যানেল শুরু করবেন',
+      duration: '30s',
+    });
+
+    let rewriteCalls = 0;
+    const mockGuardProvider: LlmProvider = {
+      name: 'mock-guard',
+      capabilities: {
+        streaming: true,
+        vision: false,
+        systemInstruction: true,
+        jsonMode: true,
+        thinkingControl: false,
+      },
+      resolveModel: async () => 'mock-guard-flash',
+      generate: async () => ({
+        text: '{}',
+        modelUsed: 'mock-guard-flash',
+        usedFallback: false,
+        attempts: 1,
+        finishReason: 'STOP',
+        usage: { prompt: 10, output: 10, thoughts: 0, total: 20 },
+        raw: null,
+      }),
+      stream: async () => {
+        rewriteCalls += 1;
+        // Fix index 3 cleanly in Bengali, leave index 5 deliberately broken so Pass 3 drops it
+        return {
+          text: JSON.stringify({
+            shots: [
+              {
+                index: 3,
+                k: 'statement',
+                say: 'থাম্বনেইলে সবসময় স্পষ্ট রঙ ব্যবহার করুন।',
+                h: 'স্পষ্ট রঙের থাম্বনেইল',
+                icon: 'sparkles',
+              },
+              {
+                index: 5,
+                k: 'statement',
+                say: 'Still broken English text here.',
+                h: 'Broken Remaining Label',
+              },
+            ],
+          }),
+          modelUsed: 'mock-guard-flash',
+          usedFallback: false,
+          attempts: 1,
+          finishReason: 'STOP',
+          usage: { prompt: 180, output: 110, thoughts: 0, total: 290 },
+          raw: null,
+        };
+      },
+    };
+
+    const guardAcc = new ReportAccumulator();
+    const guarded = await guardAndRepairBlueprint({
+      blueprint: brokenDoc,
+      analysis: bnAnalysis,
+      provider: mockGuardProvider,
+      report: guardAcc,
+    });
+
+    if (rewriteCalls !== 1) failures.push(`Expected 1 batched rewrite call, got ${rewriteCalls}`);
+    if (guarded.blueprint.shots.length !== 5) {
+      failures.push(`Expected 5 kept shots after dropping #6, got ${guarded.blueprint.shots.length}`);
+    }
+    if (guarded.counts.dropped !== 1) failures.push(`Expected dropped=1, got ${guarded.counts.dropped}`);
+    if (guarded.counts.emptyFixed < 1 || guarded.counts.placeholderFixed < 1 || guarded.counts.languageFixed < 1) {
+      failures.push(`Expected empty/placeholder/language local fixes >=1, got ${JSON.stringify(guarded.counts)}`);
+    }
+    const ytKept = guarded.blueprint.shots.some((s) => s.say.includes('YouTube Studio'));
+    if (!ytKept) failures.push('Allowed brand "YouTube Studio" shot was wrongly stripped');
+    for (let i = 0; i < guarded.blueprint.shots.length; i++) {
+      const check = inspectShotContent(guarded.blueprint.shots[i], 'bn', bnAnalysis.sourceText);
+      if (check.empty || check.placeholder || check.languageMismatch) {
+        failures.push(`Kept shot ${i + 1} still has defect: ${check.reasons.join(', ')}`);
+      }
+    }
+
+    results.push({
+      name: 'Content Guard (6 broken BN shots)',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? `kept=${guarded.blueprint.shots.length}/6, local(e=${guarded.counts.emptyFixed},p=${guarded.counts.placeholderFixed},l=${guarded.counts.languageFixed}), rewritten=${guarded.counts.rewrittenShots}, dropped=${guarded.counts.dropped}`
+          : failures.join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 3) Free Tree Sanitizer + <=35% Cap
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+    const warnings: string[] = [];
+
+    const badTree = {
+      n: 'stack',
+      c: [
+        { n: 'banana', p: { text: 'bad' } },
+        {
+          n: 'card',
+          c: [
+            {
+              n: 'stack',
+              c: [
+                {
+                  n: 'card',
+                  c: [{ n: 'title', p: { text: 'Depth 5 clipped' } }],
+                },
+              ],
+            },
+          ],
+        },
+        { n: 'title', p: { text: 'Valid Headline' } },
+      ],
+    };
+    const sanitized = sanitizeFreeTree(badTree, warnings, 1);
+    if (!sanitized || JSON.stringify(sanitized).includes('banana')) {
+      failures.push('sanitizeFreeTree did not drop unknown node "banana"');
+    }
+    if (warnings.length === 0) failures.push('Expected warning for dropped/clamped free nodes');
+
+    const tenShots: BlueprintShot[] = Array.from({ length: 10 }, (_, idx) => ({
+      k: 'statement',
+      say: `Shot number ${idx + 1} has crisp content.`,
+      isFree: idx < 6,
+      tree: {
+        n: 'stack',
+        c: [
+          { n: 'icon', p: { name: 'sparkles', role: 'hero', hero: true } },
+          { n: 'title', p: { text: `Point ${idx + 1}` } },
+        ],
+      },
+    }));
+    const capped = enforceFreeShotCap(tenShots, warnings, 'en');
+    if (capped.freeCount > 3) {
+      failures.push(`Expected <= 3 free shots out of 10 (35%), got ${capped.freeCount}`);
+    }
+
+    results.push({
+      name: 'Free Tree Sanitizer & 35% Cap',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? `Dropped unknown/deep nodes cleanly; capped 6/10 free shots -> ${capped.freeCount}/10`
+          : failures.join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 4) Static-Run Detector & 4-Step Auto-Fix Ladder on 10s compare shot
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+    const look = resolveLook('midnight');
+    const compareShot: BlueprintShot = {
+      k: 'compare',
+      say: 'Compare messy slides against clean structured frames.',
+      tree: slotsToTree(
+        'compare',
+        {
+          a: { t: 'Messy', items: ['Tiny copy', 'Low contrast'] },
+          b: { t: 'Clean', items: ['Clear focus', 'Balanced grid'] },
+        },
+        look,
+        'en'
+      ),
+    };
+    // Build a raw 10s scene WITHOUT idle continuous motion (no float/pulse, no camera/bg drift)
+    const rawDoc = await compileAndPolishBlueprint({
+      blueprint: { t: 'Static Test', lang: 'en', look: 'midnight', shots: [compareShot] },
+      aspect: '9:16',
+      resolution: '720p',
+      targetSeconds: 10,
+    });
+    const frozenScene = {
+      ...rawDoc.sceneDoc.scenes[0],
+      duration: 10,
+      layers: rawDoc.sceneDoc.scenes[0].layers.map((l) => ({
+        ...l,
+        end: 10,
+        animations: (l.animations ?? []).filter(
+          (a) => a.preset !== 'float' && a.preset !== 'pulse' && a.preset !== 'spin'
+        ),
+      })),
+    };
+    const beforeStatic = measureLongestStaticRun(rawDoc.sceneDoc.meta, frozenScene);
+    if (beforeStatic <= 2.0) {
+      failures.push(`Expected 10s frozen compare shot staticRun > 2.0s, got ${beforeStatic}s`);
+    }
+
+    const fixed = await runQualityPass({
+      shots: [compareShot],
+      scenes: [frozenScene],
+      meta: { ...rawDoc.sceneDoc.meta, totalDuration: 10 },
+      look,
+      aspect: '9:16',
+      width: rawDoc.sceneDoc.meta.width,
+      height: rawDoc.sceneDoc.meta.height,
+      language: 'en',
+      usedComponents: {},
+    });
+    const afterStatic = Math.max(
+      ...fixed.scenes.map((s) => measureLongestStaticRun(rawDoc.sceneDoc.meta, s))
+    );
+    if (fixed.staticFixes < 1 || afterStatic > 2.0) {
+      failures.push(
+        `4-step static ladder failed: staticFixes=${fixed.staticFixes}, afterStatic=${afterStatic}s`
+      );
+    }
+
+    results.push({
+      name: 'Static-Run Detector & 4-Step Ladder',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? `10s frozen compare: ${beforeStatic}s -> ${afterStatic}s (staticFixes=${fixed.staticFixes})`
+          : failures.join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 5) Contact Sheet Layout & JPEG Packing (5, 12, 20 shots)
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+
+    const l5 = packContactSheetLayout(5);
+    const l12 = packContactSheetLayout(12);
+    const l20 = packContactSheetLayout(20);
+    if (l5.length !== 1 || l5[0].cols !== 4 || l5[0].rows !== 2 || l5[0].shotIndices.length !== 5) {
+      failures.push(`5 shots expected 1x(4x2) sheet, got ${JSON.stringify(l5)}`);
+    }
+    if (l12.length !== 1 || l12[0].cols !== 4 || l12[0].rows !== 3 || l12[0].shotIndices.length !== 12) {
+      failures.push(`12 shots expected 1x(4x3) sheet, got ${JSON.stringify(l12)}`);
+    }
+    if (
+      l20.length !== 2 ||
+      l20[0].shotIndices.length !== 12 ||
+      l20[1].shotIndices.length !== 8 ||
+      l20[0].cols !== 4
+    ) {
+      failures.push(`20 shots expected 2 sheets (12+8, 4 cols), got ${JSON.stringify(l20)}`);
+    }
+
+    // Verify rendered sheet JPEG export when canvas is available
+    const compiled = await compileAndPolishBlueprint({
+      blueprint: {
+        ...SAMPLE_YOUTUBE_BLUEPRINT,
+        shots: SAMPLE_YOUTUBE_BLUEPRINT.shots.slice(0, 5),
+      },
+      aspect: '9:16',
+      resolution: '480p',
+      targetSeconds: 18,
+    });
+    const sheets = await buildContactSheets(compiled.sceneDoc);
+    if (typeof OffscreenCanvas !== 'undefined' || typeof document !== 'undefined') {
+      if (sheets.length !== 1 || !sheets[0].base64) {
+        failures.push(`Expected 1 rendered JPEG sheet, got count=${sheets.length}`);
+      }
+    }
+
+    results.push({
+      name: 'Contact Sheet Packing (5, 12, 20 shots)',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? `5->1 sheet(4x2), 12->1 sheet(4x3), 20->2 sheets(12+8); jpegCount=${sheets.length}`
+          : failures.join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 6) Best Quality Review Loop (Mock Vision Critique + Single Batched Rewrite <=4 shots)
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+
+    const look = resolveLook('midnight');
+    const shots3: BlueprintShot[] = SAMPLE_YOUTUBE_BLUEPRINT.shots.slice(0, 3);
+    const compiled = await compileAndPolishBlueprint({
+      blueprint: { t: 'Best Loop Test', lang: 'en', look: 'midnight', shots: shots3 },
+      aspect: '9:16',
+      resolution: '480p',
+      targetSeconds: 12,
+    });
+
+    // Non-vision provider must record skippedReason cleanly
+    const noVisionProvider: LlmProvider = {
+      name: 'no-vision-mock',
+      capabilities: {
+        streaming: true,
+        vision: false,
+        systemInstruction: true,
+        jsonMode: true,
+        thinkingControl: false,
+      },
+      resolveModel: async () => 'mock-text-only',
+      generate: async () => ({
+        text: '[]',
+        modelUsed: 'mock-text-only',
+        usedFallback: false,
+        attempts: 1,
+        finishReason: 'STOP',
+        usage: { prompt: 0, output: 0, thoughts: 0, total: 0 },
+        raw: null,
+      }),
+      stream: async () => ({
+        text: '[]',
+        modelUsed: 'mock-text-only',
+        usedFallback: false,
+        attempts: 1,
+        finishReason: 'STOP',
+        usage: { prompt: 0, output: 0, thoughts: 0, total: 0 },
+        raw: null,
+      }),
+    };
+    const skipReport = new ReportAccumulator();
+    await reviewRenderedVideoWithAi({
+      sceneDoc: compiled.sceneDoc,
+      shots: compiled.editedShots,
+      look,
+      provider: noVisionProvider,
+      report: skipReport,
+    });
+    if (!skipReport.reviewSkippedReason) {
+      failures.push('Expected reviewSkippedReason when provider.capabilities.vision === false');
+    }
+
+    // Vision provider test (when canvas can generate JPEG sheet; otherwise verify sheet call skipped gracefully)
+    let reviewCalls = 0;
+    const visionProvider: LlmProvider = {
+      name: 'vision-mock',
+      capabilities: {
+        streaming: true,
+        vision: true,
+        systemInstruction: true,
+        jsonMode: true,
+        thinkingControl: false,
+      },
+      resolveModel: async () => 'mock-vision',
+      generate: async (req) => {
+        reviewCalls += 1;
+        if (reviewCalls === 1 && req.parts) {
+          return {
+            text: JSON.stringify([
+              { n: 1, ok: true },
+              { n: 2, ok: false, issue: 'weak hierarchy', note: 'make stat sharper' },
+              { n: 3, ok: true },
+            ]),
+            modelUsed: 'mock-vision',
+            usedFallback: false,
+            attempts: 1,
+            finishReason: 'STOP',
+            usage: { prompt: 420, output: 60, thoughts: 0, total: 480 },
+            raw: null,
+          };
+        }
+        return {
+          text: JSON.stringify({
+            shots: [
+              {
+                index: 1,
+                k: 'stat',
+                say: 'Strong visuals triple viewer retention.',
+                v: 3,
+                suf: 'x',
+                label: 'Viewer Retention',
+                h: 'PROOF',
+              },
+            ],
+          }),
+          modelUsed: 'mock-vision',
+          usedFallback: false,
+          attempts: 1,
+          finishReason: 'STOP',
+          usage: { prompt: 300, output: 95, thoughts: 0, total: 395 },
+          raw: null,
+        };
+      },
+      stream: async () => ({
+        text: '{}',
+        modelUsed: 'mock-vision',
+        usedFallback: false,
+        attempts: 1,
+        finishReason: 'STOP',
+        usage: { prompt: 0, output: 0, thoughts: 0, total: 0 },
+        raw: null,
+      }),
+    };
+
+    const revReport = new ReportAccumulator();
+    const reviewedDoc = await reviewRenderedVideoWithAi({
+      sceneDoc: compiled.sceneDoc,
+      shots: compiled.editedShots,
+      look,
+      provider: visionProvider,
+      report: revReport,
+    });
+    if (!revReport.reviewSkippedReason) {
+      if (reviewCalls !== 2) {
+        failures.push(`Expected 1 critique + 1 rewrite call (2 total), got ${reviewCalls}`);
+      }
+      if (revReport.reviewTokens !== 875) {
+        failures.push(`Expected reviewTokens=875, got ${revReport.reviewTokens}`);
+      }
+      if (!reviewedDoc.scenes[1]?.narration?.includes('triple viewer retention')) {
+        failures.push('Flagged shot #2 was not recompiled with rewritten content');
+      }
+    }
+
+    results.push({
+      name: 'Best Quality Review Loop',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? `Non-vision skip logged; vision calls=${reviewCalls}, reviewTokens=${revReport.reviewTokens}`
+          : failures.join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 7) Settings Migration (reviewWithAi: true -> quality: 'best', default 'fast')
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+    const store = useAppStore.getState();
+    const origQuality = store.settings.quality;
+    const origReview = store.settings.reviewWithAi;
+
+    try {
+      store.updateSettings({ reviewWithAi: true, quality: undefined });
+      const afterEnable = useAppStore.getState().settings;
+      if (afterEnable.quality !== 'best') {
+        failures.push(`Expected reviewWithAi:true -> quality='best', got ${afterEnable.quality}`);
+      }
+      store.updateSettings({ quality: 'fast' });
+      const afterFast = useAppStore.getState().settings;
+      if (afterFast.quality !== 'fast' || afterFast.reviewWithAi !== false) {
+        failures.push(`Expected quality='fast' to sync reviewWithAi=false`);
+      }
+    } finally {
+      store.updateSettings({ quality: origQuality ?? 'fast', reviewWithAi: Boolean(origReview) });
+    }
+
+    results.push({
+      name: 'Settings Migration (reviewWithAi -> quality)',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? 'Default quality=fast; reviewWithAi=true migrates cleanly to quality=best'
+          : failures.join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 8) Brain Core Prefix Ordering & Component Catalog Budget
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+    const sampleAnalysis = analyzeEngineInput({
+      title: 'Sleep Facts',
+      mode: 'idea',
+      promptText: 'How 8 hours of sleep boosts focus 40%',
+      duration: '30s',
+    });
+    const planBrain = buildBrain(sampleAnalysis, { mode: 'plan' });
+    const shotsBrain = buildBrain(sampleAnalysis, { mode: 'shots' });
+    const catalogStr = describeComponentsForPrompt();
+    const estCatalogTokens = Math.round(catalogStr.length / 4);
+
+    if (!planBrain.systemInstruction.startsWith(BRAIN_CORE)) {
+      failures.push('Plan systemInstruction does not start with verbatim BRAIN_CORE');
+    }
+    if (!shotsBrain.systemInstruction.startsWith(BRAIN_CORE)) {
+      failures.push('Shots systemInstruction does not start with verbatim BRAIN_CORE');
+    }
+    if (!shotsBrain.activeModules.includes('DATA_AND_UI')) {
+      failures.push('DATA_AND_UI module failed to activate on number+howto input');
+    }
+    if (estCatalogTokens > 900) {
+      failures.push(`Component catalog too heavy: ~${estCatalogTokens} est. tokens`);
+    }
+
+    results.push({
+      name: 'Brain Prefix Caching & Catalog Budget',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? `Verbatim BRAIN_CORE prefix verified; modules=[${shotsBrain.activeModules.join(',')}]; catalog~${estCatalogTokens}t`
+          : failures.join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  return results;
+}
+
 export async function runEngineSelfTest(): Promise<EngineSelfTestReport> {
   const tStart = performance.now();
   const aspects: AspectSelfTestResult[] = [];
@@ -679,6 +1340,11 @@ export async function runEngineSelfTest(): Promise<EngineSelfTestReport> {
         inkSum += q.inkCoverage;
         if (!q.passed) {
           failures.push(`Scene ${i + 1} (${sc.kind || 'unknown'}): ${formatQualityFlags(q)}`);
+        }
+        if (sc.duration > 2.2 && q.longestStaticRunSec > 2.0) {
+          failures.push(
+            `Scene ${i + 1} (${sc.kind || 'unknown'}): longestStaticRun=${q.longestStaticRunSec}s (>2.0s)`
+          );
         }
         const motCount = countDistinctMotionTypes(sc);
         const firstChg = getEarliestForegroundChange(sc);
@@ -718,6 +1384,7 @@ export async function runEngineSelfTest(): Promise<EngineSelfTestReport> {
   v2Suites.push(await runSlotsAllKindsSuite());
   v2Suites.push(await runSmartFallbackSuite());
   v2Suites.push(...(await runMockTransportAndPercentSuite()));
+  v2Suites.push(...(await runBrain2OfflineSuites()));
 
   return {
     allPassed: aspects.every((a) => a.passed) && v2Suites.every((s) => s.passed),

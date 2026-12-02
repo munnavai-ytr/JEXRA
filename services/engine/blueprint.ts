@@ -1,8 +1,11 @@
-import { InputAnalysis } from '@/lib/engine/analysis';
+import { DetectedLanguage, detectLanguageByUnicode, InputAnalysis } from '@/lib/engine/analysis';
+import { buildBrain } from '@/lib/engine/brain/modules';
+import { ALLOWED_NODE_NAMES, CONTAINER_NODE_NAMES } from '@/lib/engine/components';
 import { buildSmartFallbackShotsForBeats } from '@/lib/engine/fallback';
+import { getLabels } from '@/lib/engine/labels';
 import { LOOK_IDS, LookId, resolveLook } from '@/lib/engine/looks';
 import { salvageBlueprintEnvelope, salvagePlanEnvelope } from '@/lib/engine/salvage';
-import { normalizeSceneKind } from '@/lib/engine/sceneKinds';
+import { adaptShotKind, normalizeSceneKind } from '@/lib/engine/sceneKinds';
 import { ensureTreeHasVisual, FlatShotSlots, slotsToTree } from '@/lib/engine/slots';
 import {
   BlueprintDocument,
@@ -10,6 +13,7 @@ import {
   SceneKind,
   SceneTreeNode,
 } from '@/lib/engine/types';
+import { LlmProvider } from '@/lib/llm/provider';
 import {
   DeadlineExceededError,
   executeStreamTextCall,
@@ -39,36 +43,6 @@ export interface BlueprintGenerationResult {
   partialFallbackReason?: string;
 }
 
-const COMPACT_CHEAT_SHEET = `You are JEXRA Studio Director. Output valid JSON ONLY — no prose, no markdown fences.
-Envelope: {"t":"Title","lang":"en|bn|hi|ar","look":"midnight|paper|fresh|bold|ocean|sunset","shots":[...]}
-Return FLAT SLOTS per shot (NOT pixel coordinates, NOT nested trees except ui-demo/custom):
-- hook | title | statement | cta: {"k":"...","say":"narration","h":"Headline <=8 words","sub":"short line","icon":"optional"}
-- steps: {"k":"steps","say":"...","h":"Heading","items":[{"t":"Step","d":"Detail"}]}
-- compare: {"k":"compare","say":"...","a":{"t":"Left","items":["..."]},"b":{"t":"Right","items":["..."]}}
-- stat: {"k":"stat","say":"...","v":3,"pre":"","suf":"x","label":"More Clicks","h":"BADGE"}
-- chart: {"k":"chart","say":"...","h":"Title","pts":[10,30,65,95],"end":"Now"} OR {"k":"chart","say":"...","h":"Title","items":[{"l":"A","v":40}]}
-- timeline: {"k":"timeline","say":"...","h":"Title","items":[{"l":"Day 1","t":"Milestone"}]}
-- flow: {"k":"flow","say":"...","h":"Title","nodes":["Step A","Step B","Step C"]}
-- checklist: {"k":"checklist","say":"...","h":"Title","items":["Item 1","Item 2"]}
-- quote: {"k":"quote","say":"...","h":"Quote text","by":"Author"}
-- split | gallery: {"k":"...","say":"...","h":"Heading","items":["Point 1","Point 2"]}
-- ui-demo: {"k":"ui-demo","say":"...","frame":"browser"|"phone","url":"app.studio","blocks":[{"c":"input"|"button"|"list"|"toggle"|"tabs"|"video-card"|"profile"|"notification"|"search-bar"|"progress-bar","id":"b1","l":"Label","sub":"Sub"}],"fx":[{"t":0.6,"to":"b1","act":"type"|"click"|"move","text":"..."},{"t":1.5,"focus":"b1","zoom":1.65}]}
-
-Rules:
-1) Shot 1 = "hook", last = "cta". Wrap key emphasis words in **asterisks**.
-2) Keep lines <=9 words. Keep user's language and script wording faithfully.
-3) Match visuals directly to meaning; vary kinds (never two identical kinds back-to-back); never use real brand logos.
-4) How-to steps: 1 clear step per shot; use ui-demo when showing clicks/typing.
-
-Examples:
-{"k":"ui-demo","say":"Enter your channel name and click Create.","frame":"browser","url":"studio.creator.app","blocks":[{"c":"input","id":"in1","l":"Channel Name","sub":"Tech Daily"},{"c":"button","id":"btn1","l":"Create Channel"}],"fx":[{"t":0.5,"to":"in1","act":"type","text":"Tech Daily"},{"t":1.6,"to":"btn1","act":"click"},{"t":1.5,"focus":"btn1","zoom":1.6}]}
-{"k":"stat","say":"Clear thumbnails lift click rate three times higher.","v":3,"suf":"x","label":"More Clicks","h":"GROWTH"}
-{"k":"compare","say":"Clean frames beat cluttered thumbnails.","a":{"t":"Cluttered","items":["Tiny text","5 colors"]},"b":{"t":"Focused","items":["Bold face","3 words"]}}`;
-
-const PLAN_SYSTEM_PROMPT = `Return ONLY valid JSON:
-{"t":"Title","lang":"en|bn|hi|ar","look":"midnight|paper|fresh|bold|ocean|sunset","beats":[{"k":"hook|statement|steps|compare|stat|chart|timeline|flow|checklist|quote|split|gallery|title|cta|ui-demo","idea":"short beat idea"}]}
-Shot 1 must be "hook", last shot "cta". Vary kinds naturally.`;
-
 function clamp(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, v));
 }
@@ -79,24 +53,93 @@ function normalizeLookId(raw: unknown): LookId {
   return 'midnight';
 }
 
-function sanitizeTreeNode(raw: unknown): SceneTreeNode {
-  if (!raw || typeof raw !== 'object') {
-    return { n: 'title', p: { text: 'Key Idea', size: 'lg' } };
+export function sanitizeFreeTree(
+  raw: unknown,
+  warnings: string[] = [],
+  depth = 1
+): SceneTreeNode | null {
+  if (!raw || typeof raw !== 'object' || depth > 4) {
+    if (depth > 4) {
+      warnings.push('Clamped free shot tree depth to 4.');
+    }
+    return null;
   }
+
   const o = raw as Record<string, unknown>;
-  const n = typeof o.n === 'string' && o.n.trim() ? o.n.trim().toLowerCase() : 'text';
+  const rawName = typeof o.n === 'string' ? o.n.trim().toLowerCase() : '';
+  if (!rawName || !ALLOWED_NODE_NAMES.has(rawName)) {
+    warnings.push(`Dropped unknown component "${rawName || 'empty'}" from free shot.`);
+    return null;
+  }
+
   const id = typeof o.id === 'string' && o.id.trim() ? o.id.trim() : undefined;
   const p =
     o.p && typeof o.p === 'object' && !Array.isArray(o.p)
-      ? (o.p as Record<string, unknown>)
+      ? ({ ...o.p } as Record<string, unknown>)
       : undefined;
-  const c = Array.isArray(o.c) ? o.c.slice(0, 8).map(sanitizeTreeNode) : undefined;
+
+  let children: SceneTreeNode[] | undefined;
+  if (Array.isArray(o.c)) {
+    if (o.c.length > 6) {
+      warnings.push(`Clamped "${rawName}" children from ${o.c.length} to 6.`);
+    }
+    const sanitizedChildren: SceneTreeNode[] = [];
+    for (const child of o.c.slice(0, 6)) {
+      const cleaned = sanitizeFreeTree(child, warnings, depth + 1);
+      if (cleaned) sanitizedChildren.push(cleaned);
+    }
+    if (sanitizedChildren.length > 0) {
+      children = sanitizedChildren;
+    }
+  }
+
+  // Drop empty container if it has no valid children
+  if (CONTAINER_NODE_NAMES.has(rawName) && rawName !== 'spacer' && (!children || children.length === 0)) {
+    warnings.push(`Dropped empty container "${rawName}" from free shot.`);
+    return null;
+  }
+
   return {
-    n,
+    n: rawName,
     ...(id ? { id } : {}),
     ...(p ? { p } : {}),
-    ...(c && c.length > 0 ? { c } : {}),
+    ...(children ? { c: children } : {}),
   };
+}
+
+function sanitizeTreeNode(
+  raw: unknown,
+  fallbackText: string,
+  warnings: string[] = [],
+  lang = 'en'
+): SceneTreeNode {
+  const L = getLabels(lang);
+  const cleaned = sanitizeFreeTree(raw, warnings, 1);
+  if (cleaned) return cleaned;
+  return { n: 'title', p: { text: fallbackText || L.keyIdea, size: 'lg' } };
+}
+
+export function inferSceneKindFromTree(node: SceneTreeNode | undefined): SceneKind {
+  const names = new Set<string>();
+  const walk = (n: SceneTreeNode | undefined) => {
+    if (!n) return;
+    names.add((n.n || '').toLowerCase());
+    if (Array.isArray(n.c)) n.c.forEach(walk);
+  };
+  walk(node);
+
+  if (names.has('phone') || names.has('browser') || names.has('thumbnail-compare')) return 'ui-demo';
+  if (names.has('compare')) return 'compare';
+  if (names.has('bar-chart') || names.has('line-chart') || names.has('donut')) return 'chart';
+  if (names.has('number') || names.has('stat-grid')) return 'stat';
+  if (names.has('steps')) return 'steps';
+  if (names.has('checklist')) return 'checklist';
+  if (names.has('timeline')) return 'timeline';
+  if (names.has('flow')) return 'flow';
+  if (names.has('quote')) return 'quote';
+  if (names.has('split')) return 'split';
+  if (names.has('grid')) return 'gallery';
+  return 'statement';
 }
 
 function hasFlatSlotFields(o: Record<string, unknown>): boolean {
@@ -154,22 +197,30 @@ function extractFlatSlots(o: Record<string, unknown>): FlatShotSlots {
 
 export function sanitizeBlueprintShot(
   raw: unknown,
-  fallbackText = 'Key Point',
+  fallbackText?: string,
   lookId: LookId = 'midnight',
-  lang = 'en'
+  lang = 'en',
+  warnings: string[] = []
 ): BlueprintShot {
+  const L = getLabels(lang);
   const o = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const rawKindStr = typeof o.k === 'string' ? o.k.trim().toLowerCase() : 'statement';
-  const isExplicitCustomOrUi = rawKindStr === 'ui-demo' || rawKindStr === 'custom';
-  const k = normalizeSceneKind(rawKindStr);
-  const say = typeof o.say === 'string' && o.say.trim() ? o.say.trim() : fallbackText;
+  const isFreeShot = rawKindStr === 'free';
+  const isExplicitCustomOrUi = rawKindStr === 'ui-demo' || rawKindStr === 'custom' || isFreeShot;
+  const safeFallback = fallbackText?.trim() || L.keyPoint;
+  const say = typeof o.say === 'string' && o.say.trim() ? o.say.trim() : safeFallback;
   const look = resolveLook(lookId);
 
+  let k: SceneKind = isFreeShot ? 'statement' : normalizeSceneKind(rawKindStr);
   let tree: SceneTreeNode;
   let slots: Record<string, unknown> | undefined;
 
   if (o.tree && typeof o.tree === 'object' && (!hasFlatSlotFields(o) || isExplicitCustomOrUi)) {
-    tree = ensureTreeHasVisual(sanitizeTreeNode(o.tree), k, say, lang);
+    const cleanedTree = sanitizeTreeNode(o.tree, say, warnings, lang);
+    if (isFreeShot) {
+      k = inferSceneKindFromTree(cleanedTree);
+    }
+    tree = ensureTreeHasVisual(cleanedTree, k, say, lang);
   } else {
     const flat = extractFlatSlots(o);
     slots = flat as Record<string, unknown>;
@@ -195,10 +246,44 @@ export function sanitizeBlueprintShot(
     k,
     say,
     tree,
+    ...(isFreeShot ? { isFree: true } : {}),
     ...(slots ? { slots } : {}),
     ...(fx && fx.length > 0 ? { fx } : {}),
     ...(needsArt && needsArt.length > 0 ? { needsArt } : {}),
   };
+}
+
+export function enforceFreeShotCap(
+  shots: BlueprintShot[],
+  warnings: string[] = [],
+  lang = 'en'
+): { shots: BlueprintShot[]; freeCount: number } {
+  if (shots.length === 0) return { shots, freeCount: 0 };
+  const maxFree = Math.floor(shots.length * 0.35);
+  let keptFree = 0;
+  let converted = 0;
+
+  const result = shots.map((shot) => {
+    if (!shot.isFree) return shot;
+    if (keptFree < maxFree) {
+      keptFree += 1;
+      return shot;
+    }
+    converted += 1;
+    const adapted = adaptShotKind(shot, shot.k, lang);
+    return {
+      ...adapted,
+      isFree: false,
+    };
+  });
+
+  if (converted > 0) {
+    warnings.push(
+      `Converted ${converted} surplus free shot(s) to structured kinds (cap <=35%: ${keptFree}/${shots.length}).`
+    );
+  }
+
+  return { shots: result, freeCount: keptFree };
 }
 
 function buildRangePrompt(params: {
@@ -211,22 +296,23 @@ function buildRangePrompt(params: {
 }): string {
   const { analysis, shotCount, rangeNote, prevKinds, lookHint } = params;
   const scriptRule = analysis.isScript
-    ? 'Keep exact script wording in "say".'
-    : 'Turn this brief into crisp visual narration in "say".';
+    ? 'Keep the script wording in "say".'
+    : 'Write crisp spoken narration in "say" in the target language.';
   const prevNote = prevKinds?.length ? `Do not start with: ${prevKinds.join(', ')}.` : '';
   const lookRule = lookHint ? `look="${lookHint}".` : 'Pick best look.';
 
-  return `Create a ${analysis.language} video blueprint with EXACTLY ${shotCount} shots (${rangeNote}).
+  return `Create a ${analysis.language} blueprint with EXACTLY ${shotCount} shots (${rangeNote}).
 Title="${params.title || 'Auto'}". ${lookRule} ${scriptRule} ${prevNote}
-${analysis.isHowTo ? 'How-to: 1 step per shot, use ui-demo for clicks/typing.' : ''}
-${analysis.hasNumbers ? 'Include stat/chart shots for key numbers.' : ''}
-Brief:
+${analysis.isHowTo ? 'One clear step per shot; use ui-demo for software actions.' : ''}
+${analysis.hasNumbers ? 'Include stat or chart shots for key numbers.' : ''}
+USER BRIEF:
 ${analysis.sourceText.slice(0, 4500)}`;
 }
 
 async function runBlueprintShotsCall(params: {
   label: string;
   prompt: string;
+  systemInstruction: string;
   targetShots: number;
   fallbackTitle: string;
   fallbackLang: string;
@@ -235,6 +321,7 @@ async function runBlueprintShotsCall(params: {
   signal?: AbortSignal;
   deadline: GlobalDeadline;
   report: ReportAccumulator;
+  provider?: LlmProvider;
   transport?: GeminiStreamTransport;
   onChunkShots?: (receivedCount: number) => void;
 }): Promise<{
@@ -245,17 +332,18 @@ async function runBlueprintShotsCall(params: {
   shots: BlueprintShot[];
   modelUsed: string;
 }> {
-  const maxTokens = clamp(params.targetShots * 150 + 600, 1000, 6000);
+  const maxTokens = clamp(params.targetShots * 160 + 650, 1000, 6000);
   const { res, startAbsMs } = await executeStreamTextCall({
     label: params.label,
     prompt: params.prompt,
-    systemInstruction: COMPACT_CHEAT_SHEET,
+    systemInstruction: params.systemInstruction,
     model: params.model,
     maxOutputTokens: maxTokens,
     temperature: 0.78,
     signal: params.signal,
     deadline: params.deadline,
     report: params.report,
+    provider: params.provider,
     transport: params.transport,
     onChunk: (textSoFar) => {
       if (!params.onChunkShots) return;
@@ -267,7 +355,8 @@ async function runBlueprintShotsCall(params: {
   const salvaged = salvageBlueprintEnvelope(res.text);
   const look = normalizeLookId(salvaged.look || params.defaultLook);
   const lang = salvaged.lang?.trim() || params.fallbackLang;
-  const docTitle = salvaged.t?.trim() || params.fallbackTitle || 'Untitled Video';
+  const L = getLabels(lang);
+  const docTitle = salvaged.t?.trim() || params.fallbackTitle || L.untitledVideo;
   const wasSalvaged = !salvaged.completeParse;
 
   params.report.recordCall(res, params.label, startAbsMs, wasSalvaged);
@@ -276,10 +365,13 @@ async function runBlueprintShotsCall(params: {
     throw new Error(`Model returned 0 usable shots (${res.finishReason}).`);
   }
 
-  let shots = salvaged.shots.map((s) => sanitizeBlueprintShot(s, 'Key Point', look, lang));
+  const warnings: string[] = [];
+  let shots = salvaged.shots.map((s) =>
+    sanitizeBlueprintShot(s, L.keyPoint, look, lang, warnings)
+  );
   let modelUsed = res.modelUsed;
 
-  // If truncated with fewer than target shots, request ONLY the missing range once
+  // Request ONLY the missing shots once if truncated
   if (
     shots.length < params.targetShots &&
     !params.deadline.isExpired(3000) &&
@@ -294,13 +386,14 @@ ${prevSays.slice(0, 1400)}`;
       const cont = await executeStreamTextCall({
         label: `${params.label}-cont`,
         prompt: contPrompt,
-        systemInstruction: COMPACT_CHEAT_SHEET,
+        systemInstruction: params.systemInstruction,
         model: params.model,
-        maxOutputTokens: clamp(missingCount * 150 + 500, 900, 3200),
+        maxOutputTokens: clamp(missingCount * 160 + 500, 900, 3200),
         temperature: 0.75,
         signal: params.signal,
         deadline: params.deadline,
         report: params.report,
+        provider: params.provider,
         transport: params.transport,
       });
       const contSalvaged = salvageBlueprintEnvelope(cont.res.text);
@@ -311,13 +404,19 @@ ${prevSays.slice(0, 1400)}`;
         !contSalvaged.completeParse
       );
       if (contSalvaged.shots.length > 0) {
-        const extra = contSalvaged.shots.map((s) => sanitizeBlueprintShot(s, 'Key Point', look, lang));
+        const extra = contSalvaged.shots.map((s) =>
+          sanitizeBlueprintShot(s, L.keyPoint, look, lang, warnings)
+        );
         shots = [...shots, ...extra].slice(0, params.targetShots);
         modelUsed = cont.res.modelUsed || modelUsed;
       }
     } catch {
-      // Keep the salvaged shots we already got without discarding progress
+      // Keep salvaged shots
     }
+  }
+
+  for (const w of warnings) {
+    params.report.addWarning(w);
   }
 
   return {
@@ -342,11 +441,25 @@ export async function generateBlueprint(params: {
   signal?: AbortSignal;
   report: ReportAccumulator;
   deadline?: GlobalDeadline;
+  provider?: LlmProvider;
   transport?: GeminiStreamTransport;
   onProgress?: (event: BlueprintProgressEvent) => void;
 }): Promise<BlueprintGenerationResult> {
   const { analysis, report } = params;
   const deadline = params.deadline ?? GlobalDeadline.forTargetSeconds(analysis.targetSeconds);
+
+  const planBrain = buildBrain(analysis, { mode: 'plan' });
+  const shotsBrain = buildBrain(analysis, { mode: 'shots' });
+
+  const finalizeFreeCap = (shots: BlueprintShot[], lang: string): BlueprintShot[] => {
+    const capWarnings: string[] = [];
+    const capped = enforceFreeShotCap(shots, capWarnings, lang);
+    report.freeShotsCount = capped.freeCount;
+    for (const w of capWarnings) {
+      report.addWarning(w);
+    }
+    return capped.shots;
+  };
 
   // Fast single-call path for <= 8 shots
   if (analysis.shotCount <= 8) {
@@ -364,6 +477,7 @@ export async function generateBlueprint(params: {
         shotCount: analysis.shotCount,
         rangeNote: `all ${analysis.shotCount} shots`,
       }),
+      systemInstruction: shotsBrain.systemInstruction,
       targetShots: analysis.shotCount,
       fallbackTitle: params.title,
       fallbackLang: analysis.language,
@@ -372,6 +486,7 @@ export async function generateBlueprint(params: {
       signal: params.signal,
       deadline,
       report,
+      provider: params.provider,
       transport: params.transport,
       onChunkShots: (count) => {
         const frac = clamp(0.12 + (count / Math.max(1, analysis.shotCount)) * 0.84, 0.12, 0.96);
@@ -398,7 +513,7 @@ export async function generateBlueprint(params: {
         lang: res.lang,
         look: res.look,
         accent: res.accent,
-        shots: res.shots,
+        shots: finalizeFreeCap(res.shots, res.lang),
       },
       modelUsed: res.modelUsed,
       partialFallbackCount: 0,
@@ -412,20 +527,21 @@ export async function generateBlueprint(params: {
     message: `Planning ${analysis.shotCount}-beat storyboard...`,
   });
 
-  const planTokens = clamp(analysis.shotCount * 35 + 300, 500, 2200);
+  const planTokens = clamp(analysis.shotCount * 40 + 300, 500, 2200);
   const planCall = await executeStreamTextCall({
     label: 'plan',
     prompt: `Plan a ${analysis.shotCount}-beat storyboard in "${analysis.language}" (${analysis.targetSeconds}s). Title hint: "${params.title || 'Auto'}".
 ${analysis.isScript ? 'Preserve the script arc faithfully.' : 'Turn this idea into hook, clear progression, proof, and CTA.'}
-Brief:
+USER BRIEF:
 ${analysis.sourceText.slice(0, 4500)}`,
-    systemInstruction: PLAN_SYSTEM_PROMPT,
+    systemInstruction: planBrain.systemInstruction,
     model: params.model,
     maxOutputTokens: planTokens,
     temperature: 0.65,
     signal: params.signal,
     deadline,
     report,
+    provider: params.provider,
     transport: params.transport,
     onChunk: (txt) => {
       const beatCount = (txt.match(/"idea"\s*:/g) ?? []).length;
@@ -441,13 +557,17 @@ ${analysis.sourceText.slice(0, 4500)}`,
   const salvagedPlan = salvagePlanEnvelope(planCall.res.text);
   report.recordCall(planCall.res, 'plan', planCall.startAbsMs, !salvagedPlan.completeParse);
 
-  const planTitle = salvagedPlan.t?.trim() || params.title || 'Untitled Video';
   const planLang = salvagedPlan.lang?.trim() || analysis.language;
+  const planL = getLabels(planLang);
+  const planTitle = salvagedPlan.t?.trim() || params.title || planL.untitledVideo;
   const planLook = normalizeLookId(salvagedPlan.look);
-  let beats: PlannedBeat[] = salvagedPlan.beats
+  const beats: PlannedBeat[] = salvagedPlan.beats
     .map((b, idx) => ({
-      k: normalizeSceneKind(b.k || (idx === 0 ? 'hook' : 'statement')),
-      idea: (b.idea || '').trim() || `Key point ${idx + 1}`,
+      k:
+        typeof b.k === 'string' && b.k.trim().toLowerCase() === 'free'
+          ? 'free'
+          : normalizeSceneKind(b.k || (idx === 0 ? 'hook' : 'statement')),
+      idea: (b.idea || '').trim() || `${planL.keyPoint} ${idx + 1}`,
     }))
     .slice(0, analysis.shotCount);
 
@@ -455,12 +575,11 @@ ${analysis.sourceText.slice(0, 4500)}`,
     throw new BlueprintTotalFailureError('Plan returned zero beats.');
   }
 
-  // Pad missing beats cleanly if plan was slightly truncated before reaching shotCount
   while (beats.length < Math.min(analysis.shotCount, beats.length + 4) && beats.length < analysis.shotCount) {
     const isLast = beats.length === analysis.shotCount - 1;
     beats.push({
       k: isLast ? 'cta' : 'statement',
-      idea: isLast ? `Wrap up ${planTitle}` : `Key takeaway ${beats.length + 1} for ${planTitle}`,
+      idea: isLast ? `${planL.takeAction}: ${planTitle}` : `${planL.keyPoint} ${beats.length + 1}`,
     });
   }
 
@@ -470,7 +589,6 @@ ${analysis.sourceText.slice(0, 4500)}`,
     message: `Planned ${beats.length} beats`,
   });
 
-  // Partition into sections of 6 beats
   const SECTION_SIZE = 6;
   const sections: Array<{ index: number; start: number; end: number; beats: PlannedBeat[] }> = [];
   for (let i = 0; i < beats.length; i += SECTION_SIZE) {
@@ -500,12 +618,13 @@ ${beatOutlineSummary.slice(0, 1800)}
 
 Write ONLY these ${sec.beats.length} shots in order:
 ${assignedList}
-Brief context:
+USER BRIEF CONTEXT:
 ${analysis.sourceText.slice(0, 2200)}`;
 
     return runBlueprintShotsCall({
       label,
       prompt,
+      systemInstruction: shotsBrain.systemInstruction,
       targetShots: sec.beats.length,
       fallbackTitle: planTitle,
       fallbackLang: planLang,
@@ -514,6 +633,7 @@ ${analysis.sourceText.slice(0, 2200)}`;
       signal: params.signal,
       deadline,
       report,
+      provider: params.provider,
       transport: params.transport,
     });
   };
@@ -553,11 +673,7 @@ ${analysis.sourceText.slice(0, 2200)}`;
         const err = outcome.reason;
         if (err instanceof DOMException && err.name === 'AbortError') throw err;
         lastSectionError = err instanceof Error ? err.message : String(err);
-        if (!(err instanceof DeadlineExceededError)) {
-          failedSectionIndices.push(sec.index);
-        } else {
-          failedSectionIndices.push(sec.index);
-        }
+        failedSectionIndices.push(sec.index);
       }
     }
 
@@ -602,7 +718,6 @@ ${analysis.sourceText.slice(0, 2200)}`;
     );
   }
 
-  // Fill ONLY still-missing beats with smart fallback while preserving all completed Gemini sections
   let partialFallbackCount = 0;
   for (const secIdx of stillMissing) {
     const sec = sections[secIdx];
@@ -620,13 +735,15 @@ ${analysis.sourceText.slice(0, 2200)}`;
     message: 'All storyboard sections ready',
   });
 
+  const allShots = finalizeFreeCap(sectionShots.flatMap((s) => s ?? []), planLang);
+
   return {
     blueprint: {
       t: planTitle,
       lang: planLang,
       look: planLook,
       accent: salvagedPlan.accent,
-      shots: sectionShots.flatMap((s) => s ?? []),
+      shots: allShots,
     },
     modelUsed,
     partialFallbackCount,
@@ -643,20 +760,41 @@ export async function regenerateSingleShotBlueprint(params: {
   model?: string;
   signal?: AbortSignal;
   report?: ReportAccumulator;
+  provider?: LlmProvider;
   transport?: GeminiStreamTransport;
 }): Promise<{ shot: BlueprintShot; modelUsed: string }> {
+  const rawLang = (params.language || '').trim().toLowerCase();
+  const normalizedLang: DetectedLanguage =
+    rawLang === 'bn' || rawLang === 'hi' || rawLang === 'ar' || rawLang === 'en'
+      ? rawLang
+      : detectLanguageByUnicode(params.narration || params.title || '');
+  const synthAnalysis: InputAnalysis = {
+    sourceText: params.narration || params.title,
+    language: normalizedLang,
+    isScript: false,
+    wordCount: (params.narration || params.title).split(/\s+/).length,
+    targetSeconds: 30,
+    shotCount: 6,
+    wordsPerSecond: normalizedLang === 'bn' ? 2.2 : 2.5,
+    hasNumbers: /\d/.test(params.narration || ''),
+    isHowTo: /how|step|click|open|create|make/i.test(params.narration || ''),
+  };
+  const shotsBrain = buildBrain(synthAnalysis, { mode: 'shots' });
+
   const { res, startAbsMs } = await executeStreamTextCall({
     label: 'regen-shot',
     prompt: `Regenerate ONE fresh shot for "${params.title}" in "${params.language}" (look="${params.look}").
-Narration/idea: "${params.narration || params.title}".
 ${params.prevKind ? `Pick a different kind than "${params.prevKind}".` : ''}
-Return ONLY JSON: {"shots":[{...}]}`,
-    systemInstruction: COMPACT_CHEAT_SHEET,
+Return ONLY JSON: {"shots":[{...}]}
+USER BEAT:
+"${params.narration || params.title}"`,
+    systemInstruction: shotsBrain.systemInstruction,
     model: params.model,
     maxOutputTokens: 1200,
     temperature: 0.85,
     signal: params.signal,
     report: params.report,
+    provider: params.provider,
     transport: params.transport,
   });
 
@@ -666,13 +804,20 @@ Return ONLY JSON: {"shots":[{...}]}`,
     throw new Error(`Regeneration returned zero shots (${res.finishReason})`);
   }
 
+  const warnings: string[] = [];
+  const shot = sanitizeBlueprintShot(
+    salvaged.shots[0],
+    params.narration || params.title,
+    params.look,
+    params.language,
+    warnings
+  );
+  for (const w of warnings) {
+    params.report?.addWarning(w);
+  }
+
   return {
-    shot: sanitizeBlueprintShot(
-      salvaged.shots[0],
-      params.narration || params.title,
-      params.look,
-      params.language
-    ),
+    shot,
     modelUsed: res.modelUsed,
   };
 }

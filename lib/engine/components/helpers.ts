@@ -194,8 +194,8 @@ export function makeTextLayer(
   const raw = shortenTextForLevel(opts.text, ctx.shortenLevel);
   const baseColor = ensureReadableColor(
     opts.color || ctx.look.text,
-    opts.bgForContrast || ctx.look.bg[0],
-    opts.fontSize >= px(TOKENS.floors.body) ? 3.2 : 4.5,
+    opts.bgForContrast || ctx.surfaceBg || ctx.look.bg[0],
+    4.5,
     ctx.look.text
   );
   const parsed = parseHighlightRuns(raw, baseColor, ctx.look.accent);

@@ -6,6 +6,7 @@ export interface EngineLook {
   bg: [string, string];
   surface: string;
   surfaceAlt: string;
+  surface3: string;
   text: string;
   muted: string;
   accent: string;
@@ -22,6 +23,7 @@ export const ENGINE_LOOKS: Record<LookId, EngineLook> = {
     bg: ['#0B0D14', '#151926'],
     surface: '#1C2233',
     surfaceAlt: '#242B40',
+    surface3: '#2D3650',
     text: '#F8FAFC',
     muted: '#94A3B8',
     accent: '#F5C451',
@@ -35,12 +37,13 @@ export const ENGINE_LOOKS: Record<LookId, EngineLook> = {
     name: 'Editorial Paper',
     bg: ['#F7F4EC', '#ECE6D8'],
     surface: '#FFFFFF',
-    surfaceAlt: '#F2EDE0',
+    surfaceAlt: '#E6DFCE',
+    surface3: '#DAD2BF',
     text: '#18181B',
     muted: '#52525B',
     accent: '#D97706',
     accent2: '#2563EB',
-    line: '#D6CFC0',
+    line: '#CFC7B5',
     isLight: true,
     fontFamily: 'Plus Jakarta Sans',
   },
@@ -50,6 +53,7 @@ export const ENGINE_LOOKS: Record<LookId, EngineLook> = {
     bg: ['#081C18', '#0F2E27'],
     surface: '#143B32',
     surfaceAlt: '#1B4B40',
+    surface3: '#235C4F',
     text: '#F0FDF9',
     muted: '#99F6E4',
     accent: '#34D399',
@@ -64,6 +68,7 @@ export const ENGINE_LOOKS: Record<LookId, EngineLook> = {
     bg: ['#09090B', '#18181B'],
     surface: '#202026',
     surfaceAlt: '#2A2A32',
+    surface3: '#353540',
     text: '#FFFFFF',
     muted: '#A1A1AA',
     accent: '#F43F5E',
@@ -78,6 +83,7 @@ export const ENGINE_LOOKS: Record<LookId, EngineLook> = {
     bg: ['#071426', '#0D2442'],
     surface: '#123056',
     surfaceAlt: '#1A3E6C',
+    surface3: '#234C80',
     text: '#F0F9FF',
     muted: '#93C5FD',
     accent: '#38BDF8',
@@ -92,6 +98,7 @@ export const ENGINE_LOOKS: Record<LookId, EngineLook> = {
     bg: ['#1A0E17', '#2D1520'],
     surface: '#3A1C2A',
     surfaceAlt: '#4A2435',
+    surface3: '#5A2C41',
     text: '#FFF7ED',
     muted: '#FDBA74',
     accent: '#FB923C',
@@ -103,6 +110,12 @@ export const ENGINE_LOOKS: Record<LookId, EngineLook> = {
 };
 
 export const LOOK_IDS: LookId[] = ['midnight', 'paper', 'fresh', 'bold', 'ocean', 'sunset'];
+
+export function resolveSurfaceTone(look: EngineLook, index: number): string {
+  const tones = [look.surface, look.surfaceAlt, look.surface3];
+  const idx = ((index % tones.length) + tones.length) % tones.length;
+  return tones[idx];
+}
 
 export function resolveLook(lookId?: string | null, accentOverride?: string): EngineLook {
   const key = (lookId || '').trim().toLowerCase() as LookId;

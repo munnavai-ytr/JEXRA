@@ -1,18 +1,24 @@
 import {
-  callGemini,
-  callGeminiStream,
-  CallGeminiOptions,
-  CallGeminiResult,
-  CallGeminiStreamOptions,
-  GeminiApiError,
-  GeminiContentPart,
-} from '@/services/gemini';
-import { EngineCallLogItem, EngineGenerationReport } from '@/lib/types';
+  classifyLlmError,
+  createTransportLlmProvider,
+  GeminiStreamTransport,
+  getActiveProvider,
+} from '@/lib/llm/geminiProvider';
+import {
+  LlmContentPart,
+  LlmError,
+  LlmProvider,
+  LlmRequest,
+  LlmResult,
+} from '@/lib/llm/provider';
+import {
+  ContentGuardCounts,
+  EngineCallLogItem,
+  EngineGenerationReport,
+  QualityMode,
+} from '@/lib/types';
 
-export type GeminiStreamTransport = (
-  prompt: string,
-  options: CallGeminiStreamOptions
-) => Promise<CallGeminiResult>;
+export type { GeminiStreamTransport };
 
 export class DeadlineExceededError extends Error {
   constructor(message = 'Global generation time budget reached.') {
@@ -59,20 +65,51 @@ export class ReportAccumulator {
   finishReason = 'STOP';
   stageTimesMs: Record<string, number> = {};
   modelUsed = '';
+  requestedModel = '';
   look = 'midnight';
   shotsPerKind: Record<string, number> = {};
   componentsUsed: Record<string, number> = {};
   qualityFixes = 0;
+  staticFixes = 0;
   fallbackUsed = false;
   fallbackReason?: string;
   lastError?: string;
+  errorClass?: string;
+  qualityMode?: QualityMode;
+  freeShotsCount = 0;
+  contentGuardCounts: ContentGuardCounts = {
+    emptyFixed: 0,
+    placeholderFixed: 0,
+    languageFixed: 0,
+    rewrittenShots: 0,
+    dropped: 0,
+  };
+  reviewTokens = 0;
+  reviewDurationMs = 0;
+  reviewSkippedReason?: string;
+  warnings: string[] = [];
   textOnlyBeforePercent?: number;
   textOnlyAfterPercent?: number;
   deadlineMs?: number;
   callTimeline: EngineCallLogItem[] = [];
   private finishedCallDurationsMs: number[] = [];
 
-  recordCall(res: CallGeminiResult, label = 'gemini', startAbsMs?: number, salvaged = false) {
+  setRequestedModel(model: string) {
+    if (model && model.trim() && model !== 'unknown') {
+      this.requestedModel = model.trim();
+      if (!this.modelUsed) {
+        this.modelUsed = this.requestedModel;
+      }
+    }
+  }
+
+  addWarning(msg: string) {
+    if (msg && !this.warnings.includes(msg)) {
+      this.warnings.push(msg);
+    }
+  }
+
+  recordCall(res: LlmResult, label = 'llm', startAbsMs?: number, salvaged = false) {
     const endAt = Date.now();
     const durationMs = startAbsMs ? Math.max(1, endAt - startAbsMs) : 0;
     const startMs = startAbsMs ? Math.max(0, startAbsMs - this.startedAt) : 0;
@@ -83,7 +120,7 @@ export class ReportAccumulator {
     this.thoughtTokens += res.usage.thoughts;
     this.totalTokens += res.usage.total || res.usage.prompt + res.usage.output + res.usage.thoughts;
     this.finishReason = res.finishReason || this.finishReason;
-    this.modelUsed = res.modelUsed || this.modelUsed;
+    this.modelUsed = res.modelUsed || this.modelUsed || this.requestedModel;
 
     if (durationMs > 0) {
       this.finishedCallDurationsMs.push(durationMs);
@@ -94,7 +131,7 @@ export class ReportAccumulator {
       label,
       startMs,
       durationMs,
-      model: res.modelUsed || this.modelUsed || 'gemini',
+      model: res.modelUsed || this.modelUsed || this.requestedModel || 'gemini-2.5-flash',
       promptTokens: res.usage.prompt,
       outputTokens: res.usage.output,
       thoughtTokens: res.usage.thoughts,
@@ -108,22 +145,54 @@ export class ReportAccumulator {
     const startMs = Math.max(0, startAbsMs - this.startedAt);
     const message = err instanceof Error ? err.message : String(err);
     const isAborted = err instanceof DOMException && err.name === 'AbortError';
+    const llmErr = err instanceof LlmError ? err : undefined;
+    const resolvedModel =
+      llmErr?.model ||
+      (model && model !== 'unknown' ? model : '') ||
+      this.modelUsed ||
+      this.requestedModel ||
+      'gemini-2.5-flash';
+
+    this.setRequestedModel(resolvedModel);
+
+    const partialUsage = llmErr?.usage;
+    const pTok = partialUsage?.prompt ?? 0;
+    const oTok = partialUsage?.output ?? 0;
+    const tTok = partialUsage?.thoughts ?? 0;
+    const totTok = partialUsage?.total ?? pTok + oTok + tTok;
+
+    if (totTok > 0 || pTok > 0 || oTok > 0) {
+      this.promptTokens += pTok;
+      this.outputTokens += oTok;
+      this.thoughtTokens += tTok;
+      this.totalTokens += totTok;
+    }
+
     const isTimeout =
       err instanceof DeadlineExceededError ||
-      (err instanceof GeminiApiError && (err.isIdleTimeout || err.isCallTimeout)) ||
-      /timeout|timed out|stalled|budget/i.test(message);
+      Boolean(llmErr?.isTimeout) ||
+      /timeout|timed out|stalled|budget|per-call cap/i.test(message);
 
     this.calls += 1;
     this.lastError = message;
+    this.errorClass = isAborted
+      ? 'AbortError'
+      : llmErr?.errorClass ||
+        (err instanceof DeadlineExceededError
+          ? 'DeadlineExceededError'
+          : err instanceof Error
+            ? err.name
+            : 'UnknownError');
+
     this.callTimeline.push({
       id: `call_${this.callTimeline.length + 1}`,
       label,
       startMs,
       durationMs,
-      model: (err instanceof GeminiApiError && err.model) || model || this.modelUsed || 'gemini',
-      promptTokens: 0,
-      outputTokens: 0,
-      thoughtTokens: 0,
+      model: resolvedModel,
+      promptTokens: pTok,
+      outputTokens: oTok,
+      thoughtTokens: tTok,
       finishReason: isAborted ? 'ABORTED' : isTimeout ? 'TIMEOUT' : 'ERROR',
       status: isAborted ? 'aborted' : isTimeout ? 'timeout' : 'error',
       error: message,
@@ -145,6 +214,12 @@ export class ReportAccumulator {
 
   recordError(err: unknown) {
     this.lastError = err instanceof Error ? err.message : String(err);
+    if (err instanceof LlmError) {
+      this.errorClass = err.errorClass;
+      if (err.model) this.setRequestedModel(err.model);
+    } else if (!this.errorClass) {
+      this.errorClass = err instanceof Error ? err.name : 'UnknownError';
+    }
   }
 
   toReport(): EngineGenerationReport {
@@ -156,14 +231,23 @@ export class ReportAccumulator {
       totalTokens: this.totalTokens,
       finishReason: this.finishReason,
       stageTimesMs: { ...this.stageTimesMs },
-      modelUsed: this.modelUsed || 'unknown',
+      modelUsed: this.modelUsed || this.requestedModel || 'gemini-2.5-flash',
       look: this.look,
       shotsPerKind: { ...this.shotsPerKind },
       componentsUsed: { ...this.componentsUsed },
       qualityFixes: this.qualityFixes,
+      staticFixes: this.staticFixes,
       fallbackUsed: this.fallbackUsed,
       fallbackReason: this.fallbackReason,
       lastError: this.lastError,
+      errorClass: this.errorClass,
+      qualityMode: this.qualityMode,
+      freeShotsCount: this.freeShotsCount,
+      contentGuardCounts: { ...this.contentGuardCounts },
+      reviewTokens: this.reviewTokens,
+      reviewDurationMs: this.reviewDurationMs,
+      reviewSkippedReason: this.reviewSkippedReason,
+      warnings: this.warnings.length > 0 ? [...this.warnings] : undefined,
       textOnlyBeforePercent: this.textOnlyBeforePercent,
       textOnlyAfterPercent: this.textOnlyAfterPercent,
       deadlineMs: this.deadlineMs,
@@ -194,6 +278,15 @@ export function extractJsonObjectText(raw: string): string {
   return trimmed;
 }
 
+export function resolveProvider(
+  provider?: LlmProvider,
+  transport?: GeminiStreamTransport
+): LlmProvider {
+  if (provider) return provider;
+  if (transport) return createTransportLlmProvider(transport);
+  return getActiveProvider();
+}
+
 export async function executeStreamTextCall(params: {
   label: string;
   prompt: string;
@@ -202,23 +295,31 @@ export async function executeStreamTextCall(params: {
   maxOutputTokens: number;
   temperature?: number;
   responseSchema?: Record<string, unknown>;
-  parts?: GeminiContentPart[];
+  parts?: LlmContentPart[];
   signal?: AbortSignal;
   suppressToast?: boolean;
   deadline?: GlobalDeadline;
   report?: ReportAccumulator;
   onChunk?: (textSoFar: string) => void;
+  provider?: LlmProvider;
   transport?: GeminiStreamTransport;
   idleTimeoutMs?: number;
   callTimeoutMs?: number;
-}): Promise<{ res: CallGeminiResult; startAbsMs: number }> {
+}): Promise<{ res: LlmResult; startAbsMs: number }> {
   if (params.signal?.aborted) {
     throw new DOMException('Aborted', 'AbortError');
   }
+
+  const provider = resolveProvider(params.provider, params.transport);
+  const requestedModel = await provider.resolveModel(params.model);
+  params.report?.setRequestedModel(requestedModel);
+
   if (params.deadline?.isExpired()) {
-    throw new DeadlineExceededError(
+    const err = new DeadlineExceededError(
       `Global deadline (${Math.round(params.deadline.budgetMs / 1000)}s) reached before ${params.label}.`
     );
+    params.report?.recordError(err);
+    throw err;
   }
 
   const startAbsMs = Date.now();
@@ -227,10 +328,10 @@ export async function executeStreamTextCall(params: {
     1200,
     Math.min(params.callTimeoutMs ?? 70_000, remainingBudget)
   );
-  const transport = params.transport ?? callGeminiStream;
 
-  const opts: CallGeminiStreamOptions = {
-    model: params.model,
+  const req: LlmRequest = {
+    model: requestedModel,
+    prompt: params.prompt,
     systemInstruction: params.systemInstruction,
     temperature: params.temperature,
     maxOutputTokens: params.maxOutputTokens,
@@ -247,16 +348,20 @@ export async function executeStreamTextCall(params: {
   };
 
   try {
-    const res = await transport(params.prompt, opts);
+    const res = await provider.stream(req);
     return { res, startAbsMs };
   } catch (err) {
-    params.report?.recordCallFailure(params.label, params.model || 'gemini', startAbsMs, err);
-    throw err;
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    const classified = classifyLlmError(err, requestedModel);
+    params.report?.recordCallFailure(params.label, requestedModel, startAbsMs, classified);
+    throw classified;
   }
 }
 
 /**
- * Clean 2-attempt JSON helper for Illustrator & Reviewer (no doubled maxOutputTokens, no split-half).
+ * Clean 2-attempt JSON helper routed via LlmProvider.
  */
 export async function callGeminiJsonWithRecovery<T>(params: {
   label?: string;
@@ -266,21 +371,27 @@ export async function callGeminiJsonWithRecovery<T>(params: {
   maxOutputTokens: number;
   temperature?: number;
   responseSchema?: Record<string, unknown>;
-  parts?: GeminiContentPart[];
+  parts?: LlmContentPart[];
   signal?: AbortSignal;
   suppressToast?: boolean;
   deadline?: GlobalDeadline;
   report?: ReportAccumulator;
+  provider?: LlmProvider;
   validate: (parsed: unknown) => T;
-}): Promise<{ data: T; modelUsed: string; finishReason: string }> {
+}): Promise<{ data: T; modelUsed: string; finishReason: string; res: LlmResult }> {
+  const provider = resolveProvider(params.provider);
+  const requestedModel = await provider.resolveModel(params.model);
+  params.report?.setRequestedModel(requestedModel);
+
   if (params.deadline?.isExpired()) {
     throw new DeadlineExceededError();
   }
 
-  const runOnce = async (useSchema: boolean): Promise<{ parsed: T; res: CallGeminiResult }> => {
+  const runOnce = async (useSchema: boolean): Promise<{ parsed: T; res: LlmResult }> => {
     const startAbsMs = Date.now();
-    const opts: CallGeminiOptions = {
-      model: params.model,
+    const req: LlmRequest = {
+      model: requestedModel,
+      prompt: params.prompt,
       systemInstruction: params.systemInstruction,
       temperature: params.temperature,
       maxOutputTokens: params.maxOutputTokens,
@@ -290,11 +401,11 @@ export async function callGeminiJsonWithRecovery<T>(params: {
       parts: params.parts,
       suppressToast: params.suppressToast ?? true,
       signal: params.signal,
-      retryCount: 1,
+      maxAttempts: 1,
     };
 
     try {
-      const res = await callGemini(params.prompt, opts);
+      const res = await provider.generate(req);
       params.report?.recordCall(res, params.label || 'aux', startAbsMs);
       if (!res.text.trim()) {
         throw new Error(`Empty response (finishReason=${res.finishReason})`);
@@ -302,13 +413,15 @@ export async function callGeminiJsonWithRecovery<T>(params: {
       const rawJson = JSON.parse(extractJsonObjectText(res.text)) as unknown;
       return { parsed: params.validate(rawJson), res };
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      const classified = classifyLlmError(err, requestedModel);
       params.report?.recordCallFailure(
         params.label || 'aux',
-        params.model || 'gemini',
+        requestedModel,
         startAbsMs,
-        err
+        classified
       );
-      throw err;
+      throw classified;
     }
   };
 
@@ -318,20 +431,22 @@ export async function callGeminiJsonWithRecovery<T>(params: {
       data: first.parsed,
       modelUsed: first.res.modelUsed,
       finishReason: first.res.finishReason,
+      res: first.res,
     };
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
     const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-    // Max 2 attempts total: retry once without responseSchema if 400/schema, or transient
     if (
       !params.deadline?.isExpired() &&
-      (params.responseSchema && (msg.includes('schema') || msg.includes('400')))
+      params.responseSchema &&
+      (msg.includes('schema') || msg.includes('400'))
     ) {
       const retry = await runOnce(false);
       return {
         data: retry.parsed,
         modelUsed: retry.res.modelUsed,
         finishReason: retry.res.finishReason,
+        res: retry.res,
       };
     }
     throw err;

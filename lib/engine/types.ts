@@ -53,6 +53,7 @@ export interface BlueprintShot {
   k: SceneKind;
   say: string;
   tree: SceneTreeNode;
+  isFree?: boolean;
   slots?: Record<string, unknown>;
   fx?: ShotFxItem[];
   needsArt?: NeedsArtItem[];
@@ -112,6 +113,7 @@ export interface ComponentCompileContext {
   shortenLevel: number;
   heroScale?: number;
   shotIndex?: number;
+  surfaceBg?: string;
   artMap?: Map<string, ArtElement[]>;
   nodeBoxes: Map<string, Box>;
   usedComponents: Record<string, number>;

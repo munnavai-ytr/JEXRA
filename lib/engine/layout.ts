@@ -4,7 +4,8 @@ import { compileLeafComponent } from './components';
 import { clamp, estimateWords, makeTextLayer, nextId, trackComponent } from './components/helpers';
 import { compileUiShellChrome } from './components/uiKit';
 import { compileShotFx } from './fxCompiler';
-import { EngineLook } from './looks';
+import { getLabels } from './labels';
+import { EngineLook, resolveSurfaceTone } from './looks';
 import { SCENE_KIND_SPECS, normalizeSceneKind } from './sceneKinds';
 import { buildDesignTokens, sizeFor, spaceY, TOKENS } from './tokens';
 import {
@@ -437,7 +438,10 @@ export function layoutAndCompileNode(
     trackComponent(ctx, n);
     const cx = safeBox.x + safeBox.w / 2;
     const cy = safeBox.y + safeBox.h / 2;
-    const bgFill = n === 'frame' ? ctx.look.surfaceAlt : ctx.look.surface;
+    const bgFill = resolveSurfaceTone(
+      ctx.look,
+      depth + (ctx.shotIndex ?? 0) + (n === 'frame' ? 1 : 0)
+    );
     const bgLayer: SceneLayer = {
       id: nextId(ctx, n),
       type: 'shape',
@@ -465,39 +469,45 @@ export function layoutAndCompileNode(
       h: Math.max(0.08, safeBox.h - padY * 2),
     };
 
-    if (children.length > 0) {
-      const innerNode: SceneTreeNode =
-        children.length === 1 ? children[0] : { n: 'stack', p: { gap: 0.02, align: 'center' }, c: children };
-      const compiled = layoutAndCompileNode(innerNode, innerBox, ctx, depth + 1);
-      return {
-        layers: [bgLayer, ...compiled.layers],
-        minDuration: Math.max(2.2, compiled.minDuration),
-        readingWords: compiled.readingWords,
-      };
-    }
+    const prevSurfaceBg = ctx.surfaceBg;
+    ctx.surfaceBg = bgFill;
+    try {
+      if (children.length > 0) {
+        const innerNode: SceneTreeNode =
+          children.length === 1 ? children[0] : { n: 'stack', p: { gap: 0.02, align: 'center' }, c: children };
+        const compiled = layoutAndCompileNode(innerNode, innerBox, ctx, depth + 1);
+        return {
+          layers: [bgLayer, ...compiled.layers],
+          minDuration: Math.max(2.2, compiled.minDuration),
+          readingWords: compiled.readingWords,
+        };
+      }
 
-    // Handle direct props if Gemini wrote { n: 'card', p: { title, text } }
-    const directNodes: SceneTreeNode[] = [];
-    if (typeof p.title === 'string' && p.title.trim()) {
-      directNodes.push({ n: 'title', p: { text: p.title, size: 'md' } });
+      // Handle direct props if Gemini wrote { n: 'card', p: { title, text } }
+      const directNodes: SceneTreeNode[] = [];
+      if (typeof p.title === 'string' && p.title.trim()) {
+        directNodes.push({ n: 'title', p: { text: p.title, size: 'md' } });
+      }
+      if (typeof p.text === 'string' && p.text.trim()) {
+        directNodes.push({ n: 'text', p: { text: p.text } });
+      }
+      if (directNodes.length > 0) {
+        const compiled = layoutAndCompileNode(
+          { n: 'stack', p: { gap: 0.018, align: 'center' }, c: directNodes },
+          innerBox,
+          ctx,
+          depth + 1
+        );
+        return {
+          layers: [bgLayer, ...compiled.layers],
+          minDuration: Math.max(2.2, compiled.minDuration),
+          readingWords: compiled.readingWords,
+        };
+      }
+      return { layers: [bgLayer], minDuration: 1.8, readingWords: 0 };
+    } finally {
+      ctx.surfaceBg = prevSurfaceBg;
     }
-    if (typeof p.text === 'string' && p.text.trim()) {
-      directNodes.push({ n: 'text', p: { text: p.text } });
-    }
-    if (directNodes.length > 0) {
-      const compiled = layoutAndCompileNode(
-        { n: 'stack', p: { gap: 0.018, align: 'center' }, c: directNodes },
-        innerBox,
-        ctx,
-        depth + 1
-      );
-      return {
-        layers: [bgLayer, ...compiled.layers],
-        minDuration: Math.max(2.2, compiled.minDuration),
-        readingWords: compiled.readingWords,
-      };
-    }
-    return { layers: [bgLayer], minDuration: 1.8, readingWords: 0 };
   }
 
   if (n === 'phone' || n === 'browser' || n === 'window') {
@@ -748,9 +758,10 @@ export function compileShotToScene(
     ctx.screenState = { typingTargets, clickedTargets };
   }
 
+  const labels = getLabels(options.language);
   const rootTree: SceneTreeNode = shot.tree && typeof shot.tree === 'object'
     ? shot.tree
-    : { n: 'title', p: { text: shot.say || 'Key Insight' } };
+    : { n: 'title', p: { text: shot.say || labels.keyIdea } };
 
   const compiled = layoutAndCompileNode(rootTree, SAFE_BOX, ctx, 0);
   const fxCompiled = compileShotFx(shot.fx, ctx);
@@ -769,7 +780,7 @@ export function compileShotToScene(
       : [
           makeTextLayer(ctx, {
             idPrefix: 'fallback',
-            text: shot.say || 'Key Point',
+            text: shot.say || labels.keyPoint,
             box: SAFE_BOX,
             fontSize: sizeFor('headline', ctx, SAFE_BOX),
             fontWeight: '700',

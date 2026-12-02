@@ -1,3 +1,4 @@
+import { getLabels } from './labels';
 import { pickIcon } from './iconPicker';
 import { EngineLook } from './looks';
 import { SceneKind, SceneTreeNode, ShotFxItem } from './types';
@@ -141,7 +142,8 @@ export function slotsToTree(
   lang: string,
   say = ''
 ): SceneTreeNode {
-  const headline = asString(slots.h) || asString(say).slice(0, 72) || 'Key Idea';
+  const L = getLabels(lang);
+  const headline = asString(slots.h) || asString(say).slice(0, 72) || L.keyIdea;
   const sub = asString(slots.sub);
   const hintText = `${headline} ${sub} ${say}`;
   const heroIcon = asString(slots.icon) || pickIcon(hintText, lang, kind);
@@ -165,7 +167,7 @@ export function slotsToTree(
         p: { gap: 'sm', align: 'center' },
         c: [
           { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
-          { n: 'badge', p: { text: 'OVERVIEW' } },
+          { n: 'badge', p: { text: L.overview } },
           { n: 'title', p: { text: headline, size: 'xl' } },
           ...(sub && sub !== headline ? [{ n: 'text', p: { text: sub } }] : []),
         ],
@@ -191,7 +193,7 @@ export function slotsToTree(
         c: [
           { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
           { n: 'title', p: { text: headline, size: 'lg' } },
-          { n: 'badge', p: { text: sub && sub !== headline ? sub.slice(0, 32) : 'Start Now' } },
+          { n: 'badge', p: { text: sub && sub !== headline ? sub.slice(0, 32) : L.startNow } },
         ],
       };
     }
@@ -203,7 +205,7 @@ export function slotsToTree(
           if (typeof it === 'string') return { title: it, desc: '' };
           const o = (it && typeof it === 'object' ? it : {}) as Record<string, unknown>;
           return {
-            title: asString(o.t) || asString(o.title) || asString(o.label) || `Step ${idx + 1}`,
+            title: asString(o.t) || asString(o.title) || asString(o.label) || `${L.stepWord} ${idx + 1}`,
             desc: asString(o.d) || asString(o.desc) || asString(o.sub),
           };
         })
@@ -213,7 +215,7 @@ export function slotsToTree(
       const safeItems =
         mapped.length > 0
           ? mapped
-          : [{ title: headline, desc: sub || 'Clear action step' }];
+          : [{ title: headline, desc: sub || L.clearStep }];
 
       return {
         n: 'stack',
@@ -226,20 +228,20 @@ export function slotsToTree(
     }
 
     case 'compare': {
-      const leftTitle = asString(slots.a?.t) || 'Before';
+      const leftTitle = asString(slots.a?.t) || L.before;
       const leftItems = normalizeTextItems(slots.a?.items);
-      const rightTitle = asString(slots.b?.t) || 'After';
+      const rightTitle = asString(slots.b?.t) || L.after;
       const rightItems = normalizeTextItems(slots.b?.items);
       return {
         n: 'compare',
         p: {
           left: {
             title: leftTitle,
-            text: leftItems.join(' · ') || 'Old approach',
+            text: leftItems.join(' · ') || L.oldApproach,
           },
           right: {
             title: rightTitle,
-            text: rightItems.join(' · ') || 'Better approach',
+            text: rightItems.join(' · ') || L.betterApproach,
           },
         },
       };
@@ -291,7 +293,7 @@ export function slotsToTree(
           const o = (it && typeof it === 'object' ? it : {}) as Record<string, unknown>;
           const val = Number(o.v ?? o.value ?? (idx + 1) * 30);
           return {
-            label: asString(o.l) || asString(o.label) || asString(o.t) || `Item ${idx + 1}`,
+            label: asString(o.l) || asString(o.label) || asString(o.t) || `${L.itemWord} ${idx + 1}`,
             value: Number.isFinite(val) && val > 0 ? val : 30,
           };
         })
@@ -304,8 +306,8 @@ export function slotsToTree(
             barItems.length > 0
               ? barItems
               : [
-                  { label: 'Start', value: 25 },
-                  { label: 'Target', value: 85 },
+                  { label: L.start, value: 25 },
+                  { label: L.target, value: 85 },
                 ],
         },
       };
@@ -315,11 +317,11 @@ export function slotsToTree(
       const rawItems = Array.isArray(slots.items) ? slots.items : [];
       const items = rawItems
         .map((it, idx) => {
-          if (typeof it === 'string') return { label: `Step ${idx + 1}`, title: it };
+          if (typeof it === 'string') return { label: `${L.stepWord} ${idx + 1}`, title: it };
           const o = (it && typeof it === 'object' ? it : {}) as Record<string, unknown>;
           return {
-            label: asString(o.l) || asString(o.label) || `Step ${idx + 1}`,
-            title: asString(o.t) || asString(o.title) || asString(o.text) || 'Milestone',
+            label: asString(o.l) || asString(o.label) || `${L.stepWord} ${idx + 1}`,
+            title: asString(o.t) || asString(o.title) || asString(o.text) || L.milestone,
           };
         })
         .slice(0, 4);
@@ -335,9 +337,9 @@ export function slotsToTree(
                 items.length > 0
                   ? items
                   : [
-                      { label: 'Now', title: 'Begin' },
-                      { label: 'Next', title: 'Build' },
-                      { label: 'Goal', title: 'Launch' },
+                      { label: L.now, title: L.begin },
+                      { label: L.next, title: L.build },
+                      { label: L.goal, title: L.launch },
                     ],
             },
           },
@@ -357,7 +359,7 @@ export function slotsToTree(
           {
             n: 'flow',
             p: {
-              nodes: rawNodes.length >= 2 ? rawNodes : ['Input', 'Process', 'Result'],
+              nodes: rawNodes.length >= 2 ? rawNodes : [L.input, L.process, L.result],
             },
           },
         ],
@@ -382,7 +384,7 @@ export function slotsToTree(
     }
 
     case 'quote': {
-      const quoteText = asString(slots.h) || asString(say) || 'Focus on what matters.';
+      const quoteText = asString(slots.h) || asString(say) || L.greatIdeasStartSimple;
       const by = asString(slots.by) || sub;
       return {
         n: 'stack',
@@ -400,7 +402,7 @@ export function slotsToTree(
         { n: 'title', p: { text: headline, size: 'md' } },
         ...(items.length >= 2
           ? [{ n: 'checklist', p: { items: items.slice(0, 3).map((t) => ({ text: t })) } }]
-          : [{ n: 'text', p: { text: items[0] || sub || say || 'Clear key insight' } }]),
+          : [{ n: 'text', p: { text: items[0] || sub || say || L.clearInsight } }]),
       ];
       return {
         n: 'split',
@@ -410,7 +412,7 @@ export function slotsToTree(
             p: { accent: true },
             c: [
               { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
-              { n: 'badge', p: { text: (items[0] || 'KEY POINT').slice(0, 22) } },
+              { n: 'badge', p: { text: (items[0] || L.keyPoint).slice(0, 22) } },
             ],
           },
           {
@@ -424,7 +426,7 @@ export function slotsToTree(
 
     case 'gallery': {
       const items = normalizeTextItems(slots.items).slice(0, 4);
-      const cards = (items.length > 0 ? items : [headline, sub || 'Visual clarity']).map((label) => ({
+      const cards = (items.length > 0 ? items : [headline, sub || L.visualClarity]).map((label) => ({
         n: 'card',
         c: [
           { n: 'icon', p: { name: pickIcon(label, lang, 'gallery'), role: 'card', inline: true } },
@@ -448,7 +450,7 @@ export function slotsToTree(
         const comp = ALLOWED_UI_BLOCKS.has(String(b.c || '').toLowerCase())
           ? String(b.c).toLowerCase()
           : 'button';
-        const label = asString(b.l) || `Action ${idx + 1}`;
+        const label = asString(b.l) || `${L.actionWord} ${idx + 1}`;
         const blockSub = asString(b.sub);
         const props: Record<string, unknown> = {
           title: label,
@@ -458,20 +460,20 @@ export function slotsToTree(
         if (comp === 'input' || comp === 'search-bar') {
           props.placeholder = blockSub || label;
         } else if (comp === 'profile') {
-          props.handle = blockSub || '@creator';
-          props.button = 'Continue';
+          props.handle = blockSub || L.creatorHandle;
+          props.button = L.continueBtn;
         } else if (comp === 'banner') {
-          props.subtitle = blockSub || 'Ready to preview';
+          props.subtitle = blockSub || L.readyToPreview;
         } else if (comp === 'notification' || comp === 'video-card') {
-          props.meta = blockSub || 'Just now';
-          props.sub = blockSub || 'Updated';
+          props.meta = blockSub || L.justNow;
+          props.sub = blockSub || L.updated;
         } else if (comp === 'list') {
           props.items = [
-            { title: label, sub: blockSub || 'Ready' },
-            ...(blockSub ? [{ title: blockSub, sub: 'Active' }] : []),
+            { title: label, sub: blockSub || L.ready },
+            ...(blockSub ? [{ title: blockSub, sub: L.active }] : []),
           ];
         } else if (comp === 'tabs') {
-          props.tabs = blockSub ? [label, blockSub, 'More'] : [label, 'Details', 'Settings'];
+          props.tabs = blockSub ? [label, blockSub, L.more] : [label, L.details, L.settings];
           props.active = 0;
         } else if (comp === 'progress-bar') {
           props.percent = 78;
@@ -488,8 +490,8 @@ export function slotsToTree(
       if (childNodes.length === 0) {
         childNodes.push(
           { n: 'app-bar', p: { title: headline } },
-          { n: 'banner', p: { title: headline, subtitle: sub || 'Interactive preview' } },
-          { n: 'button', id: 'primary_btn', p: { label: 'Get Started' } }
+          { n: 'banner', p: { title: headline, subtitle: sub || L.interactivePreview } },
+          { n: 'button', id: 'primary_btn', p: { label: L.getStarted } }
         );
       }
 

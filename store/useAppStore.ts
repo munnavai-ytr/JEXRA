@@ -40,6 +40,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   defaultFps: 24,
   lowEndMode: false,
   lowEndAutoDetected: false,
+  quality: 'fast',
   reviewWithAi: false,
   theme: 'dark',
 };
@@ -161,7 +162,18 @@ export const useAppStore = create<AppState>((set, get) => ({
       const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<AppSettings>;
-        loadedSettings = { ...DEFAULT_SETTINGS, ...parsed };
+        const migratedQuality =
+          parsed.quality === 'best' || parsed.quality === 'fast'
+            ? parsed.quality
+            : parsed.reviewWithAi === true
+              ? 'best'
+              : 'fast';
+        loadedSettings = {
+          ...DEFAULT_SETTINGS,
+          ...parsed,
+          quality: migratedQuality,
+          reviewWithAi: migratedQuality === 'best',
+        };
       } else {
         const autoLowEnd = detectLowEndDevice();
         loadedSettings.lowEndMode = autoLowEnd;
@@ -268,9 +280,14 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   updateSettings: (partial) => {
     set((state) => {
-      const next = { ...state.settings, ...partial };
-      persistSettings(next);
-      return { settings: next };
+      const merged = { ...state.settings, ...partial };
+      if (partial.quality !== undefined) {
+        merged.reviewWithAi = partial.quality === 'best';
+      } else if (partial.reviewWithAi !== undefined && partial.quality === undefined) {
+        merged.quality = partial.reviewWithAi ? 'best' : 'fast';
+      }
+      persistSettings(merged);
+      return { settings: merged };
     });
   },
 

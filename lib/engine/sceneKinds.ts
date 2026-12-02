@@ -1,3 +1,4 @@
+import { getLabels } from './labels';
 import { BlueprintShot, SCENE_KINDS, SceneKind, SceneTreeNode } from './types';
 
 export type SceneKindFamily = 'hero' | 'editorial' | 'data' | 'process' | 'ui';
@@ -167,11 +168,16 @@ function collectTextSnippets(node: SceneTreeNode | undefined, out: string[] = []
  * Adapts a shot to a different SceneKind using slot/text extraction (no LLM call).
  * Used by Editor variety rules and Quality fallback replacement.
  */
-export function adaptShotKind(shot: BlueprintShot, targetKind: SceneKind): BlueprintShot {
+export function adaptShotKind(
+  shot: BlueprintShot,
+  targetKind: SceneKind,
+  lang = 'en'
+): BlueprintShot {
+  const L = getLabels(lang);
   const texts = collectTextSnippets(shot.tree);
-  const headline = (texts[0] || shot.say || 'Key Point').slice(0, 72);
+  const headline = (texts[0] || shot.say || L.keyPoint).slice(0, 72);
   const body = (texts[1] || shot.say || '').slice(0, 120);
-  const points = texts.length >= 2 ? texts.slice(0, 4) : [headline, body || 'Clear visual step'];
+  const points = texts.length >= 2 ? texts.slice(0, 4) : [headline, body || L.clearStep];
 
   let tree: SceneTreeNode;
   switch (targetKind) {
@@ -182,7 +188,7 @@ export function adaptShotKind(shot: BlueprintShot, targetKind: SceneKind): Bluep
         p: { gap: 'sm', align: 'center' },
         c: [
           { n: 'icon', p: { name: 'sparkles', role: 'hero', hero: true } },
-          { n: 'badge', p: { text: targetKind === 'hook' ? 'START HERE' : 'OVERVIEW' } },
+          { n: 'badge', p: { text: targetKind === 'hook' ? L.startHere : L.overview } },
           { n: 'title', p: { text: headline, size: 'xl' } },
           ...(body && body !== headline ? [{ n: 'caption', p: { text: body } }] : []),
         ],
@@ -195,7 +201,7 @@ export function adaptShotKind(shot: BlueprintShot, targetKind: SceneKind): Bluep
         c: [
           { n: 'icon', p: { name: 'sparkles', role: 'hero', hero: true } },
           { n: 'title', p: { text: headline, size: 'lg' } },
-          { n: 'badge', p: { text: body !== headline && body ? body.slice(0, 32) : 'Take Action' } },
+          { n: 'badge', p: { text: body !== headline && body ? body.slice(0, 32) : L.takeAction } },
         ],
       };
       break;
@@ -237,7 +243,7 @@ export function adaptShotKind(shot: BlueprintShot, targetKind: SceneKind): Bluep
             n: 'card',
             c: [
               { n: 'icon', p: { name: 'target', role: 'hero', hero: true } },
-              { n: 'caption', p: { text: shot.k.toUpperCase() } },
+              { n: 'caption', p: { text: L.keyPoint } },
             ],
           },
           {

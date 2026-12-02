@@ -1,4 +1,6 @@
 import { SceneLayer } from '@/lib/sceneSchema';
+import { getLabels } from '../labels';
+import { resolveSurfaceTone } from '../looks';
 import { px, REFERENCE_S, sizeFor, TOKENS } from '../tokens';
 import { Box, ComponentCompileContext, ComponentOutput } from '../types';
 import {
@@ -27,11 +29,12 @@ export function compileTextOrDataComponent(
   const { cx, cy } = boxCenter(box);
   const start = ctx.delay;
   const heroScale = ctx.heroScale ?? 1;
+  const L = getLabels(ctx.language);
 
   switch (name) {
     case 'title': {
       trackComponent(ctx, 'title');
-      const text = String(p.text || p.title || 'Key Idea');
+      const text = String(p.text || p.title || L.keyIdea);
       const sizeKey = String(p.size || 'lg').toLowerCase();
       const role =
         sizeKey === 'xl'
@@ -101,7 +104,7 @@ export function compileTextOrDataComponent(
 
     case 'badge': {
       trackComponent(ctx, 'badge');
-      const text = String(p.text || p.label || 'HIGHLIGHT').slice(0, 32);
+      const text = String(p.text || p.label || L.highlight).slice(0, 32);
       const pillW = clamp(Math.max(0.3, Math.min(box.w, text.length * 0.026 + 0.16)), 0.28, box.w);
       const pillH = clamp(Math.min(box.h, 0.075), 0.052, 0.095);
       const shapeLayer: SceneLayer = {
@@ -146,7 +149,7 @@ export function compileTextOrDataComponent(
 
     case 'quote': {
       trackComponent(ctx, 'quote');
-      const text = String(p.text || p.quote || 'Great ideas start simple.');
+      const text = String(p.text || p.quote || L.greatIdeasStartSimple);
       const author = typeof p.author === 'string' ? p.author.trim() : '';
       const barLayer: SceneLayer = {
         id: nextId(ctx, 'quote_bar'),
@@ -275,14 +278,14 @@ export function compileTextOrDataComponent(
           ? rawItems.map((it, idx) => {
               const o = (typeof it === 'object' && it ? it : {}) as Record<string, unknown>;
               return {
-                label: String(o.label || o.name || `Item ${idx + 1}`).slice(0, 26),
+                label: String(o.label || o.name || `${L.itemWord} ${idx + 1}`).slice(0, 26),
                 value: clamp(Number(o.value ?? o.v ?? (idx + 1) * 25) || 25, 1, 1_000_000),
                 suffix: typeof o.suffix === 'string' ? o.suffix : '',
               };
             })
           : [
-              { label: 'Before', value: 28, suffix: '%' },
-              { label: 'After', value: 84, suffix: '%' },
+              { label: L.before, value: 28, suffix: '%' },
+              { label: L.after, value: 84, suffix: '%' },
             ];
       const maxVal = Math.max(...items.map((i) => i.value), 1);
       const layers: SceneLayer[] = [];
@@ -632,7 +635,7 @@ export function compileTextOrDataComponent(
     case 'progress': {
       trackComponent(ctx, 'progress');
       const pct = clamp(Number(p.percent ?? p.value ?? 70) || 70, 5, 100);
-      const label = String(p.label || 'Progress');
+      const label = String(p.label || L.progress);
       const trackW = Math.max(0.3, box.w);
       const fillW = Math.max(0.05, trackW * (pct / 100));
       const barY = box.y + box.h * 0.66;
@@ -697,12 +700,12 @@ export function compileTextOrDataComponent(
 
     case 'table': {
       trackComponent(ctx, 'table');
-      const headers = Array.isArray(p.headers) ? p.headers.map(String).slice(0, 4) : ['Metric', 'Value'];
+      const headers = Array.isArray(p.headers) ? p.headers.map(String).slice(0, 4) : [L.metric, L.value];
       const rows = Array.isArray(p.rows)
         ? (p.rows as unknown[]).slice(0, 5).map((r) => (Array.isArray(r) ? r.map(String) : [String(r)]))
         : [
-            ['Speed', '2x Faster'],
-            ['Clarity', '100%'],
+            [L.speed, L.faster2x],
+            [L.clarity, '100%'],
           ];
       const totalRows = 1 + rows.length;
       const rowH = box.h / totalRows;
@@ -713,7 +716,7 @@ export function compileTextOrDataComponent(
 
       const drawRow = (cells: string[], rIdx: number, isHeader: boolean) => {
         const y = box.y + rIdx * rowH;
-        const fill = isHeader ? ctx.look.surfaceAlt : rIdx % 2 === 1 ? ctx.look.surface : ctx.look.bg[1];
+        const fill = isHeader ? ctx.look.surface3 : resolveSurfaceTone(ctx.look, rIdx);
         layers.push({
           id: nextId(ctx, 'tbl_row'),
           type: 'shape',
@@ -733,7 +736,7 @@ export function compileTextOrDataComponent(
           const val = String(cells[c] ?? '').slice(0, 24);
           words += estimateWords(val);
           const color = isHeader
-            ? ctx.look.accent
+            ? ensureReadableColor(ctx.look.accent, fill, 4.5, ctx.look.text)
             : ensureReadableColor(ctx.look.text, fill, 4.5, ctx.look.text);
           layers.push(
             makeTextLayer(ctx, {

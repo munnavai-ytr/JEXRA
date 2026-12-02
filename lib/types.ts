@@ -83,6 +83,16 @@ export interface EngineCallLogItem {
   error?: string;
 }
 
+export type QualityMode = 'fast' | 'best';
+
+export interface ContentGuardCounts {
+  emptyFixed: number;
+  placeholderFixed: number;
+  languageFixed: number;
+  rewrittenShots: number;
+  dropped: number;
+}
+
 export interface EngineGenerationReport {
   calls: number;
   promptTokens: number;
@@ -99,6 +109,15 @@ export interface EngineGenerationReport {
   fallbackUsed: boolean;
   fallbackReason?: string;
   lastError?: string;
+  errorClass?: string;
+  qualityMode?: QualityMode;
+  freeShotsCount?: number;
+  contentGuardCounts?: ContentGuardCounts;
+  reviewTokens?: number;
+  reviewDurationMs?: number;
+  reviewSkippedReason?: string;
+  staticFixes?: number;
+  warnings?: string[];
   textOnlyBeforePercent?: number;
   textOnlyAfterPercent?: number;
   deadlineMs?: number;
@@ -173,7 +192,9 @@ export interface AppSettings {
   defaultFps: VideoFps;
   lowEndMode: boolean;
   lowEndAutoDetected: boolean;
-  reviewWithAi: boolean;
+  quality: QualityMode;
+  /** Legacy field kept for reading/migrating saved settings */
+  reviewWithAi?: boolean;
   theme: ThemePreference;
 }
 
