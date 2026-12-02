@@ -1,4 +1,5 @@
 import { DetectedLanguage, InputAnalysis } from '@/lib/engine/analysis';
+import { getWpsForLanguage } from '@/lib/engine/wordBudget';
 import { buildBrain } from '@/lib/engine/brain/modules';
 import { guardAndRepairBlueprint } from '@/lib/engine/contentGuard';
 import { getLabels, normalizeLabelLang } from '@/lib/engine/labels';
@@ -252,7 +253,7 @@ function buildReviewAnalysis(sceneDoc: SceneDocument): InputAnalysis {
     isScript: sceneDoc.scenes.length > 6,
     targetSeconds: sceneDoc.meta.totalDuration || 30,
     shotCount: sceneDoc.scenes.length,
-    wordsPerSecond: lang === 'bn' ? 2.2 : 2.5,
+    wordsPerSecond: getWpsForLanguage(lang),
     hasNumbers: /\d/.test(sourceText),
     isHowTo: /how to|step|কিভাবে|ধাপ/i.test(sourceText),
   };

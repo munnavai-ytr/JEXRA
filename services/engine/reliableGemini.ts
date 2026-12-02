@@ -88,6 +88,12 @@ export class ReportAccumulator {
   reviewDurationMs = 0;
   reviewSkippedReason?: string;
   warnings: string[] = [];
+  requestedDurationSec?: number;
+  actualDurationSec?: number;
+  shotsPlannedCount?: number;
+  shotsKeptCount?: number;
+  wordBudgetTrims = 0;
+  lengthDropsCount = 0;
   textOnlyBeforePercent?: number;
   textOnlyAfterPercent?: number;
   deadlineMs?: number;
@@ -237,6 +243,12 @@ export class ReportAccumulator {
       componentsUsed: { ...this.componentsUsed },
       qualityFixes: this.qualityFixes,
       staticFixes: this.staticFixes,
+      requestedDurationSec: this.requestedDurationSec,
+      actualDurationSec: this.actualDurationSec,
+      shotsPlannedCount: this.shotsPlannedCount,
+      shotsKeptCount: this.shotsKeptCount,
+      wordBudgetTrims: this.wordBudgetTrims,
+      lengthDropsCount: this.lengthDropsCount,
       fallbackUsed: this.fallbackUsed,
       fallbackReason: this.fallbackReason,
       lastError: this.lastError,

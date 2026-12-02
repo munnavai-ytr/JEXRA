@@ -73,3 +73,17 @@
 - [x] BRAIN2-5. Live benchmark & extended Developer report: update `Last generation report` in `SettingsView.tsx`, create `lib/engine/benchmarkTopics.ts` (10 topics: 5 BN + 5 EN), add Developer-only `"Run benchmark (10 topics)"` with Cancel, localStorage before/after comparison, and `"Copy results"`.
 - [x] BRAIN2-6. Offline self-tests in `lib/engine/selfTest.ts` (all 8 new suites + existing checks across all 4 aspects) running cleanly in Node, plus final `compile_applet`, `lint_applet`, `npx tsc --noEmit`.
 
+## FIX 3A — Transition Double Pop & Video-Length Overshoot
+- [x] 1a. `src/lib/renderer.ts`: move scene transition from end of outgoing scene to start of incoming scene (`A = prevScene` at `prevScene.duration`, `B = currentScene` at real `localTime`, blend with `prevScene.transitionOut.type`).
+- [x] 1b. `src/lib/renderer.ts`: remove old end-of-outgoing transition block and `nextLocalTime` remap; keep total duration & `getSceneStartTimes` unchanged.
+- [x] 1c. `src/lib/renderer.ts`: add `onFrameInfo?: (info: { activeIdx: number; localTime: number; inTransition: boolean; progress: number }) => void` to `RendererOptions`.
+- [x] 1d. `lib/engine/motionUtils.ts`: clamp layer & animation starts of incoming scenes (`index > 0`) to `>= 0.1` in `ensureSceneMotionLanguage`.
+- [x] 2a. Length contract: `[0.92 * T, 1.03 * T]` for `T >= 20s`, `T +/- 1s` (never `> 1.03 * T`) for shorter videos.
+- [x] 2b. `lib/engine/analysis.ts` & `services/engine/blueprint.ts`: update `shotCount = clamp(Math.round(targetSeconds / 4.2), 3, 45)` and language WPS (`en 2.4, hi 2.2, bn 2.0, ar 2.0`); inject word budgets into user prompt.
+- [x] 2c. `lib/engine/wordBudget.ts`: `countPrimaryWords` and `enforceWordBudget` (item caps, word-boundary trim, no dangling conjunctions/prepositions, preserve `**highlight**`).
+- [x] 2d. `lib/engine/editor.ts`: implement 6-step fit algorithm (natural dur, proportional shrink to floor, 15% word-budget tighten x2, drop duplicate/longest middle shots logging every drop, +40% extend with idle holds & shortfall log, `<= 7s` cap, fx recompile).
+- [x] 2e. Remove `shot.say` / `narration` from all duration and cap calculations (`editor.ts`, `layout.ts`, `quality.ts`); respect `1.03 * T` ceiling in `quality.ts`.
+- [x] 2f. `lib/engine/components/structureAndVisual.ts`, `lib/engine/layout.ts`, `lib/engine/editor.ts`, `lib/engine/quality.ts`: proportional staging on `>5s` `compare`/`checklist`/`steps`/`timeline`, scale `fx` timestamps to `<= 0.85 * duration`, re-run `measureLongestStaticRun` after fitting.
+- [x] 2g. Update `EngineGenerationReport` (`lib/types.ts`, `reliableGemini.ts`, `services/engine/index.ts`), `SettingsView.tsx` "Last generation report", and `benchmarkTopics.ts` (`LenErr%` column).
+- [x] 3. `lib/engine/selfTest.ts`: add offline tests for transition continuity (`onFrameInfo` at 24fps, monotonic `localTime`, `>=60%` ink), length contract (dense `T=15/30/60` x 4 aspects), `enforceWordBudget`, and dropping rule (never hook/CTA), plus verify all suites & build/lint/tsc pass.
+

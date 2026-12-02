@@ -13,6 +13,11 @@ import {
   SceneKind,
   SceneTreeNode,
 } from '@/lib/engine/types';
+import {
+  computeShotWordBudget,
+  computeTotalWordBudget,
+  getWpsForLanguage,
+} from '@/lib/engine/wordBudget';
 import { LlmProvider } from '@/lib/llm/provider';
 import {
   DeadlineExceededError,
@@ -286,6 +291,12 @@ export function enforceFreeShotCap(
   return { shots: result, freeCount: keptFree };
 }
 
+function buildWordBudgetInstruction(analysis: InputAnalysis, shotCount: number): string {
+  const totalWords = computeTotalWordBudget(analysis.targetSeconds, analysis.language);
+  const perShot = computeShotWordBudget('statement', 1, Math.max(shotCount, analysis.shotCount), analysis.targetSeconds, analysis.language);
+  return `WORD BUDGET: keep total on-screen primary words <= ${totalWords} (~${perShot} words/shot; hook <= 9, cta <= 10, ui-demo <= 12). Compare: max 2 points/side. Checklist/steps: max 3 short items.`;
+}
+
 function buildRangePrompt(params: {
   title: string;
   analysis: InputAnalysis;
@@ -301,8 +312,9 @@ function buildRangePrompt(params: {
   const prevNote = prevKinds?.length ? `Do not start with: ${prevKinds.join(', ')}.` : '';
   const lookRule = lookHint ? `look="${lookHint}".` : 'Pick best look.';
 
-  return `Create a ${analysis.language} blueprint with EXACTLY ${shotCount} shots (${rangeNote}).
+  return `Create a ${analysis.language} blueprint with EXACTLY ${shotCount} shots (${rangeNote}) for ${analysis.targetSeconds}s total duration.
 Title="${params.title || 'Auto'}". ${lookRule} ${scriptRule} ${prevNote}
+${buildWordBudgetInstruction(analysis, shotCount)}
 ${analysis.isHowTo ? 'One clear step per shot; use ui-demo for software actions.' : ''}
 ${analysis.hasNumbers ? 'Include stat or chart shots for key numbers.' : ''}
 USER BRIEF:
@@ -612,7 +624,8 @@ ${analysis.sourceText.slice(0, 4500)}`,
     const assignedList = sec.beats
       .map((b, idx) => `${sec.start + idx}. [${b.k}] ${b.idea}`)
       .join('\n');
-    const prompt = `Write shots ${sec.start}-${sec.end} of ${beats.length} for "${planTitle}" (lang="${planLang}", look="${planLook}").
+    const prompt = `Write shots ${sec.start}-${sec.end} of ${beats.length} for "${planTitle}" (lang="${planLang}", look="${planLook}", total=${analysis.targetSeconds}s).
+${buildWordBudgetInstruction(analysis, beats.length)}
 Full beat map:
 ${beatOutlineSummary.slice(0, 1800)}
 
@@ -775,7 +788,7 @@ export async function regenerateSingleShotBlueprint(params: {
     wordCount: (params.narration || params.title).split(/\s+/).length,
     targetSeconds: 30,
     shotCount: 6,
-    wordsPerSecond: normalizedLang === 'bn' ? 2.2 : 2.5,
+    wordsPerSecond: getWpsForLanguage(normalizedLang),
     hasNumbers: /\d/.test(params.narration || ''),
     isHowTo: /how|step|click|open|create|make/i.test(params.narration || ''),
   };

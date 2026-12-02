@@ -117,6 +117,12 @@ export interface EngineGenerationReport {
   reviewDurationMs?: number;
   reviewSkippedReason?: string;
   staticFixes?: number;
+  requestedDurationSec?: number;
+  actualDurationSec?: number;
+  shotsPlannedCount?: number;
+  shotsKeptCount?: number;
+  wordBudgetTrims?: number;
+  lengthDropsCount?: number;
   warnings?: string[];
   textOnlyBeforePercent?: number;
   textOnlyAfterPercent?: number;

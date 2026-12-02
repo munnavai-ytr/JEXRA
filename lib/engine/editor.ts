@@ -1,6 +1,6 @@
 import { SceneItem, SceneTransition } from '@/lib/sceneSchema';
 import { AspectRatio } from '@/lib/types';
-import { clamp, estimateWords } from './components/helpers';
+import { clamp } from './components/helpers';
 import { getLabels } from './labels';
 import { CompiledShotResult, compileShotToScene } from './layout';
 import { EngineLook, fontForLanguageAndLook } from './looks';
@@ -13,9 +13,14 @@ import {
   getMotionTypes,
   isTextOnlyScene,
 } from './motionUtils';
-import { measureInkCoverage } from './quality';
+import { measureInkCoverage, measureLongestStaticRun } from './quality';
 import { SCENE_KIND_SPECS, adaptShotKind, normalizeSceneKind } from './sceneKinds';
 import { ArtElement, BlueprintShot, SceneKind } from './types';
+import {
+  computeShotWordBudget,
+  countPrimaryWords,
+  enforceWordBudget,
+} from './wordBudget';
 
 export {
   computeTextOnlyPercent,
@@ -26,6 +31,22 @@ export {
   isTextOnlyScene,
 };
 export type { MotionCategory };
+
+export function getDurationBounds(targetSeconds: number): {
+  minTotal: number;
+  maxTotal: number;
+} {
+  const safeT = Math.max(2, targetSeconds);
+  const maxTotal = Number((1.03 * safeT).toFixed(2));
+  const minTotal =
+    safeT >= 20
+      ? Number((0.92 * safeT).toFixed(2))
+      : Number(Math.max(2, safeT - 1).toFixed(2));
+  return {
+    minTotal: Math.min(minTotal, maxTotal),
+    maxTotal,
+  };
+}
 
 const TRANSITION_CYCLE = ['push', 'slide', 'zoom', 'wipe', 'fade'] as const;
 
@@ -95,9 +116,10 @@ function upgradeTextOnlyShot(
 
   // Fallback upgrade: inject relevant hero icon so the shot has a visual anchor
   const labels = getLabels(language);
-  const existingTree = shot.tree && typeof shot.tree === 'object'
-    ? shot.tree
-    : { n: 'title', p: { text: shot.say || labels.keyPoint, size: 'lg' } };
+  const existingTree =
+    shot.tree && typeof shot.tree === 'object'
+      ? shot.tree
+      : { n: 'title', p: { text: shot.say || labels.keyPoint, size: 'lg' } };
   const heroIcon = {
     n: 'icon',
     p: {
@@ -125,12 +147,90 @@ function upgradeTextOnlyShot(
   };
 }
 
+function fitDurationsToMax(
+  shots: BlueprintShot[],
+  compiled: CompiledShotResult[],
+  maxTotal: number
+): { durations: number[]; metCap: boolean } {
+  const n = shots.length;
+  const words = shots.map((s) => countPrimaryWords(s.tree));
+  const naturals = compiled.map((c, idx) => {
+    let d = Math.max(1.8, words[idx] / 3.0 + 0.6, 0.85 * c.minDuration);
+    if (idx === 0 && c.kind === 'hook') {
+      d = clamp(d, 2.5, 3.5);
+    }
+    if (idx === n - 1) {
+      d += 0.6;
+    }
+    return clamp(Number(d.toFixed(2)), 1.8, 7.0);
+  });
+
+  const floors = compiled.map((c, idx) => {
+    const rawFloor = Math.max(1.8, words[idx] / 3.6 + 0.5, 0.7 * c.minDuration);
+    if (idx === 0 && c.kind === 'hook') {
+      return clamp(Math.min(2.5, rawFloor), 1.8, 2.8);
+    }
+    return clamp(Number(rawFloor.toFixed(2)), 1.8, 7.0);
+  });
+
+  const naturalSum = naturals.reduce((a, b) => a + b, 0);
+  if (naturalSum <= maxTotal) {
+    return { durations: naturals, metCap: true };
+  }
+
+  const floorSum = floors.reduce((a, b) => a + b, 0);
+  if (floorSum > maxTotal + 0.02) {
+    return { durations: floors, metCap: false };
+  }
+
+  // Iterative water-filling proportional shrink from naturals down toward floors
+  const cur = [...naturals];
+  for (let pass = 0; pass < 6; pass++) {
+    const sumCur = cur.reduce((a, b) => a + b, 0);
+    const excess = sumCur - maxTotal;
+    if (excess <= 0.005) break;
+
+    const totalSlack = cur.reduce((acc, d, i) => acc + Math.max(0, d - floors[i]), 0);
+    if (totalSlack <= 0.001) break;
+
+    const ratio = Math.min(1, excess / totalSlack);
+    for (let i = 0; i < cur.length; i++) {
+      const slack = Math.max(0, cur[i] - floors[i]);
+      cur[i] = Number(Math.max(floors[i], cur[i] - slack * ratio).toFixed(2));
+    }
+  }
+
+  // Shave tiny rounding residual so total never exceeds maxTotal
+  let residual = Number((cur.reduce((a, b) => a + b, 0) - maxTotal).toFixed(2));
+  while (residual > 0.001) {
+    let bestIdx = -1;
+    let bestSlack = 0;
+    for (let i = 0; i < cur.length; i++) {
+      const slack = cur[i] - floors[i];
+      if (slack > bestSlack) {
+        bestSlack = slack;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1) break;
+    const take = Math.min(residual, bestSlack);
+    cur[bestIdx] = Number((cur[bestIdx] - take).toFixed(2));
+    residual = Number((cur.reduce((a, b) => a + b, 0) - maxTotal).toFixed(2));
+  }
+
+  return {
+    durations: cur,
+    metCap: cur.reduce((a, b) => a + b, 0) <= maxTotal + 0.01,
+  };
+}
+
 /**
  * Pure-code Editor pass:
  * 1. Variety rules: no 2 consecutive identical kinds, max 2 identical kinds in any window of 6.
- * 2. Durations based on minDuration, reading words / 3 + 0.6, hook clamping, last-shot hold, and ±25% total scaling.
- * 3. Visual richness gate: if >30% of compiled scenes are text-only, upgrades them with icons/charts/splits.
- * 4. Transitions, slow camera push/drift, soft background drift, and staggered layer motion.
+ * 2. Word-budget enforcement using primary on-screen words only (never shot.say).
+ * 3. Length contract: [0.92T, 1.03T] for T >= 20s, [T-1, min(T+1, 1.03T)] for shorter videos.
+ * 4. Tightening -> middle-shot drops (never hook/CTA) -> +40% extend -> <= 7s cap.
+ * 5. Transitions, camera motion, ambient idle motion, ink upgrade, and static-run verification.
  */
 export function editBlueprintShots(params: {
   shots: BlueprintShot[];
@@ -149,13 +249,16 @@ export function editBlueprintShots(params: {
   textOnlyBeforePercent: number;
   textOnlyAfterPercent: number;
   inkUpgradeLogs: string[];
+  wordBudgetTrims: number;
+  lengthDropsCount: number;
+  lengthWarnings: string[];
 } {
   let workingShots: BlueprintShot[] = params.shots.map((s) => ({
     ...s,
     k: normalizeSceneKind(s.k),
   }));
 
-  // 1) Enforce variety rules (skip first/last hero constraints when swapping)
+  // 1) Enforce variety rules
   for (let i = 1; i < workingShots.length; i++) {
     const prevK = workingShots[i - 1].k;
     const windowKinds = workingShots.slice(Math.max(0, i - 5), i).map((s) => s.k);
@@ -180,27 +283,19 @@ export function editBlueprintShots(params: {
     }
   }
 
-  // 2) Initial compile pass + Visual Richness Gate (<= 30% text-only)
-  let probeCompiled = workingShots.map((shot, idx) =>
-    compileShotToScene(shot, idx, {
-      look: params.look,
-      aspect: params.aspect,
-      width: params.width,
-      height: params.height,
-      language: params.language,
-      artMap: params.artMap,
-      usedComponents: {},
-    })
+  // 2) Step 0: Enforce per-shot word budgets before first compile
+  let wordBudgetTrims = 0;
+  let budgets = workingShots.map((shot, idx) =>
+    computeShotWordBudget(shot.k, idx, workingShots.length, params.targetSeconds, params.language)
   );
+  workingShots = workingShots.map((shot, idx) => {
+    const res = enforceWordBudget(shot, budgets[idx]);
+    if (res.trimmed) wordBudgetTrims += 1;
+    return res.shot;
+  });
 
-  const textOnlyBeforePercent = computeTextOnlyPercent(probeCompiled.map((c) => c.scene));
-  if (textOnlyBeforePercent > 30) {
-    workingShots = workingShots.map((shot, idx) =>
-      isTextOnlyScene(probeCompiled[idx].scene)
-        ? upgradeTextOnlyShot(shot, params.language)
-        : shot
-    );
-    probeCompiled = workingShots.map((shot, idx) =>
+  const compileProbe = (shotsToCompile: BlueprintShot[]) =>
+    shotsToCompile.map((shot, idx) =>
       compileShotToScene(shot, idx, {
         look: params.look,
         aspect: params.aspect,
@@ -211,61 +306,138 @@ export function editBlueprintShots(params: {
         usedComponents: {},
       })
     );
+
+  // Visual Richness Gate (<= 30% text-only)
+  let probeCompiled = compileProbe(workingShots);
+  const textOnlyBeforePercent = computeTextOnlyPercent(probeCompiled.map((c) => c.scene));
+  if (textOnlyBeforePercent > 30) {
+    workingShots = workingShots.map((shot, idx) => {
+      if (!isTextOnlyScene(probeCompiled[idx].scene)) return shot;
+      const upgraded = upgradeTextOnlyShot(shot, params.language);
+      const rebudgeted = enforceWordBudget(upgraded, budgets[idx]);
+      if (rebudgeted.trimmed) wordBudgetTrims += 1;
+      return rebudgeted.shot;
+    });
+    probeCompiled = compileProbe(workingShots);
   }
 
-  const probeWords = probeCompiled.map((c) => {
-    let layerWords = 0;
-    for (const l of c.scene.layers) {
-      if (l.type === 'text' && l.text && l.text.trim().length > 2) {
-        layerWords += l.text.trim().split(/\s+/).filter(Boolean).length;
+  // 3) Length contract Steps 1..5
+  const { minTotal, maxTotal } = getDurationBounds(params.targetSeconds);
+  const lengthWarnings: string[] = [];
+  let lengthDropsCount = 0;
+
+  let fit = fitDurationsToMax(workingShots, probeCompiled, maxTotal);
+
+  // Step 3: If STILL > 1.03 T, tighten every shot's word budget by 15% (up to 2 iterations) and re-fit
+  for (let iter = 0; iter < 2 && !fit.metCap; iter++) {
+    budgets = budgets.map((b) => Math.max(4, Math.floor(b * 0.85)));
+    workingShots = workingShots.map((shot, idx) => {
+      const res = enforceWordBudget(shot, budgets[idx]);
+      if (res.trimmed) wordBudgetTrims += 1;
+      return res.shot;
+    });
+    probeCompiled = compileProbe(workingShots);
+    fit = fitDurationsToMax(workingShots, probeCompiled, maxTotal);
+  }
+
+  // Step 4: If STILL > 1.03 T, drop least-important middle shots (never hook index 0 or CTA last index)
+  while (!fit.metCap && workingShots.length > 2) {
+    let bestDropIdx = 1;
+    let bestScore = -1;
+    for (let i = 1; i < workingShots.length - 1; i++) {
+      const dupNeighbor =
+        workingShots[i].k === workingShots[i - 1].k ||
+        workingShots[i].k === workingShots[i + 1].k;
+      const words = countPrimaryWords(workingShots[i].tree);
+      const score = (dupNeighbor ? 1000 : 0) + words;
+      if (score > bestScore) {
+        bestScore = score;
+        bestDropIdx = i;
       }
     }
-    return Math.max(c.readingWords, layerWords);
-  });
 
-  // 3) Compute natural durations per shot (capped at 7.0s unless narration reading requires longer)
-  const wps = params.language === 'bn' ? 2.2 : 2.5;
-  const maxDurForShot = (idx: number): number => {
-    const narrationDur = estimateWords(workingShots[idx]?.say) / wps + 0.8;
-    const visualDur = probeWords[idx] / 3 + 0.7;
-    const needed = Math.max(narrationDur, visualDur);
-    return needed > 7.0 ? Math.min(16, Number(needed.toFixed(2))) : 7.0;
-  };
+    const dropped = workingShots[bestDropIdx];
+    const droppedWords = countPrimaryWords(dropped.tree);
+    lengthDropsCount += 1;
+    lengthWarnings.push(
+      `Dropped middle shot "${dropped.k}" (${droppedWords}w) to fit ${params.targetSeconds}s length budget.`
+    );
 
-  let durations = probeCompiled.map((c, idx) => {
-    const readingDur = probeWords[idx] / 3 + 0.7;
-    let d = Math.max(c.minDuration, readingDur, 2.2);
-    if (idx === 0 && c.kind === 'hook') {
-      d = clamp(Math.max(d, readingDur), 2.5, 4.2);
-    }
-    if (idx === probeCompiled.length - 1) {
-      d += 1.0; // Ending hold (still obeys maxDurForShot)
-    }
-    if (idx > 0 && Math.abs(d - probeCompiled[idx - 1].minDuration) < 0.2) {
-      d += idx % 2 === 0 ? 0.3 : -0.15;
-    }
-    return clamp(Number(d.toFixed(2)), 2.2, maxDurForShot(idx));
-  });
-
-  // Scale toward targetSeconds while keeping total within ±25% and preserving reading floor + <= 7s cap
-  const rawTotal = durations.reduce((a, b) => a + b, 0);
-  const minTotal = params.targetSeconds * 0.78;
-  const maxTotal = params.targetSeconds * 1.22;
-  if (rawTotal < minTotal || rawTotal > maxTotal) {
-    const clampedTarget = clamp(rawTotal, minTotal, maxTotal);
-    const scale = clampedTarget / Math.max(1, rawTotal);
-    durations = durations.map((d, idx) => {
-      const readingFloor = probeWords[idx] / 3 + 0.65;
-      const cap = maxDurForShot(idx);
-      const floorDur = Math.min(cap, Math.max(2.2, probeCompiled[idx].minDuration * 0.9, readingFloor));
-      const scaled = clamp(Number((d * scale).toFixed(2)), floorDur, cap);
-      return idx === 0 && probeCompiled[0].kind === 'hook'
-        ? clamp(Math.max(scaled, readingFloor), 2.5, 4.2)
-        : scaled;
-    });
+    workingShots.splice(bestDropIdx, 1);
+    budgets.splice(bestDropIdx, 1);
+    probeCompiled.splice(bestDropIdx, 1);
+    fit = fitDurationsToMax(workingShots, probeCompiled, maxTotal);
   }
 
-  // 4) Final compile pass with settled durations, transitions, gentle motion & background drift
+  let durations = [...fit.durations];
+
+  // Hard ceiling guard if only 2 shots remain and targetSeconds is very small
+  if (!fit.metCap) {
+    const sumCur = durations.reduce((a, b) => a + b, 0);
+    if (sumCur > maxTotal && sumCur > 0) {
+      const ratio = maxTotal / sumCur;
+      durations = durations.map((d) => Math.max(1.0, Math.floor(d * ratio * 100) / 100));
+    }
+  }
+
+  // Step 5: If sum < minTotal, extend shots proportionally up to +40% each (still <= 7s and <= maxTotal)
+  let totalDur = durations.reduce((a, b) => a + b, 0);
+  if (totalDur < minTotal - 0.005) {
+    const targetGrowTo = Math.min(minTotal, maxTotal);
+    const maxPerShot = durations.map((d) => Math.min(7.0, Number((d * 1.4).toFixed(2))));
+    const totalRoom = maxPerShot.reduce((acc, mx, i) => acc + Math.max(0, mx - durations[i]), 0);
+    const needed = targetGrowTo - totalDur;
+    if (totalRoom > 0.01 && needed > 0) {
+      const fillRatio = Math.min(1, needed / totalRoom);
+      durations = durations.map((d, i) =>
+        Number((d + Math.max(0, maxPerShot[i] - d) * fillRatio).toFixed(2))
+      );
+    }
+    // Top up fractional .toFixed(2) rounding shortfall up to targetGrowTo while room remains
+    for (let pass = 0; pass < 40; pass++) {
+      totalDur = Number(durations.reduce((a, b) => a + b, 0).toFixed(2));
+      if (totalDur >= targetGrowTo - 0.001) break;
+      const deficit = Number((targetGrowTo - totalDur).toFixed(2));
+      let bestIdx = -1;
+      let bestRoom = 0;
+      for (let i = 0; i < durations.length; i++) {
+        const room = Number((maxPerShot[i] - durations[i]).toFixed(2));
+        if (room > bestRoom) {
+          bestRoom = room;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx === -1 || bestRoom < 0.01) break;
+      const add = Math.min(Math.max(0.01, deficit), bestRoom);
+      durations[bestIdx] = Number((durations[bestIdx] + add).toFixed(2));
+    }
+    totalDur = durations.reduce((a, b) => a + b, 0);
+    if (totalDur < minTotal - 0.1) {
+      lengthWarnings.push(
+        `Duration shortfall: compiled ${totalDur.toFixed(1)}s (< min ${minTotal.toFixed(1)}s) after +40% per-shot expansion.`
+      );
+    }
+  }
+
+  // Step 6: Cap every shot at <= 7.0s and shave any rounding overshoot past maxTotal
+  durations = durations.map((d) => clamp(Number(d.toFixed(2)), 1.0, 7.0));
+  for (let pass = 0; pass < 100; pass++) {
+    const sumNow = durations.reduce((a, b) => a + b, 0);
+    if (sumNow <= maxTotal + 0.001) break;
+    const rawOver = sumNow - maxTotal;
+    let maxIdx = 0;
+    for (let i = 1; i < durations.length; i++) {
+      if (durations[i] > durations[maxIdx]) maxIdx = i;
+    }
+    if (durations[maxIdx] <= 1.2) break;
+    const cut = Math.min(
+      Math.max(0.01, Math.ceil(rawOver * 100) / 100),
+      Number((durations[maxIdx] - 1.2).toFixed(2))
+    );
+    durations[maxIdx] = Number((durations[maxIdx] - cut).toFixed(2));
+  }
+
+  // Final compile pass with settled durations + recompiled cursor/camera fx
   const finalCompiled = workingShots.map((shot, idx) =>
     compileShotToScene(shot, idx, {
       look: params.look,
@@ -299,33 +471,48 @@ export function editBlueprintShots(params: {
 
   const inkUpgradeLogs: string[] = [];
   const upgradedScenes: SceneItem[] = scenes.map((scene, idx) => {
-    const beforeInk = measureInkCoverage(inkMeta, scene);
-    if (beforeInk >= 0.16) return scene;
+    let workingScene = scene;
+    const beforeInk = measureInkCoverage(inkMeta, workingScene);
+    if (beforeInk < 0.16) {
+      const upgraded = compileShotToScene(workingShots[idx], idx, {
+        look: params.look,
+        aspect: params.aspect,
+        width: params.width,
+        height: params.height,
+        language: params.language,
+        duration: workingScene.duration,
+        heroScale: 1.35,
+        addBackdrop: true,
+        addExtraMotif: true,
+        artMap: params.artMap,
+        usedComponents: {},
+      });
+      workingScene = ensureSceneMotionLanguage(
+        upgraded.scene,
+        finalCompiled[idx].kind,
+        idx,
+        workingScene.transitionOut
+      );
+      const afterInk = measureInkCoverage(inkMeta, workingScene);
+      inkUpgradeLogs.push(
+        `Shot ${idx + 1} (${workingScene.kind ?? 'scene'}): ink ${beforeInk.toFixed(2)} -> ${afterInk.toFixed(2)} [hero 1.35x, backdrop, extra motif]`
+      );
+    }
 
-    const upgraded = compileShotToScene(workingShots[idx], idx, {
-      look: params.look,
-      aspect: params.aspect,
-      width: params.width,
-      height: params.height,
-      language: params.language,
-      duration: scene.duration,
-      heroScale: 1.35,
-      addBackdrop: true,
-      addExtraMotif: true,
-      artMap: params.artMap,
-      usedComponents: {},
-    });
-    const nextScene = ensureSceneMotionLanguage(
-      upgraded.scene,
-      finalCompiled[idx].kind,
-      idx,
-      scene.transitionOut
-    );
-    const afterInk = measureInkCoverage(inkMeta, nextScene);
-    inkUpgradeLogs.push(
-      `Shot ${idx + 1} (${scene.kind ?? 'scene'}): ink ${beforeInk.toFixed(2)} -> ${afterInk.toFixed(2)} [hero 1.35x, backdrop, extra motif]`
-    );
-    return nextScene;
+    // Re-check static run after fitting duration (especially when extended +40%)
+    if (workingScene.duration > 2.2) {
+      const staticRun = measureLongestStaticRun(inkMeta, workingScene);
+      if (staticRun > 2.0) {
+        workingScene = ensureSceneMotionLanguage(
+          workingScene,
+          finalCompiled[idx].kind,
+          idx,
+          workingScene.transitionOut
+        );
+      }
+    }
+
+    return workingScene;
   });
 
   const textOnlyAfterPercent = computeTextOnlyPercent(upgradedScenes);
@@ -337,6 +524,8 @@ export function editBlueprintShots(params: {
     textOnlyBeforePercent,
     textOnlyAfterPercent,
     inkUpgradeLogs,
+    wordBudgetTrims,
+    lengthDropsCount,
+    lengthWarnings,
   };
 }
-

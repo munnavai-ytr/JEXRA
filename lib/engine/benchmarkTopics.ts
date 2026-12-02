@@ -29,6 +29,7 @@ export interface LiveBenchmarkRow {
   finishReason: string;
   shots: number;
   kinds: number;
+  lengthErrorPct: number;
   textOnlyPct: number;
   avgInkPct: number;
   headPct: number;
@@ -263,6 +264,19 @@ export async function runLiveBenchmarkTopic(params: {
     const guardIssues = gc
       ? gc.emptyFixed + gc.placeholderFixed + gc.languageFixed + gc.rewrittenShots + gc.dropped
       : 0;
+    const requestedSec =
+      rep?.requestedDurationSec ??
+      (topic.duration === '15s'
+        ? 15
+        : topic.duration === '30s'
+          ? 30
+          : topic.duration === '60s'
+            ? 60
+            : topic.customDurationSeconds || 45);
+    const actualSec = out.sceneDoc.meta.totalDuration;
+    const lengthErrorPct = Number(
+      (((actualSec - requestedSec) / Math.max(1, requestedSec)) * 100).toFixed(1)
+    );
 
     return {
       id: topic.id,
@@ -276,6 +290,7 @@ export async function runLiveBenchmarkTopic(params: {
       finishReason: rep?.finishReason ?? 'STOP',
       shots: scenes.length,
       kinds,
+      lengthErrorPct,
       textOnlyPct,
       avgInkPct,
       headPct,
@@ -308,6 +323,7 @@ export async function runLiveBenchmarkTopic(params: {
       finishReason: rep?.finishReason ?? 'ERROR',
       shots: 0,
       kinds: 0,
+      lengthErrorPct: 0,
       textOnlyPct: 0,
       avgInkPct: 0,
       headPct: 0,
@@ -323,7 +339,7 @@ export async function runLiveBenchmarkTopic(params: {
 export function formatBenchmarkResultsText(summary: LiveBenchmarkRunSummary): string {
   const header = `JEXRA Benchmark (${summary.qualityMode.toUpperCase()}, model=${summary.model}, ${summary.passedCount}/${summary.completedCount} passed, ${summary.totalTokens} tokens, avg ${summary.avgTimeSec}s)`;
   const cols =
-    'Topic | Time | Calls | Tokens | Finish | Shots | Kinds | TextOnly% | Ink% | Head/Body% | MaxStatic | Guard | Fixes | Error';
+    'Topic | Time | Calls | Tokens | Finish | Shots | Kinds | LenErr% | TextOnly% | Ink% | Head/Body% | MaxStatic | Guard | Fixes | Error';
   const rows = summary.rows.map((r) =>
     [
       `${r.label} (${r.language})`,
@@ -333,6 +349,7 @@ export function formatBenchmarkResultsText(summary: LiveBenchmarkRunSummary): st
       r.finishReason,
       r.shots,
       r.kinds,
+      `${r.lengthErrorPct > 0 ? '+' : ''}${r.lengthErrorPct}%`,
       `${r.textOnlyPct}%`,
       `${r.avgInkPct}%`,
       `${r.headPct}/${r.bodyPct}`,

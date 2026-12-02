@@ -20,11 +20,19 @@ export interface TextBoxReport {
   fontSize: number;
 }
 
+export interface FrameInfoReport {
+  activeIdx: number;
+  localTime: number;
+  inTransition: boolean;
+  progress: number;
+}
+
 export interface RendererOptions {
   images?: Map<string, AnyImageSource>;
   cache?: RendererCache;
   lowEndMode?: boolean;
   onTextBox?: (info: TextBoxReport) => void;
+  onFrameInfo?: (info: FrameInfoReport) => void;
 }
 
 interface ParticleSeed {
@@ -2608,20 +2616,31 @@ export function renderFrame(
   }
 
   const currentScene = scenes[activeIdx];
-  const nextScene = activeIdx < scenes.length - 1 ? scenes[activeIdx + 1] : null;
-  const transType = currentScene.transitionOut?.type ?? 'none';
+  const prevScene = activeIdx > 0 ? scenes[activeIdx - 1] : null;
+  const transType = prevScene?.transitionOut?.type ?? 'none';
   const transDur =
-    nextScene && transType !== 'none'
-      ? Math.min(currentScene.duration * 0.4, currentScene.transitionOut?.duration ?? 0.45)
+    prevScene && transType !== 'none'
+      ? Math.min(
+          prevScene.duration * 0.4,
+          currentScene.duration * 0.9,
+          prevScene.transitionOut?.duration ?? 0.45
+        )
       : 0;
 
-  const inTransition = Boolean(
-    nextScene && transDur > 0 && localTime >= currentScene.duration - transDur
-  );
+  const inTransition = Boolean(prevScene && transDur > 0 && localTime < transDur);
+  const rawProgress =
+    inTransition && transDur > 0 ? Math.min(1, Math.max(0, localTime / transDur)) : 0;
+
+  options.onFrameInfo?.({
+    activeIdx,
+    localTime,
+    inTransition,
+    progress: rawProgress,
+  });
 
   ctx.clearRect(0, 0, width, height);
 
-  if (!inTransition || !nextScene) {
+  if (!inTransition || !prevScene) {
     renderSingleScene(
       ctx,
       currentScene,
@@ -2639,9 +2658,7 @@ export function renderFrame(
     return;
   }
 
-  const rawProgress = (localTime - (currentScene.duration - transDur)) / transDur;
   const progress = applyEasing(rawProgress, 'easeInOut');
-  const nextLocalTime = rawProgress * Math.min(0.4, nextScene.duration * 0.25);
 
   const offscreen = getOffscreenPair(cache, width, height);
   if (!offscreen) {
@@ -2656,7 +2673,8 @@ export function renderFrame(
       sceneDoc.meta.palette,
       options.images,
       cache,
-      lowEndMode
+      lowEndMode,
+      options.onTextBox
     );
     return;
   }
@@ -2664,8 +2682,8 @@ export function renderFrame(
   offscreen.ctxA.clearRect(0, 0, width, height);
   renderSingleScene(
     offscreen.ctxA,
-    currentScene,
-    localTime,
+    prevScene,
+    prevScene.duration,
     width,
     height,
     sceneDoc.meta.language,
@@ -2679,8 +2697,8 @@ export function renderFrame(
   offscreen.ctxB.clearRect(0, 0, width, height);
   renderSingleScene(
     offscreen.ctxB,
-    nextScene,
-    nextLocalTime,
+    currentScene,
+    localTime,
     width,
     height,
     sceneDoc.meta.language,
@@ -2688,7 +2706,8 @@ export function renderFrame(
     sceneDoc.meta.palette,
     options.images,
     cache,
-    lowEndMode
+    lowEndMode,
+    options.onTextBox
   );
 
   switch (transType) {

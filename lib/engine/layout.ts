@@ -16,6 +16,7 @@ import {
   SceneKind,
   SceneTreeNode,
 } from './types';
+import { countPrimaryWords } from './wordBudget';
 
 export const SAFE_MARGIN = 0.08;
 export const SAFE_BOX: Box = {
@@ -743,11 +744,27 @@ export function compileShotToScene(
     layerCounter: { count: 0 },
   };
 
+  // Scale fx timestamps proportionally if any fx event exceeds 0.85 * duration
+  const rawFx = Array.isArray(shot.fx) ? shot.fx : undefined;
+  let effectiveFx = rawFx;
+  if (rawFx && rawFx.length > 0) {
+    const maxFxT = rawFx.reduce((mx, item) => Math.max(mx, Number(item.t) || 0), 0);
+    const fxCap = initialDur * 0.85;
+    if (maxFxT > fxCap && maxFxT > 0) {
+      const scale = fxCap / maxFxT;
+      effectiveFx = rawFx.map((item) =>
+        typeof item.t === 'number'
+          ? { ...item, t: Number(Math.max(0.1, item.t * scale).toFixed(2)) }
+          : item
+      );
+    }
+  }
+
   // Pre-collect fx typing/click targets so UI components can animate them
-  if (Array.isArray(shot.fx) && shot.fx.length > 0) {
+  if (Array.isArray(effectiveFx) && effectiveFx.length > 0) {
     const typingTargets = new Map<string, { t: number; text: string }>();
     const clickedTargets = new Map<string, number>();
-    for (const item of shot.fx) {
+    for (const item of effectiveFx) {
       if (item.to && item.act === 'type' && typeof item.text === 'string') {
         typingTargets.set(item.to, { t: clamp(Number(item.t) || 0.9, 0.2, initialDur - 0.5), text: item.text });
       }
@@ -764,7 +781,7 @@ export function compileShotToScene(
     : { n: 'title', p: { text: shot.say || labels.keyIdea } };
 
   const compiled = layoutAndCompileNode(rootTree, SAFE_BOX, ctx, 0);
-  const fxCompiled = compileShotFx(shot.fx, ctx);
+  const fxCompiled = compileShotFx(effectiveFx, ctx);
   const motifLayers = buildEdgeMotifLayers(ctx, index, options.addExtraMotif);
   const backdropLayer = options.addBackdrop ? buildTextBackdropLayer(ctx, compiled.layers) : null;
   const allLayers = [
@@ -805,14 +822,14 @@ export function compileShotToScene(
     ...(fxCompiled.camera ? { camera: fxCompiled.camera } : {}),
     kind,
     tree: rootTree,
-    fx: shot.fx,
+    fx: effectiveFx,
   };
 
   return {
     scene,
     kind,
     minDuration: Math.max(spec.minDuration, compiled.minDuration),
-    readingWords: Math.max(compiled.readingWords, estimateWords(shot.say)),
+    readingWords: Math.max(compiled.readingWords, countPrimaryWords(rootTree)),
     nodeBoxes: ctx.nodeBoxes,
   };
 }

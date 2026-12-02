@@ -49,7 +49,7 @@ export function analyzeEngineInput(params: {
     .trim() || 'JEXRA Studio Video';
 
   const language = detectLanguageByUnicode(sourceText);
-  const wordsPerSecond = language === 'bn' ? 2.2 : 2.5;
+  const wordsPerSecond = language === 'bn' || language === 'ar' ? 2.0 : language === 'hi' ? 2.2 : 2.4;
   const wordCount = sourceText.split(/\s+/).filter(Boolean).length;
   const sentenceCount = (sourceText.match(/[.!?।؟\n]+/g) ?? []).length;
 
@@ -70,7 +70,7 @@ export function analyzeEngineInput(params: {
     targetSeconds = wordCount < 12 ? 30 : 45;
   }
 
-  const shotCount = clamp(Math.round(targetSeconds / 4), 4, 45);
+  const shotCount = clamp(Math.round(targetSeconds / 4.2), 3, 45);
   const hasNumbers = /\d+%?|\b(?:percent|hours?|minutes?|days?|million|billion|stats?|data|increase|decrease|growth)\b/i.test(
     sourceText
   );

@@ -17,7 +17,10 @@ import {
 
 function stagedDelay(start: number, idx: number, count: number, duration: number): number {
   if (count <= 1) return start;
-  const maxSpan = Math.min(Math.max(0.4, duration * 0.46 - start), count * 0.55);
+  const maxSpan =
+    duration > 5
+      ? Math.max(0.4, duration * 0.72 - start)
+      : Math.min(Math.max(0.4, duration * 0.46 - start), count * 0.55);
   return Number((start + (idx / Math.max(1, count - 1)) * maxSpan).toFixed(2));
 }
 
@@ -274,7 +277,10 @@ export function compileStructureOrVisualComponent(
 
       const leftFill = ctx.look.surface;
       const rightFill = ctx.look.surface3;
-      const rightRevealStart = clamp(start + Math.min(0.45, ctx.duration * 0.16), start + 0.15, Math.max(start + 0.2, ctx.duration * 0.35));
+      const rightRevealStart =
+        ctx.duration > 5
+          ? clamp(ctx.duration * 0.28, start + 0.45, ctx.duration * 0.42)
+          : clamp(start + Math.min(0.45, ctx.duration * 0.16), start + 0.15, Math.max(start + 0.2, ctx.duration * 0.35));
 
       const layers: SceneLayer[] = [
         {
@@ -456,7 +462,7 @@ export function compileStructureOrVisualComponent(
         items.forEach((it, idx) => {
           words += estimateWords(it.label) + estimateWords(it.title);
           const py = box.y + idx * rowH + rowH / 2;
-          const delay = start + 0.12 + idx * 0.12;
+          const delay = stagedDelay(start + 0.08, idx, items.length, ctx.duration);
           layers.push({
             id: nextId(ctx, 'tl_dot'),
             type: 'shape',
@@ -496,6 +502,18 @@ export function compileStructureOrVisualComponent(
               align: 'left',
               start: delay + 0.05,
               preset: 'slideRight',
+              ...(idx === items.length - 1
+                ? {
+                    extraAnimations: [
+                      {
+                        preset: 'float' as const,
+                        start: clamp(delay + 0.4, 0.3, Math.max(0.35, ctx.duration - 0.8)),
+                        duration: 1.8,
+                        easing: 'easeInOut' as const,
+                      },
+                    ],
+                  }
+                : {}),
             })
           );
         });
@@ -518,7 +536,7 @@ export function compileStructureOrVisualComponent(
         items.forEach((it, idx) => {
           words += estimateWords(it.label) + estimateWords(it.title);
           const pxPos = box.x + idx * colW + colW / 2;
-          const delay = start + 0.12 + idx * 0.12;
+          const delay = stagedDelay(start + 0.08, idx, items.length, ctx.duration);
           layers.push({
             id: nextId(ctx, 'tl_dot'),
             type: 'shape',
@@ -560,6 +578,18 @@ export function compileStructureOrVisualComponent(
                 align: 'center',
                 start: delay + 0.08,
                 preset: 'slideUp',
+                ...(idx === items.length - 1
+                  ? {
+                      extraAnimations: [
+                        {
+                          preset: 'float' as const,
+                          start: clamp(delay + 0.4, 0.3, Math.max(0.35, ctx.duration - 0.8)),
+                          duration: 1.8,
+                          easing: 'easeInOut' as const,
+                        },
+                      ],
+                    }
+                  : {}),
               })
             );
           }

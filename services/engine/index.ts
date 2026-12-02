@@ -103,6 +103,15 @@ export async function compileAndPolishBlueprint(params: {
     params.report.look = look.id;
     params.report.textOnlyBeforePercent = edited.textOnlyBeforePercent;
     params.report.textOnlyAfterPercent = edited.textOnlyAfterPercent;
+    params.report.requestedDurationSec = targetSeconds;
+    if (params.report.shotsPlannedCount === undefined) {
+      params.report.shotsPlannedCount = blueprint.shots.length;
+    }
+    params.report.wordBudgetTrims += edited.wordBudgetTrims;
+    params.report.lengthDropsCount += edited.lengthDropsCount;
+    for (const w of edited.lengthWarnings) {
+      params.report.addWarning(w);
+    }
   }
 
   const totalDur = Number(edited.scenes.reduce((acc, s) => acc + s.duration, 0).toFixed(2));
@@ -132,6 +141,7 @@ export async function compileAndPolishBlueprint(params: {
     width,
     height,
     language: blueprint.lang || 'en',
+    targetSeconds,
     artMap: params.artMap,
     usedComponents,
   });
@@ -153,6 +163,11 @@ export async function compileAndPolishBlueprint(params: {
     aspect,
     resolution
   );
+
+  if (params.report) {
+    params.report.actualDurationSec = normalized.meta.totalDuration;
+    params.report.shotsKeptCount = normalized.scenes.length;
+  }
 
   return { sceneDoc: normalized, qualityFixes: quality.qualityFixes, editedShots: edited.shots };
 }
@@ -268,6 +283,7 @@ export async function runStudioEngine(
       modelUsed,
     });
 
+    report.shotsPlannedCount = guardedBlueprint.shots.length;
     const compiled = await compileAndPolishBlueprint({
       blueprint: guardedBlueprint,
       aspect: input.aspect,
@@ -376,6 +392,10 @@ export async function generateBasicFallbackProject(
   report.modelUsed = 'smart-fallback';
   report.fallbackUsed = true;
   report.fallbackReason = 'Created basic local version by user choice';
+  report.requestedDurationSec = analysis.targetSeconds;
+  report.actualDurationSec = sceneDoc.meta.totalDuration;
+  report.shotsPlannedCount = analysis.shotCount;
+  report.shotsKeptCount = sceneDoc.scenes.length;
   for (const s of sceneDoc.scenes) {
     const k = s.kind || 'statement';
     report.shotsPerKind[k] = (report.shotsPerKind[k] ?? 0) + 1;

@@ -54,7 +54,7 @@ function estimateSceneWords(scene: SceneItem): number {
       words += estimateWords(l.text);
     }
   }
-  return Math.max(words, estimateWords(scene.narration));
+  return words;
 }
 
 export function measureInkCoverage(
@@ -453,9 +453,9 @@ export function inspectSceneQuality(
     return wcagContrast(layer.color, effectiveBg) < minRatio;
   });
 
-  // Reading duration check
+  // Reading duration check (on-screen visual words only; never narration)
   const words = estimateSceneWords(scene);
-  const minReadingDur = words / 3 + 0.6;
+  const minReadingDur = words / 3.6 + 0.4;
   const tooShort = scene.duration < minReadingDur - 0.15;
 
   // V2 checks: Ink Coverage (0.16..0.60), hero presence/size, >=3 distinct motion types & <=0.3s start, 0 text-only, static hold <= 2.0s
@@ -583,33 +583,35 @@ function attachProminentIdleMotion(scene: SceneItem): SceneItem {
 }
 
 function splitSceneForStaticHold(scene: SceneItem, index: number): [SceneItem, SceneItem] {
-  const halfDur = Math.max(2.0, Number((scene.duration / 2).toFixed(2)));
+  const half1 = Math.max(1.5, Number((scene.duration / 2).toFixed(2)));
+  const half2 = Math.max(1.5, Number((scene.duration - half1).toFixed(2)));
+  const minSecondStart = 0.1;
   const firstHalf: SceneItem = attachProminentIdleMotion({
     ...scene,
     id: `${scene.id}_a`,
-    duration: halfDur,
+    duration: half1,
     transitionOut: { type: index % 2 === 0 ? 'slide' : 'push', duration: 0.35 },
     layers: scene.layers.map((l) => ({
       ...l,
-      end: halfDur,
+      end: half1,
       animations: (l.animations ?? []).map((a) => ({
         ...a,
-        start: Math.min(a.start, Math.max(0, halfDur - 0.5)),
+        start: Math.min(a.start, Math.max(0, half1 - 0.5)),
       })),
     })),
   });
   const secondHalf: SceneItem = attachProminentIdleMotion({
     ...scene,
     id: `${scene.id}_b`,
-    duration: halfDur,
+    duration: half2,
     transitionOut: scene.transitionOut,
     layers: scene.layers.map((l, lIdx) => ({
       ...l,
-      start: Math.min(l.start, 0.22 + lIdx * 0.04),
-      end: halfDur,
+      start: Math.max(minSecondStart, Math.min(l.start, 0.22 + lIdx * 0.04)),
+      end: half2,
       animations: (l.animations ?? []).map((a) => ({
         ...a,
-        start: Math.min(a.start, Math.max(0, halfDur - 0.45)),
+        start: Math.max(minSecondStart, Math.min(a.start, Math.max(minSecondStart, half2 - 0.45))),
       })),
     })),
   });
@@ -708,6 +710,7 @@ export async function runQualityPass(params: {
   width: number;
   height: number;
   language: string;
+  targetSeconds?: number;
   artMap?: Map<string, ArtElement[]>;
   usedComponents: Record<string, number>;
 }): Promise<{ scenes: SceneItem[]; qualityFixes: number; staticFixes: number; fixLogs: string[] }> {
@@ -715,6 +718,27 @@ export async function runQualityPass(params: {
   let qualityFixes = 0;
   let staticFixes = 0;
   const fixLogs: string[] = [];
+  const maxTotalCeiling =
+    typeof params.targetSeconds === 'number' && params.targetSeconds > 0
+      ? Number((1.03 * params.targetSeconds).toFixed(2))
+      : Infinity;
+  const minTotalFloor =
+    typeof params.targetSeconds === 'number' && params.targetSeconds > 0
+      ? params.targetSeconds >= 20
+        ? Number((0.92 * params.targetSeconds).toFixed(2))
+        : Number(Math.max(2, params.targetSeconds - 1).toFixed(2))
+      : 0;
+
+  const remainingDurationFrom = (idx: number): number =>
+    params.scenes.slice(idx + 1).reduce((acc, s) => acc + s.duration, 0);
+
+  const headroomForScene = (idx: number, currentDur: number): number => {
+    if (!Number.isFinite(maxTotalCeiling)) return 7.0;
+    const usedElsewhere =
+      outScenes.reduce((acc, s) => acc + s.duration, 0) + remainingDurationFrom(idx);
+    const maxAllowed = Math.max(currentDur, Number((maxTotalCeiling - usedElsewhere).toFixed(2)));
+    return Math.min(7.0, maxAllowed);
+  };
 
   for (let i = 0; i < params.scenes.length; i++) {
     let scene = params.scenes[i];
@@ -852,11 +876,20 @@ export async function runQualityPass(params: {
           check = inspectSceneQuality(params.meta, scene);
         }
 
-        // Step 3: shorten duration if reading floor allows
+        // Step 3: shorten duration if reading floor and total-duration floor allow
         if (check.longStaticHold && scene.duration > 4.2) {
+          const usedElsewhere =
+            outScenes.reduce((acc, s) => acc + s.duration, 0) + remainingDurationFrom(i);
+          const minDurForTotalFloor =
+            minTotalFloor > 0 ? Math.max(0, Number((minTotalFloor - usedElsewhere).toFixed(2))) : 0;
           const minRead = clamp(estimateSceneWords(scene) / 3 + 0.6, 2.4, 6.2);
-          if (minRead < scene.duration - 0.5) {
-            const shorter = clamp(Number(Math.min(scene.duration * 0.72, 6.2).toFixed(2)), minRead, 6.5);
+          const effectiveFloor = Math.max(minRead, minDurForTotalFloor);
+          if (effectiveFloor < scene.duration - 0.35) {
+            const shorter = clamp(
+              Number(Math.min(scene.duration * 0.72, 6.2).toFixed(2)),
+              effectiveFloor,
+              6.5
+            );
             scene = {
               ...scene,
               duration: shorter,
@@ -883,27 +916,31 @@ export async function runQualityPass(params: {
         }
       }
 
-      // 7. Extend duration if reading time exceeds shot duration
+      // 7. Extend duration ONLY if budget headroom permits (never exceeding 1.03*T or 7.0s)
       if (check.tooShort) {
-        const needed = clamp(Number((estimateSceneWords(scene) / 3 + 0.8).toFixed(2)), scene.duration, 16);
-        scene = {
-          ...scene,
-          duration: needed,
-          layers: scene.layers.map((l) => ({ ...l, end: needed })),
-        };
-        qualityFixes += 1;
-        actions.push(`extendDur(${needed}s)`);
-        check = inspectSceneQuality(params.meta, scene);
+        const sceneCap = headroomForScene(i, scene.duration);
+        const needed = clamp(
+          Number((estimateSceneWords(scene) / 3.6 + 0.5).toFixed(2)),
+          scene.duration,
+          sceneCap
+        );
+        if (needed > scene.duration + 0.02) {
+          scene = {
+            ...scene,
+            duration: needed,
+            layers: scene.layers.map((l) => ({ ...l, end: needed })),
+          };
+          qualityFixes += 1;
+          actions.push(`extendDur(${needed}s)`);
+          check = inspectSceneQuality(params.meta, scene);
+        }
       }
 
       // 8. Replace with clean visual statement shot if still failing (non-static issues)
-      if (!check.passed && !check.longStaticHold) {
+      if (!check.passed && !check.longStaticHold && !check.tooShort) {
         const adapted = adaptShotKind(shot, 'statement', params.language);
-        const safeDur = clamp(
-          Math.max(scene.duration, estimateWords(shot.say) / 3 + 0.8),
-          2.8,
-          16
-        );
+        const sceneCap = headroomForScene(i, scene.duration);
+        const safeDur = clamp(scene.duration, 1.8, sceneCap);
         let recompiled = compileShotToScene(adapted, i, {
           look: params.look,
           aspect: params.aspect,
@@ -918,8 +955,12 @@ export async function runQualityPass(params: {
           addExtraMotif: true,
           usedComponents: params.usedComponents,
         });
-        let neededWords = estimateSceneWords(recompiled.scene);
-        let finalDur = clamp(Math.max(safeDur, Number((neededWords / 3 + 0.85).toFixed(2))), 2.8, 16);
+        const neededWords = estimateSceneWords(recompiled.scene);
+        const finalDur = clamp(
+          Math.max(safeDur, Number((neededWords / 3.6 + 0.55).toFixed(2))),
+          1.8,
+          sceneCap
+        );
         let baseScene =
           finalDur > recompiled.scene.duration
             ? {
@@ -952,8 +993,6 @@ export async function runQualityPass(params: {
             addExtraMotif: false,
             usedComponents: params.usedComponents,
           });
-          neededWords = estimateSceneWords(recompiled.scene);
-          finalDur = clamp(Math.max(safeDur, Number((neededWords / 3 + 0.85).toFixed(2))), 2.8, 16);
           baseScene =
             finalDur > recompiled.scene.duration
               ? {

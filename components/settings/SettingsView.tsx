@@ -1583,6 +1583,18 @@ export function SettingsView() {
                         : ''}
                     </p>
                   )}
+                  {(lastGenerationReport.requestedDurationSec !== undefined ||
+                    lastGenerationReport.shotsPlannedCount !== undefined) && (
+                    <p>
+                      Video length: requested=
+                      {lastGenerationReport.requestedDurationSec ?? 'n/a'}s -&gt; actual=
+                      {lastGenerationReport.actualDurationSec ?? 'n/a'}s · Shots: planned=
+                      {lastGenerationReport.shotsPlannedCount ?? 'n/a'} -&gt; kept=
+                      {lastGenerationReport.shotsKeptCount ?? 'n/a'} · Word trims:{' '}
+                      {lastGenerationReport.wordBudgetTrims ?? 0} · Length drops:{' '}
+                      {lastGenerationReport.lengthDropsCount ?? 0}
+                    </p>
+                  )}
                   <p>
                     Stage times (ms):{' '}
                     {Object.entries(lastGenerationReport.stageTimesMs)
@@ -1960,6 +1972,7 @@ export function SettingsView() {
                           <th className="py-1 pr-2">Finish</th>
                           <th className="py-1 pr-2">Shots</th>
                           <th className="py-1 pr-2">Kinds</th>
+                          <th className="py-1 pr-2">LenErr%</th>
                           <th className="py-1 pr-2">TxtOnly</th>
                           <th className="py-1 pr-2">Ink</th>
                           <th className="py-1 pr-2">H/B%</th>
@@ -1979,6 +1992,9 @@ export function SettingsView() {
                             <td className="py-1 pr-2">{r.finishReason}</td>
                             <td className="py-1 pr-2">{r.shots}</td>
                             <td className="py-1 pr-2">{r.kinds}</td>
+                            <td className="py-1 pr-2">
+                              {r.lengthErrorPct > 0 ? `+${r.lengthErrorPct}` : r.lengthErrorPct}%
+                            </td>
                             <td className="py-1 pr-2">{r.textOnlyPct}%</td>
                             <td className="py-1 pr-2">{r.avgInkPct}%</td>
                             <td className="py-1 pr-2">

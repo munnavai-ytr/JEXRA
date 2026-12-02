@@ -138,6 +138,8 @@ export function ensureSceneMotionLanguage(
     };
   });
 
+  const minIncomingStart = index > 0 ? 0.1 : 0;
+
   // Guarantee first visible foreground change <= 0.3s (keep <= 0.22s)
   const fgLayers = layers.filter((l) => !l.id.startsWith('motif_'));
   const earliestFg = fgLayers.reduce((minT, l) => {
@@ -148,10 +150,10 @@ export function ensureSceneMotionLanguage(
     const shift = earliestFg - 0.1;
     layers = layers.map((l) => ({
       ...l,
-      start: Math.max(0, Number((l.start - shift).toFixed(2))),
+      start: Math.max(minIncomingStart, Number((l.start - shift).toFixed(2))),
       animations: (l.animations ?? []).map((a) => ({
         ...a,
-        start: Math.max(0, Number((a.start - shift).toFixed(2))),
+        start: Math.max(minIncomingStart, Number((a.start - shift).toFixed(2))),
       })),
     }));
   }
@@ -227,6 +229,18 @@ export function ensureSceneMotionLanguage(
         }
       }
     }
+  }
+
+  // Ensure incoming scenes (index > 0) do not start layers/entrance animations before 0.1s inside transition
+  if (minIncomingStart > 0) {
+    layers = layers.map((l) => ({
+      ...l,
+      start: Math.max(minIncomingStart, l.start ?? 0),
+      animations: (l.animations ?? []).map((a) => ({
+        ...a,
+        start: Math.max(minIncomingStart, a.start),
+      })),
+    }));
   }
 
   return {

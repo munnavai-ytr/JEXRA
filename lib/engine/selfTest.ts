@@ -16,6 +16,7 @@ import { guardAndRepairBlueprint, inspectShotContent } from './contentGuard';
 import {
   computeTextOnlyPercent,
   countDistinctMotionTypes,
+  editBlueprintShots,
   getEarliestForegroundChange,
 } from './editor';
 import { buildSmartFallbackDocument } from './fallback';
@@ -26,6 +27,19 @@ import { SAMPLE_YOUTUBE_BLUEPRINT } from './sampleBlueprint';
 import { FlatShotSlots, slotsToTree } from './slots';
 import { px, TOKENS } from './tokens';
 import { BlueprintDocument, BlueprintShot, SCENE_KINDS, SceneKind } from './types';
+import {
+  countPrimaryWords,
+  countTextWords,
+  enforceWordBudget,
+  truncateWordsCleanly,
+} from './wordBudget';
+import { getDimensionsForAspect } from '@/lib/sceneSchema';
+import {
+  createRendererCache,
+  FrameInfoReport,
+  getSceneStartTimes,
+  renderFrame,
+} from '@/src/lib/renderer';
 import { compileAndPolishBlueprint, runStudioEngine } from '@/services/engine';
 import { enforceFreeShotCap, sanitizeFreeTree } from '@/services/engine/blueprint';
 import { GeminiStreamTransport, ReportAccumulator } from '@/services/engine/reliableGemini';
@@ -597,7 +611,7 @@ async function runMockTransportAndPercentSuite(): Promise<V2SelfTestSuiteResult[
     scriptText: '',
     aspect: '16:9',
     duration: 'custom',
-    customDurationSeconds: 48,
+    customDurationSeconds: 50,
     resolution: '720p',
     deadlineOverrideMs: 2400,
     transport: deadlineTransport,
@@ -1305,6 +1319,510 @@ async function runBrain2OfflineSuites(): Promise<V2SelfTestSuiteResult[]> {
   return results;
 }
 
+function measureCanvasForegroundInk(
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  width: number,
+  height: number,
+  bgData?: Uint8ClampedArray | null
+): number {
+  const img = ctx.getImageData(0, 0, width, height).data;
+  let nonBg = 0;
+  let total = 0;
+  if (bgData && bgData.length === img.length) {
+    for (let y = 0; y < height; y += 2) {
+      for (let x = 0; x < width; x += 2) {
+        const idx = (y * width + x) * 4;
+        const dist =
+          Math.abs(img[idx] - bgData[idx]) +
+          Math.abs(img[idx + 1] - bgData[idx + 1]) +
+          Math.abs(img[idx + 2] - bgData[idx + 2]);
+        if (dist > 18) nonBg += 1;
+        total += 1;
+      }
+    }
+    return total > 0 ? nonBg / total : 0;
+  }
+
+  // Fallback: estimate background color from outer corners
+  const corners = [
+    0,
+    (width - 1) * 4,
+    (height - 1) * width * 4,
+    (height * width - 1) * 4,
+  ];
+  let bgR = 0;
+  let bgG = 0;
+  let bgB = 0;
+  for (const off of corners) {
+    bgR += img[off];
+    bgG += img[off + 1];
+    bgB += img[off + 2];
+  }
+  bgR /= 4;
+  bgG /= 4;
+  bgB /= 4;
+
+  for (let y = 0; y < height; y += 2) {
+    for (let x = 0; x < width; x += 2) {
+      const idx = (y * width + x) * 4;
+      const dist =
+        Math.abs(img[idx] - bgR) +
+        Math.abs(img[idx + 1] - bgG) +
+        Math.abs(img[idx + 2] - bgB);
+      if (dist > 18) nonBg += 1;
+      total += 1;
+    }
+  }
+  return total > 0 ? nonBg / total : 0;
+}
+
+async function runFix3aOfflineSuites(): Promise<V2SelfTestSuiteResult[]> {
+  const results: V2SelfTestSuiteResult[] = [];
+
+  // 1) Transition continuity at 24fps across 3 boundaries via onFrameInfo
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+    const compiled = await compileAndPolishBlueprint({
+      blueprint: SAMPLE_YOUTUBE_BLUEPRINT,
+      aspect: '9:16',
+      resolution: '480p',
+      targetSeconds: 56,
+    });
+    const doc = compiled.sceneDoc;
+    const starts = getSceneStartTimes(doc);
+    const w = 180;
+    const h = 320;
+    const canvas =
+      typeof OffscreenCanvas !== 'undefined'
+        ? new OffscreenCanvas(w, h)
+        : typeof document !== 'undefined'
+          ? Object.assign(document.createElement('canvas'), { width: w, height: h })
+          : null;
+    const ctx = canvas?.getContext('2d') as
+      | CanvasRenderingContext2D
+      | OffscreenCanvasRenderingContext2D
+      | null
+      | undefined;
+
+    if (!ctx) {
+      failures.push('Canvas context unavailable for transition continuity test');
+    } else {
+      const cache = createRendererCache();
+      const testBoundaries = [1, 3, 6].filter((idx) => idx < doc.scenes.length);
+      for (const bIdx of testBoundaries) {
+        const bTime = starts[bIdx];
+        const bScene = doc.scenes[bIdx];
+        // Render background-only reference for incoming scene (camera-invariant)
+        renderFrame(
+          ctx,
+          {
+            meta: { ...doc.meta, width: w, height: h, totalDuration: bScene.duration },
+            scenes: [
+              {
+                ...bScene,
+                layers: [],
+                camera: undefined,
+                transitionOut: { type: 'none', duration: 0 },
+              },
+            ],
+          },
+          0.5,
+          w,
+          h,
+          { cache: createRendererCache(), lowEndMode: true }
+        );
+        const bgRef = new Uint8ClampedArray(ctx.getImageData(0, 0, w, h).data);
+
+        let prevIncomingLocal = -1;
+        let bestPostTransInk = 0;
+
+        for (let t = Math.max(0, bTime - 0.25); t <= bTime + 1.0 + 1e-6; t += 1 / 24) {
+          let frameInfo: FrameInfoReport | undefined;
+          renderFrame(ctx, doc, t, w, h, {
+            cache,
+            onFrameInfo: (info) => {
+              frameInfo = info;
+            },
+          });
+          if (!frameInfo) {
+            failures.push(`Boundary ${bIdx} t=${t.toFixed(3)}: onFrameInfo did not fire`);
+            break;
+          }
+
+          if (frameInfo.activeIdx === bIdx) {
+            if (frameInfo.localTime + 1e-6 < prevIncomingLocal) {
+              failures.push(
+                `Boundary ${bIdx}: incoming localTime went backward (${prevIncomingLocal.toFixed(3)} -> ${frameInfo.localTime.toFixed(3)})`
+              );
+            }
+            prevIncomingLocal = frameInfo.localTime;
+
+            if (!frameInfo.inTransition) {
+              const ink = measureCanvasForegroundInk(ctx, w, h, bgRef);
+              if (ink <= 0.01) {
+                failures.push(
+                  `Boundary ${bIdx} t=${t.toFixed(3)}: blank post-transition frame (ink=${ink.toFixed(3)})`
+                );
+              }
+              if (ink > bestPostTransInk) {
+                bestPostTransInk = ink;
+              } else if (bestPostTransInk > 0.03 && ink < bestPostTransInk * 0.6) {
+                failures.push(
+                  `Boundary ${bIdx} t=${t.toFixed(3)}: ink collapsed to ${(ink * 100).toFixed(1)}% (<60% of best ${(bestPostTransInk * 100).toFixed(1)}%)`
+                );
+              }
+            }
+          }
+        }
+        if (prevIncomingLocal < 0) {
+          failures.push(`Boundary ${bIdx}: never entered incoming scene`);
+        }
+      }
+    }
+
+    results.push({
+      name: 'Transition Continuity (24fps, 3 boundaries)',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? 'Monotonic incoming localTime and >=60% post-transition ink across 3 boundaries'
+          : failures.join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 2) Length contract on dense mock blueprints across T=15, 30, 60 x all 4 aspects
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+
+    const makeDenseBlueprint = (targetSec: number): BlueprintDocument => {
+      const count = Math.max(4, Math.round(targetSec / 4.2));
+      const shots: BlueprintShot[] = [];
+      for (let i = 0; i < count; i++) {
+        if (i === 0) {
+          shots.push({
+            k: 'hook',
+            say: 'Opening narration here has fifty extra spoken words that must never inflate duration budgets across this entire shot or change timing limits.',
+            tree: {
+              n: 'stack',
+              c: [
+                { n: 'icon', p: { name: 'bolt', role: 'hero', hero: true } },
+                {
+                  n: 'title',
+                  p: {
+                    text: 'Master **deep focus habits** today without losing your daily mental energy or creativity and thrive',
+                    size: 'xl',
+                  },
+                },
+                {
+                  n: 'text',
+                  p: {
+                    text: 'A ridiculously dense subheadline packed with many extra descriptive words that must be trimmed cleanly',
+                  },
+                },
+              ],
+            },
+          });
+        } else if (i === count - 1) {
+          shots.push({
+            k: 'cta',
+            say: 'Closing narration has forty words that should never extend final duration past limit.',
+            tree: {
+              n: 'stack',
+              c: [
+                { n: 'icon', p: { name: 'rocket', role: 'hero', hero: true } },
+                {
+                  n: 'title',
+                  p: {
+                    text: 'Start your focused routine right now for remarkable measurable daily productivity gains',
+                    size: 'lg',
+                  },
+                },
+                { n: 'badge', p: { text: 'BEGIN YOUR JOURNEY TODAY' } },
+              ],
+            },
+          });
+        } else if (i % 3 === 1) {
+          shots.push({
+            k: 'steps',
+            say: 'Follow four verbose steps.',
+            tree: {
+              n: 'stack',
+              c: [
+                { n: 'title', p: { text: 'Complete Four Step Deep Work Execution Blueprint', size: 'md' } },
+                {
+                  n: 'steps',
+                  p: {
+                    items: [
+                      { title: 'Eliminate Phone Notifications Completely', desc: 'Place every noisy mobile device inside another distant room' },
+                      { title: 'Define One Concrete Measurable Deliverable', desc: 'Write down the single outcome required before starting' },
+                      { title: 'Protect Ninety Uninterrupted Minutes Daily', desc: 'Close chat tabs and email clients during peak hours' },
+                      { title: 'Review Daily Outcomes Before Evening Rest', desc: 'Log completed work cleanly to prepare tomorrow morning' },
+                    ],
+                  },
+                },
+              ],
+            },
+          });
+        } else if (i % 3 === 2) {
+          shots.push({
+            k: 'compare',
+            say: 'Compare scattered attention versus structured deep blocks.',
+            tree: {
+              n: 'compare',
+              p: {
+                left: {
+                  title: 'Constant Context Switching',
+                  text: 'Frequent notifications break concentration · Takes twenty minutes to refocus · Exhausts mental clarity rapidly · Produces shallow fragmented output',
+                },
+                right: {
+                  title: 'Protected Focus Blocks',
+                  text: 'Unbroken deep concentration flow · Twice as much real progress · Calm sustainable daily pace · Clear measurable results every evening',
+                },
+              },
+            },
+          });
+        } else {
+          shots.push({
+            k: 'checklist',
+            say: 'Check every essential habit.',
+            tree: {
+              n: 'stack',
+              c: [
+                { n: 'title', p: { text: 'Essential Focus Habits Checklist', size: 'md' } },
+                {
+                  n: 'checklist',
+                  p: {
+                    items: [
+                      'Silence all non-urgent alerts before opening work',
+                      'Use one dedicated timer for deep work blocks',
+                      'Keep drinking water visible on your desk',
+                      'Batch email replies into two scheduled windows',
+                      'Step outside briefly for daylight recovery',
+                    ],
+                  },
+                },
+              ],
+            },
+          });
+        }
+      }
+      return { t: `Dense ${targetSec}s Test`, lang: 'en', look: 'midnight', shots };
+    };
+
+    for (const T of [15, 30, 60] as const) {
+      const bp = makeDenseBlueprint(T);
+      const minExpected = T >= 20 ? 0.92 * T : Math.max(2, T - 1);
+      const maxExpected = T >= 20 ? 1.03 * T : Math.min(T + 1, 1.03 * T);
+
+      for (const aspect of ALL_ASPECTS) {
+        const compiled = await compileAndPolishBlueprint({
+          blueprint: bp,
+          aspect,
+          resolution: '720p',
+          targetSeconds: T,
+        });
+        const actual = compiled.sceneDoc.meta.totalDuration;
+        if (actual > maxExpected + 0.02 || actual < minExpected - 0.02) {
+          failures.push(
+            `T=${T}s ${aspect}: actual=${actual.toFixed(2)}s outside [${minExpected.toFixed(2)}, ${maxExpected.toFixed(2)}]`
+          );
+        }
+        const tooLongScene = compiled.sceneDoc.scenes.find((s) => s.duration > 7.05);
+        if (tooLongScene) {
+          failures.push(`T=${T}s ${aspect}: scene ${tooLongScene.id} duration=${tooLongScene.duration}s (>7.0s)`);
+        }
+      }
+    }
+
+    results.push({
+      name: 'Length Contract (Dense T=15/30/60 x 4 Aspects)',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? 'All 12 aspect x duration builds landed cleanly within [min, 1.03*T] & <=7s/scene'
+          : failures.slice(0, 4).join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 3) enforceWordBudget & clean word-boundary truncation
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+
+    const trimmedSample = truncateWordsCleanly(
+      'Build **deep daily focus habits** and protect your peaceful mind with discipline',
+      5
+    );
+    if (countTextWords(trimmedSample) > 5) {
+      failures.push(`truncateWordsCleanly exceeded maxWords=5: "${trimmedSample}"`);
+    }
+    if ((trimmedSample.match(/\*\*/g) ?? []).length % 2 !== 0) {
+      failures.push(`Unbalanced highlight markers in "${trimmedSample}"`);
+    }
+    if (/\b(?:and|or|with|for|of|in|on|to)\*\*?$/i.test(trimmedSample)) {
+      failures.push(`Ended on dangling conjunction/preposition: "${trimmedSample}"`);
+    }
+
+    const bnTrimmed = truncateWordsCleanly(
+      'প্রতিদিন **মনোযোগ ধরে রাখার সহজ অভ্যাস** এবং কাজের গতি বাড়ান',
+      5
+    );
+    if (/এবং\*\*?$/.test(bnTrimmed)) {
+      failures.push(`Bengali trim ended on dangling conjunction: "${bnTrimmed}"`);
+    }
+
+    const compareShot: BlueprintShot = {
+      k: 'compare',
+      say: 'Compare A vs B.',
+      tree: {
+        n: 'compare',
+        p: {
+          left: { title: 'Old Way', text: 'Slow manual work · High error rate · Missed deadlines · Burnout risk' },
+          right: { title: 'New Way', text: 'Fast automated flow · Accurate checks · Clear pacing · Zero stress' },
+        },
+      },
+    };
+    const cmpEnforced = enforceWordBudget(compareShot, 12);
+    if (countPrimaryWords(cmpEnforced.shot) > 12) {
+      failures.push(`compare enforceWordBudget(12) left ${countPrimaryWords(cmpEnforced.shot)} words`);
+    }
+    const cmpNodeP = cmpEnforced.shot.tree.p as Record<string, unknown>;
+    const leftTxt = String((cmpNodeP.left as Record<string, unknown>)?.text || '');
+    if (leftTxt.split('·').length > 2) {
+      failures.push(`compare left kept >2 points at budget=12: "${leftTxt}"`);
+    }
+
+    const stepsShot: BlueprintShot = {
+      k: 'steps',
+      say: 'Four steps.',
+      tree: {
+        n: 'stack',
+        c: [
+          { n: 'title', p: { text: 'Daily Execution Plan' } },
+          {
+            n: 'steps',
+            p: {
+              items: [
+                { title: 'Plan top goal first', desc: 'Pick only one priority' },
+                { title: 'Block deep time', desc: 'Silence noisy chat apps' },
+                { title: 'Ship draft early', desc: 'Get feedback fast' },
+                { title: 'Review evening log', desc: 'Prepare next morning' },
+              ],
+            },
+          },
+        ],
+      },
+    };
+    const stepsEnforced = enforceWordBudget(stepsShot, 12);
+    const stepsNode = stepsEnforced.shot.tree.c?.[1];
+    const keptItems = Array.isArray(stepsNode?.p?.items) ? stepsNode.p.items : [];
+    if (keptItems.length > 3) {
+      failures.push(`steps kept ${keptItems.length} items (>3 max)`);
+    }
+    if (countPrimaryWords(stepsEnforced.shot) > 12) {
+      failures.push(`steps enforceWordBudget(12) left ${countPrimaryWords(stepsEnforced.shot)} words`);
+    }
+
+    results.push({
+      name: 'Word Budget & Clean Truncation',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? 'Preserves word boundaries, balanced **highlights**, no dangling words, item caps enforced'
+          : failures.join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 4) Dropping rule: never drop hook (first) or CTA (last) & logs every drop
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+    const { width, height } = getDimensionsForAspect('9:16', '720p');
+    const overloadedShots: BlueprintShot[] = [
+      {
+        k: 'hook',
+        say: 'Hook must stay.',
+        tree: {
+          n: 'stack',
+          c: [
+            { n: 'icon', p: { name: 'bolt', role: 'hero', hero: true } },
+            { n: 'title', p: { text: 'UNIQUE HOOK KEEP' } },
+          ],
+        },
+      },
+      ...Array.from({ length: 7 }, (_, i) => ({
+        k: 'statement' as SceneKind,
+        say: `Middle point ${i + 1}`,
+        tree: {
+          n: 'stack',
+          c: [
+            { n: 'icon', p: { name: 'bulb', role: 'hero', hero: true } },
+            { n: 'title', p: { text: `Verbose Middle Beat Number ${i + 1} With Many Words To Fit Tight Cap` } },
+          ],
+        },
+      })),
+      {
+        k: 'cta',
+        say: 'CTA must stay.',
+        tree: {
+          n: 'stack',
+          c: [
+            { n: 'icon', p: { name: 'rocket', role: 'hero', hero: true } },
+            { n: 'title', p: { text: 'UNIQUE CTA KEEP' } },
+          ],
+        },
+      },
+    ];
+
+    const edited = editBlueprintShots({
+      shots: overloadedShots,
+      targetSeconds: 12,
+      look: resolveLook('midnight'),
+      aspect: '9:16',
+      width,
+      height,
+      language: 'en',
+      usedComponents: {},
+    });
+
+    const finalTotal = edited.scenes.reduce((a, s) => a + s.duration, 0);
+    if (finalTotal > 12 * 1.03 + 0.02) {
+      failures.push(`Total ${finalTotal.toFixed(2)}s exceeded 1.03 * 12s (${(12 * 1.03).toFixed(2)}s)`);
+    }
+    if (edited.lengthDropsCount <= 0) {
+      failures.push('Expected middle-shot drops for 9 overloaded shots inside 12s budget');
+    }
+    if (edited.lengthWarnings.filter((w) => w.includes('Dropped middle shot')).length !== edited.lengthDropsCount) {
+      failures.push('Drop count did not match logged warnings');
+    }
+    const firstJson = JSON.stringify(edited.shots[0]?.tree || {});
+    const lastJson = JSON.stringify(edited.shots[edited.shots.length - 1]?.tree || {});
+    if (edited.shots[0]?.k !== 'hook' || !firstJson.includes('UNIQUE HOOK KEEP')) {
+      failures.push('Hook (first shot) was dropped or altered');
+    }
+    if (edited.shots[edited.shots.length - 1]?.k !== 'cta' || !lastJson.includes('UNIQUE CTA KEEP')) {
+      failures.push('CTA (last shot) was dropped or altered');
+    }
+
+    results.push({
+      name: 'Dropping Rule (Preserve Hook & CTA)',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? `Dropped ${edited.lengthDropsCount} middle shots to fit ${finalTotal.toFixed(2)}s <= 12.36s; hook & CTA intact`
+          : failures.join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  return results;
+}
+
 export async function runEngineSelfTest(): Promise<EngineSelfTestReport> {
   const tStart = performance.now();
   const aspects: AspectSelfTestResult[] = [];
@@ -1385,6 +1903,7 @@ export async function runEngineSelfTest(): Promise<EngineSelfTestReport> {
   v2Suites.push(await runSmartFallbackSuite());
   v2Suites.push(...(await runMockTransportAndPercentSuite()));
   v2Suites.push(...(await runBrain2OfflineSuites()));
+  v2Suites.push(...(await runFix3aOfflineSuites()));
 
   return {
     allPassed: aspects.every((a) => a.passed) && v2Suites.every((s) => s.passed),

@@ -320,7 +320,7 @@ export async function buildSmartFallbackDocument(params: {
     .filter(Boolean).length;
 
   const isVeryShortSource = rawSentenceCount < 3;
-  const maxShots = isVeryShortSource ? 5 : Math.min(24, Math.max(4, params.analysis.shotCount));
+  const maxShots = isVeryShortSource ? 5 : Math.min(24, Math.max(3, params.analysis.shotCount));
   const segments = buildGroupedSegmentsForShortOrFullFallback(
     params.analysis.sourceText,
     maxShots,
