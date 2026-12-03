@@ -75,6 +75,10 @@ export interface EngineCallLogItem {
   startMs: number;
   durationMs: number;
   model: string;
+  attempts?: number;
+  waitedMs?: number;
+  modelChain?: string[];
+  usedFallback?: boolean;
   promptTokens: number;
   outputTokens: number;
   thoughtTokens: number;
@@ -95,6 +99,11 @@ export interface ContentGuardCounts {
 
 export interface EngineGenerationReport {
   calls: number;
+  attemptsPerCall?: number[];
+  waitedMs?: number;
+  modelChain?: string[];
+  usedFallback?: boolean;
+  factsCoveredPct?: number;
   promptTokens: number;
   outputTokens: number;
   thoughtTokens: number;

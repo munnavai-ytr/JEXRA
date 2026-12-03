@@ -58,6 +58,11 @@ export class GlobalDeadline {
 export class ReportAccumulator {
   startedAt = Date.now();
   calls = 0;
+  attemptsPerCall: number[] = [];
+  waitedMs = 0;
+  modelChain: string[] = [];
+  usedBackupModelFallback = false;
+  factsCoveredPct?: number;
   promptTokens = 0;
   outputTokens = 0;
   thoughtTokens = 0;
@@ -102,9 +107,22 @@ export class ReportAccumulator {
 
   setRequestedModel(model: string) {
     if (model && model.trim() && model !== 'unknown') {
-      this.requestedModel = model.trim();
+      const clean = model.trim();
+      this.requestedModel = clean;
       if (!this.modelUsed) {
-        this.modelUsed = this.requestedModel;
+        this.modelUsed = clean;
+      }
+      if (!this.modelChain.includes(clean)) {
+        this.modelChain.push(clean);
+      }
+    }
+  }
+
+  private mergeModelChain(chain?: string[]) {
+    if (!chain) return;
+    for (const m of chain) {
+      if (m && !this.modelChain.includes(m)) {
+        this.modelChain.push(m);
       }
     }
   }
@@ -119,8 +137,18 @@ export class ReportAccumulator {
     const endAt = Date.now();
     const durationMs = startAbsMs ? Math.max(1, endAt - startAbsMs) : 0;
     const startMs = startAbsMs ? Math.max(0, startAbsMs - this.startedAt) : 0;
+    const attempts = Math.max(1, res.attempts || 1);
+    const waited = Math.max(0, res.waitedMs || 0);
+    const chain = res.modelChain && res.modelChain.length > 0 ? [...res.modelChain] : [res.modelUsed];
 
     this.calls += 1;
+    this.attemptsPerCall.push(attempts);
+    this.waitedMs += waited;
+    this.mergeModelChain(chain);
+    if (res.usedFallback) {
+      this.usedBackupModelFallback = true;
+    }
+
     this.promptTokens += res.usage.prompt;
     this.outputTokens += res.usage.output;
     this.thoughtTokens += res.usage.thoughts;
@@ -138,6 +166,10 @@ export class ReportAccumulator {
       startMs,
       durationMs,
       model: res.modelUsed || this.modelUsed || this.requestedModel || 'gemini-2.5-flash',
+      attempts,
+      waitedMs: waited,
+      modelChain: chain,
+      usedFallback: res.usedFallback,
       promptTokens: res.usage.prompt,
       outputTokens: res.usage.output,
       thoughtTokens: res.usage.thoughts,
@@ -160,6 +192,17 @@ export class ReportAccumulator {
       'gemini-2.5-flash';
 
     this.setRequestedModel(resolvedModel);
+
+    const attempts = Math.max(1, llmErr?.attempts ?? 1);
+    const waited = Math.max(0, llmErr?.waitedMs ?? 0);
+    const chain =
+      llmErr?.modelChain && llmErr.modelChain.length > 0 ? [...llmErr.modelChain] : [resolvedModel];
+    this.attemptsPerCall.push(attempts);
+    this.waitedMs += waited;
+    this.mergeModelChain(chain);
+    if (chain.length > 1) {
+      this.usedBackupModelFallback = true;
+    }
 
     const partialUsage = llmErr?.usage;
     const pTok = partialUsage?.prompt ?? 0;
@@ -196,6 +239,10 @@ export class ReportAccumulator {
       startMs,
       durationMs,
       model: resolvedModel,
+      attempts,
+      waitedMs: waited,
+      modelChain: chain,
+      usedFallback: chain.length > 1,
       promptTokens: pTok,
       outputTokens: oTok,
       thoughtTokens: tTok,
@@ -223,14 +270,22 @@ export class ReportAccumulator {
     if (err instanceof LlmError) {
       this.errorClass = err.errorClass;
       if (err.model) this.setRequestedModel(err.model);
+      this.mergeModelChain(err.modelChain);
+      if (err.waitedMs) this.waitedMs = Math.max(this.waitedMs, err.waitedMs);
     } else if (!this.errorClass) {
       this.errorClass = err instanceof Error ? err.name : 'UnknownError';
     }
   }
 
   toReport(): EngineGenerationReport {
+    const anyFallback = this.fallbackUsed || this.usedBackupModelFallback;
     return {
       calls: this.calls,
+      attemptsPerCall: [...this.attemptsPerCall],
+      waitedMs: this.waitedMs,
+      modelChain: [...this.modelChain],
+      usedFallback: anyFallback,
+      factsCoveredPct: this.factsCoveredPct,
       promptTokens: this.promptTokens,
       outputTokens: this.outputTokens,
       thoughtTokens: this.thoughtTokens,
@@ -356,7 +411,7 @@ export async function executeStreamTextCall(params: {
     onChunk: params.onChunk,
     idleTimeoutMs: params.idleTimeoutMs ?? 25_000,
     timeoutMs: effectiveTimeoutMs,
-    maxAttempts: 2,
+    maxAttempts: 4,
   };
 
   try {

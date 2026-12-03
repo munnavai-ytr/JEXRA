@@ -1,6 +1,8 @@
 import { SceneItem, SceneTransition } from '@/lib/sceneSchema';
 import { AspectRatio } from '@/lib/types';
-import { clamp } from './components/helpers';
+import { extractShotContent } from './components/familyBuilders';
+import { clamp, normalizeIconName } from './components/helpers';
+import { pickIcon } from './iconPicker';
 import { getLabels } from './labels';
 import { CompiledShotResult, compileShotToScene } from './layout';
 import { EngineLook, fontForLanguageAndLook } from './looks';
@@ -22,10 +24,11 @@ import {
   normalizeSceneKind,
   pickLayoutVariant,
 } from './sceneKinds';
-import { ArtElement, BlueprintShot, LayoutFamily, SceneKind } from './types';
+import { ArtElement, BlueprintShot, LayoutFamily, SceneKind, SceneTreeNode } from './types';
 import {
   computeShotWordBudget,
   countPrimaryWords,
+  countTextWords,
   enforceWordBudget,
 } from './wordBudget';
 
@@ -134,36 +137,22 @@ function upgradeTextOnlyShot(
     );
   }
 
-  // Fallback upgrade: inject relevant hero icon so the shot has a visual anchor
+  // Fallback upgrade: inject confident icon if available, otherwise crisp geometric divider anchor
   const labels = getLabels(language);
   const existingTree =
     shot.tree && typeof shot.tree === 'object'
       ? shot.tree
       : { n: 'title', p: { text: shot.say || labels.keyPoint, size: 'lg' } };
-  const heroIcon = {
-    n: 'icon',
-    p: {
-      name: /\b(video|youtube|channel|ভিডিও|ইউটিউব)\b/i.test(txt)
-        ? 'play'
-        : /\b(money|cost|price|টাকা|অর্থ)\b/i.test(txt)
-          ? 'coin'
-          : /\b(time|fast|speed|সময়|দ্রুত)\b/i.test(txt)
-            ? 'clock'
-            : /\b(warn|mistake|error|ভুল|সতর্ক)\b/i.test(txt)
-              ? 'warning'
-              : language === 'bn'
-                ? 'bulb'
-                : 'sparkles',
-      role: 'hero',
-      hero: true,
-    },
-  };
+  const picked = pickIcon(txt, { lang: language, kind: shot.k });
+  const visualNode: SceneTreeNode = picked.name
+    ? { n: 'icon', p: { name: picked.name, role: 'hero', hero: true } }
+    : { n: 'shape', p: { shape: 'roundRect', w: 0.16, h: 0.012, role: 'accent' } };
   return {
     ...shot,
     tree:
       existingTree.n === 'stack' && Array.isArray(existingTree.c)
-        ? { ...existingTree, c: [heroIcon, ...existingTree.c] }
-        : { n: 'stack', p: { gap: 'sm', align: 'center' }, c: [heroIcon, existingTree] },
+        ? { ...existingTree, c: [visualNode, ...existingTree.c] }
+        : { n: 'stack', p: { gap: 'sm', align: 'center' }, c: [visualNode, existingTree] },
   };
 }
 
@@ -244,6 +233,89 @@ function fitDurationsToMax(
   };
 }
 
+function shotExceedsNumeralListLimits(shot: BlueprintShot, language: string): boolean {
+  const content = extractShotContent(shot, language);
+  if (content.items.length > 3) return true;
+  return content.items.some((it) => {
+    const str = it.desc
+      ? `${it.title} — ${it.desc}`
+      : it.label && it.label !== it.title
+        ? `${it.label}: ${it.title}`
+        : it.title;
+    return countTextWords(str) > 12;
+  });
+}
+
+function updateShotPrimaryIcon(
+  shot: BlueprintShot,
+  nextIcon: string | null
+): BlueprintShot {
+  const updateNode = (node: SceneTreeNode): SceneTreeNode | null => {
+    const n = (node.n || '').toLowerCase();
+    if (n === 'icon') {
+      if (!nextIcon) return null;
+      return { ...node, p: { ...(node.p ?? {}), name: nextIcon } };
+    }
+    if (!Array.isArray(node.c)) return node;
+    const nextChildren = node.c
+      .map((ch) => updateNode(ch))
+      .filter((ch): ch is SceneTreeNode => ch !== null);
+    return { ...node, c: nextChildren };
+  };
+
+  const nextTree = updateNode(shot.tree) ?? {
+    n: 'title',
+    p: { text: shot.say || '', size: 'lg' },
+  };
+  const nextSlots: Record<string, unknown> = { ...(shot.slots ?? {}) };
+  if (nextIcon) {
+    nextSlots.icon = nextIcon;
+  } else {
+    nextSlots.icon = 'none';
+  }
+  return {
+    ...shot,
+    tree: nextTree,
+    slots: nextSlots,
+  };
+}
+
+function enforceNonRepeatingIcons(
+  shots: BlueprintShot[],
+  language: string
+): BlueprintShot[] {
+  const recentIcons: string[] = [];
+  return shots.map((shot) => {
+    const content = extractShotContent(shot, language);
+    const currentIcon = content.icon ? normalizeIconName(content.icon) : '';
+    const hintText = `${content.headline} ${content.sub} ${shot.say}`;
+    const trailingWindow = recentIcons.slice(-4).filter(Boolean);
+
+    if (currentIcon && !trailingWindow.includes(currentIcon)) {
+      recentIcons.push(currentIcon);
+      return shot;
+    }
+
+    // Current icon either missing/low-confidence or repeated inside last 4 shots
+    const picked = pickIcon(hintText, {
+      lang: language,
+      kind: shot.k,
+      recentIcons: trailingWindow,
+    });
+    if (picked.name && !trailingWindow.includes(picked.name)) {
+      recentIcons.push(picked.name);
+      return updateShotPrimaryIcon(shot, picked.name);
+    }
+
+    // Omit repeated/unmatched icon cleanly so familyBuilders respects slots.icon='none'
+    recentIcons.push('');
+    if (currentIcon || shot.slots?.icon !== 'none') {
+      return updateShotPrimaryIcon(shot, null);
+    }
+    return shot;
+  });
+}
+
 function assignLayoutDiversity(
   shots: BlueprintShot[],
   language: string
@@ -263,6 +335,9 @@ function assignLayoutDiversity(
     // Guarantee >= 1 card-free shot in every sliding window of 3
     if (prevFamily === 'card' && prev2Family === 'card') {
       disallow.add('card');
+    }
+    if (shotExceedsNumeralListLimits(shot, language)) {
+      disallow.add('numeral-list');
     }
 
     // Prefer families not yet seen in the trailing 7 shots so 8-shot windows hit >= 3 distinct families
@@ -285,6 +360,20 @@ function assignLayoutDiversity(
       preferFamilies,
       tree: shot.tree,
     });
+
+    if (picked.family === 'numeral-list' && shotExceedsNumeralListLimits(shot, language)) {
+      const replacementFamily: LayoutFamily =
+        prevFamily !== 'versus' && shot.k === 'compare'
+          ? 'versus'
+          : prevFamily !== 'poster'
+            ? 'poster'
+            : 'color-split';
+      picked = {
+        ...picked,
+        family: replacementFamily,
+        variantIndex: i % 3,
+      };
+    }
 
     // If the kind only offers disallowed families (e.g. consecutive chart/ui-demo -> 'card'),
     // adapt to a similar visual kind that yields an allowed card-free family.
@@ -451,8 +540,9 @@ export function editBlueprintShots(params: {
     }
   }
 
-  // 1b) Enforce layout family diversity (0 consecutive same-family, >=3 per 8, >=1 card-free per 3)
+  // 1b) Enforce layout family diversity first, then enforce non-repeating icons within 4-shot window
   workingShots = assignLayoutDiversity(workingShots, params.language);
+  workingShots = enforceNonRepeatingIcons(workingShots, params.language);
 
   // 2) Step 0: Enforce per-shot word budgets before first compile
   let wordBudgetTrims = 0;
@@ -463,6 +553,21 @@ export function editBlueprintShots(params: {
     const res = enforceWordBudget(shot, budgets[idx]);
     if (res.trimmed) wordBudgetTrims += 1;
     return res.shot;
+  });
+
+  // Re-check numeral-list limits after word-budget trimming (switch to versus/poster if >3 items or >12w/item)
+  workingShots = workingShots.map((shot, idx) => {
+    if (shot.layoutFamily === 'numeral-list' && shotExceedsNumeralListLimits(shot, params.language)) {
+      const prevFam = idx > 0 ? workingShots[idx - 1].layoutFamily : undefined;
+      const nextFam: LayoutFamily =
+        prevFam !== 'versus' && shot.k === 'compare'
+          ? 'versus'
+          : prevFam !== 'poster'
+            ? 'poster'
+            : 'color-split';
+      return { ...shot, layoutFamily: nextFam, layoutVariant: idx % 3 };
+    }
+    return shot;
   });
 
   const compileProbe = (shotsToCompile: BlueprintShot[]) =>
@@ -492,6 +597,7 @@ export function editBlueprintShots(params: {
       return { ...rebudgeted.shot, layoutFamily: undefined, layoutVariant: undefined };
     });
     workingShots = assignLayoutDiversity(workingShots, params.language);
+    workingShots = enforceNonRepeatingIcons(workingShots, params.language);
     probeCompiled = compileProbe(workingShots);
   }
 
@@ -611,8 +717,9 @@ export function editBlueprintShots(params: {
     durations[maxIdx] = Number((durations[maxIdx] - cut).toFixed(2));
   }
 
-  // Re-verify layout family diversity if middle shots were dropped
+  // Re-verify layout family diversity & icon non-repetition if middle shots were dropped
   if (lengthDropsCount > 0) {
+    workingShots = enforceNonRepeatingIcons(workingShots, params.language);
     workingShots = assignLayoutDiversity(workingShots, params.language);
     workingShots = workingShots.map((shot, idx) =>
       enforceWordBudget(

@@ -45,6 +45,8 @@ export interface LlmResult {
   modelUsed: string;
   usedFallback: boolean;
   attempts: number;
+  waitedMs?: number;
+  modelChain?: string[];
   finishReason: string;
   usage: LlmUsage;
   raw: unknown;
@@ -53,6 +55,7 @@ export interface LlmResult {
 export type LlmErrorClass =
   | 'LlmAuthError'
   | 'LlmRateLimitError'
+  | 'LlmOverloadedError'
   | 'LlmTimeoutError'
   | 'LlmBadResponseError'
   | 'LlmNetworkError';
@@ -64,6 +67,11 @@ export interface LlmErrorOptions {
   usage?: LlmUsage;
   isTimeout?: boolean;
   retryAfterSec?: number;
+  isDailyQuota?: boolean;
+  quotaMetric?: string;
+  attempts?: number;
+  waitedMs?: number;
+  modelChain?: string[];
   cause?: unknown;
 }
 
@@ -75,6 +83,11 @@ export class LlmError extends Error {
   readonly usage?: LlmUsage;
   readonly isTimeout: boolean;
   readonly retryAfterSec?: number;
+  readonly isDailyQuota?: boolean;
+  readonly quotaMetric?: string;
+  readonly attempts?: number;
+  readonly waitedMs?: number;
+  readonly modelChain?: string[];
 
   constructor(
     errorClass: LlmErrorClass,
@@ -90,6 +103,11 @@ export class LlmError extends Error {
     this.usage = opts.usage;
     this.isTimeout = Boolean(opts.isTimeout);
     this.retryAfterSec = opts.retryAfterSec;
+    this.isDailyQuota = opts.isDailyQuota;
+    this.quotaMetric = opts.quotaMetric;
+    this.attempts = opts.attempts;
+    this.waitedMs = opts.waitedMs;
+    this.modelChain = opts.modelChain ? [...opts.modelChain] : undefined;
     if (opts.cause !== undefined) {
       (this as Error & { cause?: unknown }).cause = opts.cause;
     }
@@ -105,6 +123,12 @@ export class LlmAuthError extends LlmError {
 export class LlmRateLimitError extends LlmError {
   constructor(message: string, opts: Omit<LlmErrorOptions, 'retryable'> = {}) {
     super('LlmRateLimitError', message, { ...opts, retryable: true });
+  }
+}
+
+export class LlmOverloadedError extends LlmError {
+  constructor(message: string, opts: Omit<LlmErrorOptions, 'retryable'> = {}) {
+    super('LlmOverloadedError', message, { ...opts, retryable: true });
   }
 }
 

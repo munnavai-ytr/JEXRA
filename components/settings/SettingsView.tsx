@@ -55,6 +55,7 @@ import type { EngineSelfTestReport } from '@/lib/engine/selfTest';
 import type { VisualMetricsReport } from '@/lib/engine/benchmark';
 import {
   BENCHMARK_BASELINE_STORAGE_KEY,
+  BENCHMARK_PAUSE_MS,
   BENCHMARK_TOPICS,
   formatBenchmarkResultsText,
   LiveBenchmarkRow,
@@ -532,6 +533,28 @@ export function SettingsView() {
     try {
       for (let i = 0; i < BENCHMARK_TOPICS.length; i++) {
         if (controller.signal.aborted) break;
+        if (i > 0) {
+          setBenchmarkProgress({
+            current: i + 1,
+            total: BENCHMARK_TOPICS.length,
+            label: `Pausing ${Math.round(BENCHMARK_PAUSE_MS / 1000)}s before ${BENCHMARK_TOPICS[i].label}...`,
+          });
+          await new Promise<void>((resolve, reject) => {
+            if (controller.signal.aborted) {
+              reject(new DOMException('Aborted', 'AbortError'));
+              return;
+            }
+            const t = setTimeout(resolve, BENCHMARK_PAUSE_MS);
+            controller.signal.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(t);
+                reject(new DOMException('Aborted', 'AbortError'));
+              },
+              { once: true }
+            );
+          });
+        }
         const topic = BENCHMARK_TOPICS[i];
         setBenchmarkProgress({
           current: i + 1,
@@ -1562,12 +1585,25 @@ export function SettingsView() {
                     Finish: {lastGenerationReport.finishReason}
                   </p>
                   <p>
-                    Calls: {lastGenerationReport.calls} · Tokens: prompt=
+                    Calls: {lastGenerationReport.calls} · Attempts/call:{' '}
+                    {lastGenerationReport.attemptsPerCall?.join(', ') || '1'} · Waited:{' '}
+                    {((lastGenerationReport.waitedMs ?? 0) / 1000).toFixed(1)}s · usedFallback:{' '}
+                    {lastGenerationReport.usedFallback ? 'yes' : 'no'} · Tokens: prompt=
                     {lastGenerationReport.promptTokens}, output=
                     {lastGenerationReport.outputTokens}, thoughts=
                     {lastGenerationReport.thoughtTokens}, total=
                     {lastGenerationReport.totalTokens}
                   </p>
+                  {((lastGenerationReport.modelChain && lastGenerationReport.modelChain.length > 0) ||
+                    lastGenerationReport.factsCoveredPct !== undefined) && (
+                    <p>
+                      Model chain:{' '}
+                      {lastGenerationReport.modelChain?.join(' -> ') || lastGenerationReport.modelUsed}
+                      {lastGenerationReport.factsCoveredPct !== undefined
+                        ? ` · Facts covered: ${lastGenerationReport.factsCoveredPct}%`
+                        : ''}
+                    </p>
+                  )}
                   {(lastGenerationReport.totalDurationMs !== undefined ||
                     lastGenerationReport.textOnlyBeforePercent !== undefined) && (
                     <p>
@@ -1990,7 +2026,10 @@ export function SettingsView() {
                   <div className="rounded-xl bg-zinc-50 dark:bg-[#1a1b23] border border-zinc-200 dark:border-white/[0.08] p-3 text-[11px] font-mono text-zinc-700 dark:text-zinc-200 space-y-2">
                     <p>
                       Summary ({benchmarkSummary.qualityMode}): {benchmarkSummary.passedCount}/
-                      {benchmarkSummary.completedCount} pass · avg={benchmarkSummary.avgTimeSec}s ·
+                      {benchmarkSummary.completedCount} pass · overloaded=
+                      {benchmarkSummary.overloadedErrors ?? 0} · rateLimit=
+                      {benchmarkSummary.rateLimitErrors ?? 0} · otherErr=
+                      {benchmarkSummary.otherErrors ?? 0} · avg={benchmarkSummary.avgTimeSec}s ·
                       tokens={benchmarkSummary.totalTokens} · avgInk={benchmarkSummary.avgInkPct}% ·
                       textOnly={benchmarkSummary.avgTextOnlyPct}% · maxStatic=
                       {benchmarkSummary.maxStaticRunSec}s · guardIssues=
@@ -2016,10 +2055,15 @@ export function SettingsView() {
                       <thead>
                         <tr className="border-b border-zinc-200 dark:border-white/[0.08] text-zinc-500">
                           <th className="py-1 pr-2">Topic</th>
+                          <th className="py-1 pr-2">OK</th>
                           <th className="py-1 pr-2">Time</th>
+                          <th className="py-1 pr-2">Model</th>
                           <th className="py-1 pr-2">Calls</th>
+                          <th className="py-1 pr-2">Att</th>
                           <th className="py-1 pr-2">Tok</th>
                           <th className="py-1 pr-2">Finish</th>
+                          <th className="py-1 pr-2">Fb</th>
+                          <th className="py-1 pr-2">ErrCls</th>
                           <th className="py-1 pr-2">Shots</th>
                           <th className="py-1 pr-2">Kinds</th>
                           <th className="py-1 pr-2">LenErr%</th>
@@ -2036,10 +2080,15 @@ export function SettingsView() {
                         {benchmarkRows.map((r) => (
                           <tr key={r.id}>
                             <td className="py-1 pr-2 whitespace-nowrap">{r.label}</td>
+                            <td className="py-1 pr-2">{r.ok ? 'PASS' : 'FAIL'}</td>
                             <td className="py-1 pr-2">{r.timeSec}s</td>
+                            <td className="py-1 pr-2 whitespace-nowrap">{r.modelUsed}</td>
                             <td className="py-1 pr-2">{r.calls}</td>
+                            <td className="py-1 pr-2">{r.attempts}</td>
                             <td className="py-1 pr-2">{r.tokens}</td>
                             <td className="py-1 pr-2">{r.finishReason}</td>
+                            <td className="py-1 pr-2">{r.usedFallback ? 'yes' : 'no'}</td>
+                            <td className="py-1 pr-2 whitespace-nowrap">{r.errorClass || '—'}</td>
                             <td className="py-1 pr-2">{r.shots}</td>
                             <td className="py-1 pr-2">{r.kinds}</td>
                             <td className="py-1 pr-2">

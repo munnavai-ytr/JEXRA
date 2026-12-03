@@ -251,6 +251,7 @@ function buildReviewAnalysis(sceneDoc: SceneDocument): InputAnalysis {
     sourceText,
     wordCount: sourceText.split(/\s+/).filter(Boolean).length,
     isScript: sceneDoc.scenes.length > 6,
+    narrationSeconds: sceneDoc.meta.totalDuration || 30,
     targetSeconds: sceneDoc.meta.totalDuration || 30,
     shotCount: sceneDoc.scenes.length,
     wordsPerSecond: getWpsForLanguage(lang),

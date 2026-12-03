@@ -48,17 +48,23 @@ export function boxCenter(box: Box): { cx: number; cy: number } {
   return { cx: box.x + box.w / 2, cy: box.y + box.h / 2 };
 }
 
+function trimEllipsisSuffix(s: string): string {
+  return s.replace(/(?:\.\.\.|…)+$/g, '').trim();
+}
+
 export function shortenTextForLevel(raw: string, level: number): string {
-  const clean = raw.trim();
+  const clean = trimEllipsisSuffix(raw).replace(/\s+/g, ' ').trim();
   if (level <= 0 || !clean) return clean;
   const maxChars = level === 1 ? 72 : 44;
   const maxWords = level === 1 ? 10 : 6;
-  const words = clean.split(/\s+/);
-  let out = words.length > maxWords ? `${words.slice(0, maxWords).join(' ')}...` : clean;
+  const words = clean.split(/\s+/).filter(Boolean);
+  let out = words.length > maxWords ? words.slice(0, maxWords).join(' ') : clean;
   if (out.length > maxChars) {
-    out = `${out.slice(0, maxChars - 3).trim()}...`;
+    const sliced = out.slice(0, maxChars).trim();
+    const lastSpace = sliced.lastIndexOf(' ');
+    out = (lastSpace > 12 ? sliced.slice(0, lastSpace) : sliced).trim();
   }
-  return out;
+  return trimEllipsisSuffix(out);
 }
 
 export function parseHighlightRuns(
@@ -107,14 +113,16 @@ export function parseHighlightRuns(
 const VALID_RENDERER_ICONS = new Set([
   'ear', 'mic', 'play', 'star', 'check', 'cross', 'bulb', 'clock',
   'book', 'heart', 'lock', 'moon', 'chart', 'user', 'phone', 'globe',
-  'arrow', 'target', 'trophy', 'fire', 'sparkles', 'warning', 'question', 'coin',
+  'arrow', 'target', 'trophy', 'fire', 'sparkles', 'warning', 'question', 'coin', 'camera',
 ]);
 
 export function normalizeIconName(name?: unknown): string {
-  const raw = String(name || 'sparkles').trim().toLowerCase();
+  const raw = String(name || '').trim().toLowerCase();
+  if (!raw || raw === 'none' || raw === 'null' || raw === 'undefined') return '';
   if (VALID_RENDERER_ICONS.has(raw)) return raw;
+  if (raw.includes('cam') || raw.includes('photo') || raw.includes('lens')) return 'camera';
   if (raw.includes('light') || raw.includes('idea')) return 'bulb';
-  if (raw.includes('spark') || raw.includes('magic') || raw.includes('ai')) return 'sparkles';
+  if (raw.includes('spark') || raw.includes('magic')) return 'sparkles';
   if (raw.includes('flame') || raw.includes('hot')) return 'fire';
   if (raw.includes('arrow') || raw.includes('next') || raw.includes('right')) return 'arrow';
   if (raw.includes('rocket') || raw.includes('launch') || raw.includes('award')) return 'trophy';
@@ -129,7 +137,7 @@ export function normalizeIconName(name?: unknown): string {
   if (raw.includes('ok') || raw.includes('done') || raw.includes('tick')) return 'check';
   if (raw.includes('alert') || raw.includes('warn')) return 'warning';
   if (raw.includes('search') || raw.includes('help') || raw.includes('why')) return 'question';
-  return 'sparkles';
+  return '';
 }
 
 export function estimateWords(value: unknown): number {

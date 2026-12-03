@@ -84,36 +84,47 @@ function extractShortHeadline(sentence: string): string {
   return words.slice(0, 8).join(' ');
 }
 
+function cleanFallbackSlice(text: string, maxChars: number): string {
+  const clean = text.replace(/(?:\.\.\.|…)+/g, '').replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxChars) return clean;
+  const sliced = clean.slice(0, maxChars).trim();
+  const lastSpace = sliced.lastIndexOf(' ');
+  return (lastSpace > 10 ? sliced.slice(0, lastSpace) : sliced).trim();
+}
+
 function detectBeatKindAndSlots(
   segment: string,
   idx: number,
   total: number,
   _look: EngineLook,
   lang: string,
-  preferredKind?: string
+  preferredKind?: string,
+  recentIcons?: string[]
 ): { k: SceneKind; slots: FlatShotSlots } {
   const L = getLabels(lang);
-  const trimmed = segment.trim();
-  const icon = pickIcon(trimmed, lang);
+  const trimmed = segment.replace(/(?:\.\.\.|…)+/g, '').trim();
+  const picked = pickIcon(trimmed, { lang, recentIcons });
+  const icon = picked.name || undefined;
 
   if (idx === 0) {
     return {
       k: 'hook',
       slots: {
         h: extractShortHeadline(trimmed),
-        sub: trimmed.length > 52 ? trimmed.slice(0, 110) : '',
-        icon,
+        sub: trimmed.length > 52 ? cleanFallbackSlice(trimmed, 110) : '',
+        ...(icon ? { icon } : {}),
       },
     };
   }
 
   if (idx === total - 1 && total >= 3) {
+    const ctaPick = pickIcon(trimmed, { lang, kind: 'cta', recentIcons });
     return {
       k: 'cta',
       slots: {
         h: extractShortHeadline(trimmed),
         sub: L.startToday,
-        icon: pickIcon(trimmed, lang, 'cta'),
+        ...(ctaPick.name ? { icon: ctaPick.name } : {}),
       },
     };
   }
@@ -200,8 +211,8 @@ function detectBeatKindAndSlots(
       k: 'split',
       slots: {
         h: extractShortHeadline(trimmed),
-        items: [trimmed.slice(0, 96)],
-        icon,
+        items: [cleanFallbackSlice(trimmed, 96)],
+        ...(icon ? { icon } : {}),
       },
     };
   }
@@ -210,8 +221,8 @@ function detectBeatKindAndSlots(
     k: 'statement',
     slots: {
       h: extractShortHeadline(trimmed),
-      sub: trimmed !== extractShortHeadline(trimmed) ? trimmed.slice(0, 110) : '',
-      icon,
+      sub: trimmed !== extractShortHeadline(trimmed) ? cleanFallbackSlice(trimmed, 110) : '',
+      ...(icon ? { icon } : {}),
     },
   };
 }
@@ -227,6 +238,7 @@ export function buildSmartFallbackShotsForBeats(params: {
   const L = getLabels(params.lang);
   const look = resolveLook(params.lookId);
   const total = params.beats.length;
+  const recentIcons: string[] = [];
   return params.beats.map((beat, idx) => {
     const text = (beat.idea || '').trim() || `${L.keyPoint} ${idx + 1}`;
     const detected = detectBeatKindAndSlots(
@@ -235,9 +247,10 @@ export function buildSmartFallbackShotsForBeats(params: {
       total,
       look,
       params.lang,
-      beat.k
+      beat.k,
+      recentIcons
     );
-    const tree = slotsToTree(detected.k, detected.slots, look, params.lang, text);
+    const tree = slotsToTree(detected.k, detected.slots, look, params.lang, text, recentIcons);
     return {
       k: detected.k,
       say: text,
@@ -327,9 +340,25 @@ export async function buildSmartFallbackDocument(params: {
     params.analysis.language
   );
 
+  const recentIcons: string[] = [];
   const rawShots: BlueprintShot[] = segments.map((seg, idx) => {
-    const detected = detectBeatKindAndSlots(seg, idx, segments.length, look, params.analysis.language);
-    const tree = slotsToTree(detected.k, detected.slots, look, params.analysis.language, seg);
+    const detected = detectBeatKindAndSlots(
+      seg,
+      idx,
+      segments.length,
+      look,
+      params.analysis.language,
+      undefined,
+      recentIcons
+    );
+    const tree = slotsToTree(
+      detected.k,
+      detected.slots,
+      look,
+      params.analysis.language,
+      seg,
+      recentIcons
+    );
     return {
       k: detected.k,
       say: seg,

@@ -1,6 +1,7 @@
 import { analyzeEngineInput } from '@/lib/engine/analysis';
 import { guardAndRepairBlueprint } from '@/lib/engine/contentGuard';
 import { editBlueprintShots } from '@/lib/engine/editor';
+import { verifyAndRepairFactCoverage } from '@/lib/engine/factCoverage';
 import { buildSmartFallbackDocument } from '@/lib/engine/fallback';
 import { getLabels } from '@/lib/engine/labels';
 import { compileShotToScene } from '@/lib/engine/layout';
@@ -133,6 +134,10 @@ export async function compileAndPolishBlueprint(params: {
       palette: [look.bg[0], look.accent, look.accent2, look.text],
       fontFamily: fontForLanguageAndLook(blueprint.lang || 'en', look),
       look: look.id,
+      ...(blueprint.brief ? { brief: blueprint.brief } : {}),
+      ...(params.report?.factsCoveredPct !== undefined
+        ? { factsCoveredPct: params.report.factsCoveredPct }
+        : {}),
     },
     scenes: edited.scenes,
   };
@@ -262,7 +267,18 @@ export async function runStudioEngine(
       deadline,
       signal: input.signal,
     });
-    const guardedBlueprint = guardRes.blueprint;
+    const coverageRes = await verifyAndRepairFactCoverage({
+      blueprint: guardRes.blueprint,
+      sourceText: analysis.sourceText,
+      language: analysis.language,
+      qualityMode,
+      provider,
+      model: input.model,
+      report,
+      deadline,
+      signal: input.signal,
+    });
+    const guardedBlueprint = coverageRes.blueprint;
 
     const look = resolveLook(guardedBlueprint.look, guardedBlueprint.accent);
     let artMap: Map<string, ArtElement[]> | undefined;

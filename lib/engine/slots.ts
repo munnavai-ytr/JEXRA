@@ -84,27 +84,43 @@ export function ensureTreeHasVisual(
   tree: SceneTreeNode,
   kind: SceneKind,
   textHint: string,
-  lang: string
+  lang: string,
+  recentIcons?: string[]
 ): SceneTreeNode {
   if (hasVisualInTree(tree)) return tree;
-  const iconName = pickIcon(textHint, lang, kind);
-  const iconNode: SceneTreeNode = { n: 'icon', p: { name: iconName, role: 'hero', hero: true } };
+  const picked = pickIcon(textHint, { lang, kind, recentIcons });
+  const visualNode: SceneTreeNode = picked.name
+    ? { n: 'icon', p: { name: picked.name, role: 'hero', hero: true } }
+    : { n: 'shape', p: { shape: 'roundRect', w: 0.16, h: 0.012, role: 'accent' } };
+  if (picked.name && recentIcons) {
+    recentIcons.push(picked.name);
+  }
 
   if (tree.n === 'stack' && Array.isArray(tree.c)) {
     return {
       ...tree,
-      c: [iconNode, ...tree.c],
+      c: [visualNode, ...tree.c],
     };
   }
   return {
     n: 'stack',
     p: { gap: 'sm', align: 'center' },
-    c: [iconNode, tree],
+    c: [visualNode, tree],
   };
 }
 
 function asString(v: unknown, fallback = ''): string {
-  return typeof v === 'string' && v.trim() ? v.trim() : fallback;
+  return typeof v === 'string' && v.trim()
+    ? v.trim().replace(/(?:\.\.\.|…)+$/g, '').trim()
+    : fallback;
+}
+
+function cleanWordTrim(text: string, maxChars: number): string {
+  const clean = text.replace(/(?:\.\.\.|…)+/g, '').replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxChars) return clean;
+  const sliced = clean.slice(0, maxChars).trim();
+  const lastSpace = sliced.lastIndexOf(' ');
+  return (lastSpace > 10 ? sliced.slice(0, lastSpace) : sliced).trim();
 }
 
 function normalizeTextItems(raw: unknown): string[] {
@@ -140,13 +156,24 @@ export function slotsToTree(
   slots: FlatShotSlots,
   _look: EngineLook,
   lang: string,
-  say = ''
+  say = '',
+  recentIcons?: string[]
 ): SceneTreeNode {
   const L = getLabels(lang);
-  const headline = asString(slots.h) || asString(say).slice(0, 72) || L.keyIdea;
+  const headline = asString(slots.h) || cleanWordTrim(asString(say), 72) || L.keyIdea;
   const sub = asString(slots.sub);
   const hintText = `${headline} ${sub} ${say}`;
-  const heroIcon = asString(slots.icon) || pickIcon(hintText, lang, kind);
+  const explicitIcon = asString(slots.icon);
+  const pickedIcon = explicitIcon
+    ? { name: explicitIcon, confidence: 1 }
+    : pickIcon(hintText, { lang, kind, recentIcons });
+  const heroIcon = pickedIcon.name;
+  if (heroIcon && recentIcons) {
+    recentIcons.push(heroIcon);
+  }
+  const heroIconNodes: SceneTreeNode[] = heroIcon
+    ? [{ n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } }]
+    : [];
 
   switch (kind) {
     case 'hook': {
@@ -154,7 +181,7 @@ export function slotsToTree(
         n: 'stack',
         p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
+          ...heroIconNodes,
           { n: 'title', p: { text: headline, size: 'xl' } },
           ...(sub && sub !== headline ? [{ n: 'text', p: { text: sub } }] : []),
         ],
@@ -166,7 +193,7 @@ export function slotsToTree(
         n: 'stack',
         p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
+          ...heroIconNodes,
           { n: 'badge', p: { text: L.overview } },
           { n: 'title', p: { text: headline, size: 'xl' } },
           ...(sub && sub !== headline ? [{ n: 'text', p: { text: sub } }] : []),
@@ -179,7 +206,7 @@ export function slotsToTree(
         n: 'stack',
         p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
+          ...heroIconNodes,
           { n: 'title', p: { text: headline, size: 'lg' } },
           ...(sub && sub !== headline ? [{ n: 'text', p: { text: sub } }] : []),
         ],
@@ -191,9 +218,9 @@ export function slotsToTree(
         n: 'stack',
         p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
+          ...heroIconNodes,
           { n: 'title', p: { text: headline, size: 'lg' } },
-          { n: 'badge', p: { text: sub && sub !== headline ? sub.slice(0, 32) : L.startNow } },
+          { n: 'badge', p: { text: sub && sub !== headline ? cleanWordTrim(sub, 32) : L.startNow } },
         ],
       };
     }
@@ -257,8 +284,8 @@ export function slotsToTree(
         n: 'stack',
         p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
-          ...(slots.h && slots.h !== label ? [{ n: 'badge', p: { text: slots.h.slice(0, 32) } }] : []),
+          ...heroIconNodes,
+          ...(slots.h && slots.h !== label ? [{ n: 'badge', p: { text: cleanWordTrim(slots.h, 32) } }] : []),
           {
             n: 'number',
             p: {
@@ -390,7 +417,7 @@ export function slotsToTree(
         n: 'stack',
         p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
+          ...heroIconNodes,
           { n: 'quote', p: { text: quoteText, ...(by ? { author: by } : {}) } },
         ],
       };
@@ -411,8 +438,8 @@ export function slotsToTree(
             n: 'card',
             p: { accent: true },
             c: [
-              { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
-              { n: 'badge', p: { text: (items[0] || L.keyPoint).slice(0, 22) } },
+              ...heroIconNodes,
+              { n: 'badge', p: { text: cleanWordTrim(items[0] || headline || L.highlight, 22) } },
             ],
           },
           {
@@ -426,13 +453,16 @@ export function slotsToTree(
 
     case 'gallery': {
       const items = normalizeTextItems(slots.items).slice(0, 4);
-      const cards = (items.length > 0 ? items : [headline, sub || L.visualClarity]).map((label) => ({
-        n: 'card',
-        c: [
-          { n: 'icon', p: { name: pickIcon(label, lang, 'gallery'), role: 'card', inline: true } },
-          { n: 'text', p: { text: label } },
-        ],
-      }));
+      const cards = (items.length > 0 ? items : [headline, sub || L.visualClarity]).map((label) => {
+        const cardIcon = pickIcon(label, { lang, kind: 'gallery', recentIcons }).name;
+        return {
+          n: 'card',
+          c: [
+            ...(cardIcon ? [{ n: 'icon', p: { name: cardIcon, role: 'card', inline: true } }] : []),
+            { n: 'text', p: { text: label } },
+          ],
+        };
+      });
       return {
         n: 'stack',
         p: { gap: 'xs' },
@@ -507,7 +537,7 @@ export function slotsToTree(
         n: 'stack',
         p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: heroIcon, role: 'hero', hero: true } },
+          ...heroIconNodes,
           { n: 'title', p: { text: headline, size: 'lg' } },
           ...(sub && sub !== headline ? [{ n: 'text', p: { text: sub } }] : []),
         ],

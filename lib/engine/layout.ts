@@ -577,7 +577,7 @@ export function layoutAndCompileNode(
     };
   }
   return (
-    compileLeafComponent('icon', { name: 'sparkles', role: 'hero', hero: true }, safeBox, ctx) ?? {
+    compileLeafComponent('shape', { shape: 'roundRect', fill: ctx.look.accent, w: 0.16, h: 0.012 }, safeBox, ctx) ?? {
       layers: [],
       minDuration: 1.5,
       readingWords: 0,

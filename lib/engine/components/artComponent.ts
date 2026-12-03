@@ -1,4 +1,5 @@
 import { SceneLayer } from '@/lib/sceneSchema';
+import { pickIcon } from '../iconPicker';
 import { px, REFERENCE_S, sizeFor, TOKENS } from '../tokens';
 import { ArtElement, Box, ComponentCompileContext, ComponentOutput } from '../types';
 import { aspectY, boxCenter, clamp, nextId, normalizeIconName, trackComponent } from './helpers';
@@ -120,7 +121,8 @@ export function compileArtComponent(
   }
 
   // Graceful fallback to bold built-in icon + accent halo >= 50% S
-  const iconName = normalizeIconName(brief || p.icon || 'sparkles');
+  const pickedFallback = pickIcon(brief || String(p.icon || '')).name || 'bulb';
+  const iconName = normalizeIconName(pickedFallback) || 'bulb';
   const ringW = clamp(Math.min(box.w, box.h) * 0.85, (TOKENS.hero.artMinW * ctx.S) / ctx.width, box.w);
   return {
     layers: [

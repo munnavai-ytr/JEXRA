@@ -17,6 +17,8 @@ export interface BenchmarkTopicSpec {
   aspect: AspectRatio;
 }
 
+export const BENCHMARK_PAUSE_MS = 6000;
+
 export interface LiveBenchmarkRow {
   id: string;
   label: string;
@@ -24,9 +26,13 @@ export interface LiveBenchmarkRow {
   category: BenchmarkTopicSpec['category'];
   ok: boolean;
   timeSec: number;
+  modelUsed: string;
   calls: number;
+  attempts: number;
   tokens: number;
   finishReason: string;
+  usedFallback: boolean;
+  errorClass?: string;
   shots: number;
   kinds: number;
   lengthErrorPct: number;
@@ -46,6 +52,9 @@ export interface LiveBenchmarkRunSummary {
   model: string;
   completedCount: number;
   passedCount: number;
+  overloadedErrors: number;
+  rateLimitErrors: number;
+  otherErrors: number;
   avgTimeSec: number;
   totalTokens: number;
   avgInkPct: number;
@@ -178,6 +187,19 @@ export function summarizeBenchmarkRows(
   model: string
 ): LiveBenchmarkRunSummary {
   const okRows = rows.filter((r) => r.ok);
+  const failedRows = rows.filter((r) => !r.ok);
+  let overloadedErrors = 0;
+  let rateLimitErrors = 0;
+  let otherErrors = 0;
+  for (const r of failedRows) {
+    if (r.errorClass === 'LlmOverloadedError') {
+      overloadedErrors += 1;
+    } else if (r.errorClass === 'LlmRateLimitError') {
+      rateLimitErrors += 1;
+    } else {
+      otherErrors += 1;
+    }
+  }
   const avg = (nums: number[]) =>
     nums.length === 0 ? 0 : nums.reduce((a, b) => a + b, 0) / nums.length;
 
@@ -187,6 +209,9 @@ export function summarizeBenchmarkRows(
     model,
     completedCount: rows.length,
     passedCount: okRows.length,
+    overloadedErrors,
+    rateLimitErrors,
+    otherErrors,
     avgTimeSec: Number(avg(rows.map((r) => r.timeSec)).toFixed(1)),
     totalTokens: rows.reduce((a, r) => a + r.tokens, 0),
     avgInkPct: Number(avg(okRows.map((r) => r.avgInkPct)).toFixed(1)),
@@ -277,17 +302,26 @@ export async function runLiveBenchmarkTopic(params: {
     const lengthErrorPct = Number(
       (((actualSec - requestedSec) / Math.max(1, requestedSec)) * 100).toFixed(1)
     );
+    const usedFallback = Boolean(rep?.fallbackUsed || rep?.usedFallback);
+    const attempts =
+      rep?.attemptsPerCall && rep.attemptsPerCall.length > 0
+        ? rep.attemptsPerCall.reduce((a, b) => a + b, 0)
+        : (rep?.calls ?? 0);
 
     return {
       id: topic.id,
       label: topic.label,
       language: topic.language,
       category: topic.category,
-      ok: true,
+      ok: !usedFallback,
       timeSec: elapsedSec,
+      modelUsed: out.modelUsed || rep?.modelUsed || model || '-',
       calls: rep?.calls ?? 0,
+      attempts,
       tokens: rep?.totalTokens ?? 0,
       finishReason: rep?.finishReason ?? 'STOP',
+      usedFallback,
+      errorClass: rep?.errorClass,
       shots: scenes.length,
       kinds,
       lengthErrorPct,
@@ -310,6 +344,10 @@ export async function runLiveBenchmarkTopic(params: {
       ? gc.emptyFixed + gc.placeholderFixed + gc.languageFixed + gc.rewrittenShots + gc.dropped
       : 0;
     const msg = err instanceof Error ? err.message : String(err);
+    const attempts =
+      rep?.attemptsPerCall && rep.attemptsPerCall.length > 0
+        ? rep.attemptsPerCall.reduce((a, b) => a + b, 0)
+        : (rep?.calls ?? 0);
 
     return {
       id: topic.id,
@@ -318,9 +356,13 @@ export async function runLiveBenchmarkTopic(params: {
       category: topic.category,
       ok: false,
       timeSec: elapsedSec,
+      modelUsed: rep?.modelUsed || model || '-',
       calls: rep?.calls ?? 0,
+      attempts,
       tokens: rep?.totalTokens ?? 0,
       finishReason: rep?.finishReason ?? 'ERROR',
+      usedFallback: Boolean(rep?.fallbackUsed || rep?.usedFallback),
+      errorClass: rep?.errorClass || (err instanceof Error ? err.name : 'Error'),
       shots: 0,
       kinds: 0,
       lengthErrorPct: 0,
@@ -337,16 +379,21 @@ export async function runLiveBenchmarkTopic(params: {
 }
 
 export function formatBenchmarkResultsText(summary: LiveBenchmarkRunSummary): string {
-  const header = `JEXRA Benchmark (${summary.qualityMode.toUpperCase()}, model=${summary.model}, ${summary.passedCount}/${summary.completedCount} passed, ${summary.totalTokens} tokens, avg ${summary.avgTimeSec}s)`;
+  const header = `JEXRA Benchmark (${summary.qualityMode.toUpperCase()}, model=${summary.model}, ${summary.passedCount}/${summary.completedCount} passed, overloaded=${summary.overloadedErrors}, rateLimit=${summary.rateLimitErrors}, other=${summary.otherErrors}, ${summary.totalTokens} tokens, avg ${summary.avgTimeSec}s)`;
   const cols =
-    'Topic | Time | Calls | Tokens | Finish | Shots | Kinds | LenErr% | TextOnly% | Ink% | Head/Body% | MaxStatic | Guard | Fixes | Error';
+    'Topic | OK | Time | Model | Calls | Att | Tokens | Finish | Fb | ErrCls | Shots | Kinds | LenErr% | TextOnly% | Ink% | Head/Body% | MaxStatic | Guard | Fixes | Error';
   const rows = summary.rows.map((r) =>
     [
       `${r.label} (${r.language})`,
+      r.ok ? 'PASS' : 'FAIL',
       `${r.timeSec}s`,
+      r.modelUsed,
       r.calls,
+      r.attempts,
       r.tokens,
       r.finishReason,
+      r.usedFallback ? 'yes' : 'no',
+      r.errorClass || '-',
       r.shots,
       r.kinds,
       `${r.lengthErrorPct > 0 ? '+' : ''}${r.lengthErrorPct}%`,

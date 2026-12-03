@@ -124,6 +124,7 @@ export interface CallGeminiOptions {
   responseSchema?: Record<string, unknown>;
   parts?: GeminiContentPart[];
   suppressToast?: boolean;
+  suppressSwitchToast?: boolean;
   signal?: AbortSignal;
   // Runtime overrides (optional; otherwise pulled from persisted store/settings)
   apiKey?: string;
@@ -133,6 +134,10 @@ export interface CallGeminiOptions {
   retryCount?: 1 | 2 | 3;
   fallbackOrder?: string[];
   onToast?: (toast: Omit<ToastItem, 'id'>) => void;
+  // Deterministic test hooks
+  _fetch?: typeof fetch;
+  _now?: () => number;
+  _sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 export interface CallGeminiResult {
@@ -140,9 +145,339 @@ export interface CallGeminiResult {
   modelUsed: string;
   usedFallback: boolean;
   attempts: number;
+  waitedMs?: number;
+  modelChain?: string[];
   finishReason: string;
   usage: GeminiUsageStats;
   raw: unknown;
+}
+
+export interface ModelHealthEntry {
+  consecutiveOverloads: number;
+  unhealthyUntilMs: number;
+  reason?: 'overloaded' | 'rate_limit_minute' | 'rate_limit_daily';
+  lastUpdatedAtMs: number;
+}
+
+const MODEL_HEALTH_STORAGE_KEY = 'jexra_model_health_v1';
+const OVERLOAD_BACKOFF_MS = [1500, 3000, 6000] as const;
+const MAX_OVERLOAD_ATTEMPTS_PER_MODEL = 4;
+const OVERLOAD_COOLDOWN_MS = 10 * 60 * 1000;
+
+const modelHealthMap = new Map<string, ModelHealthEntry>();
+let modelHealthHydrated = false;
+
+function hydrateModelHealth(): void {
+  if (modelHealthHydrated) return;
+  modelHealthHydrated = true;
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const raw = window.localStorage.getItem(MODEL_HEALTH_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, ModelHealthEntry>;
+    if (!parsed || typeof parsed !== 'object') return;
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && typeof v === 'object' && typeof v.unhealthyUntilMs === 'number') {
+        modelHealthMap.set(normalizeModelId(k), v);
+      }
+    }
+  } catch {
+    // Ignore storage failures
+  }
+}
+
+function persistModelHealth(): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const obj: Record<string, ModelHealthEntry> = {};
+    for (const [k, v] of modelHealthMap.entries()) {
+      obj[k] = v;
+    }
+    window.localStorage.setItem(MODEL_HEALTH_STORAGE_KEY, JSON.stringify(obj));
+  } catch {
+    // Ignore storage failures
+  }
+}
+
+export function resetModelHealth(): void {
+  modelHealthMap.clear();
+  modelHealthHydrated = true;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(MODEL_HEALTH_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage failures
+  }
+}
+
+export function getModelHealthState(
+  modelId: string,
+  now = Date.now()
+): { healthy: boolean; entry?: ModelHealthEntry } {
+  hydrateModelHealth();
+  const id = normalizeModelId(modelId);
+  const entry = modelHealthMap.get(id);
+  if (!entry) return { healthy: true };
+  if (entry.unhealthyUntilMs > now) {
+    return { healthy: false, entry };
+  }
+  if (entry.unhealthyUntilMs > 0) {
+    // Cooldown expired cleanly
+    modelHealthMap.delete(id);
+    persistModelHealth();
+  }
+  return { healthy: true };
+}
+
+export function isModelHealthy(modelId: string, now = Date.now()): boolean {
+  return getModelHealthState(modelId, now).healthy;
+}
+
+export function markModelSuccess(modelId: string): void {
+  hydrateModelHealth();
+  const id = normalizeModelId(modelId);
+  if (!id) return;
+  if (modelHealthMap.has(id)) {
+    modelHealthMap.delete(id);
+    persistModelHealth();
+  }
+}
+
+function nextUtcMidnightMs(nowMs: number): number {
+  const d = new Date(nowMs);
+  d.setUTCHours(24, 0, 0, 0);
+  return d.getTime();
+}
+
+export function markModelFailure(
+  modelId: string,
+  info: {
+    isOverloaded?: boolean;
+    isRateLimit?: boolean;
+    isDailyQuota?: boolean;
+    retryAfterSec?: number;
+  },
+  now = Date.now()
+): void {
+  hydrateModelHealth();
+  const id = normalizeModelId(modelId);
+  if (!id) return;
+  const prev = modelHealthMap.get(id) ?? {
+    consecutiveOverloads: 0,
+    unhealthyUntilMs: 0,
+    lastUpdatedAtMs: now,
+  };
+
+  if (info.isRateLimit) {
+    const until = info.isDailyQuota
+      ? nextUtcMidnightMs(now)
+      : now + Math.max(1, info.retryAfterSec ?? 20) * 1000;
+    modelHealthMap.set(id, {
+      consecutiveOverloads: prev.consecutiveOverloads,
+      unhealthyUntilMs: Math.max(prev.unhealthyUntilMs, until),
+      reason: info.isDailyQuota ? 'rate_limit_daily' : 'rate_limit_minute',
+      lastUpdatedAtMs: now,
+    });
+    persistModelHealth();
+    return;
+  }
+
+  if (info.isOverloaded) {
+    const nextCount = prev.consecutiveOverloads + 1;
+    const until = nextCount >= 2 ? now + OVERLOAD_COOLDOWN_MS : prev.unhealthyUntilMs;
+    modelHealthMap.set(id, {
+      consecutiveOverloads: nextCount,
+      unhealthyUntilMs: until,
+      reason: nextCount >= 2 ? 'overloaded' : prev.reason,
+      lastUpdatedAtMs: now,
+    });
+    persistModelHealth();
+  }
+}
+
+export function isLiteModelId(modelId: string): boolean {
+  return /lite|flash-lite|8b/i.test(modelId);
+}
+
+export function selectHealthyModelQueue(params: {
+  primaryModel: string;
+  eligibleModels: GeminiModel[];
+  fallbackOrder?: string[];
+  backupEnabled: boolean;
+  now?: number;
+}): { queue: string[]; skippedUnhealthy: string[] } {
+  const now = params.now ?? Date.now();
+  const primary = normalizeModelId(params.primaryModel);
+  const eligibleIds = new Set(params.eligibleModels.map((m) => m.id));
+
+  if (!params.backupEnabled) {
+    return { queue: [primary], skippedUnhealthy: [] };
+  }
+
+  const orderedBackups: string[] = [];
+  for (const fb of params.fallbackOrder ?? []) {
+    const normalized = normalizeModelId(fb);
+    if (!normalized || normalized === primary || orderedBackups.includes(normalized)) continue;
+    if (eligibleIds.size === 0 || eligibleIds.has(normalized)) {
+      orderedBackups.push(normalized);
+    }
+  }
+  for (const m of params.eligibleModels) {
+    if (m.id !== primary && !orderedBackups.includes(m.id)) {
+      orderedBackups.push(m.id);
+    }
+  }
+
+  // Prioritize healthy lite/small models first among backups while preserving relative order
+  const liteBackups = orderedBackups.filter((id) => isLiteModelId(id));
+  const heavyBackups = orderedBackups.filter((id) => !isLiteModelId(id));
+  const prioritizedBackups = [...liteBackups, ...heavyBackups];
+
+  const allCandidates = [primary, ...prioritizedBackups];
+  const healthyCandidates: string[] = [];
+  const skippedUnhealthy: string[] = [];
+
+  for (const id of allCandidates) {
+    if (isModelHealthy(id, now)) {
+      healthyCandidates.push(id);
+    } else {
+      skippedUnhealthy.push(id);
+    }
+  }
+
+  if (healthyCandidates.length > 0) {
+    return { queue: healthyCandidates, skippedUnhealthy };
+  }
+
+  // Every model is currently marked unhealthy: pick soonest-recovering starting with primary fallback
+  const sortedByRecovery = [...allCandidates].sort((a, b) => {
+    const ua = getModelHealthState(a, now).entry?.unhealthyUntilMs ?? 0;
+    const ub = getModelHealthState(b, now).entry?.unhealthyUntilMs ?? 0;
+    return ua - ub;
+  });
+  return { queue: [sortedByRecovery[0] || primary], skippedUnhealthy };
+}
+
+export interface ParsedGoogleErrorInfo {
+  message: string;
+  retryAfterSec?: number;
+  isDailyQuota: boolean;
+  quotaMetric?: string;
+  isOverloaded: boolean;
+  isRateLimit: boolean;
+}
+
+export function isOverloadStatusOrMessage(status?: number, msg = ''): boolean {
+  if (status === 500 || status === 502 || status === 503) return true;
+  return /high demand|experiencing high demand|overloaded|service unavailable|currently unavailable|server capacity|temporarily unavailable|model is busy|\b50[023]\b/i.test(
+    msg
+  );
+}
+
+export function isRateLimitStatusOrMessage(status?: number, msg = ''): boolean {
+  if (status === 429) return true;
+  return /\b429\b|resource_exhausted|quota|rate limit|too many requests/i.test(msg);
+}
+
+export function isGenuineNetworkError(err: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  if (err instanceof GeminiApiError && err.isNetworkError) return true;
+  if (err instanceof TypeError) return true;
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /failed to fetch|networkerror|network request failed|err_internet_disconnected|econnrefused|enotfound|etimedout|econnreset|socket hang up/i.test(
+    msg
+  );
+}
+
+export function parseGoogleErrorDetails(
+  errBody: unknown,
+  fallbackMessage: string,
+  status?: number,
+  retryAfterHeader?: string | null
+): ParsedGoogleErrorInfo {
+  let message = fallbackMessage;
+  let retryAfterSec: number | undefined;
+  let isDailyQuota = false;
+  let quotaMetric: string | undefined;
+
+  const bodyObj = errBody as
+    | {
+        error?: {
+          message?: string;
+          status?: string;
+          details?: Array<{
+            '@type'?: string;
+            retryDelay?: string;
+            violations?: Array<{
+              quotaId?: string;
+              quotaMetric?: string;
+              description?: string;
+            }>;
+          }>;
+        };
+      }
+    | undefined;
+
+  if (bodyObj?.error?.message) {
+    message = bodyObj.error.message;
+  }
+
+  for (const detail of bodyObj?.error?.details ?? []) {
+    const typeName = (detail['@type'] || '').toLowerCase();
+    if (typeName.includes('retryinfo') && detail.retryDelay) {
+      const m = detail.retryDelay.match(/(\d+(?:\.\d+)?)\s*s/i);
+      if (m) {
+        const val = Math.ceil(Number(m[1]));
+        if (Number.isFinite(val) && val > 0) {
+          retryAfterSec = val;
+        }
+      }
+    }
+    if (typeName.includes('quotafailure') && Array.isArray(detail.violations)) {
+      for (const v of detail.violations) {
+        const metric = v.quotaMetric || v.quotaId || v.description || '';
+        if (!quotaMetric && metric) quotaMetric = metric;
+        if (/perday|requestsperday|rpd|daily/i.test(metric)) {
+          isDailyQuota = true;
+          quotaMetric = metric;
+        }
+      }
+    }
+  }
+
+  if (retryAfterSec === undefined && retryAfterHeader) {
+    const n = Number(retryAfterHeader);
+    if (Number.isFinite(n) && n > 0) {
+      retryAfterSec = Math.ceil(n);
+    }
+  }
+
+  if (retryAfterSec === undefined) {
+    const m = message.match(/retry(?:\s+after|\s+in)?\s+(\d+(?:\.\d+)?)\s*s/i);
+    if (m) {
+      const val = Math.ceil(Number(m[1]));
+      if (Number.isFinite(val) && val > 0) {
+        retryAfterSec = val;
+      }
+    }
+  }
+
+  if (!isDailyQuota && /per day|daily limit|requests per day|perday/i.test(message)) {
+    isDailyQuota = true;
+  }
+
+  const isRateLimit = isRateLimitStatusOrMessage(status, message);
+  const isOverloaded = !isRateLimit && isOverloadStatusOrMessage(status, message);
+
+  return {
+    message,
+    retryAfterSec,
+    isDailyQuota,
+    quotaMetric,
+    isOverloaded,
+    isRateLimit,
+  };
 }
 
 function buildThinkingConfig(
@@ -206,9 +541,9 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
  * Implements:
  * - Encrypted IndexedDB key retrieval
  * - Free / Paid key-type model filtering
- * - Exponential backoff retries (1-3 retries on 429/503/network)
- * - Ordered backup model fallback chain
- * - User toast notification indicating which model fulfilled the request
+ * - Per-model health tracking & smart lite-first failover queue
+ * - Up to 4 overload retries ([1.5s, 3s, 6s]) and Retry-After 429 handling
+ * - User toast notification indicating model switch or completion
  */
 export async function callGemini(
   prompt: string,
@@ -216,75 +551,109 @@ export async function callGemini(
 ): Promise<CallGeminiResult> {
   const apiKey = (options.apiKey ?? (await loadEncryptedApiKey()))?.trim();
   if (!apiKey) {
-    throw new Error('No Gemini API key configured. Add your key in Settings.');
+    throw new GeminiApiError('No Gemini API key configured. Add your key in Settings.', {
+      isTransient: false,
+    });
   }
 
-  // Lazy-import store state to avoid circular import issues
-  const { useAppStore } = await import('@/store/useAppStore');
-  const state = useAppStore.getState();
+  const fetchImpl = options._fetch ?? fetch;
+  const nowFn = options._now ?? Date.now;
+  const sleepFn = options._sleep ?? sleep;
 
-  const keyType = options.keyType ?? state.settings.keyType;
-  const allModels = options.availableModels ?? state.models;
+  let storeState:
+    | {
+        settings: {
+          keyType: KeyType;
+          selectedModel: string;
+          backupEnabled: boolean;
+          retryCount: 1 | 2 | 3;
+          fallbackOrder: string[];
+        };
+        models: GeminiModel[];
+        addToast: (t: Omit<ToastItem, 'id'>) => void;
+      }
+    | undefined;
+
+  try {
+    const { useAppStore } = await import('@/store/useAppStore');
+    storeState = useAppStore.getState();
+  } catch {
+    // Store optional in isolated Node tests
+  }
+
+  const keyType = options.keyType ?? storeState?.settings.keyType ?? 'free';
+  const allModels = options.availableModels ?? storeState?.models ?? [];
   const eligibleModels = filterModelsByKeyType(allModels, keyType);
   const eligibleIds = new Set(eligibleModels.map((m) => m.id));
 
-  const backupEnabled = options.backupEnabled ?? state.settings.backupEnabled;
-  const maxRetries = Math.min(3, Math.max(1, options.retryCount ?? state.settings.retryCount ?? 2));
-  const notify = options.onToast ?? state.addToast;
+  const backupEnabled = options.backupEnabled ?? storeState?.settings.backupEnabled ?? true;
+  const notify = options.onToast ?? storeState?.addToast ?? (() => {});
 
   const primaryCandidate = normalizeModelId(
-    options.model || state.settings.selectedModel || eligibleModels[0]?.id || ''
+    options.model || storeState?.settings.selectedModel || eligibleModels[0]?.id || ''
   );
 
   if (!primaryCandidate) {
-    throw new Error('No compatible Gemini model available. Refresh your model list in Settings.');
+    throw new GeminiApiError(
+      'No compatible Gemini model available. Refresh your model list in Settings.',
+      { isTransient: false }
+    );
   }
 
-  // Enforce Free/Paid filter when model list is loaded
   const primaryModel =
     eligibleIds.size === 0 || eligibleIds.has(primaryCandidate)
       ? primaryCandidate
       : eligibleModels[0]?.id;
 
   if (!primaryModel) {
-    throw new Error(
+    throw new GeminiApiError(
       keyType === 'free'
         ? 'No free-tier-friendly models found. Switch Key Type to Paid or refresh models in Settings.'
-        : 'No models available. Refresh your model list in Settings.'
+        : 'No models available. Refresh your model list in Settings.',
+      { isTransient: false }
     );
   }
 
-  const candidateQueue: string[] = [primaryModel];
-
-  if (backupEnabled) {
-    const rawFallbacks = options.fallbackOrder ?? state.settings.fallbackOrder;
-    for (const fb of rawFallbacks) {
-      const normalized = normalizeModelId(fb);
-      if (!normalized || candidateQueue.includes(normalized)) continue;
-      if (eligibleIds.size === 0 || eligibleIds.has(normalized)) {
-        candidateQueue.push(normalized);
-      }
-    }
-    // Append any remaining eligible models not yet queued
-    for (const m of eligibleModels) {
-      if (!candidateQueue.includes(m.id)) {
-        candidateQueue.push(m.id);
-      }
-    }
-  }
+  const { queue: candidateQueue } = selectHealthyModelQueue({
+    primaryModel,
+    eligibleModels,
+    fallbackOrder: options.fallbackOrder ?? storeState?.settings.fallbackOrder,
+    backupEnabled,
+    now: nowFn(),
+  });
 
   let totalAttempts = 0;
-  let lastError: Error = new Error('Gemini request failed.');
+  let totalWaitedMs = 0;
+  const triedModels: string[] = [];
+  let lastError: GeminiApiError = new GeminiApiError('Gemini request failed.', {
+    isTransient: false,
+    model: primaryModel,
+  });
 
   for (let modelIdx = 0; modelIdx < candidateQueue.length; modelIdx++) {
     const currentModel = candidateQueue[modelIdx];
-    const isFallbackModel = modelIdx > 0;
-    const attemptsForThisModel = isFallbackModel ? 1 : 1 + maxRetries;
+    const isFallbackModel = modelIdx > 0 || currentModel !== primaryModel;
+    if (!triedModels.includes(currentModel)) {
+      triedModels.push(currentModel);
+    }
+
+    if (modelIdx > 0 && backupEnabled && !options.suppressSwitchToast) {
+      const prevModel = candidateQueue[modelIdx - 1];
+      notify({
+        type: 'warning',
+        title: `${prevModel} is busy, using ${currentModel}`,
+        message: 'Switching backup model automatically.',
+      });
+    }
 
     let allowThinkingConfig =
       options.thinking !== undefined || options.thinkingBudget !== undefined;
+    let overloadAttempt = 0;
+    let retried429Once = false;
+    let genericAttempts = 0;
+    const maxGenericAttempts = Math.min(3, Math.max(1, options.retryCount ?? storeState?.settings.retryCount ?? 2));
 
-    for (let attempt = 0; attempt < attemptsForThisModel; attempt++) {
+    while (true) {
       totalAttempts += 1;
       let timedOut = false;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -298,12 +667,7 @@ export async function callGemini(
             ? [...options.parts, ...(prompt ? [{ text: prompt }] : [])]
             : [{ text: prompt }];
         const body: Record<string, unknown> = {
-          contents: [
-            {
-              role: 'user',
-              parts: userParts,
-            },
-          ],
+          contents: [{ role: 'user', parts: userParts }],
           generationConfig: {
             ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
             ...(options.maxOutputTokens !== undefined
@@ -316,9 +680,7 @@ export async function callGemini(
         };
 
         if (options.systemInstruction) {
-          body.systemInstruction = {
-            parts: [{ text: options.systemInstruction }],
-          };
+          body.systemInstruction = { parts: [{ text: options.systemInstruction }] };
         }
 
         const timeoutController = new AbortController();
@@ -326,12 +688,11 @@ export async function callGemini(
           timedOut = true;
           timeoutController.abort();
         }, 90_000);
-        const timeoutSignal = timeoutController.signal;
         const combinedSignal = AbortSignal.any(
-          [timeoutSignal, options.signal].filter((s): s is AbortSignal => Boolean(s))
+          [timeoutController.signal, options.signal].filter((s): s is AbortSignal => Boolean(s))
         );
 
-        const res = await fetch(endpoint, {
+        const res = await fetchImpl(endpoint, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -342,33 +703,85 @@ export async function callGemini(
         });
 
         if (!res.ok) {
-          let errMsg = `Model ${currentModel} failed (${res.status})`;
+          let rawErrBody: unknown = undefined;
           try {
-            const errBody = (await res.json()) as { error?: { message?: string } };
-            if (errBody?.error?.message) errMsg = errBody.error.message;
+            rawErrBody = await res.json();
           } catch {
-            // Keep default
+            // Ignore non-JSON error payload
           }
           clearTimeout(timeoutId);
           timeoutId = undefined;
-          lastError = new Error(errMsg);
+
+          const parsedErr = parseGoogleErrorDetails(
+            rawErrBody,
+            `Model ${currentModel} failed (${res.status})`,
+            res.status,
+            res.headers?.get?.('retry-after')
+          );
 
           if (
             res.status === 400 &&
             allowThinkingConfig &&
-            errMsg.toLowerCase().includes('thinking')
+            parsedErr.message.toLowerCase().includes('thinking')
           ) {
             allowThinkingConfig = false;
-            attempt -= 1;
             continue;
           }
 
-          if (isRetryableStatus(res.status) && attempt < attemptsForThisModel - 1) {
-            const backoffMs = 600 * Math.pow(2, attempt) + Math.floor(Math.random() * 200);
-            await sleep(backoffMs, options.signal);
+          lastError = new GeminiApiError(parsedErr.message, {
+            status: res.status,
+            isTransient: isRetryableStatus(res.status) || parsedErr.isOverloaded || parsedErr.isRateLimit,
+            isOverloaded: parsedErr.isOverloaded,
+            isRateLimit: parsedErr.isRateLimit,
+            isDailyQuota: parsedErr.isDailyQuota,
+            quotaMetric: parsedErr.quotaMetric,
+            retryAfterSec: parsedErr.retryAfterSec,
+            model: currentModel,
+            attempts: totalAttempts,
+            waitedMs: totalWaitedMs,
+            modelChain: [...triedModels],
+          });
+
+          if (res.status === 401 || res.status === 403) {
+            throw lastError;
+          }
+
+          if (parsedErr.isOverloaded) {
+            markModelFailure(currentModel, { isOverloaded: true }, nowFn());
+            overloadAttempt += 1;
+            if (overloadAttempt < MAX_OVERLOAD_ATTEMPTS_PER_MODEL) {
+              const delayMs = OVERLOAD_BACKOFF_MS[overloadAttempt - 1] ?? 6000;
+              await sleepFn(delayMs, options.signal);
+              totalWaitedMs += delayMs;
+              continue;
+            }
+            break;
+          }
+
+          if (parsedErr.isRateLimit) {
+            const waitSec = parsedErr.retryAfterSec ?? 20;
+            if (!parsedErr.isDailyQuota && !retried429Once && parsedErr.retryAfterSec !== undefined && waitSec <= 20) {
+              retried429Once = true;
+              const delayMs = waitSec * 1000;
+              await sleepFn(delayMs, options.signal);
+              totalWaitedMs += delayMs;
+              continue;
+            }
+            markModelFailure(
+              currentModel,
+              { isRateLimit: true, isDailyQuota: parsedErr.isDailyQuota, retryAfterSec: waitSec },
+              nowFn()
+            );
+            break;
+          }
+
+          genericAttempts += 1;
+          if (isRetryableStatus(res.status) && genericAttempts < maxGenericAttempts) {
+            const delayMs = 600 * Math.pow(2, genericAttempts - 1);
+            await sleepFn(delayMs, options.signal);
+            totalWaitedMs += delayMs;
             continue;
           }
-          // Exhausted retries for this model or non-retryable error
           break;
         }
 
@@ -404,23 +817,34 @@ export async function callGemini(
         };
 
         if (!text && finishReason !== 'MAX_TOKENS') {
-          lastError = new Error(
-            `Model ${currentModel} returned an empty response (finishReason=${finishReason}).`
+          lastError = new GeminiApiError(
+            `Model ${currentModel} returned an empty response (finishReason=${finishReason}).`,
+            {
+              isTransient: true,
+              model: currentModel,
+              attempts: totalAttempts,
+              waitedMs: totalWaitedMs,
+              modelChain: [...triedModels],
+            }
           );
-          if (attempt < attemptsForThisModel - 1) {
-            const backoffMs = 600 * Math.pow(2, attempt) + Math.floor(Math.random() * 200);
-            await sleep(backoffMs, options.signal);
+          genericAttempts += 1;
+          if (genericAttempts < maxGenericAttempts) {
+            const delayMs = 600 * Math.pow(2, genericAttempts - 1);
+            await sleepFn(delayMs, options.signal);
+            totalWaitedMs += delayMs;
             continue;
           }
           break;
         }
+
+        markModelSuccess(currentModel);
 
         if (!options.suppressToast) {
           notify({
             type: isFallbackModel ? 'warning' : 'success',
             title: isFallbackModel ? `Switched to backup model` : `Model used: ${currentModel}`,
             message: isFallbackModel
-              ? `Primary model failed; completed with ${currentModel}.`
+              ? `Primary model was unavailable; completed with ${currentModel}.`
               : undefined,
           });
         }
@@ -430,6 +854,8 @@ export async function callGemini(
           modelUsed: currentModel,
           usedFallback: isFallbackModel,
           attempts: totalAttempts,
+          waitedMs: totalWaitedMs,
+          modelChain: [...triedModels],
           finishReason,
           usage,
           raw: json,
@@ -440,19 +866,50 @@ export async function callGemini(
           timeoutId = undefined;
         }
         if (timedOut) {
-          throw new Error(
-            'Request timed out after 90 seconds. Try a faster model like gemini-2.0-flash.'
+          throw new GeminiApiError(
+            'Request timed out after 90 seconds. Try a faster model like gemini-2.5-flash.',
+            {
+              status: 504,
+              isTransient: true,
+              isCallTimeout: true,
+              model: currentModel,
+              attempts: totalAttempts,
+              waitedMs: totalWaitedMs,
+              modelChain: [...triedModels],
+            }
           );
         }
         if (err instanceof DOMException && err.name === 'AbortError') {
           throw err;
         }
-        lastError = err instanceof Error ? err : new Error('Network error calling Gemini API.');
-        if (attempt < attemptsForThisModel - 1) {
-          const backoffMs = 600 * Math.pow(2, attempt) + Math.floor(Math.random() * 200);
-          await sleep(backoffMs, options.signal);
+        if (err instanceof GeminiApiError && (err.status === 401 || err.status === 403)) {
+          throw err;
+        }
+
+        const netErr = isGenuineNetworkError(err);
+        lastError =
+          err instanceof GeminiApiError
+            ? err
+            : new GeminiApiError(
+                err instanceof Error ? err.message : 'Network error calling Gemini API.',
+                {
+                  isTransient: true,
+                  isNetworkError: netErr,
+                  model: currentModel,
+                  attempts: totalAttempts,
+                  waitedMs: totalWaitedMs,
+                  modelChain: [...triedModels],
+                }
+              );
+
+        genericAttempts += 1;
+        if (genericAttempts < maxGenericAttempts) {
+          const delayMs = 600 * Math.pow(2, genericAttempts - 1);
+          await sleepFn(delayMs, options.signal);
+          totalWaitedMs += delayMs;
           continue;
         }
+        break;
       }
     }
 
@@ -461,6 +918,9 @@ export async function callGemini(
     }
   }
 
+  lastError.attempts = totalAttempts;
+  lastError.waitedMs = totalWaitedMs;
+  lastError.modelChain = [...triedModels];
   throw lastError;
 }
 
@@ -476,8 +936,17 @@ export class GeminiApiError extends Error {
   isTransient: boolean;
   isIdleTimeout: boolean;
   isCallTimeout: boolean;
+  isOverloaded: boolean;
+  isRateLimit: boolean;
+  isDailyQuota: boolean;
+  isNetworkError: boolean;
+  quotaMetric?: string;
+  retryAfterSec?: number;
   model?: string;
   usage?: GeminiUsageStats;
+  attempts?: number;
+  waitedMs?: number;
+  modelChain?: string[];
 
   constructor(
     message: string,
@@ -486,8 +955,17 @@ export class GeminiApiError extends Error {
       isTransient?: boolean;
       isIdleTimeout?: boolean;
       isCallTimeout?: boolean;
+      isOverloaded?: boolean;
+      isRateLimit?: boolean;
+      isDailyQuota?: boolean;
+      isNetworkError?: boolean;
+      quotaMetric?: string;
+      retryAfterSec?: number;
       model?: string;
       usage?: GeminiUsageStats;
+      attempts?: number;
+      waitedMs?: number;
+      modelChain?: string[];
     }
   ) {
     super(message);
@@ -496,8 +974,17 @@ export class GeminiApiError extends Error {
     this.isTransient = Boolean(opts?.isTransient);
     this.isIdleTimeout = Boolean(opts?.isIdleTimeout);
     this.isCallTimeout = Boolean(opts?.isCallTimeout);
+    this.isOverloaded = Boolean(opts?.isOverloaded);
+    this.isRateLimit = Boolean(opts?.isRateLimit);
+    this.isDailyQuota = Boolean(opts?.isDailyQuota);
+    this.isNetworkError = Boolean(opts?.isNetworkError);
+    this.quotaMetric = opts?.quotaMetric;
+    this.retryAfterSec = opts?.retryAfterSec;
     this.model = opts?.model;
     this.usage = opts?.usage;
+    this.attempts = opts?.attempts;
+    this.waitedMs = opts?.waitedMs;
+    this.modelChain = opts?.modelChain ? [...opts.modelChain] : undefined;
   }
 }
 
@@ -518,8 +1005,8 @@ interface GeminiStreamChunkPayload {
  * Streaming BYOK Gemini call via :streamGenerateContent?alt=sse.
  * - 25s idle timeout between chunks (configurable)
  * - 70s overall per-call cap (configurable)
- * - At most 2 attempts per logical call: 2nd only on transient error (429/503/network/idle timeout),
- *   switching to next backup model if enabled; exponential backoff only on 429/503.
+ * - Up to 4 overload retries ([1500, 3000, 6000]ms) per model, 1 Retry-After wait on 429,
+ *   health-aware lite-first failover queue when backup models are enabled.
  */
 export async function callGeminiStream(
   prompt: string,
@@ -532,19 +1019,41 @@ export async function callGeminiStream(
     });
   }
 
-  const { useAppStore } = await import('@/store/useAppStore');
-  const state = useAppStore.getState();
+  const fetchImpl = options._fetch ?? fetch;
+  const nowFn = options._now ?? Date.now;
+  const sleepFn = options._sleep ?? sleep;
 
-  const keyType = options.keyType ?? state.settings.keyType;
-  const allModels = options.availableModels ?? state.models;
+  let storeState:
+    | {
+        settings: {
+          keyType: KeyType;
+          selectedModel: string;
+          backupEnabled: boolean;
+          retryCount: 1 | 2 | 3;
+          fallbackOrder: string[];
+        };
+        models: GeminiModel[];
+        addToast: (t: Omit<ToastItem, 'id'>) => void;
+      }
+    | undefined;
+
+  try {
+    const { useAppStore } = await import('@/store/useAppStore');
+    storeState = useAppStore.getState();
+  } catch {
+    // Store optional in isolated Node tests
+  }
+
+  const keyType = options.keyType ?? storeState?.settings.keyType ?? 'free';
+  const allModels = options.availableModels ?? storeState?.models ?? [];
   const eligibleModels = filterModelsByKeyType(allModels, keyType);
   const eligibleIds = new Set(eligibleModels.map((m) => m.id));
 
-  const backupEnabled = options.backupEnabled ?? state.settings.backupEnabled;
-  const notify = options.onToast ?? state.addToast;
+  const backupEnabled = options.backupEnabled ?? storeState?.settings.backupEnabled ?? true;
+  const notify = options.onToast ?? storeState?.addToast ?? (() => {});
 
   const primaryCandidate = normalizeModelId(
-    options.model || state.settings.selectedModel || eligibleModels[0]?.id || ''
+    options.model || storeState?.settings.selectedModel || eligibleModels[0]?.id || ''
   );
 
   if (!primaryCandidate) {
@@ -568,334 +1077,474 @@ export async function callGeminiStream(
     );
   }
 
-  const candidateQueue: string[] = [primaryModel];
-  if (backupEnabled) {
-    const rawFallbacks = options.fallbackOrder ?? state.settings.fallbackOrder;
-    for (const fb of rawFallbacks) {
-      const normalized = normalizeModelId(fb);
-      if (!normalized || candidateQueue.includes(normalized)) continue;
-      if (eligibleIds.size === 0 || eligibleIds.has(normalized)) {
-        candidateQueue.push(normalized);
-      }
-    }
-    for (const m of eligibleModels) {
-      if (!candidateQueue.includes(m.id)) {
-        candidateQueue.push(m.id);
-      }
-    }
-  }
+  const { queue: candidateQueue } = selectHealthyModelQueue({
+    primaryModel,
+    eligibleModels,
+    fallbackOrder: options.fallbackOrder ?? storeState?.settings.fallbackOrder,
+    backupEnabled,
+    now: nowFn(),
+  });
 
-  const maxAttempts = Math.min(2, Math.max(1, options.maxAttempts ?? 2));
+  const maxOverloadAttempts = Math.min(
+    MAX_OVERLOAD_ATTEMPTS_PER_MODEL,
+    Math.max(1, options.maxAttempts ?? MAX_OVERLOAD_ATTEMPTS_PER_MODEL)
+  );
   const idleTimeoutMs = Math.max(500, options.idleTimeoutMs ?? 25_000);
   const overallCapMs = Math.max(1000, options.timeoutMs ?? 70_000);
-  const callStartedAt = Date.now();
+  const callStartedAt = nowFn();
 
   let allowThinkingConfig =
     options.thinking !== undefined || options.thinkingBudget !== undefined;
-  let lastError: Error = new GeminiApiError('Gemini stream failed.', { isTransient: false });
+  let totalAttempts = 0;
+  let totalWaitedMs = 0;
+  const triedModels: string[] = [];
+  let lastError: GeminiApiError = new GeminiApiError('Gemini stream failed.', {
+    isTransient: false,
+    model: primaryModel,
+  });
 
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const elapsedTotal = Date.now() - callStartedAt;
-    const remainingCapMs = overallCapMs - elapsedTotal;
-    if (remainingCapMs <= 400) {
-      throw new GeminiApiError(
-        `Request exceeded per-call cap (${Math.round(overallCapMs / 1000)}s).`,
-        { isTransient: false, isCallTimeout: true }
-      );
+  for (let modelIdx = 0; modelIdx < candidateQueue.length; modelIdx++) {
+    const currentModel = candidateQueue[modelIdx];
+    const isFallbackModel = modelIdx > 0 || currentModel !== primaryModel;
+    if (!triedModels.includes(currentModel)) {
+      triedModels.push(currentModel);
     }
 
-    const modelIdx =
-      attempt === 0 ? 0 : backupEnabled && candidateQueue.length > 1 ? 1 : 0;
-    const currentModel = candidateQueue[modelIdx];
-    const isFallbackModel = modelIdx > 0;
+    if (modelIdx > 0 && backupEnabled && !options.suppressSwitchToast) {
+      const prevModel = candidateQueue[modelIdx - 1];
+      notify({
+        type: 'warning',
+        title: `${prevModel} is busy, using ${currentModel}`,
+        message: 'Switching backup model automatically.',
+      });
+    }
 
-    let idleTimedOut = false;
-    let callTimedOut = false;
-    let idleTimer: ReturnType<typeof setTimeout> | undefined;
-    let capTimer: ReturnType<typeof setTimeout> | undefined;
-    const attemptAbort = new AbortController();
-    let streamUsage: GeminiUsageStats = { prompt: 0, output: 0, thoughts: 0, total: 0 };
+    let overloadAttempt = 0;
+    let retried429Once = false;
+    let genericAttempts = 0;
 
-    const resetIdleTimer = () => {
-      if (idleTimer !== undefined) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => {
-        idleTimedOut = true;
-        attemptAbort.abort();
-      }, Math.min(idleTimeoutMs, remainingCapMs));
-    };
-
-    const clearTimers = () => {
-      if (idleTimer !== undefined) {
-        clearTimeout(idleTimer);
-        idleTimer = undefined;
+    while (true) {
+      const elapsedTotal = nowFn() - callStartedAt;
+      const remainingCapMs = overallCapMs - elapsedTotal;
+      if (remainingCapMs <= 400) {
+        const capErr = new GeminiApiError(
+          `Request exceeded per-call cap (${Math.round(overallCapMs / 1000)}s).`,
+          {
+            status: 504,
+            isTransient: false,
+            isCallTimeout: true,
+            model: currentModel,
+            attempts: totalAttempts,
+            waitedMs: totalWaitedMs,
+            modelChain: [...triedModels],
+          }
+        );
+        throw capErr;
       }
-      if (capTimer !== undefined) {
-        clearTimeout(capTimer);
-        capTimer = undefined;
-      }
-    };
 
-    try {
-      const endpoint = `${GEMINI_API_BASE}/models/${encodeURIComponent(currentModel)}:streamGenerateContent?alt=sse`;
-      const thinkingCfg = allowThinkingConfig
-        ? buildThinkingConfig(currentModel, options.thinking, options.thinkingBudget)
-        : undefined;
-      const userParts: GeminiContentPart[] =
-        options.parts && options.parts.length > 0
-          ? [...options.parts, ...(prompt ? [{ text: prompt }] : [])]
-          : [{ text: prompt }];
+      totalAttempts += 1;
+      let idleTimedOut = false;
+      let callTimedOut = false;
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      let capTimer: ReturnType<typeof setTimeout> | undefined;
+      const attemptAbort = new AbortController();
+      let streamUsage: GeminiUsageStats = { prompt: 0, output: 0, thoughts: 0, total: 0 };
 
-      const body: Record<string, unknown> = {
-        contents: [{ role: 'user', parts: userParts }],
-        generationConfig: {
-          ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
-          ...(options.maxOutputTokens !== undefined
-            ? { maxOutputTokens: options.maxOutputTokens }
-            : {}),
-          ...(thinkingCfg ? { thinkingConfig: thinkingCfg } : {}),
-          ...(options.responseMimeType ? { responseMimeType: options.responseMimeType } : {}),
-          ...(options.responseSchema ? { responseSchema: options.responseSchema } : {}),
-        },
+      const resetIdleTimer = () => {
+        if (idleTimer !== undefined) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          idleTimedOut = true;
+          attemptAbort.abort();
+        }, Math.min(idleTimeoutMs, remainingCapMs));
       };
 
-      if (options.systemInstruction) {
-        body.systemInstruction = { parts: [{ text: options.systemInstruction }] };
-      }
-
-      capTimer = setTimeout(() => {
-        callTimedOut = true;
-        attemptAbort.abort();
-      }, remainingCapMs);
-      resetIdleTimer();
-
-      const combinedSignal = AbortSignal.any(
-        [attemptAbort.signal, options.signal].filter((s): s is AbortSignal => Boolean(s))
-      );
-
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify(body),
-        signal: combinedSignal,
-      });
-
-      if (!res.ok) {
-        let errMsg = `Model ${currentModel} failed (${res.status})`;
-        try {
-          const errBody = (await res.json()) as { error?: { message?: string } };
-          if (errBody?.error?.message) errMsg = errBody.error.message;
-        } catch {
-          // Keep status message
+      const clearTimers = () => {
+        if (idleTimer !== undefined) {
+          clearTimeout(idleTimer);
+          idleTimer = undefined;
         }
-        clearTimers();
+        if (capTimer !== undefined) {
+          clearTimeout(capTimer);
+          capTimer = undefined;
+        }
+      };
 
-        const isThinkingErr =
-          res.status === 400 &&
-          allowThinkingConfig &&
-          errMsg.toLowerCase().includes('thinking');
-        if (isThinkingErr) {
-          allowThinkingConfig = false;
+      try {
+        const endpoint = `${GEMINI_API_BASE}/models/${encodeURIComponent(currentModel)}:streamGenerateContent?alt=sse`;
+        const thinkingCfg = allowThinkingConfig
+          ? buildThinkingConfig(currentModel, options.thinking, options.thinkingBudget)
+          : undefined;
+        const userParts: GeminiContentPart[] =
+          options.parts && options.parts.length > 0
+            ? [...options.parts, ...(prompt ? [{ text: prompt }] : [])]
+            : [{ text: prompt }];
+
+        const body: Record<string, unknown> = {
+          contents: [{ role: 'user', parts: userParts }],
+          generationConfig: {
+            ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+            ...(options.maxOutputTokens !== undefined
+              ? { maxOutputTokens: options.maxOutputTokens }
+              : {}),
+            ...(thinkingCfg ? { thinkingConfig: thinkingCfg } : {}),
+            ...(options.responseMimeType ? { responseMimeType: options.responseMimeType } : {}),
+            ...(options.responseSchema ? { responseSchema: options.responseSchema } : {}),
+          },
+        };
+
+        if (options.systemInstruction) {
+          body.systemInstruction = { parts: [{ text: options.systemInstruction }] };
         }
 
-        const isRateOrServer = res.status === 429 || res.status === 503;
-        const transient = isRetryableStatus(res.status) || isThinkingErr;
-        lastError = new GeminiApiError(errMsg, {
-          status: res.status,
-          isTransient: transient,
-          model: currentModel,
+        capTimer = setTimeout(() => {
+          callTimedOut = true;
+          attemptAbort.abort();
+        }, remainingCapMs);
+        resetIdleTimer();
+
+        const combinedSignal = AbortSignal.any(
+          [attemptAbort.signal, options.signal].filter((s): s is AbortSignal => Boolean(s))
+        );
+
+        const res = await fetchImpl(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify(body),
+          signal: combinedSignal,
         });
 
-        if (transient && attempt < maxAttempts - 1) {
-          if (isRateOrServer) {
-            const backoffMs = Math.min(
-              remainingCapMs - 500,
-              900 * Math.pow(2, attempt) + Math.floor(Math.random() * 250)
+        if (!res.ok) {
+          let rawErrBody: unknown = undefined;
+          try {
+            rawErrBody = await res.json();
+          } catch {
+            // Keep status message
+          }
+          clearTimers();
+
+          const parsedErr = parseGoogleErrorDetails(
+            rawErrBody,
+            `Model ${currentModel} failed (${res.status})`,
+            res.status,
+            res.headers?.get?.('retry-after')
+          );
+
+          const isThinkingErr =
+            res.status === 400 &&
+            allowThinkingConfig &&
+            parsedErr.message.toLowerCase().includes('thinking');
+          if (isThinkingErr) {
+            allowThinkingConfig = false;
+            continue;
+          }
+
+          lastError = new GeminiApiError(parsedErr.message, {
+            status: res.status,
+            isTransient:
+              isRetryableStatus(res.status) || parsedErr.isOverloaded || parsedErr.isRateLimit,
+            isOverloaded: parsedErr.isOverloaded,
+            isRateLimit: parsedErr.isRateLimit,
+            isDailyQuota: parsedErr.isDailyQuota,
+            quotaMetric: parsedErr.quotaMetric,
+            retryAfterSec: parsedErr.retryAfterSec,
+            model: currentModel,
+            attempts: totalAttempts,
+            waitedMs: totalWaitedMs,
+            modelChain: [...triedModels],
+          });
+
+          if (res.status === 401 || res.status === 403) {
+            throw lastError;
+          }
+
+          if (parsedErr.isOverloaded) {
+            markModelFailure(currentModel, { isOverloaded: true }, nowFn());
+            overloadAttempt += 1;
+            if (overloadAttempt < maxOverloadAttempts) {
+              const rawDelayMs = OVERLOAD_BACKOFF_MS[overloadAttempt - 1] ?? 6000;
+              const boundedDelay = options._sleep
+                ? rawDelayMs
+                : Math.min(Math.max(0, remainingCapMs - 500), rawDelayMs);
+              if (boundedDelay > 100 || options._sleep) {
+                await sleepFn(boundedDelay, options.signal);
+                totalWaitedMs += boundedDelay;
+              }
+              continue;
+            }
+            break;
+          }
+
+          if (parsedErr.isRateLimit) {
+            const waitSec = parsedErr.retryAfterSec ?? 20;
+            if (
+              !parsedErr.isDailyQuota &&
+              !retried429Once &&
+              parsedErr.retryAfterSec !== undefined &&
+              waitSec <= 20
+            ) {
+              retried429Once = true;
+              const rawDelayMs = waitSec * 1000;
+              const boundedDelay = options._sleep
+                ? rawDelayMs
+                : Math.min(Math.max(0, remainingCapMs - 500), rawDelayMs);
+              if (boundedDelay > 100 || options._sleep) {
+                await sleepFn(boundedDelay, options.signal);
+                totalWaitedMs += boundedDelay;
+              }
+              continue;
+            }
+            markModelFailure(
+              currentModel,
+              { isRateLimit: true, isDailyQuota: parsedErr.isDailyQuota, retryAfterSec: waitSec },
+              nowFn()
             );
-            if (backoffMs > 100) {
-              await sleep(backoffMs, options.signal);
+            break;
+          }
+
+          if (isRetryableStatus(res.status)) {
+            genericAttempts += 1;
+            if (genericAttempts < 2) {
+              const boundedDelay = Math.min(Math.max(0, remainingCapMs - 500), 900);
+              if (boundedDelay > 100) {
+                await sleepFn(boundedDelay, options.signal);
+                totalWaitedMs += boundedDelay;
+              }
+              continue;
             }
           }
-          continue;
+          break;
         }
-        throw lastError;
-      }
 
-      let accumulated = '';
-      let finishReason = 'STOP';
-      let usage: GeminiUsageStats = { prompt: 0, output: 0, thoughts: 0, total: 0 };
-      let lastPayload: unknown = null;
+        let accumulated = '';
+        let finishReason = 'STOP';
+        let usage: GeminiUsageStats = { prompt: 0, output: 0, thoughts: 0, total: 0 };
+        let lastPayload: unknown = null;
 
-      const applyPayload = (payload: GeminiStreamChunkPayload) => {
-        lastPayload = payload;
-        const cand = payload.candidates?.[0];
-        if (cand?.finishReason) {
-          finishReason = cand.finishReason;
-        }
-        const chunkText =
-          cand?.content?.parts
-            ?.filter((part) => !part.thought)
-            .map((part) => part.text ?? '')
-            .join('') ?? '';
-        if (chunkText) {
-          accumulated += chunkText;
-          options.onChunk?.(accumulated);
-        }
-        if (payload.usageMetadata) {
-          usage = {
-            prompt: payload.usageMetadata.promptTokenCount ?? usage.prompt,
-            output: payload.usageMetadata.candidatesTokenCount ?? usage.output,
-            thoughts: payload.usageMetadata.thoughtsTokenCount ?? usage.thoughts,
-            total: payload.usageMetadata.totalTokenCount ?? usage.total,
-          };
-          streamUsage = { ...usage };
-        }
-      };
-
-      if (res.body) {
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder('utf-8');
-        let buffer = '';
-
-        const processLine = (line: string) => {
-          const trimmedLine = line.trim();
-          if (!trimmedLine || !trimmedLine.startsWith('data:')) return;
-          const dataStr = trimmedLine.slice(5).trim();
-          if (!dataStr || dataStr === '[DONE]') return;
-          try {
-            const parsed = JSON.parse(dataStr) as GeminiStreamChunkPayload;
-            applyPayload(parsed);
-          } catch {
-            // Ignore partial or non-JSON keepalive SSE line
+        const applyPayload = (payload: GeminiStreamChunkPayload) => {
+          lastPayload = payload;
+          const cand = payload.candidates?.[0];
+          if (cand?.finishReason) {
+            finishReason = cand.finishReason;
+          }
+          const chunkText =
+            cand?.content?.parts
+              ?.filter((part) => !part.thought)
+              .map((part) => part.text ?? '')
+              .join('') ?? '';
+          if (chunkText) {
+            accumulated += chunkText;
+            options.onChunk?.(accumulated);
+          }
+          if (payload.usageMetadata) {
+            usage = {
+              prompt: payload.usageMetadata.promptTokenCount ?? usage.prompt,
+              output: payload.usageMetadata.candidatesTokenCount ?? usage.output,
+              thoughts: payload.usageMetadata.thoughtsTokenCount ?? usage.thoughts,
+              total: payload.usageMetadata.totalTokenCount ?? usage.total,
+            };
+            streamUsage = { ...usage };
           }
         };
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          resetIdleTimer();
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split(/\r?\n/);
-          buffer = lines.pop() ?? '';
-          for (const line of lines) {
-            processLine(line);
+        if (res.body) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder('utf-8');
+          let buffer = '';
+
+          const processLine = (line: string) => {
+            const trimmedLine = line.trim();
+            if (!trimmedLine || !trimmedLine.startsWith('data:')) return;
+            const dataStr = trimmedLine.slice(5).trim();
+            if (!dataStr || dataStr === '[DONE]') return;
+            try {
+              const parsed = JSON.parse(dataStr) as GeminiStreamChunkPayload;
+              applyPayload(parsed);
+            } catch {
+              // Ignore partial or non-JSON keepalive SSE line
+            }
+          };
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            resetIdleTimer();
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split(/\r?\n/);
+            buffer = lines.pop() ?? '';
+            for (const line of lines) {
+              processLine(line);
+            }
+          }
+          buffer += decoder.decode();
+          if (buffer.trim()) {
+            for (const tailLine of buffer.split(/\r?\n/)) {
+              processLine(tailLine);
+            }
+          }
+        } else {
+          const rawText = await res.text();
+          try {
+            const parsed = JSON.parse(rawText) as
+              | GeminiStreamChunkPayload
+              | GeminiStreamChunkPayload[];
+            if (Array.isArray(parsed)) {
+              for (const item of parsed) applyPayload(item);
+            } else {
+              applyPayload(parsed);
+            }
+          } catch {
+            accumulated = rawText;
+            options.onChunk?.(accumulated);
           }
         }
-        buffer += decoder.decode();
-        if (buffer.trim()) {
-          for (const tailLine of buffer.split(/\r?\n/)) {
-            processLine(tailLine);
+
+        clearTimers();
+        const finalText = accumulated.trim();
+
+        if (!finalText && finishReason !== 'MAX_TOKENS') {
+          lastError = new GeminiApiError(
+            `Model ${currentModel} returned an empty stream (finishReason=${finishReason}).`,
+            {
+              isTransient: true,
+              model: currentModel,
+              attempts: totalAttempts,
+              waitedMs: totalWaitedMs,
+              modelChain: [...triedModels],
+            }
+          );
+          genericAttempts += 1;
+          if (genericAttempts < 2) {
+            continue;
           }
+          break;
         }
-      } else {
-        const rawText = await res.text();
-        try {
-          const parsed = JSON.parse(rawText) as
-            | GeminiStreamChunkPayload
-            | GeminiStreamChunkPayload[];
-          if (Array.isArray(parsed)) {
-            for (const item of parsed) applyPayload(item);
-          } else {
-            applyPayload(parsed);
+
+        markModelSuccess(currentModel);
+
+        if (!options.suppressToast) {
+          notify({
+            type: isFallbackModel ? 'warning' : 'success',
+            title: isFallbackModel ? `Switched to backup model` : `Model used: ${currentModel}`,
+            message: isFallbackModel
+              ? `Primary model was unavailable; completed with ${currentModel}.`
+              : undefined,
+          });
+        }
+
+        return {
+          text: finalText,
+          modelUsed: currentModel,
+          usedFallback: isFallbackModel,
+          attempts: totalAttempts,
+          waitedMs: totalWaitedMs,
+          modelChain: [...triedModels],
+          finishReason,
+          usage,
+          raw: lastPayload,
+        };
+      } catch (err) {
+        clearTimers();
+
+        if (options.signal?.aborted) {
+          throw err instanceof DOMException && err.name === 'AbortError'
+            ? err
+            : new DOMException('Aborted', 'AbortError');
+        }
+
+        const partialUsage =
+          streamUsage.prompt > 0 ||
+          streamUsage.output > 0 ||
+          streamUsage.thoughts > 0 ||
+          streamUsage.total > 0
+            ? { ...streamUsage }
+            : undefined;
+
+        if (callTimedOut) {
+          throw new GeminiApiError(
+            `Model ${currentModel} exceeded per-call cap (${Math.round(overallCapMs / 1000)}s).`,
+            {
+              status: 504,
+              isTransient: false,
+              isCallTimeout: true,
+              model: currentModel,
+              usage: partialUsage,
+              attempts: totalAttempts,
+              waitedMs: totalWaitedMs,
+              modelChain: [...triedModels],
+            }
+          );
+        }
+
+        if (idleTimedOut) {
+          lastError = new GeminiApiError(
+            `Stream stalled — no data from ${currentModel} for ${Math.round(idleTimeoutMs / 1000)}s.`,
+            {
+              status: 504,
+              isTransient: true,
+              isIdleTimeout: true,
+              model: currentModel,
+              usage: partialUsage,
+              attempts: totalAttempts,
+              waitedMs: totalWaitedMs,
+              modelChain: [...triedModels],
+            }
+          );
+          genericAttempts += 1;
+          if (genericAttempts < 2) {
+            continue;
           }
-        } catch {
-          accumulated = rawText;
-          options.onChunk?.(accumulated);
+          break;
         }
-      }
 
-      clearTimers();
-      const finalText = accumulated.trim();
-
-      if (!finalText && finishReason !== 'MAX_TOKENS') {
-        lastError = new GeminiApiError(
-          `Model ${currentModel} returned an empty stream (finishReason=${finishReason}).`,
-          { isTransient: true, model: currentModel }
-        );
-        if (attempt < maxAttempts - 1) {
-          continue;
+        if (err instanceof GeminiApiError) {
+          if (partialUsage && !err.usage) {
+            err.usage = partialUsage;
+          }
+          err.attempts = totalAttempts;
+          err.waitedMs = totalWaitedMs;
+          err.modelChain = [...triedModels];
+          lastError = err;
+          if (err.status === 401 || err.status === 403 || !err.isTransient) {
+            throw err;
+          }
+          break;
         }
-        throw lastError;
-      }
 
-      if (!options.suppressToast) {
-        notify({
-          type: isFallbackModel ? 'warning' : 'success',
-          title: isFallbackModel ? `Switched to backup model` : `Model used: ${currentModel}`,
-          message: isFallbackModel
-            ? `Primary model failed; completed with ${currentModel}.`
-            : undefined,
-        });
-      }
-
-      return {
-        text: finalText,
-        modelUsed: currentModel,
-        usedFallback: isFallbackModel,
-        attempts: attempt + 1,
-        finishReason,
-        usage,
-        raw: lastPayload,
-      };
-    } catch (err) {
-      clearTimers();
-
-      if (options.signal?.aborted) {
-        throw err instanceof DOMException && err.name === 'AbortError'
-          ? err
-          : new DOMException('Aborted', 'AbortError');
-      }
-
-      const partialUsage =
-        streamUsage.prompt > 0 || streamUsage.output > 0 || streamUsage.thoughts > 0 || streamUsage.total > 0
-          ? { ...streamUsage }
-          : undefined;
-
-      if (callTimedOut) {
-        throw new GeminiApiError(
-          `Model ${currentModel} exceeded per-call cap (${Math.round(overallCapMs / 1000)}s).`,
-          { isTransient: false, isCallTimeout: true, model: currentModel, usage: partialUsage }
-        );
-      }
-
-      if (idleTimedOut) {
-        lastError = new GeminiApiError(
-          `Stream stalled — no data from ${currentModel} for ${Math.round(idleTimeoutMs / 1000)}s.`,
-          { isTransient: true, isIdleTimeout: true, model: currentModel, usage: partialUsage }
-        );
-        if (attempt < maxAttempts - 1) {
-          continue;
-        }
-        throw lastError;
-      }
-
-      if (err instanceof GeminiApiError) {
-        if (partialUsage && !err.usage) {
-          err.usage = partialUsage;
-        }
-        lastError = err;
-        if (!err.isTransient || attempt >= maxAttempts - 1) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
           throw err;
         }
-        continue;
-      }
 
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        throw err;
+        const netErr = isGenuineNetworkError(err);
+        lastError = new GeminiApiError(
+          err instanceof Error ? err.message : 'Network error streaming Gemini API.',
+          {
+            isTransient: true,
+            isNetworkError: netErr,
+            model: currentModel,
+            usage: partialUsage,
+            attempts: totalAttempts,
+            waitedMs: totalWaitedMs,
+            modelChain: [...triedModels],
+          }
+        );
+        genericAttempts += 1;
+        if (genericAttempts < 2) {
+          continue;
+        }
+        break;
       }
+    }
 
-      lastError = new GeminiApiError(
-        err instanceof Error ? err.message : 'Network error streaming Gemini API.',
-        { isTransient: true, model: currentModel, usage: partialUsage }
-      );
-      if (attempt < maxAttempts - 1) {
-        continue;
-      }
-      throw lastError;
+    if (!backupEnabled) {
+      break;
     }
   }
 
+  lastError.attempts = totalAttempts;
+  lastError.waitedMs = totalWaitedMs;
+  lastError.modelChain = [...triedModels];
   throw lastError;
 }

@@ -11,6 +11,7 @@ import {
   SceneKind,
   SceneTreeNode,
 } from '../types';
+import { countTextWords, truncateWordsCleanly } from '../wordBudget';
 import {
   aspectY,
   boxCenter,
@@ -27,7 +28,7 @@ export interface ExtractedShotContent {
   sub: string;
   badge: string;
   author: string;
-  icon: string;
+  icon: string | null;
   items: Array<{ title: string; desc?: string; label?: string }>;
   compareLeft: { title: string; text: string };
   compareRight: { title: string; text: string };
@@ -146,10 +147,27 @@ export function extractShotContent(shot: BlueprintShot, lang: string): Extracted
   walk(shot.tree);
 
   const slots = asObj(shot.slots);
-  if (!headline) headline = asStr(slots.h) || asStr(shot.say).slice(0, 72) || L.keyIdea;
+  if (!headline) {
+    headline =
+      asStr(slots.h) ||
+      truncateWordsCleanly(asStr(shot.say), 10) ||
+      L.keyIdea;
+  }
   if (!sub) sub = asStr(slots.sub);
   if (!author) author = asStr(slots.by);
-  if (!icon) icon = asStr(slots.icon) || pickIcon(`${headline} ${sub} ${shot.say}`, lang, shot.k as SceneKind);
+  const rawSlotIcon = String(slots.icon || '').trim().toLowerCase();
+  let resolvedIcon: string | null = icon ? normalizeIconName(icon) || null : null;
+  if (!resolvedIcon && rawSlotIcon !== 'none') {
+    const slotIco = normalizeIconName(slots.icon);
+    if (slotIco) {
+      resolvedIcon = slotIco;
+    } else {
+      resolvedIcon = pickIcon(`${headline} ${sub} ${shot.say}`, {
+        lang,
+        kind: shot.k as SceneKind,
+      }).name;
+    }
+  }
 
   if (items.length === 0 && Array.isArray(slots.items)) {
     for (const it of slots.items) {
@@ -212,7 +230,7 @@ export function extractShotContent(shot: BlueprintShot, lang: string): Extracted
     sub,
     badge,
     author,
-    icon: normalizeIconName(icon),
+    icon: resolvedIcon,
     items: items.slice(0, 4),
     compareLeft,
     compareRight,
@@ -248,27 +266,50 @@ function buildPosterFamily(
 
   const layers: SceneLayer[] = [];
 
-  // 1) Huge translucent hero glyph behind text (>= 0.90 S)
-  const glyphSize = Math.max(px(0.92), Math.round(px(0.96) * heroScale));
-  const glyphX = v === 0 ? 0.5 : v === 1 ? (isPortrait ? 0.68 : 0.76) : isPortrait ? 0.34 : 0.24;
-  const glyphY = v === 2 ? 0.52 : 0.48;
-  layers.push({
-    id: nextId(ctx, 'poster_glyph'),
-    type: 'icon',
-    name: content.icon,
-    size: glyphSize,
-    color: v === 1 ? altAccent : primaryAccent,
-    opacity: ctx.look.isLight ? 0.14 : 0.18,
-    x: glyphX,
-    y: glyphY,
-    anchor: 'center',
-    start,
-    end: ctx.duration,
-    animations: [
-      { preset: 'popIn', start, duration: 0.45, easing: 'backOut' },
-      { preset: 'float', start: start + 0.2, duration: 2.2, easing: 'easeInOut' },
-    ],
-  });
+  // 1) Huge translucent hero glyph behind text (>= 0.90 S) ONLY when a confident icon matched
+  if (content.icon) {
+    const glyphSize = Math.max(px(0.92), Math.round(px(0.96) * heroScale));
+    const glyphX = v === 0 ? 0.5 : v === 1 ? (isPortrait ? 0.68 : 0.76) : isPortrait ? 0.34 : 0.24;
+    const glyphY = v === 2 ? 0.52 : 0.48;
+    layers.push({
+      id: nextId(ctx, 'poster_glyph'),
+      type: 'icon',
+      name: content.icon,
+      size: glyphSize,
+      color: v === 1 ? altAccent : primaryAccent,
+      opacity: ctx.look.isLight ? 0.14 : 0.18,
+      x: glyphX,
+      y: glyphY,
+      anchor: 'center',
+      start,
+      end: ctx.duration,
+      animations: [
+        { preset: 'popIn', start, duration: 0.45, easing: 'backOut' },
+        { preset: 'float', start: start + 0.2, duration: 2.2, easing: 'easeInOut' },
+      ],
+    });
+  } else {
+    layers.push({
+      id: nextId(ctx, 'poster_ring'),
+      type: 'shape',
+      shape: 'circle',
+      x: 0.5,
+      y: 0.5,
+      w: isPortrait ? 0.64 : 0.38,
+      h: aspectY(isPortrait ? 0.64 : 0.38, ctx.width, ctx.height),
+      fill: 'transparent',
+      stroke: v === 1 ? altAccent : primaryAccent,
+      strokeWidth: sizeFor('stroke-thin', ctx),
+      opacity: ctx.look.isLight ? 0.16 : 0.2,
+      anchor: 'center',
+      start,
+      end: ctx.duration,
+      animations: [
+        { preset: 'popIn', start, duration: 0.45, easing: 'backOut' },
+        { preset: 'float', start: start + 0.2, duration: 2.2, easing: 'easeInOut' },
+      ],
+    });
+  }
 
   // 2) Bold open accent geometric mark (no enclosing card!)
   if (v === 1) {
@@ -481,7 +522,24 @@ function buildNumeralListFamily(
           { title: content.headline },
           ...(content.sub ? [{ title: content.sub }] : [{ title: L.clearStep }]),
         ];
-  const items = rawItems.slice(0, 4);
+
+  const exceedsItemCount = rawItems.length > 3;
+  const exceedsWordLimit = rawItems.some((it) => {
+    const rawStr = it.desc
+      ? `${it.title} — ${it.desc}`
+      : it.label && it.label !== it.title
+        ? `${it.label}: ${it.title}`
+        : it.title;
+    return countTextWords(rawStr) > 12;
+  });
+  if (exceedsItemCount || exceedsWordLimit) {
+    if (shot.k === 'compare') {
+      return buildVersusFamily(variantIndex, shot, ctx);
+    }
+    return buildPosterFamily(variantIndex, shot, ctx);
+  }
+
+  const items = rawItems.slice(0, 3);
   const layers: SceneLayer[] = [];
   let words = estimateWords(content.headline);
 
@@ -884,25 +942,48 @@ function buildStatPosterFamily(
   const numStr = `${content.stat.prefix}${content.stat.value}${content.stat.suffix}`;
   const numColor = ensureReadableColor(ctx.look.accent, bgColor, 4.5, ctx.look.text);
 
-  const layers: SceneLayer[] = [
-    {
-      id: nextId(ctx, 'stat_glyph'),
-      type: 'icon',
-      name: content.icon,
-      size: Math.max(px(0.58), Math.round(px(0.68) * heroScale)),
-      color: ctx.look.accent2,
-      opacity: ctx.look.isLight ? 0.15 : 0.19,
-      x: v === 1 ? 0.5 : isPortrait ? 0.5 : 0.72,
-      y: 0.44,
-      anchor: 'center',
-      start,
-      end: ctx.duration,
-      animations: [
-        { preset: 'popIn', start, duration: 0.42, easing: 'backOut' },
-        { preset: 'float', start: start + 0.18, duration: 2.0, easing: 'easeInOut' },
-      ],
-    },
-  ];
+  const layers: SceneLayer[] = content.icon
+    ? [
+        {
+          id: nextId(ctx, 'stat_glyph'),
+          type: 'icon',
+          name: content.icon,
+          size: Math.max(px(0.58), Math.round(px(0.68) * heroScale)),
+          color: ctx.look.accent2,
+          opacity: ctx.look.isLight ? 0.15 : 0.19,
+          x: v === 1 ? 0.5 : isPortrait ? 0.5 : 0.72,
+          y: 0.44,
+          anchor: 'center',
+          start,
+          end: ctx.duration,
+          animations: [
+            { preset: 'popIn', start, duration: 0.42, easing: 'backOut' },
+            { preset: 'float', start: start + 0.18, duration: 2.0, easing: 'easeInOut' },
+          ],
+        },
+      ]
+    : [
+        {
+          id: nextId(ctx, 'poster_ring'),
+          type: 'shape',
+          shape: 'circle',
+          x: 0.5,
+          y: 0.44,
+          w: isPortrait ? 0.54 : 0.34,
+          h: aspectY(isPortrait ? 0.54 : 0.34, ctx.width, ctx.height),
+          fill: 'transparent',
+          stroke: ctx.look.accent2,
+          strokeWidth: sizeFor('stroke-thin', ctx),
+          opacity: ctx.look.isLight ? 0.16 : 0.2,
+          anchor: 'center',
+          start,
+          end: ctx.duration,
+          animations: [
+            { preset: 'popIn', start, duration: 0.42, easing: 'backOut' },
+            { preset: 'float', start: start + 0.18, duration: 2.0, easing: 'easeInOut' },
+          ],
+        },
+      ];
 
   // Top corner accent block to keep clean architectural weight without card wrapper
   layers.push({
@@ -1040,27 +1121,44 @@ function buildColorSplitFamily(
       animations: [{ preset: 'slideDown', start, duration: 0.42, easing: 'easeOut' }],
     });
 
-    layers.push({
-      id: nextId(ctx, 'hero_ico'),
-      type: 'icon',
-      name: content.icon,
-      size: Math.max(px(0.28), Math.round(px(0.29) * heroScale)),
-      color: fgOnBlock,
-      x: 0.5,
-      y: content.badge ? 0.16 : 0.185,
-      anchor: 'center',
-      start: start + 0.06,
-      end: ctx.duration,
-      animations: [
-        { preset: 'popIn', start: start + 0.06, duration: 0.4, easing: 'backOut' },
-        {
-          preset: 'pulse',
-          start: clamp(start + 0.65, 0.4, Math.max(0.45, ctx.duration - 0.85)),
-          duration: 0.45,
-          easing: 'easeInOut',
-        },
-      ],
-    });
+    if (content.icon) {
+      layers.push({
+        id: nextId(ctx, 'hero_ico'),
+        type: 'icon',
+        name: content.icon,
+        size: Math.max(px(0.28), Math.round(px(0.29) * heroScale)),
+        color: fgOnBlock,
+        x: 0.5,
+        y: content.badge ? 0.16 : 0.185,
+        anchor: 'center',
+        start: start + 0.06,
+        end: ctx.duration,
+        animations: [
+          { preset: 'popIn', start: start + 0.06, duration: 0.4, easing: 'backOut' },
+          {
+            preset: 'pulse',
+            start: clamp(start + 0.65, 0.4, Math.max(0.45, ctx.duration - 0.85)),
+            duration: 0.45,
+            easing: 'easeInOut',
+          },
+        ],
+      });
+    } else {
+      layers.push(
+        makeTextLayer(ctx, {
+          idPrefix: 'numlist_num',
+          text: formatOrdinal(ctx.shotIndex ?? 0, ctx.language),
+          box: { x: 0.25, y: 0.08, w: 0.5, h: 0.2 },
+          fontSize: sizeFor('headline-xl', ctx),
+          fontWeight: '900',
+          color: fgOnBlock,
+          align: 'center',
+          start: start + 0.06,
+          preset: 'popIn',
+          bgForContrast: blockFill,
+        })
+      );
+    }
 
     if (content.badge) {
       layers.push(
@@ -1149,27 +1247,44 @@ function buildColorSplitFamily(
     animations: [{ preset: accentOnRight ? 'slideLeft' : 'slideRight', start, duration: 0.42, easing: 'easeOut' }],
   });
 
-  layers.push({
-    id: nextId(ctx, 'hero_ico'),
-    type: 'icon',
-    name: content.icon,
-    size: Math.max(px(0.28), Math.round(px(0.31) * heroScale)),
-    color: fgOnBlock,
-    x: blockCx,
-    y: content.badge ? 0.44 : 0.5,
-    anchor: 'center',
-    start: start + 0.06,
-    end: ctx.duration,
-    animations: [
-      { preset: 'popIn', start: start + 0.06, duration: 0.4, easing: 'backOut' },
-      {
-        preset: 'pulse',
-        start: clamp(start + 0.65, 0.4, Math.max(0.45, ctx.duration - 0.85)),
-        duration: 0.45,
-        easing: 'easeInOut',
-      },
-    ],
-  });
+  if (content.icon) {
+    layers.push({
+      id: nextId(ctx, 'hero_ico'),
+      type: 'icon',
+      name: content.icon,
+      size: Math.max(px(0.28), Math.round(px(0.31) * heroScale)),
+      color: fgOnBlock,
+      x: blockCx,
+      y: content.badge ? 0.44 : 0.5,
+      anchor: 'center',
+      start: start + 0.06,
+      end: ctx.duration,
+      animations: [
+        { preset: 'popIn', start: start + 0.06, duration: 0.4, easing: 'backOut' },
+        {
+          preset: 'pulse',
+          start: clamp(start + 0.65, 0.4, Math.max(0.45, ctx.duration - 0.85)),
+          duration: 0.45,
+          easing: 'easeInOut',
+        },
+      ],
+    });
+  } else {
+    layers.push(
+      makeTextLayer(ctx, {
+        idPrefix: 'numlist_num',
+        text: formatOrdinal(ctx.shotIndex ?? 0, ctx.language),
+        box: { x: blockCx - blockW * 0.35, y: 0.34, w: blockW * 0.7, h: 0.3 },
+        fontSize: sizeFor('headline-xl', ctx),
+        fontWeight: '900',
+        color: fgOnBlock,
+        align: 'center',
+        start: start + 0.06,
+        preset: 'popIn',
+        bgForContrast: blockFill,
+      })
+    );
+  }
 
   if (content.badge) {
     layers.push(

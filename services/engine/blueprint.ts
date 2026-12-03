@@ -8,6 +8,7 @@ import { salvageBlueprintEnvelope, salvagePlanEnvelope } from '@/lib/engine/salv
 import { adaptShotKind, normalizeSceneKind } from '@/lib/engine/sceneKinds';
 import { ensureTreeHasVisual, FlatShotSlots, slotsToTree } from '@/lib/engine/slots';
 import {
+  BlueprintBrief,
   BlueprintDocument,
   BlueprintShot,
   SceneKind,
@@ -245,10 +246,14 @@ export function sanitizeBlueprintShot(
         .slice(0, 2)
     : undefined;
 
+  const fi =
+    typeof o.fi === 'number' && Number.isFinite(o.fi) ? Math.max(0, Math.floor(o.fi)) : undefined;
+
   return {
     k,
     say,
     tree,
+    ...(fi !== undefined ? { fi } : {}),
     ...(isFreeShot ? { isFree: true } : {}),
     ...(slots ? { slots } : {}),
     ...(fx && fx.length > 0 ? { fx } : {}),
@@ -305,8 +310,8 @@ function buildRangePrompt(params: {
 }): string {
   const { analysis, shotCount, rangeNote, prevKinds, lookHint } = params;
   const scriptRule = analysis.isScript
-    ? 'Keep the script wording in "say".'
-    : 'Write crisp spoken narration in "say" in the target language.';
+    ? 'Treat input as spoken narration script: extract visual facts/numbers/names into "brief" first, show ONE crisp visual fact per shot (no paragraphs on screen), and keep spoken narration sentences in "say".'
+    : 'Write crisp spoken narration in "say" in the target language and extract core facts into "brief" first.';
   const prevNote = prevKinds?.length ? `Do not start with: ${prevKinds.join(', ')}.` : '';
   const lastLook = getLastUsedLook();
   const lookRule = lookHint
@@ -344,10 +349,11 @@ async function runBlueprintShotsCall(params: {
   lang: string;
   look: LookId;
   accent?: string;
+  brief?: BlueprintBrief;
   shots: BlueprintShot[];
   modelUsed: string;
 }> {
-  const maxTokens = clamp(params.targetShots * 160 + 650, 1000, 6000);
+  const maxTokens = clamp(params.targetShots * 165 + 800, 1100, 6200);
   const { res, startAbsMs } = await executeStreamTextCall({
     label: params.label,
     prompt: params.prompt,
@@ -443,6 +449,7 @@ ${prevSays.slice(0, 1400)}`;
     lang,
     look,
     accent: salvaged.accent,
+    brief: salvaged.brief,
     shots,
     modelUsed,
   };
@@ -451,6 +458,7 @@ ${prevSays.slice(0, 1400)}`;
 interface PlannedBeat {
   k: string;
   idea: string;
+  fi?: number;
 }
 
 export async function generateBlueprint(params: {
@@ -532,6 +540,7 @@ export async function generateBlueprint(params: {
         lang: res.lang,
         look: res.look,
         accent: res.accent,
+        brief: res.brief,
         shots: finalizeFreeCap(res.shots, res.lang),
       },
       modelUsed: res.modelUsed,
@@ -546,11 +555,11 @@ export async function generateBlueprint(params: {
     message: `Planning ${analysis.shotCount}-beat storyboard...`,
   });
 
-  const planTokens = clamp(analysis.shotCount * 40 + 300, 500, 2200);
+  const planTokens = clamp(analysis.shotCount * 42 + 480, 700, 2500);
   const planCall = await executeStreamTextCall({
     label: 'plan',
     prompt: `Plan a ${analysis.shotCount}-beat storyboard in "${analysis.language}" (${analysis.targetSeconds}s). Title hint: "${params.title || 'Auto'}".
-${analysis.isScript ? 'Preserve the script arc faithfully.' : 'Turn this idea into hook, clear progression, proof, and CTA.'}
+${analysis.isScript ? 'Extract compact "brief" (key facts with exact numbers/names, subjects, arc) FIRST, then plan beats preserving the script arc.' : 'Extract compact "brief" FIRST, then turn this idea into hook, clear progression, proof, and CTA.'}
 USER BRIEF:
 ${analysis.sourceText.slice(0, 4500)}`,
     systemInstruction: planBrain.systemInstruction,
@@ -580,6 +589,14 @@ ${analysis.sourceText.slice(0, 4500)}`,
   const planL = getLabels(planLang);
   const planTitle = salvagedPlan.t?.trim() || params.title || planL.untitledVideo;
   const planLook = normalizeLookId(salvagedPlan.look, `${planTitle} ${analysis.sourceText}`);
+  const planBrief: BlueprintBrief = salvagedPlan.brief ?? {
+    topic: planTitle,
+    audience: '',
+    claim: '',
+    facts: [],
+    subjects: [],
+    arc: '',
+  };
   const beats: PlannedBeat[] = salvagedPlan.beats
     .map((b, idx) => ({
       k:
@@ -587,6 +604,7 @@ ${analysis.sourceText.slice(0, 4500)}`,
           ? 'free'
           : normalizeSceneKind(b.k || (idx === 0 ? 'hook' : 'statement')),
       idea: (b.idea || '').trim() || `${planL.keyPoint} ${idx + 1}`,
+      ...(b.fi !== undefined ? { fi: b.fi } : {}),
     }))
     .slice(0, analysis.shotCount);
 
@@ -625,18 +643,20 @@ ${analysis.sourceText.slice(0, 4500)}`,
   let modelUsed = planCall.res.modelUsed;
   let lastSectionError = '';
   const beatOutlineSummary = beats.map((b, idx) => `${idx + 1}. [${b.k}] ${b.idea}`).join('\n');
+  const compactBriefJson = JSON.stringify(planBrief);
 
   const runOneSection = async (sec: (typeof sections)[number], attemptTag = '') => {
     const label = `sec-${sec.start}-${sec.end}${attemptTag}`;
     const assignedList = sec.beats
-      .map((b, idx) => `${sec.start + idx}. [${b.k}] ${b.idea}`)
+      .map((b, idx) => `${sec.start + idx}. [${b.k}${b.fi !== undefined ? ` fi=${b.fi}` : ''}] ${b.idea}`)
       .join('\n');
     const prompt = `Write shots ${sec.start}-${sec.end} of ${beats.length} for "${planTitle}" (lang="${planLang}", look="${planLook}", total=${analysis.targetSeconds}s).
+SHARED BRIEF: ${compactBriefJson}
 ${buildWordBudgetInstruction(analysis, beats.length)}
 Full beat map:
 ${beatOutlineSummary.slice(0, 1800)}
 
-Write ONLY these ${sec.beats.length} shots in order:
+Write ONLY these ${sec.beats.length} shots in order (keep exact numbers/names from brief/context; short visuals on screen, full spoken line in "say"):
 ${assignedList}
 USER BRIEF CONTEXT:
 ${analysis.sourceText.slice(0, 2200)}`;
@@ -763,6 +783,7 @@ ${analysis.sourceText.slice(0, 2200)}`;
       lang: planLang,
       look: planLook,
       accent: salvagedPlan.accent,
+      brief: planBrief,
       shots: allShots,
     },
     modelUsed,
@@ -792,6 +813,7 @@ export async function regenerateSingleShotBlueprint(params: {
     sourceText: params.narration || params.title,
     language: normalizedLang,
     isScript: false,
+    narrationSeconds: 30,
     wordCount: (params.narration || params.title).split(/\s+/).length,
     targetSeconds: 30,
     shotCount: 6,

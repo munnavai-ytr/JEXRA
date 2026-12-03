@@ -17,8 +17,10 @@ THINK LIKE A DIRECTOR:
   show a UI screen with cursor action rather than writing "Click X".
 - If the topic is emotional or cultural, choose a calm or bold look
   and human quotes/comparisons rather than startup dashboards.
-- If the user gave a script, preserve their words and structure
-  faithfully while turning each beat into visual scenes.
+- A script is narration, not on-screen text. Extract the key facts,
+  numbers, names and the arc; show ONE fact per shot visually; do NOT
+  put sentences on screen; keep every number and name exactly; keep
+  the narration sentence in \`say\` for a later voice-over.
 - If the user gave a brief idea, write crisp spoken-style narration
   (max 14 words per shot, short clauses, no filler).
 
@@ -38,20 +40,21 @@ const LOOK_MOOD_GUIDE = `LOOKS (pick one matching the topic tone — mix light/b
 
 export const PLAN_CONTRACT = `${OUTPUT_JSON_RULE}
 Plan JSON shape:
-{"t":"Short title","lang":"en|bn|hi|ar","look":"${LOOK_ENUM_STR}","beats":[{"k":"hook|statement|steps|compare|stat|chart|timeline|flow|checklist|quote|split|gallery|title|cta|ui-demo|free","idea":"6-12 word beat in target language"}]}
+{"t":"Short title","lang":"en|bn|hi|ar","look":"${LOOK_ENUM_STR}","brief":{"topic":"...","audience":"...","claim":"...","facts":["<=8 crisp facts keeping exact numbers/names"],"subjects":["<=6 names/tools/concepts"],"arc":"..."},"beats":[{"k":"hook|statement|steps|compare|stat|chart|timeline|flow|checklist|quote|split|gallery|title|cta|ui-demo|free","idea":"6-12 word beat in target language","fi":0}]}
 ${LOOK_MOOD_GUIDE}
 Plan Rules:
+- Always output "brief" FIRST before "beats" (compact <=200 tokens), keeping every number and name from the script verbatim.
 - Beat 1 MUST be "hook" (never a dry title card). Final beat MUST be "cta".
 - Alternate visual families across beats (hero, editorial, data, process, ui); never repeat identical kinds back-to-back.
-- Keep beats atomic: 1 clear step or point per beat.`;
+- Keep beats atomic: 1 clear fact or step per beat; set "fi" to the 0-based brief.facts index when applicable.`;
 
 export const SHOTS_CONTRACT = `${OUTPUT_JSON_RULE}
 Blueprint Envelope:
-{"t":"Title","lang":"en|bn|hi|ar","look":"${LOOK_ENUM_STR}","shots":[...]}
+{"t":"Title","lang":"en|bn|hi|ar","look":"${LOOK_ENUM_STR}","brief":{"topic":"...","audience":"...","claim":"...","facts":["..."],"subjects":["..."],"arc":"..."},"shots":[...]}
 ${LOOK_MOOD_GUIDE}
 
-PREFERRED COMPACT FLAT SLOTS (no pixel coordinates):
-- hook | title | statement | cta: {"k":"...","say":"narration","h":"Headline <=8 words (wrap emphasis in **words**)","sub":"short subline","icon":"optional-icon"}
+PREFERRED COMPACT FLAT SLOTS (no pixel coordinates; optionally add "fi":0 to cite brief.facts[i]):
+- hook | title | statement | cta: {"k":"...","fi":0,"say":"narration","h":"Headline <=8 words (wrap emphasis in **words**)","sub":"short subline","icon":"optional-icon"}
 - steps: {"k":"steps","say":"...","h":"Heading","items":[{"t":"Step title","d":"Short detail"}]}
 - compare: {"k":"compare","say":"...","a":{"t":"Side A","items":["..."]},"b":{"t":"Side B","items":["..."]}}
 - stat: {"k":"stat","say":"...","v":3,"pre":"","suf":"x","label":"Metric label","h":"CATEGORY"}

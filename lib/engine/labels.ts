@@ -186,7 +186,7 @@ export const LABEL_STRINGS: Record<SupportedLabelLang, EngineLabels> = {
     settings: 'Settings',
     interactivePreview: 'Interactive preview',
     getStarted: 'Get Started',
-    typeHere: 'Type here...',
+    typeHere: 'Type here',
     enableFeature: 'Enable feature',
     home: 'Home',
     videos: 'Videos',
@@ -205,7 +205,7 @@ export const LABEL_STRINGS: Record<SupportedLabelLang, EngineLabels> = {
     channelDetails: 'Details',
     nameChannel: 'Enter name',
     saveContinue: 'Save & Continue',
-    uploading: 'Processing...',
+    uploading: 'Processing',
     channelArt: 'Showcase',
     cleanReadable: 'Clean · Clear · Focused',
     workspace: 'Workspace',
@@ -290,7 +290,7 @@ export const LABEL_STRINGS: Record<SupportedLabelLang, EngineLabels> = {
     settings: 'সেটিংস',
     interactivePreview: 'ইন্টারেক্টিভ প্রিভিউ',
     getStarted: 'শুরু করুন',
-    typeHere: 'এখানে লিখুন...',
+    typeHere: 'এখানে লিখুন',
     enableFeature: 'সুবিধা চালু করুন',
     home: 'হোম',
     videos: 'ভিডিও',
@@ -309,7 +309,7 @@ export const LABEL_STRINGS: Record<SupportedLabelLang, EngineLabels> = {
     channelDetails: 'তথ্যাদি',
     nameChannel: 'নাম লিখুন',
     saveContinue: 'সংরক্ষণ করুন',
-    uploading: 'প্রক্রিয়াকরণ...',
+    uploading: 'প্রক্রিয়াকরণ',
     channelArt: 'প্রদর্শনী',
     cleanReadable: 'পরিচ্ছন্ন · স্পষ্ট · কার্যকর',
     workspace: 'ওয়ার্কস্পেস',
@@ -394,7 +394,7 @@ export const LABEL_STRINGS: Record<SupportedLabelLang, EngineLabels> = {
     settings: 'सेटिंग्स',
     interactivePreview: 'इंटरैक्टिव प्रीव्यू',
     getStarted: 'शुरू करें',
-    typeHere: 'यहाँ लिखें...',
+    typeHere: 'यहाँ लिखें',
     enableFeature: 'सुविधा चालू करें',
     home: 'होम',
     videos: 'वीडियो',
@@ -413,7 +413,7 @@ export const LABEL_STRINGS: Record<SupportedLabelLang, EngineLabels> = {
     channelDetails: 'विवरण',
     nameChannel: 'नाम लिखें',
     saveContinue: 'सहेजें और आगे बढ़ें',
-    uploading: 'प्रक्रिया जारी...',
+    uploading: 'प्रक्रिया जारी',
     channelArt: 'प्रदर्शनी',
     cleanReadable: 'स्पष्ट · सरल · प्रभावी',
     workspace: 'कार्यक्षेत्र',
@@ -498,7 +498,7 @@ export const LABEL_STRINGS: Record<SupportedLabelLang, EngineLabels> = {
     settings: 'الإعدادات',
     interactivePreview: 'معاينة تفاعلية',
     getStarted: 'ابدأ الآن',
-    typeHere: 'اكتب هنا...',
+    typeHere: 'اكتب هنا',
     enableFeature: 'تفعيل الميزة',
     home: 'الرئيسية',
     videos: 'الفيديوهات',
@@ -517,7 +517,7 @@ export const LABEL_STRINGS: Record<SupportedLabelLang, EngineLabels> = {
     channelDetails: 'التفاصيل',
     nameChannel: 'أدخل الاسم',
     saveContinue: 'حفظ ومتابعة',
-    uploading: 'جارٍ المعالجة...',
+    uploading: 'جارٍ المعالجة',
     channelArt: 'العرض',
     cleanReadable: 'واضح · بسيط · منظّم',
     workspace: 'مساحة العمل',
@@ -586,10 +586,15 @@ export const ALL_KNOWN_PLACEHOLDER_LABELS: Set<string> = new Set([
 ]);
 
 const GENERIC_NUMBERED_RE =
-  /^(key point|key takeaway|step|item|action|option|মূল পয়েন্ট|ধাপ|বিষয়|मुख्य बिंदु|चरण|نقطة رئيسية|خطوة)\s*#?\d+$/i;
+  /^(key point|key takeaway|step|item|action|option|মূল পয়েন্ট|মূল পয়েন্ট|ধাপ|বিষয়|বিষয়|मुख्य बिंदु|चरण|نقطة رئيسية|خطوة)\s*#?\d+$/i;
 
 export function isPlaceholderText(raw: string): boolean {
-  const clean = raw.replace(/\*\*/g, '').trim().toLowerCase();
+  const clean = raw
+    .normalize('NFC')
+    .replace(/\u09AF\u09BC/g, '\u09DF')
+    .replace(/\*\*/g, '')
+    .trim()
+    .toLowerCase();
   if (!clean) return true;
   if (ALL_KNOWN_PLACEHOLDER_LABELS.has(clean)) return true;
   if (GENERIC_NUMBERED_RE.test(clean)) return true;

@@ -1,5 +1,6 @@
 import { InputAnalysis } from '@/lib/engine/analysis';
 import { buildBrain } from '@/lib/engine/brain/modules';
+import { pickIcon } from '@/lib/engine/iconPicker';
 import { getLabels, isPlaceholderText, normalizeLabelLang } from '@/lib/engine/labels';
 import { resolveLook } from '@/lib/engine/looks';
 import { sanitizeBlueprintShot } from '@/services/engine/blueprint';
@@ -408,13 +409,280 @@ function buildLocalizedLookup(targetLang: string): Map<string, string> {
 }
 
 function shortSnippetFromSay(say: string, maxWords = 6): string {
-  const clean = say.replace(/\*\*/g, '').replace(/[।?!.,:;]+$/, '').trim();
+  const clean = say
+    .replace(/(?:\.\.\.|…)+/g, '')
+    .replace(/\*\*/g, '')
+    .replace(/[।?!.,:;]+$/, '')
+    .trim();
   if (!clean) return '';
   const clauses = clean.split(/[।,;|–—-]+/).map((c) => c.trim()).filter(Boolean);
   const first = clauses[0] || clean;
   const words = first.split(/\s+/).filter(Boolean);
   if (words.length <= maxWords) return first;
   return words.slice(0, maxWords).join(' ');
+}
+
+function normListCompareText(s: string): string {
+  return s
+    .normalize('NFC')
+    .replace(/\u09AF\u09BC/g, '\u09DF')
+    .replace(/\*\*/g, '')
+    .replace(/(?:\.\.\.|…)+/g, '')
+    .replace(/[\p{P}\p{S}\s]+/gu, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function listWordOverlapRatio(a: string, b: string): number {
+  const ta = new Set(normListCompareText(a).split(/\s+/).filter(Boolean));
+  const tb = new Set(normListCompareText(b).split(/\s+/).filter(Boolean));
+  if (ta.size === 0 || tb.size === 0) return 0;
+  let shared = 0;
+  for (const t of ta) {
+    if (tb.has(t)) shared += 1;
+  }
+  return shared / Math.min(ta.size, tb.size);
+}
+
+const LIST_NODE_NAMES = new Set(['steps', 'checklist', 'timeline', 'flow', 'pill-list', 'stat-grid']);
+const LIST_KINDS = new Set(['steps', 'checklist', 'timeline', 'flow', 'gallery']);
+
+function extractListItemLabel(item: unknown): string {
+  if (typeof item === 'string') return item.replace(/(?:\.\.\.|…)+/g, '').trim();
+  if (item && typeof item === 'object' && !Array.isArray(item)) {
+    const o = item as Record<string, unknown>;
+    for (const k of ['title', 't', 'text', 'label', 'l', 'desc', 'd']) {
+      if (typeof o[k] === 'string' && String(o[k]).trim()) {
+        return String(o[k]).replace(/(?:\.\.\.|…)+/g, '').trim();
+      }
+    }
+  }
+  return '';
+}
+
+function findPrimaryHeadlineAndList(node: SceneTreeNode | undefined): {
+  headline: string;
+  hasListNode: boolean;
+  rawItems: Array<{ text: string; raw: unknown }>;
+} {
+  let headline = '';
+  let hasListNode = false;
+  const rawItems: Array<{ text: string; raw: unknown }> = [];
+
+  const walk = (cur: SceneTreeNode | undefined) => {
+    if (!cur || typeof cur !== 'object') return;
+    const n = (cur.n || '').trim().toLowerCase();
+    const p = (cur.p && typeof cur.p === 'object' ? cur.p : {}) as Record<string, unknown>;
+    if ((n === 'title' || n === 'quote') && !headline) {
+      headline = String(p.text || p.title || p.quote || '').replace(/(?:\.\.\.|…)+/g, '').trim();
+    }
+    if (LIST_NODE_NAMES.has(n)) {
+      hasListNode = true;
+      const arr = Array.isArray(p.nodes) ? p.nodes : Array.isArray(p.items) ? p.items : [];
+      for (const el of arr) {
+        const txt = extractListItemLabel(el);
+        if (txt) rawItems.push({ text: txt, raw: el });
+      }
+    }
+    if (n === 'card' && Array.isArray(cur.c)) {
+      const txtChild = cur.c.find((ch) => (ch.n || '').toLowerCase() === 'text' || (ch.n || '').toLowerCase() === 'title');
+      if (txtChild?.p) {
+        const tp = txtChild.p as Record<string, unknown>;
+        const txt = String(tp.text || tp.title || '').replace(/(?:\.\.\.|…)+/g, '').trim();
+        if (txt) rawItems.push({ text: txt, raw: txt });
+      }
+    }
+    if (Array.isArray(cur.c)) {
+      for (const ch of cur.c) walk(ch);
+    }
+  };
+  walk(node);
+  return { headline, hasListNode, rawItems };
+}
+
+function filterUniqueListItems(
+  rawItems: Array<{ text: string; raw: unknown }>,
+  headline: string,
+  sourceText: string
+): Array<{ text: string; raw: unknown }> {
+  const headNorm = normListCompareText(headline);
+  const kept: Array<{ text: string; raw: unknown; norm: string }> = [];
+  const sourceLower = sourceText.toLowerCase();
+
+  for (const item of rawItems) {
+    const norm = normListCompareText(item.text);
+    if (!norm) continue;
+    if (isPlaceholderText(item.text) && !sourceLower.includes(norm)) continue;
+    if (headNorm && !isPlaceholderText(headline)) {
+      if (norm === headNorm || listWordOverlapRatio(item.text, headline) > 0.8) {
+        continue;
+      }
+    }
+    const isDup = kept.some(
+      (k) => k.norm === norm || listWordOverlapRatio(item.text, k.text) > 0.8
+    );
+    if (isDup) continue;
+    kept.push({ ...item, norm });
+  }
+  return kept.map(({ text, raw }) => ({ text, raw }));
+}
+
+function pruneDuplicateListItemsInTree(
+  node: SceneTreeNode,
+  allowedNorms: Set<string>,
+  dedupSeen: Set<string>,
+  headlineNorm: string,
+  headlineIsPlaceholder: boolean,
+  sourceText: string
+): SceneTreeNode {
+  const n = (node.n || '').trim().toLowerCase();
+  const nextP = node.p ? { ...node.p } : undefined;
+  const sourceLower = sourceText.toLowerCase();
+
+  if (nextP && LIST_NODE_NAMES.has(n)) {
+    const arrKey = Array.isArray(nextP.nodes) ? 'nodes' : 'items';
+    const arr = Array.isArray(nextP[arrKey]) ? (nextP[arrKey] as unknown[]) : [];
+    const filtered: unknown[] = [];
+    for (const el of arr) {
+      const txt = extractListItemLabel(el);
+      const norm = normListCompareText(txt);
+      if (!norm) continue;
+      if (isPlaceholderText(txt) && !sourceLower.includes(norm)) continue;
+      if (headlineNorm && !headlineIsPlaceholder && (norm === headlineNorm || listWordOverlapRatio(txt, headlineNorm) > 0.8)) {
+        continue;
+      }
+      if (!allowedNorms.has(norm) || dedupSeen.has(norm)) continue;
+      dedupSeen.add(norm);
+      filtered.push(el);
+    }
+    nextP[arrKey] = filtered;
+  }
+
+  return {
+    ...node,
+    ...(nextP ? { p: nextP } : {}),
+    ...(Array.isArray(node.c)
+      ? {
+          c: node.c.map((ch) =>
+            pruneDuplicateListItemsInTree(ch, allowedNorms, dedupSeen, headlineNorm, headlineIsPlaceholder, sourceText)
+          ),
+        }
+      : {}),
+  };
+}
+
+export function dedupeShotListsAndConvertSparse(
+  shot: BlueprintShot,
+  targetLang: string,
+  sourceText: string
+): { shot: BlueprintShot; deduped: boolean; convertedToStatement: boolean } {
+  const L = getLabels(targetLang);
+  const { headline: rawTreeHeadline, hasListNode, rawItems: treeItems } = findPrimaryHeadlineAndList(shot.tree);
+  const slotsObj = shot.slots && typeof shot.slots === 'object' ? { ...shot.slots } : undefined;
+  const slotHeadline = slotsObj && typeof slotsObj.h === 'string' ? slotsObj.h.trim() : '';
+  const rawHeadline = rawTreeHeadline || slotHeadline || shortSnippetFromSay(shot.say, 6) || L.focusCoreMessage;
+
+  const slotRawItems: Array<{ text: string; raw: unknown }> = [];
+  if (slotsObj && Array.isArray(slotsObj.items)) {
+    for (const el of slotsObj.items) {
+      const txt = extractListItemLabel(el);
+      if (txt) slotRawItems.push({ text: txt, raw: el });
+    }
+  }
+
+  const combinedRaw = treeItems.length > 0 ? treeItems : slotRawItems;
+  const isListShot = LIST_KINDS.has(shot.k) || hasListNode;
+  if (!isListShot && combinedRaw.length === 0) {
+    return { shot, deduped: false, convertedToStatement: false };
+  }
+
+  const sourceLower = sourceText.toLowerCase();
+  const headlineIsBad = isPlaceholderText(rawHeadline) && !sourceLower.includes(rawHeadline.toLowerCase());
+  const nonPlaceholderCandidate = combinedRaw.find((it) => !isPlaceholderText(it.text))?.text || '';
+  const cleanHeadline = headlineIsBad
+    ? nonPlaceholderCandidate || shortSnippetFromSay(shot.say, 6) || L.focusCoreMessage
+    : rawHeadline;
+
+  const uniqueItems = filterUniqueListItems(combinedRaw, cleanHeadline, sourceText);
+  const deduped = uniqueItems.length < combinedRaw.length;
+
+  // If list shot ends up with < 2 unique meaningful items, convert cleanly to statement with hero visual
+  if (isListShot && uniqueItems.length < 2) {
+    const singleSub =
+      uniqueItems.length === 1 &&
+      normListCompareText(uniqueItems[0].text) !== normListCompareText(cleanHeadline)
+        ? uniqueItems[0].text
+        : '';
+    const picked = pickIcon(`${cleanHeadline} ${singleSub} ${shot.say}`, {
+      lang: targetLang,
+      kind: 'statement',
+    });
+    const iconNodes: SceneTreeNode[] = picked.name
+      ? [{ n: 'icon', p: { name: picked.name, role: 'hero', hero: true } }]
+      : [];
+    const nextTree: SceneTreeNode = {
+      n: 'stack',
+      p: { gap: 'sm', align: 'center' },
+      c: [
+        ...iconNodes,
+        { n: 'title', p: { text: cleanHeadline, size: 'lg' } },
+        ...(singleSub ? [{ n: 'text', p: { text: singleSub } }] : []),
+      ],
+    };
+    const nextSlots: Record<string, unknown> = {
+      h: cleanHeadline,
+      ...(singleSub ? { sub: singleSub } : {}),
+      ...(picked.name ? { icon: picked.name } : {}),
+    };
+    return {
+      shot: {
+        ...shot,
+        k: 'statement',
+        say: shot.say || cleanHeadline,
+        layoutFamily: undefined,
+        layoutVariant: undefined,
+        tree: nextTree,
+        slots: nextSlots,
+      },
+      deduped: true,
+      convertedToStatement: true,
+    };
+  }
+
+  if (!deduped) {
+    return { shot, deduped: false, convertedToStatement: false };
+  }
+
+  const allowedNorms = new Set(uniqueItems.map((u) => normListCompareText(u.text)));
+  const dedupSeen = new Set<string>();
+  const prunedTree = pruneDuplicateListItemsInTree(
+    shot.tree,
+    allowedNorms,
+    dedupSeen,
+    normListCompareText(cleanHeadline),
+    headlineIsBad,
+    sourceText
+  );
+
+  if (slotsObj && Array.isArray(slotsObj.items)) {
+    const slotSeen = new Set<string>();
+    slotsObj.items = uniqueItems.map((u) => u.raw).filter((el) => {
+      const nrm = normListCompareText(extractListItemLabel(el));
+      if (!nrm || slotSeen.has(nrm)) return false;
+      slotSeen.add(nrm);
+      return true;
+    });
+  }
+
+  return {
+    shot: {
+      ...shot,
+      tree: prunedTree,
+      ...(slotsObj ? { slots: slotsObj } : {}),
+    },
+    deduped: true,
+    convertedToStatement: false,
+  };
 }
 
 function repairStringLocally(
@@ -660,12 +928,14 @@ export async function guardAndRepairBlueprint(params: {
     dropped: 0,
   };
 
-  // Pass 1: Local structural + narration-derived repair (0 tokens)
+  // Pass 1: Local structural + list deduplication + narration-derived repair (0 tokens)
   const firstClause = (analysis.sourceText || blueprint.t || '')
     .split(/[.!?।؟\n]+/)
     .map((s) => s.trim())
     .find(Boolean) || '';
-  let shots = blueprint.shots.map((shot) => {
+  let shots = blueprint.shots.map((rawShot) => {
+    const listGuard = dedupeShotListsAndConvertSparse(rawShot, targetLang, sourceText);
+    const shot = listGuard.shot;
     const defect = inspectShotContent(shot, targetLang, sourceText);
     if (!defect.empty && !defect.placeholder && !defect.languageMismatch) {
       return shot;
@@ -690,11 +960,16 @@ export async function guardAndRepairBlueprint(params: {
       lookup,
       counts,
     });
-    return {
-      ...shot,
-      say: nextSay || shot.say,
-      tree: repairedTree,
-    };
+    const finalPass1 = dedupeShotListsAndConvertSparse(
+      {
+        ...shot,
+        say: nextSay || shot.say,
+        tree: repairedTree,
+      },
+      targetLang,
+      sourceText
+    );
+    return finalPass1.shot;
   });
 
   // Identify remaining broken shots for Pass 2
@@ -772,7 +1047,11 @@ export async function guardAndRepairBlueprint(params: {
             counts,
           }),
         };
-        shots[targetIdx] = locallyTouched;
+        shots[targetIdx] = dedupeShotListsAndConvertSparse(
+          locallyTouched,
+          targetLang,
+          sourceText
+        ).shot;
         counts.rewrittenShots += 1;
       }
     } catch (err) {
@@ -805,6 +1084,7 @@ export async function guardAndRepairBlueprint(params: {
     const L = getLabels(targetLang);
     const baseText =
       (analysis.sourceText || blueprint.t || L.focusCoreMessage).trim().slice(0, 80);
+    const safetyIcon = pickIcon(baseText, { lang: targetLang, kind: 'statement' }).name;
     keptShots.push({
       k: 'statement',
       say: baseText,
@@ -812,7 +1092,7 @@ export async function guardAndRepairBlueprint(params: {
         n: 'stack',
         p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: 'sparkles', role: 'hero', hero: true } },
+          ...(safetyIcon ? [{ n: 'icon', p: { name: safetyIcon, role: 'hero', hero: true } }] : []),
           { n: 'title', p: { text: baseText, size: 'lg' } },
         ],
       },

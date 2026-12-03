@@ -5,7 +5,11 @@ import {
   CallGeminiStreamOptions,
   filterModelsByKeyType,
   GeminiApiError,
+  isGenuineNetworkError,
+  isOverloadStatusOrMessage,
+  isRateLimitStatusOrMessage,
   normalizeModelId,
+  parseGoogleErrorDetails,
 } from '@/services/gemini';
 import {
   LlmAuthError,
@@ -13,6 +17,7 @@ import {
   LlmCapabilities,
   LlmError,
   LlmNetworkError,
+  LlmOverloadedError,
   LlmProvider,
   LlmRateLimitError,
   LlmRequest,
@@ -26,15 +31,6 @@ export type GeminiStreamTransport = (
   options: CallGeminiStreamOptions
 ) => Promise<CallGeminiResult>;
 
-function extractRetryAfterSec(msg: string): number | undefined {
-  const m = msg.match(/retry(?:\s+after|\s+in)?\s+(\d+(?:\.\d+)?)\s*s/i);
-  if (m) {
-    const val = Math.ceil(Number(m[1]));
-    if (Number.isFinite(val) && val > 0) return val;
-  }
-  return undefined;
-}
-
 export function classifyLlmError(err: unknown, requestedModel?: string): LlmError {
   if (err instanceof LlmError) {
     return err;
@@ -42,11 +38,23 @@ export function classifyLlmError(err: unknown, requestedModel?: string): LlmErro
 
   const msg = err instanceof Error ? err.message : String(err || 'Unknown model error');
   const lower = msg.toLowerCase();
-  const status = err instanceof GeminiApiError ? err.status : undefined;
-  const model =
-    (err instanceof GeminiApiError && err.model) || requestedModel || undefined;
-  const usage: LlmUsage | undefined =
-    err instanceof GeminiApiError && err.usage ? { ...err.usage } : undefined;
+  const apiErr = err instanceof GeminiApiError ? err : undefined;
+  const status =
+    apiErr?.status ??
+    (typeof err === 'object' && err !== null && typeof (err as { status?: unknown }).status === 'number'
+      ? (err as { status: number }).status
+      : undefined);
+  const model = apiErr?.model || requestedModel || undefined;
+  const usage: LlmUsage | undefined = apiErr?.usage ? { ...apiErr.usage } : undefined;
+  const metaOpts = {
+    status,
+    model,
+    usage,
+    attempts: apiErr?.attempts,
+    waitedMs: apiErr?.waitedMs,
+    modelChain: apiErr?.modelChain,
+    cause: err,
+  };
 
   if (
     status === 401 ||
@@ -57,31 +65,38 @@ export function classifyLlmError(err: unknown, requestedModel?: string): LlmErro
     lower.includes('invalid api key') ||
     lower.includes('permission_denied') ||
     lower.includes('permission denied') ||
-    (lower.includes('api key') && (lower.includes('invalid') || lower.includes('expired') || lower.includes('missing'))) ||
+    (lower.includes('api key') &&
+      (lower.includes('invalid') || lower.includes('expired') || lower.includes('missing'))) ||
     /\b40[13]\b/.test(lower)
   ) {
-    return new LlmAuthError(msg, { status: status ?? 403, model, usage, cause: err });
+    return new LlmAuthError(msg, { ...metaOpts, status: status ?? 403 });
   }
 
-  if (
-    status === 429 ||
-    lower.includes('429') ||
-    lower.includes('resource_exhausted') ||
-    lower.includes('quota') ||
-    lower.includes('rate limit') ||
-    lower.includes('too many requests')
-  ) {
+  const parsed = parseGoogleErrorDetails(
+    typeof err === 'object' && err !== null && 'error' in err ? err : undefined,
+    msg,
+    status
+  );
+
+  if (apiErr?.isRateLimit || parsed.isRateLimit || isRateLimitStatusOrMessage(status, msg)) {
     return new LlmRateLimitError(msg, {
+      ...metaOpts,
       status: status ?? 429,
-      model,
-      usage,
-      retryAfterSec: extractRetryAfterSec(msg),
-      cause: err,
+      retryAfterSec: apiErr?.retryAfterSec ?? parsed.retryAfterSec,
+      isDailyQuota: apiErr?.isDailyQuota ?? parsed.isDailyQuota,
+      quotaMetric: apiErr?.quotaMetric ?? parsed.quotaMetric,
+    });
+  }
+
+  if (apiErr?.isOverloaded || parsed.isOverloaded || isOverloadStatusOrMessage(status, msg)) {
+    return new LlmOverloadedError(msg, {
+      ...metaOpts,
+      status: status ?? 503,
     });
   }
 
   if (
-    (err instanceof GeminiApiError && (err.isIdleTimeout || err.isCallTimeout)) ||
+    (apiErr && (apiErr.isIdleTimeout || apiErr.isCallTimeout)) ||
     status === 504 ||
     lower.includes('timeout') ||
     lower.includes('timed out') ||
@@ -89,7 +104,11 @@ export function classifyLlmError(err: unknown, requestedModel?: string): LlmErro
     lower.includes('per-call cap') ||
     lower.includes('deadline')
   ) {
-    return new LlmTimeoutError(msg, { status: status ?? 504, model, usage, cause: err });
+    return new LlmTimeoutError(msg, { ...metaOpts, status: status ?? 504 });
+  }
+
+  if (isGenuineNetworkError(err) && status === undefined) {
+    return new LlmNetworkError(msg, metaOpts);
   }
 
   if (
@@ -108,10 +127,15 @@ export function classifyLlmError(err: unknown, requestedModel?: string): LlmErro
     lower.includes('schema') ||
     lower.includes('no compatible gemini model')
   ) {
-    return new LlmBadResponseError(msg, { status, model, usage, cause: err });
+    return new LlmBadResponseError(msg, metaOpts);
   }
 
-  return new LlmNetworkError(msg, { status, model, usage, cause: err });
+  // Only treat as LlmNetworkError if genuinely offline/transport-related
+  if (isGenuineNetworkError(err)) {
+    return new LlmNetworkError(msg, metaOpts);
+  }
+
+  return new LlmBadResponseError(msg, metaOpts);
 }
 
 export async function resolveGeminiModelId(requestedModel?: string): Promise<string> {
@@ -161,13 +185,17 @@ export class GeminiProvider implements LlmProvider {
         parts: request.parts,
         signal: request.signal,
         suppressToast: request.suppressToast ?? true,
-        retryCount: request.maxAttempts ? (Math.min(3, Math.max(1, request.maxAttempts)) as 1 | 2 | 3) : 1,
+        retryCount: request.maxAttempts
+          ? (Math.min(3, Math.max(1, request.maxAttempts)) as 1 | 2 | 3)
+          : 1,
       });
       return {
         text: res.text,
         modelUsed: res.modelUsed || model,
         usedFallback: res.usedFallback,
         attempts: res.attempts,
+        waitedMs: res.waitedMs,
+        modelChain: res.modelChain,
         finishReason: res.finishReason,
         usage: { ...res.usage },
         raw: res.raw,
@@ -205,6 +233,8 @@ export class GeminiProvider implements LlmProvider {
         modelUsed: res.modelUsed || model,
         usedFallback: res.usedFallback,
         attempts: res.attempts,
+        waitedMs: res.waitedMs,
+        modelChain: res.modelChain,
         finishReason: res.finishReason,
         usage: { ...res.usage },
         raw: res.raw,
@@ -263,6 +293,8 @@ export function createTransportLlmProvider(
           modelUsed: res.modelUsed || model,
           usedFallback: res.usedFallback,
           attempts: res.attempts,
+          waitedMs: res.waitedMs,
+          modelChain: res.modelChain,
           finishReason: res.finishReason,
           usage: { ...res.usage },
           raw: res.raw,

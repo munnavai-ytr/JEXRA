@@ -904,6 +904,9 @@ export function compileStructureOrVisualComponent(
     case 'icon': {
       trackComponent(ctx, 'icon');
       const iconName = normalizeIconName(p.name || p.icon);
+      if (!iconName) {
+        return { layers: [], minDuration: 1.5, readingWords: 0 };
+      }
       const roleStr = String(p.role || (p.hero === true ? 'hero' : p.inline === true ? 'inline' : '')).toLowerCase();
       const boxShortRatio = Math.min((box.w * ctx.width) / ctx.S, (box.h * ctx.height) / ctx.S);
       const isHero = roleStr === 'hero' || (roleStr !== 'inline' && roleStr !== 'card' && boxShortRatio >= 0.25);

@@ -497,8 +497,9 @@ export function NewProjectView() {
     }
   };
 
-  const handleGenerate = async () => {
-    if (!activeModel) {
+  const handleGenerate = async (overrideModel?: string) => {
+    const modelToUse = overrideModel?.trim() || activeModel;
+    if (!modelToUse) {
       setGenerating(false);
       addToast({
         type: 'error',
@@ -507,7 +508,12 @@ export function NewProjectView() {
       });
       return;
     }
+    if (overrideModel?.trim() && overrideModel.trim() !== settings.selectedModel) {
+      updateSettings({ selectedModel: overrideModel.trim() });
+    }
+    setGenerating(true);
     setGenError('');
+    setGenErrorInfo(null);
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -516,6 +522,7 @@ export function NewProjectView() {
       stage: 'plan',
       message: 'Saving draft & analysing your creative brief...',
       percent: 5,
+      modelUsed: modelToUse,
     });
 
     // Immediately upsert project row with status "draft"
@@ -553,7 +560,7 @@ export function NewProjectView() {
         duration: draft.duration,
         customDurationSeconds: draft.customDurationSeconds,
         resolution: settings.defaultResolution,
-        model: activeModel || undefined,
+        model: modelToUse || undefined,
         signal: controller.signal,
         onProgress: (p) => setGenProgress(p),
         onToast: addToast,
@@ -600,7 +607,11 @@ export function NewProjectView() {
         return;
       }
       console.error('[JEXRA Generation Error]', err);
-      const info = describeGeneratorError(err);
+      const info = describeGeneratorError(err, {
+        currentModel: modelToUse,
+        availableModels: models,
+        keyType: settings.keyType,
+      });
       const friendly = info.message || formatGeneratorError(err);
       addToast({ type: 'error', title: 'Generation failed', message: friendly });
       setGenError(friendly);
@@ -1104,12 +1115,23 @@ Rules:
               )}
               <button
                 type="button"
-                onClick={() => handleGenerate()}
+                onClick={() => void handleGenerate()}
                 className="min-h-[44px] px-4 rounded-xl jexra-gradient text-xs font-semibold inline-flex items-center gap-1.5"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>Try again</span>
               </button>
+              {genErrorInfo?.suggestedLiteModel &&
+                (genErrorInfo.isOverloaded || genErrorInfo.isRateLimit || genErrorInfo.isTimeout) && (
+                  <button
+                    type="button"
+                    onClick={() => void handleGenerate(genErrorInfo.suggestedLiteModel)}
+                    className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-accent)] inline-flex items-center gap-1.5"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Use {genErrorInfo.suggestedLiteModel}</span>
+                  </button>
+                )}
               <button
                 type="button"
                 onClick={() => void handleMakeBasicVersion()}
@@ -1117,7 +1139,7 @@ Rules:
                 className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-60"
               >
                 {makingBasicVersion && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>{makingBasicVersion ? 'Building...' : 'Make a basic version'}</span>
+                <span>{makingBasicVersion ? 'Building...' : 'Basic layout (no AI)'}</span>
               </button>
               <Link
                 href={isAuthErr ? '/settings?testKey=1' : '/settings'}

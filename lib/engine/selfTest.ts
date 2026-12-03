@@ -3,23 +3,32 @@ import {
   LlmAuthError,
   LlmBadResponseError,
   LlmNetworkError,
+  LlmOverloadedError,
   LlmProvider,
   LlmRateLimitError,
   LlmTimeoutError,
 } from '@/lib/llm/provider';
 import { classifyLlmError } from '@/lib/llm/geminiProvider';
 import { useAppStore } from '@/store/useAppStore';
-import { analyzeEngineInput } from './analysis';
+import { analyzeEngineInput, stripScriptTimestamps } from './analysis';
 import { BRAIN_CORE } from './brain/core';
 import { buildBrain, describeComponentsForPrompt } from './brain/modules';
-import { guardAndRepairBlueprint, inspectShotContent } from './contentGuard';
+import { parseHighlightRuns, shortenTextForLevel } from './components/helpers';
+import { dedupeShotListsAndConvertSparse, guardAndRepairBlueprint, inspectShotContent } from './contentGuard';
 import {
   computeTextOnlyPercent,
   countDistinctMotionTypes,
   editBlueprintShots,
   getEarliestForegroundChange,
 } from './editor';
+import {
+  evaluateFactCoverage,
+  extractSourceFacts,
+  normalizeDigitsToLatin,
+} from './factCoverage';
 import { buildSmartFallbackDocument } from './fallback';
+import { pickIcon } from './iconPicker';
+import { getLabels } from './labels';
 import {
   ENGINE_LOOKS,
   LOOK_IDS,
@@ -41,18 +50,28 @@ import {
   enforceWordBudget,
   truncateWordsCleanly,
 } from './wordBudget';
-import { getDimensionsForAspect } from '@/lib/sceneSchema';
+import { getDimensionsForAspect, SceneDocument } from '@/lib/sceneSchema';
 import {
   createRendererCache,
   FrameInfoReport,
   getSceneStartTimes,
   renderFrame,
+  StyledPillReport,
+  TextBoxReport,
 } from '@/src/lib/renderer';
 import { compileAndPolishBlueprint, runStudioEngine } from '@/services/engine';
 import { enforceFreeShotCap, sanitizeFreeTree } from '@/services/engine/blueprint';
 import { GeminiStreamTransport, ReportAccumulator } from '@/services/engine/reliableGemini';
 import { buildContactSheets, packContactSheetLayout, reviewRenderedVideoWithAi } from '@/services/engine/reviewer';
-import { callGeminiStream, GeminiApiError } from '@/services/gemini';
+import {
+  callGeminiStream,
+  GeminiApiError,
+  isModelHealthy,
+  markModelFailure,
+  parseGoogleErrorDetails,
+  resetModelHealth,
+  selectHealthyModelQueue,
+} from '@/services/gemini';
 
 export interface AspectSelfTestResult {
   aspect: AspectRatio;
@@ -1327,6 +1346,379 @@ async function runBrain2OfflineSuites(): Promise<V2SelfTestSuiteResult[]> {
   return results;
 }
 
+interface MockDrawRecord {
+  kind: 'fillRect' | 'fillText' | 'fillPath';
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  text?: string;
+  fillStyle?: string;
+}
+
+function parseHexToRgba(hex: string): [number, number, number, number] {
+  const clean = (hex || '').trim().replace('#', '');
+  if (clean.length === 3) {
+    return [
+      parseInt(clean[0] + clean[0], 16) || 18,
+      parseInt(clean[1] + clean[1], 16) || 22,
+      parseInt(clean[2] + clean[2], 16) || 32,
+      255,
+    ];
+  }
+  if (clean.length >= 6) {
+    return [
+      parseInt(clean.slice(0, 2), 16) || 18,
+      parseInt(clean.slice(2, 4), 16) || 22,
+      parseInt(clean.slice(4, 6), 16) || 32,
+      255,
+    ];
+  }
+  return [40, 120, 220, 255];
+}
+
+function parseFontPxFromCss(fontCss: string): number {
+  const m = (fontCss || '').match(/(\d+(?:\.\d+)?)px/);
+  return m ? Math.max(6, Number(m[1])) : 24;
+}
+
+function measureProportionalKerningText(text: string, fontCss: string): number {
+  const fontSize = parseFontPxFromCss(fontCss);
+  const isBold = /\b(?:700|800|900|bold)\b/i.test(fontCss);
+  const weightScale = isBold ? 1.04 : 1.0;
+  let total = 0;
+  const chars = Array.from(text || '');
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    const code = ch.charCodeAt(0);
+    let adv = 0.56;
+    if (ch === ' ') adv = 0.3;
+    else if (',.;:!|\'"'.includes(ch)) adv = 0.28;
+    else if (code >= 0x0980 && code <= 0x09ff) {
+      // Bengali consonants/vowels vs combining marks/virama
+      if (code === 0x09cd || (code >= 0x09be && code <= 0x09cc) || code === 0x0982 || code === 0x0981) {
+        adv = 0.34;
+      } else {
+        adv = 0.64;
+      }
+    } else if ('mwMW@#%&'.includes(ch)) {
+      adv = 0.82;
+    } else if ('ilIjtf1'.includes(ch)) {
+      adv = 0.36;
+    }
+    // Simulate realistic deterministic non-linear kerning pair deltas (so measure(a+b) !== measure(a)+measure(b))
+    if (i > 0) {
+      const prevCode = chars[i - 1].charCodeAt(0);
+      if (code === 0x09cd || prevCode === 0x09cd) {
+        adv -= 0.08;
+      } else if ((prevCode ^ code) % 7 === 0 && ch !== ' ' && chars[i - 1] !== ' ') {
+        adv -= 0.03;
+      }
+    }
+    total += Math.max(0.18, adv) * fontSize * weightScale;
+  }
+  return total;
+}
+
+function createMockNodeCanvasContext(
+  w: number,
+  h: number,
+  options?: { drawLog?: MockDrawRecord[] }
+): CanvasRenderingContext2D {
+  const buf = new Uint8ClampedArray(w * h * 4);
+  const stateStack: Array<{
+    fillStyle: unknown;
+    strokeStyle: unknown;
+    globalAlpha: number;
+    font: string;
+    lineWidth: number;
+    textAlign: CanvasTextAlign;
+    textBaseline: CanvasTextBaseline;
+    tx: number;
+    ty: number;
+    sx: number;
+    sy: number;
+  }> = [];
+
+  let fillStyle: unknown = '#FFFFFF';
+  let strokeStyle: unknown = '#FFFFFF';
+  let globalAlpha = 1;
+  let font = '600 24px Inter, sans-serif';
+  let lineWidth = 2;
+  let textAlign: CanvasTextAlign = 'left';
+  let textBaseline: CanvasTextBaseline = 'top';
+  let tx = 0;
+  let ty = 0;
+  let sx = 1;
+  let sy = 1;
+
+  let pathMinX = Infinity;
+  let pathMinY = Infinity;
+  let pathMaxX = -Infinity;
+  let pathMaxY = -Infinity;
+
+  const paintRectPx = (rx: number, ry: number, rw: number, rh: number, style: unknown) => {
+    const x0 = Math.max(0, Math.floor(tx + rx * sx));
+    const y0 = Math.max(0, Math.floor(ty + ry * sy));
+    const x1 = Math.min(w, Math.ceil(tx + (rx + rw) * sx));
+    const y1 = Math.min(h, Math.ceil(ty + (ry + rh) * sy));
+    if (x1 <= x0 || y1 <= y0) return;
+
+    const rgba =
+      typeof style === 'string'
+        ? parseHexToRgba(style)
+        : style && typeof style === 'object' && '__firstColor' in style
+          ? parseHexToRgba(String((style as { __firstColor: string }).__firstColor))
+          : ([120, 140, 210, 255] as [number, number, number, number]);
+
+    const a = Math.max(0, Math.min(1, globalAlpha));
+    if (a <= 0.01) return;
+
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const idx = (y * w + x) * 4;
+        if (a >= 0.99) {
+          buf[idx] = rgba[0];
+          buf[idx + 1] = rgba[1];
+          buf[idx + 2] = rgba[2];
+          buf[idx + 3] = 255;
+        } else {
+          buf[idx] = Math.round(buf[idx] * (1 - a) + rgba[0] * a);
+          buf[idx + 1] = Math.round(buf[idx + 1] * (1 - a) + rgba[1] * a);
+          buf[idx + 2] = Math.round(buf[idx + 2] * (1 - a) + rgba[2] * a);
+          buf[idx + 3] = 255;
+        }
+      }
+    }
+  };
+
+  const trackPt = (x: number, y: number) => {
+    if (x < pathMinX) pathMinX = x;
+    if (x > pathMaxX) pathMaxX = x;
+    if (y < pathMinY) pathMinY = y;
+    if (y > pathMaxY) pathMaxY = y;
+  };
+
+  const mockGrad = () => {
+    const g = {
+      __firstColor: '#111827',
+      addColorStop(_off: number, color: string) {
+        if (g.__firstColor === '#111827') g.__firstColor = color;
+      },
+    };
+    return g;
+  };
+
+  const ctx = {
+    canvas: { width: w, height: h },
+    get fillStyle() {
+      return fillStyle;
+    },
+    set fillStyle(v: unknown) {
+      fillStyle = v;
+    },
+    get strokeStyle() {
+      return strokeStyle;
+    },
+    set strokeStyle(v: unknown) {
+      strokeStyle = v;
+    },
+    get globalAlpha() {
+      return globalAlpha;
+    },
+    set globalAlpha(v: number) {
+      globalAlpha = v;
+    },
+    get font() {
+      return font;
+    },
+    set font(v: string) {
+      font = v;
+    },
+    get lineWidth() {
+      return lineWidth;
+    },
+    set lineWidth(v: number) {
+      lineWidth = v;
+    },
+    get textAlign() {
+      return textAlign;
+    },
+    set textAlign(v: CanvasTextAlign) {
+      textAlign = v;
+    },
+    get textBaseline() {
+      return textBaseline;
+    },
+    set textBaseline(v: CanvasTextBaseline) {
+      textBaseline = v;
+    },
+    save() {
+      stateStack.push({
+        fillStyle,
+        strokeStyle,
+        globalAlpha,
+        font,
+        lineWidth,
+        textAlign,
+        textBaseline,
+        tx,
+        ty,
+        sx,
+        sy,
+      });
+    },
+    restore() {
+      const prev = stateStack.pop();
+      if (!prev) return;
+      fillStyle = prev.fillStyle;
+      strokeStyle = prev.strokeStyle;
+      globalAlpha = prev.globalAlpha;
+      font = prev.font;
+      lineWidth = prev.lineWidth;
+      textAlign = prev.textAlign;
+      textBaseline = prev.textBaseline;
+      tx = prev.tx;
+      ty = prev.ty;
+      sx = prev.sx;
+      sy = prev.sy;
+    },
+    translate(dx: number, dy: number) {
+      tx += dx * sx;
+      ty += dy * sy;
+    },
+    scale(fx: number, fy: number) {
+      sx *= fx;
+      sy *= fy;
+    },
+    rotate() {},
+    setTransform() {},
+    setLineDash() {},
+    createLinearGradient: mockGrad,
+    createRadialGradient: mockGrad,
+    beginPath() {
+      pathMinX = Infinity;
+      pathMinY = Infinity;
+      pathMaxX = -Infinity;
+      pathMaxY = -Infinity;
+    },
+    closePath() {},
+    moveTo(x: number, y: number) {
+      trackPt(x, y);
+    },
+    lineTo(x: number, y: number) {
+      trackPt(x, y);
+    },
+    quadraticCurveTo(_cpx: number, _cpy: number, x: number, y: number) {
+      trackPt(x, y);
+    },
+    bezierCurveTo(_c1x: number, _c1y: number, _c2x: number, _c2y: number, x: number, y: number) {
+      trackPt(x, y);
+    },
+    arc(cx: number, cy: number, r: number) {
+      trackPt(cx - r, cy - r);
+      trackPt(cx + r, cy + r);
+    },
+    rect(x: number, y: number, rw: number, rh: number) {
+      trackPt(x, y);
+      trackPt(x + rw, y + rh);
+    },
+    roundRect(x: number, y: number, rw: number, rh: number) {
+      trackPt(x, y);
+      trackPt(x + rw, y + rh);
+    },
+    clip() {},
+    clearRect(x: number, y: number, rw: number, rh: number) {
+      paintRectPx(x, y, rw, rh, '#000000');
+    },
+    fillRect(x: number, y: number, rw: number, rh: number) {
+      options?.drawLog?.push({
+        kind: 'fillRect',
+        x: tx + x * sx,
+        y: ty + y * sy,
+        w: rw * sx,
+        h: rh * sy,
+        fillStyle: typeof fillStyle === 'string' ? fillStyle : undefined,
+      });
+      paintRectPx(x, y, rw, rh, fillStyle);
+    },
+    strokeRect(x: number, y: number, rw: number, rh: number) {
+      paintRectPx(x, y, rw, lineWidth, strokeStyle);
+      paintRectPx(x, y + rh - lineWidth, rw, lineWidth, strokeStyle);
+    },
+    fill() {
+      if (Number.isFinite(pathMinX) && pathMaxX > pathMinX && pathMaxY > pathMinY) {
+        const pw = pathMaxX - pathMinX;
+        const ph = pathMaxY - pathMinY;
+        options?.drawLog?.push({
+          kind: 'fillPath',
+          x: tx + pathMinX * sx,
+          y: ty + pathMinY * sy,
+          w: pw * sx,
+          h: ph * sy,
+          fillStyle: typeof fillStyle === 'string' ? fillStyle : undefined,
+        });
+        paintRectPx(pathMinX, pathMinY, pw, ph, fillStyle);
+      }
+    },
+    stroke() {
+      if (Number.isFinite(pathMinX) && pathMaxX >= pathMinX && pathMaxY >= pathMinY) {
+        paintRectPx(
+          pathMinX,
+          pathMinY,
+          Math.max(2, pathMaxX - pathMinX),
+          Math.max(2, pathMaxY - pathMinY),
+          strokeStyle
+        );
+      }
+    },
+    measureText(text: string) {
+      return { width: measureProportionalKerningText(text, font) } as TextMetrics;
+    },
+    fillText(text: string, x: number, y: number) {
+      const fPx = parseFontPxFromCss(font);
+      const tw = measureProportionalKerningText(text, font);
+      const left = textAlign === 'center' ? x - tw / 2 : textAlign === 'right' ? x - tw : x;
+      options?.drawLog?.push({
+        kind: 'fillText',
+        x: tx + left * sx,
+        y: ty + y * sy,
+        w: tw * sx,
+        h: fPx * sy,
+        text,
+        fillStyle: typeof fillStyle === 'string' ? fillStyle : undefined,
+      });
+      paintRectPx(left, y, tw, fPx * 0.85, fillStyle);
+    },
+    strokeText() {},
+    drawImage() {},
+    getImageData() {
+      return { data: buf, width: w, height: h } as ImageData;
+    },
+  };
+
+  return ctx as unknown as CanvasRenderingContext2D;
+}
+
+function createTestCanvas2DContext(
+  w: number,
+  h: number
+): CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null {
+  const canvas =
+    typeof OffscreenCanvas !== 'undefined'
+      ? new OffscreenCanvas(w, h)
+      : typeof document !== 'undefined'
+        ? Object.assign(document.createElement('canvas'), { width: w, height: h })
+        : null;
+  const realCtx = canvas?.getContext('2d') as
+    | CanvasRenderingContext2D
+    | OffscreenCanvasRenderingContext2D
+    | null
+    | undefined;
+  if (realCtx) return realCtx;
+  return createMockNodeCanvasContext(w, h);
+}
+
 function measureCanvasForegroundInk(
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   width: number,
@@ -1401,17 +1793,7 @@ async function runFix3aOfflineSuites(): Promise<V2SelfTestSuiteResult[]> {
     const starts = getSceneStartTimes(doc);
     const w = 180;
     const h = 320;
-    const canvas =
-      typeof OffscreenCanvas !== 'undefined'
-        ? new OffscreenCanvas(w, h)
-        : typeof document !== 'undefined'
-          ? Object.assign(document.createElement('canvas'), { width: w, height: h })
-          : null;
-    const ctx = canvas?.getContext('2d') as
-      | CanvasRenderingContext2D
-      | OffscreenCanvasRenderingContext2D
-      | null
-      | undefined;
+    const ctx = createTestCanvas2DContext(w, h);
 
     if (!ctx) {
       failures.push('Canvas context unavailable for transition continuity test');
@@ -2223,17 +2605,7 @@ async function runArt3bOfflineSuites(): Promise<V2SelfTestSuiteResult[]> {
 
     const w = 180;
     const h = 320;
-    const canvas =
-      typeof OffscreenCanvas !== 'undefined'
-        ? new OffscreenCanvas(w, h)
-        : typeof document !== 'undefined'
-          ? Object.assign(document.createElement('canvas'), { width: w, height: h })
-          : null;
-    const ctx = canvas?.getContext('2d') as
-      | CanvasRenderingContext2D
-      | OffscreenCanvasRenderingContext2D
-      | null
-      | undefined;
+    const ctx = createTestCanvas2DContext(w, h);
 
     if (!ctx) {
       failures.push('Canvas context unavailable for transition test');
@@ -2278,6 +2650,703 @@ async function runArt3bOfflineSuites(): Promise<V2SelfTestSuiteResult[]> {
         failures.length === 0
           ? `3-stop gradients, grain, blob speed, motif & 24fps accent-wipe (idx ${accentWipeIdx}) + scale-through (idx ${scaleThroughIdx}) verified`
           : failures.slice(0, 4).join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  return results;
+}
+
+async function runFix4OfflineSuites(): Promise<V2SelfTestSuiteResult[]> {
+  const results: V2SelfTestSuiteResult[] = [];
+
+  // 1) Error classification table (503, 500, 429 retryDelay vs daily quota, 403/401, genuine network)
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+
+    const err503 = parseGoogleErrorDetails(
+      { error: { message: 'This model is currently experiencing high demand. Spikes in demand are usual.' } },
+      'Model failed (503)',
+      503
+    );
+    const classified503 = classifyLlmError(
+      new GeminiApiError(err503.message, {
+        status: 503,
+        isOverloaded: err503.isOverloaded,
+        isTransient: true,
+      }),
+      'gemini-2.5-flash'
+    );
+    if (!(classified503 instanceof LlmOverloadedError)) {
+      failures.push(`503 mapped to ${classified503.name} instead of LlmOverloadedError`);
+    }
+
+    const err500 = parseGoogleErrorDetails(
+      { error: { message: 'Internal error encountered.' } },
+      'Internal server error',
+      500
+    );
+    const classified500 = classifyLlmError(
+      new GeminiApiError(err500.message, {
+        status: 500,
+        isOverloaded: err500.isOverloaded,
+        isTransient: true,
+      }),
+      'gemini-2.5-flash'
+    );
+    if (!(classified500 instanceof LlmOverloadedError)) {
+      failures.push(`500 mapped to ${classified500.name} instead of LlmOverloadedError`);
+    }
+
+    const err429Minute = parseGoogleErrorDetails(
+      {
+        error: {
+          message: 'Resource has been exhausted (429).',
+          details: [
+            { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '12s' },
+            {
+              '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+              violations: [{ quotaMetric: 'generativelanguage.googleapis.com/generate_requests_per_minute' }],
+            },
+          ],
+        },
+      },
+      '429',
+      429
+    );
+    const classified429Min = classifyLlmError(
+      new GeminiApiError(err429Minute.message, {
+        status: 429,
+        isRateLimit: true,
+        isDailyQuota: err429Minute.isDailyQuota,
+        retryAfterSec: err429Minute.retryAfterSec,
+        isTransient: true,
+      }),
+      'gemini-2.5-flash'
+    );
+    if (!(classified429Min instanceof LlmRateLimitError) || classified429Min.retryAfterSec !== 12 || classified429Min.isDailyQuota) {
+      failures.push(`429 minute mismatch: retryAfter=${classified429Min.retryAfterSec}, daily=${classified429Min instanceof LlmRateLimitError ? classified429Min.isDailyQuota : 'n/a'}`);
+    }
+
+    const err429Daily = parseGoogleErrorDetails(
+      {
+        error: {
+          message: 'Quota exceeded for quota metric GenerateRequestsPerDayPerProjectPerModel',
+          details: [
+            {
+              '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+              violations: [{ quotaId: 'GenerateRequestsPerDayPerProjectPerModel' }],
+            },
+          ],
+        },
+      },
+      '429',
+      429
+    );
+    const classified429Daily = classifyLlmError(
+      new GeminiApiError(err429Daily.message, {
+        status: 429,
+        isRateLimit: true,
+        isDailyQuota: err429Daily.isDailyQuota,
+      }),
+      'gemini-2.5-flash'
+    );
+    if (!(classified429Daily instanceof LlmRateLimitError) || !classified429Daily.isDailyQuota) {
+      failures.push('429 per-day quota not flagged with isDailyQuota=true');
+    }
+
+    const auth401 = classifyLlmError(new GeminiApiError('401 UNAUTHENTICATED', { status: 401 }), 'gemini-2.5-flash');
+    const netOffline = classifyLlmError(new TypeError('Failed to fetch'), 'gemini-2.5-flash');
+    if (!(auth401 instanceof LlmAuthError)) failures.push('401 not mapped to LlmAuthError');
+    if (!(netOffline instanceof LlmNetworkError)) failures.push('TypeError fetch not mapped to LlmNetworkError');
+
+    results.push({
+      name: 'FIX 4: Error Classification Table',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? '503/500->LlmOverloadedError, 429 retryDelay=12s vs daily quota, 401->LlmAuthError, offline->LlmNetworkError'
+          : failures.join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 2) Retry & failover simulation (503, 503, 503, 200 + 2x overload 10m cooldown & recovery + lite-first ordering)
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+    resetModelHealth();
+    try {
+      let nowMs = 1_700_000_000_000;
+      const recordedWaits: number[] = [];
+      let callCount = 0;
+
+      const models = [
+        { id: 'gemini-2.5-pro', name: 'models/gemini-2.5-pro', displayName: 'Pro', description: '', supportedGenerationMethods: ['generateContent'] },
+        { id: 'gemini-2.5-flash', name: 'models/gemini-2.5-flash', displayName: 'Flash', description: '', supportedGenerationMethods: ['generateContent'] },
+        { id: 'gemini-2.5-flash-lite', name: 'models/gemini-2.5-flash-lite', displayName: 'Flash Lite', description: '', supportedGenerationMethods: ['generateContent'] },
+      ];
+
+      const encoder = new TextEncoder();
+      const mockFetchRetry: typeof fetch = async () => {
+        callCount += 1;
+        if (callCount <= 3) {
+          return new Response(
+            JSON.stringify({ error: { message: 'This model is currently experiencing high demand' } }),
+            { status: 503, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        const sse = `data: ${JSON.stringify({
+          candidates: [{ content: { parts: [{ text: '{"recovered":true}' }] }, finishReason: 'STOP' }],
+          usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 8, totalTokenCount: 20 },
+        })}\n\n`;
+        const stream = new ReadableStream({
+          start(ctrl) {
+            ctrl.enqueue(encoder.encode(sse));
+            ctrl.close();
+          },
+        });
+        return new Response(stream, { status: 200 });
+      };
+
+      const res4 = await callGeminiStream('test 4th attempt', {
+        apiKey: 'test-key',
+        keyType: 'paid',
+        model: 'gemini-2.5-flash',
+        availableModels: models,
+        backupEnabled: true,
+        fallbackOrder: ['gemini-2.5-pro', 'gemini-2.5-flash-lite'],
+        suppressToast: true,
+        suppressSwitchToast: true,
+        _fetch: mockFetchRetry,
+        _now: () => nowMs,
+        _sleep: async (ms: number) => {
+          recordedWaits.push(ms);
+          nowMs += ms;
+        },
+      });
+
+      if (res4.attempts !== 4 || res4.modelUsed !== 'gemini-2.5-flash' || res4.usedFallback) {
+        failures.push(`Expected 4th-attempt primary recovery, got attempts=${res4.attempts}, model=${res4.modelUsed}, fb=${res4.usedFallback}`);
+      }
+      if (recordedWaits.join(',') !== '1500,3000,6000') {
+        failures.push(`Expected overload backoff [1500,3000,6000], got [${recordedWaits.join(',')}]`);
+      }
+
+      // Check lite-first ordering among backups
+      const healthyQ = selectHealthyModelQueue({
+        primaryModel: 'gemini-2.5-flash',
+        eligibleModels: models,
+        fallbackOrder: ['gemini-2.5-pro', 'gemini-2.5-flash-lite'],
+        backupEnabled: true,
+        now: nowMs,
+      });
+      if (healthyQ.queue[1] !== 'gemini-2.5-flash-lite') {
+        failures.push(`Expected lite-first backup ordering, got queue=[${healthyQ.queue.join(',')}]`);
+      }
+
+      // Trigger 2 consecutive overloads -> 10m cooldown -> skip primary -> recover after 10m
+      resetModelHealth();
+      markModelFailure('gemini-2.5-flash', { isOverloaded: true }, nowMs);
+      markModelFailure('gemini-2.5-flash', { isOverloaded: true }, nowMs + 100);
+      if (isModelHealthy('gemini-2.5-flash', nowMs + 5000)) {
+        failures.push('Expected gemini-2.5-flash unhealthy after 2 consecutive overloads');
+      }
+      const cooldownQ = selectHealthyModelQueue({
+        primaryModel: 'gemini-2.5-flash',
+        eligibleModels: models,
+        fallbackOrder: ['gemini-2.5-pro', 'gemini-2.5-flash-lite'],
+        backupEnabled: true,
+        now: nowMs + 5000,
+      });
+      if (cooldownQ.queue[0] !== 'gemini-2.5-flash-lite') {
+        failures.push(`Expected cooldown queue to pick lite backup first, got [${cooldownQ.queue.join(',')}]`);
+      }
+      if (!isModelHealthy('gemini-2.5-flash', nowMs + 10 * 60 * 1000 + 200)) {
+        failures.push('Model did not recover cleanly after 10m cooldown expiry');
+      }
+    } finally {
+      resetModelHealth();
+    }
+
+    results.push({
+      name: 'FIX 4: 4-Attempt Overload Retry, Cooldown & Lite-First Failover',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? '503x3+200 recovered on 4th attempt ([1500,3000,6000]ms), lite-first backup, 10m cooldown + recovery'
+          : failures.join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 3) Timestamp stripping & Auto duration computation
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+
+    const rawScript = [
+      'Script 8..',
+      '[00:00] Welcome to smart studio budgeting.',
+      '00:25 - Save ৪৮,০০০ টাকা every year without stress.',
+      '00:01:24 Keep your emergency reserve untouched.',
+    ].join('\n');
+
+    const stripped = stripScriptTimestamps(rawScript);
+    if (/\b00:25\b|\b00:01:24\b|Script 8/i.test(stripped.text)) {
+      failures.push(`Timestamps/headers leaked into stripped text: "${stripped.text}"`);
+    }
+    if (stripped.lastTimestampSec !== 84) {
+      failures.push(`Expected lastTimestampSec=84, got ${stripped.lastTimestampSec}`);
+    }
+
+    const analysis = analyzeEngineInput({
+      title: 'Script 8..',
+      mode: 'script',
+      scriptText: rawScript,
+      duration: 'auto',
+    });
+    if (analysis.narrationSeconds !== 84 || analysis.targetSeconds !== 84) {
+      failures.push(`Expected narrationSeconds=84 & auto targetSeconds=84, got ${analysis.narrationSeconds}/${analysis.targetSeconds}`);
+    }
+    if (/\d{2}:\d{2}/.test(analysis.sourceText)) {
+      failures.push('analysis.sourceText still contains MM:SS timestamp');
+    }
+
+    const shortClamped = analyzeEngineInput({
+      mode: 'script',
+      scriptText: '[00:08] Quick short clip.',
+      duration: 'auto',
+    });
+    const longClamped = analyzeEngineInput({
+      mode: 'script',
+      scriptText: '[04:00] Very long documentary narration ending here.',
+      duration: 'auto',
+    });
+    if (shortClamped.targetSeconds !== 20) failures.push(`Expected min clamp 20s, got ${shortClamped.targetSeconds}s`);
+    if (longClamped.targetSeconds !== 180) failures.push(`Expected max clamp 180s, got ${longClamped.targetSeconds}s`);
+
+    results.push({
+      name: 'FIX 4: Timestamp Stripping & Auto Duration',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? 'Stripped headers & [00:00]/00:25/00:01:24 -> narrationSeconds=84 -> auto target=84s; [20..180] clamps ok'
+          : failures.join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 4) Text fit on Bengali long unbroken tokens ("৪৮,০০০ টাকা" & "৪৮হাজার") across 9:16 & 1:1
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+
+    for (const aspect of ['9:16', '1:1'] as const) {
+      const dims = getDimensionsForAspect(aspect, '1080p');
+      const doc: SceneDocument = {
+        meta: {
+          title: 'Bengali Long Token Fit',
+          aspect,
+          width: dims.width,
+          height: dims.height,
+          fps: 30,
+          totalDuration: 4,
+          language: 'bn',
+          palette: ['#0B0B10', '#F5C451', '#38BDF8', '#F8FAFC'],
+          fontFamily: 'Hind Siliguri',
+        },
+        scenes: [
+          {
+            id: 'bn_fit_scene',
+            duration: 4,
+            narration: 'Bengali text fit test',
+            background: { type: 'gradient', colors: ['#0B0B10', '#111827', '#1E293B'], angle: 135 },
+            transitionOut: { type: 'none', duration: 0 },
+            layers: [
+              {
+                id: 'plain_bn_48k',
+                type: 'text',
+                text: '৪৮,০০০ টাকা আয় করুন এখনই',
+                x: 0.5,
+                y: 0.3,
+                maxWidth: 0.96, // intentionally wider than 0.88 cap to test ceiling clamping
+                fontSize: 130,
+                fontWeight: '800',
+                color: '#F8FAFC',
+                align: 'center',
+                anchor: 'center',
+                start: 0,
+                end: 4,
+                animations: [],
+              },
+              {
+                id: 'plain_bn_unbroken',
+                type: 'text',
+                text: '৪৮হাজার',
+                x: 0.5,
+                y: 0.5,
+                maxWidth: 0.42,
+                fontSize: 165,
+                fontWeight: '900',
+                color: '#F5C451',
+                align: 'center',
+                anchor: 'center',
+                start: 0,
+                end: 4,
+                animations: [],
+              },
+              {
+                id: 'styled_bn_unbroken',
+                type: 'text',
+                text: 'মোট ৪৮হাজার টাকা',
+                runs: parseHighlightRuns('মোট **৪৮হাজার** টাকা', '#F8FAFC', '#F5C451', '#0B0B10', false).runs,
+                x: 0.5,
+                y: 0.72,
+                maxWidth: 0.92,
+                fontSize: 132,
+                fontWeight: '800',
+                color: '#F8FAFC',
+                align: 'center',
+                anchor: 'center',
+                start: 0,
+                end: 4,
+                animations: [],
+              },
+            ],
+          },
+        ],
+      };
+
+      const drawLog: MockDrawRecord[] = [];
+      const mockCtx = createMockNodeCanvasContext(dims.width, dims.height, { drawLog });
+      const boxes: TextBoxReport[] = [];
+      renderFrame(mockCtx, doc, 1.0, dims.width, dims.height, {
+        cache: createRendererCache(),
+        onTextBox: (b) => boxes.push(b),
+      });
+
+      if (boxes.length !== 3) {
+        failures.push(`${aspect}: expected 3 text boxes, got ${boxes.length}`);
+      }
+      for (const b of boxes) {
+        if (b.w > dims.width * 0.88 + 0.5) {
+          failures.push(`${aspect} ${b.layerId}: box.w=${b.w.toFixed(1)} > 0.88*${dims.width} (${(dims.width * 0.88).toFixed(1)})`);
+        }
+        if (b.x < -0.5 || b.x + b.w > dims.width + 0.5) {
+          failures.push(`${aspect} ${b.layerId}: clipped [${b.x.toFixed(1)}..${(b.x + b.w).toFixed(1)}] outside [0..${dims.width}]`);
+        }
+      }
+      const unbrokenDrawCount = drawLog.filter((d) => d.kind === 'fillText' && d.text?.includes('৪৮হাজার')).length;
+      if (unbrokenDrawCount < 2) {
+        failures.push(`${aspect}: expected unbroken token "৪৮হাজার" to stay intact via font shrink, drawCount=${unbrokenDrawCount}`);
+      }
+    }
+
+    results.push({
+      name: 'FIX 4: Text Fit on Bengali Long Tokens',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? '9:16 & 1:1 plain + styled "৪৮,০০০ টাকা" & "৪৮হাজার" shrunk smoothly, <= 0.88W, 0 clipping'
+          : failures.slice(0, 4).join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 5) Highlight pill alignment (<= 2px under proportional + kerning measureText & letterSpacing)
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+    const samples = [
+      { id: 'p_center', align: 'center' as const, ls: 0, markup: 'আপনার **৪৮,০০০ টাকা** আয় বাড়ান' },
+      { id: 'p_left', align: 'left' as const, ls: 2, markup: 'প্রথমত **ক্যামেরা সেটআপ** ঠিক করুন এখন' },
+      { id: 'p_multi', align: 'center' as const, ls: 1.5, markup: '**দ্রুত কাজ** এবং **সঠিক কৌশল** শিখুন' },
+      { id: 'p_right', align: 'right' as const, ls: 0, markup: 'মাত্র **৫ মিনিটে** শুরু করুন' },
+    ];
+
+    let verifiedPills = 0;
+    for (const sample of samples) {
+      const drawLog: MockDrawRecord[] = [];
+      const mockCtx = createMockNodeCanvasContext(1080, 1080, { drawLog });
+      const pills: StyledPillReport[] = [];
+      const doc: SceneDocument = {
+        meta: {
+          title: 'Pill Align Test',
+          aspect: '1:1',
+          width: 1080,
+          height: 1080,
+          fps: 30,
+          totalDuration: 4,
+          language: 'bn',
+          palette: ['#0B0B10', '#F5C451', '#38BDF8', '#F8FAFC'],
+          fontFamily: 'Hind Siliguri',
+        },
+        scenes: [
+          {
+            id: 'pill_scene',
+            duration: 4,
+            narration: 'Pill alignment test',
+            background: { type: 'gradient', colors: ['#0B0B10', '#111827', '#1E293B'], angle: 135 },
+            transitionOut: { type: 'none', duration: 0 },
+            layers: [
+              {
+                id: sample.id,
+                type: 'text',
+                text: sample.markup.replace(/\*\*/g, ''),
+                runs: parseHighlightRuns(sample.markup, '#F8FAFC', '#F5C451', '#0B0B10', false).runs,
+                x: 0.5,
+                y: 0.5,
+                maxWidth: 0.84,
+                fontSize: 72,
+                fontWeight: '700',
+                letterSpacing: sample.ls,
+                color: '#F8FAFC',
+                align: sample.align,
+                anchor: 'center',
+                start: 0,
+                end: 4,
+                animations: [],
+              },
+            ],
+          },
+        ],
+      };
+
+      renderFrame(mockCtx, doc, 1.5, 1080, 1080, {
+        cache: createRendererCache(),
+        onStyledPill: (info) => pills.push(info),
+      });
+
+      if (pills.length === 0) {
+        failures.push(`${sample.id}: no highlight pills emitted`);
+        continue;
+      }
+
+      for (const pill of pills) {
+        verifiedPills += 1;
+        const leftPad = pill.glyphX - pill.pillX;
+        const rightPad = pill.pillX + pill.pillW - (pill.glyphX + pill.glyphW);
+        if (Math.abs(leftPad - rightPad) > 2.0) {
+          failures.push(`${sample.id} ("${pill.text}"): asymmetric pill padding left=${leftPad.toFixed(2)} right=${rightPad.toFixed(2)}`);
+        }
+        const matchingTextDraw = drawLog.find(
+          (d) => d.kind === 'fillText' && d.text === pill.text && Math.abs(d.x - pill.glyphX) <= 2.0
+        );
+        const matchingPillDraw = drawLog.find(
+          (d) => d.kind === 'fillPath' && Math.abs(d.x - pill.pillX) <= 2.0 && Math.abs(d.w - pill.pillW) <= 2.0
+        );
+        if (!matchingTextDraw || !matchingPillDraw) {
+          failures.push(`${sample.id} ("${pill.text}"): rendered draw coordinates drifted >2px from pill report`);
+        }
+      }
+    }
+
+    results.push({
+      name: 'FIX 4: Highlight Pill Alignment (<=2px)',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? `${verifiedPills} Bengali pills verified under proportional kerning & letterSpacing (<= 2px drift)`
+          : failures.join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 6) Duplicate-item, headline-echo & ellipsis ban guard
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+
+    const dupShot: BlueprintShot = {
+      k: 'checklist',
+      say: 'ফ্রিল্যান্সিং শুরু করার জন্য সঠিক একটি দক্ষতা বেছে নিন।',
+      tree: {
+        n: 'stack',
+        c: [
+          { n: 'title', p: { text: 'ফ্রিল্যান্সিং শুরু করার উপায়' } },
+          {
+            n: 'checklist',
+            p: {
+              items: [
+                'ফ্রিল্যান্সিং শুরু করার উপায়', // headline echo
+                'মূল পয়েন্ট', // BN placeholder
+                'একটি দক্ষতা বেছে নিন',
+                'একটি দক্ষতা বেছে নিন', // duplicate
+              ],
+            },
+          },
+        ],
+      },
+    };
+    const dedupRes = dedupeShotListsAndConvertSparse(
+      dupShot,
+      'bn',
+      'ফ্রিল্যান্সিং শুরু করার জন্য একটি দক্ষতা বেছে নিন।'
+    );
+    if (!dedupRes.deduped || !dedupRes.convertedToStatement || dedupRes.shot.k !== 'statement') {
+      failures.push(`Expected <2 unique items to convert to statement, got k=${dedupRes.shot.k}, converted=${dedupRes.convertedToStatement}`);
+    }
+
+    const zeroEllipsisChecks = [
+      truncateWordsCleanly('একটি সুন্দর উদাহরণ যা অনেক লম্বা হতে পারে এখনই', 4),
+      shortenTextForLevel('Very long descriptive English phrase to shorten cleanly', 2),
+      getLabels('en').typeHere,
+      getLabels('en').uploading,
+      getLabels('bn').typeHere,
+      getLabels('bn').uploading,
+    ];
+    for (const s of zeroEllipsisChecks) {
+      if (s.includes('...') || s.includes('…')) {
+        failures.push(`Ellipsis leaked in output/label: "${s}"`);
+      }
+    }
+
+    const compiledSample = await compileAndPolishBlueprint({
+      blueprint: SAMPLE_YOUTUBE_BLUEPRINT,
+      aspect: '9:16',
+      resolution: '720p',
+      targetSeconds: 56,
+    });
+    for (const sc of compiledSample.sceneDoc.scenes) {
+      for (const l of sc.layers) {
+        if (l.type === 'text' && l.text && (l.text.includes('...') || l.text.includes('…'))) {
+          failures.push(`Sample text layer ${l.id} emitted ellipsis: "${l.text}"`);
+        }
+      }
+    }
+
+    results.push({
+      name: 'FIX 4: Duplicate-Item & Ellipsis Ban Guard',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? 'Headline echoes, placeholders & duplicates removed -> <2 items converted to statement; 0 ellipses'
+          : failures.join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 7) Icon policy ('camera' EN/BN match, low-confidence null, no 'sparkles', no repeat in 4-shot window)
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+
+    const camEn = pickIcon('Set up your camera lens lighting properly', { lang: 'en' });
+    const camBn = pickIcon('ভালো ক্যামেরা দিয়ে ভিডিও শুট করুন', { lang: 'bn' });
+    if (camEn.name !== 'camera' || camEn.confidence < 0.6) {
+      failures.push(`EN camera pick mismatch: ${JSON.stringify(camEn)}`);
+    }
+    if (camBn.name !== 'camera' || camBn.confidence < 0.6) {
+      failures.push(`BN camera pick mismatch: ${JSON.stringify(camBn)}`);
+    }
+
+    const vague = pickIcon('an abstract thought sits quietly here', { lang: 'en' });
+    if (vague.name !== null || vague.confidence >= 0.6) {
+      failures.push(`Vague phrase returned forced icon instead of null: ${JSON.stringify(vague)}`);
+    }
+
+    const repeatShots: BlueprintShot[] = Array.from({ length: 8 }, (_, idx) => ({
+      k: idx === 0 ? 'hook' : idx === 7 ? 'cta' : 'statement',
+      say: `Grow your money and revenue chart higher step ${idx + 1}.`,
+      tree: {
+        n: 'stack',
+        c: [
+          { n: 'icon', p: { name: 'coin', role: 'hero', hero: true } },
+          { n: 'title', p: { text: `Grow money revenue #${idx + 1}` } },
+        ],
+      },
+    }));
+    const edited = editBlueprintShots({
+      shots: repeatShots,
+      targetSeconds: 32,
+      look: resolveLook('midnight'),
+      aspect: '9:16',
+      width: 720,
+      height: 1280,
+      language: 'en',
+      usedComponents: {},
+    });
+    const iconPerShot = edited.scenes.map((sc) => {
+      const ico = sc.layers.find((l) => l.type === 'icon');
+      return ico?.name ?? null;
+    });
+    for (let i = 0; i < iconPerShot.length; i++) {
+      if (iconPerShot[i] === 'sparkles') {
+        failures.push(`Shot ${i + 1} used banned sparkles default`);
+      }
+      if (!iconPerShot[i]) continue;
+      for (let prev = Math.max(0, i - 3); prev < i; prev++) {
+        if (iconPerShot[prev] === iconPerShot[i]) {
+          failures.push(`Repeated icon "${iconPerShot[i]}" within 4-shot window at shots ${prev + 1} & ${i + 1}`);
+        }
+      }
+    }
+
+    results.push({
+      name: 'FIX 4: Icon Confidence & 4-Shot Non-Repeat Policy',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? `camera matched EN/BN, vague->null (<0.6), 0 sparkles, 8-shot window=[${iconPerShot.map((x) => x || 'none').join(',')}]`
+          : failures.join(' | '),
+      timeMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 8) Fact coverage & Bengali digits normalization
+  {
+    const t0 = performance.now();
+    const failures: string[] = [];
+
+    if (normalizeDigitsToLatin('৪৮,০০০ টাকা ও ২৫%') !== '48000 টাকা ও 25%') {
+      failures.push(`normalizeDigitsToLatin mismatch: "${normalizeDigitsToLatin('৪৮,০০০ টাকা ও ২৫%')}"`);
+    }
+
+    const src = 'প্রতি মাসে ৪৮,০০০ টাকা আয় এবং ২৫% সঞ্চয় করতে Canva ও YouTube ব্যবহার করুন';
+    const facts = extractSourceFacts(src);
+    if (!facts.numbers.includes('48000') || !facts.numbers.includes('25')) {
+      failures.push(`extractSourceFacts missed numbers: [${facts.numbers.join(',')}]`);
+    }
+    if (!facts.names.includes('Canva') || !facts.names.includes('YouTube')) {
+      failures.push(`extractSourceFacts missed names: [${facts.names.join(',')}]`);
+    }
+
+    const fullCov = evaluateFactCoverage(src, [
+      {
+        k: 'stat',
+        say: 'মাসে ৪৮,০০০ টাকা আয় ও ২৫% সঞ্চয় সম্ভব।',
+        tree: { n: 'number', p: { value: 48000, label: 'মাসিক আয় ২৫%' } },
+      },
+      {
+        k: 'statement',
+        say: 'Canva এবং YouTube ব্যবহার করুন।',
+        tree: { n: 'title', p: { text: 'Canva ও YouTube গাইড' } },
+      },
+    ]);
+    if (fullCov.factsCoveredPct !== 100 || fullCov.missingNumbers.length > 0) {
+      failures.push(`Expected 100% coverage, got ${fullCov.factsCoveredPct}% (missing=[${fullCov.missingNumbers.join(',')}])`);
+    }
+
+    const partialCov = evaluateFactCoverage(src, [
+      {
+        k: 'statement',
+        say: '২৫% সঞ্চয় করুন।',
+        tree: { n: 'title', p: { text: 'Canva দিয়ে কাজ শুরু করুন' } },
+      },
+    ]);
+    if (!partialCov.missingNumbers.includes('48000') || partialCov.factsCoveredPct >= 100 || partialCov.missingNumberRatio < 0.5) {
+      failures.push(`Partial coverage mismatch: pct=${partialCov.factsCoveredPct}, ratio=${partialCov.missingNumberRatio}`);
+    }
+
+    results.push({
+      name: 'FIX 4: Fact Coverage & Bengali Digit Normalization',
+      passed: failures.length === 0,
+      detail:
+        failures.length === 0
+          ? `৪৮,০০০->48000 & ২৫%->25 normalized; full=${fullCov.factsCoveredPct}%, partial=${partialCov.factsCoveredPct}%`
+          : failures.join(' | '),
       timeMs: Math.round(performance.now() - t0),
     });
   }
@@ -2367,6 +3436,7 @@ export async function runEngineSelfTest(): Promise<EngineSelfTestReport> {
   v2Suites.push(...(await runBrain2OfflineSuites()));
   v2Suites.push(...(await runFix3aOfflineSuites()));
   v2Suites.push(...(await runArt3bOfflineSuites()));
+  v2Suites.push(...(await runFix4OfflineSuites()));
 
   return {
     allPassed: aspects.every((a) => a.passed) && v2Suites.every((s) => s.passed),

@@ -276,6 +276,15 @@ export const SceneItemSchema = z.object({
   slots: z.record(z.string(), z.unknown()).optional(),
 });
 
+export const BlueprintBriefSchema = z.object({
+  topic: z.string().default(''),
+  audience: z.string().default(''),
+  claim: z.string().default(''),
+  facts: z.array(z.string()).default([]),
+  subjects: z.array(z.string()).default([]),
+  arc: z.string().default(''),
+});
+
 export const SceneMetaSchema = z.object({
   title: z.string().min(1),
   aspect: AspectRatioSchema,
@@ -288,6 +297,8 @@ export const SceneMetaSchema = z.object({
   fontFamily: z.string().default('Inter'),
   style: z.string().optional(),
   look: z.string().optional(),
+  brief: BlueprintBriefSchema.optional(),
+  factsCoveredPct: z.number().min(0).max(100).optional(),
   cast: z.array(LegacyCharacterSpecSchema).optional(),
 });
 
@@ -555,6 +566,8 @@ export function normalizeAndClampSceneDocument(
       fontFamily: doc.meta.fontFamily || 'Inter',
       style: doc.meta.style,
       look: doc.meta.look,
+      brief: doc.meta.brief,
+      factsCoveredPct: doc.meta.factsCoveredPct,
       cast: doc.meta.cast,
     },
     scenes,

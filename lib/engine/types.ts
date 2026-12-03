@@ -68,10 +68,20 @@ export interface NeedsArtItem {
   brief: string;
 }
 
+export interface BlueprintBrief {
+  topic: string;
+  audience: string;
+  claim: string;
+  facts: string[];
+  subjects: string[];
+  arc: string;
+}
+
 export interface BlueprintShot {
   k: SceneKind;
   say: string;
   tree: SceneTreeNode;
+  fi?: number;
   isFree?: boolean;
   layoutFamily?: LayoutFamily;
   layoutVariant?: number;
@@ -85,6 +95,7 @@ export interface BlueprintDocument {
   lang: string;
   look: LookId;
   accent?: string;
+  brief?: BlueprintBrief;
   shots: BlueprintShot[];
 }
 

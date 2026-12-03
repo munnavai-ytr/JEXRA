@@ -328,7 +328,7 @@ function fixHighlightMarkers(text: string): string {
 }
 
 export function truncateWordsCleanly(rawText: string, maxWords: number): string {
-  const original = rawText.replace(/\s+/g, ' ').trim();
+  const original = rawText.replace(/(?:\.\.\.|…)+/g, '').replace(/\s+/g, ' ').trim();
   if (!original || maxWords <= 0) return '';
   if (countTextWords(original) <= maxWords) return original;
 
@@ -337,15 +337,17 @@ export function truncateWordsCleanly(rawText: string, maxWords: number): string 
   let wordsSoFar = 0;
 
   for (const tok of rawTokens) {
-    const isSepOnly = /^[\p{P}\p{S}]+$/u.test(tok.replace(/\*\*/g, ''));
+    const cleanTok = tok.replace(/(?:\.\.\.|…)+/g, '');
+    if (!cleanTok) continue;
+    const isSepOnly = /^[\p{P}\p{S}]+$/u.test(cleanTok.replace(/\*\*/g, ''));
     if (isSepOnly) {
       if (kept.length > 0 && wordsSoFar < maxWords) {
-        kept.push(tok);
+        kept.push(cleanTok);
       }
       continue;
     }
     if (wordsSoFar >= maxWords) break;
-    kept.push(tok);
+    kept.push(cleanTok);
     wordsSoFar += 1;
   }
 
@@ -366,16 +368,16 @@ export function truncateWordsCleanly(rawText: string, maxWords: number): string 
   }
 
   if (kept.length === 0 && rawTokens.length > 0) {
-    kept.push(rawTokens[0]);
+    kept.push(rawTokens[0].replace(/(?:\.\.\.|…)+/g, ''));
   }
 
   // Trim trailing soft punctuation (keep sentence-enders or **)
   const lastIdx = kept.length - 1;
   if (lastIdx >= 0) {
-    kept[lastIdx] = kept[lastIdx].replace(/[,:;—–·\-]+$/, '');
+    kept[lastIdx] = kept[lastIdx].replace(/[,:;—–·\-.…]+$/, '');
   }
 
-  return fixHighlightMarkers(kept.join(' '));
+  return fixHighlightMarkers(kept.join(' ')).replace(/(?:\.\.\.|…)+/g, '').trim();
 }
 
 function trimCompareSideText(raw: string, maxPoints: number): string {

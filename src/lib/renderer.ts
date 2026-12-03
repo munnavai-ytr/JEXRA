@@ -27,11 +27,23 @@ export interface FrameInfoReport {
   progress: number;
 }
 
+export interface StyledPillReport {
+  layerId: string;
+  text: string;
+  pillX: number;
+  pillY: number;
+  pillW: number;
+  pillH: number;
+  glyphX: number;
+  glyphW: number;
+}
+
 export interface RendererOptions {
   images?: Map<string, AnyImageSource>;
   cache?: RendererCache;
   lowEndMode?: boolean;
   onTextBox?: (info: TextBoxReport) => void;
+  onStyledPill?: (info: StyledPillReport) => void;
   onFrameInfo?: (info: FrameInfoReport) => void;
 }
 
@@ -72,6 +84,7 @@ interface StyledWrappedLayout {
   lines: StyledLine[];
   lineHeight: number;
   totalWords: number;
+  hasOverflowingToken: boolean;
 }
 
 export interface FlattenedSubpath {
@@ -364,6 +377,7 @@ const ICON_PATHS: Record<string, string> = {
   warning: 'M12 4L3 20h18L12 4ZM12 10v4M12 17.2v.3',
   question: 'M9.2 8.5a3 3 0 0 1 5.6 1c0 1.8-2.8 2.3-2.8 4M12 17.5v.4M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18Z',
   coin: 'M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18ZM14.5 8.8c-.6-.5-1.5-.8-2.5-.8-1.5 0-2.5.7-2.5 1.8 0 1.2 1.1 1.6 2.6 2 1.5.4 2.5.9 2.5 2.1 0 1.2-1.1 2-2.7 2-1.1 0-2.1-.3-2.8-.9M12 6.8v1.2M12 16v1.2',
+  camera: 'M4 8.5A2.5 2.5 0 0 1 6.5 6H9l1.4-2h3.2L15 6h2.5A2.5 2.5 0 0 1 20 8.5v8a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5v-8ZM12 15.5a3.2 3.2 0 1 0 0-6.4a3.2 3.2 0 0 0 0 6.4Z',
 };
 
 const FALLBACK_ICON_PATH = 'M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18Z';
@@ -983,11 +997,45 @@ function segmentGraphemes(text: string, language: string): string[] {
   return Array.from(text);
 }
 
+function hasComplexIndicOrArabicScript(text: string): boolean {
+  return /[\u0600-\u06FF\u0900-\u09FF]/.test(text);
+}
+
+function measureTextWidthWithSpacing(
+  ctx: AnyCanvasContext,
+  text: string,
+  letterSpacingPx = 0
+): number {
+  if (!text) return 0;
+  const baseW = ctx.measureText(text).width;
+  if (!letterSpacingPx || Math.abs(letterSpacingPx) < 0.25 || hasComplexIndicOrArabicScript(text)) {
+    return baseW;
+  }
+  const charCount = Array.from(text).length;
+  return Math.max(0, baseW + Math.max(0, charCount - 1) * letterSpacingPx);
+}
+
+function hasAnyTokenOverflow(
+  ctx: AnyCanvasContext,
+  text: string,
+  maxWidthPx: number,
+  letterSpacingPx = 0
+): boolean {
+  const tokens = text.split(/\s+/).filter(Boolean);
+  for (const tok of tokens) {
+    if (measureTextWidthWithSpacing(ctx, tok, letterSpacingPx) > maxWidthPx) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function wrapTextLines(
   ctx: AnyCanvasContext,
   text: string,
   maxWidthPx: number,
-  language: string
+  language: string,
+  letterSpacingPx = 0
 ): string[] {
   const paragraphs = text.split(/\r?\n/);
   const lines: string[] = [];
@@ -1003,17 +1051,38 @@ function wrapTextLines(
 
     for (const token of words) {
       const candidate = currentLine + token;
-      if (ctx.measureText(candidate.trimEnd()).width <= maxWidthPx) {
+      if (measureTextWidthWithSpacing(ctx, candidate.trimEnd(), letterSpacingPx) <= maxWidthPx) {
         currentLine = candidate;
       } else {
         if (currentLine.trim()) {
           lines.push(currentLine.trimEnd());
-          currentLine = token.trimStart();
+          const trimmedTok = token.trimStart();
+          if (measureTextWidthWithSpacing(ctx, trimmedTok, letterSpacingPx) <= maxWidthPx) {
+            currentLine = trimmedTok;
+          } else {
+            const graphemes = segmentGraphemes(trimmedTok, language);
+            let chunk = '';
+            for (const g of graphemes) {
+              if (
+                measureTextWidthWithSpacing(ctx, chunk + g, letterSpacingPx) > maxWidthPx &&
+                chunk.length > 0
+              ) {
+                lines.push(chunk);
+                chunk = g;
+              } else {
+                chunk += g;
+              }
+            }
+            currentLine = chunk;
+          }
         } else {
           const graphemes = segmentGraphemes(token.trim(), language);
           let chunk = '';
           for (const g of graphemes) {
-            if (ctx.measureText(chunk + g).width > maxWidthPx && chunk.length > 0) {
+            if (
+              measureTextWidthWithSpacing(ctx, chunk + g, letterSpacingPx) > maxWidthPx &&
+              chunk.length > 0
+            ) {
               lines.push(chunk);
               chunk = g;
             } else {
@@ -1045,7 +1114,8 @@ function computeFittedTextLayout(
   maxHeightPx: number,
   language: string,
   italic = false,
-  lineHeightMultiplier = 1.24
+  lineHeightMultiplier = 1.24,
+  letterSpacingPx = 0
 ): WrappedLayout {
   const cached = cache.textLayouts.get(cacheKey);
   if (cached) return cached;
@@ -1053,18 +1123,31 @@ function computeFittedTextLayout(
   let fontSize = baseFontPx;
   let lines: string[] = [];
   let lineHeight = fontSize * lineHeightMultiplier;
-  const minFont = Math.max(11, Math.round(baseFontPx * 0.42));
+  const minHeightFont = Math.max(11, Math.round(baseFontPx * 0.42));
+  const minWidthFont = 8;
   const stylePrefix = italic ? 'italic ' : '';
 
-  for (let step = 0; step < 12; step++) {
+  for (let step = 0; step < 28; step++) {
     ctx.font = `${stylePrefix}${fontWeight} ${fontSize}px ${fontFamily}`;
-    lines = wrapTextLines(ctx, text, maxWidthPx, language);
+    const tokenOverflow = hasAnyTokenOverflow(ctx, text, maxWidthPx, letterSpacingPx);
+    lines = wrapTextLines(ctx, text, maxWidthPx, language, letterSpacingPx);
     lineHeight = fontSize * lineHeightMultiplier;
     const totalH = lines.length * lineHeight;
-    if (totalH <= maxHeightPx || fontSize <= minFont) {
+    const maxLineW = lines.reduce(
+      (m, l) => Math.max(m, measureTextWidthWithSpacing(ctx, l, letterSpacingPx)),
+      0
+    );
+    const fitsWidth = !tokenOverflow && maxLineW <= maxWidthPx + 0.5;
+    const fitsHeight = totalH <= maxHeightPx || fontSize <= minHeightFont;
+
+    if ((fitsWidth && fitsHeight) || fontSize <= minWidthFont) {
       break;
     }
-    fontSize = Math.max(minFont, Math.round(fontSize * 0.88));
+    const nextSize = Math.round(fontSize * 0.88);
+    fontSize = Math.max(
+      minWidthFont,
+      nextSize < fontSize ? nextSize : fontSize - 1
+    );
   }
 
   const result: WrappedLayout = { fontSize, lines, lineHeight };
@@ -1083,16 +1166,17 @@ function wrapStyledRunsAtFontSize(
   fontFamily: string,
   maxWidthPx: number,
   language: string,
-  italic: boolean
-): { lines: StyledLine[]; totalWords: number } {
+  italic: boolean,
+  letterSpacingPx = 0
+): { lines: StyledLine[]; totalWords: number; hasOverflowingToken: boolean } {
   const stylePrefix = italic ? 'italic ' : '';
   const lines: StyledLine[] = [];
   let currentSegs: StyledSegment[] = [];
   let currentWidth = 0;
   let wordCounter = 0;
+  let hasOverflowingToken = false;
 
   const pushLine = () => {
-    // Trim trailing whitespace segment
     while (currentSegs.length > 0 && currentSegs[currentSegs.length - 1].isSpace) {
       const removed = currentSegs.pop()!;
       currentWidth = Math.max(0, currentWidth - removed.width);
@@ -1122,15 +1206,20 @@ function wrapStyledRunsAtFontSize(
           continue;
         }
 
-        const w = ctx.measureText(token).width;
-        if (currentWidth + w <= maxWidthPx || isSpace) {
-          if (currentWidth + w > maxWidthPx && isSpace) {
+        const w = measureTextWidthWithSpacing(ctx, token, letterSpacingPx);
+        const spaceExtra = currentSegs.length > 0 && letterSpacingPx > 0.25 ? letterSpacingPx : 0;
+        if (!isSpace && w > maxWidthPx) {
+          hasOverflowingToken = true;
+        }
+
+        if (currentWidth + spaceExtra + w <= maxWidthPx || isSpace) {
+          if (currentWidth + spaceExtra + w > maxWidthPx && isSpace) {
             pushLine();
             continue;
           }
           currentSegs.push({
             text: token,
-            width: w,
+            width: w + spaceExtra,
             color: run.color,
             weight: run.weight,
             bg: run.bg,
@@ -1138,10 +1227,10 @@ function wrapStyledRunsAtFontSize(
             isSpace,
             wordIndex: isSpace ? -1 : wordCounter++,
           });
-          currentWidth += w;
+          currentWidth += w + spaceExtra;
         } else if (currentSegs.length > 0) {
           pushLine();
-          const reW = ctx.measureText(token).width;
+          const reW = measureTextWidthWithSpacing(ctx, token, letterSpacingPx);
           if (reW <= maxWidthPx) {
             currentSegs.push({
               text: token,
@@ -1159,8 +1248,11 @@ function wrapStyledRunsAtFontSize(
             let chunk = '';
             for (const g of graphemes) {
               const cand = chunk + g;
-              if (ctx.measureText(cand).width > maxWidthPx && chunk.length > 0) {
-                const cw = ctx.measureText(chunk).width;
+              if (
+                measureTextWidthWithSpacing(ctx, cand, letterSpacingPx) > maxWidthPx &&
+                chunk.length > 0
+              ) {
+                const cw = measureTextWidthWithSpacing(ctx, chunk, letterSpacingPx);
                 currentSegs.push({
                   text: chunk,
                   width: cw,
@@ -1179,7 +1271,7 @@ function wrapStyledRunsAtFontSize(
               }
             }
             if (chunk) {
-              const cw = ctx.measureText(chunk).width;
+              const cw = measureTextWidthWithSpacing(ctx, chunk, letterSpacingPx);
               currentSegs.push({
                 text: chunk,
                 width: cw,
@@ -1199,8 +1291,11 @@ function wrapStyledRunsAtFontSize(
           let chunk = '';
           for (const g of graphemes) {
             const cand = chunk + g;
-            if (ctx.measureText(cand).width > maxWidthPx && chunk.length > 0) {
-              const cw = ctx.measureText(chunk).width;
+            if (
+              measureTextWidthWithSpacing(ctx, cand, letterSpacingPx) > maxWidthPx &&
+              chunk.length > 0
+            ) {
+              const cw = measureTextWidthWithSpacing(ctx, chunk, letterSpacingPx);
               currentSegs.push({
                 text: chunk,
                 width: cw,
@@ -1219,7 +1314,7 @@ function wrapStyledRunsAtFontSize(
             }
           }
           if (chunk) {
-            const cw = ctx.measureText(chunk).width;
+            const cw = measureTextWidthWithSpacing(ctx, chunk, letterSpacingPx);
             currentSegs.push({
               text: chunk,
               width: cw,
@@ -1241,7 +1336,7 @@ function wrapStyledRunsAtFontSize(
     pushLine();
   }
 
-  return { lines, totalWords: wordCounter };
+  return { lines, totalWords: wordCounter, hasOverflowingToken };
 }
 
 function computeFittedStyledLayout(
@@ -1256,7 +1351,8 @@ function computeFittedStyledLayout(
   maxHeightPx: number,
   language: string,
   italic = false,
-  lineHeightMultiplier = 1.26
+  lineHeightMultiplier = 1.26,
+  letterSpacingPx = 0
 ): StyledWrappedLayout {
   const cached = cache.styledLayouts.get(cacheKey);
   if (cached) return cached;
@@ -1270,18 +1366,27 @@ function computeFittedStyledLayout(
     fontFamily,
     maxWidthPx,
     language,
-    italic
+    italic,
+    letterSpacingPx
   );
   let lineHeight = fontSize * lineHeightMultiplier;
-  const minFont = Math.max(11, Math.round(baseFontPx * 0.42));
+  const minHeightFont = Math.max(11, Math.round(baseFontPx * 0.42));
+  const minWidthFont = 8;
 
-  for (let step = 0; step < 12; step++) {
+  for (let step = 0; step < 28; step++) {
     lineHeight = fontSize * lineHeightMultiplier;
     const totalH = wrapped.lines.length * lineHeight;
-    if (totalH <= maxHeightPx || fontSize <= minFont) {
+    const maxLineW = wrapped.lines.reduce((m, l) => Math.max(m, l.totalWidth), 0);
+    const fitsWidth = !wrapped.hasOverflowingToken && maxLineW <= maxWidthPx + 0.5;
+    const fitsHeight = totalH <= maxHeightPx || fontSize <= minHeightFont;
+    if ((fitsWidth && fitsHeight) || fontSize <= minWidthFont) {
       break;
     }
-    fontSize = Math.max(minFont, Math.round(fontSize * 0.88));
+    const nextSize = Math.round(fontSize * 0.88);
+    fontSize = Math.max(
+      minWidthFont,
+      nextSize < fontSize ? nextSize : fontSize - 1
+    );
     wrapped = wrapStyledRunsAtFontSize(
       ctx,
       runs,
@@ -1290,7 +1395,8 @@ function computeFittedStyledLayout(
       fontFamily,
       maxWidthPx,
       language,
-      italic
+      italic,
+      letterSpacingPx
     );
   }
 
@@ -1299,6 +1405,7 @@ function computeFittedStyledLayout(
     lines: wrapped.lines,
     lineHeight,
     totalWords: wrapped.totalWords,
+    hasOverflowingToken: wrapped.hasOverflowingToken,
   };
   if (cache.styledLayouts.size > 240) {
     cache.styledLayouts.clear();
@@ -1718,7 +1825,7 @@ function drawTextWithOptionalSpacing(
   y: number,
   letterSpacingPx: number
 ) {
-  if (!letterSpacingPx || Math.abs(letterSpacingPx) < 0.25) {
+  if (!letterSpacingPx || Math.abs(letterSpacingPx) < 0.25 || hasComplexIndicOrArabicScript(text)) {
     ctx.fillText(text, x, y);
     return;
   }
@@ -1754,7 +1861,8 @@ function renderSingleScene(
   images: Map<string, AnyImageSource> | undefined,
   cache: RendererCache,
   lowEndMode: boolean,
-  onTextBox?: (info: TextBoxReport) => void
+  onTextBox?: (info: TextBoxReport) => void,
+  onStyledPill?: (info: StyledPillReport) => void
 ) {
   const shortSide = Math.min(width, height);
   const scaleFactor = shortSide / 1080;
@@ -2256,7 +2364,7 @@ function renderSingleScene(
       const baseFontPx = Math.max(14, (layer.fontSize ?? 48) * scaleFactor);
       const fontWeight = String(layer.fontWeight ?? '600');
       const resolvedLayerFont = layer.fontFamily ? getFontStackFromDOM(layer.fontFamily) : fontFamily;
-      const maxWidthPx = Math.max(80, (layer.maxWidth ?? 0.84) * width);
+      const maxWidthPx = Math.min(Math.max(80, (layer.maxWidth ?? 0.84) * width), width * 0.88);
       const maxHeightPx = height * 0.76;
       const align = layer.align || 'center';
       const stylePrefix = layer.italic ? 'italic ' : '';
@@ -2269,7 +2377,7 @@ function renderSingleScene(
         const runsSig = layer.runs
           .map((r) => `${r.text}|${r.color ?? ''}|${r.weight ?? ''}|${r.bg ?? ''}|${r.underline ?? ''}`)
           .join('§');
-        const layoutKey = `runs:${layer.id}:${width}x${height}:${layer.fontFamily ?? ''}:${fontWeight}:${baseFontPx}:${maxWidthPx}:${lineHeightMul}:${layer.italic ? 1 : 0}:${runsSig}`;
+        const layoutKey = `runs:${layer.id}:${width}x${height}:${layer.fontFamily ?? ''}:${fontWeight}:${baseFontPx}:${maxWidthPx}:${lineHeightMul}:${letterSpacingPx}:${layer.italic ? 1 : 0}:${runsSig}`;
 
         const layout = computeFittedStyledLayout(
           ctx,
@@ -2283,15 +2391,38 @@ function renderSingleScene(
           maxHeightPx,
           language,
           Boolean(layer.italic),
-          lineHeightMul
+          lineHeightMul,
+          letterSpacingPx
         );
 
         const totalBlockH = layout.lines.length * layout.lineHeight;
         const { ox, oy } = getAnchorOffsets(layer.anchor, maxWidthPx, totalBlockH);
         const defaultColor = layer.color || palette[3] || '#F8FAFC';
 
+        ctx.font = `${stylePrefix}${fontWeight} ${layout.fontSize}px ${resolvedLayerFont}`;
+        const measuredLines = layout.lines.map((line) => {
+          const lineText = line.segments.map((s) => s.text).join('');
+          const lineLetterSpacing = hasComplexIndicOrArabicScript(lineText) ? 0 : letterSpacingPx;
+          const measuredLineW = measureTextWidthWithSpacing(ctx, lineText, lineLetterSpacing);
+          const positions: Array<{ segX: number; segW: number }> = [];
+          let prefix = '';
+          let prevEnd = 0;
+          for (const seg of line.segments) {
+            const nextPrefix = prefix + seg.text;
+            const endOff = measureTextWidthWithSpacing(ctx, nextPrefix, lineLetterSpacing);
+            const segW = Math.max(0, endOff - prevEnd);
+            positions.push({ segX: prevEnd, segW });
+            prefix = nextPrefix;
+            prevEnd = endOff;
+          }
+          return { line, lineLetterSpacing, measuredLineW, positions };
+        });
+
         if (onTextBox) {
-          const maxLineW = layout.lines.reduce((m, l) => Math.max(m, l.totalWidth), 0);
+          const maxLineW = measuredLines.reduce(
+            (m, ml) => Math.max(m, ml.measuredLineW, ml.line.totalWidth),
+            0
+          );
           const rawW = Math.max(4, maxLineW);
           const rawX =
             align === 'left'
@@ -2322,21 +2453,20 @@ function renderSingleScene(
         const totalWords = Math.max(1, layout.totalWords);
         const revealedFloat = anim.wordProgress * totalWords;
 
-        for (let li = 0; li < layout.lines.length; li++) {
-          const line = layout.lines[li];
+        for (let li = 0; li < measuredLines.length; li++) {
+          const { line, lineLetterSpacing, measuredLineW, positions } = measuredLines[li];
           const lineProgress = isWriteOn
-            ? clamp01(anim.writeProgress * layout.lines.length - li)
+            ? clamp01(anim.writeProgress * measuredLines.length - li)
             : 1;
           if (lineProgress <= 0.002) continue;
 
-          let cursorX =
+          const lineStartX =
             align === 'left'
               ? ox
               : align === 'right'
-                ? ox + maxWidthPx - line.totalWidth
-                : ox + (maxWidthPx - line.totalWidth) / 2;
+                ? ox + maxWidthPx - measuredLineW
+                : ox + (maxWidthPx - measuredLineW) / 2;
           const lineY = oy + li * layout.lineHeight;
-          const lineStartX = cursorX;
 
           const clipNeeded = isWriteOn && lineProgress < 0.999;
           if (clipNeeded) {
@@ -2346,13 +2476,17 @@ function renderSingleScene(
             ctx.rect(
               lineStartX - pad,
               lineY - pad * 0.6,
-              (line.totalWidth + pad * 2) * lineProgress,
+              (measuredLineW + pad * 2) * lineProgress,
               layout.lineHeight + pad * 1.2
             );
             ctx.clip();
           }
 
-          for (const seg of line.segments) {
+          const segStates = line.segments.map((seg, si) => {
+            const pos = positions[si] || { segX: 0, segW: seg.width };
+            const absSegX = lineStartX + pos.segX;
+            const segW = pos.segW;
+            let visible = true;
             let wordAlpha = 1;
             let wordOffsetY = 0;
             let wordScale = 1;
@@ -2360,29 +2494,40 @@ function renderSingleScene(
             if (isWordReveal && !seg.isSpace && seg.wordIndex >= 0) {
               const wordT = clamp01(revealedFloat - seg.wordIndex);
               if (wordT <= 0.01) {
-                cursorX += seg.width;
-                continue;
+                visible = false;
+              } else {
+                const easedW = applyEasing(wordT, 'backOut');
+                wordAlpha = Math.min(1, wordT * 1.4);
+                wordOffsetY = (1 - easedW) * 10 * scaleFactor;
+                wordScale = 0.92 + 0.08 * easedW;
               }
-              const easedW = applyEasing(wordT, 'backOut');
-              wordAlpha = Math.min(1, wordT * 1.4);
-              wordOffsetY = (1 - easedW) * 10 * scaleFactor;
-              wordScale = 0.92 + 0.08 * easedW;
             }
 
-            const drawSegAt = (drawSegX: number, drawSegY: number) => {
-              if (seg.bg && !seg.isSpace) {
-                const padX = Math.max(4, layout.fontSize * 0.22);
-                const padY = Math.max(2, layout.fontSize * 0.09);
-                const pillW = (seg.width + padX * 2) * anim.highlightProgress;
+            return { seg, absSegX, segW, visible, wordAlpha, wordOffsetY, wordScale };
+          });
+
+          // Pass 1: Highlight pills and underline strokes (measured via cumulative prefix measureText)
+          const padX = Math.max(4, layout.fontSize * 0.17);
+          const padY = Math.max(2, layout.fontSize * 0.1);
+          for (const st of segStates) {
+            if (!st.visible || st.seg.isSpace) continue;
+            const { seg, absSegX, segW, wordAlpha, wordOffsetY, wordScale } = st;
+            if (!seg.bg && !seg.underline) continue;
+
+            const drawDecorations = (baseX: number, baseY: number) => {
+              if (seg.bg) {
+                const pillW = (segW + padX * 2) * anim.highlightProgress;
                 const pillH = layout.fontSize * 1.16 + padY * 2;
+                const pillLeft = baseX - padX;
+                const pillTop = baseY - padY * 0.5;
                 if (pillW > 1) {
                   ctx.save();
                   ctx.globalAlpha = clamp01(anim.opacity * wordAlpha);
                   ctx.fillStyle = seg.bg;
                   drawRoundedRectPath(
                     ctx,
-                    drawSegX - padX,
-                    drawSegY - padY * 0.5,
+                    pillLeft,
+                    pillTop,
                     pillW,
                     pillH,
                     Math.max(4, layout.fontSize * 0.18)
@@ -2392,17 +2537,17 @@ function renderSingleScene(
                 }
               }
 
-              if (seg.underline && !seg.isSpace) {
+              if (seg.underline) {
                 const ulH = Math.max(2, layout.fontSize * 0.1);
-                const ulW = seg.width * anim.highlightProgress;
+                const ulW = segW * anim.highlightProgress;
                 if (ulW > 1) {
                   ctx.save();
                   ctx.globalAlpha = clamp01(anim.opacity * wordAlpha * 0.92);
                   ctx.fillStyle = seg.underline;
                   drawRoundedRectPath(
                     ctx,
-                    drawSegX,
-                    drawSegY + layout.fontSize * 1.04,
+                    baseX,
+                    baseY + layout.fontSize * 1.04,
                     ulW,
                     ulH,
                     ulH / 2
@@ -2411,7 +2556,40 @@ function renderSingleScene(
                   ctx.restore();
                 }
               }
+            };
 
+            if (Math.abs(wordScale - 1) > 0.002) {
+              const segCx = absSegX + segW / 2;
+              const segCy = lineY + wordOffsetY + layout.fontSize * 0.55;
+              ctx.save();
+              ctx.translate(segCx, segCy);
+              ctx.scale(wordScale, wordScale);
+              drawDecorations(-segW / 2, -layout.fontSize * 0.55);
+              ctx.restore();
+            } else {
+              drawDecorations(absSegX, lineY + wordOffsetY);
+              if (onStyledPill && seg.bg && anim.highlightProgress > 0.5) {
+                const pillW = (segW + padX * 2) * anim.highlightProgress;
+                const pillH = layout.fontSize * 1.16 + padY * 2;
+                onStyledPill({
+                  layerId: layer.id,
+                  text: seg.text,
+                  pillX: px + (absSegX - padX) * anim.scale,
+                  pillY: py + (lineY + wordOffsetY - padY * 0.5) * anim.scale,
+                  pillW: pillW * anim.scale,
+                  pillH: pillH * anim.scale,
+                  glyphX: px + absSegX * anim.scale,
+                  glyphW: segW * anim.scale,
+                });
+              }
+            }
+          }
+
+          // Pass 2: Crisp text glyphs drawn cleanly on top of all pills
+          for (const st of segStates) {
+            if (!st.visible) continue;
+            const { seg, absSegX, segW, wordAlpha, wordOffsetY, wordScale } = st;
+            const drawRunText = (baseX: number, baseY: number) => {
               ctx.save();
               ctx.globalAlpha = clamp01(anim.opacity * wordAlpha);
               ctx.font = `${stylePrefix}${String(seg.weight ?? fontWeight)} ${layout.fontSize}px ${resolvedLayerFont}`;
@@ -2419,23 +2597,21 @@ function renderSingleScene(
               if (!seg.bg) {
                 applyShadowAndGlow(ctx, layer, scaleFactor, lowEndMode, true);
               }
-              drawTextWithOptionalSpacing(ctx, seg.text, drawSegX, drawSegY, letterSpacingPx);
+              drawTextWithOptionalSpacing(ctx, seg.text, baseX, baseY, lineLetterSpacing);
               ctx.restore();
             };
 
             if (Math.abs(wordScale - 1) > 0.002) {
-              const segCx = cursorX + seg.width / 2;
+              const segCx = absSegX + segW / 2;
               const segCy = lineY + wordOffsetY + layout.fontSize * 0.55;
               ctx.save();
               ctx.translate(segCx, segCy);
               ctx.scale(wordScale, wordScale);
-              drawSegAt(-seg.width / 2, -layout.fontSize * 0.55);
+              drawRunText(-segW / 2, -layout.fontSize * 0.55);
               ctx.restore();
             } else {
-              drawSegAt(cursorX, lineY + wordOffsetY);
+              drawRunText(absSegX, lineY + wordOffsetY);
             }
-
-            cursorX += seg.width;
           }
 
           if (clipNeeded) {
@@ -2457,7 +2633,7 @@ function renderSingleScene(
         ? formatCounterText(layer.counter, 1)
         : resolvedText;
 
-      const layoutKey = `${layer.id}:${width}x${height}:${layer.fontFamily ?? ''}:${fontWeight}:${baseFontPx}:${maxWidthPx}:${lineHeightMul}:${layer.italic ? 1 : 0}:${layoutTextForSizing}`;
+      const layoutKey = `${layer.id}:${width}x${height}:${layer.fontFamily ?? ''}:${fontWeight}:${baseFontPx}:${maxWidthPx}:${lineHeightMul}:${letterSpacingPx}:${layer.italic ? 1 : 0}:${layoutTextForSizing}`;
 
       const layout = computeFittedTextLayout(
         ctx,
@@ -2471,7 +2647,8 @@ function renderSingleScene(
         maxHeightPx,
         language,
         Boolean(layer.italic),
-        lineHeightMul
+        lineHeightMul,
+        letterSpacingPx
       );
 
       let visibleLines = layer.counter ? [resolvedText] : layout.lines;
@@ -2490,7 +2667,7 @@ function renderSingleScene(
       if (onTextBox) {
         let maxLineW = 0;
         for (const l of visibleLines) {
-          const mw = ctx.measureText(l).width;
+          const mw = measureTextWidthWithSpacing(ctx, l, letterSpacingPx);
           if (mw > maxLineW) maxLineW = mw;
         }
         const rawW = Math.max(4, maxLineW);
@@ -2786,7 +2963,8 @@ export function renderFrame(
       options.images,
       cache,
       lowEndMode,
-      options.onTextBox
+      options.onTextBox,
+      options.onStyledPill
     );
     return;
   }
@@ -2807,7 +2985,8 @@ export function renderFrame(
       options.images,
       cache,
       lowEndMode,
-      options.onTextBox
+      options.onTextBox,
+      options.onStyledPill
     );
     return;
   }
@@ -2840,7 +3019,8 @@ export function renderFrame(
     options.images,
     cache,
     lowEndMode,
-    options.onTextBox
+    options.onTextBox,
+    options.onStyledPill
   );
 
   switch (transType) {

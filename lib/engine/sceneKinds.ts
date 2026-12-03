@@ -1,3 +1,4 @@
+import { pickIcon } from './iconPicker';
 import { getLabels } from './labels';
 import { BlueprintShot, LayoutFamily, SCENE_KINDS, SceneKind, SceneTreeNode } from './types';
 
@@ -337,6 +338,11 @@ export function adaptShotKind(
   const body = (texts[1] || shot.say || '').slice(0, 120);
   const points = texts.length >= 2 ? texts.slice(0, 4) : [headline, body || L.clearStep];
 
+  const pickedIcon = pickIcon(`${headline} ${body} ${shot.say || ''}`, { lang, kind: targetKind }).name;
+  const iconNodes: SceneTreeNode[] = pickedIcon
+    ? [{ n: 'icon', p: { name: pickedIcon, role: 'hero', hero: true } }]
+    : [];
+
   let tree: SceneTreeNode;
   switch (targetKind) {
     case 'hook':
@@ -345,7 +351,7 @@ export function adaptShotKind(
         n: 'stack',
         p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: 'sparkles', role: 'hero', hero: true } },
+          ...iconNodes,
           { n: 'badge', p: { text: targetKind === 'hook' ? L.startHere : L.overview } },
           { n: 'title', p: { text: headline, size: 'xl' } },
           ...(body && body !== headline ? [{ n: 'caption', p: { text: body } }] : []),
@@ -357,7 +363,7 @@ export function adaptShotKind(
         n: 'stack',
         p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: 'sparkles', role: 'hero', hero: true } },
+          ...iconNodes,
           { n: 'title', p: { text: headline, size: 'lg' } },
           { n: 'badge', p: { text: body !== headline && body ? body.slice(0, 32) : L.takeAction } },
         ],
@@ -368,7 +374,7 @@ export function adaptShotKind(
         n: 'stack',
         p: { gap: 'sm', align: 'center' },
         c: [
-          { n: 'icon', p: { name: 'sparkles', role: 'hero', hero: true } },
+          ...iconNodes,
           { n: 'quote', p: { text: headline, author: body !== headline ? body.slice(0, 40) : undefined } },
         ],
       };

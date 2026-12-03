@@ -83,19 +83,49 @@ export function measureInkCoverage(
     | undefined;
 
   if (!ctx) {
-    // Analytical fallback if canvas is unavailable
-    let covered = 0;
+    // Analytical spatial-union fallback when Canvas2D is unavailable in headless Node
+    const GRID = 40;
+    const grid = new Float32Array(GRID * GRID);
+    const markBox = (x0: number, y0: number, x1: number, y1: number, weight: number) => {
+      if (weight <= 0) return;
+      const gx0 = clamp(Math.floor(x0 * GRID), 0, GRID - 1);
+      const gx1 = clamp(Math.floor(x1 * GRID), 0, GRID - 1);
+      const gy0 = clamp(Math.floor(y0 * GRID), 0, GRID - 1);
+      const gy1 = clamp(Math.floor(y1 * GRID), 0, GRID - 1);
+      for (let gy = gy0; gy <= gy1; gy++) {
+        for (let gx = gx0; gx <= gx1; gx++) {
+          const idx = gy * GRID + gx;
+          if (weight > grid[idx]) grid[idx] = weight;
+        }
+      }
+    };
+
     for (const l of scene.layers) {
+      const op = l.opacity ?? 1;
+      if (op <= 0.08) continue;
+
       if (l.type === 'shape' && l.w && l.h) {
-        covered += l.w * l.h * (l.opacity ?? 1) * 0.7;
+        const isHollow = !l.fill || l.fill === 'transparent';
+        const shapeWeight = isHollow ? 0.22 : op >= 0.35 ? 0.86 : 0.68;
+        markBox(l.x - l.w / 2, l.y - l.h / 2, l.x + l.w / 2, l.y + l.h / 2, shapeWeight);
+      } else if (l.type === 'line' && l.w) {
+        const lh = Math.max(0.015, l.h ?? 0.008);
+        markBox(l.x - l.w / 2, l.y - lh / 2, l.x + l.w / 2, l.y + lh / 2, 0.75);
       } else if (l.type === 'text' && l.text) {
-        covered += Math.min(0.28, (l.maxWidth ?? 0.6) * ((l.fontSize ?? 48) / 1080) * 1.4);
+        const wNorm = clamp((l.maxWidth ?? 0.65) * 0.88, 0.14, 0.88);
+        const linesEst = clamp(Math.ceil((l.text.length * ((l.fontSize ?? 48) / 1080) * 0.55) / wNorm), 1, 5);
+        const hNorm = clamp(((l.fontSize ?? 48) / 1080) * 1.2 * linesEst, 0.04, 0.44);
+        markBox(l.x - wNorm / 2, l.y - hNorm / 2, l.x + wNorm / 2, l.y + hNorm / 2, 0.52);
       } else if (l.type === 'icon' || l.type === 'path') {
-        const sNorm = (l.size ?? 120) / 1080;
-        covered += sNorm * sNorm * 0.65;
+        const sNorm = clamp((l.size ?? 120) / 1080, 0.03, 0.9);
+        const pad = sNorm * 0.44;
+        markBox(l.x - pad, l.y - pad, l.x + pad, l.y + pad, 0.42);
       }
     }
-    return clamp(Number(covered.toFixed(3)), 0.05, 0.85);
+
+    let sum = 0;
+    for (let k = 0; k < grid.length; k++) sum += grid[k];
+    return clamp(Number((sum / grid.length).toFixed(3)), 0.05, 0.85);
   }
 
   const sampleTime = clamp(scene.duration * 0.72, 0.45, Math.max(0.45, scene.duration - 0.1));

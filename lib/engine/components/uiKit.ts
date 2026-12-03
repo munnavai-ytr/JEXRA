@@ -805,7 +805,7 @@ export function compileUiComponent(
         layers.push({
           id: nextId(ctx, 'lst_ico'),
           type: 'icon',
-          name: normalizeIconName(o.icon || (name === 'settings-panel' ? 'check' : 'sparkles')),
+          name: normalizeIconName(o.icon || (name === 'settings-panel' ? 'check' : 'star')),
           size: sizeFor('ui-icon', ctx),
           color: idx % 2 === 0 ? ctx.look.accent : ctx.look.accent2,
           x: box.x + 0.045,
@@ -859,7 +859,7 @@ export function compileUiComponent(
           {
             id: nextId(ctx, 'notif_ico'),
             type: 'icon',
-            name: normalizeIconName(p.icon || 'sparkles'),
+            name: normalizeIconName(p.icon || 'check'),
             size: sizeFor('ui-icon', ctx),
             color: ctx.look.accent,
             x: box.x + 0.05,

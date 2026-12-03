@@ -1,8 +1,11 @@
+import { BlueprintBrief } from '@/lib/engine/types';
+
 export interface SalvagedEnvelope {
   t?: string;
   lang?: string;
   look?: string;
   accent?: string;
+  brief?: BlueprintBrief;
   shots: Record<string, unknown>[];
   completeParse: boolean;
 }
@@ -12,8 +15,64 @@ export interface SalvagedPlanEnvelope {
   lang?: string;
   look?: string;
   accent?: string;
-  beats: Array<{ k?: string; idea?: string }>;
+  brief?: BlueprintBrief;
+  beats: Array<{ k?: string; idea?: string; fi?: number }>;
   completeParse: boolean;
+}
+
+export function sanitizeBriefObject(raw: unknown): BlueprintBrief | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const o = raw as Record<string, unknown>;
+  const topic = typeof o.topic === 'string' ? o.topic.trim().slice(0, 120) : '';
+  const audience = typeof o.audience === 'string' ? o.audience.trim().slice(0, 80) : '';
+  const claim = typeof o.claim === 'string' ? o.claim.trim().slice(0, 160) : '';
+  const arc = typeof o.arc === 'string' ? o.arc.trim().slice(0, 140) : '';
+  const facts = Array.isArray(o.facts)
+    ? o.facts
+        .map((x) => String(x || '').trim())
+        .filter(Boolean)
+        .slice(0, 8)
+    : [];
+  const subjects = Array.isArray(o.subjects)
+    ? o.subjects
+        .map((x) => String(x || '').trim())
+        .filter(Boolean)
+        .slice(0, 6)
+    : [];
+  if (!topic && !claim && facts.length === 0 && subjects.length === 0) return undefined;
+  return { topic, audience, claim, facts, subjects, arc };
+}
+
+function extractTopLevelObjectField(source: string, key: string): Record<string, unknown> | undefined {
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`"${escapedKey}"\\s*:\\s*\\{`, 'i');
+  const match = re.exec(source);
+  if (!match) return undefined;
+  const objStart = match.index + match[0].length - 1;
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  for (let i = objStart; i < source.length; i++) {
+    const ch = source[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return tryJsonParse<Record<string, unknown>>(source.slice(objStart, i + 1)) ?? undefined;
+      }
+    }
+  }
+  return undefined;
 }
 
 function stripFencesAndNoise(raw: string): string {
@@ -192,6 +251,7 @@ export function salvageBlueprintEnvelope(rawText: string): SalvagedEnvelope {
         lang: typeof o.lang === 'string' ? o.lang : undefined,
         look: typeof o.look === 'string' ? o.look : undefined,
         accent: typeof o.accent === 'string' ? o.accent : undefined,
+        brief: sanitizeBriefObject(o.brief),
         shots,
         completeParse: true,
       };
@@ -205,6 +265,7 @@ export function salvageBlueprintEnvelope(rawText: string): SalvagedEnvelope {
     lang: extractTopLevelStringField(cleaned, 'lang'),
     look: extractTopLevelStringField(cleaned, 'look'),
     accent: extractTopLevelStringField(cleaned, 'accent'),
+    brief: sanitizeBriefObject(extractTopLevelObjectField(cleaned, 'brief')),
     shots,
     completeParse: false,
   };
@@ -221,12 +282,14 @@ export function salvagePlanEnvelope(rawText: string): SalvagedPlanEnvelope {
         .map((b) => ({
           k: typeof b.k === 'string' ? b.k : undefined,
           idea: typeof b.idea === 'string' ? b.idea : typeof b.text === 'string' ? b.text : undefined,
+          fi: typeof b.fi === 'number' && Number.isFinite(b.fi) ? Math.max(0, Math.floor(b.fi)) : undefined,
         }));
       return {
         t: typeof full.t === 'string' ? full.t : undefined,
         lang: typeof full.lang === 'string' ? full.lang : undefined,
         look: typeof full.look === 'string' ? full.look : undefined,
         accent: typeof full.accent === 'string' ? full.accent : undefined,
+        brief: sanitizeBriefObject(full.brief),
         beats,
         completeParse: true,
       };
@@ -237,6 +300,7 @@ export function salvagePlanEnvelope(rawText: string): SalvagedPlanEnvelope {
   const beats = rawBeats.map((b) => ({
     k: typeof b.k === 'string' ? b.k : undefined,
     idea: typeof b.idea === 'string' ? b.idea : typeof b.text === 'string' ? b.text : undefined,
+    fi: typeof b.fi === 'number' && Number.isFinite(b.fi) ? Math.max(0, Math.floor(b.fi)) : undefined,
   }));
 
   return {
@@ -244,6 +308,7 @@ export function salvagePlanEnvelope(rawText: string): SalvagedPlanEnvelope {
     lang: extractTopLevelStringField(cleaned, 'lang'),
     look: extractTopLevelStringField(cleaned, 'look'),
     accent: extractTopLevelStringField(cleaned, 'accent'),
+    brief: sanitizeBriefObject(extractTopLevelObjectField(cleaned, 'brief')),
     beats,
     completeParse: false,
   };
