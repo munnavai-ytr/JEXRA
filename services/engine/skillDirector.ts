@@ -212,6 +212,7 @@ export async function runSkillDirector(params: {
     const validation = validateAndSanitizeSkillBrief({
       rawResponse: applyCall.res.text,
       originalText,
+      mode: params.mode,
       validSectionIds: validIds,
       fallbackAppliedIds: keptSections.map((s) => s.sectionId),
     });
@@ -227,11 +228,19 @@ export async function runSkillDirector(params: {
       };
     }
 
+    // In Script mode, never replace/lose the user's exact script meaning or sentences:
+    // keep the validated Skill direction & metadata while preserving the full script cleanly.
+    const resolvedPolishedText =
+      params.mode === 'script' ? originalText : validation.brief.polishedText;
+
     return {
       applied: true,
       originalText,
-      polishedText: validation.brief.polishedText,
-      skillBrief: validation.brief,
+      polishedText: resolvedPolishedText,
+      skillBrief: {
+        ...validation.brief,
+        polishedText: resolvedPolishedText,
+      },
       usedSelectionCall,
     };
   } catch (err) {

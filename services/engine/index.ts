@@ -31,6 +31,7 @@ import { LlmProvider } from '@/lib/llm/provider';
 import { resolveProvider } from './reliableGemini';
 import {
   AspectRatio,
+  ContentInputMode,
   DurationPreset,
   ProjectMode,
   ProjectSkillBriefSummary,
@@ -87,6 +88,8 @@ export interface SkillPolishMeta {
 export interface GenerateVideoInput {
   title: string;
   mode: ProjectMode;
+  inputMode?: ContentInputMode;
+  inputContent?: string;
   promptText: string;
   scriptText: string;
   uploadedFileName?: string;
@@ -106,6 +109,68 @@ export interface GenerateVideoInput {
   provider?: LlmProvider;
   transport?: GeminiStreamTransport;
   deadlineOverrideMs?: number;
+}
+
+export function normalizeAndIsolateVideoInput(
+  input: Pick<
+    GenerateVideoInput,
+    | 'mode'
+    | 'inputMode'
+    | 'inputContent'
+    | 'promptText'
+    | 'scriptText'
+    | 'uploadedTextContent'
+    | 'uploadedFileType'
+  >
+): {
+  resolvedMode: ProjectMode;
+  resolvedInputMode: ContentInputMode;
+  activeRawText: string;
+  promptText: string;
+  scriptText: string;
+  uploadedTextContent: string;
+} {
+  const resolvedMode: ProjectMode =
+    input.inputMode === 'script'
+      ? 'script'
+      : input.inputMode === 'describe'
+        ? 'idea'
+        : input.mode;
+
+  if (resolvedMode === 'script') {
+    const scriptText = input.inputContent ?? input.scriptText ?? '';
+    return {
+      resolvedMode: 'script',
+      resolvedInputMode: 'script',
+      activeRawText: scriptText,
+      promptText: '',
+      scriptText,
+      uploadedTextContent: '',
+    };
+  }
+
+  if (resolvedMode === 'upload') {
+    const uploadedTextContent =
+      input.inputContent ?? input.uploadedTextContent ?? input.promptText ?? '';
+    return {
+      resolvedMode: 'upload',
+      resolvedInputMode: input.uploadedFileType === 'text' ? 'script' : 'describe',
+      activeRawText: uploadedTextContent,
+      promptText: '',
+      scriptText: '',
+      uploadedTextContent,
+    };
+  }
+
+  const promptText = input.inputContent ?? input.promptText ?? '';
+  return {
+    resolvedMode: 'idea',
+    resolvedInputMode: 'describe',
+    activeRawText: promptText,
+    promptText,
+    scriptText: '',
+    uploadedTextContent: '',
+  };
 }
 
 export async function compileAndPolishBlueprint(params: {
@@ -244,9 +309,25 @@ export async function runStudioEngine(
       );
   report.deadlineMs = deadline.budgetMs;
 
-  // Strip raw skill object before any downstream stage can see it
+  const isolated = normalizeAndIsolateVideoInput(input);
+  const activeRawText = isolated.activeRawText;
+
+  if (!activeRawText.trim() && !(isolated.resolvedMode === 'upload' && input.uploadedImageId)) {
+    throw new Error(
+      isolated.resolvedMode === 'script'
+        ? 'Paste your video script before generating.'
+        : 'Describe your video idea before generating.'
+    );
+  }
+
+  // Strip raw skill object and inactive mode fields before any downstream stage can see them
   const workingInput: GenerateVideoInput = {
     ...input,
+    mode: isolated.resolvedMode,
+    inputMode: isolated.resolvedInputMode,
+    promptText: isolated.promptText,
+    scriptText: isolated.scriptText,
+    uploadedTextContent: isolated.uploadedTextContent,
     skill: undefined,
   };
 
@@ -254,20 +335,13 @@ export async function runStudioEngine(
   let skillDirectionNotes = '';
   let skillLookHint: LookId | undefined;
 
-  const activeRawText =
-    input.mode === 'script'
-      ? input.scriptText
-      : input.mode === 'upload'
-        ? input.uploadedTextContent || input.promptText
-        : input.promptText;
-
   if (input.skill?.skill && activeRawText.trim()) {
     const selectedSkill = input.skill.skill;
     const tSkill0 = performance.now();
 
     const directorRes = await runSkillDirector({
       sourceText: activeRawText,
-      mode: input.mode,
+      mode: isolated.resolvedMode,
       skill: selectedSkill,
       model: input.model,
       availableModels: storeState.models,
@@ -290,14 +364,10 @@ export async function runStudioEngine(
     report.recordStageTime('skillDirector', performance.now() - tSkill0);
 
     if (directorRes.applied && directorRes.skillBrief) {
-      if (input.mode === 'script') {
+      if (isolated.resolvedMode === 'script') {
         workingInput.scriptText = directorRes.polishedText;
-      } else if (input.mode === 'upload') {
-        if (input.uploadedTextContent?.trim()) {
-          workingInput.uploadedTextContent = directorRes.polishedText;
-        } else {
-          workingInput.promptText = directorRes.polishedText;
-        }
+      } else if (isolated.resolvedMode === 'upload') {
+        workingInput.uploadedTextContent = directorRes.polishedText;
       } else {
         workingInput.promptText = directorRes.polishedText;
       }
@@ -536,6 +606,8 @@ export async function generateBasicFallbackProject(
     GenerateVideoInput,
     | 'title'
     | 'mode'
+    | 'inputMode'
+    | 'inputContent'
     | 'promptText'
     | 'scriptText'
     | 'uploadedFileType'
@@ -546,7 +618,15 @@ export async function generateBasicFallbackProject(
     | 'resolution'
   >
 ): Promise<{ sceneDoc: SceneDocument; plan: VideoPlan; modelUsed: string }> {
-  const analysis = analyzeEngineInput(input);
+  const isolated = normalizeAndIsolateVideoInput(input);
+  const analysis = analyzeEngineInput({
+    ...input,
+    mode: isolated.resolvedMode,
+    inputMode: isolated.resolvedInputMode,
+    promptText: isolated.promptText,
+    scriptText: isolated.scriptText,
+    uploadedTextContent: isolated.uploadedTextContent,
+  });
   const chosenFallbackLook = pickNonRepeatingLook(undefined, analysis.sourceText);
   const sceneDoc = await buildSmartFallbackDocument({
     title: input.title,

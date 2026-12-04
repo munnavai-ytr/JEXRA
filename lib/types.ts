@@ -2,12 +2,21 @@ import type { SceneDocument } from './sceneSchema';
 
 export type AspectRatio = '9:16' | '16:9' | '1:1' | '4:5';
 export type DurationPreset = 'auto' | '15s' | '30s' | '60s' | 'custom';
+export type ContentInputMode = 'describe' | 'script';
 export type ProjectMode = 'idea' | 'script' | 'upload';
 export type ProjectStatus = 'draft' | 'queued' | 'processing' | 'ready' | 'failed';
 export type KeyType = 'free' | 'paid';
 export type VideoResolution = '480p' | '720p' | '1080p';
 export type VideoFps = 24 | 30;
 export type ThemePreference = 'dark' | 'light' | 'system';
+
+export function toContentInputMode(mode: ProjectMode | ContentInputMode): ContentInputMode {
+  return mode === 'script' ? 'script' : 'describe';
+}
+
+export function toProjectMode(inputMode: ContentInputMode): ProjectMode {
+  return inputMode === 'script' ? 'script' : 'idea';
+}
 
 export interface Profile {
   id: string;

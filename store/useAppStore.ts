@@ -292,11 +292,13 @@ export const useAppStore = create<AppState>((set, get) => ({
             ...DEFAULT_DRAFT,
             title: typeof parsedDraft.title === 'string' ? parsedDraft.title : '',
             mode:
-              parsedDraft.mode === 'idea' ||
-              parsedDraft.mode === 'script' ||
-              parsedDraft.mode === 'upload'
-                ? parsedDraft.mode
-                : 'idea',
+              parsedDraft.mode === 'script'
+                ? 'script'
+                : parsedDraft.mode === 'upload' &&
+                    typeof parsedDraft.scriptText === 'string' &&
+                    parsedDraft.scriptText.trim()
+                  ? 'script'
+                  : 'idea',
             aspect:
               parsedDraft.aspect === '9:16' ||
               parsedDraft.aspect === '16:9' ||
@@ -537,19 +539,38 @@ export const useAppStore = create<AppState>((set, get) => ({
     const restoredSkillId =
       typeof sceneObj.skillId === 'string' && sceneObj.skillId ? sceneObj.skillId : null;
 
+    const rawPrompt = typeof sceneObj.prompt === 'string' ? sceneObj.prompt : '';
+    const rawScript = typeof sceneObj.script === 'string' ? sceneObj.script : '';
+    const rawUploadedText =
+      typeof sceneObj.uploadedTextPreview === 'string' ? sceneObj.uploadedTextPreview : '';
+
+    const normalizedMode: NewProjectDraft['mode'] =
+      project.mode === 'script'
+        ? 'script'
+        : project.mode === 'upload' && !rawPrompt.trim() && (rawScript.trim() || rawUploadedText.trim())
+          ? 'script'
+          : project.mode === 'upload'
+            ? 'idea'
+            : 'idea';
+
+    const hydratedScriptText =
+      rawScript || (normalizedMode === 'script' && !rawScript ? rawUploadedText : '');
+    const hydratedPromptText =
+      rawPrompt || (normalizedMode === 'idea' && !rawPrompt && project.mode === 'upload' ? rawUploadedText : '');
+
     set({
       draft: {
         id: project.id,
         title: project.title,
-        mode: project.mode || 'idea',
+        mode: normalizedMode,
         aspect: project.aspect || '9:16',
         duration: durationIsPreset ? (project.duration as NewProjectDraft['duration']) : 'custom',
         customDurationSeconds:
           typeof sceneObj.customDurationSeconds === 'number'
             ? sceneObj.customDurationSeconds
             : parseInt(project.duration, 10) || 45,
-        promptText: typeof sceneObj.prompt === 'string' ? sceneObj.prompt : '',
-        scriptText: typeof sceneObj.script === 'string' ? sceneObj.script : '',
+        promptText: hydratedPromptText,
+        scriptText: hydratedScriptText,
         uploadedFileName:
           typeof sceneObj.uploadedFileName === 'string' ? sceneObj.uploadedFileName : '',
         uploadedFileType:
@@ -558,8 +579,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             : null,
         uploadedImageId:
           typeof sceneObj.uploadedImageId === 'string' ? sceneObj.uploadedImageId : '',
-        uploadedTextContent:
-          typeof sceneObj.uploadedTextPreview === 'string' ? sceneObj.uploadedTextPreview : '',
+        uploadedTextContent: rawUploadedText,
         uploadedImageDataUrl:
           typeof sceneObj.uploadedImagePreview === 'string' ? sceneObj.uploadedImagePreview : '',
         selectedSkillId: restoredSkillId,

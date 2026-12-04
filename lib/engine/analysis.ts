@@ -7,6 +7,7 @@ export interface InputAnalysis {
   sourceText: string;
   wordCount: number;
   isScript: boolean;
+  inputMode?: 'describe' | 'script';
   narrationSeconds: number;
   targetSeconds: number;
   shotCount: number;
@@ -113,6 +114,7 @@ export function stripScriptTimestamps(raw: string): {
 export function analyzeEngineInput(params: {
   title?: string;
   mode: ProjectMode;
+  inputMode?: 'describe' | 'script';
   promptText?: string;
   scriptText?: string;
   uploadedFileType?: 'text' | 'image' | null;
@@ -120,14 +122,26 @@ export function analyzeEngineInput(params: {
   duration: DurationPreset;
   customDurationSeconds?: number;
 }): InputAnalysis {
+  const explicitMode: ProjectMode =
+    params.inputMode === 'script'
+      ? 'script'
+      : params.inputMode === 'describe' && params.mode !== 'upload'
+        ? 'idea'
+        : params.mode;
+
+  // Strict active-mode isolation: never pull inactive scriptText into Describe mode
+  // or inactive promptText/uploadedTextContent into Script/Describe mode.
   const mainBody =
-    params.mode === 'script'
+    explicitMode === 'script'
       ? params.scriptText || ''
-      : params.mode === 'upload'
-        ? params.uploadedTextContent || params.promptText || ''
+      : explicitMode === 'upload'
+        ? params.uploadedTextContent || params.scriptText || params.promptText || ''
         : params.promptText || '';
 
-  const rawJoined = [params.title?.trim(), mainBody.trim(), params.uploadedTextContent?.trim()]
+  const legacyUploadText =
+    explicitMode === 'upload' ? params.uploadedTextContent?.trim() : '';
+
+  const rawJoined = [params.title?.trim(), mainBody.trim(), legacyUploadText]
     .filter((v, idx, arr) => Boolean(v) && arr.indexOf(v) === idx)
     .join('\n')
     .trim();
@@ -141,10 +155,13 @@ export function analyzeEngineInput(params: {
   const sentenceCount = (sourceText.match(/[.!?।؟\n]+/g) ?? []).length;
 
   const isScript =
-    params.mode === 'script' ||
-    params.uploadedFileType === 'text' ||
-    stripped.hadTimestamps ||
-    (sourceText.length >= 180 && sentenceCount >= 3);
+    explicitMode === 'script' ||
+    (explicitMode === 'upload' &&
+      (params.uploadedFileType === 'text' ||
+        stripped.hadTimestamps ||
+        (sourceText.length >= 180 && sentenceCount >= 3)));
+
+  const inputMode: 'describe' | 'script' = isScript ? 'script' : 'describe';
 
   const narrationSeconds =
     stripped.lastTimestampSec !== undefined && stripped.lastTimestampSec > 0
@@ -176,6 +193,7 @@ export function analyzeEngineInput(params: {
     sourceText,
     wordCount,
     isScript,
+    inputMode,
     narrationSeconds,
     targetSeconds,
     shotCount,

@@ -14,6 +14,7 @@ import {
   FileText,
   Image as ImageIcon,
   KeyRound,
+  Lightbulb,
   Loader2,
   Monitor,
   Paperclip,
@@ -21,6 +22,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  ScrollText,
   Smartphone,
   Sparkles,
   Square,
@@ -29,10 +31,13 @@ import {
 } from 'lucide-react';
 import {
   AspectRatio,
+  ContentInputMode,
   ExportedVideoRecord,
   ProjectSceneData,
   ProjectSkillBriefSummary,
   SkillRecord,
+  toContentInputMode,
+  toProjectMode,
 } from '@/lib/types';
 import {
   getDimensionsForAspect,
@@ -154,12 +159,14 @@ export function NewProjectView() {
   const [generating, setGenerating] = useState(false);
   const [makingBasicVersion, setMakingBasicVersion] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [inputError, setInputError] = useState('');
   const [customLengthOpen, setCustomLengthOpen] = useState(
     draft.duration === '15s' ||
       (draft.duration === 'custom' && draft.customDurationSeconds !== 120)
   );
   const [genElapsedSec, setGenElapsedSec] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const submitLockRef = useRef(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [aiEditPrompt, setAiEditPrompt] = useState('');
   const [isAiEditing, setIsAiEditing] = useState(false);
@@ -282,8 +289,9 @@ export function NewProjectView() {
         overrides?.title?.trim() ||
         sceneDoc?.meta.title ||
         latestDraft.title.trim() ||
-        (latestDraft.mode === 'idea' && latestDraft.promptText.trim().slice(0, 42)) ||
-        (latestDraft.mode === 'script' && latestDraft.scriptText.trim().slice(0, 42)) ||
+        (toContentInputMode(latestDraft.mode) === 'script'
+          ? latestDraft.scriptText.trim().slice(0, 42)
+          : latestDraft.promptText.trim().slice(0, 42)) ||
         latestDraft.uploadedFileName ||
         'Untitled Studio Project';
 
@@ -474,6 +482,7 @@ export function NewProjectView() {
     const file = e.target.files?.[0];
     if (!file) return;
 
+    const currentMode = toContentInputMode(useAppStore.getState().draft.mode);
     const isImage = file.type.startsWith('image/');
     const isText =
       file.type.startsWith('text/') || /\.(txt|md|srt|vtt)$/i.test(file.name);
@@ -496,18 +505,23 @@ export function NewProjectView() {
         });
         return;
       }
-      const content = await file.text();
+      const content = (await file.text()).slice(0, 12000);
+      setInputError('');
       setDraft({
-        mode: 'upload',
+        mode: toProjectMode(currentMode),
+        ...(currentMode === 'script' ? { scriptText: content } : { promptText: content }),
         uploadedFileName: file.name,
         uploadedFileType: 'text',
         uploadedImageId: '',
-        uploadedTextContent: content.slice(0, 12000),
+        uploadedTextContent: '',
         uploadedImageDataUrl: '',
         title: draft.title || file.name.replace(/\.[^.]+$/, ''),
       });
-      setUploadOpen(true);
-      addToast({ type: 'success', title: `Attached ${file.name}` });
+      addToast({
+        type: 'success',
+        title: `Loaded ${file.name}`,
+        message: `Added text to ${currentMode === 'script' ? 'Script' : 'Describe'} mode.`,
+      });
     } else {
       if (file.size > MAX_IMAGE_BYTES) {
         addToast({
@@ -522,7 +536,7 @@ export function NewProjectView() {
       const previewUrl = URL.createObjectURL(file);
       setIndexedDbPreviewUrl(previewUrl);
       setDraft({
-        mode: 'upload',
+        mode: toProjectMode(currentMode),
         uploadedFileName: file.name,
         uploadedFileType: 'image',
         uploadedImageId: imageId,
@@ -534,7 +548,7 @@ export function NewProjectView() {
       addToast({
         type: 'success',
         title: `Saved ${file.name} locally`,
-        message: `Stored in IndexedDB (${imageId}).`,
+        message: `Attached as reference in ${currentMode === 'script' ? 'Script' : 'Describe'} mode.`,
       });
     }
 
@@ -575,7 +589,28 @@ export function NewProjectView() {
   };
 
   const handleGenerate = async (opts?: { overrideModel?: string; skipSkill?: boolean }) => {
+    if (submitLockRef.current) return;
+
     const latestDraft = useAppStore.getState().draft;
+    const activeMode = toContentInputMode(latestDraft.mode);
+    const activeContent =
+      activeMode === 'script'
+        ? latestDraft.scriptText
+        : latestDraft.mode === 'upload'
+          ? latestDraft.uploadedTextContent || latestDraft.promptText
+          : latestDraft.promptText;
+
+    if (!activeContent.trim()) {
+      const validationMsg =
+        activeMode === 'script'
+          ? 'Paste your complete video script or narration before creating a video.'
+          : 'Describe your video idea, topic, or story before creating a video.';
+      setInputError(validationMsg);
+      setGenerating(false);
+      textareaRef.current?.focus();
+      return;
+    }
+
     const modelToUse = opts?.overrideModel?.trim() || activeModel;
     if (!modelToUse) {
       setGenerating(false);
@@ -589,6 +624,9 @@ export function NewProjectView() {
     if (opts?.overrideModel?.trim() && opts.overrideModel.trim() !== settings.selectedModel) {
       updateSettings({ selectedModel: opts.overrideModel.trim() });
     }
+
+    submitLockRef.current = true;
+    setInputError('');
 
     const chosenSkill =
       opts?.skipSkill || !latestDraft.selectedSkillId
@@ -607,7 +645,9 @@ export function NewProjectView() {
       stage: 'plan',
       message: chosenSkill
         ? 'Reading your Skill...'
-        : 'Saving draft & analysing your creative brief...',
+        : activeMode === 'script'
+          ? 'Saving draft & analysing your script...'
+          : 'Saving draft & analysing your idea...',
       percent: chosenSkill ? 1 : 5,
       modelUsed: modelToUse,
     });
@@ -636,13 +676,15 @@ export function NewProjectView() {
     try {
       const { sceneDoc, modelUsed, polishMeta } = await generateVideoProject({
         title: latestDraft.title,
-        mode: latestDraft.mode,
-        promptText: latestDraft.promptText,
-        scriptText: latestDraft.scriptText,
+        mode: toProjectMode(activeMode),
+        inputMode: activeMode,
+        inputContent: activeContent,
+        promptText: activeMode === 'describe' ? activeContent : '',
+        scriptText: activeMode === 'script' ? activeContent : '',
         uploadedFileName: latestDraft.uploadedFileName,
         uploadedFileType: latestDraft.uploadedFileType,
         uploadedImageId: latestDraft.uploadedImageId,
-        uploadedTextContent: latestDraft.uploadedTextContent,
+        uploadedTextContent: '',
         aspect: latestDraft.aspect,
         duration: latestDraft.duration,
         customDurationSeconds: latestDraft.customDurationSeconds,
@@ -728,11 +770,14 @@ export function NewProjectView() {
       setGenError(friendly);
       setGenErrorInfo(info);
       setGenProgress({ stage: 'error', message: friendly, percent: 0 });
+    } finally {
+      submitLockRef.current = false;
     }
   };
 
   const handleGenerateWithoutSkill = () => {
     const latestDraft = useAppStore.getState().draft;
+    const activeMode = toContentInputMode(latestDraft.mode);
     const orig = latestDraft.originalInputText?.trim();
     const restorePatch: Partial<typeof latestDraft> = {
       selectedSkillId: null,
@@ -745,10 +790,8 @@ export function NewProjectView() {
       polishedInputText: undefined,
     };
     if (orig) {
-      if (latestDraft.mode === 'script') {
+      if (activeMode === 'script') {
         restorePatch.scriptText = orig;
-      } else if (latestDraft.mode === 'upload' && latestDraft.uploadedTextContent.trim()) {
-        restorePatch.uploadedTextContent = orig;
       } else {
         restorePatch.promptText = orig;
       }
@@ -795,25 +838,46 @@ export function NewProjectView() {
 
   const handleMakeBasicVersion = async () => {
     if (makingBasicVersion) return;
+    const latestDraft = useAppStore.getState().draft;
+    const activeMode = toContentInputMode(latestDraft.mode);
+    const activeContent =
+      activeMode === 'script'
+        ? latestDraft.scriptText
+        : latestDraft.mode === 'upload'
+          ? latestDraft.uploadedTextContent || latestDraft.promptText
+          : latestDraft.promptText;
+
+    if (!activeContent.trim()) {
+      setGenerating(false);
+      setInputError(
+        activeMode === 'script'
+          ? 'Paste your complete video script or narration before creating a video.'
+          : 'Describe your video idea, topic, or story before creating a video.'
+      );
+      return;
+    }
+
     setMakingBasicVersion(true);
     try {
       const { sceneDoc, modelUsed } = await generateBasicFallbackProject({
-        title: draft.title,
-        mode: draft.mode,
-        promptText: draft.promptText,
-        scriptText: draft.scriptText,
-        uploadedFileName: draft.uploadedFileName,
-        uploadedFileType: draft.uploadedFileType,
-        uploadedImageId: draft.uploadedImageId,
-        uploadedTextContent: draft.uploadedTextContent,
-        aspect: draft.aspect,
-        duration: draft.duration,
-        customDurationSeconds: draft.customDurationSeconds,
+        title: latestDraft.title,
+        mode: toProjectMode(activeMode),
+        inputMode: activeMode,
+        inputContent: activeContent,
+        promptText: activeMode === 'describe' ? activeContent : '',
+        scriptText: activeMode === 'script' ? activeContent : '',
+        uploadedFileName: latestDraft.uploadedFileName,
+        uploadedFileType: latestDraft.uploadedFileType,
+        uploadedImageId: latestDraft.uploadedImageId,
+        uploadedTextContent: '',
+        aspect: latestDraft.aspect,
+        duration: latestDraft.duration,
+        customDurationSeconds: latestDraft.customDurationSeconds,
         resolution: settings.defaultResolution,
       });
 
       setDraft({
-        title: draft.title.trim() || sceneDoc.meta.title,
+        title: latestDraft.title.trim() || sceneDoc.meta.title,
         generatedScene: sceneDoc,
         generatedModelUsed: modelUsed,
       });
@@ -832,7 +896,7 @@ export function NewProjectView() {
       if (user) {
         try {
           await persistProjectToSupabase({
-            title: draft.title.trim() || sceneDoc.meta.title,
+            title: latestDraft.title.trim() || sceneDoc.meta.title,
             generatedScene: sceneDoc,
             modelUsed,
             status: 'ready',
@@ -1010,18 +1074,40 @@ Rules:
     return 0;
   }, [genProgress.percent]);
 
-  const activeInputText = draft.mode === 'script' ? draft.scriptText : draft.promptText;
+  const activeInputMode: ContentInputMode = toContentInputMode(draft.mode);
+  const isScriptMode = activeInputMode === 'script';
+  const activeInputText = isScriptMode
+    ? draft.scriptText
+    : draft.mode === 'upload' && !draft.promptText && draft.uploadedTextContent
+      ? draft.uploadedTextContent
+      : draft.promptText;
+
+  const activeWordCount = useMemo(
+    () => (activeInputText.trim() ? activeInputText.trim().split(/\s+/).filter(Boolean).length : 0),
+    [activeInputText]
+  );
+
+  const handleSelectInputMode = (nextMode: ContentInputMode) => {
+    const nextProjectMode = toProjectMode(nextMode);
+    if (draft.mode !== nextProjectMode) {
+      setDraft({ mode: nextProjectMode });
+    }
+    if (inputError) setInputError('');
+  };
 
   const handleCreativeTextChange = (val: string) => {
-    if (draft.mode === 'script') {
-      setDraft({ scriptText: val });
+    if (inputError && val.trim()) {
+      setInputError('');
+    }
+    if (isScriptMode) {
+      setDraft({ mode: 'script', scriptText: val });
     } else {
-      setDraft({ promptText: val });
+      setDraft({ mode: 'idea', promptText: val });
     }
     const el = textareaRef.current;
     if (el) {
       el.style.height = 'auto';
-      el.style.height = `${Math.min(320, Math.max(120, el.scrollHeight))}px`;
+      el.style.height = `${Math.min(360, Math.max(isScriptMode ? 176 : 144, el.scrollHeight))}px`;
     }
   };
 
@@ -1058,16 +1144,8 @@ Rules:
   };
 
   const estimatedGenerationLabel = useMemo(() => {
-    const text = (
-      activeInputText ||
-      draft.uploadedTextContent ||
-      ''
-    ).trim();
-    const words = text.split(/\s+/).filter(Boolean).length;
-    const isScriptInput =
-      draft.mode === 'script' ||
-      draft.uploadedFileType === 'text' ||
-      (text.length >= 180 && (text.match(/[.!?।؟\n]+/g)?.length ?? 0) >= 3);
+    const text = activeInputText.trim();
+    const words = text ? text.split(/\s+/).filter(Boolean).length : 0;
 
     let targetSec = 45;
     if (draft.duration === '15s') targetSec = 15;
@@ -1076,8 +1154,8 @@ Rules:
     else if (draft.duration === 'custom') {
       targetSec = Math.min(180, Math.max(10, draft.customDurationSeconds || 45));
     } else {
-      targetSec = isScriptInput
-        ? Math.min(180, Math.max(15, Math.round(words / 2.4)))
+      targetSec = isScriptMode
+        ? Math.min(180, Math.max(20, Math.round(words / 2.4)))
         : words < 12
           ? 30
           : 45;
@@ -1090,19 +1168,12 @@ Rules:
     return `About ${estSec} seconds`;
   }, [
     activeInputText,
-    draft.uploadedTextContent,
-    draft.mode,
-    draft.uploadedFileType,
+    isScriptMode,
     draft.duration,
     draft.customDurationSeconds,
   ]);
 
-  const hasCreativeInput = Boolean(
-    draft.promptText.trim() ||
-      draft.scriptText.trim() ||
-      draft.uploadedTextContent.trim() ||
-      draft.uploadedImageId
-  );
+  const hasCreativeInput = Boolean(activeInputText.trim());
 
   if (generating) {
     const isErrorStage = genProgress.stage === 'error';
@@ -1424,10 +1495,31 @@ Rules:
           </p>
         ),
       },
+      {
+        id: 'resolution',
+        label: 'Export output',
+        control: (
+          <div className="inline-flex items-center gap-2.5 text-xs">
+            <span className="font-mono text-[var(--jx-text)]">
+              {settings.defaultResolution} · {settings.defaultFps} fps
+            </span>
+            <Link
+              href="/settings"
+              className="min-h-[36px] inline-flex items-center text-[var(--jx-accent)] font-medium hover:underline"
+            >
+              Settings
+            </Link>
+          </div>
+        ),
+      },
     ];
 
+    const otherModeSavedText = isScriptMode
+      ? draft.promptText.trim().length > 0
+      : draft.scriptText.trim().length > 0;
+
     return (
-      <div className="max-w-2xl mx-auto flex flex-col gap-5 pb-10">
+      <div className="max-w-5xl mx-auto flex flex-col gap-5 pb-12">
         {/* Flat Model Bar */}
         <section
           aria-label="Model Select Bar"
@@ -1441,12 +1533,12 @@ Rules:
 
           <div className="flex items-center gap-1.5 min-w-0">
             {eligibleModels.length > 0 ? (
-              <div className="relative min-w-0 max-w-[200px] sm:max-w-[260px]">
+              <div className="relative min-w-0 max-w-[190px] sm:max-w-[260px]">
                 <select
                   aria-label="Select Gemini Model"
                   value={activeModel}
                   onChange={(e) => updateSettings({ selectedModel: e.target.value })}
-                  className="w-full min-h-[38px] appearance-none rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] pl-3 pr-7 font-mono text-xs text-[var(--jx-text)] focus:outline-none"
+                  className="w-full min-h-[38px] appearance-none rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] pl-3 pr-7 font-mono text-xs text-[var(--jx-text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                 >
                   {eligibleModels.map((model) => (
                     <option key={model.id} value={model.id}>
@@ -1480,218 +1572,367 @@ Rules:
           </div>
         </section>
 
-        {/* Page Heading */}
-        <header className="space-y-1 pt-1">
-          <p className="text-xs font-medium text-[var(--jx-text-3)]">New video</p>
-          <h1 className="text-[18px] font-medium text-[var(--jx-text)] tracking-tight">
-            What&apos;s your video about?
+        {/* 1. New Project Header */}
+        <header className="space-y-1 pt-0.5">
+          <p className="text-xs font-medium text-[var(--jx-text-3)]">New project</p>
+          <h1 className="text-xl sm:text-2xl font-semibold text-[var(--jx-text)] tracking-tight">
+            Create your motion video
           </h1>
         </header>
 
-        {/* Compact Skill Chip Row */}
-        <section aria-label="Skill Selection" className="flex flex-wrap items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={() => setSkillSheetOpen(true)}
-            className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] hover:border-[var(--jx-text-3)] inline-flex items-center gap-2 text-xs transition-colors duration-200 ease-out motion-reduce:transition-none max-w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]"
-          >
-            <Sparkles
-              className={`w-3.5 h-3.5 shrink-0 ${
-                selectedSkill ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-3)]'
-              }`}
-            />
-            <span className="text-[var(--jx-text-3)] shrink-0">Skill</span>
-            <span className="font-semibold text-[var(--jx-text)] truncate max-w-[180px] sm:max-w-[260px]">
-              {selectedSkill ? selectedSkill.name : 'No Skill'}
-            </span>
-            <ChevronRight className="w-3.5 h-3.5 text-[var(--jx-text-3)] shrink-0" />
-          </button>
-
-          {(draft.polishedInputText || draft.skillNameSnapshot || draft.skillBrief) && (
-            <button
-              type="button"
-              onClick={() => setSkillDetailsOpen(true)}
-              className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]"
-            >
-              <FileText className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
-              <span>Skill details</span>
-            </button>
-          )}
-        </section>
-
-        {/* Flat Hero Input Card */}
-        <section className="rounded-[16px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".txt,.md,.srt,.vtt,image/png,image/jpeg,image/webp"
-            onChange={handleFileUpload}
-            className="hidden"
-          />
-
-          <input
-            id="proj-title"
-            type="text"
-            placeholder="Title (optional)"
-            value={draft.title}
-            onChange={(e) => setDraft({ title: e.target.value })}
-            className="w-full min-h-[38px] bg-transparent border-b border-[var(--jx-border)] pb-2 text-sm text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] focus:outline-none"
-          />
-
-          <textarea
-            ref={textareaRef}
-            id="proj-input"
-            rows={5}
-            maxLength={12000}
-            placeholder="Type an idea, a topic or paste a full script"
-            value={activeInputText}
-            onChange={(e) => handleCreativeTextChange(e.target.value)}
-            className="w-full min-h-[120px] max-h-[320px] bg-transparent text-sm text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] leading-relaxed resize-none focus:outline-none"
-          />
-
-          {/* Attached file preview if present or upload drawer opened */}
-          {(draft.uploadedFileName || uploadOpen) && (
-            <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3 space-y-2.5">
-              {!draft.uploadedFileName ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {/* Left / Primary Creation Flow */}
+          <div className="lg:col-span-7 flex flex-col gap-4 min-w-0">
+            {/* 2. Skill Selection Card */}
+            <section aria-label="Skill Selection" className="space-y-2">
+              <div
+                className={`rounded-[16px] bg-[var(--jx-surface)] border transition-colors duration-150 ease-out flex items-center gap-2 pr-2 ${
+                  selectedSkill
+                    ? 'border-[var(--jx-accent)]/45'
+                    : 'border-[var(--jx-border)] hover:border-[var(--jx-text-3)]/50'
+                }`}
+              >
                 <button
                   type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="w-full min-h-[84px] rounded-lg border border-dashed border-[var(--jx-border)] flex flex-col items-center justify-center text-center gap-1 p-3 hover:border-[var(--jx-text-3)] transition-colors duration-150 ease-out"
+                  onClick={() => setSkillSheetOpen(true)}
+                  className="flex-1 min-w-0 min-h-[64px] px-3.5 py-3 rounded-[16px] flex items-center gap-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                 >
-                  <Upload className="w-4 h-4 text-[var(--jx-text-2)]" />
-                  <span className="text-xs font-medium text-[var(--jx-text)]">
-                    Choose script (.txt, .md, .srt) or image
+                  <span
+                    className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 transition-colors duration-150 ${
+                      selectedSkill
+                        ? 'bg-[var(--jx-accent)]/15 text-[var(--jx-accent)]'
+                        : 'bg-[var(--jx-surface-2)] text-[var(--jx-text-3)]'
+                    }`}
+                  >
+                    <Sparkles className="w-4 h-4" />
                   </span>
-                </button>
-              ) : (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      {draft.uploadedFileType === 'image' ? (
-                        <ImageIcon className="w-4 h-4 text-[var(--jx-text-2)] shrink-0" />
-                      ) : (
-                        <FileText className="w-4 h-4 text-[var(--jx-text-2)] shrink-0" />
-                      )}
-                      <span className="text-xs font-medium text-[var(--jx-text)] truncate">
-                        {draft.uploadedFileName}
+
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--jx-text-3)]">
+                        Skill
                       </span>
+                      {selectedSkill && (
+                        <span className="text-[11px] text-[var(--jx-accent)] font-medium">
+                          Active
+                        </span>
+                      )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIndexedDbPreviewUrl('');
-                        setUploadOpen(false);
-                        setDraft({
-                          mode: draft.mode === 'upload' ? 'idea' : draft.mode,
-                          uploadedFileName: '',
-                          uploadedFileType: null,
-                          uploadedImageId: '',
-                          uploadedTextContent: '',
-                          uploadedImageDataUrl: '',
-                        });
-                      }}
-                      aria-label="Remove uploaded file"
-                      className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-[var(--jx-text-3)] hover:text-[var(--jx-text)]"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
+                    <p className="text-sm font-semibold text-[var(--jx-text)] truncate">
+                      {selectedSkill ? selectedSkill.name : 'No Skill selected'}
+                    </p>
+                    <p className="text-xs text-[var(--jx-text-2)] truncate">
+                      {selectedSkill
+                        ? `${selectedSkill.fileNames.length} file${
+                            selectedSkill.fileNames.length === 1 ? '' : 's'
+                          } · shapes visual style & pacing`
+                        : 'Optional · choose a Skill to guide direction'}
+                    </p>
                   </div>
 
-                  {draft.uploadedFileType === 'image' && imagePreviewSrc && (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
-                      src={imagePreviewSrc}
-                      alt={draft.uploadedFileName}
-                      referrerPolicy="no-referrer"
-                      className="w-full max-h-40 object-contain rounded-lg bg-black/20"
-                    />
-                  )}
+                  <span className="inline-flex items-center gap-1 text-xs font-medium text-[var(--jx-text-2)] shrink-0">
+                    <span>{selectedSkill ? 'Change' : 'Choose'}</span>
+                    <ChevronRight className="w-4 h-4 text-[var(--jx-text-3)]" />
+                  </span>
+                </button>
 
-                  {draft.uploadedFileType === 'text' && draft.uploadedTextContent && (
-                    <pre className="max-h-32 overflow-y-auto rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] p-2.5 text-xs font-mono text-[var(--jx-text-2)] whitespace-pre-wrap">
-                      {draft.uploadedTextContent}
-                    </pre>
+                {selectedSkill && (
+                  <button
+                    type="button"
+                    onClick={() => setDraft({ selectedSkillId: null })}
+                    aria-label="Clear selected Skill"
+                    title="Clear Skill"
+                    className="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] transition-colors duration-150 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+
+              {(draft.polishedInputText || draft.skillNameSnapshot || draft.skillBrief) && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setSkillDetailsOpen(true)}
+                    className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+                    <span>View Skill details</span>
+                  </button>
+                </div>
+              )}
+            </section>
+
+            {/* 3. Input Mode Selector: [ Describe ] | [ Script ] */}
+            <div
+              role="tablist"
+              aria-label="Video content input mode"
+              className="grid grid-cols-2 gap-1.5 p-1.5 rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)]"
+            >
+              <button
+                type="button"
+                role="tab"
+                id="tab-describe"
+                aria-selected={!isScriptMode}
+                aria-controls="panel-content-input"
+                onClick={() => handleSelectInputMode('describe')}
+                className={`min-h-[44px] px-3 rounded-xl text-sm font-medium inline-flex items-center justify-center gap-2 transition-all duration-150 ease-out motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                  !isScriptMode
+                    ? 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] border border-[var(--jx-accent)]/50 shadow-sm'
+                    : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)] border border-transparent'
+                }`}
+              >
+                <Lightbulb
+                  className={`w-4 h-4 shrink-0 ${
+                    !isScriptMode ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-3)]'
+                  }`}
+                />
+                <span>Describe</span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                id="tab-script"
+                aria-selected={isScriptMode}
+                aria-controls="panel-content-input"
+                onClick={() => handleSelectInputMode('script')}
+                className={`min-h-[44px] px-3 rounded-xl text-sm font-medium inline-flex items-center justify-center gap-2 transition-all duration-150 ease-out motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                  isScriptMode
+                    ? 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] border border-[var(--jx-accent)]/50 shadow-sm'
+                    : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)] border border-transparent'
+                }`}
+              >
+                <ScrollText
+                  className={`w-4 h-4 shrink-0 ${
+                    isScriptMode ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-3)]'
+                  }`}
+                />
+                <span>Script</span>
+              </button>
+            </div>
+
+            {/* 4. Active Mode Input Card */}
+            <section
+              id="panel-content-input"
+              role="tabpanel"
+              aria-labelledby={isScriptMode ? 'tab-script' : 'tab-describe'}
+              className={`rounded-[16px] bg-[var(--jx-surface)] border p-4 space-y-3 transition-colors duration-150 ${
+                inputError
+                  ? 'border-rose-500/70'
+                  : 'border-[var(--jx-border)]'
+              }`}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".txt,.md,.srt,.vtt,image/png,image/jpeg,image/webp"
+                onChange={handleFileUpload}
+                className="hidden"
+              />
+
+              {/* Mode Helper Explanation */}
+              <div className="flex items-start justify-between gap-3">
+                <p className="text-xs leading-relaxed text-[var(--jx-text-2)]">
+                  {isScriptMode
+                    ? 'Paste your full narration or script. AI preserves your exact meaning and turns every sentence into visual motion graphics.'
+                    : 'Share your topic, idea, or story. AI writes the narrative and builds a complete motion graphics video using your selected Skill.'}
+                </p>
+                {otherModeSavedText && (
+                  <span className="text-[11px] text-[var(--jx-text-3)] shrink-0 whitespace-nowrap">
+                    {isScriptMode ? 'Describe saved' : 'Script saved'}
+                  </span>
+                )}
+              </div>
+
+              <input
+                id="proj-title"
+                type="text"
+                placeholder="Title (optional)"
+                value={draft.title}
+                onChange={(e) => setDraft({ title: e.target.value })}
+                className="w-full min-h-[40px] bg-transparent border-b border-[var(--jx-border)] pb-2 text-sm text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] focus:outline-none"
+              />
+
+              <textarea
+                ref={textareaRef}
+                id={isScriptMode ? 'proj-input-script' : 'proj-input-describe'}
+                aria-label={isScriptMode ? 'Video script input' : 'Video idea description input'}
+                aria-invalid={Boolean(inputError)}
+                rows={isScriptMode ? 7 : 5}
+                maxLength={12000}
+                placeholder={
+                  isScriptMode
+                    ? 'Paste your complete video script or narration here...'
+                    : 'Describe your video idea, topic, message, or the story you want to create...'
+                }
+                value={activeInputText}
+                onChange={(e) => handleCreativeTextChange(e.target.value)}
+                className={`w-full ${
+                  isScriptMode ? 'min-h-[176px]' : 'min-h-[144px]'
+                } max-h-[360px] bg-transparent text-sm text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] leading-relaxed resize-y focus:outline-none`}
+              />
+
+              {inputError && (
+                <div
+                  role="alert"
+                  className="flex items-center gap-2 text-xs text-rose-500 font-medium pt-0.5"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{inputError}</span>
+                </div>
+              )}
+
+              {/* Attached reference preview if present or upload drawer opened */}
+              {(draft.uploadedFileName || uploadOpen) && (
+                <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3 space-y-2.5">
+                  {!draft.uploadedFileName ? (
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="w-full min-h-[84px] rounded-lg border border-dashed border-[var(--jx-border)] flex flex-col items-center justify-center text-center gap-1 p-3 hover:border-[var(--jx-text-3)] transition-colors duration-150 ease-out"
+                    >
+                      <Upload className="w-4 h-4 text-[var(--jx-text-2)]" />
+                      <span className="text-xs font-medium text-[var(--jx-text)]">
+                        Choose script (.txt, .md, .srt) or reference image
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          {draft.uploadedFileType === 'image' ? (
+                            <ImageIcon className="w-4 h-4 text-[var(--jx-text-2)] shrink-0" />
+                          ) : (
+                            <FileText className="w-4 h-4 text-[var(--jx-text-2)] shrink-0" />
+                          )}
+                          <span className="text-xs font-medium text-[var(--jx-text)] truncate">
+                            {draft.uploadedFileName}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIndexedDbPreviewUrl('');
+                            setUploadOpen(false);
+                            setDraft({
+                              mode: toProjectMode(activeInputMode),
+                              uploadedFileName: '',
+                              uploadedFileType: null,
+                              uploadedImageId: '',
+                              uploadedTextContent: '',
+                              uploadedImageDataUrl: '',
+                            });
+                          }}
+                          aria-label="Remove uploaded file"
+                          className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-[var(--jx-text-3)] hover:text-[var(--jx-text)]"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      {draft.uploadedFileType === 'image' && imagePreviewSrc && (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={imagePreviewSrc}
+                          alt={draft.uploadedFileName}
+                          referrerPolicy="no-referrer"
+                          className="w-full max-h-40 object-contain rounded-lg bg-black/20"
+                        />
+                      )}
+                    </div>
                   )}
                 </div>
               )}
-            </div>
-          )}
 
-          {/* Card footer: Add file (left) + char counter (right) */}
-          <div className="flex items-center justify-between pt-1 border-t border-[var(--jx-border)]">
-            <button
-              type="button"
-              onClick={() => {
-                if (draft.uploadedFileName) {
-                  setUploadOpen((v) => !v);
-                } else {
-                  fileInputRef.current?.click();
-                }
-              }}
-              className="min-h-[36px] px-2 -ml-2 rounded-lg text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5 transition-colors duration-150 ease-out"
-            >
-              <Paperclip className="w-3.5 h-3.5" />
-              <span>{draft.uploadedFileName ? 'Attached file' : 'Add file'}</span>
-            </button>
+              {/* Card footer: Add file (left) + counters (right) */}
+              <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--jx-border)]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (draft.uploadedFileName) {
+                      setUploadOpen((v) => !v);
+                    } else {
+                      fileInputRef.current?.click();
+                    }
+                  }}
+                  className="min-h-[40px] px-2 -ml-2 rounded-lg text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5 transition-colors duration-150 ease-out"
+                >
+                  <Paperclip className="w-3.5 h-3.5" />
+                  <span>
+                    {draft.uploadedFileName
+                      ? 'Attached file'
+                      : isScriptMode
+                        ? 'Import script file'
+                        : 'Add file'}
+                  </span>
+                </button>
 
-            <span className="font-mono text-[11px] text-[var(--jx-text-3)]">
-              {activeInputText.length} / 12000
-            </span>
+                <span className="font-mono text-[11px] text-[var(--jx-text-3)]">
+                  {isScriptMode ? `${activeWordCount} words · ` : ''}
+                  {activeInputText.length} / 12000
+                </span>
+              </div>
+            </section>
           </div>
-        </section>
 
-        {/* Hairline Settings List */}
-        <ProjectSettingsList rows={settingRows} />
+          {/* Right / Settings & Create CTA */}
+          <div className="lg:col-span-5 flex flex-col gap-4 min-w-0">
+            {/* 5. Hairline Settings List */}
+            <ProjectSettingsList rows={settingRows} />
 
-        {/* Create Video CTA + Estimate */}
-        <div className="space-y-2.5 pt-1">
-          <button
-            type="button"
-            disabled={isGenerating || !hasApiKey || !hasCreativeInput}
-            onClick={() => {
-              setGenerating(true);
-              handleGenerate();
-            }}
-            className="w-full min-h-[48px] rounded-xl jexra-gradient font-semibold text-sm flex items-center justify-center transition-opacity duration-150 ease-out disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            {isGenerating ? (
-              <>
-                <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                <span>Creating video...</span>
-              </>
-            ) : (
-              <span>Create video</span>
-            )}
-          </button>
+            {/* 6. Create Video CTA + Estimate */}
+            <div className="space-y-2.5 pt-0.5">
+              <button
+                type="button"
+                disabled={isGenerating || !hasApiKey}
+                onClick={() => {
+                  void handleGenerate();
+                }}
+                className={`w-full min-h-[48px] rounded-xl jexra-gradient font-semibold text-sm flex items-center justify-center transition-opacity duration-150 ease-out disabled:opacity-50 disabled:cursor-not-allowed ${
+                  !hasCreativeInput && hasApiKey && !isGenerating ? 'opacity-90' : ''
+                }`}
+              >
+                {isGenerating ? (
+                  <>
+                    <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                    <span>Creating video...</span>
+                  </>
+                ) : (
+                  <span>
+                    {isScriptMode ? 'Create video from script' : 'Create video'}
+                  </span>
+                )}
+              </button>
 
-          <p className="text-center text-xs text-[var(--jx-text-3)]">
-            {!hasApiKey ? (
-              <Link href="/settings" className="hover:underline text-[var(--jx-text-2)]">
-                Add your Gemini API key in Settings to create a video
-              </Link>
-            ) : !hasCreativeInput ? (
-              estimatedGenerationLabel
-            ) : (
-              estimatedGenerationLabel
-            )}
-          </p>
+              <p className="text-center text-xs text-[var(--jx-text-3)]">
+                {!hasApiKey ? (
+                  <Link href="/settings" className="hover:underline text-[var(--jx-text-2)]">
+                    Add your Gemini API key in Settings to create a video
+                  </Link>
+                ) : (
+                  estimatedGenerationLabel
+                )}
+              </p>
 
-          <div className="flex justify-center">
-            <button
-              type="button"
-              onClick={handleSaveDraft}
-              disabled={savingDraft || autosaving}
-              className="min-h-[36px] px-3 rounded-lg text-xs font-medium text-[var(--jx-text-3)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-50 transition-colors duration-150 ease-out"
-            >
-              <Save className="w-3.5 h-3.5" />
-              <span>
-                {autosaving
-                  ? 'Autosaving...'
-                  : savingDraft
-                    ? 'Saving...'
-                    : 'Save draft'}
-              </span>
-            </button>
+              <div className="flex justify-center">
+                <button
+                  type="button"
+                  onClick={handleSaveDraft}
+                  disabled={savingDraft || autosaving}
+                  className="min-h-[40px] px-3 rounded-lg text-xs font-medium text-[var(--jx-text-3)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-50 transition-colors duration-150 ease-out"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>
+                    {autosaving
+                      ? 'Autosaving...'
+                      : savingDraft
+                        ? 'Saving...'
+                        : 'Save draft'}
+                  </span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
 

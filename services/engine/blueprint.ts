@@ -311,8 +311,8 @@ function buildRangePrompt(params: {
 }): string {
   const { analysis, shotCount, rangeNote, prevKinds, lookHint, skillDirectionNotes } = params;
   const scriptRule = analysis.isScript
-    ? 'Treat input as spoken narration script: extract visual facts/numbers/names into "brief" first, show ONE crisp visual fact per shot (no paragraphs on screen), and keep spoken narration sentences in "say".'
-    : 'Write crisp spoken narration in "say" in the target language and extract core facts into "brief" first.';
+    ? 'SCRIPT MODE (STRICT PRESERVATION): Cover the full script in exact sequence without omitting, rewriting, summarizing away, reordering, or translating lines. Extract visual facts/numbers/names into "brief" first, show ONE crisp visual fact/diagram/stat per shot on screen (no paragraph text walls), and preserve the script spoken sentences in "say".'
+    : 'DESCRIBE MODE (IDEA-TO-VIDEO): Turn this idea into a cohesive motion-graphics story (hook -> progression -> proof/insight -> closing action), extract core facts into "brief" first, and write crisp spoken narration in "say" in the target language without inventing unsupported factual claims.';
   const prevNote = prevKinds?.length ? `Do not start with: ${prevKinds.join(', ')}.` : '';
   const lastLook = getLastUsedLook();
   const lookRule = lookHint
@@ -328,7 +328,7 @@ ${buildWordBudgetInstruction(analysis, shotCount)}
 ${analysis.isHowTo ? 'One clear step per shot; use ui-demo for software actions.' : ''}
 ${analysis.hasNumbers ? 'Include stat or chart shots for key numbers.' : ''}${dirBlock}
 USER BRIEF:
-${analysis.sourceText.slice(0, 4500)}`;
+${analysis.sourceText.slice(0, 12000)}`;
 }
 
 async function runBlueprintShotsCall(params: {
@@ -568,9 +568,9 @@ export async function generateBlueprint(params: {
   const planCall = await executeStreamTextCall({
     label: 'plan',
     prompt: `Plan a ${analysis.shotCount}-beat storyboard in "${analysis.language}" (${analysis.targetSeconds}s). Title hint: "${params.title || 'Auto'}".${planLookNote}
-${analysis.isScript ? 'Extract compact "brief" (key facts with exact numbers/names, subjects, arc) FIRST, then plan beats preserving the script arc.' : 'Extract compact "brief" FIRST, then turn this idea into hook, clear progression, proof, and CTA.'}${planDirNote}
+${analysis.isScript ? 'SCRIPT MODE: Extract compact "brief" (key facts with exact numbers/names, subjects, arc) FIRST, then plan beats covering every part of the script in exact original order without translating, shortening, reordering, or omitting lines.' : 'DESCRIBE MODE: Extract compact "brief" FIRST, then turn this idea into a gripping hook, clear progression, insight/proof, and CTA without inventing unsupported factual claims.'}${planDirNote}
 USER BRIEF:
-${analysis.sourceText.slice(0, 4500)}`,
+${analysis.sourceText.slice(0, 12000)}`,
     systemInstruction: planBrain.systemInstruction,
     model: params.model,
     maxOutputTokens: planTokens,
@@ -669,10 +669,10 @@ ${buildWordBudgetInstruction(analysis, beats.length)}${secDirNote}
 Full beat map:
 ${beatOutlineSummary.slice(0, 1800)}
 
-Write ONLY these ${sec.beats.length} shots in order (keep exact numbers/names from brief/context; short visuals on screen, full spoken line in "say"):
+Write ONLY these ${sec.beats.length} shots in order (keep exact numbers/names from brief/context; ${analysis.isScript ? 'preserve script meaning and sequence cleanly without rewriting or omitting; ' : ''}short visuals on screen, full spoken line in "say"):
 ${assignedList}
 USER BRIEF CONTEXT:
-${analysis.sourceText.slice(0, 2200)}`;
+${analysis.sourceText.slice(0, analysis.isScript ? 12000 : 4500)}`;
 
     return runBlueprintShotsCall({
       label,
