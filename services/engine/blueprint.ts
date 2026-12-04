@@ -307,8 +307,9 @@ function buildRangePrompt(params: {
   rangeNote: string;
   prevKinds?: SceneKind[];
   lookHint?: LookId;
+  skillDirectionNotes?: string;
 }): string {
-  const { analysis, shotCount, rangeNote, prevKinds, lookHint } = params;
+  const { analysis, shotCount, rangeNote, prevKinds, lookHint, skillDirectionNotes } = params;
   const scriptRule = analysis.isScript
     ? 'Treat input as spoken narration script: extract visual facts/numbers/names into "brief" first, show ONE crisp visual fact per shot (no paragraphs on screen), and keep spoken narration sentences in "say".'
     : 'Write crisp spoken narration in "say" in the target language and extract core facts into "brief" first.';
@@ -319,12 +320,13 @@ function buildRangePrompt(params: {
     : lastLook
       ? `Pick the best look matching topic mood (avoid repeating "${lastLook}" unless topic strongly fits it).`
       : 'Pick the best look matching the topic mood (mix bright/editorial/bold looks, not always dark).';
+  const dirBlock = skillDirectionNotes ? `\n${skillDirectionNotes}\n` : '';
 
   return `Create a ${analysis.language} blueprint with EXACTLY ${shotCount} shots (${rangeNote}) for ${analysis.targetSeconds}s total duration.
 Title="${params.title || 'Auto'}". ${lookRule} ${scriptRule} ${prevNote}
 ${buildWordBudgetInstruction(analysis, shotCount)}
 ${analysis.isHowTo ? 'One clear step per shot; use ui-demo for software actions.' : ''}
-${analysis.hasNumbers ? 'Include stat or chart shots for key numbers.' : ''}
+${analysis.hasNumbers ? 'Include stat or chart shots for key numbers.' : ''}${dirBlock}
 USER BRIEF:
 ${analysis.sourceText.slice(0, 4500)}`;
 }
@@ -465,6 +467,8 @@ export async function generateBlueprint(params: {
   title: string;
   analysis: InputAnalysis;
   model?: string;
+  skillDirectionNotes?: string;
+  skillLookHint?: LookId;
   signal?: AbortSignal;
   report: ReportAccumulator;
   deadline?: GlobalDeadline;
@@ -472,7 +476,7 @@ export async function generateBlueprint(params: {
   transport?: GeminiStreamTransport;
   onProgress?: (event: BlueprintProgressEvent) => void;
 }): Promise<BlueprintGenerationResult> {
-  const { analysis, report } = params;
+  const { analysis, report, skillDirectionNotes, skillLookHint } = params;
   const deadline = params.deadline ?? GlobalDeadline.forTargetSeconds(analysis.targetSeconds);
 
   const planBrain = buildBrain(analysis, { mode: 'plan' });
@@ -503,12 +507,15 @@ export async function generateBlueprint(params: {
         analysis,
         shotCount: analysis.shotCount,
         rangeNote: `all ${analysis.shotCount} shots`,
+        lookHint: skillLookHint,
+        skillDirectionNotes,
       }),
       systemInstruction: shotsBrain.systemInstruction,
       targetShots: analysis.shotCount,
       fallbackTitle: params.title,
       fallbackLang: analysis.language,
-      defaultLook: pickNonRepeatingLook(undefined, analysis.sourceText),
+      defaultLook:
+        skillLookHint || pickNonRepeatingLook(undefined, analysis.sourceText),
       model: params.model,
       signal: params.signal,
       deadline,
@@ -556,10 +563,12 @@ export async function generateBlueprint(params: {
   });
 
   const planTokens = clamp(analysis.shotCount * 42 + 480, 700, 2500);
+  const planDirNote = skillDirectionNotes ? `\n${skillDirectionNotes}` : '';
+  const planLookNote = skillLookHint ? ` Suggested look="${skillLookHint}".` : '';
   const planCall = await executeStreamTextCall({
     label: 'plan',
-    prompt: `Plan a ${analysis.shotCount}-beat storyboard in "${analysis.language}" (${analysis.targetSeconds}s). Title hint: "${params.title || 'Auto'}".
-${analysis.isScript ? 'Extract compact "brief" (key facts with exact numbers/names, subjects, arc) FIRST, then plan beats preserving the script arc.' : 'Extract compact "brief" FIRST, then turn this idea into hook, clear progression, proof, and CTA.'}
+    prompt: `Plan a ${analysis.shotCount}-beat storyboard in "${analysis.language}" (${analysis.targetSeconds}s). Title hint: "${params.title || 'Auto'}".${planLookNote}
+${analysis.isScript ? 'Extract compact "brief" (key facts with exact numbers/names, subjects, arc) FIRST, then plan beats preserving the script arc.' : 'Extract compact "brief" FIRST, then turn this idea into hook, clear progression, proof, and CTA.'}${planDirNote}
 USER BRIEF:
 ${analysis.sourceText.slice(0, 4500)}`,
     systemInstruction: planBrain.systemInstruction,
@@ -588,7 +597,10 @@ ${analysis.sourceText.slice(0, 4500)}`,
   const planLang = salvagedPlan.lang?.trim() || analysis.language;
   const planL = getLabels(planLang);
   const planTitle = salvagedPlan.t?.trim() || params.title || planL.untitledVideo;
-  const planLook = normalizeLookId(salvagedPlan.look, `${planTitle} ${analysis.sourceText}`);
+  const planLook = normalizeLookId(
+    salvagedPlan.look || skillLookHint,
+    `${planTitle} ${analysis.sourceText}`
+  );
   const planBrief: BlueprintBrief = salvagedPlan.brief ?? {
     topic: planTitle,
     audience: '',
@@ -650,9 +662,10 @@ ${analysis.sourceText.slice(0, 4500)}`,
     const assignedList = sec.beats
       .map((b, idx) => `${sec.start + idx}. [${b.k}${b.fi !== undefined ? ` fi=${b.fi}` : ''}] ${b.idea}`)
       .join('\n');
+    const secDirNote = skillDirectionNotes ? `\n${skillDirectionNotes}` : '';
     const prompt = `Write shots ${sec.start}-${sec.end} of ${beats.length} for "${planTitle}" (lang="${planLang}", look="${planLook}", total=${analysis.targetSeconds}s).
 SHARED BRIEF: ${compactBriefJson}
-${buildWordBudgetInstruction(analysis, beats.length)}
+${buildWordBudgetInstruction(analysis, beats.length)}${secDirNote}
 Full beat map:
 ${beatOutlineSummary.slice(0, 1800)}
 

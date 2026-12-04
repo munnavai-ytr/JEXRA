@@ -33,7 +33,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const hydrateFromDevice = useAppStore((s) => s.hydrateFromDevice);
   const loadSkillsFromDevice = useAppStore((s) => s.loadSkillsFromDevice);
-  const syncSkills = useAppStore((s) => s.syncSkills);
   const setAuthSession = useAppStore((s) => s.setAuthSession);
   const setHasApiKey = useAppStore((s) => s.setHasApiKey);
   const addToast = useAppStore((s) => s.addToast);
@@ -110,14 +109,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     };
   }, [hydrateFromDevice, loadSkillsFromDevice, setHasApiKey, addToast]);
 
-  // 1b. Background auto-retry for unsynced local projects & skills on sign-in / reconnect / focus
+  // 1b. Background auto-retry for unsynced local projects on sign-in / reconnect / focus
   useEffect(() => {
     if (!user?.id) return;
-    void syncSkills();
 
     const retrySync = () => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-      void syncSkills();
       syncUnsyncedProjects(user.id)
         .then((res) => {
           if (res.syncedCount > 0) {
@@ -140,7 +137,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       window.removeEventListener('online', retrySync);
       window.removeEventListener('focus', retrySync);
     };
-  }, [user?.id, addToast, syncSkills]);
+  }, [user?.id, addToast]);
 
   // 2. Apply Theme (Dark / Light / System) and Low-End Mode class to <html>
   useEffect(() => {

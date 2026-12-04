@@ -33,17 +33,21 @@ import {
   AspectRatio,
   DurationPreset,
   ProjectMode,
-  SkillCategory,
-  SkillPlatform,
+  ProjectSkillBriefSummary,
+  SkillRecord,
   ToastItem,
   VideoResolution,
 } from '@/lib/types';
+import {
+  formatDirectionNotesForBlueprint,
+  validateLookHint,
+} from '@/lib/engine/skillDirectorGuards';
 import { useAppStore } from '@/store/useAppStore';
 import { generateBlueprint, regenerateSingleShotBlueprint, sanitizeBlueprintShot } from './blueprint';
 import { resolveBlueprintArt } from './illustrator';
 import { GeminiStreamTransport, GlobalDeadline, ReportAccumulator } from './reliableGemini';
 import { reviewRenderedVideoWithAi } from './reviewer';
-import { polishTextWithSkill } from './skillPolish';
+import { runSkillDirector, SkillSectionsLoader } from './skillDirector';
 
 export type GenerationStage = 'idle' | 'plan' | 'scenes' | 'preview' | 'error';
 
@@ -65,17 +69,15 @@ export interface VideoPlan {
 }
 
 export interface SkillGenerationSelection {
-  id: string;
-  name: string;
-  polishingPrompt: string;
-  category?: SkillCategory;
-  targetPlatform?: SkillPlatform;
+  skill: SkillRecord;
+  loadSections?: SkillSectionsLoader;
 }
 
 export interface SkillPolishMeta {
   skillId: string;
   skillNameSnapshot: string;
-  skillPromptSnapshot: string;
+  skillContentHash: string;
+  skillBrief?: ProjectSkillBriefSummary;
   originalInputText: string;
   polishedInputText: string;
   applied: boolean;
@@ -97,6 +99,7 @@ export interface GenerateVideoInput {
   resolution: VideoResolution;
   model?: string;
   skill?: SkillGenerationSelection | null;
+  lowEndMode?: boolean;
   signal?: AbortSignal;
   onProgress?: (progress: GenerationProgress) => void;
   onToast?: (toast: Omit<ToastItem, 'id'>) => void;
@@ -241,13 +244,16 @@ export async function runStudioEngine(
       );
   report.deadlineMs = deadline.budgetMs;
 
-  // Strip skill / polishingPrompt before any downstream stage can see them
+  // Strip raw skill object before any downstream stage can see it
   const workingInput: GenerateVideoInput = {
     ...input,
     skill: undefined,
   };
 
   let polishMeta: SkillPolishMeta | undefined;
+  let skillDirectionNotes = '';
+  let skillLookHint: LookId | undefined;
+
   const activeRawText =
     input.mode === 'script'
       ? input.scriptText
@@ -255,57 +261,79 @@ export async function runStudioEngine(
         ? input.uploadedTextContent || input.promptText
         : input.promptText;
 
-  if (input.skill && input.skill.polishingPrompt.trim() && activeRawText.trim()) {
-    const tPolish0 = performance.now();
-    input.onProgress?.({
-      stage: 'plan',
-      message: `Polishing with ${input.skill.name}...`,
-      percent: 2,
-      modelUsed: resolvedInitialModel,
-    });
+  if (input.skill?.skill && activeRawText.trim()) {
+    const selectedSkill = input.skill.skill;
+    const tSkill0 = performance.now();
 
-    const polishRes = await polishTextWithSkill({
+    const directorRes = await runSkillDirector({
       sourceText: activeRawText,
-      skill: input.skill,
+      mode: input.mode,
+      skill: selectedSkill,
       model: input.model,
       availableModels: storeState.models,
-      keyType: storeSettings.keyType,
+      lowEndMode: input.lowEndMode ?? storeSettings.lowEndMode,
+      loadSections: input.skill.loadSections,
       signal: input.signal,
-      report,
       deadline,
+      report,
       provider,
       transport: input.transport,
+      onStatus: (message, percent) => {
+        input.onProgress?.({
+          stage: 'plan',
+          message,
+          percent,
+          modelUsed: resolvedInitialModel,
+        });
+      },
     });
-    report.recordStageTime('polish', performance.now() - tPolish0);
+    report.recordStageTime('skillDirector', performance.now() - tSkill0);
 
-    if (polishRes.applied) {
+    if (directorRes.applied && directorRes.skillBrief) {
       if (input.mode === 'script') {
-        workingInput.scriptText = polishRes.text;
+        workingInput.scriptText = directorRes.polishedText;
       } else if (input.mode === 'upload') {
         if (input.uploadedTextContent?.trim()) {
-          workingInput.uploadedTextContent = polishRes.text;
+          workingInput.uploadedTextContent = directorRes.polishedText;
         } else {
-          workingInput.promptText = polishRes.text;
+          workingInput.promptText = directorRes.polishedText;
         }
       } else {
-        workingInput.promptText = polishRes.text;
+        workingInput.promptText = directorRes.polishedText;
       }
-    } else if (polishRes.fallbackReason) {
+
+      skillDirectionNotes = formatDirectionNotesForBlueprint(directorRes.skillBrief.direction);
+      const validLook = validateLookHint(directorRes.skillBrief.direction.lookHint);
+      if (validLook) {
+        skillLookHint = validLook;
+      }
+    } else if (directorRes.fallbackReason) {
       input.onToast?.({
         type: 'warning',
-        title: 'Skill polish skipped',
-        message: `${polishRes.fallbackReason} Using your original text.`,
+        title: 'Skill step skipped',
+        message: `${directorRes.fallbackReason} Using your original text.`,
       });
     }
 
+    const briefSummary: ProjectSkillBriefSummary | undefined = directorRes.skillBrief
+      ? {
+          appliedSections: directorRes.skillBrief.appliedSections,
+          howApplied: directorRes.skillBrief.howApplied,
+          fit: directorRes.skillBrief.fit,
+          warnings: directorRes.skillBrief.warnings,
+          direction: directorRes.skillBrief.direction,
+        }
+      : undefined;
+
     polishMeta = {
-      skillId: input.skill.id,
-      skillNameSnapshot: input.skill.name,
-      skillPromptSnapshot: input.skill.polishingPrompt,
-      originalInputText: polishRes.originalText,
-      polishedInputText: polishRes.applied ? polishRes.polishedText : polishRes.originalText,
-      applied: polishRes.applied,
-      ...(polishRes.fallbackReason ? { fallbackReason: polishRes.fallbackReason } : {}),
+      skillId: selectedSkill.id,
+      skillNameSnapshot: selectedSkill.name,
+      skillContentHash: selectedSkill.contentHash,
+      ...(briefSummary ? { skillBrief: briefSummary } : {}),
+      originalInputText: directorRes.originalText,
+      polishedInputText: directorRes.applied ? directorRes.polishedText : directorRes.originalText,
+      applied: directorRes.applied,
+      ...(directorRes.fallbackReason ? { fallbackReason: directorRes.fallbackReason } : {}),
     };
   }
 
@@ -331,6 +359,8 @@ export async function runStudioEngine(
       title: workingInput.title,
       analysis,
       model: workingInput.model,
+      skillDirectionNotes: skillDirectionNotes || undefined,
+      skillLookHint,
       signal: workingInput.signal,
       report,
       deadline,

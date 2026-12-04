@@ -15,48 +15,71 @@ export interface Profile {
   avatar_url: string | null;
 }
 
-export type SkillCategory =
-  | 'General'
-  | 'Kids Story'
-  | 'Religious Story'
-  | 'Educational Story'
-  | 'Science Story'
-  | 'Music'
-  | 'Business'
-  | 'Technology'
-  | 'Others';
+export type SkillFit = 'high' | 'medium' | 'low';
 
-export type SkillPlatform =
-  | 'YouTube Shorts'
-  | 'YouTube Video'
-  | 'TikTok'
-  | 'Instagram Reels'
-  | 'Facebook'
-  | 'Others';
+export interface SkillOutlineItem {
+  id: string;
+  index: number;
+  title: string;
+  firstLine: string;
+  charCount: number;
+  byteCount: number;
+  fileName: string;
+}
 
-export type SkillSyncStatus = 'local' | 'syncing' | 'synced' | 'error';
+export interface SkillSectionRecord {
+  key: string;
+  skillId: string;
+  sectionId: string;
+  index: number;
+  title: string;
+  firstLine: string;
+  text: string;
+  charCount: number;
+  byteCount: number;
+  fileName: string;
+  keywords: string[];
+}
 
 export interface SkillRecord {
   id: string;
-  userId?: string | null;
   name: string;
-  description: string;
-  category: SkillCategory;
-  targetPlatform: SkillPlatform;
-  polishingPrompt: string;
+  fileNames: string[];
+  totalBytes: number;
+  totalChars: number;
+  sectionCount: number;
+  outline: SkillOutlineItem[];
+  keywordIndex: Record<string, string[]>;
+  contentHash: string;
   createdAt: string;
   updatedAt: string;
-  deleted: boolean;
-  synced: boolean;
-  syncError?: string;
+  /** Optional tombstone marker kept only for safe cleanup during IDB v5 migration */
+  deleted?: boolean;
 }
 
-export interface SkillInput {
-  name: string;
-  description: string;
-  category: SkillCategory;
-  targetPlatform: SkillPlatform;
-  polishingPrompt: string;
+export interface SkillDirection {
+  tone: string;
+  structure: string;
+  pacing: string;
+  visualNotes: string;
+  lookHint: string | null;
+}
+
+export interface SkillBrief {
+  polishedText: string;
+  direction: SkillDirection;
+  appliedSections: string[];
+  howApplied: string;
+  fit: SkillFit;
+  warnings: string[];
+}
+
+export interface ProjectSkillBriefSummary {
+  appliedSections: string[];
+  howApplied: string;
+  fit: SkillFit;
+  warnings: string[];
+  direction: SkillDirection;
 }
 
 export interface ProjectSceneData {
@@ -73,6 +96,9 @@ export interface ProjectSceneData {
   templateId?: string;
   skillId?: string | null;
   skillNameSnapshot?: string;
+  skillContentHash?: string;
+  skillBrief?: ProjectSkillBriefSummary;
+  /** Legacy field kept only so old saved projects open without errors */
   skillPromptSnapshot?: string;
   originalInputText?: string;
   polishedInputText?: string;
@@ -280,6 +306,9 @@ export interface NewProjectDraft {
   selectedSkillId?: string | null;
   skillId?: string | null;
   skillNameSnapshot?: string;
+  skillContentHash?: string;
+  skillBrief?: ProjectSkillBriefSummary;
+  /** Legacy field kept only for viewing old projects */
   skillPromptSnapshot?: string;
   originalInputText?: string;
   polishedInputText?: string;

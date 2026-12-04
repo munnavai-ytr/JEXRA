@@ -3,18 +3,14 @@
 import { useEffect, useState } from 'react';
 import {
   Check,
-  Cloud,
-  CloudOff,
-  Copy,
-  Loader2,
+  FileUp,
   Pencil,
   Plus,
-  RefreshCw,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
-import { SKILL_LIMITS } from '@/lib/skills';
+import { formatSkillBytes, formatSkillDate, SKILL_NAME_MAX } from '@/lib/skills';
 import { SkillRecord } from '@/lib/types';
 import { useAppStore } from '@/store/useAppStore';
 
@@ -22,8 +18,8 @@ interface SkillSheetProps {
   open: boolean;
   selectedSkillId: string | null;
   onSelectSkill: (skillId: string | null) => void;
-  onCreateSkill: () => void;
-  onEditSkill: (skill: SkillRecord) => void;
+  onUploadSkill: () => void;
+  onReplaceSkillFile: (skill: SkillRecord) => void;
   onClose: () => void;
 }
 
@@ -31,19 +27,19 @@ export function SkillSheet({
   open,
   selectedSkillId,
   onSelectSkill,
-  onCreateSkill,
-  onEditSkill,
+  onUploadSkill,
+  onReplaceSkillFile,
   onClose,
 }: SkillSheetProps) {
-  const user = useAppStore((s) => s.user);
   const skills = useAppStore((s) => s.skills);
-  const skillsSyncStatus = useAppStore((s) => s.skillsSyncStatus);
-  const skillsSyncError = useAppStore((s) => s.skillsSyncError);
-  const syncSkills = useAppStore((s) => s.syncSkills);
-  const duplicateSkill = useAppStore((s) => s.duplicateSkill);
+  const skillsLoading = useAppStore((s) => s.skillsLoading);
+  const renameSkill = useAppStore((s) => s.renameSkill);
   const deleteSkill = useAppStore((s) => s.deleteSkill);
   const addToast = useAppStore((s) => s.addToast);
 
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renameError, setRenameError] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -58,21 +54,17 @@ export function SkillSheet({
 
   if (!open) return null;
 
-  const atLimit = skills.length >= SKILL_LIMITS.maxSkills;
-
-  const handleDuplicate = async (skill: SkillRecord) => {
-    setBusyId(skill.id);
-    const res = await duplicateSkill(skill.id);
+  const handleRenameSubmit = async (id: string) => {
+    setBusyId(id);
+    const res = await renameSkill(id, renameDraft);
     setBusyId(null);
     if (!res.ok) {
-      addToast({
-        type: 'warning',
-        title: 'Could not duplicate Skill',
-        message: res.error,
-      });
+      setRenameError(res.error || 'Skill name is invalid.');
       return;
     }
-    addToast({ type: 'success', title: 'Skill duplicated', message: res.skill?.name });
+    setRenamingId(null);
+    setRenameError('');
+    addToast({ type: 'success', title: 'Skill renamed', message: res.skill?.name });
   };
 
   const handleDelete = async (id: string) => {
@@ -82,16 +74,6 @@ export function SkillSheet({
     setConfirmDeleteId(null);
     addToast({ type: 'info', title: 'Skill deleted' });
   };
-
-  const syncLabel = !user
-    ? 'Saved on this device'
-    : skillsSyncStatus === 'syncing'
-      ? 'Syncing...'
-      : skillsSyncStatus === 'synced'
-        ? 'Synced'
-        : skillsSyncStatus === 'error'
-          ? 'Sync failed'
-          : 'Saved on this device';
 
   return (
     <div
@@ -113,44 +95,19 @@ export function SkillSheet({
         {/* Header */}
         <div className="px-4 sm:px-5 py-3.5 border-b border-[var(--jx-border)] flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2 className="text-base font-semibold text-[var(--jx-text)] truncate">
-                Skills
-              </h2>
-              <span className="font-mono text-[11px] text-[var(--jx-text-3)]">
-                {skills.length}/{SKILL_LIMITS.maxSkills}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-2 mt-0.5 text-[11px] text-[var(--jx-text-3)]">
-              {skillsSyncStatus === 'error' ? (
-                <CloudOff className="w-3 h-3 text-rose-500 shrink-0" />
-              ) : skillsSyncStatus === 'syncing' ? (
-                <Loader2 className="w-3 h-3 animate-spin text-[var(--jx-accent)] shrink-0" />
-              ) : (
-                <Cloud className="w-3 h-3 text-[var(--jx-text-3)] shrink-0" />
-              )}
-              <span className="truncate" title={skillsSyncError || undefined}>
-                {syncLabel}
-              </span>
-              {user && skillsSyncStatus === 'error' && (
-                <button
-                  type="button"
-                  onClick={() => void syncSkills()}
-                  className="min-h-[28px] px-2 rounded-md bg-rose-500/15 text-rose-500 dark:text-rose-400 font-semibold inline-flex items-center gap-1"
-                >
-                  <RefreshCw className="w-3 h-3" />
-                  <span>Retry</span>
-                </button>
-              )}
-            </div>
+            <h2 className="text-base font-semibold text-[var(--jx-text)] truncate">
+              Skills
+            </h2>
+            <p className="text-[11px] text-[var(--jx-text-3)] mt-0.5 truncate">
+              Skills are stored on this device.
+            </p>
           </div>
 
           <button
             type="button"
             onClick={onClose}
             aria-label="Close Skills sheet"
-            className="min-w-[44px] min-h-[44px] -mr-2 rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]/60 shrink-0"
+            className="min-w-[44px] min-h-[44px] -mr-2 rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451] transition-colors duration-200 ease-out motion-reduce:transition-none shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -165,7 +122,7 @@ export function SkillSheet({
               onSelectSkill(null);
               onClose();
             }}
-            className={`w-full min-h-[52px] rounded-xl border p-3.5 text-left flex items-center justify-between gap-3 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]/60 ${
+            className={`w-full min-h-[52px] rounded-xl border p-3.5 text-left flex items-center justify-between gap-3 transition-colors duration-200 ease-out motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451] ${
               !selectedSkillId
                 ? 'bg-[var(--jx-surface-2)] border-[var(--jx-accent)]/50'
                 : 'bg-[var(--jx-surface)] border-[var(--jx-border)] hover:bg-[var(--jx-surface-2)]/60'
@@ -173,8 +130,8 @@ export function SkillSheet({
           >
             <div className="min-w-0">
               <p className="text-sm font-medium text-[var(--jx-text)]">No Skill</p>
-              <p className="text-xs text-[var(--jx-text-3)]">
-                Use your exact idea or script directly without extra polishing
+              <p className="text-xs text-[var(--jx-text-3)] leading-[1.7]">
+                Use your exact idea or script directly without extra Skill direction
               </p>
             </div>
             {!selectedSkillId && (
@@ -182,105 +139,179 @@ export function SkillSheet({
             )}
           </button>
 
-          {/* Empty state or Skill list */}
-          {skills.length === 0 ? (
+          {/* Loading / Empty / List */}
+          {skillsLoading && skills.length === 0 ? (
+            <div className="space-y-2 pt-1">
+              <div className="h-20 rounded-xl bg-[var(--jx-surface-2)] animate-pulse" />
+              <div className="h-20 rounded-xl bg-[var(--jx-surface-2)] animate-pulse" />
+            </div>
+          ) : skills.length === 0 ? (
             <div className="rounded-2xl bg-[var(--jx-surface-2)]/70 border border-[var(--jx-border)] p-6 text-center space-y-3 mt-2">
               <div className="w-10 h-10 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] flex items-center justify-center mx-auto">
                 <Sparkles className="w-4 h-4 text-[var(--jx-accent)]" />
               </div>
               <div className="space-y-1">
                 <p className="text-sm font-semibold text-[var(--jx-text)]">
-                  No Skills saved yet
+                  No Skills uploaded yet
                 </p>
-                <p className="text-xs text-[var(--jx-text-3)] leading-relaxed max-w-xs mx-auto">
-                  Create a Skill to polish your rough idea or script in your own style before video scenes are built.
+                <p className="text-xs text-[var(--jx-text-3)] leading-[1.7] max-w-xs mx-auto">
+                  Upload a text or Markdown Skill file and give it a name. The AI decides how to apply it to your video.
                 </p>
               </div>
+              <button
+                type="button"
+                onClick={onUploadSkill}
+                className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] hover:border-[var(--jx-accent)]/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451] transition-colors duration-200 ease-out motion-reduce:transition-none"
+              >
+                Upload your first Skill
+              </button>
             </div>
           ) : (
             <div className="space-y-2">
               {skills.map((skill) => {
                 const isSelected = selectedSkillId === skill.id;
+                const isRenaming = renamingId === skill.id;
                 const isConfirming = confirmDeleteId === skill.id;
                 const isBusy = busyId === skill.id;
 
                 return (
                   <div
                     key={skill.id}
-                    className={`rounded-xl border p-3 transition-colors duration-150 ${
+                    className={`rounded-xl border p-3 transition-colors duration-200 ease-out motion-reduce:transition-none ${
                       isSelected
                         ? 'bg-[var(--jx-surface-2)] border-[var(--jx-accent)]/50'
                         : 'bg-[var(--jx-surface)] border-[var(--jx-border)]'
                     }`}
                   >
-                    <div className="flex items-start gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onSelectSkill(skill.id);
-                          onClose();
-                        }}
-                        className="flex-1 min-w-0 min-h-[44px] text-left rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]/60"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="text-sm font-semibold text-[var(--jx-text)] truncate">
-                            {skill.name}
-                          </span>
-                          {isSelected && (
-                            <Check className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />
-                          )}
+                    {isRenaming ? (
+                      <div className="space-y-2">
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            maxLength={SKILL_NAME_MAX}
+                            value={renameDraft}
+                            onChange={(e) => {
+                              setRenameDraft(e.target.value);
+                              if (renameError) setRenameError('');
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void handleRenameSubmit(skill.id);
+                              } else if (e.key === 'Escape') {
+                                setRenamingId(null);
+                                setRenameError('');
+                              }
+                            }}
+                            aria-label="Rename Skill"
+                            autoFocus
+                            className="flex-1 min-w-0 min-h-[44px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 text-sm text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]"
+                          />
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleRenameSubmit(skill.id)}
+                            className="min-h-[44px] px-3.5 rounded-xl jexra-gradient text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]"
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingId(null);
+                              setRenameError('');
+                            }}
+                            aria-label="Cancel rename"
+                            className="min-w-[44px] min-h-[44px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center text-[var(--jx-text-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
                         </div>
-
-                        {skill.description && (
-                          <p className="text-xs text-[var(--jx-text-2)] line-clamp-2 leading-[1.6] mt-0.5">
-                            {skill.description}
+                        {renameError && (
+                          <p role="alert" className="text-xs text-rose-500 dark:text-rose-400">
+                            {renameError}
                           </p>
                         )}
-
-                        <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
-                          <span className="px-2 py-0.5 rounded-md bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text-2)]">
-                            {skill.category}
-                          </span>
-                          <span className="px-2 py-0.5 rounded-md bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text-2)]">
-                            {skill.targetPlatform}
-                          </span>
-                        </div>
-                      </button>
-
-                      {/* Action buttons (44px targets) */}
-                      <div className="flex items-center shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => onEditSkill(skill)}
-                          aria-label={`Edit ${skill.name}`}
-                          className="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]/60"
-                        >
-                          <Pencil className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBusy || atLimit}
-                          onClick={() => void handleDuplicate(skill)}
-                          aria-label={`Duplicate ${skill.name}`}
-                          className="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]/60"
-                        >
-                          <Copy className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() =>
-                            setConfirmDeleteId((prev) =>
-                              prev === skill.id ? null : skill.id
-                            )
-                          }
-                          aria-label={`Delete ${skill.name}`}
-                          className="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-[var(--jx-text-3)] hover:text-rose-500 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]/60"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
                       </div>
-                    </div>
+                    ) : (
+                      <div className="flex items-start gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectSkill(skill.id);
+                            onClose();
+                          }}
+                          className="flex-1 min-w-0 min-h-[44px] text-left rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="text-sm font-semibold text-[var(--jx-text)] leading-[1.7] truncate">
+                              {skill.name}
+                            </span>
+                            {isSelected && (
+                              <Check className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />
+                            )}
+                          </div>
+
+                          <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-[var(--jx-text-3)]">
+                            <span className="font-mono">
+                              {formatSkillBytes(skill.totalBytes)}
+                            </span>
+                            <span>·</span>
+                            <span>
+                              {skill.sectionCount}{' '}
+                              {skill.sectionCount === 1 ? 'section' : 'sections'}
+                            </span>
+                            <span>·</span>
+                            <span>{formatSkillDate(skill.updatedAt)}</span>
+                          </div>
+                        </button>
+
+                        {/* Per-item Actions: Rename, Replace file, Delete (44px touch targets) */}
+                        <div className="flex items-center shrink-0">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setConfirmDeleteId(null);
+                              setRenamingId(skill.id);
+                              setRenameDraft(skill.name);
+                              setRenameError('');
+                            }}
+                            aria-label={`Rename ${skill.name}`}
+                            title="Rename"
+                            className="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451] transition-colors duration-200 ease-out motion-reduce:transition-none"
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => onReplaceSkillFile(skill)}
+                            aria-label={`Replace file for ${skill.name}`}
+                            title="Replace file"
+                            className="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451] transition-colors duration-200 ease-out motion-reduce:transition-none"
+                          >
+                            <FileUp className="w-4 h-4" />
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() =>
+                              setConfirmDeleteId((prev) =>
+                                prev === skill.id ? null : skill.id
+                              )
+                            }
+                            aria-label={`Delete ${skill.name}`}
+                            title="Delete"
+                            className="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-[var(--jx-text-3)] hover:text-rose-500 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451] transition-colors duration-200 ease-out motion-reduce:transition-none"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {isConfirming && (
                       <div className="mt-2.5 pt-2.5 border-t border-rose-500/20 flex flex-wrap items-center justify-between gap-2">
@@ -291,7 +322,7 @@ export function SkillSheet({
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteId(null)}
-                            className="min-h-[40px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)]"
+                            className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]"
                           >
                             Cancel
                           </button>
@@ -299,7 +330,7 @@ export function SkillSheet({
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleDelete(skill.id)}
-                            className="min-h-[40px] px-3.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs font-semibold text-rose-500 dark:text-rose-400"
+                            className="min-h-[44px] px-4 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs font-semibold text-rose-500 dark:text-rose-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]"
                           >
                             {isBusy ? 'Deleting...' : 'Delete'}
                           </button>
@@ -315,22 +346,16 @@ export function SkillSheet({
 
         {/* Sticky Footer */}
         <div
-          className="px-4 sm:px-5 py-3 border-t border-[var(--jx-border)] bg-[var(--jx-surface)] shrink-0 space-y-2"
+          className="px-4 sm:px-5 py-3 border-t border-[var(--jx-border)] bg-[var(--jx-surface)] shrink-0"
           style={{ paddingBottom: 'max(12px, env(safe-area-inset-bottom))' }}
         >
-          {atLimit && (
-            <p className="text-[11px] text-amber-500 text-center">
-              Limit of {SKILL_LIMITS.maxSkills} Skills reached. Delete one to add another.
-            </p>
-          )}
           <button
             type="button"
-            disabled={atLimit}
-            onClick={onCreateSkill}
-            className="w-full min-h-[44px] rounded-xl jexra-gradient text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]"
+            onClick={onUploadSkill}
+            className="w-full min-h-[44px] rounded-xl jexra-gradient text-sm font-semibold inline-flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451] transition-opacity duration-200 ease-out motion-reduce:transition-none"
           >
             <Plus className="w-4 h-4" />
-            <span>Create Skill</span>
+            <span>Upload Skill</span>
           </button>
         </div>
       </div>

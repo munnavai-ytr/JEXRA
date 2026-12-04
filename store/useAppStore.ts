@@ -12,29 +12,19 @@ import {
   ProjectRecord,
   RecentAccount,
   SaveErrorInfo,
-  SkillInput,
   SkillRecord,
-  SkillSyncStatus,
   ToastItem,
   VideoTemplate,
 } from '@/lib/types';
 import { SceneDocumentSchema } from '@/lib/sceneSchema';
 import {
+  deleteSkillAndSections,
   loadCachedValue,
-  loadLocalSkillsRaw,
+  loadLocalSkills,
+  renameLocalSkill,
   saveCachedValue,
 } from '@/lib/cryptoVault';
-import {
-  createSkillRecord,
-  SKILL_LIMITS,
-  validateSkillInput,
-} from '@/lib/skills';
-import { markSkillTombstone } from '@/lib/skillsSync';
-import {
-  hasSupabaseEnv,
-  saveSkillWithLocalMirror,
-  syncUserSkillsWithLocalMirror,
-} from '@/services/supabase';
+import { validateSkillName } from '@/lib/skills';
 
 const SETTINGS_STORAGE_KEY = 'jexra_app_settings_v1';
 const RECENT_ACCOUNTS_KEY = 'jexra_recent_accounts_v1';
@@ -153,11 +143,9 @@ interface AppState {
   lastExportError: ExportErrorInfo | null;
   lastGenerationReport: EngineGenerationReport | null;
 
-  // Skills
+  // Skills (device-only)
   skills: SkillRecord[];
   skillsLoading: boolean;
-  skillsSyncStatus: SkillSyncStatus;
-  skillsSyncError: string | null;
 
   // Settings & Draft
   settings: AppSettings;
@@ -179,18 +167,10 @@ interface AppState {
   setLastExportError: (err: ExportErrorInfo | null) => void;
   setLastGenerationReport: (report: EngineGenerationReport | null) => void;
   loadSkillsFromDevice: () => Promise<void>;
-  syncSkills: () => Promise<void>;
-  createOrUpdateSkill: (
-    input: SkillInput,
-    existingId?: string | null
-  ) => Promise<{
-    ok: boolean;
-    skill?: SkillRecord;
-    error?: string;
-    fieldErrors?: Record<string, string>;
-  }>;
-  duplicateSkill: (
-    id: string
+  upsertSkillInStore: (record: SkillRecord) => void;
+  renameSkill: (
+    id: string,
+    newName: string
   ) => Promise<{ ok: boolean; skill?: SkillRecord; error?: string }>;
   deleteSkill: (id: string) => Promise<void>;
   updateSettings: (partial: Partial<AppSettings>) => void;
@@ -248,8 +228,6 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   skills: [],
   skillsLoading: false,
-  skillsSyncStatus: 'local',
-  skillsSyncError: null,
 
   settings: DEFAULT_SETTINGS,
   draft: DEFAULT_DRAFT,
@@ -439,129 +417,46 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (typeof window === 'undefined') return;
     set({ skillsLoading: true });
     try {
-      const userId = get().user?.id;
-      const raw = await loadLocalSkillsRaw(userId);
-      const active = sortActiveSkills(raw);
-      const allSynced = active.length > 0 && active.every((s) => s.synced);
-      const hasSyncErr = active.some((s) => Boolean(s.syncError));
+      const localSkills = await loadLocalSkills();
       set({
-        skills: active,
+        skills: sortActiveSkills(localSkills),
         skillsLoading: false,
-        skillsSyncStatus: hasSyncErr ? 'error' : allSynced && userId ? 'synced' : 'local',
       });
     } catch {
       set({ skillsLoading: false });
     }
   },
 
-  syncSkills: async () => {
-    const userId = get().user?.id;
-    if (!userId || !hasSupabaseEnv()) {
-      await get().loadSkillsFromDevice();
-      set({ skillsSyncStatus: 'local', skillsSyncError: null });
-      return;
-    }
-
-    set({ skillsSyncStatus: 'syncing', skillsSyncError: null });
-    const res = await syncUserSkillsWithLocalMirror(userId);
-    set({
-      skills: sortActiveSkills(res.activeSkills),
-      skillsSyncStatus: res.syncStatus,
-      skillsSyncError: res.error?.message || null,
-    });
+  upsertSkillInStore: (record) => {
+    set((prev) => ({
+      skills: sortActiveSkills([record, ...prev.skills.filter((s) => s.id !== record.id)]),
+    }));
   },
 
-  createOrUpdateSkill: async (input, existingId) => {
-    const state = get();
-    const validation = validateSkillInput(input, state.skills, existingId);
-    if (!validation.valid || !validation.normalized) {
-      const firstErr =
-        validation.errors.limit ||
-        validation.errors.name ||
-        validation.errors.description ||
-        validation.errors.category ||
-        validation.errors.targetPlatform ||
-        validation.errors.polishingPrompt ||
-        'Please check Skill details.';
+  renameSkill: async (id, newName) => {
+    const check = validateSkillName(newName);
+    if (!check.valid) {
+      return { ok: false, error: check.error || 'Skill name is required.' };
+    }
+    try {
+      const updated = await renameLocalSkill(id, check.name);
+      if (!updated) {
+        return { ok: false, error: 'Skill not found on this device.' };
+      }
+      set((prev) => ({
+        skills: sortActiveSkills([updated, ...prev.skills.filter((s) => s.id !== updated.id)]),
+      }));
+      return { ok: true, skill: updated };
+    } catch (err) {
       return {
         ok: false,
-        error: firstErr,
-        fieldErrors: validation.errors as Record<string, string>,
+        error: err instanceof Error ? err.message : 'Could not rename Skill.',
       };
     }
-
-    const userId = state.user?.id ?? null;
-    const nowIso = new Date().toISOString();
-    const existing = existingId ? state.skills.find((s) => s.id === existingId) : undefined;
-
-    const candidate: SkillRecord = existing
-      ? {
-          ...existing,
-          ...validation.normalized,
-          userId: userId ?? existing.userId ?? 'guest',
-          updatedAt: nowIso,
-          deleted: false,
-          synced: false,
-          syncError: undefined,
-        }
-      : createSkillRecord(validation.normalized, { userId, nowIso });
-
-    // Optimistic local state update first so UI reacts cleanly
-    set((prev) => {
-      const filtered = prev.skills.filter((s) => s.id !== candidate.id);
-      return {
-        skills: sortActiveSkills([candidate, ...filtered]),
-        skillsSyncStatus: userId && hasSupabaseEnv() ? 'syncing' : 'local',
-        skillsSyncError: null,
-      };
-    });
-
-    const res = await saveSkillWithLocalMirror(userId, candidate);
-    set((prev) => {
-      const without = prev.skills.filter((s) => s.id !== candidate.id && s.id !== res.record.id);
-      return {
-        skills: sortActiveSkills([res.record, ...without]),
-        skillsSyncStatus: res.syncStatus,
-        skillsSyncError: res.error?.message || null,
-      };
-    });
-
-    return { ok: true, skill: res.record };
-  },
-
-  duplicateSkill: async (id) => {
-    const state = get();
-    const source = state.skills.find((s) => s.id === id && !s.deleted);
-    if (!source) {
-      return { ok: false, error: 'Skill not found.' };
-    }
-    const activeCount = state.skills.filter((s) => !s.deleted).length;
-    if (activeCount >= SKILL_LIMITS.maxSkills) {
-      return {
-        ok: false,
-        error: `You can save up to ${SKILL_LIMITS.maxSkills} Skills. Delete one to add another.`,
-      };
-    }
-
-    const copyName = `${source.name.slice(0, SKILL_LIMITS.nameMax - 7)} (Copy)`.trim();
-    const res = await get().createOrUpdateSkill({
-      name: copyName,
-      description: source.description,
-      category: source.category,
-      targetPlatform: source.targetPlatform,
-      polishingPrompt: source.polishingPrompt,
-    });
-    return res.ok && res.skill
-      ? { ok: true, skill: res.skill }
-      : { ok: false, error: res.error || 'Could not duplicate Skill.' };
   },
 
   deleteSkill: async (id) => {
     const state = get();
-    const target = state.skills.find((s) => s.id === id);
-    if (!target) return;
-
-    const tombstone = markSkillTombstone(target);
     const shouldClearDraftSkill = state.draft.selectedSkillId === id;
 
     set((prev) => {
@@ -574,16 +469,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       return {
         skills: prev.skills.filter((s) => s.id !== id),
         draft: nextDraft,
-        skillsSyncStatus: state.user?.id && hasSupabaseEnv() ? 'syncing' : 'local',
-        skillsSyncError: null,
       };
     });
 
-    const res = await saveSkillWithLocalMirror(state.user?.id ?? null, tombstone);
-    set({
-      skillsSyncStatus: res.syncStatus,
-      skillsSyncError: res.error?.message || null,
-    });
+    await deleteSkillAndSections(id).catch(() => undefined);
   },
 
   updateSettings: (partial) => {
@@ -677,6 +566,12 @@ export const useAppStore = create<AppState>((set, get) => ({
         skillId: restoredSkillId,
         skillNameSnapshot:
           typeof sceneObj.skillNameSnapshot === 'string' ? sceneObj.skillNameSnapshot : undefined,
+        skillContentHash:
+          typeof sceneObj.skillContentHash === 'string' ? sceneObj.skillContentHash : undefined,
+        skillBrief:
+          sceneObj.skillBrief && typeof sceneObj.skillBrief === 'object'
+            ? (sceneObj.skillBrief as NewProjectDraft['skillBrief'])
+            : undefined,
         skillPromptSnapshot:
           typeof sceneObj.skillPromptSnapshot === 'string'
             ? sceneObj.skillPromptSnapshot

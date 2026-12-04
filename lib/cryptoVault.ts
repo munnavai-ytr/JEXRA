@@ -7,10 +7,17 @@
  * Plaintext keys are never written to localStorage or sent to Supabase.
  */
 
-import type { ExportedVideoRecord, ProjectRecord, SkillRecord } from './types';
+import type {
+  ExportedVideoRecord,
+  ProjectRecord,
+  SkillRecord,
+  SkillSectionRecord,
+} from './types';
+import { parseSkillTextSync } from './skillChunker';
+import { formatSkillBytes, normalizeSkillRecord } from './skills';
 
 const DB_NAME = 'jexra-secure-db';
-const DB_VERSION = 4;
+const DB_VERSION = 5;
 const KEYSTORE_NAME = 'crypto_keys';
 const VAULT_NAME = 'encrypted_vault';
 const CACHE_NAME = 'app_cache';
@@ -19,6 +26,7 @@ const LOCAL_PROJECTS_NAME = 'local_projects';
 const THUMBNAILS_NAME = 'project_thumbnails';
 const EXPORTS_NAME = 'exports';
 const SKILLS_NAME = 'skills';
+const SKILL_SECTIONS_NAME = 'skill_sections';
 
 const MASTER_KEY_ID = 'jexra-byok-master-key';
 const GEMINI_KEY_ID = 'gemini-api-key';
@@ -63,8 +71,10 @@ function openVaultDB(): Promise<IDBDatabase> {
 
     const request = window.indexedDB.open(DB_NAME, DB_VERSION);
 
-    request.onupgradeneeded = () => {
+    request.onupgradeneeded = (event) => {
       const db = request.result;
+      const tx = request.transaction;
+
       if (!db.objectStoreNames.contains(KEYSTORE_NAME)) {
         db.createObjectStore(KEYSTORE_NAME, { keyPath: 'id' });
       }
@@ -88,6 +98,74 @@ function openVaultDB(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(SKILLS_NAME)) {
         db.createObjectStore(SKILLS_NAME, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(SKILL_SECTIONS_NAME)) {
+        const secStore = db.createObjectStore(SKILL_SECTIONS_NAME, { keyPath: 'key' });
+        secStore.createIndex('by_skillId', 'skillId', { unique: false });
+      } else if (tx) {
+        const secStore = tx.objectStore(SKILL_SECTIONS_NAME);
+        if (!secStore.indexNames.contains('by_skillId')) {
+          secStore.createIndex('by_skillId', 'skillId', { unique: false });
+        }
+      }
+
+      // Safely migrate legacy Skill records (with polishingPrompt) when upgrading < 5
+      if (event.oldVersion > 0 && event.oldVersion < 5 && tx && db.objectStoreNames.contains(SKILLS_NAME)) {
+        const skillsStore = tx.objectStore(SKILLS_NAME);
+        const secStore = tx.objectStore(SKILL_SECTIONS_NAME);
+        const cursorReq = skillsStore.openCursor();
+
+        cursorReq.onsuccess = () => {
+          const cursor = cursorReq.result;
+          if (!cursor) return;
+          const raw = cursor.value as Record<string, unknown>;
+
+          if (raw && raw.deleted === true) {
+            cursor.delete();
+            cursor.continue();
+            return;
+          }
+
+          if (
+            raw &&
+            typeof raw.polishingPrompt === 'string' &&
+            typeof raw.sectionCount !== 'number'
+          ) {
+            const skillId = String(raw.id || '');
+            const promptText = raw.polishingPrompt.trim();
+            if (!skillId || !promptText) {
+              cursor.delete();
+              cursor.continue();
+              return;
+            }
+
+            const parsed = parseSkillTextSync(skillId, [
+              { name: 'migrated-skill.md', text: promptText },
+            ]);
+            for (const sec of parsed.sections) {
+              secStore.put(sec);
+            }
+
+            const migrated: SkillRecord = normalizeSkillRecord({
+              id: skillId,
+              name: typeof raw.name === 'string' ? raw.name : 'Migrated Skill',
+              fileNames: parsed.fileNames,
+              totalBytes: parsed.totalBytes,
+              totalChars: parsed.totalChars,
+              sectionCount: parsed.sections.length,
+              outline: parsed.outline,
+              keywordIndex: parsed.keywordIndex,
+              contentHash: parsed.contentHash,
+              createdAt:
+                typeof raw.createdAt === 'string' ? raw.createdAt : new Date().toISOString(),
+              updatedAt:
+                typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
+            });
+            cursor.update(migrated);
+          }
+
+          cursor.continue();
+        };
       }
     };
 
@@ -591,18 +669,100 @@ export async function deleteExportedVideo(exportId: string): Promise<void> {
 }
 
 // ============================================================================
-// Skills Store (Local-first + Sync Tombstones)
+// Local-Only Skills Store (Metadata + Batched Section Chunks)
 // ============================================================================
 
-export async function loadLocalSkillsRaw(userId?: string | null): Promise<SkillRecord[]> {
+export interface StorageRoomCheckResult {
+  ok: boolean;
+  estimatedNeededBytes: number;
+  availableBytes: number | null;
+  message?: string;
+}
+
+export async function checkStorageRoomForBytes(
+  rawBytes: number
+): Promise<StorageRoomCheckResult> {
+  const estimatedNeededBytes = Math.max(
+    16 * 1024,
+    Math.ceil(Math.max(0, rawBytes) * 1.45) + 64 * 1024
+  );
+
+  if (typeof navigator === 'undefined' || !navigator.storage?.estimate) {
+    return {
+      ok: true,
+      estimatedNeededBytes,
+      availableBytes: null,
+    };
+  }
+
+  try {
+    const est = await navigator.storage.estimate();
+    const quota = typeof est.quota === 'number' ? est.quota : 0;
+    const usage = typeof est.usage === 'number' ? est.usage : 0;
+
+    if (quota > 0) {
+      const availableBytes = Math.max(0, quota - usage);
+      if (availableBytes < estimatedNeededBytes) {
+        return {
+          ok: false,
+          estimatedNeededBytes,
+          availableBytes,
+          message: `Not enough storage space on this device (need about ${formatSkillBytes(
+            estimatedNeededBytes
+          )}, only ${formatSkillBytes(availableBytes)} free). Remove old exports or Skills and try again.`,
+        };
+      }
+      return {
+        ok: true,
+        estimatedNeededBytes,
+        availableBytes,
+      };
+    }
+  } catch {
+    // Allow save when browser cannot estimate storage
+  }
+
+  return {
+    ok: true,
+    estimatedNeededBytes,
+    availableBytes: null,
+  };
+}
+
+export async function loadLocalSkills(): Promise<SkillRecord[]> {
   if (typeof window === 'undefined' || !window.indexedDB) return [];
   const db = await openVaultDB();
   try {
-    const all = await idbGetAll<SkillRecord>(db, SKILLS_NAME);
-    const filtered = userId
-      ? all.filter((s) => !s.userId || s.userId === 'guest' || s.userId === userId)
-      : all;
-    return filtered.sort(
+    const all = await idbGetAll<SkillRecord & { polishingPrompt?: string }>(db, SKILLS_NAME);
+    const active: SkillRecord[] = [];
+    for (const row of all) {
+      if (!row || row.deleted) continue;
+      if (typeof row.sectionCount === 'number') {
+        active.push(normalizeSkillRecord(row));
+      } else if (typeof row.polishingPrompt === 'string' && row.polishingPrompt.trim()) {
+        // Fallback normalize if a legacy row survived without migration
+        const parsed = parseSkillTextSync(row.id, [
+          { name: 'migrated-skill.md', text: row.polishingPrompt },
+        ]);
+        await saveSkillSectionsBatch(parsed.sections);
+        const migrated = normalizeSkillRecord({
+          id: row.id,
+          name: row.name,
+          fileNames: parsed.fileNames,
+          totalBytes: parsed.totalBytes,
+          totalChars: parsed.totalChars,
+          sectionCount: parsed.sections.length,
+          outline: parsed.outline,
+          keywordIndex: parsed.keywordIndex,
+          contentHash: parsed.contentHash,
+          createdAt: row.createdAt,
+          updatedAt: row.updatedAt,
+        });
+        await idbPut(db, SKILLS_NAME, migrated);
+        active.push(migrated);
+      }
+    }
+    return active.sort(
       (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
     );
   } catch {
@@ -612,42 +772,169 @@ export async function loadLocalSkillsRaw(userId?: string | null): Promise<SkillR
   }
 }
 
-export async function saveLocalSkill(record: SkillRecord): Promise<void> {
-  if (typeof window === 'undefined' || !window.indexedDB) return;
+export async function loadLocalSkillMeta(skillId: string): Promise<SkillRecord | null> {
+  if (typeof window === 'undefined' || !window.indexedDB || !skillId) return null;
   const db = await openVaultDB();
   try {
-    await idbPut(db, SKILLS_NAME, record);
+    const row = await idbGet<SkillRecord>(db, SKILLS_NAME, skillId);
+    if (!row || row.deleted) return null;
+    return normalizeSkillRecord(row);
+  } catch {
+    return null;
   } finally {
     db.close();
   }
 }
 
-export async function saveLocalSkillsBulk(records: SkillRecord[]): Promise<void> {
-  if (typeof window === 'undefined' || !window.indexedDB || records.length === 0) return;
+export async function saveLocalSkillMeta(record: SkillRecord): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB) return;
+  const db = await openVaultDB();
+  try {
+    await idbPut(db, SKILLS_NAME, normalizeSkillRecord(record));
+  } finally {
+    db.close();
+  }
+}
+
+export async function saveSkillSectionsBatch(
+  sections: SkillSectionRecord[]
+): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB || sections.length === 0) return;
   const db = await openVaultDB();
   try {
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(SKILLS_NAME, 'readwrite');
-      const store = tx.objectStore(SKILLS_NAME);
-      for (const rec of records) {
-        store.put(rec);
+      const tx = db.transaction(SKILL_SECTIONS_NAME, 'readwrite');
+      const store = tx.objectStore(SKILL_SECTIONS_NAME);
+      for (const sec of sections) {
+        store.put(sec);
       }
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to save skills locally.'));
+      tx.onerror = () =>
+        reject(tx.error ?? new Error('Failed to write Skill sections to local storage.'));
     });
   } finally {
     db.close();
   }
 }
 
-export async function deleteLocalSkillHard(skillId: string): Promise<void> {
-  if (typeof window === 'undefined' || !window.indexedDB || !skillId) return;
+export async function loadSkillSections(
+  skillId: string,
+  sectionIds?: string[]
+): Promise<SkillSectionRecord[]> {
+  if (typeof window === 'undefined' || !window.indexedDB || !skillId) return [];
+  const filterSet = sectionIds && sectionIds.length > 0 ? new Set(sectionIds) : null;
   const db = await openVaultDB();
   try {
-    await idbDelete(db, SKILLS_NAME, skillId);
+    const results = await new Promise<SkillSectionRecord[]>((resolve, reject) => {
+      const tx = db.transaction(SKILL_SECTIONS_NAME, 'readonly');
+      const store = tx.objectStore(SKILL_SECTIONS_NAME);
+      const index = store.index('by_skillId');
+      const req = index.openCursor(IDBKeyRange.only(skillId));
+      const matched: SkillSectionRecord[] = [];
+
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve(matched);
+          return;
+        }
+        const rec = cursor.value as SkillSectionRecord;
+        if (!filterSet || filterSet.has(rec.sectionId)) {
+          matched.push(rec);
+        }
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error ?? new Error('Failed to load Skill sections.'));
+    });
+    return results.sort((a, b) => a.index - b.index);
+  } catch {
+    return [];
   } finally {
     db.close();
   }
 }
+
+export async function deleteSkillSectionsByPredicate(
+  skillId: string,
+  shouldDelete: (key: string) => boolean
+): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB || !skillId) return;
+  const db = await openVaultDB();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(SKILL_SECTIONS_NAME, 'readwrite');
+      const store = tx.objectStore(SKILL_SECTIONS_NAME);
+      const index = store.index('by_skillId');
+      const req = index.openCursor(IDBKeyRange.only(skillId));
+
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        const key = String(cursor.primaryKey || '');
+        if (shouldDelete(key)) {
+          cursor.delete();
+        }
+        cursor.continue();
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to delete Skill sections.'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function renameLocalSkill(
+  skillId: string,
+  newName: string
+): Promise<SkillRecord | null> {
+  if (typeof window === 'undefined' || !window.indexedDB || !skillId) return null;
+  const trimmed = newName.trim().slice(0, 100);
+  if (!trimmed) return null;
+
+  const db = await openVaultDB();
+  try {
+    const existing = await idbGet<SkillRecord>(db, SKILLS_NAME, skillId);
+    if (!existing) return null;
+    const updated = normalizeSkillRecord({
+      ...existing,
+      name: trimmed,
+      updatedAt: new Date().toISOString(),
+    });
+    await idbPut(db, SKILLS_NAME, updated);
+    return updated;
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteSkillAndSections(skillId: string): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB || !skillId) return;
+  const db = await openVaultDB();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([SKILLS_NAME, SKILL_SECTIONS_NAME], 'readwrite');
+      const skillsStore = tx.objectStore(SKILLS_NAME);
+      const secStore = tx.objectStore(SKILL_SECTIONS_NAME);
+
+      skillsStore.delete(skillId);
+
+      const index = secStore.index('by_skillId');
+      const cursorReq = index.openCursor(IDBKeyRange.only(skillId));
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (!cursor) return;
+        cursor.delete();
+        cursor.continue();
+      };
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to delete Skill.'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
 
 

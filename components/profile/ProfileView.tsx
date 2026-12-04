@@ -25,7 +25,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { AspectRatio, ProjectRecord, ProjectStatus } from '@/lib/types';
+import { AspectRatio, ProjectRecord, ProjectSkillBriefSummary, ProjectStatus } from '@/lib/types';
 import { SceneDocument, SceneDocumentSchema } from '@/lib/sceneSchema';
 import {
   deleteUserProject,
@@ -69,6 +69,8 @@ function parseSceneRecord(project: ProjectRecord): Record<string, unknown> | nul
 
 function extractSkillProvenance(project: ProjectRecord): {
   skillNameSnapshot?: string;
+  skillContentHash?: string;
+  skillBrief?: ProjectSkillBriefSummary;
   skillPromptSnapshot?: string;
   originalInputText?: string;
   polishedInputText?: string;
@@ -77,15 +79,23 @@ function extractSkillProvenance(project: ProjectRecord): {
   if (!sceneObj) return null;
   const skillNameSnapshot =
     typeof sceneObj.skillNameSnapshot === 'string' ? sceneObj.skillNameSnapshot : undefined;
+  const skillContentHash =
+    typeof sceneObj.skillContentHash === 'string' ? sceneObj.skillContentHash : undefined;
+  const skillBrief =
+    sceneObj.skillBrief && typeof sceneObj.skillBrief === 'object'
+      ? (sceneObj.skillBrief as ProjectSkillBriefSummary)
+      : undefined;
   const skillPromptSnapshot =
     typeof sceneObj.skillPromptSnapshot === 'string' ? sceneObj.skillPromptSnapshot : undefined;
   const originalInputText =
     typeof sceneObj.originalInputText === 'string' ? sceneObj.originalInputText : undefined;
   const polishedInputText =
     typeof sceneObj.polishedInputText === 'string' ? sceneObj.polishedInputText : undefined;
-  if (!skillNameSnapshot && !originalInputText && !polishedInputText) return null;
+  if (!skillNameSnapshot && !skillBrief && !originalInputText && !polishedInputText) return null;
   return {
     skillNameSnapshot,
+    skillContentHash,
+    skillBrief,
     skillPromptSnapshot,
     originalInputText,
     polishedInputText,
@@ -1065,7 +1075,7 @@ export function ProfileView() {
                               className="w-full min-h-[44px] px-3 rounded-xl text-left text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/[0.06] flex items-center gap-2.5"
                             >
                               <Sparkles className="w-4 h-4 text-[#F5C451]" />
-                              <span>Original / Polished</span>
+                              <span>Skill details</span>
                             </button>
                           )}
 
@@ -1155,6 +1165,8 @@ export function ProfileView() {
             open={true}
             projectTitle={skillDetailsProject.title}
             skillNameSnapshot={prov.skillNameSnapshot}
+            skillContentHash={prov.skillContentHash}
+            skillBrief={prov.skillBrief}
             skillPromptSnapshot={prov.skillPromptSnapshot}
             originalInputText={prov.originalInputText}
             polishedInputText={prov.polishedInputText}
@@ -1165,6 +1177,8 @@ export function ProfileView() {
                 selectedSkillId: null,
                 skillId: null,
                 skillNameSnapshot: undefined,
+                skillContentHash: undefined,
+                skillBrief: undefined,
                 skillPromptSnapshot: undefined,
                 originalInputText: undefined,
                 polishedInputText: undefined,

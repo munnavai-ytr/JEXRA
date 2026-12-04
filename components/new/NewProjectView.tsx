@@ -29,15 +29,11 @@ import {
 } from 'lucide-react';
 import {
   AspectRatio,
-  DurationPreset,
   ExportedVideoRecord,
   ProjectSceneData,
+  ProjectSkillBriefSummary,
   SkillRecord,
 } from '@/lib/types';
-import {
-  isDurationWithinPlatformSuggestion,
-  PLATFORM_SUGGESTIONS,
-} from '@/lib/skills';
 import {
   getDimensionsForAspect,
   SceneDocument,
@@ -74,8 +70,8 @@ const SkillSheet = dynamic(
   () => import('@/components/skills/SkillSheet').then((m) => m.SkillSheet),
   { ssr: false }
 );
-const SkillCreatorSheet = dynamic(
-  () => import('@/components/skills/SkillCreatorSheet').then((m) => m.SkillCreatorSheet),
+const SkillUploadSheet = dynamic(
+  () => import('@/components/skills/SkillUploadSheet').then((m) => m.SkillUploadSheet),
   { ssr: false }
 );
 const SkillProjectDetailsModal = dynamic(
@@ -169,17 +165,12 @@ export function NewProjectView() {
   const [isAiEditing, setIsAiEditing] = useState(false);
   const [aiEditScanY, setAiEditScanY] = useState(0);
 
-  // Skill Creator UI state
+  // Skill UI state (upload-only, local device)
   const [skillSheetOpen, setSkillSheetOpen] = useState(false);
-  const [skillCreatorOpen, setSkillCreatorOpen] = useState(false);
-  const [editingSkill, setEditingSkill] = useState<SkillRecord | null>(null);
+  const [skillUploadOpen, setSkillUploadOpen] = useState(false);
+  const [replaceTargetSkill, setReplaceTargetSkill] = useState<SkillRecord | null>(null);
   const [skillDetailsOpen, setSkillDetailsOpen] = useState(false);
-  const [platformUndo, setPlatformUndo] = useState<{
-    skillId: string;
-    aspect: AspectRatio;
-    duration: DurationPreset;
-    customDurationSeconds: number;
-  } | null>(null);
+  const [generatingWithSkill, setGeneratingWithSkill] = useState(false);
 
   useEffect(() => {
     if (genProgress.stage === 'idle' && draft.generatedScene) {
@@ -265,28 +256,6 @@ export function NewProjectView() {
     [skills, draft.selectedSkillId]
   );
 
-  const activePlatformSuggestion = useMemo(
-    () => (selectedSkill ? PLATFORM_SUGGESTIONS[selectedSkill.targetPlatform] : null),
-    [selectedSkill]
-  );
-
-  const shouldOfferPlatformSuggestion = useMemo(() => {
-    if (!selectedSkill || !activePlatformSuggestion) return false;
-    const aspectMatches = draft.aspect === activePlatformSuggestion.aspect;
-    const durationMatches = isDurationWithinPlatformSuggestion(
-      draft.duration,
-      draft.customDurationSeconds,
-      activePlatformSuggestion
-    );
-    return !(aspectMatches && durationMatches);
-  }, [
-    selectedSkill,
-    activePlatformSuggestion,
-    draft.aspect,
-    draft.duration,
-    draft.customDurationSeconds,
-  ]);
-
   const persistProjectToSupabase = useCallback(
     async (
       overrides?: Partial<{
@@ -296,6 +265,8 @@ export function NewProjectView() {
         status: 'draft' | 'ready';
         skillId: string | null;
         skillNameSnapshot: string | undefined;
+        skillContentHash: string | undefined;
+        skillBrief: ProjectSkillBriefSummary | undefined;
         skillPromptSnapshot: string | undefined;
         originalInputText: string | undefined;
         polishedInputText: string | undefined;
@@ -328,6 +299,14 @@ export function NewProjectView() {
         overrides && 'skillNameSnapshot' in overrides
           ? overrides.skillNameSnapshot
           : latestDraft.skillNameSnapshot;
+      const resolvedSkillHash =
+        overrides && 'skillContentHash' in overrides
+          ? overrides.skillContentHash
+          : latestDraft.skillContentHash;
+      const resolvedSkillBrief =
+        overrides && 'skillBrief' in overrides
+          ? overrides.skillBrief
+          : latestDraft.skillBrief;
       const resolvedSkillPrompt =
         overrides && 'skillPromptSnapshot' in overrides
           ? overrides.skillPromptSnapshot
@@ -357,6 +336,8 @@ export function NewProjectView() {
         templateId: latestDraft.templateId,
         ...(resolvedSkillId !== undefined ? { skillId: resolvedSkillId } : {}),
         ...(resolvedSkillName ? { skillNameSnapshot: resolvedSkillName } : {}),
+        ...(resolvedSkillHash ? { skillContentHash: resolvedSkillHash } : {}),
+        ...(resolvedSkillBrief ? { skillBrief: resolvedSkillBrief } : {}),
         ...(resolvedSkillPrompt ? { skillPromptSnapshot: resolvedSkillPrompt } : {}),
         ...(resolvedOriginalInput ? { originalInputText: resolvedOriginalInput } : {}),
         ...(resolvedPolishedInput ? { polishedInputText: resolvedPolishedInput } : {}),
@@ -614,6 +595,7 @@ export function NewProjectView() {
         ? null
         : skills.find((s) => s.id === latestDraft.selectedSkillId && !s.deleted) ?? null;
 
+    setGeneratingWithSkill(Boolean(chosenSkill));
     setGenerating(true);
     setGenError('');
     setGenErrorInfo(null);
@@ -624,9 +606,9 @@ export function NewProjectView() {
     setGenProgress({
       stage: 'plan',
       message: chosenSkill
-        ? `Polishing with ${chosenSkill.name}...`
+        ? 'Reading your Skill...'
         : 'Saving draft & analysing your creative brief...',
-      percent: chosenSkill ? 2 : 5,
+      percent: chosenSkill ? 1 : 5,
       modelUsed: modelToUse,
     });
 
@@ -666,15 +648,8 @@ export function NewProjectView() {
         customDurationSeconds: latestDraft.customDurationSeconds,
         resolution: settings.defaultResolution,
         model: modelToUse || undefined,
-        skill: chosenSkill
-          ? {
-              id: chosenSkill.id,
-              name: chosenSkill.name,
-              polishingPrompt: chosenSkill.polishingPrompt,
-              category: chosenSkill.category,
-              targetPlatform: chosenSkill.targetPlatform,
-            }
-          : null,
+        lowEndMode: settings.lowEndMode,
+        skill: chosenSkill ? { skill: chosenSkill } : null,
         signal: controller.signal,
         onProgress: (p) => setGenProgress(p),
         onToast: addToast,
@@ -684,13 +659,17 @@ export function NewProjectView() {
         ? {
             skillId: polishMeta.skillId,
             skillNameSnapshot: polishMeta.skillNameSnapshot,
-            skillPromptSnapshot: polishMeta.skillPromptSnapshot,
+            skillContentHash: polishMeta.skillContentHash,
+            skillBrief: polishMeta.skillBrief,
+            skillPromptSnapshot: undefined,
             originalInputText: polishMeta.originalInputText,
             polishedInputText: polishMeta.polishedInputText,
           }
         : {
             skillId: null,
             skillNameSnapshot: undefined,
+            skillContentHash: undefined,
+            skillBrief: undefined,
             skillPromptSnapshot: undefined,
             originalInputText: undefined,
             polishedInputText: undefined,
@@ -759,6 +738,8 @@ export function NewProjectView() {
       selectedSkillId: null,
       skillId: null,
       skillNameSnapshot: undefined,
+      skillContentHash: undefined,
+      skillBrief: undefined,
       skillPromptSnapshot: undefined,
       originalInputText: undefined,
       polishedInputText: undefined,
@@ -774,38 +755,6 @@ export function NewProjectView() {
     }
     setDraft(restorePatch);
     void handleGenerate({ skipSkill: true });
-  };
-
-  const handleApplyPlatformSuggestion = () => {
-    if (!selectedSkill || !activePlatformSuggestion) return;
-    setPlatformUndo({
-      skillId: selectedSkill.id,
-      aspect: draft.aspect,
-      duration: draft.duration,
-      customDurationSeconds: draft.customDurationSeconds,
-    });
-    setCustomLengthOpen(activePlatformSuggestion.duration === 'custom');
-    setDraft({
-      aspect: activePlatformSuggestion.aspect,
-      duration: activePlatformSuggestion.duration,
-      ...(activePlatformSuggestion.customDurationSeconds
-        ? { customDurationSeconds: activePlatformSuggestion.customDurationSeconds }
-        : {}),
-    });
-  };
-
-  const handleUndoPlatformSuggestion = () => {
-    if (!platformUndo) return;
-    setCustomLengthOpen(
-      platformUndo.duration === '15s' ||
-        (platformUndo.duration === 'custom' && platformUndo.customDurationSeconds !== 120)
-    );
-    setDraft({
-      aspect: platformUndo.aspect,
-      duration: platformUndo.duration,
-      customDurationSeconds: platformUndo.customDurationSeconds,
-    });
-    setPlatformUndo(null);
   };
 
   const handleQuickTestKey = async () => {
@@ -1225,11 +1174,19 @@ Rules:
           </div>
         </div>
 
-        {/* Vertical 4-stage checklist */}
+        {/* Vertical checklist */}
         <div className="w-full max-w-xs space-y-2.5" aria-label="Generation progress">
           {GENERATION_CHECKLIST_STEPS.map((step, idx) => {
             const done = !isErrorStage && (pct >= 100 || activeChecklistStep > idx);
             const active = !isErrorStage && pct < 100 && activeChecklistStep === idx;
+            const label =
+              idx === 0 && generatingWithSkill
+                ? pct < 3
+                  ? 'Reading your Skill'
+                  : pct < 4
+                    ? 'Applying your Skill'
+                    : 'Applied Skill & understanding brief'
+                : step.label;
             return (
               <div
                 key={step.id}
@@ -1251,7 +1208,7 @@ Rules:
                       : 'text-[var(--jx-text-3)]'
                   }
                 >
-                  {step.label}
+                  {label}
                 </span>
               </div>
             );
@@ -1531,75 +1488,34 @@ Rules:
           </h1>
         </header>
 
-        {/* Compact Skill Row */}
-        <section aria-label="Skill Selection" className="space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        {/* Compact Skill Chip Row */}
+        <section aria-label="Skill Selection" className="flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setSkillSheetOpen(true)}
+            className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] hover:border-[var(--jx-text-3)] inline-flex items-center gap-2 text-xs transition-colors duration-200 ease-out motion-reduce:transition-none max-w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]"
+          >
+            <Sparkles
+              className={`w-3.5 h-3.5 shrink-0 ${
+                selectedSkill ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-3)]'
+              }`}
+            />
+            <span className="text-[var(--jx-text-3)] shrink-0">Skill</span>
+            <span className="font-semibold text-[var(--jx-text)] truncate max-w-[180px] sm:max-w-[260px]">
+              {selectedSkill ? selectedSkill.name : 'No Skill'}
+            </span>
+            <ChevronRight className="w-3.5 h-3.5 text-[var(--jx-text-3)] shrink-0" />
+          </button>
+
+          {(draft.polishedInputText || draft.skillNameSnapshot || draft.skillBrief) && (
             <button
               type="button"
-              onClick={() => setSkillSheetOpen(true)}
-              className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] hover:border-[var(--jx-text-3)] inline-flex items-center gap-2 text-xs transition-colors duration-150 ease-out max-w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]/60"
+              onClick={() => setSkillDetailsOpen(true)}
+              className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]"
             >
-              <Sparkles
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  selectedSkill ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-3)]'
-                }`}
-              />
-              <span className="text-[var(--jx-text-3)] shrink-0">Skill:</span>
-              <span className="font-semibold text-[var(--jx-text)] truncate max-w-[180px] sm:max-w-[260px]">
-                {selectedSkill ? selectedSkill.name : 'No Skill'}
-              </span>
-              {selectedSkill && (
-                <span className="hidden sm:inline px-1.5 py-0.5 rounded-md bg-[var(--jx-surface-2)] text-[10px] text-[var(--jx-text-2)] shrink-0">
-                  {selectedSkill.targetPlatform}
-                </span>
-              )}
-              <ChevronRight className="w-3.5 h-3.5 text-[var(--jx-text-3)] shrink-0" />
+              <FileText className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+              <span>Skill details</span>
             </button>
-
-            {(draft.polishedInputText || draft.skillNameSnapshot) && (
-              <button
-                type="button"
-                onClick={() => setSkillDetailsOpen(true)}
-                className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5"
-              >
-                <FileText className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
-                <span>Original / Polished</span>
-              </button>
-            )}
-          </div>
-
-          {selectedSkill && activePlatformSuggestion && shouldOfferPlatformSuggestion && (
-            <div className="rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="text-[var(--jx-text-2)]">
-                Suggested for {selectedSkill.targetPlatform}:{' '}
-                <strong className="font-medium text-[var(--jx-text)]">
-                  {activePlatformSuggestion.label}
-                </strong>
-              </span>
-              <button
-                type="button"
-                onClick={handleApplyPlatformSuggestion}
-                className="min-h-[36px] px-3 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] font-semibold text-[var(--jx-accent)] hover:border-[var(--jx-accent)]/50"
-              >
-                Apply suggestion
-              </button>
-            </div>
-          )}
-
-          {platformUndo && selectedSkill?.id === platformUndo.skillId && (
-            <div className="rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3 py-2 flex items-center justify-between gap-2 text-xs">
-              <span className="text-[var(--jx-text-2)]">
-                Applied {selectedSkill.targetPlatform} format &amp; length
-              </span>
-              <button
-                type="button"
-                onClick={handleUndoPlatformSuggestion}
-                className="min-h-[36px] px-3 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] font-semibold text-[var(--jx-text)] inline-flex items-center gap-1"
-              >
-                <RotateCcw className="w-3 h-3" />
-                <span>Undo</span>
-              </button>
-            </div>
           )}
         </section>
 
@@ -1785,35 +1701,33 @@ Rules:
             open={skillSheetOpen}
             selectedSkillId={draft.selectedSkillId ?? null}
             onSelectSkill={(id) => {
-              setPlatformUndo(null);
               setDraft({ selectedSkillId: id });
             }}
-            onCreateSkill={() => {
+            onUploadSkill={() => {
               setSkillSheetOpen(false);
-              setEditingSkill(null);
-              setSkillCreatorOpen(true);
+              setReplaceTargetSkill(null);
+              setSkillUploadOpen(true);
             }}
-            onEditSkill={(skill) => {
+            onReplaceSkillFile={(skill) => {
               setSkillSheetOpen(false);
-              setEditingSkill(skill);
-              setSkillCreatorOpen(true);
+              setReplaceTargetSkill(skill);
+              setSkillUploadOpen(true);
             }}
             onClose={() => setSkillSheetOpen(false)}
           />
         )}
 
-        {skillCreatorOpen && (
-          <SkillCreatorSheet
-            key={editingSkill?.id ?? 'new'}
-            open={skillCreatorOpen}
-            editingSkill={editingSkill}
+        {skillUploadOpen && (
+          <SkillUploadSheet
+            key={replaceTargetSkill?.id ?? 'new'}
+            open={skillUploadOpen}
+            replaceSkill={replaceTargetSkill}
             onSaved={(saved) => {
-              setPlatformUndo(null);
               setDraft({ selectedSkillId: saved.id });
             }}
             onClose={() => {
-              setSkillCreatorOpen(false);
-              setEditingSkill(null);
+              setSkillUploadOpen(false);
+              setReplaceTargetSkill(null);
             }}
           />
         )}
@@ -1823,6 +1737,8 @@ Rules:
             open={skillDetailsOpen}
             projectTitle={draft.title || 'Current Project'}
             skillNameSnapshot={draft.skillNameSnapshot}
+            skillContentHash={draft.skillContentHash}
+            skillBrief={draft.skillBrief}
             skillPromptSnapshot={draft.skillPromptSnapshot}
             originalInputText={draft.originalInputText}
             polishedInputText={draft.polishedInputText}
@@ -1865,11 +1781,11 @@ Rules:
         </div>
 
         <div className="flex items-center gap-2">
-          {(draft.polishedInputText || draft.skillNameSnapshot) && (
+          {(draft.polishedInputText || draft.skillNameSnapshot || draft.skillBrief) && (
             <button
               type="button"
               onClick={() => setSkillDetailsOpen(true)}
-              aria-label="View original and polished text"
+              aria-label="View Skill project details"
               className="min-w-[44px] min-h-[44px] rounded-xl bg-white/[0.06] border border-white/[0.08] flex items-center justify-center hover:bg-white/[0.1] transition-colors"
             >
               <Sparkles className="w-4 h-4 text-[#F5C451]" />
@@ -2015,6 +1931,8 @@ Rules:
           open={skillDetailsOpen}
           projectTitle={draft.title || 'Current Project'}
           skillNameSnapshot={draft.skillNameSnapshot}
+          skillContentHash={draft.skillContentHash}
+          skillBrief={draft.skillBrief}
           skillPromptSnapshot={draft.skillPromptSnapshot}
           originalInputText={draft.originalInputText}
           polishedInputText={draft.polishedInputText}
