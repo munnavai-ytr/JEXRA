@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
@@ -20,6 +21,7 @@ import {
   RefreshCw,
   Search,
   Settings,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -44,18 +46,54 @@ import { useAppStore } from '@/store/useAppStore';
 import { ProjectListSkeleton } from '@/components/Skeleton';
 import { ExportModal } from '@/components/preview/ExportModal';
 
-function extractSceneDoc(project: ProjectRecord): SceneDocument | null {
-  let sceneObj: Record<string, unknown> | null = null;
+const SkillProjectDetailsModal = dynamic(
+  () =>
+    import('@/components/skills/SkillProjectDetailsModal').then(
+      (m) => m.SkillProjectDetailsModal
+    ),
+  { ssr: false }
+);
+
+function parseSceneRecord(project: ProjectRecord): Record<string, unknown> | null {
   if (typeof project.scene === 'string') {
     try {
-      sceneObj = JSON.parse(project.scene) as Record<string, unknown>;
+      return JSON.parse(project.scene) as Record<string, unknown>;
     } catch {
       return null;
     }
   } else if (project.scene && typeof project.scene === 'object') {
-    sceneObj = project.scene as Record<string, unknown>;
+    return project.scene as Record<string, unknown>;
   }
+  return null;
+}
 
+function extractSkillProvenance(project: ProjectRecord): {
+  skillNameSnapshot?: string;
+  skillPromptSnapshot?: string;
+  originalInputText?: string;
+  polishedInputText?: string;
+} | null {
+  const sceneObj = parseSceneRecord(project);
+  if (!sceneObj) return null;
+  const skillNameSnapshot =
+    typeof sceneObj.skillNameSnapshot === 'string' ? sceneObj.skillNameSnapshot : undefined;
+  const skillPromptSnapshot =
+    typeof sceneObj.skillPromptSnapshot === 'string' ? sceneObj.skillPromptSnapshot : undefined;
+  const originalInputText =
+    typeof sceneObj.originalInputText === 'string' ? sceneObj.originalInputText : undefined;
+  const polishedInputText =
+    typeof sceneObj.polishedInputText === 'string' ? sceneObj.polishedInputText : undefined;
+  if (!skillNameSnapshot && !originalInputText && !polishedInputText) return null;
+  return {
+    skillNameSnapshot,
+    skillPromptSnapshot,
+    originalInputText,
+    polishedInputText,
+  };
+}
+
+function extractSceneDoc(project: ProjectRecord): SceneDocument | null {
+  const sceneObj = parseSceneRecord(project);
   if (!sceneObj?.generatedScene) return null;
   const parsed = SceneDocumentSchema.safeParse(sceneObj.generatedScene);
   return parsed.success ? parsed.data : null;
@@ -92,6 +130,7 @@ export function ProfileView() {
   const setProjectsLoading = useAppStore((s) => s.setProjectsLoading);
   const setLastSaveError = useAppStore((s) => s.setLastSaveError);
   const prefillFromProject = useAppStore((s) => s.prefillFromProject);
+  const setDraft = useAppStore((s) => s.setDraft);
   const addToast = useAppStore((s) => s.addToast);
 
   const [fetchError, setFetchError] = useState('');
@@ -124,6 +163,7 @@ export function ProfileView() {
 
   // UI-only menu state for project card 3-dot dropdown
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [skillDetailsProject, setSkillDetailsProject] = useState<ProjectRecord | null>(null);
 
   const [visibleLimit, setVisibleLimit] = useState(VIRTUAL_BATCH_SIZE);
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
@@ -805,6 +845,7 @@ export function ProfileView() {
               const isMenuOpen = openMenuId === project.id;
               const thumbUrl = thumbnails[project.id];
               const savedExportId = exportCounts[project.id];
+              const skillProv = extractSkillProvenance(project);
 
               return (
                 <article
@@ -1013,6 +1054,21 @@ export function ProfileView() {
                             </button>
                           )}
 
+                          {skillProv && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setOpenMenuId(null);
+                                setSkillDetailsProject(project);
+                              }}
+                              className="w-full min-h-[44px] px-3 rounded-xl text-left text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/[0.06] flex items-center gap-2.5"
+                            >
+                              <Sparkles className="w-4 h-4 text-[#F5C451]" />
+                              <span>Original / Polished</span>
+                            </button>
+                          )}
+
                           <div className="my-1 border-t border-zinc-200 dark:border-white/[0.08]" />
 
                           <button
@@ -1090,6 +1146,46 @@ export function ProfileView() {
           onExportSaved={() => void refreshLocalMetadata()}
         />
       )}
+
+      {skillDetailsProject && (() => {
+        const prov = extractSkillProvenance(skillDetailsProject);
+        if (!prov) return null;
+        return (
+          <SkillProjectDetailsModal
+            open={true}
+            projectTitle={skillDetailsProject.title}
+            skillNameSnapshot={prov.skillNameSnapshot}
+            skillPromptSnapshot={prov.skillPromptSnapshot}
+            originalInputText={prov.originalInputText}
+            polishedInputText={prov.polishedInputText}
+            onGenerateWithoutSkill={() => {
+              const target = skillDetailsProject;
+              prefillFromProject(target);
+              const restore: Record<string, unknown> = {
+                selectedSkillId: null,
+                skillId: null,
+                skillNameSnapshot: undefined,
+                skillPromptSnapshot: undefined,
+                originalInputText: undefined,
+                polishedInputText: undefined,
+                generatedScene: null,
+              };
+              if (prov.originalInputText) {
+                if (target.mode === 'script') {
+                  restore.scriptText = prov.originalInputText;
+                } else if (target.mode === 'upload') {
+                  restore.uploadedTextContent = prov.originalInputText;
+                } else {
+                  restore.promptText = prov.originalInputText;
+                }
+              }
+              setDraft(restore);
+              router.push('/new');
+            }}
+            onClose={() => setSkillDetailsProject(null)}
+          />
+        );
+      })()}
     </div>
   );
 }

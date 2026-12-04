@@ -32,6 +32,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const settings = useAppStore((s) => s.settings);
 
   const hydrateFromDevice = useAppStore((s) => s.hydrateFromDevice);
+  const loadSkillsFromDevice = useAppStore((s) => s.loadSkillsFromDevice);
+  const syncSkills = useAppStore((s) => s.syncSkills);
   const setAuthSession = useAppStore((s) => s.setAuthSession);
   const setHasApiKey = useAppStore((s) => s.setHasApiKey);
   const addToast = useAppStore((s) => s.addToast);
@@ -42,11 +44,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let mounted = true;
 
-    Promise.all([hydrateFromDevice(), hasStoredApiKey()]).then(([, keyStatus]) => {
-      if (!mounted) return;
-      setHasApiKey(keyStatus.exists, keyStatus.updatedAt);
-      setEnvReady(hasSupabaseEnv());
-    });
+    Promise.all([hydrateFromDevice(), hasStoredApiKey(), loadSkillsFromDevice()]).then(
+      ([, keyStatus]) => {
+        if (!mounted) return;
+        setHasApiKey(keyStatus.exists, keyStatus.updatedAt);
+        setEnvReady(hasSupabaseEnv());
+      }
+    );
 
     if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
       let refreshing = false;
@@ -104,13 +108,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return () => {
       mounted = false;
     };
-  }, [hydrateFromDevice, setHasApiKey, addToast]);
+  }, [hydrateFromDevice, loadSkillsFromDevice, setHasApiKey, addToast]);
 
-  // 1b. Background auto-retry for unsynced local projects on reconnect / focus
+  // 1b. Background auto-retry for unsynced local projects & skills on sign-in / reconnect / focus
   useEffect(() => {
     if (!user?.id) return;
+    void syncSkills();
+
     const retrySync = () => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      void syncSkills();
       syncUnsyncedProjects(user.id)
         .then((res) => {
           if (res.syncedCount > 0) {
@@ -133,7 +140,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       window.removeEventListener('online', retrySync);
       window.removeEventListener('focus', retrySync);
     };
-  }, [user?.id, addToast]);
+  }, [user?.id, addToast, syncSkills]);
 
   // 2. Apply Theme (Dark / Light / System) and Low-End Mode class to <html>
   useEffect(() => {

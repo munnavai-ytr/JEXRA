@@ -12,15 +12,84 @@ import {
   ProjectRecord,
   RecentAccount,
   SaveErrorInfo,
+  SkillInput,
+  SkillRecord,
+  SkillSyncStatus,
   ToastItem,
   VideoTemplate,
 } from '@/lib/types';
 import { SceneDocumentSchema } from '@/lib/sceneSchema';
-import { loadCachedValue, saveCachedValue } from '@/lib/cryptoVault';
+import {
+  loadCachedValue,
+  loadLocalSkillsRaw,
+  saveCachedValue,
+} from '@/lib/cryptoVault';
+import {
+  createSkillRecord,
+  SKILL_LIMITS,
+  validateSkillInput,
+} from '@/lib/skills';
+import { markSkillTombstone } from '@/lib/skillsSync';
+import {
+  hasSupabaseEnv,
+  saveSkillWithLocalMirror,
+  syncUserSkillsWithLocalMirror,
+} from '@/services/supabase';
 
 const SETTINGS_STORAGE_KEY = 'jexra_app_settings_v1';
 const RECENT_ACCOUNTS_KEY = 'jexra_recent_accounts_v1';
+const NEW_PROJECT_DRAFT_KEY = 'jexra_new_project_draft_v1';
 const CACHED_MODELS_ID = 'gemini_models_cache_v1';
+
+let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+interface PersistedDraftFields {
+  title: string;
+  mode: NewProjectDraft['mode'];
+  aspect: NewProjectDraft['aspect'];
+  duration: NewProjectDraft['duration'];
+  customDurationSeconds: number;
+  promptText: string;
+  scriptText: string;
+  selectedSkillId?: string | null;
+  templateId?: string;
+}
+
+function schedulePersistDraft(draft: NewProjectDraft) {
+  if (typeof window === 'undefined') return;
+  if (draftSaveTimer) clearTimeout(draftSaveTimer);
+  draftSaveTimer = setTimeout(() => {
+    try {
+      const payload: PersistedDraftFields = {
+        title: draft.title,
+        mode: draft.mode,
+        aspect: draft.aspect,
+        duration: draft.duration,
+        customDurationSeconds: draft.customDurationSeconds,
+        promptText: draft.promptText,
+        scriptText: draft.scriptText,
+        selectedSkillId: draft.selectedSkillId ?? null,
+        templateId: draft.templateId,
+      };
+      window.localStorage.setItem(NEW_PROJECT_DRAFT_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, 350);
+}
+
+function clearPersistedDraft() {
+  if (typeof window === 'undefined') return;
+  if (draftSaveTimer) {
+    clearTimeout(draftSaveTimer);
+    draftSaveTimer = null;
+  }
+  try {
+    window.localStorage.removeItem(NEW_PROJECT_DRAFT_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export function detectLowEndDevice(): boolean {
   if (typeof navigator === 'undefined') return false;
@@ -58,6 +127,7 @@ const DEFAULT_DRAFT: NewProjectDraft = {
   uploadedImageId: '',
   uploadedTextContent: '',
   uploadedImageDataUrl: '',
+  selectedSkillId: null,
   generatedScene: null,
   generatedModelUsed: null,
 };
@@ -83,6 +153,12 @@ interface AppState {
   lastExportError: ExportErrorInfo | null;
   lastGenerationReport: EngineGenerationReport | null;
 
+  // Skills
+  skills: SkillRecord[];
+  skillsLoading: boolean;
+  skillsSyncStatus: SkillSyncStatus;
+  skillsSyncError: string | null;
+
   // Settings & Draft
   settings: AppSettings;
   draft: NewProjectDraft;
@@ -102,6 +178,21 @@ interface AppState {
   setLastSaveError: (err: SaveErrorInfo | null) => void;
   setLastExportError: (err: ExportErrorInfo | null) => void;
   setLastGenerationReport: (report: EngineGenerationReport | null) => void;
+  loadSkillsFromDevice: () => Promise<void>;
+  syncSkills: () => Promise<void>;
+  createOrUpdateSkill: (
+    input: SkillInput,
+    existingId?: string | null
+  ) => Promise<{
+    ok: boolean;
+    skill?: SkillRecord;
+    error?: string;
+    fieldErrors?: Record<string, string>;
+  }>;
+  duplicateSkill: (
+    id: string
+  ) => Promise<{ ok: boolean; skill?: SkillRecord; error?: string }>;
+  deleteSkill: (id: string) => Promise<void>;
   updateSettings: (partial: Partial<AppSettings>) => void;
   setDraft: (partial: Partial<NewProjectDraft>) => void;
   prefillFromTemplate: (template: VideoTemplate) => void;
@@ -131,6 +222,12 @@ function persistRecentAccounts(accounts: RecentAccount[]) {
   }
 }
 
+function sortActiveSkills(skills: SkillRecord[]): SkillRecord[] {
+  return [...skills]
+    .filter((s) => !s.deleted)
+    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+}
+
 export const useAppStore = create<AppState>((set, get) => ({
   hydrated: false,
   authChecked: false,
@@ -148,6 +245,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   lastSaveError: null,
   lastExportError: null,
   lastGenerationReport: null,
+
+  skills: [],
+  skillsLoading: false,
+  skillsSyncStatus: 'local',
+  skillsSyncError: null,
 
   settings: DEFAULT_SETTINGS,
   draft: DEFAULT_DRAFT,
@@ -194,14 +296,69 @@ export const useAppStore = create<AppState>((set, get) => ({
       recent = [];
     }
 
+    let restoredDraft: NewProjectDraft | null = null;
+    try {
+      const cur = get().draft;
+      const isCleanDraft =
+        !cur.id &&
+        !cur.generatedScene &&
+        !cur.promptText &&
+        !cur.scriptText &&
+        !cur.title &&
+        !cur.templateId;
+      if (isCleanDraft) {
+        const rawDraft = window.localStorage.getItem(NEW_PROJECT_DRAFT_KEY);
+        if (rawDraft) {
+          const parsedDraft = JSON.parse(rawDraft) as Partial<PersistedDraftFields>;
+          restoredDraft = {
+            ...DEFAULT_DRAFT,
+            title: typeof parsedDraft.title === 'string' ? parsedDraft.title : '',
+            mode:
+              parsedDraft.mode === 'idea' ||
+              parsedDraft.mode === 'script' ||
+              parsedDraft.mode === 'upload'
+                ? parsedDraft.mode
+                : 'idea',
+            aspect:
+              parsedDraft.aspect === '9:16' ||
+              parsedDraft.aspect === '16:9' ||
+              parsedDraft.aspect === '1:1' ||
+              parsedDraft.aspect === '4:5'
+                ? parsedDraft.aspect
+                : '9:16',
+            duration:
+              parsedDraft.duration === 'auto' ||
+              parsedDraft.duration === '15s' ||
+              parsedDraft.duration === '30s' ||
+              parsedDraft.duration === '60s' ||
+              parsedDraft.duration === 'custom'
+                ? parsedDraft.duration
+                : '30s',
+            customDurationSeconds:
+              typeof parsedDraft.customDurationSeconds === 'number'
+                ? parsedDraft.customDurationSeconds
+                : 45,
+            promptText: typeof parsedDraft.promptText === 'string' ? parsedDraft.promptText : '',
+            scriptText: typeof parsedDraft.scriptText === 'string' ? parsedDraft.scriptText : '',
+            selectedSkillId:
+              typeof parsedDraft.selectedSkillId === 'string' ? parsedDraft.selectedSkillId : null,
+            templateId: typeof parsedDraft.templateId === 'string' ? parsedDraft.templateId : undefined,
+          };
+        }
+      }
+    } catch {
+      restoredDraft = null;
+    }
+
     const cachedModels = (await loadCachedValue<GeminiModel[]>(CACHED_MODELS_ID)) ?? [];
 
-    set({
+    set((state) => ({
       settings: loadedSettings,
       recentAccounts: recent,
       models: cachedModels,
+      draft: restoredDraft ?? state.draft,
       hydrated: true,
-    });
+    }));
   },
 
   setAuthSession: (user, profile) => {
@@ -278,6 +435,157 @@ export const useAppStore = create<AppState>((set, get) => ({
   setLastExportError: (lastExportError) => set({ lastExportError }),
   setLastGenerationReport: (lastGenerationReport) => set({ lastGenerationReport }),
 
+  loadSkillsFromDevice: async () => {
+    if (typeof window === 'undefined') return;
+    set({ skillsLoading: true });
+    try {
+      const userId = get().user?.id;
+      const raw = await loadLocalSkillsRaw(userId);
+      const active = sortActiveSkills(raw);
+      const allSynced = active.length > 0 && active.every((s) => s.synced);
+      const hasSyncErr = active.some((s) => Boolean(s.syncError));
+      set({
+        skills: active,
+        skillsLoading: false,
+        skillsSyncStatus: hasSyncErr ? 'error' : allSynced && userId ? 'synced' : 'local',
+      });
+    } catch {
+      set({ skillsLoading: false });
+    }
+  },
+
+  syncSkills: async () => {
+    const userId = get().user?.id;
+    if (!userId || !hasSupabaseEnv()) {
+      await get().loadSkillsFromDevice();
+      set({ skillsSyncStatus: 'local', skillsSyncError: null });
+      return;
+    }
+
+    set({ skillsSyncStatus: 'syncing', skillsSyncError: null });
+    const res = await syncUserSkillsWithLocalMirror(userId);
+    set({
+      skills: sortActiveSkills(res.activeSkills),
+      skillsSyncStatus: res.syncStatus,
+      skillsSyncError: res.error?.message || null,
+    });
+  },
+
+  createOrUpdateSkill: async (input, existingId) => {
+    const state = get();
+    const validation = validateSkillInput(input, state.skills, existingId);
+    if (!validation.valid || !validation.normalized) {
+      const firstErr =
+        validation.errors.limit ||
+        validation.errors.name ||
+        validation.errors.description ||
+        validation.errors.category ||
+        validation.errors.targetPlatform ||
+        validation.errors.polishingPrompt ||
+        'Please check Skill details.';
+      return {
+        ok: false,
+        error: firstErr,
+        fieldErrors: validation.errors as Record<string, string>,
+      };
+    }
+
+    const userId = state.user?.id ?? null;
+    const nowIso = new Date().toISOString();
+    const existing = existingId ? state.skills.find((s) => s.id === existingId) : undefined;
+
+    const candidate: SkillRecord = existing
+      ? {
+          ...existing,
+          ...validation.normalized,
+          userId: userId ?? existing.userId ?? 'guest',
+          updatedAt: nowIso,
+          deleted: false,
+          synced: false,
+          syncError: undefined,
+        }
+      : createSkillRecord(validation.normalized, { userId, nowIso });
+
+    // Optimistic local state update first so UI reacts cleanly
+    set((prev) => {
+      const filtered = prev.skills.filter((s) => s.id !== candidate.id);
+      return {
+        skills: sortActiveSkills([candidate, ...filtered]),
+        skillsSyncStatus: userId && hasSupabaseEnv() ? 'syncing' : 'local',
+        skillsSyncError: null,
+      };
+    });
+
+    const res = await saveSkillWithLocalMirror(userId, candidate);
+    set((prev) => {
+      const without = prev.skills.filter((s) => s.id !== candidate.id && s.id !== res.record.id);
+      return {
+        skills: sortActiveSkills([res.record, ...without]),
+        skillsSyncStatus: res.syncStatus,
+        skillsSyncError: res.error?.message || null,
+      };
+    });
+
+    return { ok: true, skill: res.record };
+  },
+
+  duplicateSkill: async (id) => {
+    const state = get();
+    const source = state.skills.find((s) => s.id === id && !s.deleted);
+    if (!source) {
+      return { ok: false, error: 'Skill not found.' };
+    }
+    const activeCount = state.skills.filter((s) => !s.deleted).length;
+    if (activeCount >= SKILL_LIMITS.maxSkills) {
+      return {
+        ok: false,
+        error: `You can save up to ${SKILL_LIMITS.maxSkills} Skills. Delete one to add another.`,
+      };
+    }
+
+    const copyName = `${source.name.slice(0, SKILL_LIMITS.nameMax - 7)} (Copy)`.trim();
+    const res = await get().createOrUpdateSkill({
+      name: copyName,
+      description: source.description,
+      category: source.category,
+      targetPlatform: source.targetPlatform,
+      polishingPrompt: source.polishingPrompt,
+    });
+    return res.ok && res.skill
+      ? { ok: true, skill: res.skill }
+      : { ok: false, error: res.error || 'Could not duplicate Skill.' };
+  },
+
+  deleteSkill: async (id) => {
+    const state = get();
+    const target = state.skills.find((s) => s.id === id);
+    if (!target) return;
+
+    const tombstone = markSkillTombstone(target);
+    const shouldClearDraftSkill = state.draft.selectedSkillId === id;
+
+    set((prev) => {
+      const nextDraft = shouldClearDraftSkill
+        ? { ...prev.draft, selectedSkillId: null }
+        : prev.draft;
+      if (shouldClearDraftSkill) {
+        schedulePersistDraft(nextDraft);
+      }
+      return {
+        skills: prev.skills.filter((s) => s.id !== id),
+        draft: nextDraft,
+        skillsSyncStatus: state.user?.id && hasSupabaseEnv() ? 'syncing' : 'local',
+        skillsSyncError: null,
+      };
+    });
+
+    const res = await saveSkillWithLocalMirror(state.user?.id ?? null, tombstone);
+    set({
+      skillsSyncStatus: res.syncStatus,
+      skillsSyncError: res.error?.message || null,
+    });
+  },
+
   updateSettings: (partial) => {
     set((state) => {
       const merged = { ...state.settings, ...partial };
@@ -292,24 +600,27 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setDraft: (partial) => {
-    set((state) => ({
-      draft: { ...state.draft, ...partial },
-    }));
+    set((state) => {
+      const nextDraft = { ...state.draft, ...partial };
+      schedulePersistDraft(nextDraft);
+      return { draft: nextDraft };
+    });
   },
 
   prefillFromTemplate: (template) => {
-    set({
-      draft: {
-        ...DEFAULT_DRAFT,
-        title: template.title,
-        mode: template.mode,
-        aspect: template.aspect,
-        duration: template.duration,
-        promptText: template.mode === 'idea' ? template.starterContent : '',
-        scriptText: template.mode === 'script' ? template.starterContent : '',
-        templateId: template.id,
-      },
-    });
+    const nextDraft: NewProjectDraft = {
+      ...DEFAULT_DRAFT,
+      title: template.title,
+      mode: template.mode,
+      aspect: template.aspect,
+      duration: template.duration,
+      promptText: template.mode === 'idea' ? template.starterContent : '',
+      scriptText: template.mode === 'script' ? template.starterContent : '',
+      templateId: template.id,
+      selectedSkillId: null,
+    };
+    schedulePersistDraft(nextDraft);
+    set({ draft: nextDraft });
   },
 
   prefillFromProject: (project) => {
@@ -333,6 +644,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     const parsedGenerated = sceneObj.generatedScene
       ? SceneDocumentSchema.safeParse(sceneObj.generatedScene)
       : null;
+
+    const restoredSkillId =
+      typeof sceneObj.skillId === 'string' && sceneObj.skillId ? sceneObj.skillId : null;
 
     set({
       draft: {
@@ -359,6 +673,18 @@ export const useAppStore = create<AppState>((set, get) => ({
           typeof sceneObj.uploadedTextPreview === 'string' ? sceneObj.uploadedTextPreview : '',
         uploadedImageDataUrl:
           typeof sceneObj.uploadedImagePreview === 'string' ? sceneObj.uploadedImagePreview : '',
+        selectedSkillId: restoredSkillId,
+        skillId: restoredSkillId,
+        skillNameSnapshot:
+          typeof sceneObj.skillNameSnapshot === 'string' ? sceneObj.skillNameSnapshot : undefined,
+        skillPromptSnapshot:
+          typeof sceneObj.skillPromptSnapshot === 'string'
+            ? sceneObj.skillPromptSnapshot
+            : undefined,
+        originalInputText:
+          typeof sceneObj.originalInputText === 'string' ? sceneObj.originalInputText : undefined,
+        polishedInputText:
+          typeof sceneObj.polishedInputText === 'string' ? sceneObj.polishedInputText : undefined,
         generatedScene: parsedGenerated?.success ? parsedGenerated.data : null,
         generatedModelUsed:
           typeof sceneObj.generatedModelUsed === 'string'
@@ -368,7 +694,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
   },
 
-  resetDraft: () => set({ draft: DEFAULT_DRAFT }),
+  resetDraft: () => {
+    clearPersistedDraft();
+    set({ draft: DEFAULT_DRAFT });
+  },
 
   removeRecentAccount: (email) => {
     set((state) => {
@@ -402,3 +731,4 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ models: [] });
   },
 }));
+

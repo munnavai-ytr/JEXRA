@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import {
   AlertCircle,
@@ -8,6 +9,7 @@ import {
   ArrowRight,
   Check,
   ChevronDown,
+  ChevronRight,
   Download,
   FileText,
   Image as ImageIcon,
@@ -27,9 +29,15 @@ import {
 } from 'lucide-react';
 import {
   AspectRatio,
+  DurationPreset,
   ExportedVideoRecord,
   ProjectSceneData,
+  SkillRecord,
 } from '@/lib/types';
+import {
+  isDurationWithinPlatformSuggestion,
+  PLATFORM_SUGGESTIONS,
+} from '@/lib/skills';
 import {
   getDimensionsForAspect,
   SceneDocument,
@@ -61,6 +69,22 @@ import { PreviewPlayer } from '@/components/preview/PreviewPlayer';
 import { ExportModal } from '@/components/preview/ExportModal';
 import { SceneListEditor } from '@/components/preview/SceneListEditor';
 import { ProjectSettingsList, ProjectSettingRow } from './ProjectSettingsList';
+
+const SkillSheet = dynamic(
+  () => import('@/components/skills/SkillSheet').then((m) => m.SkillSheet),
+  { ssr: false }
+);
+const SkillCreatorSheet = dynamic(
+  () => import('@/components/skills/SkillCreatorSheet').then((m) => m.SkillCreatorSheet),
+  { ssr: false }
+);
+const SkillProjectDetailsModal = dynamic(
+  () =>
+    import('@/components/skills/SkillProjectDetailsModal').then(
+      (m) => m.SkillProjectDetailsModal
+    ),
+  { ssr: false }
+);
 
 const ASPECT_OPTIONS: {
   value: AspectRatio;
@@ -100,6 +124,7 @@ export function NewProjectView() {
   const modelsLoading = useAppStore((s) => s.modelsLoading);
   const settings = useAppStore((s) => s.settings);
   const draft = useAppStore((s) => s.draft);
+  const skills = useAppStore((s) => s.skills);
 
   const setDraft = useAppStore((s) => s.setDraft);
   const updateSettings = useAppStore((s) => s.updateSettings);
@@ -143,6 +168,18 @@ export function NewProjectView() {
   const [aiEditPrompt, setAiEditPrompt] = useState('');
   const [isAiEditing, setIsAiEditing] = useState(false);
   const [aiEditScanY, setAiEditScanY] = useState(0);
+
+  // Skill Creator UI state
+  const [skillSheetOpen, setSkillSheetOpen] = useState(false);
+  const [skillCreatorOpen, setSkillCreatorOpen] = useState(false);
+  const [editingSkill, setEditingSkill] = useState<SkillRecord | null>(null);
+  const [skillDetailsOpen, setSkillDetailsOpen] = useState(false);
+  const [platformUndo, setPlatformUndo] = useState<{
+    skillId: string;
+    aspect: AspectRatio;
+    duration: DurationPreset;
+    customDurationSeconds: number;
+  } | null>(null);
 
   useEffect(() => {
     if (genProgress.stage === 'idle' && draft.generatedScene) {
@@ -220,6 +257,36 @@ export function NewProjectView() {
     return eligibleModels[0]?.id ?? '';
   }, [eligibleModels, settings.selectedModel]);
 
+  const selectedSkill = useMemo(
+    () =>
+      draft.selectedSkillId
+        ? skills.find((s) => s.id === draft.selectedSkillId && !s.deleted) ?? null
+        : null,
+    [skills, draft.selectedSkillId]
+  );
+
+  const activePlatformSuggestion = useMemo(
+    () => (selectedSkill ? PLATFORM_SUGGESTIONS[selectedSkill.targetPlatform] : null),
+    [selectedSkill]
+  );
+
+  const shouldOfferPlatformSuggestion = useMemo(() => {
+    if (!selectedSkill || !activePlatformSuggestion) return false;
+    const aspectMatches = draft.aspect === activePlatformSuggestion.aspect;
+    const durationMatches = isDurationWithinPlatformSuggestion(
+      draft.duration,
+      draft.customDurationSeconds,
+      activePlatformSuggestion
+    );
+    return !(aspectMatches && durationMatches);
+  }, [
+    selectedSkill,
+    activePlatformSuggestion,
+    draft.aspect,
+    draft.duration,
+    draft.customDurationSeconds,
+  ]);
+
   const persistProjectToSupabase = useCallback(
     async (
       overrides?: Partial<{
@@ -227,6 +294,11 @@ export function NewProjectView() {
         generatedScene: SceneDocument | null;
         modelUsed: string | null;
         status: 'draft' | 'ready';
+        skillId: string | null;
+        skillNameSnapshot: string | undefined;
+        skillPromptSnapshot: string | undefined;
+        originalInputText: string | undefined;
+        polishedInputText: string | undefined;
       }>
     ) => {
       if (!user) return null;
@@ -250,6 +322,25 @@ export function NewProjectView() {
           ? `${Math.max(5, Math.min(300, latestDraft.customDurationSeconds || 30))}s`
           : latestDraft.duration;
 
+      const resolvedSkillId =
+        overrides && 'skillId' in overrides ? overrides.skillId : latestDraft.skillId;
+      const resolvedSkillName =
+        overrides && 'skillNameSnapshot' in overrides
+          ? overrides.skillNameSnapshot
+          : latestDraft.skillNameSnapshot;
+      const resolvedSkillPrompt =
+        overrides && 'skillPromptSnapshot' in overrides
+          ? overrides.skillPromptSnapshot
+          : latestDraft.skillPromptSnapshot;
+      const resolvedOriginalInput =
+        overrides && 'originalInputText' in overrides
+          ? overrides.originalInputText
+          : latestDraft.originalInputText;
+      const resolvedPolishedInput =
+        overrides && 'polishedInputText' in overrides
+          ? overrides.polishedInputText
+          : latestDraft.polishedInputText;
+
       const scenePayload: ProjectSceneData = {
         prompt: latestDraft.promptText,
         script: latestDraft.scriptText,
@@ -264,6 +355,11 @@ export function NewProjectView() {
         resolution: settings.defaultResolution,
         fps: settings.defaultFps,
         templateId: latestDraft.templateId,
+        ...(resolvedSkillId !== undefined ? { skillId: resolvedSkillId } : {}),
+        ...(resolvedSkillName ? { skillNameSnapshot: resolvedSkillName } : {}),
+        ...(resolvedSkillPrompt ? { skillPromptSnapshot: resolvedSkillPrompt } : {}),
+        ...(resolvedOriginalInput ? { originalInputText: resolvedOriginalInput } : {}),
+        ...(resolvedPolishedInput ? { polishedInputText: resolvedPolishedInput } : {}),
         generatedScene: sceneDoc ?? undefined,
         generatedModelUsed:
           overrides?.modelUsed ?? latestDraft.generatedModelUsed ?? (activeModel || undefined),
@@ -497,8 +593,9 @@ export function NewProjectView() {
     }
   };
 
-  const handleGenerate = async (overrideModel?: string) => {
-    const modelToUse = overrideModel?.trim() || activeModel;
+  const handleGenerate = async (opts?: { overrideModel?: string; skipSkill?: boolean }) => {
+    const latestDraft = useAppStore.getState().draft;
+    const modelToUse = opts?.overrideModel?.trim() || activeModel;
     if (!modelToUse) {
       setGenerating(false);
       addToast({
@@ -508,9 +605,15 @@ export function NewProjectView() {
       });
       return;
     }
-    if (overrideModel?.trim() && overrideModel.trim() !== settings.selectedModel) {
-      updateSettings({ selectedModel: overrideModel.trim() });
+    if (opts?.overrideModel?.trim() && opts.overrideModel.trim() !== settings.selectedModel) {
+      updateSettings({ selectedModel: opts.overrideModel.trim() });
     }
+
+    const chosenSkill =
+      opts?.skipSkill || !latestDraft.selectedSkillId
+        ? null
+        : skills.find((s) => s.id === latestDraft.selectedSkillId && !s.deleted) ?? null;
+
     setGenerating(true);
     setGenError('');
     setGenErrorInfo(null);
@@ -520,8 +623,10 @@ export function NewProjectView() {
 
     setGenProgress({
       stage: 'plan',
-      message: 'Saving draft & analysing your creative brief...',
-      percent: 5,
+      message: chosenSkill
+        ? `Polishing with ${chosenSkill.name}...`
+        : 'Saving draft & analysing your creative brief...',
+      percent: chosenSkill ? 2 : 5,
       modelUsed: modelToUse,
     });
 
@@ -547,29 +652,55 @@ export function NewProjectView() {
     }
 
     try {
-      const { sceneDoc, modelUsed } = await generateVideoProject({
-        title: draft.title,
-        mode: draft.mode,
-        promptText: draft.promptText,
-        scriptText: draft.scriptText,
-        uploadedFileName: draft.uploadedFileName,
-        uploadedFileType: draft.uploadedFileType,
-        uploadedImageId: draft.uploadedImageId,
-        uploadedTextContent: draft.uploadedTextContent,
-        aspect: draft.aspect,
-        duration: draft.duration,
-        customDurationSeconds: draft.customDurationSeconds,
+      const { sceneDoc, modelUsed, polishMeta } = await generateVideoProject({
+        title: latestDraft.title,
+        mode: latestDraft.mode,
+        promptText: latestDraft.promptText,
+        scriptText: latestDraft.scriptText,
+        uploadedFileName: latestDraft.uploadedFileName,
+        uploadedFileType: latestDraft.uploadedFileType,
+        uploadedImageId: latestDraft.uploadedImageId,
+        uploadedTextContent: latestDraft.uploadedTextContent,
+        aspect: latestDraft.aspect,
+        duration: latestDraft.duration,
+        customDurationSeconds: latestDraft.customDurationSeconds,
         resolution: settings.defaultResolution,
         model: modelToUse || undefined,
+        skill: chosenSkill
+          ? {
+              id: chosenSkill.id,
+              name: chosenSkill.name,
+              polishingPrompt: chosenSkill.polishingPrompt,
+              category: chosenSkill.category,
+              targetPlatform: chosenSkill.targetPlatform,
+            }
+          : null,
         signal: controller.signal,
         onProgress: (p) => setGenProgress(p),
         onToast: addToast,
       });
 
+      const provenancePatch = polishMeta
+        ? {
+            skillId: polishMeta.skillId,
+            skillNameSnapshot: polishMeta.skillNameSnapshot,
+            skillPromptSnapshot: polishMeta.skillPromptSnapshot,
+            originalInputText: polishMeta.originalInputText,
+            polishedInputText: polishMeta.polishedInputText,
+          }
+        : {
+            skillId: null,
+            skillNameSnapshot: undefined,
+            skillPromptSnapshot: undefined,
+            originalInputText: undefined,
+            polishedInputText: undefined,
+          };
+
       setDraft({
-        title: draft.title.trim() || sceneDoc.meta.title,
+        title: latestDraft.title.trim() || sceneDoc.meta.title,
         generatedScene: sceneDoc,
         generatedModelUsed: modelUsed,
+        ...provenancePatch,
       });
       setCurrentTime(0);
       setShowEditorPane(false);
@@ -579,10 +710,11 @@ export function NewProjectView() {
       if (user) {
         try {
           const readySave = await persistProjectToSupabase({
-            title: draft.title.trim() || sceneDoc.meta.title,
+            title: latestDraft.title.trim() || sceneDoc.meta.title,
             generatedScene: sceneDoc,
             modelUsed,
             status: 'ready',
+            ...provenancePatch,
           });
           if (readySave && !readySave.synced && readySave.error) {
             addToast({
@@ -618,6 +750,62 @@ export function NewProjectView() {
       setGenErrorInfo(info);
       setGenProgress({ stage: 'error', message: friendly, percent: 0 });
     }
+  };
+
+  const handleGenerateWithoutSkill = () => {
+    const latestDraft = useAppStore.getState().draft;
+    const orig = latestDraft.originalInputText?.trim();
+    const restorePatch: Partial<typeof latestDraft> = {
+      selectedSkillId: null,
+      skillId: null,
+      skillNameSnapshot: undefined,
+      skillPromptSnapshot: undefined,
+      originalInputText: undefined,
+      polishedInputText: undefined,
+    };
+    if (orig) {
+      if (latestDraft.mode === 'script') {
+        restorePatch.scriptText = orig;
+      } else if (latestDraft.mode === 'upload' && latestDraft.uploadedTextContent.trim()) {
+        restorePatch.uploadedTextContent = orig;
+      } else {
+        restorePatch.promptText = orig;
+      }
+    }
+    setDraft(restorePatch);
+    void handleGenerate({ skipSkill: true });
+  };
+
+  const handleApplyPlatformSuggestion = () => {
+    if (!selectedSkill || !activePlatformSuggestion) return;
+    setPlatformUndo({
+      skillId: selectedSkill.id,
+      aspect: draft.aspect,
+      duration: draft.duration,
+      customDurationSeconds: draft.customDurationSeconds,
+    });
+    setCustomLengthOpen(activePlatformSuggestion.duration === 'custom');
+    setDraft({
+      aspect: activePlatformSuggestion.aspect,
+      duration: activePlatformSuggestion.duration,
+      ...(activePlatformSuggestion.customDurationSeconds
+        ? { customDurationSeconds: activePlatformSuggestion.customDurationSeconds }
+        : {}),
+    });
+  };
+
+  const handleUndoPlatformSuggestion = () => {
+    if (!platformUndo) return;
+    setCustomLengthOpen(
+      platformUndo.duration === '15s' ||
+        (platformUndo.duration === 'custom' && platformUndo.customDurationSeconds !== 120)
+    );
+    setDraft({
+      aspect: platformUndo.aspect,
+      duration: platformUndo.duration,
+      customDurationSeconds: platformUndo.customDurationSeconds,
+    });
+    setPlatformUndo(null);
   };
 
   const handleQuickTestKey = async () => {
@@ -1125,7 +1313,9 @@ Rules:
                 (genErrorInfo.isOverloaded || genErrorInfo.isRateLimit || genErrorInfo.isTimeout) && (
                   <button
                     type="button"
-                    onClick={() => void handleGenerate(genErrorInfo.suggestedLiteModel)}
+                    onClick={() =>
+                      void handleGenerate({ overrideModel: genErrorInfo.suggestedLiteModel })
+                    }
                     className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-accent)] inline-flex items-center gap-1.5"
                   >
                     <Sparkles className="w-3.5 h-3.5" />
@@ -1341,6 +1531,78 @@ Rules:
           </h1>
         </header>
 
+        {/* Compact Skill Row */}
+        <section aria-label="Skill Selection" className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setSkillSheetOpen(true)}
+              className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] hover:border-[var(--jx-text-3)] inline-flex items-center gap-2 text-xs transition-colors duration-150 ease-out max-w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]/60"
+            >
+              <Sparkles
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  selectedSkill ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-3)]'
+                }`}
+              />
+              <span className="text-[var(--jx-text-3)] shrink-0">Skill:</span>
+              <span className="font-semibold text-[var(--jx-text)] truncate max-w-[180px] sm:max-w-[260px]">
+                {selectedSkill ? selectedSkill.name : 'No Skill'}
+              </span>
+              {selectedSkill && (
+                <span className="hidden sm:inline px-1.5 py-0.5 rounded-md bg-[var(--jx-surface-2)] text-[10px] text-[var(--jx-text-2)] shrink-0">
+                  {selectedSkill.targetPlatform}
+                </span>
+              )}
+              <ChevronRight className="w-3.5 h-3.5 text-[var(--jx-text-3)] shrink-0" />
+            </button>
+
+            {(draft.polishedInputText || draft.skillNameSnapshot) && (
+              <button
+                type="button"
+                onClick={() => setSkillDetailsOpen(true)}
+                className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5"
+              >
+                <FileText className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+                <span>Original / Polished</span>
+              </button>
+            )}
+          </div>
+
+          {selectedSkill && activePlatformSuggestion && shouldOfferPlatformSuggestion && (
+            <div className="rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-[var(--jx-text-2)]">
+                Suggested for {selectedSkill.targetPlatform}:{' '}
+                <strong className="font-medium text-[var(--jx-text)]">
+                  {activePlatformSuggestion.label}
+                </strong>
+              </span>
+              <button
+                type="button"
+                onClick={handleApplyPlatformSuggestion}
+                className="min-h-[36px] px-3 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] font-semibold text-[var(--jx-accent)] hover:border-[var(--jx-accent)]/50"
+              >
+                Apply suggestion
+              </button>
+            </div>
+          )}
+
+          {platformUndo && selectedSkill?.id === platformUndo.skillId && (
+            <div className="rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3 py-2 flex items-center justify-between gap-2 text-xs">
+              <span className="text-[var(--jx-text-2)]">
+                Applied {selectedSkill.targetPlatform} format &amp; length
+              </span>
+              <button
+                type="button"
+                onClick={handleUndoPlatformSuggestion}
+                className="min-h-[36px] px-3 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] font-semibold text-[var(--jx-text)] inline-flex items-center gap-1"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Undo</span>
+              </button>
+            </div>
+          )}
+        </section>
+
         {/* Flat Hero Input Card */}
         <section className="rounded-[16px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3">
           <input
@@ -1516,6 +1778,58 @@ Rules:
             </button>
           </div>
         </div>
+
+        {/* Lazy-loaded Skill Sheets */}
+        {skillSheetOpen && (
+          <SkillSheet
+            open={skillSheetOpen}
+            selectedSkillId={draft.selectedSkillId ?? null}
+            onSelectSkill={(id) => {
+              setPlatformUndo(null);
+              setDraft({ selectedSkillId: id });
+            }}
+            onCreateSkill={() => {
+              setSkillSheetOpen(false);
+              setEditingSkill(null);
+              setSkillCreatorOpen(true);
+            }}
+            onEditSkill={(skill) => {
+              setSkillSheetOpen(false);
+              setEditingSkill(skill);
+              setSkillCreatorOpen(true);
+            }}
+            onClose={() => setSkillSheetOpen(false)}
+          />
+        )}
+
+        {skillCreatorOpen && (
+          <SkillCreatorSheet
+            key={editingSkill?.id ?? 'new'}
+            open={skillCreatorOpen}
+            editingSkill={editingSkill}
+            onSaved={(saved) => {
+              setPlatformUndo(null);
+              setDraft({ selectedSkillId: saved.id });
+            }}
+            onClose={() => {
+              setSkillCreatorOpen(false);
+              setEditingSkill(null);
+            }}
+          />
+        )}
+
+        {skillDetailsOpen && (
+          <SkillProjectDetailsModal
+            open={skillDetailsOpen}
+            projectTitle={draft.title || 'Current Project'}
+            skillNameSnapshot={draft.skillNameSnapshot}
+            skillPromptSnapshot={draft.skillPromptSnapshot}
+            originalInputText={draft.originalInputText}
+            polishedInputText={draft.polishedInputText}
+            onGenerateWithoutSkill={handleGenerateWithoutSkill}
+            onClose={() => setSkillDetailsOpen(false)}
+          />
+        )}
       </div>
     );
   }
@@ -1551,6 +1865,17 @@ Rules:
         </div>
 
         <div className="flex items-center gap-2">
+          {(draft.polishedInputText || draft.skillNameSnapshot) && (
+            <button
+              type="button"
+              onClick={() => setSkillDetailsOpen(true)}
+              aria-label="View original and polished text"
+              className="min-w-[44px] min-h-[44px] rounded-xl bg-white/[0.06] border border-white/[0.08] flex items-center justify-center hover:bg-white/[0.1] transition-colors"
+            >
+              <Sparkles className="w-4 h-4 text-[#F5C451]" />
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleSaveDraft}
@@ -1684,6 +2009,19 @@ Rules:
         onClose={() => setExportOpen(false)}
         onExportSaved={() => refreshProjectExports(draft.id)}
       />
+
+      {skillDetailsOpen && (
+        <SkillProjectDetailsModal
+          open={skillDetailsOpen}
+          projectTitle={draft.title || 'Current Project'}
+          skillNameSnapshot={draft.skillNameSnapshot}
+          skillPromptSnapshot={draft.skillPromptSnapshot}
+          originalInputText={draft.originalInputText}
+          polishedInputText={draft.polishedInputText}
+          onGenerateWithoutSkill={handleGenerateWithoutSkill}
+          onClose={() => setSkillDetailsOpen(false)}
+        />
+      )}
     </div>
   );
 }

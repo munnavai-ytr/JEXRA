@@ -361,6 +361,7 @@ export async function executeStreamTextCall(params: {
   model?: string;
   maxOutputTokens: number;
   temperature?: number;
+  responseMimeType?: string;
   responseSchema?: Record<string, unknown>;
   parts?: LlmContentPart[];
   signal?: AbortSignal;
@@ -403,7 +404,7 @@ export async function executeStreamTextCall(params: {
     temperature: params.temperature,
     maxOutputTokens: params.maxOutputTokens,
     thinking: 'off',
-    responseMimeType: 'application/json',
+    responseMimeType: params.responseMimeType ?? 'application/json',
     responseSchema: params.responseSchema,
     parts: params.parts,
     suppressToast: params.suppressToast ?? true,

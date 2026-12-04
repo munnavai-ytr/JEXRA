@@ -29,12 +29,21 @@ import {
 } from '@/lib/sceneSchema';
 import { LlmProvider } from '@/lib/llm/provider';
 import { resolveProvider } from './reliableGemini';
-import { AspectRatio, DurationPreset, ProjectMode, ToastItem, VideoResolution } from '@/lib/types';
+import {
+  AspectRatio,
+  DurationPreset,
+  ProjectMode,
+  SkillCategory,
+  SkillPlatform,
+  ToastItem,
+  VideoResolution,
+} from '@/lib/types';
 import { useAppStore } from '@/store/useAppStore';
 import { generateBlueprint, regenerateSingleShotBlueprint, sanitizeBlueprintShot } from './blueprint';
 import { resolveBlueprintArt } from './illustrator';
 import { GeminiStreamTransport, GlobalDeadline, ReportAccumulator } from './reliableGemini';
 import { reviewRenderedVideoWithAi } from './reviewer';
+import { polishTextWithSkill } from './skillPolish';
 
 export type GenerationStage = 'idle' | 'plan' | 'scenes' | 'preview' | 'error';
 
@@ -55,6 +64,24 @@ export interface VideoPlan {
   sceneCount: number;
 }
 
+export interface SkillGenerationSelection {
+  id: string;
+  name: string;
+  polishingPrompt: string;
+  category?: SkillCategory;
+  targetPlatform?: SkillPlatform;
+}
+
+export interface SkillPolishMeta {
+  skillId: string;
+  skillNameSnapshot: string;
+  skillPromptSnapshot: string;
+  originalInputText: string;
+  polishedInputText: string;
+  applied: boolean;
+  fallbackReason?: string;
+}
+
 export interface GenerateVideoInput {
   title: string;
   mode: ProjectMode;
@@ -69,6 +96,7 @@ export interface GenerateVideoInput {
   customDurationSeconds?: number;
   resolution: VideoResolution;
   model?: string;
+  skill?: SkillGenerationSelection | null;
   signal?: AbortSignal;
   onProgress?: (progress: GenerationProgress) => void;
   onToast?: (toast: Omit<ToastItem, 'id'>) => void;
@@ -185,9 +213,15 @@ export async function compileAndPolishBlueprint(params: {
 
 export async function runStudioEngine(
   input: GenerateVideoInput
-): Promise<{ sceneDoc: SceneDocument; plan: VideoPlan; modelUsed: string }> {
+): Promise<{
+  sceneDoc: SceneDocument;
+  plan: VideoPlan;
+  modelUsed: string;
+  polishMeta?: SkillPolishMeta;
+}> {
   const provider = resolveProvider(input.provider, input.transport);
-  const storeSettings = useAppStore.getState().settings;
+  const storeState = useAppStore.getState();
+  const storeSettings = storeState.settings;
   const qualityMode =
     storeSettings.quality === 'best' || storeSettings.reviewWithAi ? 'best' : 'fast';
 
@@ -196,16 +230,95 @@ export async function runStudioEngine(
   const resolvedInitialModel = await provider.resolveModel(input.model);
   report.setRequestedModel(resolvedInitialModel);
 
-  const tAnalysis0 = performance.now();
-  input.onProgress?.({ stage: 'plan', message: 'Analysing your brief...', percent: 3 });
+  let deadline = input.deadlineOverrideMs
+    ? new GlobalDeadline(input.deadlineOverrideMs)
+    : GlobalDeadline.forTargetSeconds(
+        input.duration === '60s'
+          ? 60
+          : input.duration === 'custom'
+            ? input.customDurationSeconds || 45
+            : 45
+      );
+  report.deadlineMs = deadline.budgetMs;
 
-  const analysis = analyzeEngineInput(input);
+  // Strip skill / polishingPrompt before any downstream stage can see them
+  const workingInput: GenerateVideoInput = {
+    ...input,
+    skill: undefined,
+  };
+
+  let polishMeta: SkillPolishMeta | undefined;
+  const activeRawText =
+    input.mode === 'script'
+      ? input.scriptText
+      : input.mode === 'upload'
+        ? input.uploadedTextContent || input.promptText
+        : input.promptText;
+
+  if (input.skill && input.skill.polishingPrompt.trim() && activeRawText.trim()) {
+    const tPolish0 = performance.now();
+    input.onProgress?.({
+      stage: 'plan',
+      message: `Polishing with ${input.skill.name}...`,
+      percent: 2,
+      modelUsed: resolvedInitialModel,
+    });
+
+    const polishRes = await polishTextWithSkill({
+      sourceText: activeRawText,
+      skill: input.skill,
+      model: input.model,
+      availableModels: storeState.models,
+      keyType: storeSettings.keyType,
+      signal: input.signal,
+      report,
+      deadline,
+      provider,
+      transport: input.transport,
+    });
+    report.recordStageTime('polish', performance.now() - tPolish0);
+
+    if (polishRes.applied) {
+      if (input.mode === 'script') {
+        workingInput.scriptText = polishRes.text;
+      } else if (input.mode === 'upload') {
+        if (input.uploadedTextContent?.trim()) {
+          workingInput.uploadedTextContent = polishRes.text;
+        } else {
+          workingInput.promptText = polishRes.text;
+        }
+      } else {
+        workingInput.promptText = polishRes.text;
+      }
+    } else if (polishRes.fallbackReason) {
+      input.onToast?.({
+        type: 'warning',
+        title: 'Skill polish skipped',
+        message: `${polishRes.fallbackReason} Using your original text.`,
+      });
+    }
+
+    polishMeta = {
+      skillId: input.skill.id,
+      skillNameSnapshot: input.skill.name,
+      skillPromptSnapshot: input.skill.polishingPrompt,
+      originalInputText: polishRes.originalText,
+      polishedInputText: polishRes.applied ? polishRes.polishedText : polishRes.originalText,
+      applied: polishRes.applied,
+      ...(polishRes.fallbackReason ? { fallbackReason: polishRes.fallbackReason } : {}),
+    };
+  }
+
+  const tAnalysis0 = performance.now();
+  input.onProgress?.({ stage: 'plan', message: 'Analysing your brief...', percent: 4 });
+
+  const analysis = analyzeEngineInput(workingInput);
   report.recordStageTime('analysis', performance.now() - tAnalysis0);
 
-  const deadline = input.deadlineOverrideMs
-    ? new GlobalDeadline(input.deadlineOverrideMs)
-    : GlobalDeadline.forTargetSeconds(analysis.targetSeconds);
-  report.deadlineMs = deadline.budgetMs;
+  if (!input.deadlineOverrideMs && analysis.targetSeconds > 60 && deadline.budgetMs < 150_000) {
+    deadline = new GlobalDeadline(150_000, deadline.startedAt);
+    report.deadlineMs = deadline.budgetMs;
+  }
 
   input.onProgress?.({ stage: 'plan', message: 'Planning visual story...', percent: 5 });
 
@@ -215,14 +328,14 @@ export async function runStudioEngine(
   try {
     const tBp0 = performance.now();
     const bpRes = await generateBlueprint({
-      title: input.title,
+      title: workingInput.title,
       analysis,
-      model: input.model,
-      signal: input.signal,
+      model: workingInput.model,
+      signal: workingInput.signal,
       report,
       deadline,
       provider,
-      transport: input.transport,
+      transport: workingInput.transport,
       onProgress: (ev) => {
         if (ev.phase === 'plan') {
           const pct = Math.min(15, Math.max(5, Math.round(5 + ev.fraction * 10)));
@@ -384,6 +497,7 @@ export async function runStudioEngine(
       sceneCount: sceneDoc.scenes.length,
     },
     modelUsed,
+    ...(polishMeta ? { polishMeta } : {}),
   };
 }
 

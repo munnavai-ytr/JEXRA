@@ -7,10 +7,10 @@
  * Plaintext keys are never written to localStorage or sent to Supabase.
  */
 
-import type { ExportedVideoRecord, ProjectRecord } from './types';
+import type { ExportedVideoRecord, ProjectRecord, SkillRecord } from './types';
 
 const DB_NAME = 'jexra-secure-db';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const KEYSTORE_NAME = 'crypto_keys';
 const VAULT_NAME = 'encrypted_vault';
 const CACHE_NAME = 'app_cache';
@@ -18,6 +18,7 @@ const IMAGES_NAME = 'uploaded_images';
 const LOCAL_PROJECTS_NAME = 'local_projects';
 const THUMBNAILS_NAME = 'project_thumbnails';
 const EXPORTS_NAME = 'exports';
+const SKILLS_NAME = 'skills';
 
 const MASTER_KEY_ID = 'jexra-byok-master-key';
 const GEMINI_KEY_ID = 'gemini-api-key';
@@ -84,6 +85,9 @@ function openVaultDB(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(EXPORTS_NAME)) {
         db.createObjectStore(EXPORTS_NAME, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(SKILLS_NAME)) {
+        db.createObjectStore(SKILLS_NAME, { keyPath: 'id' });
       }
     };
 
@@ -585,4 +589,65 @@ export async function deleteExportedVideo(exportId: string): Promise<void> {
     db.close();
   }
 }
+
+// ============================================================================
+// Skills Store (Local-first + Sync Tombstones)
+// ============================================================================
+
+export async function loadLocalSkillsRaw(userId?: string | null): Promise<SkillRecord[]> {
+  if (typeof window === 'undefined' || !window.indexedDB) return [];
+  const db = await openVaultDB();
+  try {
+    const all = await idbGetAll<SkillRecord>(db, SKILLS_NAME);
+    const filtered = userId
+      ? all.filter((s) => !s.userId || s.userId === 'guest' || s.userId === userId)
+      : all;
+    return filtered.sort(
+      (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+    );
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+export async function saveLocalSkill(record: SkillRecord): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB) return;
+  const db = await openVaultDB();
+  try {
+    await idbPut(db, SKILLS_NAME, record);
+  } finally {
+    db.close();
+  }
+}
+
+export async function saveLocalSkillsBulk(records: SkillRecord[]): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB || records.length === 0) return;
+  const db = await openVaultDB();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(SKILLS_NAME, 'readwrite');
+      const store = tx.objectStore(SKILLS_NAME);
+      for (const rec of records) {
+        store.put(rec);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to save skills locally.'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteLocalSkillHard(skillId: string): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB || !skillId) return;
+  const db = await openVaultDB();
+  try {
+    await idbDelete(db, SKILLS_NAME, skillId);
+  } finally {
+    db.close();
+  }
+}
+
 

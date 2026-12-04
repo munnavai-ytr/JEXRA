@@ -22,10 +22,19 @@ import {
   GenerationStage,
   regenerateSingleStudioScene,
   runStudioEngine,
+  SkillGenerationSelection,
+  SkillPolishMeta,
   VideoPlan,
 } from './engine';
 
-export type { GenerationStage, GenerationProgress, VideoPlan, GenerateVideoInput };
+export type {
+  GenerationStage,
+  GenerationProgress,
+  VideoPlan,
+  GenerateVideoInput,
+  SkillGenerationSelection,
+  SkillPolishMeta,
+};
 
 export interface GeneratorErrorActionInfo {
   errorClass: string;
@@ -258,7 +267,12 @@ export function formatGeneratorError(err: unknown): string {
 
 export async function generateVideoProject(
   input: GenerateVideoInput
-): Promise<{ sceneDoc: SceneDocument; plan: VideoPlan; modelUsed: string }> {
+): Promise<{
+  sceneDoc: SceneDocument;
+  plan: VideoPlan;
+  modelUsed: string;
+  polishMeta?: SkillPolishMeta;
+}> {
   return runStudioEngine(input);
 }
 

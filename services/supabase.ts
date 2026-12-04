@@ -1,5 +1,16 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import { Profile, ProjectRecord } from '@/lib/types';
+import {
+  Profile,
+  ProjectRecord,
+  SkillRecord,
+  SkillSyncStatus,
+} from '@/lib/types';
+import {
+  generateSkillId,
+  normalizeSkillCategory,
+  normalizeSkillPlatform,
+} from '@/lib/skills';
+import { mergeSkillsLww, normalizeSkillRecord } from '@/lib/skillsSync';
 
 const RUNTIME_URL_KEY = 'jexra_runtime_supabase_url';
 const RUNTIME_ANON_KEY = 'jexra_runtime_supabase_anon_key';
@@ -700,3 +711,219 @@ export async function testSupabaseProjectRoundTrip(): Promise<{
     message: `Insert and delete succeeded for row ${inserted.id}.`,
   };
 }
+
+// ============================================================================
+// Skills Cloud Sync (Local-first + LWW Tombstone Mirror)
+// ============================================================================
+
+function mapRemoteSkillRow(row: Record<string, unknown>): SkillRecord {
+  const createdAt =
+    typeof row.created_at === 'string' && row.created_at
+      ? row.created_at
+      : new Date().toISOString();
+  const updatedAt =
+    typeof row.updated_at === 'string' && row.updated_at ? row.updated_at : createdAt;
+
+  return normalizeSkillRecord({
+    id: String(row.id),
+    userId: typeof row.user_id === 'string' ? row.user_id : null,
+    name: typeof row.name === 'string' ? row.name : '',
+    description: typeof row.description === 'string' ? row.description : '',
+    category: normalizeSkillCategory(row.category),
+    targetPlatform: normalizeSkillPlatform(row.target_platform),
+    polishingPrompt:
+      typeof row.polishing_prompt === 'string' ? row.polishing_prompt : '',
+    createdAt,
+    updatedAt,
+    deleted: Boolean(row.deleted),
+    synced: true,
+  });
+}
+
+export async function fetchUserSkills(fallbackUserId?: string): Promise<SkillRecord[]> {
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    throw new SupabaseRequestError('Supabase is not configured.', 'SUPABASE_NOT_CONFIGURED');
+  }
+
+  let userId = fallbackUserId;
+  try {
+    userId = await resolveAuthenticatedUserId(supabase);
+  } catch (err) {
+    if (!userId) throw err;
+  }
+
+  const { data, error } = await supabase
+    .from('skills')
+    .select(
+      'id, user_id, name, description, category, target_platform, polishing_prompt, created_at, updated_at, deleted'
+    )
+    .eq('user_id', userId)
+    .order('updated_at', { ascending: false });
+
+  if (error) {
+    throwLoggedSupabaseError('fetchUserSkills', error);
+  }
+
+  return (data ?? []).map((row) => mapRemoteSkillRow(row as Record<string, unknown>));
+}
+
+export async function upsertUserSkill(skill: SkillRecord): Promise<SkillRecord> {
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    throw new SupabaseRequestError('Supabase is not configured.', 'SUPABASE_NOT_CONFIGURED');
+  }
+
+  const authUserId = await resolveAuthenticatedUserId(supabase);
+  const safeId = isRemoteProjectId(skill.id) ? skill.id : generateSkillId();
+  const normalized = normalizeSkillRecord(skill);
+
+  const dbColumns = {
+    id: safeId,
+    user_id: authUserId,
+    name: normalized.name,
+    description: normalized.description,
+    category: normalized.category,
+    target_platform: normalized.targetPlatform,
+    polishing_prompt: normalized.polishingPrompt,
+    created_at: normalized.createdAt,
+    updated_at: normalized.updatedAt,
+    deleted: Boolean(normalized.deleted),
+  };
+
+  const { data, error } = await supabase
+    .from('skills')
+    .upsert(dbColumns, { onConflict: 'id' })
+    .select(
+      'id, user_id, name, description, category, target_platform, polishing_prompt, created_at, updated_at, deleted'
+    )
+    .single();
+
+  if (error) {
+    throwLoggedSupabaseError('upsertUserSkill', error);
+  }
+
+  return mapRemoteSkillRow(data as Record<string, unknown>);
+}
+
+export async function saveSkillWithLocalMirror(
+  userId: string | null | undefined,
+  skill: SkillRecord
+): Promise<{
+  record: SkillRecord;
+  syncStatus: SkillSyncStatus;
+  error?: SupabaseErrorDetails;
+}> {
+  const { saveLocalSkill, deleteLocalSkillHard } = await import('@/lib/cryptoVault');
+  const localRecord: SkillRecord = normalizeSkillRecord({
+    ...skill,
+    userId: userId || skill.userId || 'guest',
+    synced: false,
+    syncError: undefined,
+  });
+
+  await saveLocalSkill(localRecord);
+
+  const online = typeof navigator === 'undefined' ? true : navigator.onLine;
+  if (!userId || !hasSupabaseEnv() || !online) {
+    return {
+      record: localRecord,
+      syncStatus: 'local',
+    };
+  }
+
+  try {
+    const saved = await upsertUserSkill(localRecord);
+    if (saved.id !== localRecord.id) {
+      await deleteLocalSkillHard(localRecord.id);
+    }
+    const syncedRecord: SkillRecord = { ...saved, synced: true, syncError: undefined };
+    await saveLocalSkill(syncedRecord);
+    return {
+      record: syncedRecord,
+      syncStatus: 'synced',
+    };
+  } catch (err) {
+    const info = extractSupabaseError(err);
+    const failedRecord: SkillRecord = {
+      ...localRecord,
+      synced: false,
+      syncError: info.formatted,
+    };
+    await saveLocalSkill(failedRecord);
+    return {
+      record: failedRecord,
+      syncStatus: 'error',
+      error: info,
+    };
+  }
+}
+
+export async function syncUserSkillsWithLocalMirror(
+  userId?: string | null
+): Promise<{
+  activeSkills: SkillRecord[];
+  syncStatus: SkillSyncStatus;
+  error?: SupabaseErrorDetails;
+}> {
+  const { loadLocalSkillsRaw, saveLocalSkillsBulk, deleteLocalSkillHard } = await import(
+    '@/lib/cryptoVault'
+  );
+  const localRaw = await loadLocalSkillsRaw(userId);
+  const localActive = localRaw.filter((s) => !s.deleted);
+
+  const online = typeof navigator === 'undefined' ? true : navigator.onLine;
+  if (!userId || !hasSupabaseEnv() || !online) {
+    return {
+      activeSkills: localActive,
+      syncStatus: 'local',
+    };
+  }
+
+  try {
+    const remoteRows = await fetchUserSkills(userId);
+    const { mergedAll, toPush } = mergeSkillsLww(localRaw, remoteRows);
+
+    const updatedById = new Map<string, SkillRecord>(mergedAll.map((s) => [s.id, s]));
+    let lastPushError: SupabaseErrorDetails | undefined;
+
+    for (const item of toPush) {
+      try {
+        const pushed = await upsertUserSkill({ ...item, userId });
+        if (pushed.id !== item.id) {
+          await deleteLocalSkillHard(item.id);
+          updatedById.delete(item.id);
+        }
+        updatedById.set(pushed.id, { ...pushed, synced: true, syncError: undefined });
+      } catch (err) {
+        lastPushError = extractSupabaseError(err);
+        updatedById.set(item.id, {
+          ...item,
+          userId,
+          synced: false,
+          syncError: lastPushError.formatted,
+        });
+      }
+    }
+
+    const finalAll = Array.from(updatedById.values()).sort(
+      (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+    );
+    await saveLocalSkillsBulk(finalAll);
+
+    const activeSkills = finalAll.filter((s) => !s.deleted);
+    return {
+      activeSkills,
+      syncStatus: lastPushError ? 'error' : 'synced',
+      error: lastPushError,
+    };
+  } catch (err) {
+    const info = extractSupabaseError(err);
+    return {
+      activeSkills: localActive,
+      syncStatus: 'error',
+      error: info,
+    };
+  }
+}
+

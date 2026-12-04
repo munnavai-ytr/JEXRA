@@ -15,6 +15,50 @@ export interface Profile {
   avatar_url: string | null;
 }
 
+export type SkillCategory =
+  | 'General'
+  | 'Kids Story'
+  | 'Religious Story'
+  | 'Educational Story'
+  | 'Science Story'
+  | 'Music'
+  | 'Business'
+  | 'Technology'
+  | 'Others';
+
+export type SkillPlatform =
+  | 'YouTube Shorts'
+  | 'YouTube Video'
+  | 'TikTok'
+  | 'Instagram Reels'
+  | 'Facebook'
+  | 'Others';
+
+export type SkillSyncStatus = 'local' | 'syncing' | 'synced' | 'error';
+
+export interface SkillRecord {
+  id: string;
+  userId?: string | null;
+  name: string;
+  description: string;
+  category: SkillCategory;
+  targetPlatform: SkillPlatform;
+  polishingPrompt: string;
+  createdAt: string;
+  updatedAt: string;
+  deleted: boolean;
+  synced: boolean;
+  syncError?: string;
+}
+
+export interface SkillInput {
+  name: string;
+  description: string;
+  category: SkillCategory;
+  targetPlatform: SkillPlatform;
+  polishingPrompt: string;
+}
+
 export interface ProjectSceneData {
   prompt?: string;
   script?: string;
@@ -27,6 +71,11 @@ export interface ProjectSceneData {
   resolution?: VideoResolution;
   fps?: VideoFps;
   templateId?: string;
+  skillId?: string | null;
+  skillNameSnapshot?: string;
+  skillPromptSnapshot?: string;
+  originalInputText?: string;
+  polishedInputText?: string;
   /** Legacy ignored fields kept for reading old saved projects */
   style?: string;
   paletteId?: string;
@@ -228,6 +277,12 @@ export interface NewProjectDraft {
   uploadedTextContent: string;
   uploadedImageDataUrl: string;
   templateId?: string;
+  selectedSkillId?: string | null;
+  skillId?: string | null;
+  skillNameSnapshot?: string;
+  skillPromptSnapshot?: string;
+  originalInputText?: string;
+  polishedInputText?: string;
   generatedScene: SceneDocument | null;
   generatedModelUsed: string | null;
 }
