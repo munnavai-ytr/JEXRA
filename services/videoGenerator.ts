@@ -16,7 +16,7 @@ import {
   isOverloadStatusOrMessage,
   normalizeModelId,
 } from '@/services/gemini';
-import { EngineGenerationReport, GeminiModel, KeyType } from '@/lib/types';
+import { EngineGenerationReport, GeminiModel, KeyType, ModelChainAttemptInfo } from '@/lib/types';
 import {
   editGeneratedVideoCode,
   generateBasicFallbackProject as generateBasicFallbackStudioProject,
@@ -106,6 +106,8 @@ function buildTechnicalDetails(params: {
   callLabel?: string;
   model?: string;
   modelChain?: string[];
+  modelTimings?: ModelChainAttemptInfo[];
+  switchReasons?: string[];
   attempts?: number;
   waitedMs?: number;
   elapsedMs?: number;
@@ -120,10 +122,22 @@ function buildTechnicalDetails(params: {
       `Stage: ${params.stage || 'generation'}${params.callLabel ? ` (${params.callLabel})` : ''}`
     );
   }
-  if (params.modelChain && params.modelChain.length > 0) {
+  if (params.modelTimings && params.modelTimings.length > 0) {
+    lines.push(
+      `Model chain: ${params.modelTimings
+        .map(
+          (t) =>
+            `${t.model} (${t.switchReason || t.status}, ${(t.elapsedMs / 1000).toFixed(1)}s)`
+        )
+        .join(' -> ')}`
+    );
+  } else if (params.modelChain && params.modelChain.length > 0) {
     lines.push(`Model(s): ${params.modelChain.join(' -> ')}`);
   } else if (params.model) {
     lines.push(`Model: ${params.model}`);
+  }
+  if (params.switchReasons && params.switchReasons.length > 0 && (!params.modelTimings || params.modelTimings.length === 0)) {
+    lines.push(`Switches: ${params.switchReasons.join('; ')}`);
   }
   if (params.attempts !== undefined && params.attempts > 0) {
     lines.push(`Attempts: ${params.attempts}`);
@@ -215,7 +229,16 @@ export function describeGeneratorError(
         : undefined) ?? report?.timeoutPhase;
   const sawOverload =
     (err instanceof LlmError && Boolean(err.sawOverload)) || Boolean(report?.sawOverload);
+  const modelTimings = err instanceof LlmError ? err.modelTimings : undefined;
+  const switchReasons =
+    (err instanceof LlmError ? err.switchReasons : undefined) ?? report?.switchReasons;
   const rawMessage = err instanceof Error ? err.message : String(err);
+  const allTriedSummary =
+    modelTimings && modelTimings.length > 1
+      ? ` Tried: ${modelTimings
+          .map((t) => `${t.model} (${t.switchReason || 'failed'})`)
+          .join('; ')}.`
+      : '';
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return {
@@ -271,7 +294,7 @@ export function describeGeneratorError(
     const modelsCount = Math.max(1, modelChain?.length ?? 1);
     return {
       errorClass: err.errorClass,
-      message: `Google's AI is busy right now. This is not your internet. We tried ${resolvedAttempts} time${resolvedAttempts === 1 ? '' : 's'} on ${modelsCount} model${modelsCount === 1 ? '' : 's'}.`,
+      message: `Google's AI is busy right now. This is not your internet. We tried ${resolvedAttempts} time${resolvedAttempts === 1 ? '' : 's'} on ${modelsCount} model${modelsCount === 1 ? '' : 's'}.${allTriedSummary}`,
       isAuthError: false,
       isRateLimit: false,
       isOverloaded: true,
@@ -291,6 +314,8 @@ export function describeGeneratorError(
         callLabel,
         model: currentModel,
         modelChain,
+        modelTimings,
+        switchReasons,
         attempts: resolvedAttempts,
         waitedMs,
         elapsedMs,
@@ -372,14 +397,14 @@ export function describeGeneratorError(
   }
 
   if (err instanceof LlmTimeoutError) {
-    const msg = sawOverload
+    const baseMsg = sawOverload
       ? "Google's AI took too long due to high demand (503). Tap Try again, choose a lighter model, or use Basic layout (no AI)."
       : timeoutPhase === 'stream_idle'
         ? 'The AI stream paused mid-response and stopped responding. Tap Try again, choose a lighter model, or use Basic layout (no AI).'
         : 'The AI model took too long to respond. Tap Try again, choose a lighter model, or use Basic layout (no AI).';
     return {
       errorClass: err.errorClass,
-      message: msg,
+      message: `${baseMsg}${allTriedSummary}`,
       isAuthError: false,
       isRateLimit: false,
       isOverloaded: false,
@@ -400,6 +425,8 @@ export function describeGeneratorError(
         callLabel,
         model: currentModel,
         modelChain,
+        modelTimings,
+        switchReasons,
         attempts,
         waitedMs,
         elapsedMs,
@@ -412,10 +439,17 @@ export function describeGeneratorError(
   }
 
   if (err instanceof LlmBadResponseError) {
+    const badMsg =
+      err.status === 400
+        ? `Invalid AI request (400): ${rawMessage}`
+        : err.status === 404
+          ? `Selected model "${currentModel}" was not found (404). Pick another model in Settings or enable Backup Model Fallback.${allTriedSummary}`
+          : allTriedSummary
+            ? `Every tried model failed to return a usable response.${allTriedSummary}`
+            : 'The model returned an unusable or blocked response. Tap Try again or simplify your prompt.';
     return {
       errorClass: err.errorClass,
-      message:
-        'The model returned an unusable or blocked response. Tap Try again or simplify your prompt.',
+      message: badMsg,
       isAuthError: false,
       isRateLimit: false,
       isOverloaded: false,
@@ -433,6 +467,8 @@ export function describeGeneratorError(
         callLabel,
         model: currentModel,
         modelChain,
+        modelTimings,
+        switchReasons,
         attempts,
         waitedMs,
         elapsedMs,

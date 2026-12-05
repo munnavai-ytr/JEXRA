@@ -149,6 +149,7 @@ export class ReportAccumulator {
   waitedMs = 0;
   retryWaitExtensionMs = 0;
   modelChain: string[] = [];
+  switchReasons: string[] = [];
   usedBackupModelFallback = false;
   factsCoveredPct?: number;
   promptTokens = 0;
@@ -237,7 +238,14 @@ export class ReportAccumulator {
     this.attemptsPerCall.push(attempts);
     this.waitedMs += waited;
     this.mergeModelChain(chain);
-    if (res.usedFallback) {
+    if (res.switchReasons && res.switchReasons.length > 0) {
+      for (const reason of res.switchReasons) {
+        if (reason && !this.switchReasons.includes(reason)) {
+          this.switchReasons.push(reason);
+        }
+      }
+    }
+    if (res.usedFallback || chain.length > 1 || this.modelChain.length > 1) {
       this.usedBackupModelFallback = true;
     }
 
@@ -262,7 +270,9 @@ export class ReportAccumulator {
       attempts,
       waitedMs: waited,
       modelChain: chain,
-      usedFallback: res.usedFallback,
+      ...(res.modelTimings && res.modelTimings.length > 0 ? { modelTimings: [...res.modelTimings] } : {}),
+      ...(res.switchReasons && res.switchReasons.length > 0 ? { switchReasons: [...res.switchReasons] } : {}),
+      usedFallback: Boolean(res.usedFallback || chain.length > 1),
       promptTokens: res.usage.prompt,
       outputTokens: res.usage.output,
       thoughtTokens: res.usage.thoughts,
@@ -299,7 +309,14 @@ export class ReportAccumulator {
     this.attemptsPerCall.push(attempts);
     this.waitedMs += waited;
     this.mergeModelChain(chain);
-    if (chain.length > 1) {
+    if (llmErr?.switchReasons && llmErr.switchReasons.length > 0) {
+      for (const reason of llmErr.switchReasons) {
+        if (reason && !this.switchReasons.includes(reason)) {
+          this.switchReasons.push(reason);
+        }
+      }
+    }
+    if (chain.length > 1 || this.modelChain.length > 1) {
       this.usedBackupModelFallback = true;
     }
 
@@ -356,6 +373,12 @@ export class ReportAccumulator {
       attempts,
       waitedMs: waited,
       modelChain: chain,
+      ...(llmErr?.modelTimings && llmErr.modelTimings.length > 0
+        ? { modelTimings: [...llmErr.modelTimings] }
+        : {}),
+      ...(llmErr?.switchReasons && llmErr.switchReasons.length > 0
+        ? { switchReasons: [...llmErr.switchReasons] }
+        : {}),
       usedFallback: chain.length > 1,
       promptTokens: pTok,
       outputTokens: oTok,
@@ -412,6 +435,7 @@ export class ReportAccumulator {
       waitedMs: this.waitedMs,
       ...(this.retryWaitExtensionMs > 0 ? { retryWaitExtensionMs: this.retryWaitExtensionMs } : {}),
       modelChain: [...this.modelChain],
+      ...(this.switchReasons.length > 0 ? { switchReasons: [...this.switchReasons] } : {}),
       usedFallback: anyFallback,
       factsCoveredPct: this.factsCoveredPct,
       promptTokens: this.promptTokens,
@@ -499,6 +523,7 @@ export async function executeStreamTextCall(params: {
   parts?: LlmContentPart[];
   signal?: AbortSignal;
   suppressToast?: boolean;
+  suppressSwitchToast?: boolean;
   deadline?: GlobalDeadline;
   report?: ReportAccumulator;
   onChunk?: (textSoFar: string) => void;
@@ -550,6 +575,7 @@ export async function executeStreamTextCall(params: {
     responseSchema: params.responseSchema,
     parts: params.parts,
     suppressToast: params.suppressToast ?? true,
+    suppressSwitchToast: params.suppressSwitchToast,
     signal: params.signal,
     onChunk: params.onChunk,
     idleTimeoutMs: params.idleTimeoutMs ?? 25_000,

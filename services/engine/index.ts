@@ -33,6 +33,7 @@ import {
   AspectRatio,
   ContentInputMode,
   DurationPreset,
+  GeminiModel,
   ProjectMode,
   ProjectSkillBriefSummary,
   SkillRecord,
@@ -109,6 +110,10 @@ export interface GenerateVideoInput {
   onToast?: (toast: Omit<ToastItem, 'id'>) => void;
   provider?: LlmProvider;
   transport?: GeminiStreamTransport;
+  availableModels?: GeminiModel[];
+  backupEnabled?: boolean;
+  fallbackOrder?: string[];
+  suppressSwitchToast?: boolean;
   deadlineOverrideMs?: number;
 }
 
@@ -754,12 +759,15 @@ export async function runCodeToVideoStudioEngine(input: GenerateVideoInput) {
   return runCodeToVideoEngine(
     {
       ...input,
+      availableModels: input.availableModels ?? storeState.models,
+      backupEnabled: input.backupEnabled ?? storeSettings.backupEnabled,
+      fallbackOrder: input.fallbackOrder ?? storeSettings.fallbackOrder,
       lowEndMode,
     },
     {
       qualityMode,
       fps,
-      availableModels: storeState.models,
+      availableModels: input.availableModels ?? storeState.models,
     }
   );
 }

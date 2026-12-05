@@ -43,6 +43,7 @@ import {
   FREE_TIER_MODEL_KEYWORDS,
   fetchGeminiModels,
   filterModelsByKeyType,
+  reconcileFallbackOrder,
 } from '@/services/gemini';
 import {
   getSupabaseClient,
@@ -208,14 +209,10 @@ export function SettingsView() {
     [models, settings.keyType]
   );
 
-  const orderedFallbackModels = useMemo(() => {
-    const eligibleIds = new Set(eligibleModels.map((m) => m.id));
-    const ordered = settings.fallbackOrder.filter((id) => eligibleIds.has(id));
-    for (const m of eligibleModels) {
-      if (!ordered.includes(m.id)) ordered.push(m.id);
-    }
-    return ordered;
-  }, [eligibleModels, settings.fallbackOrder]);
+  const orderedFallbackModels = useMemo(
+    () => reconcileFallbackOrder(settings.fallbackOrder, eligibleModels),
+    [eligibleModels, settings.fallbackOrder]
+  );
 
   const handleSaveKey = async () => {
     if (!apiKeyInput.trim()) {
@@ -1607,6 +1604,11 @@ export function SettingsView() {
                         : ''}
                     </p>
                   )}
+                  {lastGenerationReport.switchReasons && lastGenerationReport.switchReasons.length > 0 && (
+                    <p className="text-amber-600 dark:text-amber-400">
+                      Model switches: {lastGenerationReport.switchReasons.join(' · ')}
+                    </p>
+                  )}
                   {(lastGenerationReport.totalDurationMs !== undefined ||
                     lastGenerationReport.textOnlyBeforePercent !== undefined) && (
                     <p>
@@ -1694,15 +1696,35 @@ export function SettingsView() {
                         Call Timeline ({lastGenerationReport.callTimeline.length})
                       </p>
                       {lastGenerationReport.callTimeline.map((c) => (
-                        <p key={c.id} className="text-[11px] leading-snug">
-                          +{Math.round(c.startMs)}ms [{c.stage ? `${c.stage}:` : ''}
-                          {c.label}] {c.status.toUpperCase()} in {c.durationMs}ms · {c.model} · in=
-                          {c.promptTokens}/out={c.outputTokens}/th={c.thoughtTokens} ·{' '}
-                          {c.finishReason}
-                          {c.timeoutPhase ? ` · phase=${c.timeoutPhase}` : ''}
-                          {c.sawOverload ? ' · 503-overload' : ''}
-                          {c.error ? ` · err=${c.error}` : ''}
-                        </p>
+                        <div key={c.id} className="text-[11px] leading-snug space-y-0.5">
+                          <p>
+                            +{Math.round(c.startMs)}ms [{c.stage ? `${c.stage}:` : ''}
+                            {c.label}] {c.status.toUpperCase()} in {c.durationMs}ms · {c.model} ·
+                            fb={c.usedFallback ? 'yes' : 'no'} · in={c.promptTokens}/out=
+                            {c.outputTokens}/th={c.thoughtTokens} · {c.finishReason}
+                            {c.timeoutPhase ? ` · phase=${c.timeoutPhase}` : ''}
+                            {c.sawOverload ? ' · 503-overload' : ''}
+                            {c.error ? ` · err=${c.error}` : ''}
+                          </p>
+                          {(c.modelTimings && c.modelTimings.length > 0) ? (
+                            <p className="pl-3 text-zinc-500 dark:text-zinc-400">
+                              chain:{' '}
+                              {c.modelTimings
+                                .map(
+                                  (t) =>
+                                    `${t.model} (${(t.elapsedMs / 1000).toFixed(1)}s, ${t.status}${t.switchReason ? `: ${t.switchReason}` : ''})`
+                                )
+                                .join(' -> ')}
+                            </p>
+                          ) : c.modelChain && c.modelChain.length > 1 ? (
+                            <p className="pl-3 text-zinc-500 dark:text-zinc-400">
+                              chain: {c.modelChain.join(' -> ')}
+                              {c.switchReasons && c.switchReasons.length > 0
+                                ? ` (${c.switchReasons.join('; ')})`
+                                : ''}
+                            </p>
+                          ) : null}
+                        </div>
                       ))}
                     </div>
                   )}

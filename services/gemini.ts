@@ -1,5 +1,5 @@
 import { loadEncryptedApiKey } from '@/lib/cryptoVault';
-import { GeminiModel, KeyType, ToastItem } from '@/lib/types';
+import { GeminiModel, KeyType, ModelChainAttemptInfo, ToastItem } from '@/lib/types';
 
 /**
  * Editable allowlist for Free-tier-friendly Gemini models.
@@ -147,6 +147,8 @@ export interface CallGeminiResult {
   attempts: number;
   waitedMs?: number;
   modelChain?: string[];
+  modelTimings?: ModelChainAttemptInfo[];
+  switchReasons?: string[];
   finishReason: string;
   usage: GeminiUsageStats;
   raw: unknown;
@@ -155,7 +157,7 @@ export interface CallGeminiResult {
 export interface ModelHealthEntry {
   consecutiveOverloads: number;
   unhealthyUntilMs: number;
-  reason?: 'overloaded' | 'rate_limit_minute' | 'rate_limit_daily';
+  reason?: 'overloaded' | 'rate_limit_minute' | 'rate_limit_daily' | 'timeout' | 'not_found';
   lastUpdatedAtMs: number;
 }
 
@@ -163,6 +165,7 @@ const MODEL_HEALTH_STORAGE_KEY = 'jexra_model_health_v1';
 const OVERLOAD_BACKOFF_MS = [1500, 3000, 6000] as const;
 const MAX_OVERLOAD_ATTEMPTS_PER_MODEL = 4;
 const OVERLOAD_COOLDOWN_MS = 10 * 60 * 1000;
+const TIMEOUT_COOLDOWN_MS = 3 * 60 * 1000;
 
 const modelHealthMap = new Map<string, ModelHealthEntry>();
 let modelHealthHydrated = false;
@@ -257,6 +260,8 @@ export function markModelFailure(
     isRateLimit?: boolean;
     isDailyQuota?: boolean;
     retryAfterSec?: number;
+    isTimeout?: boolean;
+    isNotFound?: boolean;
   },
   now = Date.now()
 ): void {
@@ -268,6 +273,28 @@ export function markModelFailure(
     unhealthyUntilMs: 0,
     lastUpdatedAtMs: now,
   };
+
+  if (info.isNotFound) {
+    modelHealthMap.set(id, {
+      consecutiveOverloads: prev.consecutiveOverloads + 1,
+      unhealthyUntilMs: Math.max(prev.unhealthyUntilMs, now + OVERLOAD_COOLDOWN_MS),
+      reason: 'not_found',
+      lastUpdatedAtMs: now,
+    });
+    persistModelHealth();
+    return;
+  }
+
+  if (info.isTimeout) {
+    modelHealthMap.set(id, {
+      consecutiveOverloads: prev.consecutiveOverloads + 1,
+      unhealthyUntilMs: Math.max(prev.unhealthyUntilMs, now + TIMEOUT_COOLDOWN_MS),
+      reason: 'timeout',
+      lastUpdatedAtMs: now,
+    });
+    persistModelHealth();
+    return;
+  }
 
   if (info.isRateLimit) {
     const until = info.isDailyQuota
@@ -298,6 +325,48 @@ export function markModelFailure(
 
 export function isLiteModelId(modelId: string): boolean {
   return /lite|flash-lite|8b/i.test(modelId);
+}
+
+/**
+ * Ensures the saved fallback order only contains models that really exist on the user's key.
+ * If savedOrder is empty or completely stale, rebuilds it automatically (lite/flash prioritized).
+ */
+export function reconcileFallbackOrder(
+  savedOrder: string[] | undefined,
+  models: Array<{ id: string }>
+): string[] {
+  const validIds: string[] = [];
+  for (const m of models) {
+    const norm = normalizeModelId(m.id);
+    if (norm && !validIds.includes(norm)) {
+      validIds.push(norm);
+    }
+  }
+  if (validIds.length === 0) return [];
+  const validSet = new Set(validIds);
+
+  const kept: string[] = [];
+  for (const id of savedOrder ?? []) {
+    const norm = normalizeModelId(id);
+    if (norm && validSet.has(norm) && !kept.includes(norm)) {
+      kept.push(norm);
+    }
+  }
+
+  // If saved order was empty or completely stale, rebuild cleanly with flash/lite models first
+  if (kept.length === 0) {
+    const lite = validIds.filter((id) => isLiteModelId(id));
+    const flash = validIds.filter((id) => !isLiteModelId(id) && /flash/i.test(id));
+    const others = validIds.filter((id) => !isLiteModelId(id) && !/flash/i.test(id));
+    return [...flash, ...lite, ...others];
+  }
+
+  for (const id of validIds) {
+    if (!kept.includes(id)) {
+      kept.push(id);
+    }
+  }
+  return kept;
 }
 
 export function selectHealthyModelQueue(params: {
@@ -536,14 +605,53 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+const BLOCKED_FINISH_REASONS = new Set([
+  'SAFETY',
+  'RECITATION',
+  'PROHIBITED_CONTENT',
+  'BLOCKLIST',
+  'SPII',
+  'IMAGE_SAFETY',
+  'MALFORMED_FUNCTION_CALL',
+]);
+
+function isBlockedOrEmptyFinish(finishReason: string, text: string): boolean {
+  if (BLOCKED_FINISH_REASONS.has(finishReason)) return true;
+  if (!text && finishReason !== 'MAX_TOKENS') return true;
+  return false;
+}
+
+function computeModelSliceBudgetMs(
+  remainingTotalMs: number,
+  remainingCandidates: number
+): number {
+  if (remainingCandidates <= 1) return Math.max(400, remainingTotalMs);
+  const evenShare = Math.floor(remainingTotalMs / remainingCandidates);
+  const reserveForNext = Math.min(6000, Math.floor(remainingTotalMs * 0.3));
+  const minSlice = Math.min(12_000, Math.max(400, Math.floor(remainingTotalMs * 0.5)));
+  return Math.max(minSlice, Math.min(remainingTotalMs - reserveForNext, evenShare));
+}
+
+function formatModelFailureSummary(
+  timings: ModelChainAttemptInfo[],
+  fallbackMessage: string
+): string {
+  if (timings.length <= 1) return fallbackMessage;
+  const parts = timings.map(
+    (entry) =>
+      `${entry.model} (${entry.switchReason || 'failed'}, ${(entry.elapsedMs / 1000).toFixed(1)}s)`
+  );
+  return `All ${timings.length} models failed: ${parts.join('; ')}`;
+}
+
 /**
  * Reusable BYOK Gemini service for JEXRA.
  * Implements:
  * - Encrypted IndexedDB key retrieval
  * - Free / Paid key-type model filtering
  * - Per-model health tracking & smart lite-first failover queue
- * - Up to 4 overload retries ([1.5s, 3s, 6s]) and Retry-After 429 handling
- * - User toast notification indicating model switch or completion
+ * - Per-model time slices & automatic backup failover on timeout, 5xx, 429, 404, blocked, or network errors
+ * - Visible switch toast notification and detailed model timing metadata
  */
 export async function callGemini(
   prompt: string,
@@ -584,7 +692,6 @@ export async function callGemini(
   const keyType = options.keyType ?? storeState?.settings.keyType ?? 'free';
   const allModels = options.availableModels ?? storeState?.models ?? [];
   const eligibleModels = filterModelsByKeyType(allModels, keyType);
-  const eligibleIds = new Set(eligibleModels.map((m) => m.id));
 
   const backupEnabled = options.backupEnabled ?? storeState?.settings.backupEnabled ?? true;
   const notify = options.onToast ?? storeState?.addToast ?? (() => {});
@@ -600,19 +707,7 @@ export async function callGemini(
     );
   }
 
-  const primaryModel =
-    eligibleIds.size === 0 || eligibleIds.has(primaryCandidate)
-      ? primaryCandidate
-      : eligibleModels[0]?.id;
-
-  if (!primaryModel) {
-    throw new GeminiApiError(
-      keyType === 'free'
-        ? 'No free-tier-friendly models found. Switch Key Type to Paid or refresh models in Settings.'
-        : 'No models available. Refresh your model list in Settings.',
-      { isTransient: false }
-    );
-  }
+  const primaryModel = primaryCandidate;
 
   const { queue: candidateQueue } = selectHealthyModelQueue({
     primaryModel,
@@ -622,38 +717,107 @@ export async function callGemini(
     now: nowFn(),
   });
 
+  const overallCapMs = 90_000;
+  const callStartedAt = nowFn();
   let totalAttempts = 0;
   let totalWaitedMs = 0;
+  let retryExtendedCapMs = 0;
+  let sawOverload = false;
   const triedModels: string[] = [];
+  const modelTimings: ModelChainAttemptInfo[] = [];
+  const switchReasons: string[] = [];
+  let pendingSwitchReason = '';
   let lastError: GeminiApiError = new GeminiApiError('Gemini request failed.', {
     isTransient: false,
     model: primaryModel,
   });
 
   for (let modelIdx = 0; modelIdx < candidateQueue.length; modelIdx++) {
+    const remainingTotalMs = overallCapMs + retryExtendedCapMs - (nowFn() - callStartedAt);
+    if (remainingTotalMs <= 400 && modelIdx > 0) {
+      break;
+    }
+
     const currentModel = candidateQueue[modelIdx];
+    const hasNextCandidate = backupEnabled && modelIdx < candidateQueue.length - 1;
     const isFallbackModel = modelIdx > 0 || currentModel !== primaryModel;
     if (!triedModels.includes(currentModel)) {
       triedModels.push(currentModel);
     }
 
     if (modelIdx > 0 && backupEnabled && !options.suppressSwitchToast) {
-      const prevModel = candidateQueue[modelIdx - 1];
+      const reasonText = pendingSwitchReason || 'the previous model was unavailable';
       notify({
         type: 'warning',
-        title: `${prevModel} is busy, using ${currentModel}`,
-        message: 'Switching backup model automatically.',
+        title: `Switched to ${currentModel} because ${reasonText}`,
+        message: `Previous model: ${candidateQueue[modelIdx - 1]}`,
       });
     }
+
+    const remainingCandidates = candidateQueue.length - modelIdx;
+    const modelSliceBaseMs = computeModelSliceBudgetMs(
+      Math.max(800, remainingTotalMs),
+      remainingCandidates
+    );
+    const modelStartedAt = nowFn();
+    let modelRetryExtendMs = 0;
+    let modelFailureReason = '';
 
     let allowThinkingConfig =
       options.thinking !== undefined || options.thinkingBudget !== undefined;
     let overloadAttempt = 0;
     let retried429Once = false;
     let genericAttempts = 0;
-    const maxGenericAttempts = Math.min(3, Math.max(1, options.retryCount ?? storeState?.settings.retryCount ?? 2));
+    const maxGenericAttempts = Math.min(
+      3,
+      Math.max(1, options.retryCount ?? storeState?.settings.retryCount ?? 2)
+    );
+
+    const recordAttemptOutcome = (
+      status: ModelChainAttemptInfo['status'],
+      reason?: string
+    ) => {
+      const elapsedForModel = Math.max(1, nowFn() - modelStartedAt);
+      modelTimings.push({
+        model: currentModel,
+        elapsedMs: elapsedForModel,
+        status,
+        ...(reason ? { switchReason: reason } : {}),
+      });
+      if (status === 'switched' && reason) {
+        pendingSwitchReason = reason;
+        switchReasons.push(`${currentModel}: ${reason}`);
+      }
+    };
 
     while (true) {
+      const modelElapsedMs = nowFn() - modelStartedAt;
+      const effectiveModelSliceMs = modelSliceBaseMs + modelRetryExtendMs;
+      const remainingSliceMs = effectiveModelSliceMs - modelElapsedMs;
+      if (remainingSliceMs <= 400) {
+        markModelFailure(currentModel, { isTimeout: true }, nowFn());
+        modelFailureReason = 'timed out';
+        lastError = new GeminiApiError(
+          `Model ${currentModel} timed out after ${Math.round(modelElapsedMs / 1000)}s.`,
+          {
+            status: 504,
+            isTransient: true,
+            isCallTimeout: true,
+            timeoutPhase: 'per_call_cap',
+            sawOverload,
+            elapsedMs: nowFn() - callStartedAt,
+            model: currentModel,
+            attempts: totalAttempts,
+            waitedMs: totalWaitedMs,
+            modelChain: [...triedModels],
+            modelTimings: [...modelTimings],
+            switchReasons: [...switchReasons],
+          }
+        );
+        recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
+        break;
+      }
+
       totalAttempts += 1;
       let timedOut = false;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -687,7 +851,7 @@ export async function callGemini(
         timeoutId = setTimeout(() => {
           timedOut = true;
           timeoutController.abort();
-        }, 90_000);
+        }, remainingSliceMs);
         const combinedSignal = AbortSignal.any(
           [timeoutController.signal, options.signal].filter((s): s is AbortSignal => Boolean(s))
         );
@@ -728,43 +892,91 @@ export async function callGemini(
             continue;
           }
 
+          if (parsedErr.isOverloaded) {
+            sawOverload = true;
+          }
+
+          const isNotFound = res.status === 404;
+          const isAuth = res.status === 401 || res.status === 403;
+          const isBadRequest = res.status === 400;
+          const isSwitchable =
+            !isAuth &&
+            !isBadRequest &&
+            (isNotFound ||
+              isRetryableStatus(res.status) ||
+              parsedErr.isOverloaded ||
+              parsedErr.isRateLimit);
+
           lastError = new GeminiApiError(parsedErr.message, {
             status: res.status,
-            isTransient: isRetryableStatus(res.status) || parsedErr.isOverloaded || parsedErr.isRateLimit,
+            isTransient: isSwitchable,
             isOverloaded: parsedErr.isOverloaded,
             isRateLimit: parsedErr.isRateLimit,
             isDailyQuota: parsedErr.isDailyQuota,
             quotaMetric: parsedErr.quotaMetric,
             retryAfterSec: parsedErr.retryAfterSec,
+            sawOverload,
+            elapsedMs: nowFn() - callStartedAt,
             model: currentModel,
             attempts: totalAttempts,
             waitedMs: totalWaitedMs,
             modelChain: [...triedModels],
+            modelTimings: [...modelTimings],
+            switchReasons: [...switchReasons],
           });
 
-          if (res.status === 401 || res.status === 403) {
+          if (isAuth || isBadRequest) {
+            modelFailureReason = isAuth
+              ? `authentication failed (${res.status})`
+              : `invalid request (${res.status})`;
+            recordAttemptOutcome('failed', modelFailureReason);
+            lastError.modelTimings = [...modelTimings];
+            lastError.switchReasons = [...switchReasons];
             throw lastError;
+          }
+
+          if (isNotFound) {
+            markModelFailure(currentModel, { isNotFound: true }, nowFn());
+            modelFailureReason = 'was not found (404)';
+            recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
+            break;
           }
 
           if (parsedErr.isOverloaded) {
             markModelFailure(currentModel, { isOverloaded: true }, nowFn());
             overloadAttempt += 1;
-            if (overloadAttempt < MAX_OVERLOAD_ATTEMPTS_PER_MODEL) {
-              const delayMs = OVERLOAD_BACKOFF_MS[overloadAttempt - 1] ?? 6000;
-              await sleepFn(delayMs, options.signal);
-              totalWaitedMs += delayMs;
+            const rawDelayMs = OVERLOAD_BACKOFF_MS[overloadAttempt - 1] ?? 6000;
+            const canRetrySameModel =
+              overloadAttempt < MAX_OVERLOAD_ATTEMPTS_PER_MODEL &&
+              (!hasNextCandidate || overloadAttempt <= 2) &&
+              (Boolean(options._sleep) || rawDelayMs <= remainingSliceMs - 1000);
+            if (canRetrySameModel) {
+              await sleepFn(rawDelayMs, options.signal);
+              totalWaitedMs += rawDelayMs;
+              modelRetryExtendMs += rawDelayMs;
+              retryExtendedCapMs = Math.min(35_000, retryExtendedCapMs + rawDelayMs);
               continue;
             }
+            modelFailureReason = '503 overloaded';
+            recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
             break;
           }
 
           if (parsedErr.isRateLimit) {
             const waitSec = parsedErr.retryAfterSec ?? 20;
-            if (!parsedErr.isDailyQuota && !retried429Once && parsedErr.retryAfterSec !== undefined && waitSec <= 20) {
+            if (
+              !parsedErr.isDailyQuota &&
+              !retried429Once &&
+              parsedErr.retryAfterSec !== undefined &&
+              waitSec <= 10 &&
+              (Boolean(options._sleep) || waitSec * 1000 <= remainingSliceMs - 1000)
+            ) {
               retried429Once = true;
               const delayMs = waitSec * 1000;
               await sleepFn(delayMs, options.signal);
               totalWaitedMs += delayMs;
+              modelRetryExtendMs += delayMs;
+              retryExtendedCapMs = Math.min(35_000, retryExtendedCapMs + delayMs);
               continue;
             }
             markModelFailure(
@@ -772,16 +984,20 @@ export async function callGemini(
               { isRateLimit: true, isDailyQuota: parsedErr.isDailyQuota, retryAfterSec: waitSec },
               nowFn()
             );
+            modelFailureReason = parsedErr.isDailyQuota ? 'daily quota exhausted' : '429 rate limit';
+            recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
             break;
           }
 
           genericAttempts += 1;
-          if (isRetryableStatus(res.status) && genericAttempts < maxGenericAttempts) {
+          if (isRetryableStatus(res.status) && !hasNextCandidate && genericAttempts < maxGenericAttempts) {
             const delayMs = 600 * Math.pow(2, genericAttempts - 1);
             await sleepFn(delayMs, options.signal);
             totalWaitedMs += delayMs;
             continue;
           }
+          modelFailureReason = `HTTP ${res.status} error`;
+          recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
           break;
         }
 
@@ -816,36 +1032,43 @@ export async function callGemini(
           total: json.usageMetadata?.totalTokenCount ?? 0,
         };
 
-        if (!text && finishReason !== 'MAX_TOKENS') {
+        if (isBlockedOrEmptyFinish(finishReason, text)) {
+          const reasonLabel = BLOCKED_FINISH_REASONS.has(finishReason)
+            ? `blocked (${finishReason})`
+            : `empty response (${finishReason})`;
           lastError = new GeminiApiError(
-            `Model ${currentModel} returned an empty response (finishReason=${finishReason}).`,
+            `Model ${currentModel} returned ${reasonLabel}.`,
             {
               isTransient: true,
+              sawOverload,
+              elapsedMs: nowFn() - callStartedAt,
               model: currentModel,
               attempts: totalAttempts,
               waitedMs: totalWaitedMs,
               modelChain: [...triedModels],
+              modelTimings: [...modelTimings],
+              switchReasons: [...switchReasons],
             }
           );
-          genericAttempts += 1;
-          if (genericAttempts < maxGenericAttempts) {
+          if (!hasNextCandidate && genericAttempts + 1 < maxGenericAttempts && !BLOCKED_FINISH_REASONS.has(finishReason)) {
+            genericAttempts += 1;
             const delayMs = 600 * Math.pow(2, genericAttempts - 1);
             await sleepFn(delayMs, options.signal);
             totalWaitedMs += delayMs;
             continue;
           }
+          modelFailureReason = reasonLabel;
+          recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
           break;
         }
 
         markModelSuccess(currentModel);
+        recordAttemptOutcome('ok');
 
-        if (!options.suppressToast) {
+        if (!options.suppressToast && !isFallbackModel) {
           notify({
-            type: isFallbackModel ? 'warning' : 'success',
-            title: isFallbackModel ? `Switched to backup model` : `Model used: ${currentModel}`,
-            message: isFallbackModel
-              ? `Primary model was unavailable; completed with ${currentModel}.`
-              : undefined,
+            type: 'success',
+            title: `Model used: ${currentModel}`,
           });
         }
 
@@ -856,6 +1079,8 @@ export async function callGemini(
           attempts: totalAttempts,
           waitedMs: totalWaitedMs,
           modelChain: [...triedModels],
+          modelTimings: [...modelTimings],
+          switchReasons: [...switchReasons],
           finishReason,
           usage,
           raw: json,
@@ -865,50 +1090,81 @@ export async function callGemini(
           clearTimeout(timeoutId);
           timeoutId = undefined;
         }
+        if (options.signal?.aborted) {
+          throw err instanceof DOMException && err.name === 'AbortError'
+            ? err
+            : new DOMException('Aborted', 'AbortError');
+        }
         if (timedOut) {
-          throw new GeminiApiError(
-            'Request timed out after 90 seconds. Try a faster model like gemini-2.5-flash.',
+          markModelFailure(currentModel, { isTimeout: true }, nowFn());
+          modelFailureReason = 'timed out';
+          lastError = new GeminiApiError(
+            `Model ${currentModel} timed out after ${Math.round((nowFn() - modelStartedAt) / 1000)}s.`,
             {
               status: 504,
               isTransient: true,
               isCallTimeout: true,
+              timeoutPhase: 'per_call_cap',
+              sawOverload,
+              elapsedMs: nowFn() - callStartedAt,
               model: currentModel,
               attempts: totalAttempts,
               waitedMs: totalWaitedMs,
               modelChain: [...triedModels],
+              modelTimings: [...modelTimings],
+              switchReasons: [...switchReasons],
             }
           );
+          recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
+          break;
         }
         if (err instanceof DOMException && err.name === 'AbortError') {
           throw err;
         }
-        if (err instanceof GeminiApiError && (err.status === 401 || err.status === 403)) {
+        if (
+          err instanceof GeminiApiError &&
+          (err.status === 401 || err.status === 403 || err.status === 400)
+        ) {
           throw err;
         }
 
         const netErr = isGenuineNetworkError(err);
+        const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
         lastError =
           err instanceof GeminiApiError
             ? err
             : new GeminiApiError(
                 err instanceof Error ? err.message : 'Network error calling Gemini API.',
                 {
-                  isTransient: true,
+                  isTransient: !offline,
                   isNetworkError: netErr,
+                  sawOverload,
+                  elapsedMs: nowFn() - callStartedAt,
                   model: currentModel,
                   attempts: totalAttempts,
                   waitedMs: totalWaitedMs,
                   modelChain: [...triedModels],
+                  modelTimings: [...modelTimings],
+                  switchReasons: [...switchReasons],
                 }
               );
 
+        if (offline) {
+          recordAttemptOutcome('failed', 'device offline');
+          lastError.modelTimings = [...modelTimings];
+          lastError.switchReasons = [...switchReasons];
+          throw lastError;
+        }
+
         genericAttempts += 1;
-        if (genericAttempts < maxGenericAttempts) {
+        if (!hasNextCandidate && genericAttempts < maxGenericAttempts) {
           const delayMs = 600 * Math.pow(2, genericAttempts - 1);
           await sleepFn(delayMs, options.signal);
           totalWaitedMs += delayMs;
           continue;
         }
+        modelFailureReason = netErr ? 'network error' : 'request failed';
+        recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
         break;
       }
     }
@@ -920,7 +1176,12 @@ export async function callGemini(
 
   lastError.attempts = totalAttempts;
   lastError.waitedMs = totalWaitedMs;
+  lastError.elapsedMs = nowFn() - callStartedAt;
+  lastError.sawOverload = lastError.sawOverload || sawOverload;
   lastError.modelChain = [...triedModels];
+  lastError.modelTimings = [...modelTimings];
+  lastError.switchReasons = [...switchReasons];
+  lastError.message = formatModelFailureSummary(modelTimings, lastError.message);
   throw lastError;
 }
 
@@ -953,6 +1214,8 @@ export class GeminiApiError extends Error {
   timeoutPhase?: GeminiTimeoutPhase;
   sawOverload?: boolean;
   modelChain?: string[];
+  modelTimings?: ModelChainAttemptInfo[];
+  switchReasons?: string[];
 
   constructor(
     message: string,
@@ -975,6 +1238,8 @@ export class GeminiApiError extends Error {
       timeoutPhase?: GeminiTimeoutPhase;
       sawOverload?: boolean;
       modelChain?: string[];
+      modelTimings?: ModelChainAttemptInfo[];
+      switchReasons?: string[];
     }
   ) {
     super(message);
@@ -997,6 +1262,8 @@ export class GeminiApiError extends Error {
     this.timeoutPhase = opts?.timeoutPhase;
     this.sawOverload = opts?.sawOverload;
     this.modelChain = opts?.modelChain ? [...opts.modelChain] : undefined;
+    this.modelTimings = opts?.modelTimings ? [...opts.modelTimings] : undefined;
+    this.switchReasons = opts?.switchReasons ? [...opts.switchReasons] : undefined;
   }
 }
 
@@ -1015,11 +1282,10 @@ interface GeminiStreamChunkPayload {
 
 /**
  * Streaming BYOK Gemini call via :streamGenerateContent?alt=sse.
- * - Generous time-to-first-token (firstTokenTimeoutMs) before first SSE chunk arrives
- * - Post-first-token idle timeout (idleTimeoutMs) measuring silence ONLY after first chunk
- * - Realistic per-call cap (timeoutMs) plus retry backoff grace so waits don't starve active work
- * - Up to 4 overload retries ([1500, 3000, 6000]ms) per model, 1 Retry-After wait on 429,
- *   health-aware lite-first failover queue when backup models are enabled.
+ * - Per-model time slices across candidate models so a silent/stalled primary leaves ample time for backups
+ * - Separate TTFT timeout & post-first-token stream idle timeout
+ * - Immediate cooldown + failover on stall/timeout, 404, 5xx overload, 429, blocked/empty, or online network error
+ * - Fails fast without switching on 401/403 (bad key) or non-thinking 400 invalid-request
  */
 export async function callGeminiStream(
   prompt: string,
@@ -1060,7 +1326,6 @@ export async function callGeminiStream(
   const keyType = options.keyType ?? storeState?.settings.keyType ?? 'free';
   const allModels = options.availableModels ?? storeState?.models ?? [];
   const eligibleModels = filterModelsByKeyType(allModels, keyType);
-  const eligibleIds = new Set(eligibleModels.map((m) => m.id));
 
   const backupEnabled = options.backupEnabled ?? storeState?.settings.backupEnabled ?? true;
   const notify = options.onToast ?? storeState?.addToast ?? (() => {});
@@ -1076,19 +1341,7 @@ export async function callGeminiStream(
     );
   }
 
-  const primaryModel =
-    eligibleIds.size === 0 || eligibleIds.has(primaryCandidate)
-      ? primaryCandidate
-      : eligibleModels[0]?.id;
-
-  if (!primaryModel) {
-    throw new GeminiApiError(
-      keyType === 'free'
-        ? 'No free-tier-friendly models found. Switch Key Type to Paid or refresh models in Settings.'
-        : 'No models available. Refresh your model list in Settings.',
-      { isTransient: false }
-    );
-  }
+  const primaryModel = primaryCandidate;
 
   const { queue: candidateQueue } = selectHealthyModelQueue({
     primaryModel,
@@ -1120,41 +1373,85 @@ export async function callGeminiStream(
   let retryExtendedCapMs = 0;
   let sawOverload = false;
   const triedModels: string[] = [];
+  const modelTimings: ModelChainAttemptInfo[] = [];
+  const switchReasons: string[] = [];
+  let pendingSwitchReason = '';
   let lastError: GeminiApiError = new GeminiApiError('Gemini stream failed.', {
     isTransient: false,
     model: primaryModel,
   });
 
   for (let modelIdx = 0; modelIdx < candidateQueue.length; modelIdx++) {
+    const remainingTotalMs = overallCapMs + retryExtendedCapMs - (nowFn() - callStartedAt);
+    if (remainingTotalMs <= 400 && modelIdx > 0) {
+      break;
+    }
+
     const currentModel = candidateQueue[modelIdx];
+    const hasNextCandidate = backupEnabled && modelIdx < candidateQueue.length - 1;
     const isFallbackModel = modelIdx > 0 || currentModel !== primaryModel;
     if (!triedModels.includes(currentModel)) {
       triedModels.push(currentModel);
     }
 
     if (modelIdx > 0 && backupEnabled && !options.suppressSwitchToast) {
-      const prevModel = candidateQueue[modelIdx - 1];
+      const reasonText = pendingSwitchReason || 'the previous model was unavailable';
       notify({
         type: 'warning',
-        title: `${prevModel} is busy, using ${currentModel}`,
-        message: 'Switching backup model automatically.',
+        title: `Switched to ${currentModel} because ${reasonText}`,
+        message: `Previous model: ${candidateQueue[modelIdx - 1]}`,
       });
     }
+
+    const remainingCandidates = candidateQueue.length - modelIdx;
+    const modelSliceBaseMs = computeModelSliceBudgetMs(
+      Math.max(800, remainingTotalMs),
+      remainingCandidates
+    );
+    const modelStartedAt = nowFn();
+    let modelRetryExtendMs = 0;
+    let modelFailureReason = '';
 
     let overloadAttempt = 0;
     let retried429Once = false;
     let genericAttempts = 0;
 
+    const recordAttemptOutcome = (
+      status: ModelChainAttemptInfo['status'],
+      reason?: string
+    ) => {
+      const elapsedForModel = Math.max(1, nowFn() - modelStartedAt);
+      modelTimings.push({
+        model: currentModel,
+        elapsedMs: elapsedForModel,
+        status,
+        ...(reason ? { switchReason: reason } : {}),
+      });
+      if (status === 'switched' && reason) {
+        pendingSwitchReason = reason;
+        switchReasons.push(`${currentModel}: ${reason}`);
+      }
+    };
+
     while (true) {
       const elapsedTotal = nowFn() - callStartedAt;
+      const modelElapsed = nowFn() - modelStartedAt;
       const effectiveCapMs = overallCapMs + retryExtendedCapMs;
-      const remainingCapMs = effectiveCapMs - elapsedTotal;
-      if (remainingCapMs <= 400) {
-        const capErr = new GeminiApiError(
-          `Request exceeded per-call cap (${Math.round(effectiveCapMs / 1000)}s).`,
+      const remainingTotalCapMs = effectiveCapMs - elapsedTotal;
+      const effectiveModelSliceMs = modelSliceBaseMs + modelRetryExtendMs;
+      const remainingModelSliceMs = Math.min(
+        remainingTotalCapMs,
+        effectiveModelSliceMs - modelElapsed
+      );
+
+      if (remainingModelSliceMs <= 400) {
+        markModelFailure(currentModel, { isTimeout: true }, nowFn());
+        modelFailureReason = 'timed out';
+        lastError = new GeminiApiError(
+          `Model ${currentModel} exceeded per-model time slice (${Math.round(effectiveModelSliceMs / 1000)}s).`,
           {
             status: 504,
-            isTransient: false,
+            isTransient: hasNextCandidate,
             isCallTimeout: true,
             timeoutPhase: 'per_call_cap',
             sawOverload,
@@ -1163,10 +1460,21 @@ export async function callGeminiStream(
             attempts: totalAttempts,
             waitedMs: totalWaitedMs,
             modelChain: [...triedModels],
+            modelTimings: [...modelTimings],
+            switchReasons: [...switchReasons],
           }
         );
-        throw capErr;
+        recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
+        break;
       }
+
+      const candidateTtftMs =
+        remainingCandidates > 1
+          ? Math.min(
+              firstTokenTimeoutMs,
+              Math.max(500, Math.floor(remainingModelSliceMs * 0.72))
+            )
+          : Math.min(firstTokenTimeoutMs, remainingModelSliceMs);
 
       totalAttempts += 1;
       let ttftTimedOut = false;
@@ -1186,7 +1494,7 @@ export async function callGeminiStream(
             ttftTimedOut = true;
             attemptAbort.abort();
           }
-        }, Math.min(firstTokenTimeoutMs, remainingCapMs));
+        }, candidateTtftMs);
       };
 
       const resetIdleTimer = () => {
@@ -1195,7 +1503,13 @@ export async function callGeminiStream(
           ttftTimer = undefined;
         }
         if (idleTimer !== undefined) clearTimeout(idleTimer);
-        const capLeft = Math.max(500, effectiveCapMs - (nowFn() - callStartedAt));
+        const capLeft = Math.max(
+          500,
+          Math.min(
+            effectiveCapMs - (nowFn() - callStartedAt),
+            effectiveModelSliceMs - (nowFn() - modelStartedAt)
+          )
+        );
         idleTimer = setTimeout(() => {
           idleTimedOut = true;
           attemptAbort.abort();
@@ -1247,7 +1561,7 @@ export async function callGeminiStream(
         capTimer = setTimeout(() => {
           callTimedOut = true;
           attemptAbort.abort();
-        }, remainingCapMs);
+        }, remainingModelSliceMs);
         // Measure TTFT before first chunk arrives; post-first-token idleTimer starts ONLY after first data arrives
         startTtftTimer();
 
@@ -1294,10 +1608,20 @@ export async function callGeminiStream(
             sawOverload = true;
           }
 
+          const isAuth = res.status === 401 || res.status === 403;
+          const isBadRequest = res.status === 400;
+          const isNotFound = res.status === 404;
+          const isSwitchable =
+            !isAuth &&
+            !isBadRequest &&
+            (isNotFound ||
+              isRetryableStatus(res.status) ||
+              parsedErr.isOverloaded ||
+              parsedErr.isRateLimit);
+
           lastError = new GeminiApiError(parsedErr.message, {
             status: res.status,
-            isTransient:
-              isRetryableStatus(res.status) || parsedErr.isOverloaded || parsedErr.isRateLimit,
+            isTransient: isSwitchable,
             isOverloaded: parsedErr.isOverloaded,
             isRateLimit: parsedErr.isRateLimit,
             isDailyQuota: parsedErr.isDailyQuota,
@@ -1309,10 +1633,25 @@ export async function callGeminiStream(
             attempts: totalAttempts,
             waitedMs: totalWaitedMs,
             modelChain: [...triedModels],
+            modelTimings: [...modelTimings],
+            switchReasons: [...switchReasons],
           });
 
-          if (res.status === 401 || res.status === 403) {
+          if (isAuth || isBadRequest) {
+            modelFailureReason = isAuth
+              ? `authentication failed (${res.status})`
+              : `invalid request (${res.status})`;
+            recordAttemptOutcome('failed', modelFailureReason);
+            lastError.modelTimings = [...modelTimings];
+            lastError.switchReasons = [...switchReasons];
             throw lastError;
+          }
+
+          if (isNotFound) {
+            markModelFailure(currentModel, { isNotFound: true }, nowFn());
+            modelFailureReason = 'was not found (404)';
+            recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
+            break;
           }
 
           if (parsedErr.isOverloaded) {
@@ -1322,14 +1661,17 @@ export async function callGeminiStream(
               const rawDelayMs = OVERLOAD_BACKOFF_MS[overloadAttempt - 1] ?? 6000;
               const boundedDelay = options._sleep
                 ? rawDelayMs
-                : Math.min(Math.max(0, remainingCapMs - 500), rawDelayMs);
+                : Math.min(Math.max(0, remainingModelSliceMs - 500), rawDelayMs);
               if (boundedDelay > 100 || options._sleep) {
                 await sleepFn(boundedDelay, options.signal);
                 totalWaitedMs += boundedDelay;
+                modelRetryExtendMs += boundedDelay;
                 retryExtendedCapMs = Math.min(35_000, retryExtendedCapMs + boundedDelay);
+                continue;
               }
-              continue;
             }
+            modelFailureReason = '503 overloaded';
+            recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
             break;
           }
 
@@ -1339,40 +1681,46 @@ export async function callGeminiStream(
               !parsedErr.isDailyQuota &&
               !retried429Once &&
               parsedErr.retryAfterSec !== undefined &&
-              waitSec <= 20
+              waitSec <= 10
             ) {
               retried429Once = true;
               const rawDelayMs = waitSec * 1000;
               const boundedDelay = options._sleep
                 ? rawDelayMs
-                : Math.min(Math.max(0, remainingCapMs - 500), rawDelayMs);
+                : Math.min(Math.max(0, remainingModelSliceMs - 500), rawDelayMs);
               if (boundedDelay > 100 || options._sleep) {
                 await sleepFn(boundedDelay, options.signal);
                 totalWaitedMs += boundedDelay;
+                modelRetryExtendMs += boundedDelay;
                 retryExtendedCapMs = Math.min(35_000, retryExtendedCapMs + boundedDelay);
+                continue;
               }
-              continue;
             }
             markModelFailure(
               currentModel,
               { isRateLimit: true, isDailyQuota: parsedErr.isDailyQuota, retryAfterSec: waitSec },
               nowFn()
             );
+            modelFailureReason = parsedErr.isDailyQuota ? 'daily quota exhausted' : '429 rate limit';
+            recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
             break;
           }
 
           if (isRetryableStatus(res.status)) {
             genericAttempts += 1;
-            if (genericAttempts < 2) {
-              const boundedDelay = Math.min(Math.max(0, remainingCapMs - 500), 900);
+            if (!hasNextCandidate && genericAttempts < 2) {
+              const boundedDelay = Math.min(Math.max(0, remainingModelSliceMs - 500), 900);
               if (boundedDelay > 100) {
                 await sleepFn(boundedDelay, options.signal);
                 totalWaitedMs += boundedDelay;
+                modelRetryExtendMs += boundedDelay;
                 retryExtendedCapMs = Math.min(35_000, retryExtendedCapMs + boundedDelay);
+                continue;
               }
-              continue;
             }
           }
+          modelFailureReason = `HTTP ${res.status} error`;
+          recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
           break;
         }
 
@@ -1481,9 +1829,12 @@ export async function callGeminiStream(
         clearTimers();
         const finalText = accumulated.trim();
 
-        if (!finalText && finishReason !== 'MAX_TOKENS') {
+        if (isBlockedOrEmptyFinish(finishReason, finalText)) {
+          const reasonLabel = BLOCKED_FINISH_REASONS.has(finishReason)
+            ? `blocked (${finishReason})`
+            : `empty stream (${finishReason})`;
           lastError = new GeminiApiError(
-            `Model ${currentModel} returned an empty stream (finishReason=${finishReason}).`,
+            `Model ${currentModel} returned ${reasonLabel}.`,
             {
               isTransient: true,
               sawOverload,
@@ -1492,24 +1843,26 @@ export async function callGeminiStream(
               attempts: totalAttempts,
               waitedMs: totalWaitedMs,
               modelChain: [...triedModels],
+              modelTimings: [...modelTimings],
+              switchReasons: [...switchReasons],
             }
           );
-          genericAttempts += 1;
-          if (genericAttempts < 2) {
+          if (!hasNextCandidate && genericAttempts + 1 < 2 && !BLOCKED_FINISH_REASONS.has(finishReason)) {
+            genericAttempts += 1;
             continue;
           }
+          modelFailureReason = reasonLabel;
+          recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
           break;
         }
 
         markModelSuccess(currentModel);
+        recordAttemptOutcome('ok');
 
-        if (!options.suppressToast) {
+        if (!options.suppressToast && !isFallbackModel) {
           notify({
-            type: isFallbackModel ? 'warning' : 'success',
-            title: isFallbackModel ? `Switched to backup model` : `Model used: ${currentModel}`,
-            message: isFallbackModel
-              ? `Primary model was unavailable; completed with ${currentModel}.`
-              : undefined,
+            type: 'success',
+            title: `Model used: ${currentModel}`,
           });
         }
 
@@ -1520,6 +1873,8 @@ export async function callGeminiStream(
           attempts: totalAttempts,
           waitedMs: totalWaitedMs,
           modelChain: [...triedModels],
+          modelTimings: [...modelTimings],
+          switchReasons: [...switchReasons],
           finishReason,
           usage,
           raw: lastPayload,
@@ -1543,11 +1898,13 @@ export async function callGeminiStream(
         const elapsedMs = nowFn() - callStartedAt;
 
         if (callTimedOut) {
-          throw new GeminiApiError(
-            `Model ${currentModel} exceeded per-call cap (${Math.round(effectiveCapMs / 1000)}s).`,
+          markModelFailure(currentModel, { isTimeout: true }, nowFn());
+          modelFailureReason = 'timed out';
+          lastError = new GeminiApiError(
+            `Model ${currentModel} exceeded time slice (${Math.round(effectiveModelSliceMs / 1000)}s).`,
             {
               status: 504,
-              isTransient: false,
+              isTransient: hasNextCandidate,
               isCallTimeout: true,
               timeoutPhase: 'per_call_cap',
               sawOverload,
@@ -1557,13 +1914,19 @@ export async function callGeminiStream(
               attempts: totalAttempts,
               waitedMs: totalWaitedMs,
               modelChain: [...triedModels],
+              modelTimings: [...modelTimings],
+              switchReasons: [...switchReasons],
             }
           );
+          recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
+          break;
         }
 
         if (ttftTimedOut) {
+          markModelFailure(currentModel, { isTimeout: true }, nowFn());
+          modelFailureReason = `did not respond in ${Math.max(1, Math.round(candidateTtftMs / 1000))}s (timeout)`;
           lastError = new GeminiApiError(
-            `No first response from ${currentModel} within ${Math.round(firstTokenTimeoutMs / 1000)}s (time-to-first-token timeout).`,
+            `No first response from ${currentModel} within ${Math.round(candidateTtftMs / 1000)}s (time-to-first-token timeout).`,
             {
               status: 504,
               isTransient: true,
@@ -1576,16 +1939,17 @@ export async function callGeminiStream(
               attempts: totalAttempts,
               waitedMs: totalWaitedMs,
               modelChain: [...triedModels],
+              modelTimings: [...modelTimings],
+              switchReasons: [...switchReasons],
             }
           );
-          genericAttempts += 1;
-          if (genericAttempts < 2) {
-            continue;
-          }
+          recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
           break;
         }
 
         if (idleTimedOut) {
+          markModelFailure(currentModel, { isTimeout: true }, nowFn());
+          modelFailureReason = 'stalled mid-stream';
           lastError = new GeminiApiError(
             `Stream stalled — no data from ${currentModel} for ${Math.round(idleTimeoutMs / 1000)}s after first token.`,
             {
@@ -1600,12 +1964,11 @@ export async function callGeminiStream(
               attempts: totalAttempts,
               waitedMs: totalWaitedMs,
               modelChain: [...triedModels],
+              modelTimings: [...modelTimings],
+              switchReasons: [...switchReasons],
             }
           );
-          genericAttempts += 1;
-          if (genericAttempts < 2) {
-            continue;
-          }
+          recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
           break;
         }
 
@@ -1618,8 +1981,10 @@ export async function callGeminiStream(
           err.elapsedMs = elapsedMs;
           err.sawOverload = err.sawOverload || sawOverload;
           err.modelChain = [...triedModels];
+          err.modelTimings = [...modelTimings];
+          err.switchReasons = [...switchReasons];
           lastError = err;
-          if (err.status === 401 || err.status === 403 || !err.isTransient) {
+          if (err.status === 401 || err.status === 403 || err.status === 400 || !err.isTransient) {
             throw err;
           }
           break;
@@ -1630,10 +1995,11 @@ export async function callGeminiStream(
         }
 
         const netErr = isGenuineNetworkError(err);
+        const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
         lastError = new GeminiApiError(
           err instanceof Error ? err.message : 'Network error streaming Gemini API.',
           {
-            isTransient: true,
+            isTransient: !offline,
             isNetworkError: netErr,
             sawOverload,
             elapsedMs,
@@ -1642,12 +2008,24 @@ export async function callGeminiStream(
             attempts: totalAttempts,
             waitedMs: totalWaitedMs,
             modelChain: [...triedModels],
+            modelTimings: [...modelTimings],
+            switchReasons: [...switchReasons],
           }
         );
+
+        if (offline) {
+          recordAttemptOutcome('failed', 'device offline');
+          lastError.modelTimings = [...modelTimings];
+          lastError.switchReasons = [...switchReasons];
+          throw lastError;
+        }
+
         genericAttempts += 1;
-        if (genericAttempts < 2) {
+        if (!hasNextCandidate && genericAttempts < 2 && options.maxAttempts !== 1) {
           continue;
         }
+        modelFailureReason = netErr ? 'network error' : 'stream failed';
+        recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
         break;
       }
     }
@@ -1662,5 +2040,8 @@ export async function callGeminiStream(
   lastError.elapsedMs = nowFn() - callStartedAt;
   lastError.sawOverload = lastError.sawOverload || sawOverload;
   lastError.modelChain = [...triedModels];
+  lastError.modelTimings = [...modelTimings];
+  lastError.switchReasons = [...switchReasons];
+  lastError.message = formatModelFailureSummary(modelTimings, lastError.message);
   throw lastError;
 }

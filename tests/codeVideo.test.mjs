@@ -15,9 +15,15 @@ import { buildSandboxIframeHtml } from '../lib/codeVideo/sandboxHtml.ts';
 import { SANDBOX_RUNTIME_API_SOURCE } from '../lib/codeVideo/runtimeHelpers.ts';
 import { runCodeToVideoEngine, editGeneratedVideoCode } from '../services/engine/codeGenerator.ts';
 import { DeadlineExceededError, GlobalDeadline } from '../services/engine/reliableGemini.ts';
-import { callGeminiStream, GeminiApiError } from '../services/gemini.ts';
+import {
+  callGeminiStream,
+  GeminiApiError,
+  isModelHealthy,
+  reconcileFallbackOrder,
+  resetModelHealth,
+} from '../services/gemini.ts';
 import { describeGeneratorError, pickSuggestedLiteModel } from '../services/videoGenerator.ts';
-import { LlmTimeoutError } from '../lib/llm/provider.ts';
+import { LlmAuthError, LlmBadResponseError, LlmTimeoutError } from '../lib/llm/provider.ts';
 import { SceneDocumentSchema } from '../lib/sceneSchema.ts';
 import { parseSkillTextSync } from '../lib/skillChunker.ts';
 
@@ -858,5 +864,557 @@ test('describeGeneratorError surfaces specific stage, phase, overload, wait/elap
   assert.equal(deadlineInfo.isTimeout, true);
   assert.equal(deadlineInfo.timeoutPhase, 'global_deadline');
   assert.match(deadlineInfo.technicalDetails.join('\n'), /Overall stage time budget reached/);
+});
+
+const TEST_FAILOVER_MODELS = [
+  {
+    id: 'gemini-2.5-pro',
+    name: 'models/gemini-2.5-pro',
+    displayName: 'Gemini 2.5 Pro',
+    outputTokenLimit: 8192,
+    supportedGenerationMethods: ['generateContent'],
+  },
+  {
+    id: 'gemini-2.5-flash',
+    name: 'models/gemini-2.5-flash',
+    displayName: 'Gemini 2.5 Flash',
+    outputTokenLimit: 16384,
+    supportedGenerationMethods: ['generateContent'],
+  },
+  {
+    id: 'gemini-2.5-flash-lite',
+    name: 'models/gemini-2.5-flash-lite',
+    displayName: 'Gemini 2.5 Flash Lite',
+    outputTokenLimit: 8192,
+    supportedGenerationMethods: ['generateContent'],
+  },
+];
+
+function makeSseResponse(text, finishReason = 'STOP') {
+  const encoder = new TextEncoder();
+  const payload = `data: ${JSON.stringify({
+    candidates: [{ content: { parts: [{ text }] }, finishReason }],
+    usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 10, totalTokenCount: 25 },
+  })}\n\n`;
+  return new Response(
+    new ReadableStream({
+      start(ctrl) {
+        ctrl.enqueue(encoder.encode(payload));
+        ctrl.close();
+      },
+    }),
+    { status: 200 }
+  );
+}
+
+test('Failover 1: stalled primary fails over to backup, emits switch toast, and enters cooldown', async () => {
+  resetModelHealth();
+  const toasts = [];
+  const calledUrls = [];
+
+  const mockFetch = async (url, init) => {
+    const u = String(url);
+    calledUrls.push(u);
+    if (u.includes('gemini-2.5-pro')) {
+      return new Response(
+        new ReadableStream({
+          start(ctrl) {
+            init?.signal?.addEventListener(
+              'abort',
+              () => {
+                try {
+                  ctrl.error(new DOMException('Aborted', 'AbortError'));
+                } catch {}
+              },
+              { once: true }
+            );
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return makeSseResponse('{"ok":true}');
+  };
+
+  try {
+    const res = await callGeminiStream('hello', {
+      apiKey: 'AIzaTestFakeKey123456',
+      keyType: 'paid',
+      model: 'gemini-2.5-pro',
+      availableModels: TEST_FAILOVER_MODELS.slice(0, 2),
+      backupEnabled: true,
+      fallbackOrder: ['gemini-2.5-flash'],
+      firstTokenTimeoutMs: 500,
+      idleTimeoutMs: 500,
+      timeoutMs: 3500,
+      onToast: (t) => toasts.push(t),
+      _fetch: mockFetch,
+    });
+
+    assert.equal(res.modelUsed, 'gemini-2.5-flash');
+    assert.equal(res.usedFallback, true);
+    assert.deepEqual(res.modelChain, ['gemini-2.5-pro', 'gemini-2.5-flash']);
+    assert.equal(calledUrls.length, 2);
+    assert.ok(toasts.some((t) => /^Switched to gemini-2\.5-flash because /i.test(t.title)));
+    assert.equal(isModelHealthy('gemini-2.5-pro'), false);
+  } finally {
+    resetModelHealth();
+  }
+});
+
+test('Failover 2: primary returning 503 repeatedly switches cleanly to backup', async () => {
+  resetModelHealth();
+  const toasts = [];
+
+  const mockFetch = async (url) => {
+    if (String(url).includes('gemini-2.5-pro')) {
+      return new Response(
+        JSON.stringify({ error: { message: 'This model is currently experiencing high demand' } }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return makeSseResponse('{"recovered":"backup"}');
+  };
+
+  try {
+    const res = await callGeminiStream('hello', {
+      apiKey: 'AIzaTestFakeKey123456',
+      keyType: 'paid',
+      model: 'gemini-2.5-pro',
+      availableModels: TEST_FAILOVER_MODELS.slice(0, 2),
+      backupEnabled: true,
+      fallbackOrder: ['gemini-2.5-flash'],
+      maxAttempts: 2,
+      onToast: (t) => toasts.push(t),
+      _fetch: mockFetch,
+      _sleep: async () => {},
+    });
+
+    assert.equal(res.modelUsed, 'gemini-2.5-flash');
+    assert.equal(res.usedFallback, true);
+    assert.deepEqual(res.modelChain, ['gemini-2.5-pro', 'gemini-2.5-flash']);
+    assert.ok(toasts.some((t) => t.title.includes('Switched to gemini-2.5-flash')));
+  } finally {
+    resetModelHealth();
+  }
+});
+
+test('Failover 3: 401/400 do not switch models, while 404 switches with backup ON and fails with backup OFF', async () => {
+  resetModelHealth();
+  let calls = 0;
+
+  // 401 should fail immediately without trying backup
+  await assert.rejects(
+    () =>
+      callGeminiStream('auth', {
+        apiKey: 'AIzaBadKey123456',
+        keyType: 'paid',
+        model: 'gemini-2.5-pro',
+        availableModels: TEST_FAILOVER_MODELS.slice(0, 2),
+        backupEnabled: true,
+        fallbackOrder: ['gemini-2.5-flash'],
+        suppressSwitchToast: true,
+        _fetch: async () => {
+          calls += 1;
+          return new Response(JSON.stringify({ error: { message: 'API_KEY_INVALID' } }), {
+            status: 401,
+          });
+        },
+      }),
+    (err) => {
+      assert.ok(err instanceof GeminiApiError);
+      assert.equal(err.status, 401);
+      const ui = describeGeneratorError(new LlmAuthError(err.message, { status: 401 }));
+      assert.equal(ui.isAuthError, true);
+      assert.match(ui.message, /API key was rejected/i);
+      return true;
+    }
+  );
+  assert.equal(calls, 1, '401 must never try backup models');
+
+  // 400 invalid-request should not switch models
+  let badCalls = 0;
+  await assert.rejects(
+    () =>
+      callGeminiStream('bad', {
+        apiKey: 'AIzaTestFakeKey123456',
+        keyType: 'paid',
+        model: 'gemini-2.5-pro',
+        availableModels: TEST_FAILOVER_MODELS.slice(0, 2),
+        backupEnabled: true,
+        fallbackOrder: ['gemini-2.5-flash'],
+        suppressSwitchToast: true,
+        _fetch: async () => {
+          badCalls += 1;
+          return new Response(JSON.stringify({ error: { message: 'Invalid JSON payload field' } }), {
+            status: 400,
+          });
+        },
+      }),
+    (err) => err instanceof GeminiApiError && err.status === 400
+  );
+  assert.equal(badCalls, 1, '400 invalid-request must not switch models');
+
+  // 404 nonexistent primary switches when backup ON, and fails cleanly when backup OFF
+  const fetch404 = async (url) => {
+    if (String(url).includes('gemini-does-not-exist')) {
+      return new Response(JSON.stringify({ error: { message: 'models/gemini-does-not-exist is not found' } }), {
+        status: 404,
+      });
+    }
+    return makeSseResponse('{"ok":true}');
+  };
+
+  try {
+    const recovered404 = await callGeminiStream('missing-primary', {
+      apiKey: 'AIzaTestFakeKey123456',
+      keyType: 'paid',
+      model: 'gemini-does-not-exist',
+      availableModels: TEST_FAILOVER_MODELS,
+      backupEnabled: true,
+      fallbackOrder: ['gemini-2.5-flash'],
+      suppressSwitchToast: true,
+      _fetch: fetch404,
+    });
+    assert.equal(recovered404.usedFallback, true);
+    assert.equal(recovered404.modelChain[0], 'gemini-does-not-exist');
+    assert.equal(recovered404.modelUsed, 'gemini-2.5-flash-lite');
+
+    resetModelHealth();
+    await assert.rejects(
+      () =>
+        callGeminiStream('missing-primary-off', {
+          apiKey: 'AIzaTestFakeKey123456',
+          keyType: 'paid',
+          model: 'gemini-does-not-exist',
+          availableModels: TEST_FAILOVER_MODELS,
+          backupEnabled: false,
+          suppressSwitchToast: true,
+          _fetch: fetch404,
+        }),
+      (err) => err instanceof GeminiApiError && err.status === 404
+    );
+  } finally {
+    resetModelHealth();
+  }
+});
+
+test('Failover 4: invalid code twice on model A switches repair pass 2 to model B, and handles MAX_TOKENS truncation', async () => {
+  resetModelHealth();
+  const seenModels = [];
+  const repairToasts = [];
+
+  const transport = async (prompt, opts) => {
+    seenModels.push({ model: opts.model, isRepair: prompt.includes('Errors to fix:'), isCompact: prompt.includes('IMPORTANT COMPACTNESS CONSTRAINT') });
+    if (prompt.includes('Return JSON with keys:')) {
+      return {
+        text: JSON.stringify({
+          title: 'Repair Test',
+          language: 'en',
+          totalDuration: 15,
+          palette: ['#0d111a', '#161b2a', '#F5C451', '#60A5FA', '#f8fafc', '#94a3b8'],
+          fontFamily: 'Inter',
+          visualStyle: 'Clean motion',
+          scenes: [
+            {
+              id: 's1',
+              label: 'Opening',
+              start: 0,
+              end: 15,
+              visualConcept: 'Gradient title reveal',
+              primaryText: 'Repair Test',
+              secondaryText: 'Works cleanly',
+              motif: 'title-card',
+              transition: 'fade',
+            },
+          ],
+        }),
+        modelUsed: opts.model,
+        usedFallback: false,
+        attempts: 1,
+        finishReason: 'STOP',
+        usage: { prompt: 40, output: 80, thoughts: 0, total: 120 },
+        raw: null,
+      };
+    }
+
+    // Write call: return syntax-invalid code on model A
+    if (!prompt.includes('Errors to fix:')) {
+      return {
+        text: 'function renderFrame(ctx, state, api) { const x = ; }',
+        modelUsed: 'gemini-2.5-pro',
+        usedFallback: false,
+        attempts: 1,
+        finishReason: 'STOP',
+        usage: { prompt: 50, output: 20, thoughts: 0, total: 70 },
+        raw: null,
+      };
+    }
+
+    // Repair pass 1 (on model A) still broken; pass 2 (switched to model B) valid!
+    if (opts.model === 'gemini-2.5-pro') {
+      return {
+        text: 'function renderFrame(ctx, state, api) { const broken = ; }',
+        modelUsed: 'gemini-2.5-pro',
+        usedFallback: false,
+        attempts: 1,
+        finishReason: 'STOP',
+        usage: { prompt: 40, output: 20, thoughts: 0, total: 60 },
+        raw: null,
+      };
+    }
+
+    return {
+      text: VALID_MOTION_CODE,
+      modelUsed: opts.model,
+      usedFallback: true,
+      attempts: 1,
+      finishReason: 'STOP',
+      usage: { prompt: 60, output: 220, thoughts: 0, total: 280 },
+      raw: null,
+    };
+  };
+
+  try {
+    const out = await runCodeToVideoEngine(
+      {
+        title: 'Repair Test',
+        mode: 'idea',
+        inputMode: 'describe',
+        promptText: 'A crisp 15s explainer on failover engineering.',
+        scriptText: '',
+        aspect: '9:16',
+        duration: '15s',
+        resolution: '720p',
+        model: 'gemini-2.5-pro',
+        availableModels: TEST_FAILOVER_MODELS,
+        backupEnabled: true,
+        fallbackOrder: ['gemini-2.5-flash'],
+        onToast: (t) => repairToasts.push(t),
+        transport,
+      },
+      { qualityMode: 'fast', fps: 24, availableModels: TEST_FAILOVER_MODELS }
+    );
+
+    assert.equal(out.modelUsed, 'gemini-2.5-flash-lite');
+    const repairCalls = seenModels.filter((c) => c.isRepair);
+    assert.equal(repairCalls.length, 2);
+    assert.equal(repairCalls[0].model, 'gemini-2.5-pro');
+    assert.notEqual(repairCalls[1].model, 'gemini-2.5-pro');
+    assert.ok(repairToasts.some((t) => t.title.includes('produced invalid code')));
+
+    // Also test MAX_TOKENS truncation triggers compact rewrite on larger-output model
+    const truncPrompts = [];
+    const truncTransport = async (prompt, opts) => {
+      truncPrompts.push({ model: opts.model, compact: prompt.includes('IMPORTANT COMPACTNESS CONSTRAINT') });
+      if (prompt.includes('Return JSON with keys:')) {
+        return {
+          text: JSON.stringify({
+            title: 'Trunc Test',
+            language: 'en',
+            totalDuration: 15,
+            palette: ['#0d111a', '#161b2a', '#F5C451', '#60A5FA', '#f8fafc', '#94a3b8'],
+            fontFamily: 'Inter',
+            visualStyle: 'Minimal',
+            scenes: [
+              {
+                id: 's1',
+                label: 'Opening',
+                start: 0,
+                end: 15,
+                visualConcept: 'Sweep',
+                primaryText: 'Trunc',
+                secondaryText: 'Compact',
+                motif: 'bars',
+                transition: 'fade',
+              },
+            ],
+          }),
+          modelUsed: opts.model,
+          usedFallback: false,
+          attempts: 1,
+          finishReason: 'STOP',
+          usage: { prompt: 30, output: 60, thoughts: 0, total: 90 },
+          raw: null,
+        };
+      }
+      if (!prompt.includes('IMPORTANT COMPACTNESS CONSTRAINT')) {
+        return {
+          text: 'function renderFrame(ctx, state, api) { ctx.fillRect(0, 0, state.width',
+          modelUsed: 'gemini-2.5-pro',
+          usedFallback: false,
+          attempts: 1,
+          finishReason: 'MAX_TOKENS',
+          usage: { prompt: 40, output: 8192, thoughts: 0, total: 8232 },
+          raw: null,
+        };
+      }
+      return {
+        text: VALID_MOTION_CODE,
+        modelUsed: opts.model,
+        usedFallback: opts.model !== 'gemini-2.5-pro',
+        attempts: 1,
+        finishReason: 'STOP',
+        usage: { prompt: 40, output: 300, thoughts: 0, total: 340 },
+        raw: null,
+      };
+    };
+
+    const truncOut = await runCodeToVideoEngine(
+      {
+        title: 'Trunc Test',
+        mode: 'idea',
+        inputMode: 'describe',
+        promptText: 'Short video about clean code.',
+        scriptText: '',
+        aspect: '9:16',
+        duration: '15s',
+        resolution: '720p',
+        model: 'gemini-2.5-pro',
+        availableModels: TEST_FAILOVER_MODELS,
+        backupEnabled: true,
+        fallbackOrder: ['gemini-2.5-flash'],
+        suppressSwitchToast: true,
+        transport: truncTransport,
+      },
+      { qualityMode: 'fast', fps: 24, availableModels: TEST_FAILOVER_MODELS }
+    );
+    const compactCall = truncPrompts.find((c) => c.compact);
+    assert.ok(compactCall, 'must run compact rewrite when output hits MAX_TOKENS');
+    assert.equal(compactCall.model, 'gemini-2.5-flash', 'must prefer backup with larger outputTokenLimit');
+    assert.equal(truncOut.modelUsed, 'gemini-2.5-flash');
+  } finally {
+    resetModelHealth();
+  }
+});
+
+test('Failover 5: all models fail produces one clear error listing every tried model and reason', async () => {
+  resetModelHealth();
+
+  const mockFetch = async (url) => {
+    if (String(url).includes('gemini-2.5-pro')) {
+      return new Response(
+        JSON.stringify({ error: { message: 'This model is currently experiencing high demand' } }),
+        { status: 503 }
+      );
+    }
+    return new Response(JSON.stringify({ error: { message: 'models/gemini-2.5-flash is not found' } }), {
+      status: 404,
+    });
+  };
+
+  try {
+    await assert.rejects(
+      () =>
+        callGeminiStream('all-fail', {
+          apiKey: 'AIzaTestFakeKey123456',
+          keyType: 'paid',
+          model: 'gemini-2.5-pro',
+          availableModels: TEST_FAILOVER_MODELS.slice(0, 2),
+          backupEnabled: true,
+          fallbackOrder: ['gemini-2.5-flash'],
+          maxAttempts: 1,
+          suppressSwitchToast: true,
+          _fetch: mockFetch,
+          _sleep: async () => {},
+        }),
+      (err) => {
+        assert.ok(err instanceof GeminiApiError);
+        assert.deepEqual(err.modelChain, ['gemini-2.5-pro', 'gemini-2.5-flash']);
+        assert.match(err.message, /All 2 models failed/i);
+        assert.match(err.message, /gemini-2\.5-pro.*503 overloaded/i);
+        assert.match(err.message, /gemini-2\.5-flash.*404/i);
+
+        const info = describeGeneratorError(
+          new LlmBadResponseError(err.message, {
+            status: err.status,
+            model: err.model,
+            modelChain: err.modelChain,
+            modelTimings: err.modelTimings,
+            switchReasons: err.switchReasons,
+          })
+        );
+        assert.match(info.message, /gemini-2\.5-pro/i);
+        assert.match(info.message, /gemini-2\.5-flash/i);
+        return true;
+      }
+    );
+  } finally {
+    resetModelHealth();
+  }
+});
+
+test('Failover 6: total elapsed time stays within call cap even when primary stalls', async () => {
+  resetModelHealth();
+  const startedAt = Date.now();
+
+  const hangingFetch = async (_url, init) =>
+    new Response(
+      new ReadableStream({
+        start(ctrl) {
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              try {
+                ctrl.error(new DOMException('Aborted', 'AbortError'));
+              } catch {}
+            },
+            { once: true }
+          );
+        },
+      }),
+      { status: 200 }
+    );
+
+  try {
+    await assert.rejects(
+      () =>
+        callGeminiStream('all-stall', {
+          apiKey: 'AIzaTestFakeKey123456',
+          keyType: 'paid',
+          model: 'gemini-2.5-pro',
+          availableModels: TEST_FAILOVER_MODELS.slice(0, 2),
+          backupEnabled: true,
+          fallbackOrder: ['gemini-2.5-flash'],
+          firstTokenTimeoutMs: 700,
+          idleTimeoutMs: 700,
+          timeoutMs: 2200,
+          suppressSwitchToast: true,
+          _fetch: hangingFetch,
+        }),
+      (err) => err instanceof GeminiApiError && err.modelChain?.length === 2
+    );
+    const totalMs = Date.now() - startedAt;
+    assert.ok(totalMs <= 2700, `expected totalMs <= 2700ms within 2200ms cap, got ${totalMs}ms`);
+  } finally {
+    resetModelHealth();
+  }
+});
+
+test('Failover 7: reconcileFallbackOrder strips stale models and auto-rebuilds empty/stale lists', () => {
+  const realModels = [
+    { id: 'gemini-2.5-pro' },
+    { id: 'gemini-2.5-flash' },
+    { id: 'gemini-2.5-flash-lite' },
+  ];
+
+  assert.deepEqual(reconcileFallbackOrder([], realModels), [
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-2.5-pro',
+  ]);
+
+  assert.deepEqual(reconcileFallbackOrder(['deleted-old-model', 'ghost-model'], realModels), [
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-2.5-pro',
+  ]);
+
+  assert.deepEqual(
+    reconcileFallbackOrder(['deleted-model', 'gemini-2.5-pro'], realModels),
+    ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.5-flash-lite']
+  );
+
+  assert.deepEqual(reconcileFallbackOrder(['gemini-2.5-pro'], []), []);
 });
 

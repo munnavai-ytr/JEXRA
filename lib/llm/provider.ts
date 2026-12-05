@@ -1,3 +1,5 @@
+import type { ModelChainAttemptInfo } from '@/lib/types';
+
 export interface LlmContentPart {
   text?: string;
   inlineData?: {
@@ -34,6 +36,7 @@ export interface LlmRequest {
   parts?: LlmContentPart[];
   signal?: AbortSignal;
   suppressToast?: boolean;
+  suppressSwitchToast?: boolean;
   idleTimeoutMs?: number;
   firstTokenTimeoutMs?: number;
   timeoutMs?: number;
@@ -48,6 +51,8 @@ export interface LlmResult {
   attempts: number;
   waitedMs?: number;
   modelChain?: string[];
+  modelTimings?: ModelChainAttemptInfo[];
+  switchReasons?: string[];
   finishReason: string;
   usage: LlmUsage;
   raw: unknown;
@@ -75,6 +80,8 @@ export interface LlmErrorOptions {
   attempts?: number;
   waitedMs?: number;
   modelChain?: string[];
+  modelTimings?: ModelChainAttemptInfo[];
+  switchReasons?: string[];
   stage?: string;
   callLabel?: string;
   elapsedMs?: number;
@@ -96,6 +103,8 @@ export class LlmError extends Error {
   readonly attempts?: number;
   readonly waitedMs?: number;
   readonly modelChain?: string[];
+  readonly modelTimings?: ModelChainAttemptInfo[];
+  readonly switchReasons?: string[];
   stage?: string;
   callLabel?: string;
   elapsedMs?: number;
@@ -121,6 +130,8 @@ export class LlmError extends Error {
     this.attempts = opts.attempts;
     this.waitedMs = opts.waitedMs;
     this.modelChain = opts.modelChain ? [...opts.modelChain] : undefined;
+    this.modelTimings = opts.modelTimings ? [...opts.modelTimings] : undefined;
+    this.switchReasons = opts.switchReasons ? [...opts.switchReasons] : undefined;
     this.stage = opts.stage;
     this.callLabel = opts.callLabel;
     this.elapsedMs = opts.elapsedMs;

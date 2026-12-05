@@ -56,6 +56,8 @@ export function classifyLlmError(err: unknown, requestedModel?: string): LlmErro
     timeoutPhase: apiErr?.timeoutPhase,
     sawOverload: apiErr?.sawOverload,
     modelChain: apiErr?.modelChain,
+    modelTimings: apiErr?.modelTimings,
+    switchReasons: apiErr?.switchReasons,
     cause: err,
   };
 
@@ -102,11 +104,13 @@ export function classifyLlmError(err: unknown, requestedModel?: string): LlmErro
   if (
     (apiErr && (apiErr.isIdleTimeout || apiErr.isCallTimeout)) ||
     status === 504 ||
-    lower.includes('timeout') ||
-    lower.includes('timed out') ||
-    lower.includes('stalled') ||
-    lower.includes('per-call cap') ||
-    lower.includes('deadline')
+    (status !== 400 &&
+      status !== 404 &&
+      (lower.includes('timeout') ||
+        lower.includes('timed out') ||
+        lower.includes('stalled') ||
+        lower.includes('per-call cap') ||
+        lower.includes('deadline')))
   ) {
     const inferredPhase =
       apiErr?.timeoutPhase ??
@@ -204,6 +208,7 @@ export class GeminiProvider implements LlmProvider {
         parts: request.parts,
         signal: request.signal,
         suppressToast: request.suppressToast ?? true,
+        suppressSwitchToast: request.suppressSwitchToast,
         retryCount: request.maxAttempts
           ? (Math.min(3, Math.max(1, request.maxAttempts)) as 1 | 2 | 3)
           : 1,
@@ -215,6 +220,8 @@ export class GeminiProvider implements LlmProvider {
         attempts: res.attempts,
         waitedMs: res.waitedMs,
         modelChain: res.modelChain,
+        modelTimings: res.modelTimings,
+        switchReasons: res.switchReasons,
         finishReason: res.finishReason,
         usage: { ...res.usage },
         raw: res.raw,
@@ -242,6 +249,7 @@ export class GeminiProvider implements LlmProvider {
         parts: request.parts,
         signal: request.signal,
         suppressToast: request.suppressToast ?? true,
+        suppressSwitchToast: request.suppressSwitchToast,
         idleTimeoutMs: request.idleTimeoutMs,
         firstTokenTimeoutMs: request.firstTokenTimeoutMs,
         timeoutMs: request.timeoutMs,
@@ -255,6 +263,8 @@ export class GeminiProvider implements LlmProvider {
         attempts: res.attempts,
         waitedMs: res.waitedMs,
         modelChain: res.modelChain,
+        modelTimings: res.modelTimings,
+        switchReasons: res.switchReasons,
         finishReason: res.finishReason,
         usage: { ...res.usage },
         raw: res.raw,
@@ -303,6 +313,7 @@ export function createTransportLlmProvider(
           parts: request.parts,
           signal: request.signal,
           suppressToast: request.suppressToast ?? true,
+          suppressSwitchToast: request.suppressSwitchToast,
           idleTimeoutMs: request.idleTimeoutMs,
           firstTokenTimeoutMs: request.firstTokenTimeoutMs,
           timeoutMs: request.timeoutMs,
@@ -316,6 +327,8 @@ export function createTransportLlmProvider(
           attempts: res.attempts,
           waitedMs: res.waitedMs,
           modelChain: res.modelChain,
+          modelTimings: res.modelTimings,
+          switchReasons: res.switchReasons,
           finishReason: res.finishReason,
           usage: { ...res.usage },
           raw: res.raw,

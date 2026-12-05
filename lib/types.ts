@@ -155,6 +155,13 @@ export interface ExportErrorInfo {
   timestamp: string;
 }
 
+export interface ModelChainAttemptInfo {
+  model: string;
+  elapsedMs: number;
+  status: 'ok' | 'switched' | 'failed';
+  switchReason?: string;
+}
+
 export interface EngineCallLogItem {
   id: string;
   label: string;
@@ -165,6 +172,8 @@ export interface EngineCallLogItem {
   attempts?: number;
   waitedMs?: number;
   modelChain?: string[];
+  modelTimings?: ModelChainAttemptInfo[];
+  switchReasons?: string[];
   usedFallback?: boolean;
   promptTokens: number;
   outputTokens: number;
@@ -192,6 +201,7 @@ export interface EngineGenerationReport {
   waitedMs?: number;
   retryWaitExtensionMs?: number;
   modelChain?: string[];
+  switchReasons?: string[];
   usedFallback?: boolean;
   factsCoveredPct?: number;
   promptTokens: number;

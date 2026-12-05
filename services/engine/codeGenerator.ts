@@ -26,6 +26,11 @@ import {
 } from '@/lib/codeVideo/codeValidator';
 import { runHeadlessCodeSmokeTest } from '@/lib/codeVideo/headlessEvaluator';
 import {
+  filterModelsByKeyType,
+  normalizeModelId,
+  selectHealthyModelQueue,
+} from '@/services/gemini';
+import {
   DeadlineExceededError,
   executeStreamTextCall,
   extractJsonObjectText,
@@ -41,6 +46,160 @@ import {
   type SkillPolishMeta,
   type VideoPlan,
 } from './index';
+
+function detectTruncatedCodeOutput(
+  rawText: string,
+  finishReason?: string
+): { truncated: boolean; reason?: string } {
+  if (finishReason === 'MAX_TOKENS') {
+    return { truncated: true, reason: 'finishReason=MAX_TOKENS' };
+  }
+  const code = stripCodeMarkdownFences(rawText).trim();
+  if (!code) {
+    return { truncated: false };
+  }
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let escaped = false;
+
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    const next = code[i + 1];
+
+    if (inLineComment) {
+      if (ch === '\n' || ch === '\r') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inSingle || inDouble || inTemplate) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (inSingle && ch === "'") inSingle = false;
+      else if (inDouble && ch === '"') inDouble = false;
+      else if (inTemplate && ch === '`') inTemplate = false;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === '`') {
+      inTemplate = true;
+      continue;
+    }
+    if (ch === '{') braceDepth += 1;
+    else if (ch === '}') braceDepth -= 1;
+    else if (ch === '(') parenDepth += 1;
+    else if (ch === ')') parenDepth -= 1;
+  }
+
+  if (inSingle || inDouble || inTemplate || braceDepth > 0 || parenDepth > 0) {
+    return {
+      truncated: true,
+      reason: 'unbalanced brackets or unclosed string (mid-statement truncation)',
+    };
+  }
+  return { truncated: false };
+}
+
+async function pickAlternateHealthyModel(params: {
+  currentModel: string;
+  excludeModels?: string[];
+  availableModels?: GeminiModel[];
+  backupEnabled?: boolean;
+  fallbackOrder?: string[];
+  preferLargerOutputThanModel?: string;
+}): Promise<string | undefined> {
+  let storeBackupEnabled: boolean | undefined;
+  let storeFallbackOrder: string[] | undefined;
+  let storeModels: GeminiModel[] = [];
+  let storeKeyType: 'free' | 'paid' = 'free';
+
+  try {
+    const { useAppStore } = await import('@/store/useAppStore');
+    const st = useAppStore.getState();
+    storeBackupEnabled = st.settings.backupEnabled;
+    storeFallbackOrder = st.settings.fallbackOrder;
+    storeModels = st.models;
+    storeKeyType = st.settings.keyType;
+  } catch {
+    // Store optional in isolated Node tests
+  }
+
+  const backupEnabled = params.backupEnabled ?? storeBackupEnabled ?? true;
+  if (!backupEnabled) return undefined;
+
+  const allModels =
+    params.availableModels && params.availableModels.length > 0
+      ? params.availableModels
+      : storeModels;
+  if (allModels.length === 0) return undefined;
+
+  const eligible = filterModelsByKeyType(allModels, storeKeyType);
+  const pool = eligible.length > 0 ? eligible : allModels;
+  const fallbackOrder = params.fallbackOrder ?? storeFallbackOrder;
+
+  const { queue } = selectHealthyModelQueue({
+    primaryModel: normalizeModelId(params.currentModel),
+    eligibleModels: pool,
+    fallbackOrder,
+    backupEnabled: true,
+  });
+
+  const excluded = new Set(
+    [params.currentModel, ...(params.excludeModels ?? [])].map((id) => normalizeModelId(id))
+  );
+  const candidates = queue
+    .map((id) => normalizeModelId(id))
+    .filter((id) => id && !excluded.has(id));
+
+  if (candidates.length === 0) return undefined;
+
+  if (params.preferLargerOutputThanModel) {
+    const currentNorm = normalizeModelId(params.preferLargerOutputThanModel);
+    const currentLimit =
+      allModels.find((m) => normalizeModelId(m.id) === currentNorm)?.outputTokenLimit ?? 8192;
+    const larger = candidates.find((id) => {
+      const lim = allModels.find((m) => normalizeModelId(m.id) === id)?.outputTokenLimit ?? 0;
+      return lim > currentLimit;
+    });
+    if (larger) return larger;
+  }
+
+  return candidates[0];
+}
 
 interface PlannedCodeScene {
   id: string;
@@ -691,6 +850,7 @@ export async function runCodeToVideoEngine(
       temperature: 0.45,
       responseMimeType: 'application/json',
       signal: input.signal,
+      suppressSwitchToast: input.suppressSwitchToast,
       deadline,
       report,
       provider,
@@ -748,6 +908,7 @@ export async function runCodeToVideoEngine(
       temperature: 0.35,
       responseMimeType: 'text/plain',
       signal: input.signal,
+      suppressSwitchToast: input.suppressSwitchToast,
       deadline,
       report,
       provider,
@@ -773,6 +934,77 @@ export async function runCodeToVideoEngine(
     report.recordStageTime('codeWrite', performance.now() - tWrite0);
     modelUsed = writeCall.res.modelUsed || modelUsed;
 
+    let workingRawCode = writeCall.res.text;
+    const truncationInfo = detectTruncatedCodeOutput(workingRawCode, writeCall.res.finishReason);
+    if (truncationInfo.truncated && !deadline.isExpired(8000)) {
+      report.addWarning(
+        `Code output truncated (${truncationInfo.reason}) on ${modelUsed}; rewriting compactly.`
+      );
+      const compactAlt = await pickAlternateHealthyModel({
+        currentModel: modelUsed,
+        availableModels: input.availableModels ?? opts?.availableModels,
+        backupEnabled: input.backupEnabled,
+        fallbackOrder: input.fallbackOrder,
+        preferLargerOutputThanModel: modelUsed,
+      });
+      const availablePool = input.availableModels ?? opts?.availableModels ?? [];
+      const currentLimit =
+        availablePool.find((m) => normalizeModelId(m.id) === normalizeModelId(modelUsed))
+          ?.outputTokenLimit ?? 8192;
+      const altLimit = compactAlt
+        ? availablePool.find((m) => normalizeModelId(m.id) === normalizeModelId(compactAlt))
+            ?.outputTokenLimit ?? 0
+        : 0;
+      const compactTargetModel = compactAlt && altLimit > currentLimit ? compactAlt : modelUsed;
+      if (compactTargetModel !== modelUsed) {
+        report.usedBackupModelFallback = true;
+        report.switchReasons.push(`${modelUsed}: truncated output (${truncationInfo.reason})`);
+        if (!input.suppressSwitchToast) {
+          input.onToast?.({
+            type: 'warning',
+            title: `Switched to ${compactTargetModel} because ${modelUsed} truncated output`,
+            message: truncationInfo.reason,
+          });
+        }
+      }
+
+      const compactPrompt = `${codePrompts.prompt}\n\nIMPORTANT COMPACTNESS CONSTRAINT:\nThe previous attempt was truncated (${truncationInfo.reason}). Write a cleaner, compact complete program (~180–260 lines max) using small reusable helper functions so the entire \`renderFrame(ctx, state, api)\` file finishes well within the output token limit.`;
+      try {
+        const compactCall = await executeStreamTextCall({
+          label: 'code-video-write-compact',
+          stage: 'Writing video code',
+          prompt: compactPrompt,
+          systemInstruction: codePrompts.systemInstruction,
+          model: compactTargetModel,
+          maxOutputTokens: Math.max(8192, altLimit || 8192),
+          temperature: 0.25,
+          responseMimeType: 'text/plain',
+          signal: input.signal,
+          suppressSwitchToast: input.suppressSwitchToast,
+          deadline,
+          report,
+          provider,
+          transport: input.transport,
+          callTimeoutMs: writeTimeoutMs,
+          firstTokenTimeoutMs: 45_000,
+          idleTimeoutMs: 25_000,
+        });
+        report.recordCall(
+          compactCall.res,
+          'code-video-write-compact',
+          compactCall.startAbsMs,
+          false,
+          'Writing video code'
+        );
+        if (compactCall.res.text.trim()) {
+          workingRawCode = compactCall.res.text;
+          modelUsed = compactCall.res.modelUsed || compactTargetModel;
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      }
+    }
+
     // STAGE 3: Validate & Dry-Run Smoke Test + Auto Repair Loop
     input.onProgress?.({
       stage: 'scenes',
@@ -785,7 +1017,7 @@ export async function runCodeToVideoEngine(
     });
 
     let currentCheck = validateAndSmokeTest({
-      rawCode: writeCall.res.text,
+      rawCode: workingRawCode,
       plan: creativePlan,
       aspect: input.aspect,
       width,
@@ -793,6 +1025,7 @@ export async function runCodeToVideoEngine(
       fps,
     });
 
+    const failedRepairModels: string[] = [];
     for (let repairAttempt = 1; repairAttempt <= 2 && !currentCheck.ok; repairAttempt++) {
       if (deadline.isExpired(4000)) {
         const err = new DeadlineExceededError(
@@ -808,6 +1041,35 @@ export async function runCodeToVideoEngine(
         );
         throw err;
       }
+
+      let repairTargetModel = modelUsed || input.model || resolvedInitialModel;
+      if (repairAttempt === 2) {
+        const altRepairModel = await pickAlternateHealthyModel({
+          currentModel: repairTargetModel,
+          excludeModels: failedRepairModels,
+          availableModels: input.availableModels ?? opts?.availableModels,
+          backupEnabled: input.backupEnabled,
+          fallbackOrder: input.fallbackOrder,
+        });
+        if (altRepairModel && altRepairModel !== repairTargetModel) {
+          const prevModel = repairTargetModel;
+          const failReason = currentCheck.errors[0] || 'produced invalid video code';
+          repairTargetModel = altRepairModel;
+          report.usedBackupModelFallback = true;
+          report.addWarning(
+            `Repair pass 1 on ${prevModel} failed verification; switching pass 2 to ${altRepairModel}.`
+          );
+          report.switchReasons.push(`${prevModel}: invalid video code (${failReason})`);
+          if (!input.suppressSwitchToast) {
+            input.onToast?.({
+              type: 'warning',
+              title: `Switched to ${altRepairModel} because ${prevModel} produced invalid code`,
+              message: failReason,
+            });
+          }
+        }
+      }
+
       const repairPct = 85 + repairAttempt * 2;
       input.onProgress?.({
         stage: 'scenes',
@@ -815,12 +1077,12 @@ export async function runCodeToVideoEngine(
         message: `Fixing generated video code (pass ${repairAttempt}/2)...`,
         percent: repairPct,
         totalScenes: creativePlan.scenes.length,
-        modelUsed,
+        modelUsed: repairTargetModel,
         estimatedRemainingSec: estimateStageRemainingSec(repairPct),
       });
 
       const repairPrompts = buildRepairPrompt({
-        brokenCode: currentCheck.code || stripCodeMarkdownFences(writeCall.res.text),
+        brokenCode: currentCheck.code || stripCodeMarkdownFences(workingRawCode),
         errors: currentCheck.errors,
         plan: creativePlan,
         width,
@@ -832,11 +1094,12 @@ export async function runCodeToVideoEngine(
         stage: 'Repairing video code',
         prompt: repairPrompts.prompt,
         systemInstruction: repairPrompts.systemInstruction,
-        model: modelUsed || input.model,
+        model: repairTargetModel,
         maxOutputTokens: 8192,
         temperature: 0.2,
         responseMimeType: 'text/plain',
         signal: input.signal,
+        suppressSwitchToast: input.suppressSwitchToast,
         deadline,
         report,
         provider,
@@ -853,7 +1116,8 @@ export async function runCodeToVideoEngine(
         'Repairing video code'
       );
       report.qualityFixes += 1;
-      modelUsed = repairCall.res.modelUsed || modelUsed;
+      const usedThisRepair = repairCall.res.modelUsed || repairTargetModel;
+      modelUsed = usedThisRepair;
 
       currentCheck = validateAndSmokeTest({
         rawCode: repairCall.res.text,
@@ -863,12 +1127,22 @@ export async function runCodeToVideoEngine(
         height,
         fps,
       });
+
+      if (!currentCheck.ok) {
+        failedRepairModels.push(usedThisRepair);
+      }
     }
 
     if (!currentCheck.ok) {
       throw new LlmBadResponseError(
         `Generated video code failed verification: ${currentCheck.errors[0] || 'Invalid renderFrame code.'}`,
-        { model: modelUsed, stage: 'Verifying video code' }
+        {
+          model: modelUsed,
+          stage: 'Verifying video code',
+          attempts: report.calls,
+          modelChain: [...report.modelChain],
+          switchReasons: [...report.switchReasons],
+        }
       );
     }
 
@@ -903,6 +1177,7 @@ export async function runCodeToVideoEngine(
           temperature: 0.25,
           responseMimeType: 'text/plain',
           signal: input.signal,
+          suppressSwitchToast: input.suppressSwitchToast,
           deadline,
           report,
           provider,
@@ -1106,6 +1381,7 @@ ${params.videoCode.code}`;
     });
     const repairCall = await executeStreamTextCall({
       label: 'code-video-edit-repair',
+      stage: 'Repairing edited video code',
       prompt: repairPrompts.prompt,
       systemInstruction: repairPrompts.systemInstruction,
       model: call.res.modelUsed || params.model,
@@ -1118,6 +1394,13 @@ ${params.videoCode.code}`;
       provider,
       transport: params.transport,
     });
+    report.recordCall(
+      repairCall.res,
+      'code-video-edit-repair',
+      repairCall.startAbsMs,
+      false,
+      'Repairing edited video code'
+    );
     check = validateAndSmokeTest({
       rawCode: repairCall.res.text,
       plan: syntheticPlan,

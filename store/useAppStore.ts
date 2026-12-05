@@ -26,6 +26,7 @@ import {
   saveCachedValue,
 } from '@/lib/cryptoVault';
 import { validateSkillName } from '@/lib/skills';
+import { reconcileFallbackOrder } from '@/services/gemini';
 
 const SETTINGS_STORAGE_KEY = 'jexra_app_settings_v1';
 const RECENT_ACCOUNTS_KEY = 'jexra_recent_accounts_v1';
@@ -253,6 +254,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         loadedSettings = {
           ...DEFAULT_SETTINGS,
           ...parsed,
+          backupEnabled:
+            typeof parsed.backupEnabled === 'boolean' ? parsed.backupEnabled : true,
           quality: migratedQuality,
           reviewWithAi: migratedQuality === 'best',
         };
@@ -334,6 +337,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     const cachedModels = (await loadCachedValue<GeminiModel[]>(CACHED_MODELS_ID)) ?? [];
+    if (cachedModels.length > 0) {
+      const reconciled = reconcileFallbackOrder(loadedSettings.fallbackOrder, cachedModels);
+      if (JSON.stringify(reconciled) !== JSON.stringify(loadedSettings.fallbackOrder)) {
+        loadedSettings = { ...loadedSettings, fallbackOrder: reconciled };
+        persistSettings(loadedSettings);
+      }
+    }
 
     set((state) => ({
       settings: loadedSettings,
@@ -389,15 +399,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   setModels: async (models) => {
     set((state) => {
       const ids = models.map((m) => m.id);
-      const existingOrder = state.settings.fallbackOrder.filter((id) => ids.includes(id));
-      const newFallbacks = [
-        ...existingOrder,
-        ...ids.filter((id) => !existingOrder.includes(id)),
-      ];
+      const newFallbacks = reconcileFallbackOrder(state.settings.fallbackOrder, models);
       const nextSelected =
         state.settings.selectedModel && ids.includes(state.settings.selectedModel)
           ? state.settings.selectedModel
-          : ids[0] || '';
+          : newFallbacks[0] || ids[0] || '';
 
       const nextSettings: AppSettings = {
         ...state.settings,
