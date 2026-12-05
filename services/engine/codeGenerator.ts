@@ -165,11 +165,13 @@ async function pickAlternateHealthyModel(params: {
     params.availableModels && params.availableModels.length > 0
       ? params.availableModels
       : storeModels;
-  if (allModels.length === 0) return undefined;
+  const fallbackOrder = params.fallbackOrder ?? storeFallbackOrder ?? [];
+  if (fallbackOrder.length === 0) return undefined;
 
-  const eligible = filterModelsByKeyType(allModels, storeKeyType);
-  const pool = eligible.length > 0 ? eligible : allModels;
-  const fallbackOrder = params.fallbackOrder ?? storeFallbackOrder;
+  const pool =
+    storeModels.length > 0
+      ? filterModelsByKeyType(allModels, storeKeyType)
+      : allModels;
 
   const { queue } = selectHealthyModelQueue({
     primaryModel: normalizeModelId(params.currentModel),

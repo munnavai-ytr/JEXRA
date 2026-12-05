@@ -59,6 +59,7 @@ export interface GeneratorErrorActionInfo {
   model?: string;
   modelChain?: string[];
   sawOverload?: boolean;
+  noBackupModelsSelected?: boolean;
   technicalDetails?: string[];
 }
 
@@ -113,6 +114,7 @@ function buildTechnicalDetails(params: {
   elapsedMs?: number;
   timeoutPhase?: LlmTimeoutPhase;
   sawOverload?: boolean;
+  noBackupModelsSelected?: boolean;
   status?: number;
   rawMessage?: string;
 }): string[] {
@@ -138,6 +140,9 @@ function buildTechnicalDetails(params: {
   }
   if (params.switchReasons && params.switchReasons.length > 0 && (!params.modelTimings || params.modelTimings.length === 0)) {
     lines.push(`Switches: ${params.switchReasons.join('; ')}`);
+  }
+  if (params.noBackupModelsSelected) {
+    lines.push('Backup switching: Not triggered (no backup models selected in Settings)');
   }
   if (params.attempts !== undefined && params.attempts > 0) {
     lines.push(`Attempts: ${params.attempts}`);
@@ -229,10 +234,15 @@ export function describeGeneratorError(
         : undefined) ?? report?.timeoutPhase;
   const sawOverload =
     (err instanceof LlmError && Boolean(err.sawOverload)) || Boolean(report?.sawOverload);
+  const noBackupModelsSelected =
+    err instanceof LlmError && Boolean(err.noBackupModelsSelected);
   const modelTimings = err instanceof LlmError ? err.modelTimings : undefined;
   const switchReasons =
     (err instanceof LlmError ? err.switchReasons : undefined) ?? report?.switchReasons;
   const rawMessage = err instanceof Error ? err.message : String(err);
+  const noBackupMsg = noBackupModelsSelected
+    ? ' No backup models are selected in Settings — open Settings -> Models to select backup models or switch your primary model.'
+    : '';
   const allTriedSummary =
     modelTimings && modelTimings.length > 1
       ? ` Tried: ${modelTimings
@@ -294,7 +304,7 @@ export function describeGeneratorError(
     const modelsCount = Math.max(1, modelChain?.length ?? 1);
     return {
       errorClass: err.errorClass,
-      message: `Google's AI is busy right now. This is not your internet. We tried ${resolvedAttempts} time${resolvedAttempts === 1 ? '' : 's'} on ${modelsCount} model${modelsCount === 1 ? '' : 's'}.${allTriedSummary}`,
+      message: `Google's AI is busy right now. This is not your internet. We tried ${resolvedAttempts} time${resolvedAttempts === 1 ? '' : 's'} on ${modelsCount} model${modelsCount === 1 ? '' : 's'}.${allTriedSummary}${noBackupMsg}`,
       isAuthError: false,
       isRateLimit: false,
       isOverloaded: true,
@@ -309,6 +319,7 @@ export function describeGeneratorError(
       model: currentModel,
       modelChain,
       sawOverload: true,
+      noBackupModelsSelected,
       technicalDetails: buildTechnicalDetails({
         stage,
         callLabel,
@@ -320,6 +331,7 @@ export function describeGeneratorError(
         waitedMs,
         elapsedMs,
         sawOverload: true,
+        noBackupModelsSelected,
         status: err.status,
         rawMessage,
       }),
@@ -329,8 +341,8 @@ export function describeGeneratorError(
   if (err instanceof LlmRateLimitError) {
     const waitSec = err.retryAfterSec ?? 20;
     const msg = err.isDailyQuota
-      ? `Free daily limit reached for ${currentModel}. Switch to a lighter model or use Basic layout (no AI).`
-      : `Free limit reached for ${currentModel}. Wait ${waitSec} seconds or use a lighter model.`;
+      ? `Free daily limit reached for ${currentModel}. Switch to a lighter model or use Basic layout (no AI).${noBackupMsg}`
+      : `Free limit reached for ${currentModel}. Wait ${waitSec} seconds or use a lighter model.${noBackupMsg}`;
     return {
       errorClass: err.errorClass,
       message: msg,
@@ -347,6 +359,7 @@ export function describeGeneratorError(
       elapsedMs,
       model: currentModel,
       modelChain,
+      noBackupModelsSelected,
       technicalDetails: buildTechnicalDetails({
         stage,
         callLabel,
@@ -355,6 +368,7 @@ export function describeGeneratorError(
         attempts,
         waitedMs,
         elapsedMs,
+        noBackupModelsSelected,
         status: err.status,
         rawMessage,
       }),
@@ -404,7 +418,7 @@ export function describeGeneratorError(
         : 'The AI model took too long to respond. Tap Try again, choose a lighter model, or use Basic layout (no AI).';
     return {
       errorClass: err.errorClass,
-      message: `${baseMsg}${allTriedSummary}`,
+      message: `${baseMsg}${allTriedSummary}${noBackupMsg}`,
       isAuthError: false,
       isRateLimit: false,
       isOverloaded: false,
@@ -420,6 +434,7 @@ export function describeGeneratorError(
       model: currentModel,
       modelChain,
       sawOverload,
+      noBackupModelsSelected,
       technicalDetails: buildTechnicalDetails({
         stage,
         callLabel,
@@ -432,6 +447,7 @@ export function describeGeneratorError(
         elapsedMs,
         timeoutPhase: timeoutPhase ?? 'ttft',
         sawOverload,
+        noBackupModelsSelected,
         status: err.status,
         rawMessage,
       }),
@@ -443,10 +459,12 @@ export function describeGeneratorError(
       err.status === 400
         ? `Invalid AI request (400): ${rawMessage}`
         : err.status === 404
-          ? `Selected model "${currentModel}" was not found (404). Pick another model in Settings or enable Backup Model Fallback.${allTriedSummary}`
+          ? noBackupModelsSelected
+            ? `Selected model "${currentModel}" was not found (404). No backup models are selected in Settings — select backup models in Settings -> Models or switch your primary model.${allTriedSummary}`
+            : `Selected model "${currentModel}" was not found (404). Pick another model in Settings or select backup models in Settings -> Models.${allTriedSummary}`
           : allTriedSummary
             ? `Every tried model failed to return a usable response.${allTriedSummary}`
-            : 'The model returned an unusable or blocked response. Tap Try again or simplify your prompt.';
+            : `The model returned an unusable or blocked response. Tap Try again or simplify your prompt.${noBackupMsg}`;
     return {
       errorClass: err.errorClass,
       message: badMsg,
@@ -462,6 +480,7 @@ export function describeGeneratorError(
       elapsedMs,
       model: currentModel,
       modelChain,
+      noBackupModelsSelected,
       technicalDetails: buildTechnicalDetails({
         stage,
         callLabel,
@@ -472,6 +491,7 @@ export function describeGeneratorError(
         attempts,
         waitedMs,
         elapsedMs,
+        noBackupModelsSelected,
         status: err.status,
         rawMessage,
       }),
@@ -481,8 +501,7 @@ export function describeGeneratorError(
   if (err instanceof LlmNetworkError) {
     return {
       errorClass: err.errorClass,
-      message:
-        'Network error while reaching the AI service. Check your connection and tap Try again.',
+      message: `Network error while reaching the AI service. Check your connection and tap Try again.${noBackupMsg}`,
       isAuthError: false,
       isRateLimit: false,
       isOverloaded: false,
@@ -494,6 +513,7 @@ export function describeGeneratorError(
       elapsedMs,
       model: currentModel,
       modelChain,
+      noBackupModelsSelected,
       technicalDetails: buildTechnicalDetails({
         stage,
         callLabel,
@@ -502,6 +522,7 @@ export function describeGeneratorError(
         attempts,
         waitedMs,
         elapsedMs,
+        noBackupModelsSelected,
         status: err.status,
         rawMessage,
       }),

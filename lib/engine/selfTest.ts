@@ -2834,7 +2834,7 @@ async function runFix4OfflineSuites(): Promise<V2SelfTestSuiteResult[]> {
         failures.push(`Expected overload backoff [1500,3000,6000], got [${recordedWaits.join(',')}]`);
       }
 
-      // Check lite-first ordering among backups
+      // Check strict user-selected order among backups (no auto-adding or lite-first reordering)
       const healthyQ = selectHealthyModelQueue({
         primaryModel: 'gemini-2.5-flash',
         eligibleModels: models,
@@ -2842,8 +2842,19 @@ async function runFix4OfflineSuites(): Promise<V2SelfTestSuiteResult[]> {
         backupEnabled: true,
         now: nowMs,
       });
-      if (healthyQ.queue[1] !== 'gemini-2.5-flash-lite') {
-        failures.push(`Expected lite-first backup ordering, got queue=[${healthyQ.queue.join(',')}]`);
+      if (healthyQ.queue[1] !== 'gemini-2.5-pro' || healthyQ.queue[2] !== 'gemini-2.5-flash-lite') {
+        failures.push(`Expected exact user backup order [gemini-2.5-pro,gemini-2.5-flash-lite], got queue=[${healthyQ.queue.join(',')}]`);
+      }
+
+      const emptyQ = selectHealthyModelQueue({
+        primaryModel: 'gemini-2.5-flash',
+        eligibleModels: models,
+        fallbackOrder: [],
+        backupEnabled: true,
+        now: nowMs,
+      });
+      if (emptyQ.queue.length !== 1 || emptyQ.queue[0] !== 'gemini-2.5-flash' || emptyQ.selectedBackupsCount !== 0) {
+        failures.push(`Expected no auto-added backups when fallbackOrder is empty, got queue=[${emptyQ.queue.join(',')}]`);
       }
 
       // Trigger 2 consecutive overloads -> 10m cooldown -> skip primary -> recover after 10m
@@ -2860,8 +2871,8 @@ async function runFix4OfflineSuites(): Promise<V2SelfTestSuiteResult[]> {
         backupEnabled: true,
         now: nowMs + 5000,
       });
-      if (cooldownQ.queue[0] !== 'gemini-2.5-flash-lite') {
-        failures.push(`Expected cooldown queue to pick lite backup first, got [${cooldownQ.queue.join(',')}]`);
+      if (cooldownQ.queue[0] !== 'gemini-2.5-pro') {
+        failures.push(`Expected cooldown queue to pick first user backup (gemini-2.5-pro), got [${cooldownQ.queue.join(',')}]`);
       }
       if (!isModelHealthy('gemini-2.5-flash', nowMs + 10 * 60 * 1000 + 200)) {
         failures.push('Model did not recover cleanly after 10m cooldown expiry');
@@ -2871,11 +2882,11 @@ async function runFix4OfflineSuites(): Promise<V2SelfTestSuiteResult[]> {
     }
 
     results.push({
-      name: 'FIX 4: 4-Attempt Overload Retry, Cooldown & Lite-First Failover',
+      name: 'FIX 4: 4-Attempt Overload Retry, Cooldown & User-Order Failover',
       passed: failures.length === 0,
       detail:
         failures.length === 0
-          ? '503x3+200 recovered on 4th attempt ([1500,3000,6000]ms), lite-first backup, 10m cooldown + recovery'
+          ? '503x3+200 recovered on 4th attempt ([1500,3000,6000]ms), strict user backup order, 10m cooldown + recovery'
           : failures.join(' | '),
       timeMs: Math.round(performance.now() - t0),
     });

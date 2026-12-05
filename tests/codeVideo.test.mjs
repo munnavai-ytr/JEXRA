@@ -21,7 +21,9 @@ import {
   isModelHealthy,
   reconcileFallbackOrder,
   resetModelHealth,
+  selectHealthyModelQueue,
 } from '../services/gemini.ts';
+import { classifyLlmError } from '../lib/llm/geminiProvider.ts';
 import { describeGeneratorError, pickSuggestedLiteModel } from '../services/videoGenerator.ts';
 import { LlmAuthError, LlmBadResponseError, LlmTimeoutError } from '../lib/llm/provider.ts';
 import { SceneDocumentSchema } from '../lib/sceneSchema.ts';
@@ -1078,7 +1080,7 @@ test('Failover 3: 401/400 do not switch models, while 404 switches with backup O
     });
     assert.equal(recovered404.usedFallback, true);
     assert.equal(recovered404.modelChain[0], 'gemini-does-not-exist');
-    assert.equal(recovered404.modelUsed, 'gemini-2.5-flash-lite');
+    assert.equal(recovered404.modelUsed, 'gemini-2.5-flash');
 
     resetModelHealth();
     await assert.rejects(
@@ -1196,7 +1198,7 @@ test('Failover 4: invalid code twice on model A switches repair pass 2 to model 
       { qualityMode: 'fast', fps: 24, availableModels: TEST_FAILOVER_MODELS }
     );
 
-    assert.equal(out.modelUsed, 'gemini-2.5-flash-lite');
+    assert.equal(out.modelUsed, 'gemini-2.5-flash');
     const repairCalls = seenModels.filter((c) => c.isRepair);
     assert.equal(repairCalls.length, 2);
     assert.equal(repairCalls[0].model, 'gemini-2.5-pro');
@@ -1391,30 +1393,243 @@ test('Failover 6: total elapsed time stays within call cap even when primary sta
   }
 });
 
-test('Failover 7: reconcileFallbackOrder strips stale models and auto-rebuilds empty/stale lists', () => {
+test('Failover 7: reconcileFallbackOrder strips stale models without auto-adding unselected models', () => {
   const realModels = [
     { id: 'gemini-2.5-pro' },
     { id: 'gemini-2.5-flash' },
     { id: 'gemini-2.5-flash-lite' },
   ];
 
-  assert.deepEqual(reconcileFallbackOrder([], realModels), [
-    'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
-    'gemini-2.5-pro',
-  ]);
-
-  assert.deepEqual(reconcileFallbackOrder(['deleted-old-model', 'ghost-model'], realModels), [
-    'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
-    'gemini-2.5-pro',
-  ]);
+  assert.deepEqual(reconcileFallbackOrder([], realModels), []);
+  assert.deepEqual(reconcileFallbackOrder(['deleted-old-model', 'ghost-model'], realModels), []);
 
   assert.deepEqual(
-    reconcileFallbackOrder(['deleted-model', 'gemini-2.5-pro'], realModels),
-    ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.5-flash-lite']
+    reconcileFallbackOrder(['deleted-model', 'gemini-2.5-flash-lite', 'gemini-2.5-pro'], realModels),
+    ['gemini-2.5-flash-lite', 'gemini-2.5-pro']
   );
 
   assert.deepEqual(reconcileFallbackOrder(['gemini-2.5-pro'], []), []);
 });
+
+test('Failover 8: backup switching uses ONLY user-selected models in exact user order and never auto-adds others', async () => {
+  resetModelHealth();
+  const calls = [];
+
+  const q = selectHealthyModelQueue({
+    primaryModel: 'gemini-2.5-flash',
+    eligibleModels: TEST_FAILOVER_MODELS,
+    fallbackOrder: ['gemini-2.5-pro', 'gemini-2.5-flash-lite'],
+    backupEnabled: true,
+  });
+  assert.deepEqual(q.queue, ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.5-flash-lite']);
+  assert.equal(q.selectedBackupsCount, 2);
+
+  // Only gemini-2.5-pro selected as backup; gemini-2.5-flash-lite exists in availableModels but MUST NOT be added
+  const mockFetch = async (url) => {
+    const u = String(url);
+    calls.push(u);
+    if (u.includes('gemini-2.5-flash-lite')) {
+      return makeSseResponse('{"should":"never-be-called"}');
+    }
+    return new Response(
+      JSON.stringify({ error: { message: 'This model is currently experiencing high demand' } }),
+      { status: 503 }
+    );
+  };
+
+  try {
+    await assert.rejects(
+      () =>
+        callGeminiStream('strict-order-test', {
+          apiKey: 'AIzaTestFakeKey123456',
+          keyType: 'paid',
+          model: 'gemini-2.5-flash',
+          availableModels: TEST_FAILOVER_MODELS,
+          backupEnabled: true,
+          fallbackOrder: ['gemini-2.5-pro'],
+          maxAttempts: 1,
+          suppressSwitchToast: true,
+          _fetch: mockFetch,
+          _sleep: async () => {},
+        }),
+      (err) => {
+        assert.ok(err instanceof GeminiApiError);
+        assert.deepEqual(err.modelChain, ['gemini-2.5-flash', 'gemini-2.5-pro']);
+        assert.equal(Boolean(err.noBackupModelsSelected), false);
+        return true;
+      }
+    );
+    assert.ok(
+      calls.every((u) => !u.includes('gemini-2.5-flash-lite')),
+      'unselected model gemini-2.5-flash-lite must never be called automatically'
+    );
+
+    // Also verify exact user order when both backups are listed (pro before flash-lite)
+    resetModelHealth();
+    const orderCalls = [];
+    const orderFetch = async (url) => {
+      const u = String(url);
+      orderCalls.push(u);
+      if (u.includes('gemini-2.5-flash-lite')) {
+        return makeSseResponse('{"winner":"lite"}');
+      }
+      if (u.includes('gemini-2.5-pro')) {
+        return makeSseResponse('{"winner":"pro"}');
+      }
+      return new Response(JSON.stringify({ error: { message: 'overload' } }), { status: 503 });
+    };
+
+    const res = await callGeminiStream('exact-user-order', {
+      apiKey: 'AIzaTestFakeKey123456',
+      keyType: 'paid',
+      model: 'gemini-2.5-flash',
+      availableModels: TEST_FAILOVER_MODELS,
+      backupEnabled: true,
+      fallbackOrder: ['gemini-2.5-pro', 'gemini-2.5-flash-lite'],
+      maxAttempts: 1,
+      suppressSwitchToast: true,
+      _fetch: orderFetch,
+      _sleep: async () => {},
+    });
+    assert.equal(res.modelUsed, 'gemini-2.5-pro');
+    assert.deepEqual(res.modelChain, ['gemini-2.5-flash', 'gemini-2.5-pro']);
+    assert.ok(orderCalls.every((u) => !u.includes('gemini-2.5-flash-lite')));
+  } finally {
+    resetModelHealth();
+  }
+});
+
+test('Failover 9: when backupEnabled is true and no backup models are selected, does not switch and shows clear error', async () => {
+  resetModelHealth();
+  const attemptedUrls = [];
+
+  const mockFetch = async (url) => {
+    attemptedUrls.push(String(url));
+    return new Response(
+      JSON.stringify({ error: { message: 'This model is currently experiencing high demand' } }),
+      { status: 503 }
+    );
+  };
+
+  try {
+    await assert.rejects(
+      () =>
+        callGeminiStream('no-backups-selected', {
+          apiKey: 'AIzaTestFakeKey123456',
+          keyType: 'paid',
+          model: 'gemini-2.5-pro',
+          availableModels: TEST_FAILOVER_MODELS,
+          backupEnabled: true,
+          fallbackOrder: [],
+          maxAttempts: 1,
+          suppressSwitchToast: true,
+          _fetch: mockFetch,
+          _sleep: async () => {},
+        }),
+      (err) => {
+        assert.ok(err instanceof GeminiApiError);
+        assert.deepEqual(err.modelChain, ['gemini-2.5-pro']);
+        assert.equal(err.noBackupModelsSelected, true);
+        assert.match(err.message, /no backup models are selected in settings/i);
+
+        const classified = classifyLlmError(err, 'gemini-2.5-pro');
+        assert.equal(classified.noBackupModelsSelected, true);
+
+        const ui = describeGeneratorError(classified, {
+          currentModel: 'gemini-2.5-pro',
+          availableModels: TEST_FAILOVER_MODELS,
+        });
+        assert.equal(ui.noBackupModelsSelected, true);
+        assert.match(ui.message, /no backup models are selected in settings/i);
+        assert.ok(ui.technicalDetails?.some((line) => /no backup models selected/i.test(line)));
+        return true;
+      }
+    );
+
+    assert.equal(attemptedUrls.length, 1);
+    assert.ok(attemptedUrls[0].includes('gemini-2.5-pro'));
+  } finally {
+    resetModelHealth();
+  }
+});
+
+test('Failover 10: repair pass 2 does not switch when fallbackOrder is empty', async () => {
+  resetModelHealth();
+  const seenModels = [];
+
+  const transport = async (prompt, opts) => {
+    seenModels.push(opts.model);
+    if (prompt.includes('Return JSON with keys:')) {
+      return {
+        text: JSON.stringify({
+          title: 'No Backup Repair Test',
+          language: 'en',
+          totalDuration: 15,
+          palette: ['#0d111a', '#161b2a', '#F5C451', '#60A5FA', '#f8fafc', '#94a3b8'],
+          fontFamily: 'Inter',
+          visualStyle: 'Clean motion',
+          scenes: [
+            {
+              id: 's1',
+              label: 'Opening',
+              start: 0,
+              end: 15,
+              visualConcept: 'Title reveal',
+              primaryText: 'No Backup',
+              secondaryText: 'Stays on primary',
+              motif: 'title-card',
+              transition: 'fade',
+            },
+          ],
+        }),
+        modelUsed: opts.model,
+        usedFallback: false,
+        attempts: 1,
+        finishReason: 'STOP',
+        usage: { prompt: 40, output: 80, thoughts: 0, total: 120 },
+        raw: null,
+      };
+    }
+    return {
+      text: 'function renderFrame(ctx, state, api) { const broken = ; }',
+      modelUsed: opts.model,
+      usedFallback: false,
+      attempts: 1,
+      finishReason: 'STOP',
+      usage: { prompt: 40, output: 20, thoughts: 0, total: 60 },
+      raw: null,
+    };
+  };
+
+  try {
+    await assert.rejects(() =>
+      runCodeToVideoEngine(
+        {
+          title: 'No Backup Repair Test',
+          mode: 'idea',
+          inputMode: 'describe',
+          promptText: 'Test that repair does not switch when no backup models are selected.',
+          scriptText: '',
+          aspect: '9:16',
+          duration: '15s',
+          resolution: '720p',
+          model: 'gemini-2.5-pro',
+          availableModels: TEST_FAILOVER_MODELS,
+          backupEnabled: true,
+          fallbackOrder: [],
+          suppressSwitchToast: true,
+          transport,
+        },
+        { qualityMode: 'fast', fps: 24, availableModels: TEST_FAILOVER_MODELS }
+      )
+    );
+    assert.ok(
+      seenModels.every((m) => m === 'gemini-2.5-pro'),
+      `expected all calls to stay on gemini-2.5-pro, got [${seenModels.join(',')}]`
+    );
+  } finally {
+    resetModelHealth();
+  }
+});
+
 

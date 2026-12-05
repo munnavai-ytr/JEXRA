@@ -403,7 +403,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const nextSelected =
         state.settings.selectedModel && ids.includes(state.settings.selectedModel)
           ? state.settings.selectedModel
-          : newFallbacks[0] || ids[0] || '';
+          : ids[0] || '';
 
       const nextSettings: AppSettings = {
         ...state.settings,

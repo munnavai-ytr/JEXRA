@@ -85,3 +85,17 @@
     scroll-behavior: auto !important;
   }
 }
+
+@keyframes jx-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.jx-shimmer {
+  animation: jx-shimmer 1.6s ease-in-out infinite;
+  will-change: transform;
+}

@@ -55,6 +55,7 @@ export function classifyLlmError(err: unknown, requestedModel?: string): LlmErro
     elapsedMs: apiErr?.elapsedMs,
     timeoutPhase: apiErr?.timeoutPhase,
     sawOverload: apiErr?.sawOverload,
+    noBackupModelsSelected: apiErr?.noBackupModelsSelected,
     modelChain: apiErr?.modelChain,
     modelTimings: apiErr?.modelTimings,
     switchReasons: apiErr?.switchReasons,

@@ -328,8 +328,8 @@ export function isLiteModelId(modelId: string): boolean {
 }
 
 /**
- * Ensures the saved fallback order only contains models that really exist on the user's key.
- * If savedOrder is empty or completely stale, rebuilds it automatically (lite/flash prioritized).
+ * Keeps only user-selected backup models that still exist in the fetched model list,
+ * preserving the user's exact order without ever auto-adding unselected models.
  */
 export function reconcileFallbackOrder(
   savedOrder: string[] | undefined,
@@ -352,20 +352,6 @@ export function reconcileFallbackOrder(
       kept.push(norm);
     }
   }
-
-  // If saved order was empty or completely stale, rebuild cleanly with flash/lite models first
-  if (kept.length === 0) {
-    const lite = validIds.filter((id) => isLiteModelId(id));
-    const flash = validIds.filter((id) => !isLiteModelId(id) && /flash/i.test(id));
-    const others = validIds.filter((id) => !isLiteModelId(id) && !/flash/i.test(id));
-    return [...flash, ...lite, ...others];
-  }
-
-  for (const id of validIds) {
-    if (!kept.includes(id)) {
-      kept.push(id);
-    }
-  }
   return kept;
 }
 
@@ -375,15 +361,16 @@ export function selectHealthyModelQueue(params: {
   fallbackOrder?: string[];
   backupEnabled: boolean;
   now?: number;
-}): { queue: string[]; skippedUnhealthy: string[] } {
+}): { queue: string[]; skippedUnhealthy: string[]; selectedBackupsCount: number } {
   const now = params.now ?? Date.now();
   const primary = normalizeModelId(params.primaryModel);
-  const eligibleIds = new Set(params.eligibleModels.map((m) => m.id));
+  const eligibleIds = new Set(params.eligibleModels.map((m) => normalizeModelId(m.id)));
 
   if (!params.backupEnabled) {
-    return { queue: [primary], skippedUnhealthy: [] };
+    return { queue: [primary], skippedUnhealthy: [], selectedBackupsCount: 0 };
   }
 
+  // Strictly use ONLY the backup models the user selected, in the exact user order.
   const orderedBackups: string[] = [];
   for (const fb of params.fallbackOrder ?? []) {
     const normalized = normalizeModelId(fb);
@@ -392,18 +379,8 @@ export function selectHealthyModelQueue(params: {
       orderedBackups.push(normalized);
     }
   }
-  for (const m of params.eligibleModels) {
-    if (m.id !== primary && !orderedBackups.includes(m.id)) {
-      orderedBackups.push(m.id);
-    }
-  }
 
-  // Prioritize healthy lite/small models first among backups while preserving relative order
-  const liteBackups = orderedBackups.filter((id) => isLiteModelId(id));
-  const heavyBackups = orderedBackups.filter((id) => !isLiteModelId(id));
-  const prioritizedBackups = [...liteBackups, ...heavyBackups];
-
-  const allCandidates = [primary, ...prioritizedBackups];
+  const allCandidates = [primary, ...orderedBackups];
   const healthyCandidates: string[] = [];
   const skippedUnhealthy: string[] = [];
 
@@ -416,16 +393,25 @@ export function selectHealthyModelQueue(params: {
   }
 
   if (healthyCandidates.length > 0) {
-    return { queue: healthyCandidates, skippedUnhealthy };
+    return {
+      queue: healthyCandidates,
+      skippedUnhealthy,
+      selectedBackupsCount: orderedBackups.length,
+    };
   }
 
-  // Every model is currently marked unhealthy: pick soonest-recovering starting with primary fallback
+  // Every candidate in the user's primary + selected backups is currently marked unhealthy:
+  // pick soonest-recovering strictly from the user's configured list.
   const sortedByRecovery = [...allCandidates].sort((a, b) => {
     const ua = getModelHealthState(a, now).entry?.unhealthyUntilMs ?? 0;
     const ub = getModelHealthState(b, now).entry?.unhealthyUntilMs ?? 0;
     return ua - ub;
   });
-  return { queue: [sortedByRecovery[0] || primary], skippedUnhealthy };
+  return {
+    queue: [sortedByRecovery[0] || primary],
+    skippedUnhealthy,
+    selectedBackupsCount: orderedBackups.length,
+  };
 }
 
 export interface ParsedGoogleErrorInfo {
@@ -649,8 +635,8 @@ function formatModelFailureSummary(
  * Implements:
  * - Encrypted IndexedDB key retrieval
  * - Free / Paid key-type model filtering
- * - Per-model health tracking & smart lite-first failover queue
- * - Per-model time slices & automatic backup failover on timeout, 5xx, 429, 404, blocked, or network errors
+ * - Per-model health tracking & strict user-selected backup order
+ * - Per-model time slices & automatic backup failover on timeout, 5xx, 429, 404, blocked, or network errors (only to user-selected backups)
  * - Visible switch toast notification and detailed model timing metadata
  */
 export async function callGemini(
@@ -709,7 +695,7 @@ export async function callGemini(
 
   const primaryModel = primaryCandidate;
 
-  const { queue: candidateQueue } = selectHealthyModelQueue({
+  const { queue: candidateQueue, selectedBackupsCount } = selectHealthyModelQueue({
     primaryModel,
     eligibleModels,
     fallbackOrder: options.fallbackOrder ?? storeState?.settings.fallbackOrder,
@@ -1182,6 +1168,12 @@ export async function callGemini(
   lastError.modelTimings = [...modelTimings];
   lastError.switchReasons = [...switchReasons];
   lastError.message = formatModelFailureSummary(modelTimings, lastError.message);
+  if (backupEnabled && selectedBackupsCount === 0) {
+    lastError.noBackupModelsSelected = true;
+    if (!lastError.message.toLowerCase().includes('no backup models')) {
+      lastError.message = `${lastError.message} No backup models are selected in Settings — open Settings -> Models to select backup models or switch your primary model.`;
+    }
+  }
   throw lastError;
 }
 
@@ -1213,6 +1205,7 @@ export class GeminiApiError extends Error {
   elapsedMs?: number;
   timeoutPhase?: GeminiTimeoutPhase;
   sawOverload?: boolean;
+  noBackupModelsSelected?: boolean;
   modelChain?: string[];
   modelTimings?: ModelChainAttemptInfo[];
   switchReasons?: string[];
@@ -1237,6 +1230,7 @@ export class GeminiApiError extends Error {
       elapsedMs?: number;
       timeoutPhase?: GeminiTimeoutPhase;
       sawOverload?: boolean;
+      noBackupModelsSelected?: boolean;
       modelChain?: string[];
       modelTimings?: ModelChainAttemptInfo[];
       switchReasons?: string[];
@@ -1261,6 +1255,7 @@ export class GeminiApiError extends Error {
     this.elapsedMs = opts?.elapsedMs;
     this.timeoutPhase = opts?.timeoutPhase;
     this.sawOverload = opts?.sawOverload;
+    this.noBackupModelsSelected = opts?.noBackupModelsSelected;
     this.modelChain = opts?.modelChain ? [...opts.modelChain] : undefined;
     this.modelTimings = opts?.modelTimings ? [...opts.modelTimings] : undefined;
     this.switchReasons = opts?.switchReasons ? [...opts.switchReasons] : undefined;
@@ -1343,7 +1338,7 @@ export async function callGeminiStream(
 
   const primaryModel = primaryCandidate;
 
-  const { queue: candidateQueue } = selectHealthyModelQueue({
+  const { queue: candidateQueue, selectedBackupsCount } = selectHealthyModelQueue({
     primaryModel,
     eligibleModels,
     fallbackOrder: options.fallbackOrder ?? storeState?.settings.fallbackOrder,
@@ -2043,5 +2038,11 @@ export async function callGeminiStream(
   lastError.modelTimings = [...modelTimings];
   lastError.switchReasons = [...switchReasons];
   lastError.message = formatModelFailureSummary(modelTimings, lastError.message);
+  if (backupEnabled && selectedBackupsCount === 0) {
+    lastError.noBackupModelsSelected = true;
+    if (!lastError.message.toLowerCase().includes('no backup models')) {
+      lastError.message = `${lastError.message} No backup models are selected in Settings — open Settings -> Models to select backup models or switch your primary model.`;
+    }
+  }
   throw lastError;
 }

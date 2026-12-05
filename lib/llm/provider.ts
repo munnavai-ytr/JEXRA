@@ -87,6 +87,7 @@ export interface LlmErrorOptions {
   elapsedMs?: number;
   timeoutPhase?: LlmTimeoutPhase;
   sawOverload?: boolean;
+  noBackupModelsSelected?: boolean;
   cause?: unknown;
 }
 
@@ -110,6 +111,7 @@ export class LlmError extends Error {
   elapsedMs?: number;
   timeoutPhase?: LlmTimeoutPhase;
   sawOverload?: boolean;
+  noBackupModelsSelected?: boolean;
 
   constructor(
     errorClass: LlmErrorClass,
@@ -137,6 +139,7 @@ export class LlmError extends Error {
     this.elapsedMs = opts.elapsedMs;
     this.timeoutPhase = opts.timeoutPhase;
     this.sawOverload = opts.sawOverload;
+    this.noBackupModelsSelected = opts.noBackupModelsSelected;
     if (opts.cause !== undefined) {
       (this as Error & { cause?: unknown }).cause = opts.cause;
     }
