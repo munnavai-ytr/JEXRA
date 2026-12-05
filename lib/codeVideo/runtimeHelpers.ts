@@ -199,11 +199,15 @@ function createVideoRuntimeApi() {
     }
   }
 
+  function hasComplexScript(text) {
+    return /[\u0600-\u06FF\u0900-\u09FF\u0D80-\u0DFF\u0E00-\u0E7F]/.test(String(text || ''));
+  }
+
   function fontStack(primary) {
     var clean = typeof primary === 'string' ? primary.trim() : '';
     var list = [];
     if (clean && clean !== 'Inter') list.push("'" + clean + "'");
-    if (clean === 'Atma') list.push("'Hind Siliguri'");
+    if (clean === 'Atma') list.push("'Noto Sans Bengali'", "'Hind Siliguri'");
     list.push("'Inter'", "'Noto Sans Bengali'", "'Hind Siliguri'", "'Noto Sans Devanagari'", "'Noto Naskh Arabic'", "'Apple Color Emoji'", "'Segoe UI Emoji'", 'sans-serif');
     return Array.from(new Set(list)).join(', ');
   }
@@ -222,11 +226,34 @@ function createVideoRuntimeApi() {
     return Array.from(text);
   }
 
+  function measureGlyphExtentWidth(ctx, text) {
+    var s = String(text == null ? '' : text);
+    if (!s) return 0;
+    var m = ctx.measureText(s);
+    var adv = m && typeof m.width === 'number' ? m.width : 0;
+    var bboxW = 0;
+    if (m && typeof m.actualBoundingBoxLeft === 'number' && typeof m.actualBoundingBoxRight === 'number') {
+      bboxW = Math.max(0, m.actualBoundingBoxLeft) + Math.max(0, m.actualBoundingBoxRight);
+    }
+    return Math.max(adv, bboxW);
+  }
+
+  function hasTokenOverflow(ctx, text, maxWidth) {
+    var tokens = String(text || '').split(/\s+/);
+    for (var i = 0; i < tokens.length; i++) {
+      if (tokens[i] && measureGlyphExtentWidth(ctx, tokens[i]) > maxWidth) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function wrapText(ctx, text, maxWidth, language) {
     var raw = String(text == null ? '' : text);
     var paras = raw.split(/\r?\n/);
     var lines = [];
-    var safeMaxW = Math.max(24, maxWidth || 200);
+    var rawMax = Math.max(24, maxWidth || 200);
+    var safeMaxW = rawMax > 60 ? Math.max(24, Math.min(rawMax - 2, rawMax * 0.985)) : rawMax;
 
     for (var p = 0; p < paras.length; p++) {
       var para = paras[p];
@@ -240,18 +267,18 @@ function createVideoRuntimeApi() {
       for (var i = 0; i < tokens.length; i++) {
         var tok = tokens[i];
         var cand = currentLine + tok;
-        if (ctx.measureText(cand.trimEnd()).width <= safeMaxW) {
+        if (measureGlyphExtentWidth(ctx, cand.trimEnd()) <= safeMaxW) {
           currentLine = cand;
         } else if (currentLine.trim()) {
           lines.push(currentLine.trimEnd());
           var trimmed = tok.trimStart();
-          if (ctx.measureText(trimmed).width <= safeMaxW) {
+          if (measureGlyphExtentWidth(ctx, trimmed) <= safeMaxW) {
             currentLine = trimmed;
           } else {
             var gs = segmentGraphemes(trimmed, language);
             var chunk = '';
             for (var g = 0; g < gs.length; g++) {
-              if (ctx.measureText(chunk + gs[g]).width > safeMaxW && chunk.length > 0) {
+              if (measureGlyphExtentWidth(ctx, chunk + gs[g]) > safeMaxW && chunk.length > 0) {
                 lines.push(chunk);
                 chunk = gs[g];
               } else {
@@ -264,7 +291,7 @@ function createVideoRuntimeApi() {
           var gs2 = segmentGraphemes(tok.trim(), language);
           var chunk2 = '';
           for (var g2 = 0; g2 < gs2.length; g2++) {
-            if (ctx.measureText(chunk2 + gs2[g2]).width > safeMaxW && chunk2.length > 0) {
+            if (measureGlyphExtentWidth(ctx, chunk2 + gs2[g2]) > safeMaxW && chunk2.length > 0) {
               lines.push(chunk2);
               chunk2 = gs2[g2];
             } else {
@@ -281,61 +308,344 @@ function createVideoRuntimeApi() {
     return lines.length > 0 ? lines : [''];
   }
 
-  function drawTextBox(ctx, text, opts) {
-    var o = opts || {};
-    var str = String(text == null ? '' : text).trim();
-    if (!str) return { fontSize: o.fontSize || 24, lines: [], totalHeight: 0 };
+  function truncateLineGraphemeSafe(ctx, line, maxWidth, language) {
+    var gs = segmentGraphemes(String(line || '').trimEnd(), language);
+    if (gs.length <= 1) return line;
+    var ellipsis = '…';
+    while (gs.length > 1) {
+      gs.pop();
+      var candidate = gs.join('').trimEnd() + ellipsis;
+      if (measureGlyphExtentWidth(ctx, candidate) <= maxWidth) {
+        return candidate;
+      }
+    }
+    return gs.join('') + ellipsis;
+  }
 
-    var x = typeof o.x === 'number' ? o.x : 0;
-    var y = typeof o.y === 'number' ? o.y : 0;
-    var maxWidth = Math.max(40, typeof o.maxWidth === 'number' ? o.maxWidth : 600);
-    var maxHeight = Math.max(24, typeof o.maxHeight === 'number' ? o.maxHeight : 400);
-    var fontSize = Math.max(12, Math.round(typeof o.fontSize === 'number' ? o.fontSize : 42));
-    var minFontSize = Math.max(10, Math.round(typeof o.minFontSize === 'number' ? o.minFontSize : Math.max(14, fontSize * 0.45)));
+  function fitLinesAndFontSize(ctx, str, maxWidth, maxHeight, o) {
+    var hasIndic = hasComplexScript(str) || o.language === 'bn' || o.language === 'hi' || o.language === 'ar';
+    var baseFontSize = Math.max(12, Math.round(typeof o.fontSize === 'number' ? o.fontSize : 42));
+    var fontSize = baseFontSize;
+    var minFontSize = Math.max(10, Math.round(typeof o.minFontSize === 'number' ? o.minFontSize : Math.max(12, baseFontSize * 0.42)));
     var fontWeight = o.fontWeight != null ? String(o.fontWeight) : '700';
     var italic = o.italic ? 'italic ' : '';
     var family = fontStack(o.fontFamily);
-    var lhMult = typeof o.lineHeight === 'number' ? clamp(o.lineHeight, 1.0, 2.0) : 1.26;
+    var defaultLh = hasIndic ? 1.34 : 1.26;
+    var lhMult = typeof o.lineHeight === 'number' ? clamp(o.lineHeight, hasIndic ? 1.26 : 1.0, 2.2) : defaultLh;
     var lang = o.language || 'en';
-    var align = o.align === 'left' || o.align === 'right' ? o.align : 'center';
-    var valign = o.valign === 'top' || o.valign === 'bottom' ? o.valign : 'middle';
     var maxLines = typeof o.maxLines === 'number' && o.maxLines > 0 ? Math.floor(o.maxLines) : 0;
 
     var lines = [];
     var lineHeight = fontSize * lhMult;
+    var maxLineW = 0;
 
-    for (var step = 0; step < 24; step++) {
+    ctx.textAlign = 'left';
+    for (var step = 0; step < 28; step++) {
       ctx.font = italic + fontWeight + ' ' + fontSize + 'px ' + family;
+      var tokenOverflow = hasTokenOverflow(ctx, str, maxWidth);
       lines = wrapText(ctx, str, maxWidth, lang);
       lineHeight = fontSize * lhMult;
-      var maxLineW = 0;
+      maxLineW = 0;
       for (var li = 0; li < lines.length; li++) {
-        var lw = ctx.measureText(lines[li]).width;
+        var lw = measureGlyphExtentWidth(ctx, lines[li]);
         if (lw > maxLineW) maxLineW = lw;
       }
       var totalH = lines.length * lineHeight;
       var okLines = !maxLines || lines.length <= maxLines;
-      if ((maxLineW <= maxWidth + 1 && totalH <= maxHeight && okLines) || fontSize <= minFontSize) {
+      if ((!tokenOverflow && maxLineW <= maxWidth + 0.5 && totalH <= maxHeight && okLines) || fontSize <= minFontSize) {
         break;
       }
       var nextSize = Math.floor(fontSize * 0.88);
       fontSize = Math.max(minFontSize, nextSize < fontSize ? nextSize : fontSize - 1);
     }
 
+    ctx.font = italic + fontWeight + ' ' + fontSize + 'px ' + family;
     if (maxLines && lines.length > maxLines) {
       lines = lines.slice(0, maxLines);
-      var tail = lines[maxLines - 1];
-      lines[maxLines - 1] = tail.length > 3 ? tail.slice(0, Math.max(1, tail.length - 1)) + '…' : tail;
+      lines[maxLines - 1] = truncateLineGraphemeSafe(ctx, lines[maxLines - 1], maxWidth, lang);
     }
 
-    var totalHeight = lines.length * lineHeight;
-    var startY = valign === 'top' ? y : valign === 'bottom' ? y - totalHeight : y - totalHeight / 2;
+    maxLineW = 0;
+    var maxLeftExtent = 0;
+    var maxRightExtent = 0;
+    for (var k = 0; k < lines.length; k++) {
+      var m = ctx.measureText(lines[k]);
+      var lw2 = measureGlyphExtentWidth(ctx, lines[k]);
+      if (lw2 > maxLineW) maxLineW = lw2;
+      var abl = m && typeof m.actualBoundingBoxLeft === 'number' ? Math.max(0, m.actualBoundingBoxLeft) : 0;
+      var abr = m && typeof m.actualBoundingBoxRight === 'number' ? Math.max(0, m.actualBoundingBoxRight) : lw2;
+      if (abl > maxLeftExtent) maxLeftExtent = abl;
+      if (abr > maxRightExtent) maxRightExtent = abr;
+    }
+
+    return {
+      fontSize: fontSize,
+      lines: lines,
+      lineHeight: lineHeight,
+      totalHeight: lines.length * lineHeight,
+      maxLineW: maxLineW,
+      maxLeftExtent: maxLeftExtent,
+      maxRightExtent: maxRightExtent,
+      family: family,
+      fontSpec: italic + fontWeight + ' ' + fontSize + 'px ' + family,
+      hasIndic: hasIndic
+    };
+  }
+
+  function getCanvasBoundsInfo(ctx) {
+    var cw = ctx && ctx.canvas && typeof ctx.canvas.width === 'number' ? ctx.canvas.width : 0;
+    var ch = ctx && ctx.canvas && typeof ctx.canvas.height === 'number' ? ctx.canvas.height : 0;
+    var tr = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+    if (ctx && typeof ctx.getTransform === 'function') {
+      try {
+        var m = ctx.getTransform();
+        if (m && Number.isFinite(m.a) && Number.isFinite(m.e)) {
+          tr = m;
+        }
+      } catch (_e) {}
+    }
+    var axisAligned = Math.abs(tr.b) < 0.01 && Math.abs(tr.c) < 0.01 && tr.a > 0.1 && tr.d > 0.1;
+    return { cw: cw, ch: ch, tr: tr, axisAligned: axisAligned };
+  }
+
+  function getSafeRect(state, opts) {
+    var o = opts || {};
+    var w = Math.max(2, (state && state.width) || 720);
+    var h = Math.max(2, (state && state.height) || 1280);
+    var S = Math.min(w, h);
+    var isPortrait = w < h;
+    var isWide = w > h * 1.25;
+    var fracX = typeof o.marginXRatio === 'number' ? clamp(o.marginXRatio, 0.03, 0.2) : (isPortrait ? 0.075 : isWide ? 0.065 : 0.075);
+    var fracY = typeof o.marginYRatio === 'number' ? clamp(o.marginYRatio, 0.03, 0.2) : (isPortrait ? 0.08 : isWide ? 0.08 : 0.075);
+    var mx = typeof o.marginX === 'number' ? Math.max(8, Math.round(o.marginX)) : Math.round(Math.max(w * fracX, S * 0.06));
+    var my = typeof o.marginY === 'number' ? Math.max(8, Math.round(o.marginY)) : Math.round(Math.max(h * fracY, S * 0.06));
+    var rw = Math.max(60, w - mx * 2);
+    var rh = Math.max(60, h - my * 2);
+    return {
+      x: mx,
+      y: my,
+      w: rw,
+      h: rh,
+      right: mx + rw,
+      bottom: my + rh,
+      cx: mx + rw / 2,
+      cy: my + rh / 2,
+      width: w,
+      height: h,
+      S: S,
+      pad: Math.max(16, Math.round(S * 0.04))
+    };
+  }
+
+  function drawCard(ctx, rect, opts) {
+    var r0 = rect || {};
+    var o = opts || {};
+    var x = typeof r0.x === 'number' ? r0.x : 0;
+    var y = typeof r0.y === 'number' ? r0.y : 0;
+    var w = Math.max(60, typeof r0.w === 'number' ? r0.w : (typeof r0.width === 'number' ? r0.width : 320));
+    var h = Math.max(40, typeof r0.h === 'number' ? r0.h : (typeof r0.height === 'number' ? r0.height : 160));
+
+    var bounds = getCanvasBoundsInfo(ctx);
+    if (o.clampToCanvas !== false && bounds.cw > 0 && bounds.axisAligned) {
+      var S = Math.min(bounds.cw, bounds.ch);
+      var edgeX = Math.max(12, Math.round(S * 0.035));
+      var edgeY = Math.max(12, Math.round(S * 0.035));
+      var wx = bounds.tr.e + x * bounds.tr.a;
+      var wy = bounds.tr.f + y * bounds.tr.d;
+      var ww = w * bounds.tr.a;
+      var wh = h * bounds.tr.d;
+      if (wx >= -ww * 0.25 && wx <= bounds.cw + ww * 0.25) {
+        if (ww > bounds.cw - edgeX * 2) {
+          w = Math.max(60, (bounds.cw - edgeX * 2) / bounds.tr.a);
+        }
+        if (wx < edgeX) {
+          x += (edgeX - wx) / bounds.tr.a;
+        }
+        var wx2 = bounds.tr.e + x * bounds.tr.a + w * bounds.tr.a;
+        if (wx2 > bounds.cw - edgeX) {
+          x -= (wx2 - (bounds.cw - edgeX)) / bounds.tr.a;
+        }
+      }
+      if (wy >= -wh * 0.25 && wy <= bounds.ch + wh * 0.25) {
+        if (wh > bounds.ch - edgeY * 2) {
+          h = Math.max(40, (bounds.ch - edgeY * 2) / bounds.tr.d);
+        }
+        if (wy < edgeY) {
+          y += (edgeY - wy) / bounds.tr.d;
+        }
+        var wy2 = bounds.tr.f + y * bounds.tr.d + h * bounds.tr.d;
+        if (wy2 > bounds.ch - edgeY) {
+          y -= (wy2 - (bounds.ch - edgeY)) / bounds.tr.d;
+        }
+      }
+    }
+
+    var minSide = Math.min(w, h);
+    var padX = typeof o.padX === 'number'
+      ? Math.max(8, o.padX)
+      : typeof o.padding === 'number'
+        ? Math.max(8, o.padding)
+        : clamp(Math.round(minSide * 0.09), 20, 44);
+    var padY = typeof o.padY === 'number'
+      ? Math.max(8, o.padY)
+      : typeof o.padding === 'number'
+        ? Math.max(8, o.padding)
+        : clamp(Math.round(minSide * 0.075), 16, 38);
+    if (padX * 2 >= w - 32) padX = Math.max(8, Math.floor((w - 32) / 2));
+    if (padY * 2 >= h - 24) padY = Math.max(8, Math.floor((h - 24) / 2));
+
+    var radius = typeof o.radius === 'number' ? Math.max(0, o.radius) : Math.min(24, Math.round(minSide * 0.08));
 
     ctx.save();
     if (typeof o.alpha === 'number') {
       ctx.globalAlpha *= clamp(o.alpha, 0, 1);
     }
-    ctx.font = italic + fontWeight + ' ' + fontSize + 'px ' + family;
+    if (o.shadowColor && o.shadowBlur) {
+      ctx.shadowColor = o.shadowColor;
+      ctx.shadowBlur = o.shadowBlur;
+      ctx.shadowOffsetX = typeof o.shadowOffsetX === 'number' ? o.shadowOffsetX : 0;
+      ctx.shadowOffsetY = typeof o.shadowOffsetY === 'number' ? o.shadowOffsetY : 8;
+    }
+    roundRect(ctx, x, y, w, h, radius);
+    ctx.fillStyle = o.fill || 'rgba(15, 23, 42, 0.82)';
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    if (o.accentColor) {
+      var barW = typeof o.accentWidth === 'number' ? clamp(o.accentWidth, 3, 14) : Math.max(4, Math.round(minSide * 0.02));
+      ctx.save();
+      roundRect(ctx, x, y, w, h, radius);
+      ctx.clip();
+      ctx.fillStyle = o.accentColor;
+      if (o.accentSide === 'top') {
+        ctx.fillRect(x, y, w, barW);
+      } else {
+        ctx.fillRect(x, y, barW, h);
+      }
+      ctx.restore();
+    }
+
+    if (o.stroke !== 'none' && o.lineWidth !== 0) {
+      roundRect(ctx, x, y, w, h, radius);
+      ctx.strokeStyle = o.stroke || 'rgba(255, 255, 255, 0.14)';
+      ctx.lineWidth = typeof o.lineWidth === 'number' ? o.lineWidth : 1.5;
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    var extraLeft = o.accentColor && o.accentSide !== 'top' ? Math.max(6, Math.round(minSide * 0.025)) : 0;
+    var extraTop = o.accentColor && o.accentSide === 'top' ? Math.max(6, Math.round(minSide * 0.025)) : 0;
+    var ix = x + padX + extraLeft;
+    var iy = y + padY + extraTop;
+    var iw = Math.max(32, w - padX * 2 - extraLeft);
+    var ih = Math.max(20, h - padY * 2 - extraTop);
+
+    return {
+      x: ix,
+      y: iy,
+      w: iw,
+      h: ih,
+      right: ix + iw,
+      bottom: iy + ih,
+      cx: ix + iw / 2,
+      cy: iy + ih / 2,
+      padX: padX,
+      padY: padY,
+      outerX: x,
+      outerY: y,
+      outerW: w,
+      outerH: h
+    };
+  }
+
+  function measureTextBox(ctx, text, opts) {
+    var o = opts || {};
+    var str = String(text == null ? '' : text).trim();
+    if (!str) return { fontSize: o.fontSize || 24, lines: [], totalHeight: 0, maxLineW: 0, lineHeight: (o.fontSize || 24) * 1.26 };
+    var maxW = Math.max(40, typeof o.w === 'number' ? o.w : typeof o.width === 'number' ? o.width : typeof o.maxWidth === 'number' ? o.maxWidth : 600);
+    var maxH = Math.max(24, typeof o.h === 'number' ? o.h : typeof o.height === 'number' ? o.height : typeof o.maxHeight === 'number' ? o.maxHeight : 400);
+    ctx.save();
+    var fit = fitLinesAndFontSize(ctx, str, maxW, maxH, o);
+    ctx.restore();
+    return {
+      fontSize: fit.fontSize,
+      lines: fit.lines,
+      totalHeight: fit.totalHeight,
+      maxLineW: fit.maxLineW,
+      lineHeight: fit.lineHeight
+    };
+  }
+
+  function drawTextInRect(ctx, text, rect, opts) {
+    var o = opts || {};
+    var r0 = rect || {};
+    var str = String(text == null ? '' : text).trim();
+    if (!str) return { fontSize: o.fontSize || 24, lines: [], totalHeight: 0 };
+
+    var rx = typeof r0.x === 'number' ? r0.x : (typeof o.x === 'number' ? o.x : 0);
+    var ry = typeof r0.y === 'number' ? r0.y : (typeof o.y === 'number' ? o.y : 0);
+    var rw = Math.max(40, typeof r0.w === 'number' ? r0.w : (typeof r0.width === 'number' ? r0.width : (typeof r0.maxWidth === 'number' ? r0.maxWidth : 600)));
+    var rh = Math.max(24, typeof r0.h === 'number' ? r0.h : (typeof r0.height === 'number' ? r0.height : (typeof r0.maxHeight === 'number' ? r0.maxHeight : 400)));
+
+    var padX = typeof o.padX === 'number' ? Math.max(0, o.padX) : (typeof o.padding === 'number' ? Math.max(0, o.padding) : 0);
+    var padY = typeof o.padY === 'number' ? Math.max(0, o.padY) : (typeof o.padding === 'number' ? Math.max(0, o.padding) : 0);
+    if (padX * 2 >= rw - 32) padX = Math.max(0, Math.floor((rw - 32) / 2));
+    if (padY * 2 >= rh - 20) padY = Math.max(0, Math.floor((rh - 20) / 2));
+
+    var bx = rx + padX;
+    var by = ry + padY;
+    var bw = Math.max(32, rw - padX * 2);
+    var bh = Math.max(20, rh - padY * 2);
+
+    var bounds = getCanvasBoundsInfo(ctx);
+    if (o.clampToCanvas !== false && bounds.cw > 0 && bounds.axisAligned) {
+      var S = Math.min(bounds.cw, bounds.ch);
+      var edgeX = typeof o.safeMargin === 'number' ? Math.max(4, o.safeMargin) : Math.max(12, Math.round(S * 0.03));
+      var edgeY = typeof o.safeMarginY === 'number' ? Math.max(4, o.safeMarginY) : Math.max(10, Math.round(S * 0.025));
+      var wx0 = bounds.tr.e + bx * bounds.tr.a;
+      var wy0 = bounds.tr.f + by * bounds.tr.d;
+      if (wx0 >= -bw * 0.15 && wx0 <= bounds.cw + bw * 0.15) {
+        if (wx0 < edgeX) {
+          var shiftL = (edgeX - wx0) / bounds.tr.a;
+          bx += shiftL;
+          bw = Math.max(32, bw - shiftL);
+        }
+        var wx1 = bounds.tr.e + (bx + bw) * bounds.tr.a;
+        if (wx1 > bounds.cw - edgeX) {
+          bw = Math.max(32, bw - (wx1 - (bounds.cw - edgeX)) / bounds.tr.a);
+        }
+      }
+      if (wy0 >= -bh * 0.15 && wy0 <= bounds.ch + bh * 0.15) {
+        if (wy0 < edgeY) {
+          var shiftT = (edgeY - wy0) / bounds.tr.d;
+          by += shiftT;
+          bh = Math.max(20, bh - shiftT);
+        }
+        var wy1 = bounds.tr.f + (by + bh) * bounds.tr.d;
+        if (wy1 > bounds.ch - edgeY) {
+          bh = Math.max(20, bh - (wy1 - (bounds.ch - edgeY)) / bounds.tr.d);
+        }
+      }
+    }
+
+    var align = o.align === 'left' || o.align === 'right' ? o.align : 'center';
+    var valign = o.valign === 'top' || o.valign === 'bottom' ? o.valign : 'middle';
+
+    ctx.save();
+    var fit = fitLinesAndFontSize(ctx, str, bw, bh, o);
+    var totalHeight = fit.totalHeight;
+    var startY = valign === 'top'
+      ? by
+      : valign === 'bottom'
+        ? Math.max(by, by + bh - totalHeight)
+        : Math.max(by, by + (bh - totalHeight) / 2);
+
+    var drawX = align === 'left' ? bx : align === 'right' ? bx + bw : bx + bw / 2;
+
+    if (typeof o.alpha === 'number') {
+      ctx.globalAlpha *= clamp(o.alpha, 0, 1);
+    }
+    ctx.font = fit.fontSpec;
     ctx.fillStyle = o.color || '#F8FAFC';
     ctx.textAlign = align;
     ctx.textBaseline = 'middle';
@@ -343,13 +653,154 @@ function createVideoRuntimeApi() {
       ctx.shadowColor = o.shadowColor;
       ctx.shadowBlur = o.shadowBlur;
     }
-    for (var k = 0; k < lines.length; k++) {
-      var ly = startY + (k + 0.5) * lineHeight;
-      ctx.fillText(lines[k], x, ly);
+    for (var k = 0; k < fit.lines.length; k++) {
+      var ly = startY + (k + 0.5) * fit.lineHeight;
+      ctx.fillText(fit.lines[k], drawX, ly);
     }
     ctx.restore();
 
-    return { fontSize: fontSize, lines: lines, totalHeight: totalHeight };
+    return {
+      fontSize: fit.fontSize,
+      lines: fit.lines,
+      totalHeight: totalHeight,
+      x: bx,
+      y: startY,
+      width: bw
+    };
+  }
+
+  function drawTextBox(ctx, text, opts) {
+    var o = opts || {};
+    if (o.box && typeof o.box === 'object') {
+      return drawTextInRect(ctx, text, o.box, o);
+    }
+    if (o.boxMode === true || (typeof o.w === 'number' && typeof o.h === 'number')) {
+      return drawTextInRect(ctx, text, {
+        x: typeof o.x === 'number' ? o.x : 0,
+        y: typeof o.y === 'number' ? o.y : 0,
+        w: typeof o.w === 'number' ? o.w : (typeof o.maxWidth === 'number' ? o.maxWidth : 600),
+        h: typeof o.h === 'number' ? o.h : (typeof o.maxHeight === 'number' ? o.maxHeight : 400)
+      }, o);
+    }
+
+    var str = String(text == null ? '' : text).trim();
+    if (!str) return { fontSize: o.fontSize || 24, lines: [], totalHeight: 0 };
+
+    var x = typeof o.x === 'number' ? o.x : 0;
+    var y = typeof o.y === 'number' ? o.y : 0;
+    var maxWidth = Math.max(40, typeof o.maxWidth === 'number' ? o.maxWidth : 600);
+    var maxHeight = Math.max(24, typeof o.maxHeight === 'number' ? o.maxHeight : 400);
+    var align = o.align === 'left' || o.align === 'right' ? o.align : 'center';
+    var valign = o.valign === 'top' || o.valign === 'bottom' ? o.valign : 'middle';
+
+    var pad = typeof o.padding === 'number' ? Math.max(0, o.padding) : 0;
+    if (pad > 0 && maxWidth > pad * 2 + 40) {
+      maxWidth -= pad * 2;
+      if (align === 'left') x += pad;
+      else if (align === 'right') x -= pad;
+    }
+
+    var bounds = getCanvasBoundsInfo(ctx);
+    var safePadX = bounds.cw > 0 ? Math.min(18, Math.round(bounds.cw * 0.022)) : 0;
+    var safePadY = bounds.ch > 0 ? Math.min(18, Math.round(bounds.ch * 0.02)) : 0;
+
+    // Auto-detect box-left origin passed into legacy drawTextBox with center/right alignment
+    // (e.g. { x: w * 0.08, maxWidth: w * 0.84, align: 'center' } or card { x: cardX + pad, maxWidth: cardW - pad*2 })
+    var anchorX = x;
+    if (bounds.axisAligned) {
+      var sx = bounds.tr.a;
+      var wx = bounds.tr.e + x * sx;
+      if (align === 'center') {
+        var leftIfCentered = wx - (maxWidth * sx) / 2;
+        var boxFitsCanvas = bounds.cw <= 0 || (bounds.tr.e + (x + maxWidth) * sx <= bounds.cw + 2);
+        if (x >= 0 && leftIfCentered < safePadX && boxFitsCanvas) {
+          anchorX = x + maxWidth / 2;
+        }
+      } else if (align === 'right') {
+        var leftIfRight = wx - maxWidth * sx;
+        var boxFitsCanvasR = bounds.cw <= 0 || (bounds.tr.e + (x + maxWidth) * sx <= bounds.cw + 2);
+        if (x >= 0 && leftIfRight < safePadX && boxFitsCanvasR) {
+          anchorX = x + maxWidth;
+        }
+      }
+    }
+
+    // Clamp maxWidth if a resting box's effective span exceeds canvas bounds
+    if (bounds.cw > 0 && bounds.axisAligned && o.allowOverflow !== true) {
+      var sxW = bounds.tr.a;
+      var availW = (bounds.cw - safePadX * 2) / sxW;
+      if (maxWidth > availW && availW >= 40) {
+        maxWidth = availW;
+      }
+    }
+
+    ctx.save();
+    var fit = fitLinesAndFontSize(ctx, str, maxWidth, maxHeight, o);
+    var totalHeight = fit.totalHeight;
+    var startY = valign === 'top' ? y : valign === 'bottom' ? y - totalHeight : y - totalHeight / 2;
+
+    // Final on-canvas edge safety clamp (preserves intentional off-screen slide-ins where origin starts off-canvas)
+    if (bounds.cw > 0 && bounds.axisAligned && o.allowOverflow !== true) {
+      var sx2 = bounds.tr.a;
+      var sy2 = bounds.tr.d;
+      var origWorldX = bounds.tr.e + x * sx2;
+      var origWorldY = bounds.tr.f + y * sy2;
+
+      if (origWorldX >= 0 && origWorldX <= bounds.cw) {
+        var lineSpan = Math.max(fit.maxLineW, fit.maxRightExtent);
+        var relLeft = align === 'left' ? -fit.maxLeftExtent : align === 'right' ? -lineSpan : -lineSpan / 2;
+        var relRight = align === 'left' ? lineSpan : align === 'right' ? 0 : lineSpan / 2;
+        var worldLeft = bounds.tr.e + (anchorX + relLeft) * sx2;
+        var worldRight = bounds.tr.e + (anchorX + relRight) * sx2;
+
+        if (worldLeft < safePadX) {
+          anchorX += (safePadX - worldLeft) / sx2;
+          worldRight = bounds.tr.e + (anchorX + relRight) * sx2;
+        }
+        if (worldRight > bounds.cw - safePadX) {
+          var shiftBack = (worldRight - (bounds.cw - safePadX)) / sx2;
+          var newWorldLeft = bounds.tr.e + (anchorX - shiftBack + relLeft) * sx2;
+          if (newWorldLeft >= safePadX) {
+            anchorX -= shiftBack;
+          } else {
+            anchorX -= (worldRight - (bounds.cw - safePadX)) / sx2;
+            var reLeft = bounds.tr.e + (anchorX + relLeft) * sx2;
+            if (reLeft < safePadX) {
+              anchorX += (safePadX - reLeft) / sx2;
+            }
+          }
+        }
+      }
+
+      if (origWorldY >= 0 && origWorldY <= bounds.ch && totalHeight * sy2 <= bounds.ch - safePadY * 2) {
+        var worldTop = bounds.tr.f + startY * sy2;
+        var worldBottom = bounds.tr.f + (startY + totalHeight) * sy2;
+        if (worldTop < safePadY) {
+          startY += (safePadY - worldTop) / sy2;
+        } else if (worldBottom > bounds.ch - safePadY) {
+          startY -= (worldBottom - (bounds.ch - safePadY)) / sy2;
+        }
+      }
+    }
+
+    if (typeof o.alpha === 'number') {
+      ctx.globalAlpha *= clamp(o.alpha, 0, 1);
+    }
+    ctx.font = fit.fontSpec;
+    ctx.fillStyle = o.color || '#F8FAFC';
+    ctx.textAlign = align;
+    ctx.textBaseline = 'middle';
+    if (o.shadowColor && o.shadowBlur) {
+      ctx.shadowColor = o.shadowColor;
+      ctx.shadowBlur = o.shadowBlur;
+    }
+    for (var k = 0; k < fit.lines.length; k++) {
+      var ly = startY + (k + 0.5) * fit.lineHeight;
+      ctx.fillText(fit.lines[k], anchorX, ly);
+    }
+    ctx.restore();
+
+    return { fontSize: fit.fontSize, lines: fit.lines, totalHeight: totalHeight };
   }
 
   function drawCoverImage(ctx, img, x, y, w, h, radius) {
@@ -497,6 +948,10 @@ function createVideoRuntimeApi() {
     roundRect: roundRect,
     fontStack: fontStack,
     wrapText: wrapText,
+    getSafeRect: getSafeRect,
+    drawCard: drawCard,
+    measureTextBox: measureTextBox,
+    drawTextInRect: drawTextInRect,
     drawTextBox: drawTextBox,
     drawCoverImage: drawCoverImage,
     drawPolygon: drawPolygon,

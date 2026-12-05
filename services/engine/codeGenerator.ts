@@ -418,15 +418,17 @@ function buildDirectorPlanPrompts(params: {
         : analysis.language === 'ar'
           ? 'Arabic (العربية)'
           : 'English';
+  const isPortrait = aspect === '9:16' || aspect === '4:5';
 
   const systemInstruction = `You are a Senior Motion Graphics Creative Director planning a bespoke HTML5 Canvas 2D animation program.
 Return ONLY valid JSON matching the requested schema. No markdown fences or extra commentary.
 
 Critical Rules:
 1. Target language is ${langName} (code "${analysis.language}"). ALL text (title, labels, primaryText, secondaryText) MUST be in ${langName}. Never leave English placeholders like "Key Point" or "Step 1" inside non-English videos.
-2. Mode: ${analysis.inputMode === 'script' ? 'SCRIPT MODE — cover every beat/fact of the user script in exact chronological order without omitting meaning.' : 'DESCRIBE MODE — turn the user idea into a compelling, rhythmic visual story with clear hook, body beats, and strong ending.'}
+2. Mode: ${analysis.inputMode === 'script' ? 'SCRIPT MODE — cover every beat/fact of the user script faithfully in exact chronological order without omitting or rewriting meaning.' : 'DESCRIBE MODE — turn the user idea into a compelling, rhythmic visual story with clear hook, body beats, and strong ending.'}
 3. Canvas format: ${aspect} (${width}x${height} px), totalDuration = ${analysis.targetSeconds}s across ${analysis.shotCount} continuous scenes with zero gaps.
-4. Each scene must specify a distinct visualConcept & geometric/data/symbolic Canvas 2D motif (e.g. animated chart bars, radial progress gauge, kinetic split panel, glowing pathway diagram, concentric pulse radar, timeline nodes, rising particle ribbons, quote monolith, comparison cards, spotlight mask). Never repeat the same layout on back-to-back scenes.`;
+4. Composition & Hierarchy: Give each scene 1 clear primary focal headline/datum and concise supporting copy (never cram overcrowded paragraphs). ${isPortrait ? 'Because this is a vertical frame, compose upper, middle, and lower visual zones intentionally (eyebrow/title, focal graphic or metric, supporting card/caption) so scenes feel balanced without leaving massive dead empty space.' : 'Balance headline, visual graphic, and supporting copy cleanly across the frame.'}
+5. Anti-Repetition & Cohesion: Keep palette and typography cohesive across the video, while varying layout and Canvas 2D motifs across consecutive scenes (e.g. animated chart bars, radial progress gauge, kinetic split panel, glowing pathway diagram, concentric pulse radar, timeline nodes, rising particle ribbons, quote monolith, comparison cards, spotlight mask). Never repeat the exact same card/layout arrangement back-to-back.`;
 
   const prompt = [
     params.title ? `Project Title Hint: ${params.title}` : '',
@@ -458,6 +460,9 @@ function buildCodeWriterPrompts(params: {
   skillDirectionNotes?: string;
 }): { systemInstruction: string; prompt: string } {
   const { plan, aspect, width, height, fps, analysis } = params;
+  const isPortrait = aspect === '9:16' || aspect === '4:5';
+  const isComplexIndicOrArabic =
+    plan.language === 'bn' || plan.language === 'hi' || plan.language === 'ar';
 
   const systemInstruction = `You are a Principal Motion Graphics & Canvas 2D Graphics Engineer.
 Your job is to write COMPLETE, EXECUTABLE, DETERMINISTIC JavaScript Canvas 2D rendering code for a motion graphics video.
@@ -486,6 +491,11 @@ RUNTIME ARGUMENTS AVAILABLE:
    - Math & Easing: clamp(v, min, max), lerp(a, b, t), invLerp(a, b, v), remap(v, in0, in1, out0, out1), smoothstep(e0, e1, x), easeIn(t), easeOut(t), easeInOut(t), easeOutCubic(t), easeInOutCubic(t), easeOutQuart(t), easeOutExpo(t), easeOutBack(t), easeOutElastic(t), spring(t, damping, stiffness)
    - Deterministic Random/Noise: rand(seed), createRng(seed), noise1D(x), noise2D(x, y)
    - Color: rgba(hex, alpha), mixColor(colorA, colorB, t)
+   - Layout & Containers (PREFERRED for clean margins & card padding):
+     * getSafeRect(state, opts?) -> { x, y, w, h, right, bottom, cx, cy, width, height, S, pad } (responsive safe bounds inset >= 7.5% on sides and >= 8% top/bottom)
+     * drawCard(ctx, { x, y, w, h }, { radius, fill, stroke, lineWidth, alpha, accentColor, accentSide, accentWidth, shadowColor, shadowBlur, padX, padY }) -> innerRect { x, y, w, h, right, bottom, cx, cy, padX, padY } (ALWAYS use the returned innerRect for text inside cards!)
+     * drawTextInRect(ctx, text, rect, opts?) -> { fontSize, lines, totalHeight, overflowed } (treats rect.{x, y, w, h} unambiguously as the container box; aligns text inside rect without crossing edges)
+     * measureTextBox(ctx, text, opts?) -> { fontSize, lines, totalHeight, maxLineWidth, overflowed }
    - Geometry & Drawing:
      * roundRect(ctx, x, y, w, h, r)
      * drawPolygon(ctx, cx, cy, radius, sides, rotationRad)
@@ -494,19 +504,22 @@ RUNTIME ARGUMENTS AVAILABLE:
      * drawGridBackground(ctx, w, h, step, color, offsetX, offsetY)
      * drawGlowOrb(ctx, cx, cy, radius, color, alpha)
      * drawCoverImage(ctx, img, x, y, w, h, radius)
-   - Typography (auto word-wraps & scales to fit box cleanly for Bengali/Hindi/Arabic/English):
+   - Typography (auto grapheme/word-wraps & scales to fit box cleanly for Bengali/Hindi/Arabic/English):
      * fontStack(primaryFont) -> CSS font family string
-     * drawTextBox(ctx, text, { x, y, maxWidth, maxHeight, fontSize, minFontSize, fontWeight, italic, color, align, valign, lineHeight, fontFamily, language, alpha, shadowColor, shadowBlur, maxLines }) -> { fontSize, lines, totalHeight }
+     * drawTextBox(ctx, text, { x, y, maxWidth, maxHeight, box, fontSize, minFontSize, fontWeight, italic, color, align, valign, lineHeight, fontFamily, language, alpha, shadowColor, shadowBlur, maxLines, padding }) -> { fontSize, lines, totalHeight }
+       NOTE: If passing a container top-left (x, y) with maxWidth, prefer api.drawTextInRect(ctx, text, { x, y, w, h }, opts) or pass box: { x, y, w, h } so center/right alignment stays centered inside the box instead of centering around the left edge!
    - Scene timing:
      * sceneTiming(t, start, end, transInSec, transOutSec) -> { active, localT, duration, progress, enter, exit, opacity }
 
 NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
 1. NEVER use window, document, globalThis, self, fetch, XMLHttpRequest, WebSocket, localStorage, indexedDB, eval, Function, import, export, setTimeout, setInterval, requestAnimationFrame, navigator, location, __proto__, constructor, prototype, or HTML tags.
-2. MUST BE 100% DETERMINISTIC from state.t: Precompute static particle/node arrays ONCE at top level using api.createRng(12345). Inside renderFrame(ctx, state, api), NEVER mutate shared global scene arrays or depend on previous frames. Scrubbing to any time t or exporting frame-by-frame MUST produce identical frames.
-3. PROPORTIONAL COORDINATES: Use width, height, and S = Math.min(width, height) so rendering scales seamlessly at 480p, 720p, 1080p, preview, and thumbnail sizes. Leave >= 7% safe padding around edges.
-4. ZERO BLANK FRAMES & CLEAN TRANSITIONS: Always paint a full opaque multi-stop background gradient + subtle continuous motion layer (grid/orbs/particles) across [0, duration] BEFORE drawing scenes. Overlap scene fades smoothly or slide/wipe cleanly so entrances NEVER double-play or flash blank.
-5. VISUAL RICHNESS & VARIETY: Each scene must draw genuine custom Canvas 2D visuals (animated geometry, rising chart bars, radial rings, curved connection ribbons, kinetic highlights, step badges, custom badges, underline strokes, animated progress indicators) tailored to that scene's visualConcept and motif — NOT repetitive identical plain cards!
-6. TYPOGRAPHY & LANGUAGE SAFETY: Use api.drawTextBox for ALL text with "${plan.fontFamily}" and language "${plan.language}". Never invent English placeholder text inside non-English scenes.`;
+2. MUST BE 100% DETERMINISTIC from state.t: Precompute static particle/node arrays ONCE at top level using api.createRng(12345). Inside renderFrame(ctx, state, api), NEVER mutate shared global scene arrays or depend on previous frames.
+3. SAFE FRAME & PROPORTIONAL COORDINATES: Start renderFrame with \`const safe = api.getSafeRect(state);\` using \`safe.x, safe.y, safe.w, safe.h, safe.cx, safe.cy, safe.S\`. Keep ALL resting text and cards strictly inside \`safe\`. Keep entrance/exit slide travel gentle (\`<= safe.S * 0.06\`) and clamped inside \`safe\` so text NEVER clips off the left or right edge!
+4. CARDS & INTERNAL PADDING: Whenever drawing a card, call \`const inner = api.drawCard(ctx, cardRect, ...)\` and render text inside \`inner\` using \`api.drawTextInRect(ctx, ..., inner, { align: 'left', ... })\`. Never place text at \`card.x\` with \`align: 'center'\`.
+5. COMPOSITION & VERTICAL BALANCE: ${isPortrait ? 'Design for portrait framing: occupy upper, center, and lower bands of `safe` purposefully (e.g. header/eyebrow top, bespoke animated visual center, stat/card/caption lower) so scenes feel rich and balanced with zero huge dead vertical voids.' : 'Maintain clear visual hierarchy, strong focal scale contrast (headline vs body), and balanced negative space.'}
+6. ZERO BLANK FRAMES & CLEAN TRANSITIONS: Paint a full opaque multi-stop background gradient + subtle continuous motion layer across [0, duration] BEFORE drawing scenes. Keep transitions smooth and avoid overlapping legible scene layers with conflicting text rects.
+7. VISUAL VARIETY: Each scene must implement custom Canvas 2D visuals matching its visualConcept and motif (charts, rings, pathways, split panels, timelines, custom highlights) rather than repeating identical plain cards in consecutive scenes.
+8. TYPOGRAPHY & LANGUAGE SAFETY: Use \`api.drawTextInRect\` or \`api.drawTextBox\` with \`fontFamily: "${plan.fontFamily}"\`, \`language: "${plan.language}"\`, ${isComplexIndicOrArabic ? 'lineHeight >= 1.34' : 'lineHeight >= 1.24'}, readable mobile font sizes (titles >= \`safe.S * 0.052\`, body >= \`safe.S * 0.032\`), and NEVER emit raw \`ctx.fillText\` or English placeholder text inside non-English scenes.`;
 
   const planJson = JSON.stringify(
     {
@@ -534,7 +547,7 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
       : '',
     `Original ${analysis.inputMode === 'script' ? 'Script' : 'Idea'} Language (${analysis.language}):\n${analysis.sourceText.slice(0, 1200)}`,
     `Creative Plan JSON:\n${planJson}`,
-    `Remember: Output ONLY valid strict-mode JavaScript defining top-level helpers/constants and \`function renderFrame(ctx, state, api)\`. Do NOT wrap in markdown backticks if possible, and do NOT emit import/export or forbidden browser globals.`,
+    `Remember: Output ONLY valid strict-mode JavaScript defining top-level helpers/constants and \`function renderFrame(ctx, state, api)\`. Use \`api.getSafeRect(state)\`, \`api.drawCard(...)\`, and \`api.drawTextInRect(...)\` so every title, body line, and card text stays comfortably inside safe bounds and card padding. Do NOT wrap in markdown backticks if possible, and do NOT emit import/export or forbidden browser globals.`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -551,7 +564,8 @@ function buildRepairPrompt(params: {
 }): { systemInstruction: string; prompt: string } {
   return {
     systemInstruction: `You are repairing an HTML5 Canvas 2D \`renderFrame(ctx, state, api)\` JavaScript module.
-Fix ONLY the reported syntax/security/runtime issues while keeping all scenes, visual richness, and target language (${params.plan.language}) intact.
+Fix ALL reported syntax/security/runtime/layout/clipping/padding/overlap issues while keeping all scenes, visual richness, and target language (${params.plan.language}) intact.
+When fixing text clipping, card padding, or overlap issues, use \`const safe = api.getSafeRect(state)\`, \`const inner = api.drawCard(ctx, cardRect, ...)\`, and \`api.drawTextInRect(ctx, text, rect, opts)\` with \`lineHeight >= 1.34\` for Bengali/Hindi/Arabic.
 Output ONLY the complete repaired JavaScript code (no markdown fences, no prose).`,
     prompt: `Errors to fix:\n${params.errors.map((e, i) => `${i + 1}. ${e}`).join('\n')}\n\nTarget dimensions: ${params.width}x${params.height}, duration: ${params.plan.totalDuration}s.\n\nBroken Code:\n${params.brokenCode}`,
   };
@@ -564,7 +578,8 @@ function buildBestPolishPrompt(params: {
 }): { systemInstruction: string; prompt: string } {
   return {
     systemInstruction: `You are a Lead Motion Designer reviewing an executable Canvas 2D video program.
-Upgrade visual choreography, easing curves, secondary motion details (accent strokes, subtle kinetic typography reveals, clean scene crossfades, zero text overlap), and ensure all content matches language "${params.plan.language}" without English placeholders.
+Upgrade visual choreography, easing curves, secondary motion details (accent strokes, subtle kinetic typography reveals, clean scene crossfades, strong visual hierarchy, varied layouts without consecutive repetition, balanced vertical composition, zero text overlap), and ensure all text respects \`api.getSafeRect(state)\` and \`api.drawCard\` inner padding via \`api.drawTextInRect\`.
+Ensure all content matches language "${params.plan.language}" without English placeholders and preserves original script meaning.
 Keep \`function renderFrame(ctx, state, api)\` deterministic and strictly free of DOM/browser globals.
 Output ONLY the complete upgraded JavaScript code.`,
     prompt: `Review & polish this ${params.plan.totalDuration}s Canvas 2D video program for "${params.plan.title}" (${params.analysis.inputMode} mode, language=${params.plan.language}):\n\n${params.code}`,
@@ -610,6 +625,10 @@ function validateAndSmokeTest(params: {
     };
   }
 
+  const sceneMidpoints = params.plan.scenes.map((scene) =>
+    Number(((scene.start + scene.end) * 0.5).toFixed(2))
+  );
+
   const smoke = runHeadlessCodeSmokeTest({
     code: validation.sanitizedCode,
     meta: {
@@ -621,6 +640,7 @@ function validateAndSmokeTest(params: {
       totalDuration: params.plan.totalDuration,
       language: params.plan.language,
     },
+    sceneMidpoints,
   });
 
   return {

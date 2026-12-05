@@ -1632,4 +1632,498 @@ test('Failover 10: repair pass 2 does not switch when fallbackOrder is empty', a
   }
 });
 
+function createRuntimeApiTester(width = 720, height = 1280) {
+  const fnFactory = new vm.Script(`${SANDBOX_RUNTIME_API_SOURCE}; __apiResult = createVideoRuntimeApi();`);
+  const sandbox = { Math, Number, String, Array, Object, Boolean, RegExp, Intl, __apiResult: null };
+  fnFactory.runInNewContext(sandbox);
+  const api = sandbox.__apiResult;
+
+  let matrix = [1, 0, 0, 1, 0, 0];
+  const stack = [];
+  const drawnTexts = [];
+  const drawnRects = [];
+  let pendingRect = null;
+
+  function parsePx(font) {
+    const m = String(font || '').match(/(\d+(?:\.\d+)?)px/);
+    return m ? Number(m[1]) : 24;
+  }
+
+  function measureWidth(str, font) {
+    const s = String(str || '');
+    const px = parsePx(font);
+    let w = 0;
+    for (const ch of s) {
+      const code = ch.codePointAt(0) || 0;
+      if (/\s/.test(ch)) w += px * 0.3;
+      else if (code >= 0x0980 && code <= 0x09ff) w += px * 0.58;
+      else if (/[A-ZMW@]/.test(ch)) w += px * 0.68;
+      else w += px * 0.52;
+    }
+    return w;
+  }
+
+  const ctx = {
+    canvas: { width, height },
+    globalAlpha: 1,
+    font: '700 24px Inter',
+    textAlign: 'left',
+    textBaseline: 'alphabetic',
+    fillStyle: '#fff',
+    strokeStyle: '#fff',
+    lineWidth: 1,
+    shadowColor: 'transparent',
+    shadowBlur: 0,
+    shadowOffsetX: 0,
+    shadowOffsetY: 0,
+    save() {
+      stack.push({
+        m: [...matrix],
+        globalAlpha: this.globalAlpha,
+        font: this.font,
+        textAlign: this.textAlign,
+        textBaseline: this.textBaseline,
+      });
+    },
+    restore() {
+      const prev = stack.pop();
+      if (prev) {
+        matrix = prev.m;
+        this.globalAlpha = prev.globalAlpha;
+        this.font = prev.font;
+        this.textAlign = prev.textAlign;
+        this.textBaseline = prev.textBaseline;
+      }
+    },
+    translate(tx, ty) {
+      matrix = [
+        matrix[0],
+        matrix[1],
+        matrix[2],
+        matrix[3],
+        matrix[0] * tx + matrix[2] * ty + matrix[4],
+        matrix[1] * tx + matrix[3] * ty + matrix[5],
+      ];
+    },
+    scale(sx, sy) {
+      matrix = [matrix[0] * sx, matrix[1] * sx, matrix[2] * sy, matrix[3] * sy, matrix[4], matrix[5]];
+    },
+    getTransform() {
+      return { a: matrix[0], b: matrix[1], c: matrix[2], d: matrix[3], e: matrix[4], f: matrix[5] };
+    },
+    beginPath() {
+      pendingRect = null;
+    },
+    closePath() {},
+    moveTo() {},
+    lineTo() {},
+    quadraticCurveTo() {},
+    arc() {},
+    clip() {},
+    rect(x, y, w, h) {
+      pendingRect = { x, y, w, h };
+    },
+    roundRect(x, y, w, h) {
+      pendingRect = { x, y, w, h };
+    },
+    fill() {
+      if (pendingRect) {
+        drawnRects.push({
+          x: matrix[4] + pendingRect.x * matrix[0],
+          y: matrix[5] + pendingRect.y * matrix[3],
+          w: pendingRect.w * matrix[0],
+          h: pendingRect.h * matrix[3],
+        });
+      }
+    },
+    stroke() {},
+    fillRect(x, y, w, h) {
+      drawnRects.push({
+        x: matrix[4] + x * matrix[0],
+        y: matrix[5] + y * matrix[3],
+        w: w * matrix[0],
+        h: h * matrix[3],
+      });
+    },
+    measureText(txt) {
+      const w = measureWidth(txt, this.font);
+      const align = String(this.textAlign || 'left').toLowerCase();
+      const leftExt = align === 'center' ? w / 2 : align === 'right' ? w : 1;
+      const rightExt = align === 'center' ? w / 2 : align === 'right' ? 1 : w;
+      return {
+        width: w,
+        actualBoundingBoxLeft: leftExt,
+        actualBoundingBoxRight: rightExt,
+      };
+    },
+    fillText(txt, x, y) {
+      const w = measureWidth(txt, this.font) * matrix[0];
+      const wx = matrix[4] + x * matrix[0];
+      const wy = matrix[5] + y * matrix[3];
+      const align = String(this.textAlign || 'left').toLowerCase();
+      const left = align === 'center' ? wx - w / 2 : align === 'right' ? wx - w : wx;
+      const right = left + w;
+      drawnTexts.push({
+        text: String(txt),
+        left,
+        right,
+        width: w,
+        y: wy,
+        fontSize: parsePx(this.font),
+        align,
+      });
+    },
+  };
+
+  return { api, ctx, drawnTexts, drawnRects };
+}
+
+test('Bug 1 Repro (14s Bengali left-edge overflow): box-left drawTextBox and drawTextInRect keep Bengali & mixed text inside safe bounds without grapheme corruption', () => {
+  const { api, ctx, drawnTexts } = createRuntimeApiTester(720, 1280);
+  const safe = api.getSafeRect({ width: 720, height: 1280 });
+  assert.ok(safe.x >= 48 && safe.right <= 720 - 48, `safe margin expected >= 48px, got ${safe.x}`);
+
+  // Reproduce the exact bug pattern at t=14s: passing box left-edge x = w*0.08 with align: 'center'
+  const bnHeadline = 'বাংলাদেশের সৌরশক্তি বিপ্লব এখন দ্রুত এগিয়ে চলছে প্রতিটি গ্রাম ও শহরে';
+  api.drawTextBox(ctx, bnHeadline, {
+    x: 720 * 0.08,
+    y: 1280 * 0.45,
+    maxWidth: 720 * 0.84,
+    maxHeight: 280,
+    fontSize: 48,
+    align: 'center',
+    language: 'bn',
+    fontFamily: 'Noto Sans Bengali',
+  });
+
+  // Also test drawTextInRect with mixed Bengali + English and all alignments
+  api.drawTextInRect(
+    ctx,
+    'SolarGrid ২০২৫ সালে ৪২% বৃদ্ধি পেয়েছে — বাংলাদেশের গ্রিন এনার্জি রূপান্তর',
+    { x: safe.x, y: 520, w: safe.w, h: 240 },
+    { fontSize: 38, align: 'left', language: 'bn', fontFamily: 'Noto Sans Bengali' }
+  );
+  api.drawTextInRect(
+    ctx,
+    'একটি দীর্ঘ বাংলা অনুচ্ছেদ যা সঠিকভাবে নিরাপদ সীমানার ভেতরে র‍্যাপ হওয়া উচিত এবং শেষ লাইনে ভাঙা যুক্তাক্ষর তৈরি করবে না',
+    { x: safe.x, y: 800, w: safe.w, h: 160 },
+    { fontSize: 34, maxLines: 2, align: 'right', language: 'bn', fontFamily: 'Noto Sans Bengali' }
+  );
+
+  assert.ok(drawnTexts.length >= 4, 'expected multiple wrapped text lines');
+  for (const item of drawnTexts) {
+    assert.ok(
+      item.left >= 12,
+      `expected left >= 12px (no left-edge clip), got ${item.left.toFixed(1)} for "${item.text}"`
+    );
+    assert.ok(
+      item.right <= 720 - 12,
+      `expected right <= 708px, got ${item.right.toFixed(1)} for "${item.text}"`
+    );
+    assert.ok(!/[\uD800-\uDFFF]/.test(item.text), 'never split UTF-16 surrogate pairs');
+    assert.ok(!/\u09CD$/.test(item.text.replace(/\.\.\.$/, '')), 'never end truncated line with dangling Bengali virama');
+  }
+
+  // Gentle resting slide offset inside canvas clamps safely without leaving frame
+  const beforeLen = drawnTexts.length;
+  ctx.save();
+  ctx.translate(-35, 0);
+  api.drawTextInRect(
+    ctx,
+    'সুরক্ষিত বাংলা শিরোনাম',
+    { x: safe.x, y: 200, w: safe.w, h: 120 },
+    { fontSize: 42, align: 'left', language: 'bn' }
+  );
+  ctx.restore();
+  for (const item of drawnTexts.slice(beforeLen)) {
+    assert.ok(item.left >= 12, `gentle animated translate should clamp inside safe edge, got ${item.left}`);
+  }
+});
+
+test('Bug 2 Repro (20-28s card internal padding): drawCard inner rect and legacy card drawTextBox respect internal padding', () => {
+  const { api, ctx, drawnTexts } = createRuntimeApiTester(720, 1280);
+  const safe = api.getSafeRect({ width: 720, height: 1280 });
+  const cardRect = { x: safe.x, y: 780, w: safe.w, h: 280 };
+
+  const inner = api.drawCard(ctx, cardRect, {
+    fill: 'rgba(15, 23, 42, 0.9)',
+    accentColor: '#F5C451',
+    accentSide: 'left',
+  });
+  assert.ok(inner.padX >= 20, `expected generous horizontal card padding, got ${inner.padX}`);
+  assert.ok(inner.x >= cardRect.x + inner.padX, 'inner rect must start past card left padding');
+
+  api.drawTextInRect(
+    ctx,
+    'কার্ডের ভেতরের টেক্সট অবশ্যই বাম এবং ডান প্যাডিং মেনে চলবে',
+    inner,
+    { fontSize: 34, align: 'left', language: 'bn', fontFamily: 'Noto Sans Bengali' }
+  );
+
+  // Also test the legacy bug where a card passes x = cardX + 28 with omitted align (default center)
+  const legacyPad = 32;
+  api.drawTextBox(ctx, 'প্রথম ধাপের লক্ষ্য পূরণ হয়েছে', {
+    x: cardRect.x + legacyPad,
+    y: 480,
+    maxWidth: cardRect.w - legacyPad * 2,
+    maxHeight: 120,
+    fontSize: 34,
+    language: 'bn',
+    fontFamily: 'Noto Sans Bengali',
+  });
+
+  assert.ok(drawnTexts.length >= 2);
+  for (const item of drawnTexts) {
+    assert.ok(
+      item.left >= cardRect.x + 20,
+      `card text too close or outside left edge: left=${item.left.toFixed(1)}, cardX=${cardRect.x}`
+    );
+    assert.ok(
+      item.right <= cardRect.x + cardRect.w - 20,
+      `card text exceeds right padding: right=${item.right.toFixed(1)}, cardRight=${cardRect.x + cardRect.w}`
+    );
+  }
+});
+
+test('Multi-aspect (9:16, 16:9, 1:1, 4:5) & multi-resolution (480p, 720p, 1080p) render cleanly via shared sandbox helpers', () => {
+  const html = buildSandboxIframeHtml();
+  assert.ok(html.includes('getSafeRect'), 'sandbox HTML exposes getSafeRect');
+  assert.ok(html.includes('drawCard'), 'sandbox HTML exposes drawCard');
+  assert.ok(html.includes('drawTextInRect'), 'sandbox HTML exposes drawTextInRect');
+
+  const safeLayoutCode = `
+function renderFrame(ctx, state, api) {
+  const safe = api.getSafeRect(state);
+  const bg = ctx.createLinearGradient(0, 0, state.width, state.height);
+  bg.addColorStop(0, '#0b1020');
+  bg.addColorStop(1, '#1a2340');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, state.width, state.height);
+
+  const st1 = api.sceneTiming(state.t, 0, 15, 0.4, 0.4);
+  if (st1.active) {
+    ctx.save();
+    ctx.globalAlpha = st1.opacity;
+    api.drawTextInRect(
+      ctx,
+      'পরিচ্ছন্ন শক্তির নতুন অধ্যায় শুরু হচ্ছে আজ',
+      { x: safe.x, y: safe.y, w: safe.w, h: safe.h * 0.28 },
+      { fontSize: Math.round(safe.S * 0.072), fontWeight: 700, color: '#F8FAFC', align: 'center', language: 'bn' }
+    );
+    api.drawProgressRing(ctx, safe.cx, safe.y + safe.h * 0.48, safe.S * 0.12, safe.S * 0.016, st1.progress, 'rgba(255,255,255,0.16)', '#F5C451');
+    const inner = api.drawCard(ctx, { x: safe.x, y: safe.y + safe.h * 0.68, w: safe.w, h: safe.h * 0.26 }, { accentColor: '#F5C451' });
+    api.drawTextInRect(
+      ctx,
+      'প্রতি বছর ৪২% বেশি উৎপাদন এবং নির্ভরযোগ্য গ্রিড সরবরাহ',
+      inner,
+      { fontSize: Math.round(safe.S * 0.044), color: '#E2E8F0', align: 'left', language: 'bn' }
+    );
+    ctx.restore();
+  }
+
+  const st2 = api.sceneTiming(state.t, 15, 30, 0.4, 0.3);
+  if (st2.active) {
+    ctx.save();
+    ctx.globalAlpha = st2.opacity;
+    const card2 = api.drawCard(ctx, { x: safe.x, y: safe.y + safe.h * 0.1, w: safe.w, h: safe.h * 0.35 }, { accentColor: '#38BDF8', accentSide: 'top' });
+    api.drawTextInRect(
+      ctx,
+      'SolarGrid 2026 Growth & Reliability Report',
+      card2,
+      { fontSize: Math.round(safe.S * 0.056), fontWeight: 700, color: '#F8FAFC', align: 'center', language: 'en' }
+    );
+    api.drawTextInRect(
+      ctx,
+      'Balanced lower caption inside safe region',
+      { x: safe.x, y: safe.y + safe.h * 0.62, w: safe.w, h: safe.h * 0.26 },
+      { fontSize: Math.round(safe.S * 0.042), color: '#CBD5E1', align: 'center', language: 'en' }
+    );
+    ctx.restore();
+  }
+}
+`;
+
+  const targets = [
+    { aspect: '9:16', width: 480, height: 854 },
+    { aspect: '9:16', width: 720, height: 1280 },
+    { aspect: '9:16', width: 1080, height: 1920 },
+    { aspect: '16:9', width: 1280, height: 720 },
+    { aspect: '16:9', width: 1920, height: 1080 },
+    { aspect: '1:1', width: 720, height: 720 },
+    { aspect: '4:5', width: 720, height: 900 },
+  ];
+
+  for (const t of targets) {
+    const res = runHeadlessCodeSmokeTest({
+      code: safeLayoutCode,
+      meta: {
+        title: 'Multi Aspect Smoke',
+        aspect: t.aspect,
+        width: t.width,
+        height: t.height,
+        fps: 24,
+        totalDuration: 30,
+        language: 'bn',
+      },
+      sceneMidpoints: [7.5, 14, 24],
+    });
+    assert.equal(
+      res.ok,
+      true,
+      `expected ${t.aspect} ${t.width}x${t.height} to pass headless audit, got errors: ${res.errors.join(' | ')}`
+    );
+  }
+});
+
+test('Headless evaluator catches left-edge overflow, card padding violation, and overlapping text; Stage 3 auto-repairs', async () => {
+  // 1) Left-edge overflow at 14s
+  const clippedCode = `
+function renderFrame(ctx, state) {
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(0, 0, state.width, state.height);
+  if (state.t >= 12 && state.t <= 18) {
+    ctx.font = '700 44px Noto Sans Bengali';
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'left';
+    ctx.fillText('বাম দিকে কেটে যাওয়া বাংলা টেক্সট', -40, 640);
+  } else {
+    ctx.font = '700 40px Inter';
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.fillText('Safe frame', state.width / 2, state.height / 2);
+  }
+}
+`;
+  const clippedRes = runHeadlessCodeSmokeTest({
+    code: clippedCode,
+    meta: { title: 'Clip', aspect: '9:16', width: 720, height: 1280, fps: 24, totalDuration: 30, language: 'bn' },
+    sceneMidpoints: [14],
+  });
+  assert.equal(clippedRes.ok, false);
+  assert.ok(clippedRes.errors.some((e) => /overflow/i.test(e)));
+
+  // 2) Card internal padding violation at 24s
+  const unpaddedCardCode = `
+function renderFrame(ctx, state) {
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(0, 0, state.width, state.height);
+  ctx.fillStyle = 'rgba(30,41,59,0.9)';
+  ctx.beginPath();
+  ctx.roundRect(80, 760, 560, 260, 18);
+  ctx.fill();
+  ctx.font = '600 32px Inter';
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'left';
+  ctx.fillText('Text hugging card left border', 82, 860);
+}
+`;
+  const cardRes = runHeadlessCodeSmokeTest({
+    code: unpaddedCardCode,
+    meta: { title: 'Card', aspect: '9:16', width: 720, height: 1280, fps: 24, totalDuration: 30, language: 'en' },
+    sceneMidpoints: [24],
+  });
+  assert.equal(cardRes.ok, false);
+  assert.ok(cardRes.errors.some((e) => /violates card padding/i.test(e)));
+
+  // 3) Overlapping text lines
+  const overlapCode = `
+function renderFrame(ctx, state) {
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(0, 0, state.width, state.height);
+  ctx.font = '700 44px Inter';
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('First Headline Overlapping', state.width / 2, 500);
+  ctx.fillText('Second Headline Same Spot', state.width / 2, 508);
+}
+`;
+  const overlapRes = runHeadlessCodeSmokeTest({
+    code: overlapCode,
+    meta: { title: 'Overlap', aspect: '9:16', width: 720, height: 1280, fps: 24, totalDuration: 15, language: 'en' },
+  });
+  assert.equal(overlapRes.ok, false);
+  assert.ok(overlapRes.errors.some((e) => /overlapping text/i.test(e)));
+
+  // 4) Engine catches clipped Stage 2 code at scene midpoint 14s and triggers Stage 3 repair
+  let repairPromptSeen = '';
+  const transport = async (prompt) => {
+    if (prompt.includes('Return JSON with keys:')) {
+      return {
+        text: JSON.stringify({
+          title: 'সৌরশক্তি গল্প',
+          language: 'bn',
+          totalDuration: 30,
+          palette: ['#0b1020', '#162038', '#F5C451', '#38BDF8', '#f8fafc', '#94a3b8'],
+          fontFamily: 'Noto Sans Bengali',
+          visualStyle: 'Bespoke Bengali motion',
+          scenes: [
+            { id: 's1', label: 'শুরু', start: 0, end: 10, visualConcept: 'Intro', primaryText: 'সৌরশক্তি', secondaryText: 'নতুন শুরু', motif: 'ring', transition: 'fade' },
+            { id: 's2', label: 'মূল তথ্য', start: 10, end: 20, visualConcept: 'Mid', primaryText: 'বাংলা তথ্য', secondaryText: 'দ্রুত উন্নতি', motif: 'chart', transition: 'fade' },
+            { id: 's3', label: 'উপসংহার', start: 20, end: 30, visualConcept: 'Card', primaryText: 'সফল ফলাফল', secondaryText: 'নিরাপদ ভবিষ্যৎ', motif: 'card', transition: 'fade' },
+          ],
+        }),
+        modelUsed: 'gemini-2.5-flash',
+        usedFallback: false,
+        attempts: 1,
+        finishReason: 'STOP',
+        usage: { prompt: 40, output: 100, thoughts: 0, total: 140 },
+        raw: null,
+      };
+    }
+    if (prompt.includes('Errors to fix:')) {
+      repairPromptSeen = prompt;
+      return {
+        text: `
+function renderFrame(ctx, state, api) {
+  const safe = api.getSafeRect(state);
+  ctx.fillStyle = '#0b1020';
+  ctx.fillRect(0, 0, state.width, state.height);
+  const inner = api.drawCard(ctx, { x: safe.x, y: safe.y + safe.h * 0.35, w: safe.w, h: safe.h * 0.3 }, { accentColor: '#F5C451' });
+  api.drawTextInRect(ctx, 'বাংলাদেশের সৌরশক্তি দ্রুত এগিয়ে যাচ্ছে', inner, { fontSize: Math.round(safe.S * 0.052), color: '#f8fafc', align: 'left', language: 'bn' });
+}
+`,
+        modelUsed: 'gemini-2.5-flash',
+        usedFallback: false,
+        attempts: 1,
+        finishReason: 'STOP',
+        usage: { prompt: 50, output: 100, thoughts: 0, total: 150 },
+        raw: null,
+      };
+    }
+    return {
+      text: clippedCode,
+      modelUsed: 'gemini-2.5-flash',
+      usedFallback: false,
+      attempts: 1,
+      finishReason: 'STOP',
+      usage: { prompt: 50, output: 100, thoughts: 0, total: 150 },
+      raw: null,
+    };
+  };
+
+  const result = await runCodeToVideoEngine(
+    {
+      title: 'সৌরশক্তি গল্প',
+      mode: 'idea',
+      inputMode: 'describe',
+      promptText: 'বাংলাদেশের সৌরশক্তি অগ্রগতি নিয়ে একটি ৩০ সেকেন্ডের ভিডিও তৈরি করো।',
+      scriptText: '',
+      aspect: '9:16',
+      duration: '30s',
+      resolution: '720p',
+      model: 'gemini-2.5-flash',
+      availableModels: TEST_FAILOVER_MODELS,
+      suppressSwitchToast: true,
+      transport,
+    },
+    { qualityMode: 'fast', fps: 24, availableModels: TEST_FAILOVER_MODELS }
+  );
+
+  assert.ok(repairPromptSeen.includes('Errors to fix:'), 'expected Stage 3 repair to be triggered for clipped layout');
+  assert.ok(/overflow/i.test(repairPromptSeen), 'expected overflow diagnostic in repair prompt');
+  assert.ok(result.videoCode.code.includes('api.drawTextInRect'), 'expected repaired code to be returned');
+});
+
+
 
