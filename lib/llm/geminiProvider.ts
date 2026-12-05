@@ -52,6 +52,9 @@ export function classifyLlmError(err: unknown, requestedModel?: string): LlmErro
     usage,
     attempts: apiErr?.attempts,
     waitedMs: apiErr?.waitedMs,
+    elapsedMs: apiErr?.elapsedMs,
+    timeoutPhase: apiErr?.timeoutPhase,
+    sawOverload: apiErr?.sawOverload,
     modelChain: apiErr?.modelChain,
     cause: err,
   };
@@ -92,6 +95,7 @@ export function classifyLlmError(err: unknown, requestedModel?: string): LlmErro
     return new LlmOverloadedError(msg, {
       ...metaOpts,
       status: status ?? 503,
+      sawOverload: true,
     });
   }
 
@@ -104,7 +108,22 @@ export function classifyLlmError(err: unknown, requestedModel?: string): LlmErro
     lower.includes('per-call cap') ||
     lower.includes('deadline')
   ) {
-    return new LlmTimeoutError(msg, { ...metaOpts, status: status ?? 504 });
+    const inferredPhase =
+      apiErr?.timeoutPhase ??
+      (lower.includes('deadline')
+        ? 'global_deadline'
+        : lower.includes('per-call cap')
+          ? 'per_call_cap'
+          : lower.includes('first token') || lower.includes('first response')
+            ? 'ttft'
+            : lower.includes('stalled')
+              ? 'stream_idle'
+              : undefined);
+    return new LlmTimeoutError(msg, {
+      ...metaOpts,
+      status: status ?? 504,
+      timeoutPhase: inferredPhase,
+    });
   }
 
   if (isGenuineNetworkError(err) && status === undefined) {
@@ -224,6 +243,7 @@ export class GeminiProvider implements LlmProvider {
         signal: request.signal,
         suppressToast: request.suppressToast ?? true,
         idleTimeoutMs: request.idleTimeoutMs,
+        firstTokenTimeoutMs: request.firstTokenTimeoutMs,
         timeoutMs: request.timeoutMs,
         maxAttempts: request.maxAttempts,
         onChunk: request.onChunk,
@@ -284,6 +304,7 @@ export function createTransportLlmProvider(
           signal: request.signal,
           suppressToast: request.suppressToast ?? true,
           idleTimeoutMs: request.idleTimeoutMs,
+          firstTokenTimeoutMs: request.firstTokenTimeoutMs,
           timeoutMs: request.timeoutMs,
           maxAttempts: request.maxAttempts,
           onChunk: request.onChunk,

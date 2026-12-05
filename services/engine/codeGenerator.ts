@@ -498,10 +498,25 @@ export async function runCodeToVideoEngine(
             ? input.customDurationSeconds || 45
             : 45;
 
+  const hasSkill = Boolean(input.skill?.skill);
   let deadline = input.deadlineOverrideMs
     ? new GlobalDeadline(input.deadlineOverrideMs)
-    : GlobalDeadline.forTargetSeconds(requestedDurSec);
-  report.deadlineMs = deadline.budgetMs;
+    : GlobalDeadline.forCodeVideoStages({
+        targetSeconds: requestedDurSec,
+        hasSkill,
+        qualityMode,
+      });
+  report.deadlineMs = deadline.effectiveBudgetMs();
+
+  const estimateStageRemainingSec = (pct: number): number => {
+    const planEst = 10;
+    const codeWriteEst = requestedDurSec > 60 ? 32 : 24;
+    const polishEst = qualityMode === 'best' ? 18 : 0;
+    const skillEst = hasSkill ? 8 : 0;
+    const totalEst = Math.max(12, skillEst + planEst + codeWriteEst + polishEst);
+    const fracRemaining = Math.max(0, 1 - Math.min(100, Math.max(0, pct)) / 100);
+    return Math.max(1, Math.round(totalEst * fracRemaining));
+  };
 
   const isolated = normalizeAndIsolateVideoInput(input);
   const resolvedMode = isolated.resolvedMode;
@@ -544,9 +559,11 @@ export async function runCodeToVideoEngine(
         onStatus: (message, percent) => {
           input.onProgress?.({
             stage: 'plan',
+            stageLabel: 'Applying Skill',
             message,
             percent,
             modelUsed: resolvedInitialModel,
+            estimatedRemainingSec: estimateStageRemainingSec(percent),
           });
         },
       });
@@ -599,9 +616,11 @@ export async function runCodeToVideoEngine(
 
     input.onProgress?.({
       stage: 'plan',
+      stageLabel: 'Analysing input',
       message: 'Understanding request & planning video...',
       percent: 6,
       modelUsed: resolvedInitialModel,
+      estimatedRemainingSec: estimateStageRemainingSec(6),
     });
 
     const tAnalysis0 = performance.now();
@@ -619,9 +638,20 @@ export async function runCodeToVideoEngine(
     report.recordStageTime('analysis', performance.now() - tAnalysis0);
     report.requestedDurationSec = analysis.targetSeconds;
 
-    if (!input.deadlineOverrideMs && analysis.targetSeconds > 60 && deadline.budgetMs < 150_000) {
-      deadline = new GlobalDeadline(150_000, deadline.startedAt);
-      report.deadlineMs = deadline.budgetMs;
+    if (!input.deadlineOverrideMs && analysis.targetSeconds > 60) {
+      const upgraded = GlobalDeadline.forCodeVideoStages({
+        targetSeconds: analysis.targetSeconds,
+        hasSkill,
+        qualityMode,
+      });
+      if (upgraded.budgetMs > deadline.budgetMs) {
+        const next = new GlobalDeadline(upgraded.budgetMs, deadline.startedAt);
+        if (deadline.retryWaitExtensionMs > 0) {
+          next.grantRetryWait(deadline.retryWaitExtensionMs);
+        }
+        deadline = next;
+        report.deadlineMs = deadline.effectiveBudgetMs();
+      }
     }
 
     const effectiveRes: VideoResolution =
@@ -632,9 +662,11 @@ export async function runCodeToVideoEngine(
     // STAGE 1: Creative Director Plan
     input.onProgress?.({
       stage: 'plan',
+      stageLabel: 'Planning video',
       message: 'Planning scenes, pacing & motion direction...',
       percent: 12,
       modelUsed: resolvedInitialModel,
+      estimatedRemainingSec: estimateStageRemainingSec(12),
     });
 
     const planPrompts = buildDirectorPlanPrompts({
@@ -651,6 +683,7 @@ export async function runCodeToVideoEngine(
     const tPlan0 = performance.now();
     const planCall = await executeStreamTextCall({
       label: 'code-video-plan',
+      stage: 'Planning video',
       prompt: planPrompts.prompt,
       systemInstruction: planPrompts.systemInstruction,
       model: input.model,
@@ -662,8 +695,11 @@ export async function runCodeToVideoEngine(
       report,
       provider,
       transport: input.transport,
+      callTimeoutMs: 50_000,
+      firstTokenTimeoutMs: 35_000,
+      idleTimeoutMs: 25_000,
     });
-    report.recordCall(planCall.res, 'code-video-plan', planCall.startAbsMs);
+    report.recordCall(planCall.res, 'code-video-plan', planCall.startAbsMs, false, 'Planning video');
     report.recordStageTime('plan', performance.now() - tPlan0);
 
     let modelUsed = planCall.res.modelUsed || resolvedInitialModel;
@@ -681,10 +717,12 @@ export async function runCodeToVideoEngine(
     // STAGE 2: Write Actual Executable Canvas 2D Video Code
     input.onProgress?.({
       stage: 'scenes',
+      stageLabel: 'Writing video code',
       message: `Writing executable motion code (${creativePlan.scenes.length} beats)...`,
       percent: 24,
       totalScenes: creativePlan.scenes.length,
       modelUsed,
+      estimatedRemainingSec: estimateStageRemainingSec(24),
     });
 
     const codePrompts = buildCodeWriterPrompts({
@@ -698,9 +736,11 @@ export async function runCodeToVideoEngine(
       skillDirectionNotes: skillDirectionNotes || undefined,
     });
 
+    const writeTimeoutMs = analysis.targetSeconds > 60 ? 120_000 : 100_000;
     const tWrite0 = performance.now();
     const writeCall = await executeStreamTextCall({
       label: 'code-video-write',
+      stage: 'Writing video code',
       prompt: codePrompts.prompt,
       systemInstruction: codePrompts.systemInstruction,
       model: modelUsed || input.model,
@@ -712,29 +752,36 @@ export async function runCodeToVideoEngine(
       report,
       provider,
       transport: input.transport,
+      callTimeoutMs: writeTimeoutMs,
+      firstTokenTimeoutMs: 55_000,
+      idleTimeoutMs: 25_000,
       onChunk: (textSoFar) => {
         const approxRatio = Math.min(1, textSoFar.length / 6500);
-        const pct = Math.round(24 + approxRatio * 56);
+        const pct = Math.min(80, Math.round(24 + approxRatio * 56));
         input.onProgress?.({
           stage: 'scenes',
+          stageLabel: 'Writing video code',
           message: 'Writing executable Canvas 2D animation code...',
-          percent: Math.min(80, pct),
+          percent: pct,
           totalScenes: creativePlan.scenes.length,
           modelUsed,
+          estimatedRemainingSec: estimateStageRemainingSec(pct),
         });
       },
     });
-    report.recordCall(writeCall.res, 'code-video-write', writeCall.startAbsMs);
+    report.recordCall(writeCall.res, 'code-video-write', writeCall.startAbsMs, false, 'Writing video code');
     report.recordStageTime('codeWrite', performance.now() - tWrite0);
     modelUsed = writeCall.res.modelUsed || modelUsed;
 
     // STAGE 3: Validate & Dry-Run Smoke Test + Auto Repair Loop
     input.onProgress?.({
       stage: 'scenes',
+      stageLabel: 'Verifying video code',
       message: 'Verifying sandbox safety & frame execution...',
       percent: 84,
       totalScenes: creativePlan.scenes.length,
       modelUsed,
+      estimatedRemainingSec: estimateStageRemainingSec(84),
     });
 
     let currentCheck = validateAndSmokeTest({
@@ -748,16 +795,28 @@ export async function runCodeToVideoEngine(
 
     for (let repairAttempt = 1; repairAttempt <= 2 && !currentCheck.ok; repairAttempt++) {
       if (deadline.isExpired(4000)) {
-        throw new DeadlineExceededError(
-          `Time budget reached before repairing generated video code (${currentCheck.errors[0] || 'validation error'}).`
+        const err = new DeadlineExceededError(
+          `Time budget reached before repairing generated video code (${currentCheck.errors[0] || 'validation error'}).`,
+          {
+            stage: 'Repairing video code',
+            callLabel: `code-video-repair-${repairAttempt}`,
+            elapsedMs: deadline.elapsedMs(),
+            waitedMs: report.waitedMs,
+            model: modelUsed,
+            modelChain: report.modelChain,
+          }
         );
+        throw err;
       }
+      const repairPct = 85 + repairAttempt * 2;
       input.onProgress?.({
         stage: 'scenes',
+        stageLabel: 'Repairing video code',
         message: `Fixing generated video code (pass ${repairAttempt}/2)...`,
-        percent: 85 + repairAttempt * 2,
+        percent: repairPct,
         totalScenes: creativePlan.scenes.length,
         modelUsed,
+        estimatedRemainingSec: estimateStageRemainingSec(repairPct),
       });
 
       const repairPrompts = buildRepairPrompt({
@@ -770,6 +829,7 @@ export async function runCodeToVideoEngine(
 
       const repairCall = await executeStreamTextCall({
         label: `code-video-repair-${repairAttempt}`,
+        stage: 'Repairing video code',
         prompt: repairPrompts.prompt,
         systemInstruction: repairPrompts.systemInstruction,
         model: modelUsed || input.model,
@@ -781,8 +841,17 @@ export async function runCodeToVideoEngine(
         report,
         provider,
         transport: input.transport,
+        callTimeoutMs: 65_000,
+        firstTokenTimeoutMs: 40_000,
+        idleTimeoutMs: 25_000,
       });
-      report.recordCall(repairCall.res, `code-video-repair-${repairAttempt}`, repairCall.startAbsMs);
+      report.recordCall(
+        repairCall.res,
+        `code-video-repair-${repairAttempt}`,
+        repairCall.startAbsMs,
+        false,
+        'Repairing video code'
+      );
       report.qualityFixes += 1;
       modelUsed = repairCall.res.modelUsed || modelUsed;
 
@@ -799,7 +868,7 @@ export async function runCodeToVideoEngine(
     if (!currentCheck.ok) {
       throw new LlmBadResponseError(
         `Generated video code failed verification: ${currentCheck.errors[0] || 'Invalid renderFrame code.'}`,
-        { model: modelUsed }
+        { model: modelUsed, stage: 'Verifying video code' }
       );
     }
 
@@ -809,10 +878,12 @@ export async function runCodeToVideoEngine(
     if (qualityMode === 'best' && !deadline.isExpired(15_000)) {
       input.onProgress?.({
         stage: 'scenes',
+        stageLabel: 'Polishing motion',
         message: 'Polishing motion choreography & typography...',
         percent: 92,
         totalScenes: creativePlan.scenes.length,
         modelUsed,
+        estimatedRemainingSec: estimateStageRemainingSec(92),
       });
 
       try {
@@ -824,6 +895,7 @@ export async function runCodeToVideoEngine(
         const tPol0 = performance.now();
         const polishCall = await executeStreamTextCall({
           label: 'code-video-polish',
+          stage: 'Polishing motion',
           prompt: polishPrompts.prompt,
           systemInstruction: polishPrompts.systemInstruction,
           model: modelUsed || input.model,
@@ -835,8 +907,11 @@ export async function runCodeToVideoEngine(
           report,
           provider,
           transport: input.transport,
+          callTimeoutMs: 80_000,
+          firstTokenTimeoutMs: 45_000,
+          idleTimeoutMs: 25_000,
         });
-        report.recordCall(polishCall.res, 'code-video-polish', polishCall.startAbsMs);
+        report.recordCall(polishCall.res, 'code-video-polish', polishCall.startAbsMs, false, 'Polishing motion');
         report.recordStageTime('polish', performance.now() - tPol0);
         const polishCheck = validateAndSmokeTest({
           rawCode: polishCall.res.text,
@@ -891,6 +966,8 @@ export async function runCodeToVideoEngine(
     }
 
     report.fallbackUsed = false;
+    report.retryWaitExtensionMs = deadline.retryWaitExtensionMs;
+    report.deadlineMs = deadline.effectiveBudgetMs();
     try {
       const { useAppStore } = await import('@/store/useAppStore');
       useAppStore.getState().setLastGenerationReport(report.toReport());
@@ -900,10 +977,12 @@ export async function runCodeToVideoEngine(
 
     input.onProgress?.({
       stage: 'preview',
+      stageLabel: 'Ready',
       message: 'Ready!',
       percent: 100,
       totalScenes: scenesSummary.length,
       modelUsed,
+      estimatedRemainingSec: 0,
     });
 
     return {
@@ -921,6 +1000,8 @@ export async function runCodeToVideoEngine(
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
     report.recordError(err);
     report.fallbackUsed = false;
+    report.retryWaitExtensionMs = deadline.retryWaitExtensionMs;
+    report.deadlineMs = deadline.effectiveBudgetMs();
     try {
       const { useAppStore } = await import('@/store/useAppStore');
       useAppStore.getState().setLastGenerationReport(report.toReport());
@@ -945,7 +1026,7 @@ export async function editGeneratedVideoCode(params: {
   }
 
   const provider = resolveProvider(params.provider, params.transport);
-  const deadline = new GlobalDeadline(65_000);
+  const deadline = new GlobalDeadline(110_000);
   const report = new ReportAccumulator();
 
   const editPrompt = `You are modifying an existing HTML5 Canvas 2D \`renderFrame(ctx, state, api)\` JavaScript program for JEXRA Studio.
@@ -969,6 +1050,7 @@ ${params.videoCode.code}`;
 
   const call = await executeStreamTextCall({
     label: 'code-video-edit',
+    stage: 'Editing video code',
     prompt: editPrompt,
     model: params.model,
     maxOutputTokens: 8192,
@@ -979,8 +1061,11 @@ ${params.videoCode.code}`;
     report,
     provider,
     transport: params.transport,
+    callTimeoutMs: 80_000,
+    firstTokenTimeoutMs: 45_000,
+    idleTimeoutMs: 25_000,
   });
-  report.recordCall(call.res, 'code-video-edit', call.startAbsMs);
+  report.recordCall(call.res, 'code-video-edit', call.startAbsMs, false, 'Editing video code');
 
   const syntheticPlan: CreativeCodePlan = {
     title: params.videoCode.meta.title,

@@ -114,6 +114,7 @@ export async function runSkillDirector(params: {
           });
           const selectCall = await executeStreamTextCall({
             label: 'skill-select',
+            stage: 'Skill selection',
             prompt: selectPrompts.prompt,
             systemInstruction: selectPrompts.systemInstruction,
             model: resolvedModel,
@@ -125,10 +126,11 @@ export async function runSkillDirector(params: {
             report: params.report,
             provider,
             transport: params.transport,
-            callTimeoutMs: 25_000,
-            idleTimeoutMs: 12_000,
+            callTimeoutMs: 30_000,
+            firstTokenTimeoutMs: 20_000,
+            idleTimeoutMs: 15_000,
           });
-          params.report?.recordCall(selectCall.res, 'skill-select', selectCall.startAbsMs);
+          params.report?.recordCall(selectCall.res, 'skill-select', selectCall.startAbsMs, false, 'Skill selection');
           selectedIds = parseSelectedSectionIds(selectCall.res.text, validIds, 8);
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') throw err;
@@ -193,6 +195,7 @@ export async function runSkillDirector(params: {
 
     const applyCall = await executeStreamTextCall({
       label: 'skill-apply',
+      stage: 'Applying Skill',
       prompt: applyPrompts.prompt,
       systemInstruction: applyPrompts.systemInstruction,
       model: resolvedModel,
@@ -204,10 +207,11 @@ export async function runSkillDirector(params: {
       report: params.report,
       provider,
       transport: params.transport,
-      callTimeoutMs: 35_000,
-      idleTimeoutMs: 15_000,
+      callTimeoutMs: 45_000,
+      firstTokenTimeoutMs: 30_000,
+      idleTimeoutMs: 20_000,
     });
-    params.report?.recordCall(applyCall.res, 'skill-apply', applyCall.startAbsMs);
+    params.report?.recordCall(applyCall.res, 'skill-apply', applyCall.startAbsMs, false, 'Applying Skill');
 
     const validation = validateAndSanitizeSkillBrief({
       rawResponse: applyCall.res.text,

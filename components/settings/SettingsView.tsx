@@ -1617,6 +1617,10 @@ export function SettingsView() {
                       {lastGenerationReport.deadlineMs !== undefined
                         ? ` / ${(lastGenerationReport.deadlineMs / 1000).toFixed(0)}s budget`
                         : ''}
+                      {lastGenerationReport.retryWaitExtensionMs !== undefined &&
+                      lastGenerationReport.retryWaitExtensionMs > 0
+                        ? ` (+${(lastGenerationReport.retryWaitExtensionMs / 1000).toFixed(1)}s retry ext)`
+                        : ''}
                       {lastGenerationReport.textOnlyBeforePercent !== undefined
                         ? ` · Text-only shots: ${lastGenerationReport.textOnlyBeforePercent}% -> ${lastGenerationReport.textOnlyAfterPercent ?? lastGenerationReport.textOnlyBeforePercent}%`
                         : ''}
@@ -1691,9 +1695,12 @@ export function SettingsView() {
                       </p>
                       {lastGenerationReport.callTimeline.map((c) => (
                         <p key={c.id} className="text-[11px] leading-snug">
-                          +{Math.round(c.startMs)}ms [{c.label}] {c.status.toUpperCase()} in{' '}
-                          {c.durationMs}ms · {c.model} · in={c.promptTokens}/out={c.outputTokens}/th=
-                          {c.thoughtTokens} · {c.finishReason}
+                          +{Math.round(c.startMs)}ms [{c.stage ? `${c.stage}:` : ''}
+                          {c.label}] {c.status.toUpperCase()} in {c.durationMs}ms · {c.model} · in=
+                          {c.promptTokens}/out={c.outputTokens}/th={c.thoughtTokens} ·{' '}
+                          {c.finishReason}
+                          {c.timeoutPhase ? ` · phase=${c.timeoutPhase}` : ''}
+                          {c.sawOverload ? ' · 503-overload' : ''}
                           {c.error ? ` · err=${c.error}` : ''}
                         </p>
                       ))}
@@ -1702,6 +1709,23 @@ export function SettingsView() {
                   {lastGenerationReport.fallbackUsed && lastGenerationReport.fallbackReason && (
                     <p className="text-amber-500 dark:text-amber-400">
                       Partial/Fallback: {lastGenerationReport.fallbackReason}
+                    </p>
+                  )}
+                  {(lastGenerationReport.timeoutStage ||
+                    lastGenerationReport.timeoutPhase ||
+                    lastGenerationReport.sawOverload) && (
+                    <p className="text-amber-600 dark:text-amber-400">
+                      Failure diagnostics:
+                      {lastGenerationReport.timeoutStage
+                        ? ` stage=${lastGenerationReport.timeoutStage}`
+                        : ''}
+                      {lastGenerationReport.timeoutCallLabel
+                        ? ` (${lastGenerationReport.timeoutCallLabel})`
+                        : ''}
+                      {lastGenerationReport.timeoutPhase
+                        ? ` · phase=${lastGenerationReport.timeoutPhase}`
+                        : ''}
+                      {lastGenerationReport.sawOverload ? ' · sawOverload=yes' : ''}
                     </p>
                   )}
                   {lastGenerationReport.lastError && (

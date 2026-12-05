@@ -28,21 +28,45 @@ export function buildSandboxIframeHtml(): string {
     "form-action 'none'",
   ].join('; ');
 
-  return `<!doctype html>
+  return String.raw`<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="${csp}" />
 <title>JEXRA Sandbox</title>
-<link rel="preconnect" href="https://fonts.googleapis.com" />
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous" />
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atma:wght@400;500;600;700&family=Hind+Siliguri:wght@600;700&family=Inter:wght@400;600;700;800&family=Noto+Naskh+Arabic:wght@400;600;700&family=Noto+Sans+Bengali:wght@400;600;700;800&family=Noto+Sans+Devanagari:wght@400;600;700&display=swap" crossorigin="anonymous" />
 <style>html,body{margin:0;padding:0;overflow:hidden;background:#09090b;}</style>
 </head>
 <body>
 <script>
 (function() {
   'use strict';
+
+  var sandboxReadyPosted = false;
+  function postBootError(rawMsg) {
+    if (sandboxReadyPosted) return;
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage(
+          { type: 'jexra-sandbox-boot-error', message: String(rawMsg || 'Sandbox boot error') },
+          '*'
+        );
+      }
+    } catch (_e) {}
+  }
+
+  window.addEventListener('error', function(ev) {
+    var msg = (ev && ev.message) || 'Script error in sandbox';
+    if (ev && ev.lineno) {
+      msg += ' (line ' + ev.lineno + ')';
+    }
+    postBootError(msg);
+  });
+
+  window.addEventListener('unhandledrejection', function(ev) {
+    var reason = ev && ev.reason;
+    var msg = reason && reason.message ? reason.message : String(reason || 'Unhandled rejection in sandbox');
+    postBootError(msg);
+  });
 
   ${SANDBOX_RUNTIME_API_SOURCE}
 
@@ -62,6 +86,7 @@ export function buildSandboxIframeHtml(): string {
   var renderCtx = null;
   var activePort = null;
   var fontsReadyPromise = null;
+  var fontLinkInjected = false;
   var currentTimeSec = 0;
   var currentFrameIdx = 0;
 
@@ -116,8 +141,21 @@ export function buildSandboxIframeHtml(): string {
     return { canvas: renderCanvas, ctx: renderCtx, w: w, h: h };
   }
 
+  function injectNonBlockingFontsStylesheet() {
+    if (fontLinkInjected || !document.head) return;
+    fontLinkInjected = true;
+    try {
+      var link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.crossOrigin = 'anonymous';
+      link.href = 'https://fonts.googleapis.com/css2?family=Atma:wght@400;500;600;700&family=Hind+Siliguri:wght@600;700&family=Inter:wght@400;600;700;800&family=Noto+Naskh+Arabic:wght@400;600;700&family=Noto+Sans+Bengali:wght@400;600;700;800&family=Noto+Sans+Devanagari:wght@400;600;700&display=swap';
+      document.head.appendChild(link);
+    } catch (_e) {}
+  }
+
   function ensureFontsWarm() {
     if (fontsReadyPromise) return fontsReadyPromise;
+    injectNonBlockingFontsStylesheet();
     if (!document.fonts || typeof document.fonts.load !== 'function') {
       fontsReadyPromise = Promise.resolve();
       return fontsReadyPromise;
@@ -135,7 +173,7 @@ export function buildSandboxIframeHtml(): string {
     ];
     fontsReadyPromise = Promise.race([
       Promise.allSettled(loads),
-      new Promise(function(res) { setTimeout(res, 2200); })
+      new Promise(function(res) { setTimeout(res, 1800); })
     ]);
     return fontsReadyPromise;
   }
@@ -317,6 +355,8 @@ export function buildSandboxIframeHtml(): string {
     }
     try {
       port.postMessage({ type: 'sandbox-ready' });
+      sandboxReadyPosted = true;
+      setTimeout(injectNonBlockingFontsStylesheet, 0);
     } catch (_e) {}
   }
 

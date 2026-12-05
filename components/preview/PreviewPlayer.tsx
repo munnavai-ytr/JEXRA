@@ -67,6 +67,7 @@ export function PreviewPlayer({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [assetsReady, setAssetsReady] = useState(false);
   const [sandboxError, setSandboxError] = useState('');
+  const [sandboxRetryNonce, setSandboxRetryNonce] = useState(0);
   const [exportOpen, setExportOpen] = useState(false);
 
   const timeRef = useRef(currentTime);
@@ -228,7 +229,7 @@ export function PreviewPlayer({
     return () => {
       active = false;
     };
-  }, [videoCode, sceneDoc, lowEndMode]);
+  }, [videoCode, sceneDoc, lowEndMode, sandboxRetryNonce]);
 
   const computeSurfaceSize = useCallback(() => {
     const dprCap =
@@ -500,10 +501,21 @@ export function PreviewPlayer({
         {sandboxError && (
           <div
             role="alert"
-            className="absolute inset-4 rounded-xl bg-black/85 border border-rose-500/30 p-4 flex flex-col items-center justify-center gap-2 text-center"
+            className="absolute inset-4 rounded-xl bg-black/85 border border-rose-500/30 p-4 flex flex-col items-center justify-center gap-3 text-center"
           >
             <AlertCircle className="w-5 h-5 text-rose-400" />
             <p className="text-xs text-rose-200 max-w-xs">{sandboxError}</p>
+            <button
+              type="button"
+              onClick={() => {
+                setSandboxError('');
+                setSandboxRetryNonce((n) => n + 1);
+              }}
+              className="min-h-[44px] px-4 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition-colors"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Try again</span>
+            </button>
           </div>
         )}
       </div>

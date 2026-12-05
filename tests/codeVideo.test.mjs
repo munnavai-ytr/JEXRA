@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 
 import {
   GeneratedVideoCodeSchema,
@@ -10,7 +11,13 @@ import {
   validateGeneratedVideoCode,
 } from '../lib/codeVideo/codeValidator.ts';
 import { runHeadlessCodeSmokeTest } from '../lib/codeVideo/headlessEvaluator.ts';
+import { buildSandboxIframeHtml } from '../lib/codeVideo/sandboxHtml.ts';
+import { SANDBOX_RUNTIME_API_SOURCE } from '../lib/codeVideo/runtimeHelpers.ts';
 import { runCodeToVideoEngine, editGeneratedVideoCode } from '../services/engine/codeGenerator.ts';
+import { DeadlineExceededError, GlobalDeadline } from '../services/engine/reliableGemini.ts';
+import { callGeminiStream, GeminiApiError } from '../services/gemini.ts';
+import { describeGeneratorError, pickSuggestedLiteModel } from '../services/videoGenerator.ts';
+import { LlmTimeoutError } from '../lib/llm/provider.ts';
 import { SceneDocumentSchema } from '../lib/sceneSchema.ts';
 import { parseSkillTextSync } from '../lib/skillChunker.ts';
 
@@ -508,3 +515,348 @@ test('persistence schemas normalize GeneratedVideoCode and keep legacy SceneDocu
   assert.equal(legacyDoc.scenes.length, 1);
   assert.equal(legacyDoc.meta.title, 'Legacy Project');
 });
+
+test('buildSandboxIframeHtml inline script compiles in vm.Script, removes blocking head fonts, and posts sandbox-ready', () => {
+  const html = buildSandboxIframeHtml();
+  const headMatch = html.match(/<head>([\s\S]*?)<\/head>/i);
+  assert.ok(headMatch, 'HTML should contain a <head> section');
+  assert.equal(
+    /<link\b/i.test(headMatch[1]),
+    false,
+    '<head> must not contain blocking <link> font stylesheets'
+  );
+
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/i);
+  assert.ok(scriptMatch && scriptMatch[1].trim().length > 100, 'HTML must contain inline script');
+
+  // Must parse cleanly with zero SyntaxError (catches unescaped template-literal newlines)
+  const compiledSandbox = new vm.Script(scriptMatch[1], { filename: 'sandboxHtml-inline.js' });
+  const compiledRuntime = new vm.Script(SANDBOX_RUNTIME_API_SOURCE, {
+    filename: 'runtimeHelpers.js',
+  });
+  assert.ok(compiledSandbox && compiledRuntime);
+
+  const portMessages = [];
+  const parentMessages = [];
+  const listeners = new Map();
+  const mockHead = { appendChild: () => {} };
+  const mockDocument = {
+    head: mockHead,
+    createElement: (tag) => ({
+      tagName: tag.toUpperCase(),
+      rel: '',
+      href: '',
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        save() {},
+        restore() {},
+        clearRect() {},
+        fillRect() {},
+        beginPath() {},
+        arc() {},
+        fill() {},
+        stroke() {},
+      }),
+    }),
+    fonts: { ready: Promise.resolve(), load: () => Promise.resolve([]) },
+  };
+  const mockWindow = {
+    parent: {
+      postMessage: (msg) => {
+        parentMessages.push(msg);
+      },
+    },
+    addEventListener: (type, fn) => {
+      const list = listeners.get(type) || [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+    removeEventListener: () => {},
+  };
+
+  const sandboxCtx = vm.createContext({
+    window: mockWindow,
+    self: mockWindow,
+    document: mockDocument,
+    navigator: {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    Math,
+    Date,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    JSON,
+    Error,
+    Promise,
+    Map,
+    Set,
+    Function,
+  });
+
+  compiledSandbox.runInContext(sandboxCtx);
+  assert.ok((listeners.get('error') || []).length > 0, 'must attach boot error listener');
+  assert.ok(
+    (listeners.get('unhandledrejection') || []).length > 0,
+    'must attach unhandledrejection listener'
+  );
+  const messageHandlers = listeners.get('message') || [];
+  assert.ok(messageHandlers.length > 0, 'must attach message listener for jexra-bind-port');
+
+  const mockPort = {
+    onmessage: null,
+    start() {},
+    close() {},
+    postMessage: (msg) => {
+      portMessages.push(msg);
+    },
+  };
+  for (const fn of messageHandlers) {
+    fn({ data: { type: 'jexra-bind-port' }, ports: [mockPort] });
+  }
+  assert.ok(
+    portMessages.some((m) => m && m.type === 'sandbox-ready'),
+    'sandbox inline script must post { type: "sandbox-ready" } over bound MessagePort'
+  );
+});
+
+test('pickSuggestedLiteModel only returns compatible models actually present in availableModels', () => {
+  const onlyFlash = [
+    {
+      id: 'gemini-2.5-flash',
+      name: 'models/gemini-2.5-flash',
+      displayName: 'Gemini 2.5 Flash',
+      supportedGenerationMethods: ['generateContent'],
+    },
+  ];
+  assert.equal(pickSuggestedLiteModel(onlyFlash, 'free', 'gemini-2.5-flash'), undefined);
+  assert.equal(pickSuggestedLiteModel([], 'free', 'gemini-2.5-pro'), undefined);
+
+  const proAndFlash = [
+    ...onlyFlash,
+    {
+      id: 'gemini-2.5-pro',
+      name: 'models/gemini-2.5-pro',
+      displayName: 'Gemini 2.5 Pro',
+      supportedGenerationMethods: ['generateContent'],
+    },
+  ];
+  assert.equal(
+    pickSuggestedLiteModel(proAndFlash, 'paid', 'gemini-2.5-pro'),
+    'gemini-2.5-flash'
+  );
+
+  const withLite = [
+    ...proAndFlash,
+    {
+      id: 'gemini-2.5-flash-lite',
+      name: 'models/gemini-2.5-flash-lite',
+      displayName: 'Gemini 2.5 Flash Lite',
+      supportedGenerationMethods: ['generateContent'],
+    },
+  ];
+  assert.equal(
+    pickSuggestedLiteModel(withLite, 'free', 'gemini-2.5-flash'),
+    'gemini-2.5-flash-lite'
+  );
+});
+
+test('GlobalDeadline.forCodeVideoStages sums stages and grantRetryWait preserves later budgets', () => {
+  const fastShort = GlobalDeadline.forCodeVideoStages({
+    targetSeconds: 30,
+    hasSkill: false,
+    qualityMode: 'fast',
+  });
+  const bestWithSkill = GlobalDeadline.forCodeVideoStages({
+    targetSeconds: 90,
+    hasSkill: true,
+    qualityMode: 'best',
+  });
+  assert.ok(fastShort.budgetMs >= 190_000);
+  assert.ok(bestWithSkill.budgetMs > fastShort.budgetMs);
+
+  const before = fastShort.expiresAt;
+  const granted = fastShort.grantRetryWait(15_000);
+  assert.equal(granted, 15_000);
+  assert.equal(fastShort.expiresAt, before + 15_000);
+  assert.equal(fastShort.effectiveBudgetMs(), fastShort.budgetMs + 15_000);
+});
+
+test('callGeminiStream enforces TTFT separately from post-first-token stream idle timeout', async () => {
+  const originalFetch = globalThis.fetch;
+  const encoder = new TextEncoder();
+
+  // Case 1: Slow first token (620ms > 500ms idleTimeoutMs) succeeds when firstTokenTimeoutMs=1200
+  globalThis.fetch = async (_url, init) => ({
+    ok: true,
+    status: 200,
+    body: new ReadableStream({
+      start(controller) {
+        const t = setTimeout(() => {
+          controller.enqueue(
+            encoder.encode(
+              'data: {"candidates":[{"content":{"parts":[{"text":"hello world"}]},"finishReason":"STOP"}]}\n\n'
+            )
+          );
+          controller.close();
+        }, 620);
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(t);
+            try {
+              controller.error(new DOMException('Aborted', 'AbortError'));
+            } catch {}
+          },
+          { once: true }
+        );
+      },
+    }),
+  });
+
+  try {
+    const res = await callGeminiStream('test', {
+      apiKey: 'AIzaTestFakeKey123456',
+      model: 'gemini-2.5-flash',
+      firstTokenTimeoutMs: 1200,
+      idleTimeoutMs: 500,
+      timeoutMs: 3000,
+      maxAttempts: 1,
+    });
+    assert.equal(res.text, 'hello world');
+
+    // Case 2: Fast first token, then silence > idleTimeoutMs (500ms) -> stream_idle
+    globalThis.fetch = async (_url, init) => ({
+      ok: true,
+      status: 200,
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode('data: {"candidates":[{"content":{"parts":[{"text":"part1"}]}}]}\n\n')
+          );
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              try {
+                controller.error(new DOMException('Aborted', 'AbortError'));
+              } catch {}
+            },
+            { once: true }
+          );
+        },
+      }),
+    });
+
+    await assert.rejects(
+      () =>
+        callGeminiStream('test', {
+          apiKey: 'AIzaTestFakeKey123456',
+          model: 'gemini-2.5-flash',
+          firstTokenTimeoutMs: 1200,
+          idleTimeoutMs: 500,
+          timeoutMs: 3000,
+          maxAttempts: 1,
+        }),
+      (err) => {
+        assert.ok(err instanceof GeminiApiError);
+        assert.equal(err.isIdleTimeout, true);
+        assert.equal(err.timeoutPhase, 'stream_idle');
+        return true;
+      }
+    );
+
+    // Case 3: Silence before first token > firstTokenTimeoutMs (500ms) -> ttft
+    globalThis.fetch = async (_url, init) => ({
+      ok: true,
+      status: 200,
+      body: new ReadableStream({
+        start(controller) {
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              try {
+                controller.error(new DOMException('Aborted', 'AbortError'));
+              } catch {}
+            },
+            { once: true }
+          );
+        },
+      }),
+    });
+
+    await assert.rejects(
+      () =>
+        callGeminiStream('test', {
+          apiKey: 'AIzaTestFakeKey123456',
+          model: 'gemini-2.5-flash',
+          firstTokenTimeoutMs: 500,
+          idleTimeoutMs: 1200,
+          timeoutMs: 3000,
+          maxAttempts: 1,
+        }),
+      (err) => {
+        assert.ok(err instanceof GeminiApiError);
+        assert.equal(err.isIdleTimeout, true);
+        assert.equal(err.timeoutPhase, 'ttft');
+        return true;
+      }
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('describeGeneratorError surfaces specific stage, phase, overload, wait/elapsed technicalDetails', () => {
+  const timeoutErr = new LlmTimeoutError('Stream stalled', {
+    model: 'gemini-2.5-flash',
+    stage: 'code-write',
+    callLabel: 'code-video-write',
+    timeoutPhase: 'stream_idle',
+    sawOverload: true,
+    attempts: 3,
+    waitedMs: 6500,
+    elapsedMs: 42000,
+    modelChain: ['gemini-2.5-flash'],
+  });
+  const info = describeGeneratorError(timeoutErr, {
+    currentModel: 'gemini-2.5-flash',
+    availableModels: [
+      {
+        id: 'gemini-2.5-flash',
+        name: 'models/gemini-2.5-flash',
+        displayName: 'Gemini 2.5 Flash',
+        supportedGenerationMethods: ['generateContent'],
+      },
+    ],
+    keyType: 'free',
+  });
+  assert.equal(info.isTimeout, true);
+  assert.equal(info.suggestedLiteModel, undefined);
+  assert.equal(info.stage, 'code-write');
+  assert.equal(info.timeoutPhase, 'stream_idle');
+  assert.ok(info.technicalDetails && info.technicalDetails.length >= 5);
+  const joined = info.technicalDetails.join('\n');
+  assert.match(joined, /Stage: code-write \(code-video-write\)/);
+  assert.match(joined, /Retry wait: 6\.5s/);
+  assert.match(joined, /Elapsed: 42\.0s/);
+  assert.match(joined, /Stream stalled after first token/);
+  assert.match(joined, /HTTP 503/);
+
+  const deadlineErr = new DeadlineExceededError('Budget exceeded', {
+    stage: 'polish',
+    callLabel: 'code-video-polish',
+    elapsedMs: 215000,
+    waitedMs: 14000,
+    model: 'gemini-2.5-pro',
+    attempts: 2,
+    modelChain: ['gemini-2.5-pro'],
+  });
+  const deadlineInfo = describeGeneratorError(deadlineErr, { availableModels: [] });
+  assert.equal(deadlineInfo.isTimeout, true);
+  assert.equal(deadlineInfo.timeoutPhase, 'global_deadline');
+  assert.match(deadlineInfo.technicalDetails.join('\n'), /Overall stage time budget reached/);
+});
+

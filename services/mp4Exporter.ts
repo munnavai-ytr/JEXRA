@@ -1186,6 +1186,7 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
           // Ignore
         }
       }
+      recordFailure(1, 'Attempt 1 — Initializing rendering sandbox', undefined, err);
       throw toPhaseError('configure', -1, err);
     }
   }

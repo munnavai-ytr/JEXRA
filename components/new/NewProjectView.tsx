@@ -160,6 +160,7 @@ export function NewProjectView() {
   });
   const [genError, setGenError] = useState('');
   const [genErrorInfo, setGenErrorInfo] = useState<GeneratorErrorActionInfo | null>(null);
+  const [techDetailsOpen, setTechDetailsOpen] = useState(false);
   const [testingKeyInline, setTestingKeyInline] = useState(false);
   const [indexedDbPreviewUrl, setIndexedDbPreviewUrl] = useState('');
 
@@ -668,6 +669,7 @@ export function NewProjectView() {
     setGenerating(true);
     setGenError('');
     setGenErrorInfo(null);
+    setTechDetailsOpen(false);
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -799,10 +801,12 @@ export function NewProjectView() {
         return;
       }
       console.error('[JEXRA Generation Error]', err);
+      const latestReport = useAppStore.getState().lastGenerationReport;
       const info = describeGeneratorError(err, {
         currentModel: modelToUse,
         availableModels: models,
         keyType: settings.keyType,
+        lastReport: latestReport,
       });
       const friendly = info.message || formatGeneratorError(err);
       addToast({ type: 'error', title: 'Generation failed', message: friendly });
@@ -1365,6 +1369,11 @@ Rules:
         {/* Percent + remaining time + model name */}
         {!isErrorStage && (
           <div className="text-center space-y-1">
+            {genProgress.stageLabel && (
+              <p className="text-[11px] font-mono uppercase tracking-wider text-[var(--jx-accent)]">
+                {genProgress.stageLabel}
+              </p>
+            )}
             {genProgress.message && (
               <p className="text-xs font-medium text-[var(--jx-text)]">
                 {genProgress.message}
@@ -1392,6 +1401,29 @@ Rules:
                 {errMsg}
               </p>
             </div>
+            {genErrorInfo?.technicalDetails && genErrorInfo.technicalDetails.length > 0 && (
+              <div className="text-left border-t border-[var(--jx-border)] pt-2">
+                <button
+                  type="button"
+                  onClick={() => setTechDetailsOpen((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--jx-text-3)] hover:text-[var(--jx-text-2)] py-1"
+                >
+                  {techDetailsOpen ? (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  )}
+                  <span>Technical details</span>
+                </button>
+                {techDetailsOpen && (
+                  <div className="mt-1.5 rounded-lg bg-[var(--jx-surface-2)] px-2.5 py-2 space-y-0.5 font-mono text-[11px] text-[var(--jx-text-3)] break-words">
+                    {genErrorInfo.technicalDetails.map((line, idx) => (
+                      <p key={idx}>{line}</p>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-center gap-2">
               {isAuthErr && (
                 <button

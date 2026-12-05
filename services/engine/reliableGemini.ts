@@ -10,6 +10,7 @@ import {
   LlmProvider,
   LlmRequest,
   LlmResult,
+  LlmTimeoutPhase,
 } from '@/lib/llm/provider';
 import {
   ContentGuardCounts,
@@ -21,29 +22,115 @@ import {
 export type { GeminiStreamTransport };
 
 export class DeadlineExceededError extends Error {
-  constructor(message = 'Global generation time budget reached.') {
+  stage?: string;
+  callLabel?: string;
+  elapsedMs?: number;
+  waitedMs?: number;
+  model?: string;
+  attempts?: number;
+  modelChain?: string[];
+  readonly timeoutPhase: LlmTimeoutPhase = 'global_deadline';
+
+  constructor(
+    message = 'Global generation time budget reached.',
+    opts?: {
+      stage?: string;
+      callLabel?: string;
+      elapsedMs?: number;
+      waitedMs?: number;
+      model?: string;
+      attempts?: number;
+      modelChain?: string[];
+    }
+  ) {
     super(message);
     this.name = 'DeadlineExceededError';
+    this.stage = opts?.stage;
+    this.callLabel = opts?.callLabel;
+    this.elapsedMs = opts?.elapsedMs;
+    this.waitedMs = opts?.waitedMs;
+    this.model = opts?.model;
+    this.attempts = opts?.attempts;
+    this.modelChain = opts?.modelChain ? [...opts.modelChain] : undefined;
   }
 }
+
+export const CODE_VIDEO_STAGE_BUDGET_MS = {
+  skillDirector: 45_000,
+  plan: 50_000,
+  codeWriteShort: 100_000,
+  codeWriteLong: 120_000,
+  repairAllowance: 45_000,
+  polish: 80_000,
+} as const;
 
 export class GlobalDeadline {
   readonly startedAt: number;
   readonly budgetMs: number;
-  readonly expiresAt: number;
+  private _expiresAt: number;
+  private _retryWaitExtensionMs = 0;
+  private readonly maxRetryWaitExtensionMs = 120_000;
 
   constructor(budgetMs: number, startedAt = Date.now()) {
     this.startedAt = startedAt;
     this.budgetMs = Math.max(1000, budgetMs);
-    this.expiresAt = startedAt + this.budgetMs;
+    this._expiresAt = startedAt + this.budgetMs;
+  }
+
+  get expiresAt(): number {
+    return this._expiresAt;
+  }
+
+  get retryWaitExtensionMs(): number {
+    return this._retryWaitExtensionMs;
+  }
+
+  effectiveBudgetMs(): number {
+    return this.budgetMs + this._retryWaitExtensionMs;
+  }
+
+  /**
+   * Grants extra deadline time equal to backoff sleeps so 429/503 retries
+   * in earlier stages do not consume the inference budget of later stages.
+   */
+  grantRetryWait(waitedMs: number): number {
+    const clean = Math.max(0, Math.round(waitedMs || 0));
+    if (clean <= 0) return 0;
+    const headroom = Math.max(0, this.maxRetryWaitExtensionMs - this._retryWaitExtensionMs);
+    const grant = Math.min(clean, headroom);
+    if (grant > 0) {
+      this._retryWaitExtensionMs += grant;
+      this._expiresAt += grant;
+    }
+    return grant;
   }
 
   static forTargetSeconds(targetSeconds: number): GlobalDeadline {
-    return new GlobalDeadline(targetSeconds <= 60 ? 90_000 : 150_000);
+    return new GlobalDeadline(targetSeconds <= 60 ? 120_000 : 180_000);
+  }
+
+  static forCodeVideoStages(opts: {
+    targetSeconds: number;
+    hasSkill: boolean;
+    qualityMode: QualityMode;
+  }): GlobalDeadline {
+    let sum =
+      CODE_VIDEO_STAGE_BUDGET_MS.plan +
+      (opts.targetSeconds > 60
+        ? CODE_VIDEO_STAGE_BUDGET_MS.codeWriteLong
+        : CODE_VIDEO_STAGE_BUDGET_MS.codeWriteShort) +
+      CODE_VIDEO_STAGE_BUDGET_MS.repairAllowance;
+    if (opts.hasSkill) {
+      sum += CODE_VIDEO_STAGE_BUDGET_MS.skillDirector;
+    }
+    if (opts.qualityMode === 'best') {
+      sum += CODE_VIDEO_STAGE_BUDGET_MS.polish;
+    }
+    return new GlobalDeadline(sum);
   }
 
   remainingMs(): number {
-    return Math.max(0, this.expiresAt - Date.now());
+    return Math.max(0, this._expiresAt - Date.now());
   }
 
   elapsedMs(): number {
@@ -60,6 +147,7 @@ export class ReportAccumulator {
   calls = 0;
   attemptsPerCall: number[] = [];
   waitedMs = 0;
+  retryWaitExtensionMs = 0;
   modelChain: string[] = [];
   usedBackupModelFallback = false;
   factsCoveredPct?: number;
@@ -80,6 +168,10 @@ export class ReportAccumulator {
   fallbackReason?: string;
   lastError?: string;
   errorClass?: string;
+  timeoutStage?: string;
+  timeoutCallLabel?: string;
+  timeoutPhase?: LlmTimeoutPhase;
+  sawOverload = false;
   qualityMode?: QualityMode;
   freeShotsCount = 0;
   contentGuardCounts: ContentGuardCounts = {
@@ -133,7 +225,7 @@ export class ReportAccumulator {
     }
   }
 
-  recordCall(res: LlmResult, label = 'llm', startAbsMs?: number, salvaged = false) {
+  recordCall(res: LlmResult, label = 'llm', startAbsMs?: number, salvaged = false, stage?: string) {
     const endAt = Date.now();
     const durationMs = startAbsMs ? Math.max(1, endAt - startAbsMs) : 0;
     const startMs = startAbsMs ? Math.max(0, startAbsMs - this.startedAt) : 0;
@@ -163,6 +255,7 @@ export class ReportAccumulator {
     this.callTimeline.push({
       id: `call_${this.callTimeline.length + 1}`,
       label,
+      ...(stage ? { stage } : {}),
       startMs,
       durationMs,
       model: res.modelUsed || this.modelUsed || this.requestedModel || 'gemini-2.5-flash',
@@ -178,14 +271,16 @@ export class ReportAccumulator {
     });
   }
 
-  recordCallFailure(label: string, model: string, startAbsMs: number, err: unknown) {
+  recordCallFailure(label: string, model: string, startAbsMs: number, err: unknown, stage?: string) {
     const durationMs = Math.max(1, Date.now() - startAbsMs);
     const startMs = Math.max(0, startAbsMs - this.startedAt);
     const message = err instanceof Error ? err.message : String(err);
     const isAborted = err instanceof DOMException && err.name === 'AbortError';
     const llmErr = err instanceof LlmError ? err : undefined;
+    const deadlineErr = err instanceof DeadlineExceededError ? err : undefined;
     const resolvedModel =
       llmErr?.model ||
+      deadlineErr?.model ||
       (model && model !== 'unknown' ? model : '') ||
       this.modelUsed ||
       this.requestedModel ||
@@ -193,10 +288,14 @@ export class ReportAccumulator {
 
     this.setRequestedModel(resolvedModel);
 
-    const attempts = Math.max(1, llmErr?.attempts ?? 1);
-    const waited = Math.max(0, llmErr?.waitedMs ?? 0);
+    const attempts = Math.max(1, llmErr?.attempts ?? deadlineErr?.attempts ?? 1);
+    const waited = Math.max(0, llmErr?.waitedMs ?? deadlineErr?.waitedMs ?? 0);
     const chain =
-      llmErr?.modelChain && llmErr.modelChain.length > 0 ? [...llmErr.modelChain] : [resolvedModel];
+      llmErr?.modelChain && llmErr.modelChain.length > 0
+        ? [...llmErr.modelChain]
+        : deadlineErr?.modelChain && deadlineErr.modelChain.length > 0
+          ? [...deadlineErr.modelChain]
+          : [resolvedModel];
     this.attemptsPerCall.push(attempts);
     this.waitedMs += waited;
     this.mergeModelChain(chain);
@@ -217,17 +316,31 @@ export class ReportAccumulator {
       this.totalTokens += totTok;
     }
 
+    const timeoutPhase = llmErr?.timeoutPhase ?? deadlineErr?.timeoutPhase;
+    const sawOverload = Boolean(llmErr?.sawOverload || llmErr?.errorClass === 'LlmOverloadedError');
+    if (sawOverload) {
+      this.sawOverload = true;
+    }
     const isTimeout =
-      err instanceof DeadlineExceededError ||
+      Boolean(deadlineErr) ||
       Boolean(llmErr?.isTimeout) ||
+      Boolean(timeoutPhase) ||
       /timeout|timed out|stalled|budget|per-call cap/i.test(message);
+
+    if (isTimeout) {
+      this.timeoutStage = stage || llmErr?.stage || deadlineErr?.stage || this.timeoutStage;
+      this.timeoutCallLabel = label || llmErr?.callLabel || deadlineErr?.callLabel;
+      if (timeoutPhase) {
+        this.timeoutPhase = timeoutPhase;
+      }
+    }
 
     this.calls += 1;
     this.lastError = message;
     this.errorClass = isAborted
       ? 'AbortError'
       : llmErr?.errorClass ||
-        (err instanceof DeadlineExceededError
+        (deadlineErr
           ? 'DeadlineExceededError'
           : err instanceof Error
             ? err.name
@@ -236,6 +349,7 @@ export class ReportAccumulator {
     this.callTimeline.push({
       id: `call_${this.callTimeline.length + 1}`,
       label,
+      ...(stage || llmErr?.stage ? { stage: stage || llmErr?.stage } : {}),
       startMs,
       durationMs,
       model: resolvedModel,
@@ -248,6 +362,8 @@ export class ReportAccumulator {
       thoughtTokens: tTok,
       finishReason: isAborted ? 'ABORTED' : isTimeout ? 'TIMEOUT' : 'ERROR',
       status: isAborted ? 'aborted' : isTimeout ? 'timeout' : 'error',
+      ...(timeoutPhase ? { timeoutPhase } : {}),
+      ...(sawOverload ? { sawOverload } : {}),
       error: message,
     });
   }
@@ -272,6 +388,17 @@ export class ReportAccumulator {
       if (err.model) this.setRequestedModel(err.model);
       this.mergeModelChain(err.modelChain);
       if (err.waitedMs) this.waitedMs = Math.max(this.waitedMs, err.waitedMs);
+      if (err.stage) this.timeoutStage = err.stage;
+      if (err.callLabel) this.timeoutCallLabel = err.callLabel;
+      if (err.timeoutPhase) this.timeoutPhase = err.timeoutPhase;
+      if (err.sawOverload || err.errorClass === 'LlmOverloadedError') this.sawOverload = true;
+    } else if (err instanceof DeadlineExceededError) {
+      this.errorClass = 'DeadlineExceededError';
+      if (err.model) this.setRequestedModel(err.model);
+      this.mergeModelChain(err.modelChain);
+      if (err.stage) this.timeoutStage = err.stage;
+      if (err.callLabel) this.timeoutCallLabel = err.callLabel;
+      this.timeoutPhase = err.timeoutPhase;
     } else if (!this.errorClass) {
       this.errorClass = err instanceof Error ? err.name : 'UnknownError';
     }
@@ -283,6 +410,7 @@ export class ReportAccumulator {
       calls: this.calls,
       attemptsPerCall: [...this.attemptsPerCall],
       waitedMs: this.waitedMs,
+      ...(this.retryWaitExtensionMs > 0 ? { retryWaitExtensionMs: this.retryWaitExtensionMs } : {}),
       modelChain: [...this.modelChain],
       usedFallback: anyFallback,
       factsCoveredPct: this.factsCoveredPct,
@@ -308,6 +436,10 @@ export class ReportAccumulator {
       fallbackReason: this.fallbackReason,
       lastError: this.lastError,
       errorClass: this.errorClass,
+      ...(this.timeoutStage ? { timeoutStage: this.timeoutStage } : {}),
+      ...(this.timeoutCallLabel ? { timeoutCallLabel: this.timeoutCallLabel } : {}),
+      ...(this.timeoutPhase ? { timeoutPhase: this.timeoutPhase } : {}),
+      ...(this.sawOverload ? { sawOverload: this.sawOverload } : {}),
       qualityMode: this.qualityMode,
       freeShotsCount: this.freeShotsCount,
       contentGuardCounts: { ...this.contentGuardCounts },
@@ -356,6 +488,7 @@ export function resolveProvider(
 
 export async function executeStreamTextCall(params: {
   label: string;
+  stage?: string;
   prompt: string;
   systemInstruction?: string;
   model?: string;
@@ -372,6 +505,7 @@ export async function executeStreamTextCall(params: {
   provider?: LlmProvider;
   transport?: GeminiStreamTransport;
   idleTimeoutMs?: number;
+  firstTokenTimeoutMs?: number;
   callTimeoutMs?: number;
 }): Promise<{ res: LlmResult; startAbsMs: number }> {
   if (params.signal?.aborted) {
@@ -384,17 +518,25 @@ export async function executeStreamTextCall(params: {
 
   if (params.deadline?.isExpired()) {
     const err = new DeadlineExceededError(
-      `Global deadline (${Math.round(params.deadline.budgetMs / 1000)}s) reached before ${params.label}.`
+      `Global deadline (${Math.round(params.deadline.effectiveBudgetMs() / 1000)}s) reached before ${params.label}.`,
+      {
+        stage: params.stage,
+        callLabel: params.label,
+        elapsedMs: params.deadline.elapsedMs(),
+        waitedMs: params.report?.waitedMs,
+        model: requestedModel,
+        modelChain: params.report?.modelChain,
+      }
     );
     params.report?.recordError(err);
     throw err;
   }
 
   const startAbsMs = Date.now();
-  const remainingBudget = params.deadline ? params.deadline.remainingMs() : 70_000;
+  const remainingBudget = params.deadline ? params.deadline.remainingMs() : 75_000;
   const effectiveTimeoutMs = Math.max(
     1200,
-    Math.min(params.callTimeoutMs ?? 70_000, remainingBudget)
+    Math.min(params.callTimeoutMs ?? 75_000, remainingBudget)
   );
 
   const req: LlmRequest = {
@@ -411,19 +553,37 @@ export async function executeStreamTextCall(params: {
     signal: params.signal,
     onChunk: params.onChunk,
     idleTimeoutMs: params.idleTimeoutMs ?? 25_000,
+    firstTokenTimeoutMs: params.firstTokenTimeoutMs ?? 45_000,
     timeoutMs: effectiveTimeoutMs,
     maxAttempts: 4,
   };
 
   try {
     const res = await provider.stream(req);
+    if (res.waitedMs && params.deadline) {
+      params.deadline.grantRetryWait(res.waitedMs);
+      if (params.report) {
+        params.report.retryWaitExtensionMs = params.deadline.retryWaitExtensionMs;
+        params.report.deadlineMs = params.deadline.effectiveBudgetMs();
+      }
+    }
     return { res, startAbsMs };
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw err;
     }
     const classified = classifyLlmError(err, requestedModel);
-    params.report?.recordCallFailure(params.label, requestedModel, startAbsMs, classified);
+    classified.stage = params.stage ?? classified.stage;
+    classified.callLabel = params.label;
+    classified.elapsedMs = classified.elapsedMs ?? Math.max(1, Date.now() - startAbsMs);
+    if (classified.waitedMs && params.deadline) {
+      params.deadline.grantRetryWait(classified.waitedMs);
+      if (params.report) {
+        params.report.retryWaitExtensionMs = params.deadline.retryWaitExtensionMs;
+        params.report.deadlineMs = params.deadline.effectiveBudgetMs();
+      }
+    }
+    params.report?.recordCallFailure(params.label, requestedModel, startAbsMs, classified, params.stage);
     throw classified;
   }
 }

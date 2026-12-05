@@ -927,9 +927,12 @@ export async function callGemini(
 export interface CallGeminiStreamOptions extends CallGeminiOptions {
   onChunk?: (textSoFar: string) => void;
   idleTimeoutMs?: number;
+  firstTokenTimeoutMs?: number;
   timeoutMs?: number;
   maxAttempts?: number;
 }
+
+export type GeminiTimeoutPhase = 'ttft' | 'stream_idle' | 'per_call_cap' | 'global_deadline';
 
 export class GeminiApiError extends Error {
   status?: number;
@@ -946,6 +949,9 @@ export class GeminiApiError extends Error {
   usage?: GeminiUsageStats;
   attempts?: number;
   waitedMs?: number;
+  elapsedMs?: number;
+  timeoutPhase?: GeminiTimeoutPhase;
+  sawOverload?: boolean;
   modelChain?: string[];
 
   constructor(
@@ -965,6 +971,9 @@ export class GeminiApiError extends Error {
       usage?: GeminiUsageStats;
       attempts?: number;
       waitedMs?: number;
+      elapsedMs?: number;
+      timeoutPhase?: GeminiTimeoutPhase;
+      sawOverload?: boolean;
       modelChain?: string[];
     }
   ) {
@@ -984,6 +993,9 @@ export class GeminiApiError extends Error {
     this.usage = opts?.usage;
     this.attempts = opts?.attempts;
     this.waitedMs = opts?.waitedMs;
+    this.elapsedMs = opts?.elapsedMs;
+    this.timeoutPhase = opts?.timeoutPhase;
+    this.sawOverload = opts?.sawOverload;
     this.modelChain = opts?.modelChain ? [...opts.modelChain] : undefined;
   }
 }
@@ -1003,8 +1015,9 @@ interface GeminiStreamChunkPayload {
 
 /**
  * Streaming BYOK Gemini call via :streamGenerateContent?alt=sse.
- * - 25s idle timeout between chunks (configurable)
- * - 70s overall per-call cap (configurable)
+ * - Generous time-to-first-token (firstTokenTimeoutMs) before first SSE chunk arrives
+ * - Post-first-token idle timeout (idleTimeoutMs) measuring silence ONLY after first chunk
+ * - Realistic per-call cap (timeoutMs) plus retry backoff grace so waits don't starve active work
  * - Up to 4 overload retries ([1500, 3000, 6000]ms) per model, 1 Retry-After wait on 429,
  *   health-aware lite-first failover queue when backup models are enabled.
  */
@@ -1090,13 +1103,22 @@ export async function callGeminiStream(
     Math.max(1, options.maxAttempts ?? MAX_OVERLOAD_ATTEMPTS_PER_MODEL)
   );
   const idleTimeoutMs = Math.max(500, options.idleTimeoutMs ?? 25_000);
-  const overallCapMs = Math.max(1000, options.timeoutMs ?? 70_000);
+  // Generous time-to-first-token timeout before first byte arrives; preserves explicit tiny test timeouts (<10s)
+  const firstTokenTimeoutMs =
+    options.firstTokenTimeoutMs !== undefined
+      ? Math.max(500, options.firstTokenTimeoutMs)
+      : options.idleTimeoutMs !== undefined && options.idleTimeoutMs < 10_000
+        ? idleTimeoutMs
+        : Math.max(idleTimeoutMs, 45_000);
+  const overallCapMs = Math.max(1000, options.timeoutMs ?? 75_000);
   const callStartedAt = nowFn();
 
   let allowThinkingConfig =
     options.thinking !== undefined || options.thinkingBudget !== undefined;
   let totalAttempts = 0;
   let totalWaitedMs = 0;
+  let retryExtendedCapMs = 0;
+  let sawOverload = false;
   const triedModels: string[] = [];
   let lastError: GeminiApiError = new GeminiApiError('Gemini stream failed.', {
     isTransient: false,
@@ -1125,14 +1147,18 @@ export async function callGeminiStream(
 
     while (true) {
       const elapsedTotal = nowFn() - callStartedAt;
-      const remainingCapMs = overallCapMs - elapsedTotal;
+      const effectiveCapMs = overallCapMs + retryExtendedCapMs;
+      const remainingCapMs = effectiveCapMs - elapsedTotal;
       if (remainingCapMs <= 400) {
         const capErr = new GeminiApiError(
-          `Request exceeded per-call cap (${Math.round(overallCapMs / 1000)}s).`,
+          `Request exceeded per-call cap (${Math.round(effectiveCapMs / 1000)}s).`,
           {
             status: 504,
             isTransient: false,
             isCallTimeout: true,
+            timeoutPhase: 'per_call_cap',
+            sawOverload,
+            elapsedMs: elapsedTotal,
             model: currentModel,
             attempts: totalAttempts,
             waitedMs: totalWaitedMs,
@@ -1143,22 +1169,44 @@ export async function callGeminiStream(
       }
 
       totalAttempts += 1;
+      let ttftTimedOut = false;
       let idleTimedOut = false;
       let callTimedOut = false;
+      let hasReceivedFirstChunk = false;
+      let ttftTimer: ReturnType<typeof setTimeout> | undefined;
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
       let capTimer: ReturnType<typeof setTimeout> | undefined;
       const attemptAbort = new AbortController();
       let streamUsage: GeminiUsageStats = { prompt: 0, output: 0, thoughts: 0, total: 0 };
 
+      const startTtftTimer = () => {
+        if (ttftTimer !== undefined) clearTimeout(ttftTimer);
+        ttftTimer = setTimeout(() => {
+          if (!hasReceivedFirstChunk) {
+            ttftTimedOut = true;
+            attemptAbort.abort();
+          }
+        }, Math.min(firstTokenTimeoutMs, remainingCapMs));
+      };
+
       const resetIdleTimer = () => {
+        if (ttftTimer !== undefined) {
+          clearTimeout(ttftTimer);
+          ttftTimer = undefined;
+        }
         if (idleTimer !== undefined) clearTimeout(idleTimer);
+        const capLeft = Math.max(500, effectiveCapMs - (nowFn() - callStartedAt));
         idleTimer = setTimeout(() => {
           idleTimedOut = true;
           attemptAbort.abort();
-        }, Math.min(idleTimeoutMs, remainingCapMs));
+        }, Math.min(idleTimeoutMs, capLeft));
       };
 
       const clearTimers = () => {
+        if (ttftTimer !== undefined) {
+          clearTimeout(ttftTimer);
+          ttftTimer = undefined;
+        }
         if (idleTimer !== undefined) {
           clearTimeout(idleTimer);
           idleTimer = undefined;
@@ -1200,7 +1248,8 @@ export async function callGeminiStream(
           callTimedOut = true;
           attemptAbort.abort();
         }, remainingCapMs);
-        resetIdleTimer();
+        // Measure TTFT before first chunk arrives; post-first-token idleTimer starts ONLY after first data arrives
+        startTtftTimer();
 
         const combinedSignal = AbortSignal.any(
           [attemptAbort.signal, options.signal].filter((s): s is AbortSignal => Boolean(s))
@@ -1241,6 +1290,10 @@ export async function callGeminiStream(
             continue;
           }
 
+          if (parsedErr.isOverloaded) {
+            sawOverload = true;
+          }
+
           lastError = new GeminiApiError(parsedErr.message, {
             status: res.status,
             isTransient:
@@ -1250,6 +1303,8 @@ export async function callGeminiStream(
             isDailyQuota: parsedErr.isDailyQuota,
             quotaMetric: parsedErr.quotaMetric,
             retryAfterSec: parsedErr.retryAfterSec,
+            sawOverload,
+            elapsedMs: nowFn() - callStartedAt,
             model: currentModel,
             attempts: totalAttempts,
             waitedMs: totalWaitedMs,
@@ -1271,6 +1326,7 @@ export async function callGeminiStream(
               if (boundedDelay > 100 || options._sleep) {
                 await sleepFn(boundedDelay, options.signal);
                 totalWaitedMs += boundedDelay;
+                retryExtendedCapMs = Math.min(35_000, retryExtendedCapMs + boundedDelay);
               }
               continue;
             }
@@ -1293,6 +1349,7 @@ export async function callGeminiStream(
               if (boundedDelay > 100 || options._sleep) {
                 await sleepFn(boundedDelay, options.signal);
                 totalWaitedMs += boundedDelay;
+                retryExtendedCapMs = Math.min(35_000, retryExtendedCapMs + boundedDelay);
               }
               continue;
             }
@@ -1311,6 +1368,7 @@ export async function callGeminiStream(
               if (boundedDelay > 100) {
                 await sleepFn(boundedDelay, options.signal);
                 totalWaitedMs += boundedDelay;
+                retryExtendedCapMs = Math.min(35_000, retryExtendedCapMs + boundedDelay);
               }
               continue;
             }
@@ -1351,6 +1409,18 @@ export async function callGeminiStream(
 
         if (res.body) {
           const reader = res.body.getReader();
+          const onAbortCancel = () => {
+            try {
+              void reader.cancel().catch(() => {});
+            } catch {
+              // Ignore cancel errors
+            }
+          };
+          if (combinedSignal.aborted) {
+            onAbortCancel();
+          } else {
+            combinedSignal.addEventListener('abort', onAbortCancel, { once: true });
+          }
           const decoder = new TextDecoder('utf-8');
           let buffer = '';
 
@@ -1370,7 +1440,12 @@ export async function callGeminiStream(
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
-            resetIdleTimer();
+            if (!hasReceivedFirstChunk && value && value.byteLength > 0) {
+              hasReceivedFirstChunk = true;
+            }
+            if (hasReceivedFirstChunk) {
+              resetIdleTimer();
+            }
             buffer += decoder.decode(value, { stream: true });
             const lines = buffer.split(/\r?\n/);
             buffer = lines.pop() ?? '';
@@ -1385,6 +1460,8 @@ export async function callGeminiStream(
             }
           }
         } else {
+          hasReceivedFirstChunk = true;
+          resetIdleTimer();
           const rawText = await res.text();
           try {
             const parsed = JSON.parse(rawText) as
@@ -1409,6 +1486,8 @@ export async function callGeminiStream(
             `Model ${currentModel} returned an empty stream (finishReason=${finishReason}).`,
             {
               isTransient: true,
+              sawOverload,
+              elapsedMs: nowFn() - callStartedAt,
               model: currentModel,
               attempts: totalAttempts,
               waitedMs: totalWaitedMs,
@@ -1461,14 +1540,18 @@ export async function callGeminiStream(
           streamUsage.total > 0
             ? { ...streamUsage }
             : undefined;
+        const elapsedMs = nowFn() - callStartedAt;
 
         if (callTimedOut) {
           throw new GeminiApiError(
-            `Model ${currentModel} exceeded per-call cap (${Math.round(overallCapMs / 1000)}s).`,
+            `Model ${currentModel} exceeded per-call cap (${Math.round(effectiveCapMs / 1000)}s).`,
             {
               status: 504,
               isTransient: false,
               isCallTimeout: true,
+              timeoutPhase: 'per_call_cap',
+              sawOverload,
+              elapsedMs,
               model: currentModel,
               usage: partialUsage,
               attempts: totalAttempts,
@@ -1478,13 +1561,40 @@ export async function callGeminiStream(
           );
         }
 
-        if (idleTimedOut) {
+        if (ttftTimedOut) {
           lastError = new GeminiApiError(
-            `Stream stalled — no data from ${currentModel} for ${Math.round(idleTimeoutMs / 1000)}s.`,
+            `No first response from ${currentModel} within ${Math.round(firstTokenTimeoutMs / 1000)}s (time-to-first-token timeout).`,
             {
               status: 504,
               isTransient: true,
               isIdleTimeout: true,
+              timeoutPhase: 'ttft',
+              sawOverload,
+              elapsedMs,
+              model: currentModel,
+              usage: partialUsage,
+              attempts: totalAttempts,
+              waitedMs: totalWaitedMs,
+              modelChain: [...triedModels],
+            }
+          );
+          genericAttempts += 1;
+          if (genericAttempts < 2) {
+            continue;
+          }
+          break;
+        }
+
+        if (idleTimedOut) {
+          lastError = new GeminiApiError(
+            `Stream stalled — no data from ${currentModel} for ${Math.round(idleTimeoutMs / 1000)}s after first token.`,
+            {
+              status: 504,
+              isTransient: true,
+              isIdleTimeout: true,
+              timeoutPhase: 'stream_idle',
+              sawOverload,
+              elapsedMs,
               model: currentModel,
               usage: partialUsage,
               attempts: totalAttempts,
@@ -1505,6 +1615,8 @@ export async function callGeminiStream(
           }
           err.attempts = totalAttempts;
           err.waitedMs = totalWaitedMs;
+          err.elapsedMs = elapsedMs;
+          err.sawOverload = err.sawOverload || sawOverload;
           err.modelChain = [...triedModels];
           lastError = err;
           if (err.status === 401 || err.status === 403 || !err.isTransient) {
@@ -1523,6 +1635,8 @@ export async function callGeminiStream(
           {
             isTransient: true,
             isNetworkError: netErr,
+            sawOverload,
+            elapsedMs,
             model: currentModel,
             usage: partialUsage,
             attempts: totalAttempts,
@@ -1545,6 +1659,8 @@ export async function callGeminiStream(
 
   lastError.attempts = totalAttempts;
   lastError.waitedMs = totalWaitedMs;
+  lastError.elapsedMs = nowFn() - callStartedAt;
+  lastError.sawOverload = lastError.sawOverload || sawOverload;
   lastError.modelChain = [...triedModels];
   throw lastError;
 }

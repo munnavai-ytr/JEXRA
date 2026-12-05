@@ -188,7 +188,11 @@ export function ExportModal({
         };
         setLastExportError(info);
         setAttemptErrors((prev) => (prev.length > 0 ? prev : [info]));
-        setErrorMsg(`${err.phase} error: ${err.message}`);
+        setErrorMsg(
+          err.phase === 'configure' && /sandbox/i.test(err.message)
+            ? err.message
+            : `${err.phase} error: ${err.message}`
+        );
       } else {
         const msg =
           err instanceof Error

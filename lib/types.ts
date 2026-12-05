@@ -158,6 +158,7 @@ export interface ExportErrorInfo {
 export interface EngineCallLogItem {
   id: string;
   label: string;
+  stage?: string;
   startMs: number;
   durationMs: number;
   model: string;
@@ -170,6 +171,8 @@ export interface EngineCallLogItem {
   thoughtTokens: number;
   finishReason: string;
   status: 'ok' | 'salvaged' | 'error' | 'timeout' | 'aborted';
+  timeoutPhase?: 'ttft' | 'stream_idle' | 'per_call_cap' | 'global_deadline';
+  sawOverload?: boolean;
   error?: string;
 }
 
@@ -187,6 +190,7 @@ export interface EngineGenerationReport {
   calls: number;
   attemptsPerCall?: number[];
   waitedMs?: number;
+  retryWaitExtensionMs?: number;
   modelChain?: string[];
   usedFallback?: boolean;
   factsCoveredPct?: number;
@@ -205,6 +209,10 @@ export interface EngineGenerationReport {
   fallbackReason?: string;
   lastError?: string;
   errorClass?: string;
+  timeoutStage?: string;
+  timeoutCallLabel?: string;
+  timeoutPhase?: 'ttft' | 'stream_idle' | 'per_call_cap' | 'global_deadline';
+  sawOverload?: boolean;
   qualityMode?: QualityMode;
   freeShotsCount?: number;
   contentGuardCounts?: ContentGuardCounts;

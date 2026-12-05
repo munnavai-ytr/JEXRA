@@ -35,6 +35,7 @@ export interface LlmRequest {
   signal?: AbortSignal;
   suppressToast?: boolean;
   idleTimeoutMs?: number;
+  firstTokenTimeoutMs?: number;
   timeoutMs?: number;
   maxAttempts?: number;
   onChunk?: (textSoFar: string) => void;
@@ -60,6 +61,8 @@ export type LlmErrorClass =
   | 'LlmBadResponseError'
   | 'LlmNetworkError';
 
+export type LlmTimeoutPhase = 'ttft' | 'stream_idle' | 'per_call_cap' | 'global_deadline';
+
 export interface LlmErrorOptions {
   status?: number;
   model?: string;
@@ -72,6 +75,11 @@ export interface LlmErrorOptions {
   attempts?: number;
   waitedMs?: number;
   modelChain?: string[];
+  stage?: string;
+  callLabel?: string;
+  elapsedMs?: number;
+  timeoutPhase?: LlmTimeoutPhase;
+  sawOverload?: boolean;
   cause?: unknown;
 }
 
@@ -88,6 +96,11 @@ export class LlmError extends Error {
   readonly attempts?: number;
   readonly waitedMs?: number;
   readonly modelChain?: string[];
+  stage?: string;
+  callLabel?: string;
+  elapsedMs?: number;
+  timeoutPhase?: LlmTimeoutPhase;
+  sawOverload?: boolean;
 
   constructor(
     errorClass: LlmErrorClass,
@@ -108,6 +121,11 @@ export class LlmError extends Error {
     this.attempts = opts.attempts;
     this.waitedMs = opts.waitedMs;
     this.modelChain = opts.modelChain ? [...opts.modelChain] : undefined;
+    this.stage = opts.stage;
+    this.callLabel = opts.callLabel;
+    this.elapsedMs = opts.elapsedMs;
+    this.timeoutPhase = opts.timeoutPhase;
+    this.sawOverload = opts.sawOverload;
     if (opts.cause !== undefined) {
       (this as Error & { cause?: unknown }).cause = opts.cause;
     }

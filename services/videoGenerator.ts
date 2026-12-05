@@ -6,6 +6,7 @@ import {
   LlmOverloadedError,
   LlmRateLimitError,
   LlmTimeoutError,
+  type LlmTimeoutPhase,
 } from '@/lib/llm/provider';
 import { SceneDocument, SceneItem } from '@/lib/sceneSchema';
 import type { GeneratedVideoCode } from '@/lib/codeVideo/types';
@@ -15,7 +16,7 @@ import {
   isOverloadStatusOrMessage,
   normalizeModelId,
 } from '@/services/gemini';
-import { GeminiModel, KeyType } from '@/lib/types';
+import { EngineGenerationReport, GeminiModel, KeyType } from '@/lib/types';
 import {
   editGeneratedVideoCode,
   generateBasicFallbackProject as generateBasicFallbackStudioProject,
@@ -28,6 +29,7 @@ import {
   SkillPolishMeta,
   VideoPlan,
 } from './engine';
+import { DeadlineExceededError } from './engine/reliableGemini';
 
 export type {
   GenerationStage,
@@ -49,6 +51,15 @@ export interface GeneratorErrorActionInfo {
   attempts?: number;
   modelsCount?: number;
   suggestedLiteModel?: string;
+  stage?: string;
+  callLabel?: string;
+  timeoutPhase?: LlmTimeoutPhase;
+  elapsedMs?: number;
+  waitedMs?: number;
+  model?: string;
+  modelChain?: string[];
+  sawOverload?: boolean;
+  technicalDetails?: string[];
 }
 
 export function pickSuggestedLiteModel(
@@ -58,29 +69,155 @@ export function pickSuggestedLiteModel(
 ): string | undefined {
   const current = currentModel ? normalizeModelId(currentModel) : '';
   const eligible = filterModelsByKeyType(models, keyType);
+  if (eligible.length === 0) {
+    return undefined;
+  }
   const liteMatch = eligible.find((m) => isLiteModelId(m.id) && m.id !== current);
   if (liteMatch) return liteMatch.id;
-  const anyFlashMatch = eligible.find((m) => /flash/i.test(m.id) && m.id !== current);
-  if (anyFlashMatch) return anyFlashMatch.id;
-  if (current !== 'gemini-2.5-flash-lite') {
-    return 'gemini-2.5-flash-lite';
+
+  if (!isLiteModelId(current)) {
+    const lighterFlashMatch = eligible.find(
+      (m) => /flash/i.test(m.id) && !/pro|ultra/i.test(m.id) && m.id !== current
+    );
+    if (lighterFlashMatch) return lighterFlashMatch.id;
+  }
+
+  return undefined;
+}
+
+function describeTimeoutPhase(phase?: LlmTimeoutPhase): string | undefined {
+  if (phase === 'ttft') {
+    return 'Timed out waiting for first token (TTFT silence)';
+  }
+  if (phase === 'stream_idle') {
+    return 'Stream stalled after first token (idle silence)';
+  }
+  if (phase === 'per_call_cap') {
+    return 'Per-call time cap reached';
+  }
+  if (phase === 'global_deadline') {
+    return 'Overall stage time budget reached';
   }
   return undefined;
 }
 
+function buildTechnicalDetails(params: {
+  stage?: string;
+  callLabel?: string;
+  model?: string;
+  modelChain?: string[];
+  attempts?: number;
+  waitedMs?: number;
+  elapsedMs?: number;
+  timeoutPhase?: LlmTimeoutPhase;
+  sawOverload?: boolean;
+  status?: number;
+  rawMessage?: string;
+}): string[] {
+  const lines: string[] = [];
+  if (params.stage || params.callLabel) {
+    lines.push(
+      `Stage: ${params.stage || 'generation'}${params.callLabel ? ` (${params.callLabel})` : ''}`
+    );
+  }
+  if (params.modelChain && params.modelChain.length > 0) {
+    lines.push(`Model(s): ${params.modelChain.join(' -> ')}`);
+  } else if (params.model) {
+    lines.push(`Model: ${params.model}`);
+  }
+  if (params.attempts !== undefined && params.attempts > 0) {
+    lines.push(`Attempts: ${params.attempts}`);
+  }
+  if (params.waitedMs !== undefined && params.waitedMs > 0) {
+    lines.push(`Retry wait: ${(params.waitedMs / 1000).toFixed(1)}s`);
+  }
+  if (params.elapsedMs !== undefined && params.elapsedMs > 0) {
+    lines.push(`Elapsed: ${(params.elapsedMs / 1000).toFixed(1)}s`);
+  }
+  const phaseDesc = describeTimeoutPhase(params.timeoutPhase);
+  if (phaseDesc) {
+    lines.push(`Cause: ${phaseDesc}`);
+  } else if (params.sawOverload) {
+    lines.push('Cause: Google API overload (HTTP 503 / high demand)');
+  }
+  if (params.sawOverload && phaseDesc) {
+    lines.push('Overload observed: HTTP 503 / high demand during retries');
+  }
+  if (params.status) {
+    lines.push(`HTTP status: ${params.status}`);
+  }
+  if (params.rawMessage) {
+    lines.push(`Detail: ${params.rawMessage}`);
+  }
+  return lines;
+}
+
 export function describeGeneratorError(
   err: unknown,
-  opts?: { currentModel?: string; availableModels?: GeminiModel[]; keyType?: KeyType }
+  opts?: {
+    currentModel?: string;
+    availableModels?: GeminiModel[];
+    keyType?: KeyType;
+    lastReport?: EngineGenerationReport | null;
+  }
 ): GeneratorErrorActionInfo {
+  const report = opts?.lastReport;
   const currentModel =
-    (err instanceof LlmError && err.model) || opts?.currentModel || 'selected model';
+    (err instanceof LlmError && err.model) ||
+    (err instanceof DeadlineExceededError && err.model) ||
+    opts?.currentModel ||
+    report?.modelUsed ||
+    'selected model';
   const suggestedLiteModel = pickSuggestedLiteModel(
     opts?.availableModels,
     opts?.keyType ?? 'free',
     currentModel
   );
 
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+  const stage =
+    (err instanceof LlmError ? err.stage : err instanceof DeadlineExceededError ? err.stage : undefined) ??
+    report?.timeoutStage;
+  const callLabel =
+    (err instanceof LlmError
+      ? err.callLabel
+      : err instanceof DeadlineExceededError
+        ? err.callLabel
+        : undefined) ?? report?.timeoutCallLabel;
+  const modelChain =
+    (err instanceof LlmError
+      ? err.modelChain
+      : err instanceof DeadlineExceededError
+        ? err.modelChain
+        : undefined) ?? report?.modelChain;
+  const attempts =
+    err instanceof LlmError
+      ? err.attempts
+      : err instanceof DeadlineExceededError
+        ? err.attempts
+        : undefined;
+  const waitedMs =
+    (err instanceof LlmError
+      ? err.waitedMs
+      : err instanceof DeadlineExceededError
+        ? err.waitedMs
+        : undefined) ?? report?.waitedMs;
+  const elapsedMs =
+    (err instanceof LlmError
+      ? err.elapsedMs
+      : err instanceof DeadlineExceededError
+        ? err.elapsedMs
+        : undefined) ?? report?.totalDurationMs;
+  const timeoutPhase =
+    (err instanceof LlmError
+      ? err.timeoutPhase
+      : err instanceof DeadlineExceededError
+        ? err.timeoutPhase
+        : undefined) ?? report?.timeoutPhase;
+  const sawOverload =
+    (err instanceof LlmError && Boolean(err.sawOverload)) || Boolean(report?.sawOverload);
+  const rawMessage = err instanceof Error ? err.message : String(err);
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return {
       errorClass: 'LlmNetworkError',
       message: 'You appear to be offline. Reconnect to the internet and tap Try again.',
@@ -88,6 +225,16 @@ export function describeGeneratorError(
       isRateLimit: false,
       isOverloaded: false,
       isTimeout: false,
+      stage,
+      callLabel,
+      model: currentModel,
+      technicalDetails: buildTechnicalDetails({
+        stage,
+        callLabel,
+        model: currentModel,
+        elapsedMs,
+        rawMessage: 'Browser reports navigator.onLine = false',
+      }),
     };
   }
 
@@ -100,22 +247,57 @@ export function describeGeneratorError(
       isRateLimit: false,
       isOverloaded: false,
       isTimeout: false,
+      stage,
+      callLabel,
+      model: currentModel,
+      modelChain,
+      attempts,
+      elapsedMs,
+      technicalDetails: buildTechnicalDetails({
+        stage,
+        callLabel,
+        model: currentModel,
+        modelChain,
+        attempts,
+        elapsedMs,
+        status: err.status,
+        rawMessage,
+      }),
     };
   }
 
   if (err instanceof LlmOverloadedError) {
-    const attempts = Math.max(1, err.attempts ?? 1);
-    const modelsCount = Math.max(1, err.modelChain?.length ?? 1);
+    const resolvedAttempts = Math.max(1, attempts ?? 1);
+    const modelsCount = Math.max(1, modelChain?.length ?? 1);
     return {
       errorClass: err.errorClass,
-      message: `Google's AI is busy right now. This is not your internet. We tried ${attempts} time${attempts === 1 ? '' : 's'} on ${modelsCount} model${modelsCount === 1 ? '' : 's'}.`,
+      message: `Google's AI is busy right now. This is not your internet. We tried ${resolvedAttempts} time${resolvedAttempts === 1 ? '' : 's'} on ${modelsCount} model${modelsCount === 1 ? '' : 's'}.`,
       isAuthError: false,
       isRateLimit: false,
       isOverloaded: true,
       isTimeout: false,
-      attempts,
+      attempts: resolvedAttempts,
       modelsCount,
       suggestedLiteModel,
+      stage,
+      callLabel,
+      elapsedMs,
+      waitedMs,
+      model: currentModel,
+      modelChain,
+      sawOverload: true,
+      technicalDetails: buildTechnicalDetails({
+        stage,
+        callLabel,
+        model: currentModel,
+        modelChain,
+        attempts: resolvedAttempts,
+        waitedMs,
+        elapsedMs,
+        sawOverload: true,
+        status: err.status,
+        rawMessage,
+      }),
     };
   }
 
@@ -133,19 +315,99 @@ export function describeGeneratorError(
       isTimeout: false,
       retryAfterSec: waitSec,
       suggestedLiteModel,
+      stage,
+      callLabel,
+      attempts,
+      waitedMs,
+      elapsedMs,
+      model: currentModel,
+      modelChain,
+      technicalDetails: buildTechnicalDetails({
+        stage,
+        callLabel,
+        model: currentModel,
+        modelChain,
+        attempts,
+        waitedMs,
+        elapsedMs,
+        status: err.status,
+        rawMessage,
+      }),
     };
   }
 
-  if (err instanceof LlmTimeoutError) {
+  if (err instanceof DeadlineExceededError) {
     return {
-      errorClass: err.errorClass,
+      errorClass: 'DeadlineExceededError',
       message:
-        'The AI model took too long to respond. Tap Try again, choose a lighter model, or use Basic layout (no AI).',
+        'The AI model took too long to finish all generation stages. Tap Try again, choose a lighter model, or use Basic layout (no AI).',
       isAuthError: false,
       isRateLimit: false,
       isOverloaded: false,
       isTimeout: true,
+      attempts,
+      modelsCount: modelChain?.length,
       suggestedLiteModel,
+      stage,
+      callLabel,
+      timeoutPhase: 'global_deadline',
+      elapsedMs,
+      waitedMs,
+      model: currentModel,
+      modelChain,
+      sawOverload,
+      technicalDetails: buildTechnicalDetails({
+        stage,
+        callLabel,
+        model: currentModel,
+        modelChain,
+        attempts,
+        waitedMs,
+        elapsedMs,
+        timeoutPhase: 'global_deadline',
+        sawOverload,
+        rawMessage,
+      }),
+    };
+  }
+
+  if (err instanceof LlmTimeoutError) {
+    const msg = sawOverload
+      ? "Google's AI took too long due to high demand (503). Tap Try again, choose a lighter model, or use Basic layout (no AI)."
+      : timeoutPhase === 'stream_idle'
+        ? 'The AI stream paused mid-response and stopped responding. Tap Try again, choose a lighter model, or use Basic layout (no AI).'
+        : 'The AI model took too long to respond. Tap Try again, choose a lighter model, or use Basic layout (no AI).';
+    return {
+      errorClass: err.errorClass,
+      message: msg,
+      isAuthError: false,
+      isRateLimit: false,
+      isOverloaded: false,
+      isTimeout: true,
+      attempts,
+      modelsCount: modelChain?.length,
+      suggestedLiteModel,
+      stage,
+      callLabel,
+      timeoutPhase,
+      elapsedMs,
+      waitedMs,
+      model: currentModel,
+      modelChain,
+      sawOverload,
+      technicalDetails: buildTechnicalDetails({
+        stage,
+        callLabel,
+        model: currentModel,
+        modelChain,
+        attempts,
+        waitedMs,
+        elapsedMs,
+        timeoutPhase: timeoutPhase ?? 'ttft',
+        sawOverload,
+        status: err.status,
+        rawMessage,
+      }),
     };
   }
 
@@ -159,6 +421,24 @@ export function describeGeneratorError(
       isOverloaded: false,
       isTimeout: false,
       suggestedLiteModel,
+      stage,
+      callLabel,
+      attempts,
+      waitedMs,
+      elapsedMs,
+      model: currentModel,
+      modelChain,
+      technicalDetails: buildTechnicalDetails({
+        stage,
+        callLabel,
+        model: currentModel,
+        modelChain,
+        attempts,
+        waitedMs,
+        elapsedMs,
+        status: err.status,
+        rawMessage,
+      }),
     };
   }
 
@@ -171,10 +451,28 @@ export function describeGeneratorError(
       isRateLimit: false,
       isOverloaded: false,
       isTimeout: false,
+      stage,
+      callLabel,
+      attempts,
+      waitedMs,
+      elapsedMs,
+      model: currentModel,
+      modelChain,
+      technicalDetails: buildTechnicalDetails({
+        stage,
+        callLabel,
+        model: currentModel,
+        modelChain,
+        attempts,
+        waitedMs,
+        elapsedMs,
+        status: err.status,
+        rawMessage,
+      }),
     };
   }
 
-  const msg = err instanceof Error ? err.message : String(err);
+  const msg = rawMessage;
   const lower = msg.toLowerCase();
 
   if (
@@ -191,6 +489,17 @@ export function describeGeneratorError(
       isRateLimit: false,
       isOverloaded: false,
       isTimeout: false,
+      stage,
+      callLabel,
+      model: currentModel,
+      technicalDetails: buildTechnicalDetails({
+        stage,
+        callLabel,
+        model: currentModel,
+        modelChain,
+        elapsedMs,
+        rawMessage: msg,
+      }),
     };
   }
 
@@ -204,6 +513,19 @@ export function describeGeneratorError(
       isTimeout: false,
       retryAfterSec: 20,
       suggestedLiteModel,
+      stage,
+      callLabel,
+      model: currentModel,
+      technicalDetails: buildTechnicalDetails({
+        stage,
+        callLabel,
+        model: currentModel,
+        modelChain,
+        attempts,
+        waitedMs,
+        elapsedMs,
+        rawMessage: msg,
+      }),
     };
   }
 
@@ -218,6 +540,21 @@ export function describeGeneratorError(
       attempts: 1,
       modelsCount: 1,
       suggestedLiteModel,
+      stage,
+      callLabel,
+      model: currentModel,
+      sawOverload: true,
+      technicalDetails: buildTechnicalDetails({
+        stage,
+        callLabel,
+        model: currentModel,
+        modelChain,
+        attempts: attempts ?? 1,
+        waitedMs,
+        elapsedMs,
+        sawOverload: true,
+        rawMessage: msg,
+      }),
     };
   }
 
@@ -232,12 +569,32 @@ export function describeGeneratorError(
     return {
       errorClass: 'LlmTimeoutError',
       message:
-        'The AI model took too long to respond. Tap Try again or switch to a lighter model.',
+        'The AI model took too long to respond. Tap Try again, choose a lighter model, or use Basic layout (no AI).',
       isAuthError: false,
       isRateLimit: false,
       isOverloaded: false,
       isTimeout: true,
       suggestedLiteModel,
+      stage,
+      callLabel,
+      timeoutPhase,
+      elapsedMs,
+      waitedMs,
+      model: currentModel,
+      modelChain,
+      sawOverload,
+      technicalDetails: buildTechnicalDetails({
+        stage,
+        callLabel,
+        model: currentModel,
+        modelChain,
+        attempts,
+        waitedMs,
+        elapsedMs,
+        timeoutPhase,
+        sawOverload,
+        rawMessage: msg,
+      }),
     };
   }
 
@@ -250,6 +607,17 @@ export function describeGeneratorError(
       isRateLimit: false,
       isOverloaded: false,
       isTimeout: false,
+      stage,
+      callLabel,
+      model: currentModel,
+      technicalDetails: buildTechnicalDetails({
+        stage,
+        callLabel,
+        model: currentModel,
+        modelChain,
+        elapsedMs,
+        rawMessage: msg,
+      }),
     };
   }
 
@@ -260,6 +628,19 @@ export function describeGeneratorError(
     isRateLimit: false,
     isOverloaded: false,
     isTimeout: false,
+    stage,
+    callLabel,
+    model: currentModel,
+    technicalDetails: buildTechnicalDetails({
+      stage,
+      callLabel,
+      model: currentModel,
+      modelChain,
+      attempts,
+      waitedMs,
+      elapsedMs,
+      rawMessage: msg,
+    }),
   };
 }
 

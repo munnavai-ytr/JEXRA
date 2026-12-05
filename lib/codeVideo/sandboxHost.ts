@@ -26,6 +26,8 @@ export class SandboxVideoHost {
   private reqSeq = 0;
   private pending = new Map<number, PendingRequest>();
 
+  private cleanupBootListener: (() => void) | null = null;
+
   private constructor() {}
 
   static async create(): Promise<SandboxVideoHost> {
@@ -33,8 +35,13 @@ export class SandboxVideoHost {
       throw new Error('SandboxVideoHost requires a browser DOM environment.');
     }
     const host = new SandboxVideoHost();
-    await host.mountIframe();
-    return host;
+    try {
+      await host.mountIframe();
+      return host;
+    } catch (err) {
+      host.dispose();
+      throw err;
+    }
   }
 
   private async mountIframe(): Promise<void> {
@@ -54,24 +61,25 @@ export class SandboxVideoHost {
       iframe.style.pointerEvents = 'none';
       iframe.style.border = '0';
 
-      const channel = new MessageChannel();
-      this.port = channel.port1;
+      const BOOT_TIMEOUT_MS = 15_000;
+      const BIND_RETRY_INTERVAL_MS = 1_500;
+      const MAX_BIND_RETRIES = 3;
+
       let settled = false;
+      let iframeLoaded = false;
+      let bindAttempts = 0;
+      let retriesRemaining = MAX_BIND_RETRIES;
+      let sandboxBootError = '';
+      let bindRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
-      const bootTimer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        reject(new Error('Timed out initializing isolated rendering sandbox.'));
-      }, 6000);
-
-      channel.port1.onmessage = (ev: MessageEvent<Record<string, unknown>>) => {
+      const handlePortMessage = (ev: MessageEvent<Record<string, unknown>>) => {
         const msg = ev.data;
         if (!msg) return;
 
         if (msg.type === 'sandbox-ready') {
           if (!settled) {
             settled = true;
-            clearTimeout(bootTimer);
+            cleanupTimers();
             resolve();
           }
           return;
@@ -104,25 +112,102 @@ export class SandboxVideoHost {
         entry.reject(new Error('Unexpected response from rendering sandbox.'));
       };
 
-      channel.port1.start();
+      const onWindowMessage = (ev: MessageEvent<Record<string, unknown>>) => {
+        if (ev.source !== iframe.contentWindow) return;
+        const data = ev.data;
+        if (!data || data.type !== 'jexra-sandbox-boot-error') return;
+        const msg =
+          typeof data.message === 'string' && data.message.trim()
+            ? data.message.trim()
+            : 'Sandbox inline script failed to start.';
+        sandboxBootError = msg;
+        if (!settled) {
+          settled = true;
+          cleanupTimers();
+          this.dispose();
+          reject(new Error(`Isolated rendering sandbox failed to start: ${msg}`));
+        }
+      };
 
-      iframe.onload = () => {
-        if (this.disposed || !iframe.contentWindow) return;
+      window.addEventListener('message', onWindowMessage);
+
+      const bootTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanupTimers();
+        const details = [
+          `iframe loaded: ${iframeLoaded ? 'yes' : 'no'}`,
+          `bind attempts: ${bindAttempts}`,
+          sandboxBootError ? `boot error: ${sandboxBootError}` : null,
+        ]
+          .filter(Boolean)
+          .join(', ');
+        this.dispose();
+        reject(new Error(`Timed out initializing isolated rendering sandbox (${details}).`));
+      }, BOOT_TIMEOUT_MS);
+
+      const cleanupTimers = () => {
+        clearTimeout(bootTimer);
+        if (bindRetryTimer !== null) {
+          clearTimeout(bindRetryTimer);
+          bindRetryTimer = null;
+        }
+        window.removeEventListener('message', onWindowMessage);
+        if (this.cleanupBootListener === cleanupTimers) {
+          this.cleanupBootListener = null;
+        }
+      };
+      this.cleanupBootListener = cleanupTimers;
+
+      const sendBindPort = () => {
+        if (settled || this.disposed || !iframe.contentWindow) return;
+        if (this.port) {
+          try {
+            this.port.onmessage = null;
+            this.port.close();
+          } catch {
+            // Ignore cleanup of unacknowledged port
+          }
+          this.port = null;
+        }
+        const channel = new MessageChannel();
+        this.port = channel.port1;
+        channel.port1.onmessage = handlePortMessage;
+        channel.port1.start();
+
+        bindAttempts += 1;
         try {
           iframe.contentWindow.postMessage({ type: 'jexra-bind-port' }, '*', [channel.port2]);
         } catch (err) {
           if (!settled) {
             settled = true;
-            clearTimeout(bootTimer);
+            cleanupTimers();
+            this.dispose();
             reject(err);
           }
+          return;
         }
+
+        if (retriesRemaining > 0 && !settled) {
+          retriesRemaining -= 1;
+          bindRetryTimer = setTimeout(() => {
+            if (!settled && !this.disposed && iframeLoaded) {
+              sendBindPort();
+            }
+          }, BIND_RETRY_INTERVAL_MS);
+        }
+      };
+
+      iframe.onload = () => {
+        iframeLoaded = true;
+        sendBindPort();
       };
 
       iframe.onerror = () => {
         if (!settled) {
           settled = true;
-          clearTimeout(bootTimer);
+          cleanupTimers();
+          this.dispose();
           reject(new Error('Failed to load isolated rendering sandbox iframe.'));
         }
       };
@@ -343,6 +428,8 @@ export class SandboxVideoHost {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.cleanupBootListener?.();
+    this.cleanupBootListener = null;
 
     for (const [reqId, entry] of this.pending.entries()) {
       clearTimeout(entry.timer);

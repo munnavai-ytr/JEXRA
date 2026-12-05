@@ -54,6 +54,7 @@ export type GenerationStage = 'idle' | 'plan' | 'scenes' | 'preview' | 'error';
 
 export interface GenerationProgress {
   stage: GenerationStage;
+  stageLabel?: string;
   message: string;
   percent: number;
   currentScene?: number;
