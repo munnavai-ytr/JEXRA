@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Download,
   Maximize2,
   Minimize2,
@@ -10,7 +11,12 @@ import {
   Repeat,
   RotateCcw,
 } from 'lucide-react';
-import { SceneDocument } from '@/lib/sceneSchema';
+import type { GeneratedVideoCode } from '@/lib/codeVideo/types';
+import {
+  loadApprovedCodeVideoImageBitmaps,
+  SandboxVideoHost,
+} from '@/lib/codeVideo/sandboxHost';
+import type { SceneDocument } from '@/lib/sceneSchema';
 import {
   AnyImageSource,
   createRendererCache,
@@ -23,7 +29,8 @@ import { ExportModal } from './ExportModal';
 
 interface PreviewPlayerProps {
   projectId?: string;
-  sceneDoc: SceneDocument;
+  sceneDoc?: SceneDocument | null;
+  videoCode?: GeneratedVideoCode | null;
   currentTime: number;
   onTimeChange: (timeSec: number) => void;
   onExportSaved?: () => void;
@@ -40,6 +47,7 @@ function formatTime(sec: number): string {
 export function PreviewPlayer({
   projectId,
   sceneDoc,
+  videoCode,
   currentTime,
   onTimeChange,
   onExportSaved,
@@ -49,11 +57,16 @@ export function PreviewPlayer({
   const containerRef = useRef<HTMLDivElement>(null);
   const cacheRef = useRef(createRendererCache());
   const imagesRef = useRef<Map<string, AnyImageSource>>(new Map());
+  const sandboxHostRef = useRef<SandboxVideoHost | null>(null);
+  const renderInFlightRef = useRef(false);
+  const queuedTimeRef = useRef<number | null>(null);
+  const renderGenerationRef = useRef(0);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [loop, setLoop] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [assetsReady, setAssetsReady] = useState(false);
+  const [sandboxError, setSandboxError] = useState('');
   const [exportOpen, setExportOpen] = useState(false);
 
   const timeRef = useRef(currentTime);
@@ -61,48 +74,266 @@ export function PreviewPlayer({
     timeRef.current = currentTime;
   }, [currentTime]);
 
-  const totalDuration = useMemo(
-    () =>
-      Math.max(
+  const activeMeta = useMemo(() => {
+    if (videoCode) {
+      return {
+        title: videoCode.meta.title,
+        aspect: videoCode.meta.aspect,
+        width: videoCode.meta.width,
+        height: videoCode.meta.height,
+        fps: videoCode.meta.fps,
+        sceneCount: Math.max(1, videoCode.scenesSummary.length),
+      };
+    }
+    if (sceneDoc) {
+      return {
+        title: sceneDoc.meta.title,
+        aspect: sceneDoc.meta.aspect,
+        width: sceneDoc.meta.width,
+        height: sceneDoc.meta.height,
+        fps: sceneDoc.meta.fps,
+        sceneCount: Math.max(1, sceneDoc.scenes.length),
+      };
+    }
+    return {
+      title: 'Preview',
+      aspect: '9:16' as const,
+      width: 720,
+      height: 1280,
+      fps: 30 as const,
+      sceneCount: 1,
+    };
+  }, [videoCode, sceneDoc]);
+
+  const totalDuration = useMemo(() => {
+    if (videoCode) {
+      return Math.max(0.5, videoCode.meta.totalDuration);
+    }
+    if (sceneDoc) {
+      return Math.max(
         0.5,
         sceneDoc.scenes.reduce((acc, s) => acc + s.duration, 0)
-      ),
-    [sceneDoc]
-  );
+      );
+    }
+    return 0.5;
+  }, [videoCode, sceneDoc]);
 
-  // Load Google fonts & IndexedDB scene images before drawing
+  // Load Google fonts & assets OR initialize isolated Code-to-Video sandbox
   useEffect(() => {
     let active = true;
-    Promise.all([
-      ensureRendererFontsLoaded(),
-      preloadSceneImages(sceneDoc, imagesRef.current),
-    ]).then(() => {
-      if (active) setAssetsReady(true);
-    });
+    const myGen = ++renderGenerationRef.current;
+    renderInFlightRef.current = false;
+    queuedTimeRef.current = null;
+
+    if (videoCode) {
+      let createdHost: SandboxVideoHost | null = null;
+      let loadedBitmaps: { id: string; bitmap: ImageBitmap }[] = [];
+
+      const boot = async () => {
+        try {
+          await Promise.resolve();
+          if (!active || renderGenerationRef.current !== myGen) return;
+          setAssetsReady(false);
+          setSandboxError('');
+
+          const [bitmaps] = await Promise.all([
+            loadApprovedCodeVideoImageBitmaps(videoCode.meta.uploadedImageId),
+            ensureRendererFontsLoaded(),
+          ]);
+          loadedBitmaps = bitmaps;
+          if (!active) {
+            for (const item of bitmaps) {
+              try {
+                item.bitmap.close();
+              } catch {
+                // Ignore
+              }
+            }
+            return;
+          }
+
+          createdHost = await SandboxVideoHost.create();
+          if (!active) {
+            createdHost.dispose();
+            for (const item of bitmaps) {
+              try {
+                item.bitmap.close();
+              } catch {
+                // Ignore
+              }
+            }
+            return;
+          }
+
+          await createdHost.init(videoCode, {
+            width: videoCode.meta.width,
+            height: videoCode.meta.height,
+            fps: lowEndMode ? 24 : videoCode.meta.fps,
+            imageEntries: bitmaps,
+          });
+          // Bitmaps were transferred into sandbox
+          loadedBitmaps = [];
+
+          if (!active || renderGenerationRef.current !== myGen) {
+            createdHost.dispose();
+            return;
+          }
+
+          sandboxHostRef.current?.dispose();
+          sandboxHostRef.current = createdHost;
+          setAssetsReady(true);
+        } catch (err) {
+          createdHost?.dispose();
+          for (const item of loadedBitmaps) {
+            try {
+              item.bitmap.close();
+            } catch {
+              // Ignore
+            }
+          }
+          if (active && renderGenerationRef.current === myGen) {
+            setSandboxError(
+              err instanceof Error ? err.message : 'Failed to initialize video runtime.'
+            );
+          }
+        }
+      };
+
+      void boot();
+
+      return () => {
+        active = false;
+        renderGenerationRef.current += 1;
+        sandboxHostRef.current?.dispose();
+        sandboxHostRef.current = null;
+      };
+    }
+
+    if (sceneDoc) {
+      Promise.resolve()
+        .then(() => {
+          if (!active) return;
+          setAssetsReady(false);
+          setSandboxError('');
+          return Promise.all([
+            ensureRendererFontsLoaded(),
+            preloadSceneImages(sceneDoc, imagesRef.current),
+          ]);
+        })
+        .then((res) => {
+          if (active && res) setAssetsReady(true);
+        });
+    }
+
     return () => {
       active = false;
     };
-  }, [sceneDoc]);
+  }, [videoCode, sceneDoc, lowEndMode]);
+
+  const computeSurfaceSize = useCallback(() => {
+    const dprCap =
+      typeof window !== 'undefined'
+        ? Math.min(lowEndMode ? 1 : 1.5, window.devicePixelRatio || 1)
+        : 1;
+    const scale = lowEndMode ? 0.65 * dprCap : Math.min(1, 0.85 * dprCap);
+    const targetW = Math.max(2, Math.round((activeMeta.width * scale) / 2) * 2);
+    const targetH = Math.max(2, Math.round((activeMeta.height * scale) / 2) * 2);
+    return { targetW, targetH };
+  }, [activeMeta.width, activeMeta.height, lowEndMode]);
+
+  const drawSandboxTime = useCallback(
+    async (t: number) => {
+      const host = sandboxHostRef.current;
+      if (!host || !videoCode) return;
+
+      if (renderInFlightRef.current) {
+        queuedTimeRef.current = t;
+        return;
+      }
+
+      renderInFlightRef.current = true;
+      const activeGen = renderGenerationRef.current;
+
+      try {
+        let nextT: number | null = t;
+        while (nextT !== null) {
+          const targetT = nextT;
+          queuedTimeRef.current = null;
+
+          if (
+            renderGenerationRef.current !== activeGen ||
+            !sandboxHostRef.current ||
+            (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+          ) {
+            break;
+          }
+
+          const canvas = canvasRef.current;
+          if (!canvas) break;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) break;
+
+          const { targetW, targetH } = computeSurfaceSize();
+          if (canvas.width !== targetW || canvas.height !== targetH) {
+            canvas.width = targetW;
+            canvas.height = targetH;
+          }
+
+          const effectiveFps = lowEndMode ? 24 : activeMeta.fps;
+          const bitmap = await sandboxHostRef.current.renderFrameBitmap({
+            timeSec: targetT,
+            width: targetW,
+            height: targetH,
+            duration: totalDuration,
+            fps: effectiveFps,
+            frameIndex: Math.floor(targetT * effectiveFps),
+          });
+
+          try {
+            if (renderGenerationRef.current === activeGen) {
+              ctx.fillStyle = '#09090b';
+              ctx.fillRect(0, 0, targetW, targetH);
+              ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+            }
+          } finally {
+            try {
+              bitmap.close();
+            } catch {
+              // Ignore bitmap close error
+            }
+          }
+
+          nextT = queuedTimeRef.current;
+        }
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          setSandboxError(err instanceof Error ? err.message : 'Frame render error.');
+          setIsPlaying(false);
+        }
+      } finally {
+        renderInFlightRef.current = false;
+      }
+    },
+    [videoCode, computeSurfaceSize, lowEndMode, activeMeta.fps, totalDuration]
+  );
 
   const drawAtTime = useCallback(
     (t: number) => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         return;
       }
+      if (videoCode) {
+        void drawSandboxTime(t);
+        return;
+      }
+      if (!sceneDoc) return;
+
       const canvas = canvasRef.current;
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
-      // Cap effective pixel density / scale for low-end devices
-      const dprCap =
-        typeof window !== 'undefined'
-          ? Math.min(lowEndMode ? 1 : 1.5, window.devicePixelRatio || 1)
-          : 1;
-      const scale = lowEndMode ? 0.65 * dprCap : Math.min(1, 0.85 * dprCap);
-      const targetW = Math.max(2, Math.round((sceneDoc.meta.width * scale) / 2) * 2);
-      const targetH = Math.max(2, Math.round((sceneDoc.meta.height * scale) / 2) * 2);
-
+      const { targetW, targetH } = computeSurfaceSize();
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
@@ -114,15 +345,16 @@ export function PreviewPlayer({
         lowEndMode,
       });
     },
-    [sceneDoc, lowEndMode]
+    [videoCode, sceneDoc, computeSurfaceSize, lowEndMode, drawSandboxTime]
   );
 
-  // Instant redraw whenever sceneDoc, currentTime, or assetsReady updates while paused
+  // Instant redraw whenever videoCode/sceneDoc, currentTime, or assetsReady updates while paused
   useEffect(() => {
-    if (!assetsReady) return;
-    if (!isPlaying) {
+    if (!assetsReady || isPlaying) return;
+    const raf = requestAnimationFrame(() => {
       drawAtTime(currentTime);
-    }
+    });
+    return () => cancelAnimationFrame(raf);
   }, [assetsReady, isPlaying, currentTime, drawAtTime]);
 
   // Pause preview automatically when tab is hidden
@@ -136,7 +368,7 @@ export function PreviewPlayer({
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
-  // Playback RAF loop driven by renderFrame (throttled to 24fps in low-end mode)
+  // Playback RAF loop (throttled to 24fps in low-end mode)
   useEffect(() => {
     if (!isPlaying || !assetsReady) return;
 
@@ -212,7 +444,7 @@ export function PreviewPlayer({
   };
 
   const aspectStyle = useMemo(() => {
-    switch (sceneDoc.meta.aspect) {
+    switch (activeMeta.aspect) {
       case '9:16':
         return 'aspect-[9/16] max-h-[540px]';
       case '16:9':
@@ -222,7 +454,11 @@ export function PreviewPlayer({
       case '4:5':
         return 'aspect-[4/5] max-h-[520px]';
     }
-  }, [sceneDoc.meta.aspect]);
+  }, [activeMeta.aspect]);
+
+  if (!videoCode && !sceneDoc) {
+    return null;
+  }
 
   return (
     <div
@@ -233,11 +469,11 @@ export function PreviewPlayer({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <h2 className="text-base sm:text-lg font-display font-semibold text-zinc-900 dark:text-zinc-50 truncate">
-            {sceneDoc.meta.title}
+            {activeMeta.title}
           </h2>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
-            {sceneDoc.meta.aspect} · {sceneDoc.meta.width}×{sceneDoc.meta.height} ·{' '}
-            {sceneDoc.scenes.length} {sceneDoc.scenes.length === 1 ? 'scene' : 'scenes'}
+            {activeMeta.aspect} · {activeMeta.width}×{activeMeta.height} ·{' '}
+            {activeMeta.sceneCount} {activeMeta.sceneCount === 1 ? 'scene' : 'scenes'}
           </p>
         </div>
 
@@ -255,12 +491,21 @@ export function PreviewPlayer({
       </div>
 
       {/* Canvas Viewport */}
-      <div className="w-full rounded-2xl bg-[#060608] border border-zinc-200 dark:border-white/[0.06] p-2 sm:p-4 flex items-center justify-center overflow-hidden">
+      <div className="w-full rounded-2xl bg-[#060608] border border-zinc-200 dark:border-white/[0.06] p-2 sm:p-4 flex items-center justify-center overflow-hidden relative">
         <canvas
           ref={canvasRef}
           onClick={togglePlay}
           className={`${aspectStyle} w-auto max-w-full rounded-xl shadow-2xl cursor-pointer bg-[#09090b]`}
         />
+        {sandboxError && (
+          <div
+            role="alert"
+            className="absolute inset-4 rounded-xl bg-black/85 border border-rose-500/30 p-4 flex flex-col items-center justify-center gap-2 text-center"
+          >
+            <AlertCircle className="w-5 h-5 text-rose-400" />
+            <p className="text-xs text-rose-200 max-w-xs">{sandboxError}</p>
+          </div>
+        )}
       </div>
 
       {/* Scrubber */}
@@ -345,6 +590,7 @@ export function PreviewPlayer({
         open={exportOpen}
         projectId={projectId}
         sceneDoc={sceneDoc}
+        videoCode={videoCode}
         onClose={() => setExportOpen(false)}
         onExportSaved={() => onExportSaved?.()}
       />

@@ -8,6 +8,7 @@ import {
   LlmTimeoutError,
 } from '@/lib/llm/provider';
 import { SceneDocument, SceneItem } from '@/lib/sceneSchema';
+import type { GeneratedVideoCode } from '@/lib/codeVideo/types';
 import {
   filterModelsByKeyType,
   isLiteModelId,
@@ -16,12 +17,13 @@ import {
 } from '@/services/gemini';
 import { GeminiModel, KeyType } from '@/lib/types';
 import {
+  editGeneratedVideoCode,
   generateBasicFallbackProject as generateBasicFallbackStudioProject,
   GenerateVideoInput,
   GenerationProgress,
   GenerationStage,
   regenerateSingleStudioScene,
-  runStudioEngine,
+  runCodeToVideoStudioEngine,
   SkillGenerationSelection,
   SkillPolishMeta,
   VideoPlan,
@@ -268,12 +270,22 @@ export function formatGeneratorError(err: unknown): string {
 export async function generateVideoProject(
   input: GenerateVideoInput
 ): Promise<{
-  sceneDoc: SceneDocument;
+  videoCode: GeneratedVideoCode;
+  sceneDoc?: SceneDocument;
   plan: VideoPlan;
   modelUsed: string;
   polishMeta?: SkillPolishMeta;
 }> {
-  return runStudioEngine(input);
+  return runCodeToVideoStudioEngine(input);
+}
+
+export async function editCodeVideoProject(params: {
+  videoCode: GeneratedVideoCode;
+  instruction: string;
+  model?: string;
+  signal?: AbortSignal;
+}): Promise<{ videoCode: GeneratedVideoCode; modelUsed: string }> {
+  return editGeneratedVideoCode(params);
 }
 
 export async function generateBasicFallbackProject(

@@ -1,3 +1,4 @@
+import type { GeneratedVideoCode } from './codeVideo/types';
 import type { SceneDocument } from './sceneSchema';
 
 export type AspectRatio = '9:16' | '16:9' | '1:1' | '4:5';
@@ -116,6 +117,7 @@ export interface ProjectSceneData {
   paletteId?: string;
   pace?: string;
   generatedScene?: SceneDocument;
+  generatedVideoCode?: GeneratedVideoCode;
   generatedModelUsed?: string;
 }
 
@@ -322,5 +324,6 @@ export interface NewProjectDraft {
   originalInputText?: string;
   polishedInputText?: string;
   generatedScene: SceneDocument | null;
+  generatedVideoCode: GeneratedVideoCode | null;
   generatedModelUsed: string | null;
 }

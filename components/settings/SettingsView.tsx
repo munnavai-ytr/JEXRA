@@ -384,6 +384,7 @@ export function SettingsView() {
       const { runDiagnosticExport } = await import('@/services/mp4Exporter');
       const res = await runDiagnosticExport({
         sceneDoc: draft.generatedScene,
+        videoCode: draft.generatedVideoCode,
         resolution: settings.defaultResolution,
         fps: settings.defaultFps,
         lowEndMode: settings.lowEndMode,
@@ -1495,7 +1496,9 @@ export function SettingsView() {
                   )}
                 </div>
                 <span className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
-                  {draft.generatedScene ? 'Uses first 3s of current project' : 'Uses 3s sample scene'}
+                  {draft.generatedVideoCode || draft.generatedScene
+                    ? 'Uses first 3s of current project'
+                    : 'Uses 3s sample scene'}
                 </span>
               </div>
 

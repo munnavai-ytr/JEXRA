@@ -16,6 +16,7 @@ import {
   ToastItem,
   VideoTemplate,
 } from '@/lib/types';
+import { GeneratedVideoCodeSchema } from '@/lib/codeVideo/types';
 import { SceneDocumentSchema } from '@/lib/sceneSchema';
 import {
   deleteSkillAndSections,
@@ -119,6 +120,7 @@ const DEFAULT_DRAFT: NewProjectDraft = {
   uploadedImageDataUrl: '',
   selectedSkillId: null,
   generatedScene: null,
+  generatedVideoCode: null,
   generatedModelUsed: null,
 };
 
@@ -280,6 +282,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const isCleanDraft =
         !cur.id &&
         !cur.generatedScene &&
+        !cur.generatedVideoCode &&
         !cur.promptText &&
         !cur.scriptText &&
         !cur.title &&
@@ -536,6 +539,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       ? SceneDocumentSchema.safeParse(sceneObj.generatedScene)
       : null;
 
+    const parsedVideoCode = sceneObj.generatedVideoCode
+      ? GeneratedVideoCodeSchema.safeParse(sceneObj.generatedVideoCode)
+      : null;
+
     const restoredSkillId =
       typeof sceneObj.skillId === 'string' && sceneObj.skillId ? sceneObj.skillId : null;
 
@@ -601,6 +608,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         polishedInputText:
           typeof sceneObj.polishedInputText === 'string' ? sceneObj.polishedInputText : undefined,
         generatedScene: parsedGenerated?.success ? parsedGenerated.data : null,
+        generatedVideoCode: parsedVideoCode?.success ? parsedVideoCode.data : null,
         generatedModelUsed:
           typeof sceneObj.generatedModelUsed === 'string'
             ? sceneObj.generatedModelUsed

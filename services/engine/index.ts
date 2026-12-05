@@ -740,3 +740,28 @@ export async function regenerateSingleStudioScene(params: {
     modelUsed,
   };
 }
+
+export async function runCodeToVideoStudioEngine(input: GenerateVideoInput) {
+  const { runCodeToVideoEngine } = await import('./codeGenerator');
+  const storeState = useAppStore.getState();
+  const storeSettings = storeState.settings;
+  const qualityMode =
+    storeSettings.quality === 'best' || storeSettings.reviewWithAi ? 'best' : 'fast';
+  const lowEndMode = input.lowEndMode ?? storeSettings.lowEndMode;
+  const fps = lowEndMode ? 24 : storeSettings.defaultFps;
+
+  return runCodeToVideoEngine(
+    {
+      ...input,
+      lowEndMode,
+    },
+    {
+      qualityMode,
+      fps,
+      availableModels: storeState.models,
+    }
+  );
+}
+
+export { editGeneratedVideoCode } from './codeGenerator';
+

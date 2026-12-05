@@ -1,0 +1,1060 @@
+import { analyzeEngineInput, DetectedLanguage, InputAnalysis } from '@/lib/engine/analysis';
+import {
+  formatDirectionNotesForBlueprint,
+  validateLookHint,
+} from '@/lib/engine/skillDirectorGuards';
+import { LookId, pickNonRepeatingLook, rememberLookUsed, resolveLook } from '@/lib/engine/looks';
+import { getDimensionsForAspect } from '@/lib/sceneSchema';
+import { LlmBadResponseError, LlmProvider } from '@/lib/llm/provider';
+import {
+  AspectRatio,
+  GeminiModel,
+  ProjectMode,
+  ProjectSkillBriefSummary,
+  QualityMode,
+  VideoFps,
+  VideoResolution,
+} from '@/lib/types';
+import {
+  GeneratedVideoCode,
+  GeneratedVideoCodeSceneSummary,
+  GeneratedVideoCodeSchema,
+} from '@/lib/codeVideo/types';
+import {
+  stripCodeMarkdownFences,
+  validateGeneratedVideoCode,
+} from '@/lib/codeVideo/codeValidator';
+import { runHeadlessCodeSmokeTest } from '@/lib/codeVideo/headlessEvaluator';
+import {
+  DeadlineExceededError,
+  executeStreamTextCall,
+  extractJsonObjectText,
+  GeminiStreamTransport,
+  GlobalDeadline,
+  ReportAccumulator,
+  resolveProvider,
+} from './reliableGemini';
+import { runSkillDirector } from './skillDirector';
+import {
+  type GenerateVideoInput,
+  normalizeAndIsolateVideoInput,
+  type SkillPolishMeta,
+  type VideoPlan,
+} from './index';
+
+interface PlannedCodeScene {
+  id: string;
+  label: string;
+  start: number;
+  end: number;
+  visualConcept: string;
+  primaryText: string;
+  secondaryText: string;
+  motif: string;
+  transition: string;
+}
+
+interface CreativeCodePlan {
+  title: string;
+  language: DetectedLanguage;
+  totalDuration: number;
+  palette: string[];
+  fontFamily: string;
+  visualStyle: string;
+  scenes: PlannedCodeScene[];
+}
+
+const BANNED_NON_EN_BOILERPLATE = /\b(?:Key Point|Main Point|Step 1|Example Text|Untitled Video|Sample Text)\b/i;
+
+function defaultFontForLang(lang: DetectedLanguage): string {
+  switch (lang) {
+    case 'bn':
+      return 'Noto Sans Bengali';
+    case 'hi':
+      return 'Noto Sans Devanagari';
+    case 'ar':
+      return 'Noto Naskh Arabic';
+    default:
+      return 'Inter';
+  }
+}
+
+function defaultUntitledForLang(lang: DetectedLanguage): string {
+  switch (lang) {
+    case 'bn':
+      return 'নতুন ভিডিও';
+    case 'hi':
+      return 'नया वीडियो';
+    case 'ar':
+      return 'فيديو جديد';
+    default:
+      return 'Motion Video';
+  }
+}
+
+function normalizePlannedScenes(
+  rawScenes: unknown[],
+  targetDuration: number,
+  lang: DetectedLanguage
+): PlannedCodeScene[] {
+  const safeTarget = Math.max(4, Math.min(240, targetDuration));
+  const items = rawScenes
+    .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+    .slice(0, 32);
+
+  if (items.length === 0) {
+    throw new LlmBadResponseError('AI video plan did not include any scenes.');
+  }
+
+  const normalized: PlannedCodeScene[] = [];
+  const rawDurations = items.map((item) => {
+    const start = typeof item.start === 'number' && Number.isFinite(item.start) ? item.start : 0;
+    const end = typeof item.end === 'number' && Number.isFinite(item.end) ? item.end : start + 4;
+    const dur =
+      typeof item.duration === 'number' && Number.isFinite(item.duration)
+        ? item.duration
+        : end - start;
+    return Math.max(1.5, dur || 4);
+  });
+
+  const sumDur = rawDurations.reduce((a, b) => a + b, 0) || items.length * 4;
+  const scale = safeTarget / sumDur;
+
+  let cursor = 0;
+  for (let i = 0; i < items.length; i++) {
+    const raw = items[i];
+    const isLast = i === items.length - 1;
+    const segDur = isLast
+      ? Math.max(1.2, Number((safeTarget - cursor).toFixed(2)))
+      : Math.max(1.5, Number((rawDurations[i] * scale).toFixed(2)));
+    const start = Number(cursor.toFixed(2));
+    const end = isLast ? Number(safeTarget.toFixed(2)) : Number((cursor + segDur).toFixed(2));
+    cursor = end;
+
+    const primaryText =
+      typeof raw.primaryText === 'string' && raw.primaryText.trim()
+        ? raw.primaryText.trim()
+        : typeof raw.label === 'string' && raw.label.trim()
+          ? raw.label.trim()
+          : lang === 'bn'
+            ? 'মূল বার্তা'
+            : 'Key Message';
+
+    normalized.push({
+      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `scene_${i + 1}`,
+      label:
+        typeof raw.label === 'string' && raw.label.trim()
+          ? raw.label.trim().slice(0, 80)
+          : primaryText.slice(0, 60),
+      start,
+      end,
+      visualConcept:
+        typeof raw.visualConcept === 'string' && raw.visualConcept.trim()
+          ? raw.visualConcept.trim()
+          : 'Dynamic geometric motion graphics with smooth reveal',
+      primaryText,
+      secondaryText:
+        typeof raw.secondaryText === 'string' ? raw.secondaryText.trim() : '',
+      motif:
+        typeof raw.motif === 'string' && raw.motif.trim()
+          ? raw.motif.trim()
+          : 'kinetic-geometry',
+      transition:
+        typeof raw.transition === 'string' && raw.transition.trim()
+          ? raw.transition.trim()
+          : 'smooth-wipe',
+    });
+  }
+
+  return normalized;
+}
+
+function parseCreativeCodePlan(
+  rawText: string,
+  analysis: InputAnalysis,
+  fallbackTitle: string,
+  lookHint?: LookId
+): CreativeCodePlan {
+  const jsonText = extractJsonObjectText(rawText);
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(jsonText) as Record<string, unknown>;
+  } catch (err) {
+    throw new LlmBadResponseError(
+      `AI director returned invalid JSON plan: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  const look = lookHint ? resolveLook(lookHint) : resolveLook(pickNonRepeatingLook(undefined, analysis.sourceText));
+  const rawScenes = Array.isArray(parsed.scenes) ? parsed.scenes : [];
+  const totalDuration =
+    typeof parsed.totalDuration === 'number' &&
+    Number.isFinite(parsed.totalDuration) &&
+    parsed.totalDuration >= 4
+      ? Math.min(240, Math.max(4, Number(parsed.totalDuration.toFixed(1))))
+      : analysis.targetSeconds;
+
+  const targetDur = analysis.inputMode === 'script'
+    ? Math.max(4, analysis.targetSeconds)
+    : analysis.targetSeconds;
+
+  const finalDuration =
+    analysis.inputMode === 'describe' &&
+    Math.abs(totalDuration - targetDur) <= Math.max(4, targetDur * 0.15)
+      ? totalDuration
+      : targetDur;
+
+  const scenes = normalizePlannedScenes(rawScenes, finalDuration, analysis.language);
+
+  const paletteRaw = Array.isArray(parsed.palette)
+    ? parsed.palette.filter((c): c is string => typeof c === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(c.trim()))
+    : [];
+  const palette =
+    paletteRaw.length >= 3
+      ? paletteRaw.slice(0, 6)
+      : [look.bg[0], look.bg[1] || '#171a26', look.accent, look.accent2, look.text, look.muted];
+
+  const title =
+    typeof parsed.title === 'string' && parsed.title.trim()
+      ? parsed.title.trim().slice(0, 120)
+      : fallbackTitle.trim() || defaultUntitledForLang(analysis.language);
+
+  const fontFamily =
+    typeof parsed.fontFamily === 'string' && parsed.fontFamily.trim()
+      ? parsed.fontFamily.trim()
+      : defaultFontForLang(analysis.language);
+
+  return {
+    title,
+    language: analysis.language,
+    totalDuration: finalDuration,
+    palette,
+    fontFamily,
+    visualStyle:
+      typeof parsed.visualStyle === 'string' && parsed.visualStyle.trim()
+        ? parsed.visualStyle.trim()
+        : 'Bespoke kinetic typography and layered Canvas 2D motion graphics',
+    scenes,
+  };
+}
+
+function buildDirectorPlanPrompts(params: {
+  title: string;
+  analysis: InputAnalysis;
+  aspect: AspectRatio;
+  width: number;
+  height: number;
+  hasUploadedImage: boolean;
+  skillDirectionNotes?: string;
+  skillLookHint?: LookId;
+}): { systemInstruction: string; prompt: string } {
+  const { analysis, aspect, width, height } = params;
+  const langName =
+    analysis.language === 'bn'
+      ? 'Bengali (বাংলা)'
+      : analysis.language === 'hi'
+        ? 'Hindi (हिन्दी)'
+        : analysis.language === 'ar'
+          ? 'Arabic (العربية)'
+          : 'English';
+
+  const systemInstruction = `You are a Senior Motion Graphics Creative Director planning a bespoke HTML5 Canvas 2D animation program.
+Return ONLY valid JSON matching the requested schema. No markdown fences or extra commentary.
+
+Critical Rules:
+1. Target language is ${langName} (code "${analysis.language}"). ALL text (title, labels, primaryText, secondaryText) MUST be in ${langName}. Never leave English placeholders like "Key Point" or "Step 1" inside non-English videos.
+2. Mode: ${analysis.inputMode === 'script' ? 'SCRIPT MODE — cover every beat/fact of the user script in exact chronological order without omitting meaning.' : 'DESCRIBE MODE — turn the user idea into a compelling, rhythmic visual story with clear hook, body beats, and strong ending.'}
+3. Canvas format: ${aspect} (${width}x${height} px), totalDuration = ${analysis.targetSeconds}s across ${analysis.shotCount} continuous scenes with zero gaps.
+4. Each scene must specify a distinct visualConcept & geometric/data/symbolic Canvas 2D motif (e.g. animated chart bars, radial progress gauge, kinetic split panel, glowing pathway diagram, concentric pulse radar, timeline nodes, rising particle ribbons, quote monolith, comparison cards, spotlight mask). Never repeat the same layout on back-to-back scenes.`;
+
+  const prompt = [
+    params.title ? `Project Title Hint: ${params.title}` : '',
+    `Canvas: ${aspect} (${width}x${height}), Target Duration: ${analysis.targetSeconds}s, Suggested Scenes: ${analysis.shotCount}`,
+    params.hasUploadedImage
+      ? 'User uploaded an image asset (accessible in runtime as state.images.uploaded) — feature it tastefully in 1-2 key scenes.'
+      : '',
+    params.skillDirectionNotes
+      ? `Creative Skill Direction Notes:\n${params.skillDirectionNotes}`
+      : '',
+    params.skillLookHint ? `Preferred visual mood hint: ${params.skillLookHint}` : '',
+    `User ${analysis.inputMode === 'script' ? 'Script' : 'Brief'}:\n"""\n${analysis.sourceText}\n"""`,
+    `Return JSON with keys: { "title": string, "language": "${analysis.language}", "totalDuration": ${analysis.targetSeconds}, "palette": [bg1, bg2, accent1, accent2, textColor, mutedTextColor], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, "scenes": [{ "id": string, "label": string, "start": number, "end": number, "visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "transition": string }] }.`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  return { systemInstruction, prompt };
+}
+
+function buildCodeWriterPrompts(params: {
+  plan: CreativeCodePlan;
+  analysis: InputAnalysis;
+  aspect: AspectRatio;
+  width: number;
+  height: number;
+  fps: VideoFps;
+  hasUploadedImage: boolean;
+  skillDirectionNotes?: string;
+}): { systemInstruction: string; prompt: string } {
+  const { plan, aspect, width, height, fps, analysis } = params;
+
+  const systemInstruction = `You are a Principal Motion Graphics & Canvas 2D Graphics Engineer.
+Your job is to write COMPLETE, EXECUTABLE, DETERMINISTIC JavaScript Canvas 2D rendering code for a motion graphics video.
+Output ONLY pure JavaScript code (no markdown fences, no commentary outside JS comments).
+
+REQUIRED ENTRY POINT:
+You MUST define a top-level function:
+  function renderFrame(ctx, state, api) { ... }
+
+RUNTIME ARGUMENTS AVAILABLE:
+1) ctx: CanvasRenderingContext2D sized to state.width x state.height.
+2) state: {
+   t: number (seconds, 0 .. duration),
+   duration: number (${plan.totalDuration}),
+   progress: number (0 .. 1),
+   width: number (${width}),
+   height: number (${height}),
+   fps: number (${fps}),
+   frame: number,
+   aspect: "${aspect}",
+   language: "${plan.language}",
+   title: string,
+   images: { uploaded?: ImageBitmap }
+}
+3) api: Deterministic motion graphics toolkit:
+   - Math & Easing: clamp(v, min, max), lerp(a, b, t), invLerp(a, b, v), remap(v, in0, in1, out0, out1), smoothstep(e0, e1, x), easeIn(t), easeOut(t), easeInOut(t), easeOutCubic(t), easeInOutCubic(t), easeOutQuart(t), easeOutExpo(t), easeOutBack(t), easeOutElastic(t), spring(t, damping, stiffness)
+   - Deterministic Random/Noise: rand(seed), createRng(seed), noise1D(x), noise2D(x, y)
+   - Color: rgba(hex, alpha), mixColor(colorA, colorB, t)
+   - Geometry & Drawing:
+     * roundRect(ctx, x, y, w, h, r)
+     * drawPolygon(ctx, cx, cy, radius, sides, rotationRad)
+     * drawArrow(ctx, x1, y1, x2, y2, headSize)
+     * drawProgressRing(ctx, cx, cy, radius, thickness, progress, trackColor, fillColor)
+     * drawGridBackground(ctx, w, h, step, color, offsetX, offsetY)
+     * drawGlowOrb(ctx, cx, cy, radius, color, alpha)
+     * drawCoverImage(ctx, img, x, y, w, h, radius)
+   - Typography (auto word-wraps & scales to fit box cleanly for Bengali/Hindi/Arabic/English):
+     * fontStack(primaryFont) -> CSS font family string
+     * drawTextBox(ctx, text, { x, y, maxWidth, maxHeight, fontSize, minFontSize, fontWeight, italic, color, align, valign, lineHeight, fontFamily, language, alpha, shadowColor, shadowBlur, maxLines }) -> { fontSize, lines, totalHeight }
+   - Scene timing:
+     * sceneTiming(t, start, end, transInSec, transOutSec) -> { active, localT, duration, progress, enter, exit, opacity }
+
+NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
+1. NEVER use window, document, globalThis, self, fetch, XMLHttpRequest, WebSocket, localStorage, indexedDB, eval, Function, import, export, setTimeout, setInterval, requestAnimationFrame, navigator, location, __proto__, constructor, prototype, or HTML tags.
+2. MUST BE 100% DETERMINISTIC from state.t: Precompute static particle/node arrays ONCE at top level using api.createRng(12345). Inside renderFrame(ctx, state, api), NEVER mutate shared global scene arrays or depend on previous frames. Scrubbing to any time t or exporting frame-by-frame MUST produce identical frames.
+3. PROPORTIONAL COORDINATES: Use width, height, and S = Math.min(width, height) so rendering scales seamlessly at 480p, 720p, 1080p, preview, and thumbnail sizes. Leave >= 7% safe padding around edges.
+4. ZERO BLANK FRAMES & CLEAN TRANSITIONS: Always paint a full opaque multi-stop background gradient + subtle continuous motion layer (grid/orbs/particles) across [0, duration] BEFORE drawing scenes. Overlap scene fades smoothly or slide/wipe cleanly so entrances NEVER double-play or flash blank.
+5. VISUAL RICHNESS & VARIETY: Each scene must draw genuine custom Canvas 2D visuals (animated geometry, rising chart bars, radial rings, curved connection ribbons, kinetic highlights, step badges, custom badges, underline strokes, animated progress indicators) tailored to that scene's visualConcept and motif — NOT repetitive identical plain cards!
+6. TYPOGRAPHY & LANGUAGE SAFETY: Use api.drawTextBox for ALL text with "${plan.fontFamily}" and language "${plan.language}". Never invent English placeholder text inside non-English scenes.`;
+
+  const planJson = JSON.stringify(
+    {
+      title: plan.title,
+      language: plan.language,
+      totalDuration: plan.totalDuration,
+      aspect,
+      referenceDimensions: { width, height },
+      palette: plan.palette,
+      fontFamily: plan.fontFamily,
+      visualStyle: plan.visualStyle,
+      scenes: plan.scenes,
+    },
+    null,
+    2
+  );
+
+  const prompt = [
+    `Write the complete executable JavaScript Canvas 2D video program for this planned video.`,
+    params.hasUploadedImage
+      ? 'Include `if (state.images && state.images.uploaded)` in at least one featured scene using `api.drawCoverImage(ctx, state.images.uploaded, ...)` with a polished frame & subtle zoom.'
+      : '',
+    params.skillDirectionNotes
+      ? `Skill Visual Direction:\n${params.skillDirectionNotes}`
+      : '',
+    `Original ${analysis.inputMode === 'script' ? 'Script' : 'Idea'} Language (${analysis.language}):\n${analysis.sourceText.slice(0, 1200)}`,
+    `Creative Plan JSON:\n${planJson}`,
+    `Remember: Output ONLY valid strict-mode JavaScript defining top-level helpers/constants and \`function renderFrame(ctx, state, api)\`. Do NOT wrap in markdown backticks if possible, and do NOT emit import/export or forbidden browser globals.`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  return { systemInstruction, prompt };
+}
+
+function buildRepairPrompt(params: {
+  brokenCode: string;
+  errors: string[];
+  plan: CreativeCodePlan;
+  width: number;
+  height: number;
+}): { systemInstruction: string; prompt: string } {
+  return {
+    systemInstruction: `You are repairing an HTML5 Canvas 2D \`renderFrame(ctx, state, api)\` JavaScript module.
+Fix ONLY the reported syntax/security/runtime issues while keeping all scenes, visual richness, and target language (${params.plan.language}) intact.
+Output ONLY the complete repaired JavaScript code (no markdown fences, no prose).`,
+    prompt: `Errors to fix:\n${params.errors.map((e, i) => `${i + 1}. ${e}`).join('\n')}\n\nTarget dimensions: ${params.width}x${params.height}, duration: ${params.plan.totalDuration}s.\n\nBroken Code:\n${params.brokenCode}`,
+  };
+}
+
+function buildBestPolishPrompt(params: {
+  code: string;
+  plan: CreativeCodePlan;
+  analysis: InputAnalysis;
+}): { systemInstruction: string; prompt: string } {
+  return {
+    systemInstruction: `You are a Lead Motion Designer reviewing an executable Canvas 2D video program.
+Upgrade visual choreography, easing curves, secondary motion details (accent strokes, subtle kinetic typography reveals, clean scene crossfades, zero text overlap), and ensure all content matches language "${params.plan.language}" without English placeholders.
+Keep \`function renderFrame(ctx, state, api)\` deterministic and strictly free of DOM/browser globals.
+Output ONLY the complete upgraded JavaScript code.`,
+    prompt: `Review & polish this ${params.plan.totalDuration}s Canvas 2D video program for "${params.plan.title}" (${params.analysis.inputMode} mode, language=${params.plan.language}):\n\n${params.code}`,
+  };
+}
+
+function checkCodeContentQuality(code: string, language: DetectedLanguage): string[] {
+  const issues: string[] = [];
+  if (language !== 'en' && BANNED_NON_EN_BOILERPLATE.test(code)) {
+    issues.push(
+      `English placeholder text detected inside a "${language}" video. Replace all placeholders with natural ${language} copy.`
+    );
+  }
+  return issues;
+}
+
+function validateAndSmokeTest(params: {
+  rawCode: string;
+  plan: CreativeCodePlan;
+  aspect: AspectRatio;
+  width: number;
+  height: number;
+  fps: VideoFps;
+}): { ok: boolean; code: string; errors: string[] } {
+  const validation = validateGeneratedVideoCode(params.rawCode);
+  if (!validation.ok) {
+    return {
+      ok: false,
+      code: validation.sanitizedCode,
+      errors: validation.errors,
+    };
+  }
+
+  const contentIssues = checkCodeContentQuality(
+    validation.sanitizedCode,
+    params.plan.language
+  );
+  if (contentIssues.length > 0) {
+    return {
+      ok: false,
+      code: validation.sanitizedCode,
+      errors: contentIssues,
+    };
+  }
+
+  const smoke = runHeadlessCodeSmokeTest({
+    code: validation.sanitizedCode,
+    meta: {
+      title: params.plan.title,
+      aspect: params.aspect,
+      width: params.width,
+      height: params.height,
+      fps: params.fps,
+      totalDuration: params.plan.totalDuration,
+      language: params.plan.language,
+    },
+  });
+
+  return {
+    ok: smoke.ok,
+    code: validation.sanitizedCode,
+    errors: smoke.errors,
+  };
+}
+
+export async function runCodeToVideoEngine(
+  input: GenerateVideoInput,
+  opts?: { qualityMode?: QualityMode; fps?: VideoFps; availableModels?: GeminiModel[] }
+): Promise<{
+  videoCode: GeneratedVideoCode;
+  plan: VideoPlan;
+  modelUsed: string;
+  polishMeta?: SkillPolishMeta;
+}> {
+  const provider: LlmProvider = resolveProvider(input.provider, input.transport);
+  const qualityMode: QualityMode = opts?.qualityMode ?? 'fast';
+  const fps: VideoFps = opts?.fps ?? (input.lowEndMode ? 24 : 30);
+
+  const report = new ReportAccumulator();
+  report.qualityMode = qualityMode;
+  const resolvedInitialModel = await provider.resolveModel(input.model);
+  report.setRequestedModel(resolvedInitialModel);
+
+  const requestedDurSec =
+    input.duration === '15s'
+      ? 15
+      : input.duration === '30s'
+        ? 30
+        : input.duration === '60s'
+          ? 60
+          : input.duration === 'custom'
+            ? input.customDurationSeconds || 45
+            : 45;
+
+  let deadline = input.deadlineOverrideMs
+    ? new GlobalDeadline(input.deadlineOverrideMs)
+    : GlobalDeadline.forTargetSeconds(requestedDurSec);
+  report.deadlineMs = deadline.budgetMs;
+
+  const isolated = normalizeAndIsolateVideoInput(input);
+  const resolvedMode = isolated.resolvedMode;
+  const activeRawText = isolated.activeRawText;
+
+  if (!activeRawText.trim() && !(resolvedMode === 'upload' && input.uploadedImageId)) {
+    throw new Error(
+      resolvedMode === 'script'
+        ? 'Paste your video script before generating.'
+        : 'Describe your video idea before generating.'
+    );
+  }
+
+  let workingPrompt = isolated.promptText;
+  let workingScript = isolated.scriptText;
+  let workingUpload = isolated.uploadedTextContent;
+
+  let polishMeta: SkillPolishMeta | undefined;
+  let skillDirectionNotes = '';
+  let skillLookHint: LookId | undefined;
+
+  try {
+    if (input.skill?.skill && activeRawText.trim()) {
+      const selectedSkill = input.skill.skill;
+      const tSkill0 = performance.now();
+
+      const directorRes = await runSkillDirector({
+        sourceText: activeRawText,
+        mode: resolvedMode,
+        skill: selectedSkill,
+        model: input.model,
+        availableModels: opts?.availableModels,
+        lowEndMode: input.lowEndMode,
+        loadSections: input.skill.loadSections,
+        signal: input.signal,
+        deadline,
+        report,
+        provider,
+        transport: input.transport,
+        onStatus: (message, percent) => {
+          input.onProgress?.({
+            stage: 'plan',
+            message,
+            percent,
+            modelUsed: resolvedInitialModel,
+          });
+        },
+      });
+      report.recordStageTime('skillDirector', performance.now() - tSkill0);
+
+      if (directorRes.applied && directorRes.skillBrief) {
+        if (resolvedMode === 'script') {
+          workingScript = directorRes.polishedText;
+        } else if (resolvedMode === 'upload') {
+          workingUpload = directorRes.polishedText;
+        } else {
+          workingPrompt = directorRes.polishedText;
+        }
+        skillDirectionNotes = formatDirectionNotesForBlueprint(
+          directorRes.skillBrief.direction
+        );
+        const validLook = validateLookHint(directorRes.skillBrief.direction.lookHint);
+        if (validLook) skillLookHint = validLook;
+      } else if (directorRes.fallbackReason) {
+        input.onToast?.({
+          type: 'warning',
+          title: 'Skill step skipped',
+          message: `${directorRes.fallbackReason} Using your original text.`,
+        });
+      }
+
+      const briefSummary: ProjectSkillBriefSummary | undefined = directorRes.skillBrief
+        ? {
+            appliedSections: directorRes.skillBrief.appliedSections,
+            howApplied: directorRes.skillBrief.howApplied,
+            fit: directorRes.skillBrief.fit,
+            warnings: directorRes.skillBrief.warnings,
+            direction: directorRes.skillBrief.direction,
+          }
+        : undefined;
+
+      polishMeta = {
+        skillId: selectedSkill.id,
+        skillNameSnapshot: selectedSkill.name,
+        skillContentHash: selectedSkill.contentHash,
+        ...(briefSummary ? { skillBrief: briefSummary } : {}),
+        originalInputText: directorRes.originalText,
+        polishedInputText: directorRes.applied
+          ? directorRes.polishedText
+          : directorRes.originalText,
+        applied: directorRes.applied,
+        ...(directorRes.fallbackReason ? { fallbackReason: directorRes.fallbackReason } : {}),
+      };
+    }
+
+    input.onProgress?.({
+      stage: 'plan',
+      message: 'Understanding request & planning video...',
+      percent: 6,
+      modelUsed: resolvedInitialModel,
+    });
+
+    const tAnalysis0 = performance.now();
+    const analysis = analyzeEngineInput({
+      title: input.title,
+      mode: resolvedMode,
+      inputMode: isolated.resolvedInputMode,
+      promptText: workingPrompt,
+      scriptText: workingScript,
+      uploadedFileType: input.uploadedFileType,
+      uploadedTextContent: workingUpload,
+      duration: input.duration,
+      customDurationSeconds: input.customDurationSeconds,
+    });
+    report.recordStageTime('analysis', performance.now() - tAnalysis0);
+    report.requestedDurationSec = analysis.targetSeconds;
+
+    if (!input.deadlineOverrideMs && analysis.targetSeconds > 60 && deadline.budgetMs < 150_000) {
+      deadline = new GlobalDeadline(150_000, deadline.startedAt);
+      report.deadlineMs = deadline.budgetMs;
+    }
+
+    const effectiveRes: VideoResolution =
+      input.lowEndMode && input.resolution === '1080p' ? '720p' : input.resolution;
+    const { width, height } = getDimensionsForAspect(input.aspect, effectiveRes);
+    const hasUploadedImage = Boolean(input.uploadedImageId);
+
+    // STAGE 1: Creative Director Plan
+    input.onProgress?.({
+      stage: 'plan',
+      message: 'Planning scenes, pacing & motion direction...',
+      percent: 12,
+      modelUsed: resolvedInitialModel,
+    });
+
+    const planPrompts = buildDirectorPlanPrompts({
+      title: input.title,
+      analysis,
+      aspect: input.aspect,
+      width,
+      height,
+      hasUploadedImage,
+      skillDirectionNotes: skillDirectionNotes || undefined,
+      skillLookHint,
+    });
+
+    const tPlan0 = performance.now();
+    const planCall = await executeStreamTextCall({
+      label: 'code-video-plan',
+      prompt: planPrompts.prompt,
+      systemInstruction: planPrompts.systemInstruction,
+      model: input.model,
+      maxOutputTokens: 2800,
+      temperature: 0.45,
+      responseMimeType: 'application/json',
+      signal: input.signal,
+      deadline,
+      report,
+      provider,
+      transport: input.transport,
+    });
+    report.recordCall(planCall.res, 'code-video-plan', planCall.startAbsMs);
+    report.recordStageTime('plan', performance.now() - tPlan0);
+
+    let modelUsed = planCall.res.modelUsed || resolvedInitialModel;
+    const creativePlan = parseCreativeCodePlan(
+      planCall.res.text,
+      analysis,
+      input.title,
+      skillLookHint
+    );
+
+    report.shotsPlannedCount = creativePlan.scenes.length;
+    report.shotsKeptCount = creativePlan.scenes.length;
+    report.actualDurationSec = creativePlan.totalDuration;
+
+    // STAGE 2: Write Actual Executable Canvas 2D Video Code
+    input.onProgress?.({
+      stage: 'scenes',
+      message: `Writing executable motion code (${creativePlan.scenes.length} beats)...`,
+      percent: 24,
+      totalScenes: creativePlan.scenes.length,
+      modelUsed,
+    });
+
+    const codePrompts = buildCodeWriterPrompts({
+      plan: creativePlan,
+      analysis,
+      aspect: input.aspect,
+      width,
+      height,
+      fps,
+      hasUploadedImage,
+      skillDirectionNotes: skillDirectionNotes || undefined,
+    });
+
+    const tWrite0 = performance.now();
+    const writeCall = await executeStreamTextCall({
+      label: 'code-video-write',
+      prompt: codePrompts.prompt,
+      systemInstruction: codePrompts.systemInstruction,
+      model: modelUsed || input.model,
+      maxOutputTokens: 8192,
+      temperature: 0.35,
+      responseMimeType: 'text/plain',
+      signal: input.signal,
+      deadline,
+      report,
+      provider,
+      transport: input.transport,
+      onChunk: (textSoFar) => {
+        const approxRatio = Math.min(1, textSoFar.length / 6500);
+        const pct = Math.round(24 + approxRatio * 56);
+        input.onProgress?.({
+          stage: 'scenes',
+          message: 'Writing executable Canvas 2D animation code...',
+          percent: Math.min(80, pct),
+          totalScenes: creativePlan.scenes.length,
+          modelUsed,
+        });
+      },
+    });
+    report.recordCall(writeCall.res, 'code-video-write', writeCall.startAbsMs);
+    report.recordStageTime('codeWrite', performance.now() - tWrite0);
+    modelUsed = writeCall.res.modelUsed || modelUsed;
+
+    // STAGE 3: Validate & Dry-Run Smoke Test + Auto Repair Loop
+    input.onProgress?.({
+      stage: 'scenes',
+      message: 'Verifying sandbox safety & frame execution...',
+      percent: 84,
+      totalScenes: creativePlan.scenes.length,
+      modelUsed,
+    });
+
+    let currentCheck = validateAndSmokeTest({
+      rawCode: writeCall.res.text,
+      plan: creativePlan,
+      aspect: input.aspect,
+      width,
+      height,
+      fps,
+    });
+
+    for (let repairAttempt = 1; repairAttempt <= 2 && !currentCheck.ok; repairAttempt++) {
+      if (deadline.isExpired(4000)) {
+        throw new DeadlineExceededError(
+          `Time budget reached before repairing generated video code (${currentCheck.errors[0] || 'validation error'}).`
+        );
+      }
+      input.onProgress?.({
+        stage: 'scenes',
+        message: `Fixing generated video code (pass ${repairAttempt}/2)...`,
+        percent: 85 + repairAttempt * 2,
+        totalScenes: creativePlan.scenes.length,
+        modelUsed,
+      });
+
+      const repairPrompts = buildRepairPrompt({
+        brokenCode: currentCheck.code || stripCodeMarkdownFences(writeCall.res.text),
+        errors: currentCheck.errors,
+        plan: creativePlan,
+        width,
+        height,
+      });
+
+      const repairCall = await executeStreamTextCall({
+        label: `code-video-repair-${repairAttempt}`,
+        prompt: repairPrompts.prompt,
+        systemInstruction: repairPrompts.systemInstruction,
+        model: modelUsed || input.model,
+        maxOutputTokens: 8192,
+        temperature: 0.2,
+        responseMimeType: 'text/plain',
+        signal: input.signal,
+        deadline,
+        report,
+        provider,
+        transport: input.transport,
+      });
+      report.recordCall(repairCall.res, `code-video-repair-${repairAttempt}`, repairCall.startAbsMs);
+      report.qualityFixes += 1;
+      modelUsed = repairCall.res.modelUsed || modelUsed;
+
+      currentCheck = validateAndSmokeTest({
+        rawCode: repairCall.res.text,
+        plan: creativePlan,
+        aspect: input.aspect,
+        width,
+        height,
+        fps,
+      });
+    }
+
+    if (!currentCheck.ok) {
+      throw new LlmBadResponseError(
+        `Generated video code failed verification: ${currentCheck.errors[0] || 'Invalid renderFrame code.'}`,
+        { model: modelUsed }
+      );
+    }
+
+    let finalCode = currentCheck.code;
+
+    // STAGE 4: Best quality AI visual polish pass (keeps verified Stage 2/3 code if polish errors)
+    if (qualityMode === 'best' && !deadline.isExpired(15_000)) {
+      input.onProgress?.({
+        stage: 'scenes',
+        message: 'Polishing motion choreography & typography...',
+        percent: 92,
+        totalScenes: creativePlan.scenes.length,
+        modelUsed,
+      });
+
+      try {
+        const polishPrompts = buildBestPolishPrompt({
+          code: finalCode,
+          plan: creativePlan,
+          analysis,
+        });
+        const tPol0 = performance.now();
+        const polishCall = await executeStreamTextCall({
+          label: 'code-video-polish',
+          prompt: polishPrompts.prompt,
+          systemInstruction: polishPrompts.systemInstruction,
+          model: modelUsed || input.model,
+          maxOutputTokens: 8192,
+          temperature: 0.25,
+          responseMimeType: 'text/plain',
+          signal: input.signal,
+          deadline,
+          report,
+          provider,
+          transport: input.transport,
+        });
+        report.recordCall(polishCall.res, 'code-video-polish', polishCall.startAbsMs);
+        report.recordStageTime('polish', performance.now() - tPol0);
+        const polishCheck = validateAndSmokeTest({
+          rawCode: polishCall.res.text,
+          plan: creativePlan,
+          aspect: input.aspect,
+          width,
+          height,
+          fps,
+        });
+        if (polishCheck.ok) {
+          finalCode = polishCheck.code;
+          report.qualityFixes += 1;
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        report.reviewSkippedReason = err instanceof Error ? err.message : 'Polish pass skipped';
+      }
+    }
+
+    const scenesSummary: GeneratedVideoCodeSceneSummary[] = creativePlan.scenes.map((s) => ({
+      id: s.id,
+      label: s.label,
+      start: s.start,
+      end: s.end,
+    }));
+
+    const videoCode: GeneratedVideoCode = GeneratedVideoCodeSchema.parse({
+      version: 1,
+      engine: 'canvas2d-code-v1',
+      code: finalCode,
+      meta: {
+        title: creativePlan.title,
+        aspect: input.aspect,
+        width,
+        height,
+        fps,
+        totalDuration: creativePlan.totalDuration,
+        language: creativePlan.language,
+        palette: creativePlan.palette,
+        fontFamily: creativePlan.fontFamily,
+        hasUploadedImage,
+        ...(input.uploadedImageId ? { uploadedImageId: input.uploadedImageId } : {}),
+        ...(skillLookHint ? { look: skillLookHint } : {}),
+      },
+      scenesSummary,
+      visualPlan: creativePlan.visualStyle,
+      createdAt: new Date().toISOString(),
+    });
+
+    if (skillLookHint) {
+      rememberLookUsed(skillLookHint);
+    }
+
+    report.fallbackUsed = false;
+    try {
+      const { useAppStore } = await import('@/store/useAppStore');
+      useAppStore.getState().setLastGenerationReport(report.toReport());
+    } catch {
+      // Optional store in isolated tests
+    }
+
+    input.onProgress?.({
+      stage: 'preview',
+      message: 'Ready!',
+      percent: 100,
+      totalScenes: scenesSummary.length,
+      modelUsed,
+    });
+
+    return {
+      videoCode,
+      plan: {
+        title: videoCode.meta.title,
+        language: videoCode.meta.language,
+        targetDuration: videoCode.meta.totalDuration,
+        sceneCount: scenesSummary.length,
+      },
+      modelUsed,
+      ...(polishMeta ? { polishMeta } : {}),
+    };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    report.recordError(err);
+    report.fallbackUsed = false;
+    try {
+      const { useAppStore } = await import('@/store/useAppStore');
+      useAppStore.getState().setLastGenerationReport(report.toReport());
+    } catch {
+      // Optional store in isolated tests
+    }
+    throw err;
+  }
+}
+
+export async function editGeneratedVideoCode(params: {
+  videoCode: GeneratedVideoCode;
+  instruction: string;
+  model?: string;
+  signal?: AbortSignal;
+  provider?: LlmProvider;
+  transport?: GeminiStreamTransport;
+}): Promise<{ videoCode: GeneratedVideoCode; modelUsed: string }> {
+  const cleanInstruction = params.instruction.trim();
+  if (!cleanInstruction) {
+    throw new Error('Enter what you want AI to change.');
+  }
+
+  const provider = resolveProvider(params.provider, params.transport);
+  const deadline = new GlobalDeadline(65_000);
+  const report = new ReportAccumulator();
+
+  const editPrompt = `You are modifying an existing HTML5 Canvas 2D \`renderFrame(ctx, state, api)\` JavaScript program for JEXRA Studio.
+
+User requested change:
+"${cleanInstruction}"
+
+Video metadata:
+- Title: ${params.videoCode.meta.title}
+- Language: ${params.videoCode.meta.language}
+- Dimensions: ${params.videoCode.meta.width}x${params.videoCode.meta.height} (${params.videoCode.meta.aspect})
+- Duration: ${params.videoCode.meta.totalDuration}s
+
+Rules:
+1. Apply ONLY what the user asked for. Keep everything else working smoothly.
+2. Keep \`function renderFrame(ctx, state, api)\` deterministic and free of browser/DOM globals (window, document, fetch, eval, Function, constructor, __proto__, localStorage, indexedDB).
+3. Return ONLY the complete updated JavaScript code (no markdown fences, no explanation).
+
+Current Code:
+${params.videoCode.code}`;
+
+  const call = await executeStreamTextCall({
+    label: 'code-video-edit',
+    prompt: editPrompt,
+    model: params.model,
+    maxOutputTokens: 8192,
+    temperature: 0.25,
+    responseMimeType: 'text/plain',
+    signal: params.signal,
+    deadline,
+    report,
+    provider,
+    transport: params.transport,
+  });
+  report.recordCall(call.res, 'code-video-edit', call.startAbsMs);
+
+  const syntheticPlan: CreativeCodePlan = {
+    title: params.videoCode.meta.title,
+    language: (params.videoCode.meta.language as DetectedLanguage) || 'en',
+    totalDuration: params.videoCode.meta.totalDuration,
+    palette: params.videoCode.meta.palette,
+    fontFamily: params.videoCode.meta.fontFamily,
+    visualStyle: params.videoCode.visualPlan || '',
+    scenes: params.videoCode.scenesSummary.map((s) => ({
+      id: s.id,
+      label: s.label,
+      start: s.start,
+      end: s.end,
+      visualConcept: s.label,
+      primaryText: s.label,
+      secondaryText: '',
+      motif: 'custom',
+      transition: 'fade',
+    })),
+  };
+
+  let check = validateAndSmokeTest({
+    rawCode: call.res.text,
+    plan: syntheticPlan,
+    aspect: params.videoCode.meta.aspect,
+    width: params.videoCode.meta.width,
+    height: params.videoCode.meta.height,
+    fps: params.videoCode.meta.fps,
+  });
+
+  if (!check.ok && !deadline.isExpired(4000)) {
+    const repairPrompts = buildRepairPrompt({
+      brokenCode: check.code || stripCodeMarkdownFences(call.res.text),
+      errors: check.errors,
+      plan: syntheticPlan,
+      width: params.videoCode.meta.width,
+      height: params.videoCode.meta.height,
+    });
+    const repairCall = await executeStreamTextCall({
+      label: 'code-video-edit-repair',
+      prompt: repairPrompts.prompt,
+      systemInstruction: repairPrompts.systemInstruction,
+      model: call.res.modelUsed || params.model,
+      maxOutputTokens: 8192,
+      temperature: 0.2,
+      responseMimeType: 'text/plain',
+      signal: params.signal,
+      deadline,
+      report,
+      provider,
+      transport: params.transport,
+    });
+    check = validateAndSmokeTest({
+      rawCode: repairCall.res.text,
+      plan: syntheticPlan,
+      aspect: params.videoCode.meta.aspect,
+      width: params.videoCode.meta.width,
+      height: params.videoCode.meta.height,
+      fps: params.videoCode.meta.fps,
+    });
+  }
+
+  if (!check.ok) {
+    throw new LlmBadResponseError(
+      `AI edit produced invalid video code: ${check.errors[0] || 'Validation failed.'}`,
+      { model: call.res.modelUsed }
+    );
+  }
+
+  return {
+    videoCode: {
+      ...params.videoCode,
+      code: check.code,
+    },
+    modelUsed: call.res.modelUsed,
+  };
+}

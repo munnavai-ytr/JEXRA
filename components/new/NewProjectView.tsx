@@ -40,6 +40,11 @@ import {
   toProjectMode,
 } from '@/lib/types';
 import {
+  type GeneratedVideoCode,
+  normalizeGeneratedVideoCode,
+} from '@/lib/codeVideo/types';
+import { renderCodeVideoThumbnailDataUrl } from '@/lib/codeVideo/sandboxHost';
+import {
   getDimensionsForAspect,
   SceneDocument,
   SceneItem,
@@ -47,6 +52,7 @@ import {
 import { fetchGeminiModels, filterModelsByKeyType } from '@/services/gemini';
 import {
   describeGeneratorError,
+  editCodeVideoProject,
   formatGeneratorError,
   generateBasicFallbackProject,
   generateVideoProject,
@@ -140,7 +146,9 @@ export function NewProjectView() {
 
   const [savingDraft, setSavingDraft] = useState(false);
   const [autosaving, setAutosaving] = useState(false);
-  const [showEditorPane, setShowEditorPane] = useState(!draft.generatedScene);
+  const [showEditorPane, setShowEditorPane] = useState(
+    !draft.generatedVideoCode && !draft.generatedScene
+  );
   const [currentTime, setCurrentTime] = useState(0);
   const [regeneratingIndex, setRegeneratingIndex] = useState<number | null>(null);
   const [projectExports, setProjectExports] = useState<ExportedVideoRecord[]>([]);
@@ -180,12 +188,12 @@ export function NewProjectView() {
   const [generatingWithSkill, setGeneratingWithSkill] = useState(false);
 
   useEffect(() => {
-    if (genProgress.stage === 'idle' && draft.generatedScene) {
+    if (genProgress.stage === 'idle' && (draft.generatedVideoCode || draft.generatedScene)) {
       Promise.resolve().then(() => {
         setGenerating(false);
       });
     }
-  }, [genProgress.stage, draft.generatedScene]);
+  }, [genProgress.stage, draft.generatedVideoCode, draft.generatedScene]);
 
   useEffect(() => {
     if (!generating || genProgress.stage === 'error') {
@@ -268,6 +276,7 @@ export function NewProjectView() {
       overrides?: Partial<{
         title: string;
         generatedScene: SceneDocument | null;
+        generatedVideoCode: GeneratedVideoCode | null;
         modelUsed: string | null;
         status: 'draft' | 'ready';
         skillId: string | null;
@@ -282,11 +291,16 @@ export function NewProjectView() {
       if (!user) return null;
       const latestDraft = useAppStore.getState().draft;
       const sceneDoc =
-        overrides?.generatedScene !== undefined
+        overrides && 'generatedScene' in overrides
           ? overrides.generatedScene
           : latestDraft.generatedScene;
+      const videoCode =
+        overrides && 'generatedVideoCode' in overrides
+          ? overrides.generatedVideoCode
+          : latestDraft.generatedVideoCode;
       const resolvedTitle =
         overrides?.title?.trim() ||
+        videoCode?.meta.title ||
         sceneDoc?.meta.title ||
         latestDraft.title.trim() ||
         (toContentInputMode(latestDraft.mode) === 'script'
@@ -295,11 +309,13 @@ export function NewProjectView() {
         latestDraft.uploadedFileName ||
         'Untitled Studio Project';
 
-      const resolvedDuration = sceneDoc
-        ? `${Math.round(sceneDoc.meta.totalDuration)}s`
-        : latestDraft.duration === 'custom'
-          ? `${Math.max(5, Math.min(300, latestDraft.customDurationSeconds || 30))}s`
-          : latestDraft.duration;
+      const resolvedDuration = videoCode
+        ? `${Math.round(videoCode.meta.totalDuration)}s`
+        : sceneDoc
+          ? `${Math.round(sceneDoc.meta.totalDuration)}s`
+          : latestDraft.duration === 'custom'
+            ? `${Math.max(5, Math.min(300, latestDraft.customDurationSeconds || 30))}s`
+            : latestDraft.duration;
 
       const resolvedSkillId =
         overrides && 'skillId' in overrides ? overrides.skillId : latestDraft.skillId;
@@ -350,17 +366,18 @@ export function NewProjectView() {
         ...(resolvedOriginalInput ? { originalInputText: resolvedOriginalInput } : {}),
         ...(resolvedPolishedInput ? { polishedInputText: resolvedPolishedInput } : {}),
         generatedScene: sceneDoc ?? undefined,
+        generatedVideoCode: videoCode ?? undefined,
         generatedModelUsed:
           overrides?.modelUsed ?? latestDraft.generatedModelUsed ?? (activeModel || undefined),
       };
 
-      const status = overrides?.status ?? (sceneDoc ? 'ready' : 'draft');
+      const status = overrides?.status ?? (videoCode || sceneDoc ? 'ready' : 'draft');
 
       const result = await saveProjectWithLocalMirror(user.id, {
         id: latestDraft.id,
         title: resolvedTitle,
         mode: latestDraft.mode,
-        aspect: sceneDoc?.meta.aspect ?? latestDraft.aspect,
+        aspect: videoCode?.meta.aspect ?? sceneDoc?.meta.aspect ?? latestDraft.aspect,
         duration: resolvedDuration,
         model: overrides?.modelUsed ?? latestDraft.generatedModelUsed ?? (activeModel || null),
         scene: scenePayload,
@@ -369,7 +386,17 @@ export function NewProjectView() {
 
       setDraft({ id: result.record.id, title: result.record.title });
 
-      if (sceneDoc) {
+      if (videoCode) {
+        renderCodeVideoThumbnailDataUrl(videoCode)
+          .then((dataUrl) => {
+            if (dataUrl) {
+              return saveProjectThumbnail(result.record.id, dataUrl);
+            }
+          })
+          .catch(() => {
+            // Non-fatal thumbnail caching error
+          });
+      } else if (sceneDoc) {
         renderSceneThumbnailDataUrl(sceneDoc)
           .then((dataUrl) => {
             if (dataUrl) {
@@ -404,14 +431,15 @@ export function NewProjectView() {
   );
 
   const scheduleAutosave = useCallback(
-    (nextSceneDoc: SceneDocument) => {
+    (target: { sceneDoc?: SceneDocument | null; videoCode?: GeneratedVideoCode | null }) => {
       if (!user) return;
       if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
       autosaveTimerRef.current = setTimeout(async () => {
         setAutosaving(true);
         try {
           const res = await persistProjectToSupabase({
-            generatedScene: nextSceneDoc,
+            generatedScene: target.sceneDoc ?? null,
+            generatedVideoCode: target.videoCode ?? null,
             status: 'ready',
           });
           if (res && !res.synced && res.error) {
@@ -571,7 +599,10 @@ export function NewProjectView() {
       } else {
         addToast({
           type: 'success',
-          title: draft.generatedScene ? 'Project saved' : 'Project draft saved',
+          title:
+            draft.generatedVideoCode || draft.generatedScene
+              ? 'Project saved'
+              : 'Project draft saved',
           message: 'Accessible anytime from your Profile.',
         });
       }
@@ -674,7 +705,7 @@ export function NewProjectView() {
     }
 
     try {
-      const { sceneDoc, modelUsed, polishMeta } = await generateVideoProject({
+      const { videoCode, sceneDoc, modelUsed, polishMeta } = await generateVideoProject({
         title: latestDraft.title,
         mode: toProjectMode(activeMode),
         inputMode: activeMode,
@@ -717,9 +748,16 @@ export function NewProjectView() {
             polishedInputText: undefined,
           };
 
+      const resolvedProjectTitle =
+        latestDraft.title.trim() ||
+        videoCode?.meta.title ||
+        sceneDoc?.meta.title ||
+        'Untitled Video';
+
       setDraft({
-        title: latestDraft.title.trim() || sceneDoc.meta.title,
-        generatedScene: sceneDoc,
+        title: resolvedProjectTitle,
+        generatedVideoCode: videoCode ?? null,
+        generatedScene: sceneDoc ?? null,
         generatedModelUsed: modelUsed,
         ...provenancePatch,
       });
@@ -727,12 +765,13 @@ export function NewProjectView() {
       setShowEditorPane(false);
       setGenProgress({ stage: 'idle', message: '', percent: 100, modelUsed });
 
-      // Update project row to status "ready" with generated scene JSON
+      // Update project row to status "ready" with generated video code JSON
       if (user) {
         try {
           const readySave = await persistProjectToSupabase({
-            title: latestDraft.title.trim() || sceneDoc.meta.title,
-            generatedScene: sceneDoc,
+            title: resolvedProjectTitle,
+            generatedVideoCode: videoCode ?? null,
+            generatedScene: sceneDoc ?? null,
             modelUsed,
             status: 'ready',
             ...provenancePatch,
@@ -879,6 +918,7 @@ export function NewProjectView() {
       setDraft({
         title: latestDraft.title.trim() || sceneDoc.meta.title,
         generatedScene: sceneDoc,
+        generatedVideoCode: null,
         generatedModelUsed: modelUsed,
       });
       setCurrentTime(0);
@@ -898,6 +938,7 @@ export function NewProjectView() {
           await persistProjectToSupabase({
             title: latestDraft.title.trim() || sceneDoc.meta.title,
             generatedScene: sceneDoc,
+            generatedVideoCode: null,
             modelUsed,
             status: 'ready',
           });
@@ -917,7 +958,13 @@ export function NewProjectView() {
   };
 
   const handleAiEdit = async () => {
-    if (!aiEditPrompt.trim() || !draft.generatedScene || isAiEditing) return;
+    if (
+      !aiEditPrompt.trim() ||
+      (!draft.generatedVideoCode && !draft.generatedScene) ||
+      isAiEditing
+    ) {
+      return;
+    }
     setIsAiEditing(true);
     setAiEditScanY(0);
 
@@ -933,10 +980,30 @@ export function NewProjectView() {
     }, 30);
 
     try {
-      const { callGemini } = await import('@/services/gemini');
-      const currentSceneJson = JSON.stringify(draft.generatedScene, null, 2);
-      const editPrompt = `You are editing a video's Scene JSON for JEXRA.
-The user wants: "${aiEditPrompt.trim()}"
+      const instruction = aiEditPrompt.trim();
+      if (draft.generatedVideoCode) {
+        const edited = await editCodeVideoProject({
+          videoCode: draft.generatedVideoCode,
+          instruction,
+          model: activeModel || undefined,
+        });
+        clearInterval(scanInterval);
+        setAiEditScanY(100);
+        setDraft({
+          generatedVideoCode: edited.videoCode,
+          generatedModelUsed: edited.modelUsed,
+        });
+        scheduleAutosave({ videoCode: edited.videoCode, sceneDoc: null });
+        setAiEditPrompt('');
+        addToast({ type: 'success', title: 'AI edit applied', message: instruction });
+        return;
+      }
+
+      if (draft.generatedScene) {
+        const { callGemini } = await import('@/services/gemini');
+        const currentSceneJson = JSON.stringify(draft.generatedScene, null, 2);
+        const editPrompt = `You are editing a video's Scene JSON for JEXRA.
+The user wants: "${instruction}"
 Current Scene JSON:
 ${currentSceneJson}
 
@@ -946,20 +1013,21 @@ Rules:
 3. Keep all scene IDs, layer IDs, and the meta structure identical.
 4. Valid JSON only.`;
 
-      const result = await callGemini(editPrompt, {
-        maxOutputTokens: 8192,
-        temperature: 0.3,
-        responseMimeType: 'application/json',
-      });
+        const result = await callGemini(editPrompt, {
+          maxOutputTokens: 8192,
+          temperature: 0.3,
+          responseMimeType: 'application/json',
+        });
 
-      clearInterval(scanInterval);
-      setAiEditScanY(100);
+        clearInterval(scanInterval);
+        setAiEditScanY(100);
 
-      const cleaned = result.text.replace(/```json|```/g, '').trim();
-      const updatedDoc = JSON.parse(cleaned) as SceneDocument;
-      updateSceneDocAndAutosave(updatedDoc);
-      setAiEditPrompt('');
-      addToast({ type: 'success', title: 'AI edit applied', message: aiEditPrompt });
+        const cleaned = result.text.replace(/```json|```/g, '').trim();
+        const updatedDoc = JSON.parse(cleaned) as SceneDocument;
+        updateSceneDocAndAutosave(updatedDoc);
+        setAiEditPrompt('');
+        addToast({ type: 'success', title: 'AI edit applied', message: instruction });
+      }
     } catch (err) {
       clearInterval(scanInterval);
       const msg = err instanceof Error ? err.message : 'AI edit failed';
@@ -982,7 +1050,7 @@ Rules:
       },
     };
     setDraft({ generatedScene: updated });
-    scheduleAutosave(updated);
+    scheduleAutosave({ sceneDoc: updated, videoCode: null });
   };
 
   const handleUpdateScene = (index: number, updatedScene: SceneItem) => {
@@ -1034,7 +1102,7 @@ Rules:
         },
       };
       setDraft({ generatedScene: nextDoc, generatedModelUsed: modelUsed });
-      scheduleAutosave(nextDoc);
+      scheduleAutosave({ sceneDoc: nextDoc, videoCode: null });
     } catch (err) {
       addToast({
         type: 'error',
@@ -1048,14 +1116,22 @@ Rules:
 
   const handleAspectChange = (aspect: AspectRatio) => {
     setDraft({ aspect });
-    if (draft.generatedScene) {
+    if (draft.generatedVideoCode) {
+      const { width, height } = getDimensionsForAspect(aspect, settings.defaultResolution);
+      const nextVideoCode = normalizeGeneratedVideoCode({
+        ...draft.generatedVideoCode,
+        meta: { ...draft.generatedVideoCode.meta, aspect, width, height },
+      });
+      setDraft({ aspect, generatedVideoCode: nextVideoCode });
+      scheduleAutosave({ videoCode: nextVideoCode, sceneDoc: null });
+    } else if (draft.generatedScene) {
       const { width, height } = getDimensionsForAspect(aspect, settings.defaultResolution);
       const nextDoc: SceneDocument = {
         ...draft.generatedScene,
         meta: { ...draft.generatedScene.meta, aspect, width, height },
       };
       setDraft({ aspect, generatedScene: nextDoc });
-      scheduleAutosave(nextDoc);
+      scheduleAutosave({ sceneDoc: nextDoc, videoCode: null });
     }
   };
 
@@ -1374,7 +1450,7 @@ Rules:
     );
   }
 
-  if (!draft.generatedScene || showEditorPane) {
+  if ((!draft.generatedVideoCode && !draft.generatedScene) || showEditorPane) {
     const settingRows: ProjectSettingRow[] = [
       {
         id: 'length',
@@ -1991,12 +2067,14 @@ Rules:
     );
   }
 
+  const previewAspect =
+    draft.generatedVideoCode?.meta.aspect ?? draft.generatedScene?.meta.aspect ?? draft.aspect;
   const aspectRatioValue =
-    draft.generatedScene.meta.aspect === '16:9'
+    previewAspect === '16:9'
       ? '16/9'
-      : draft.generatedScene.meta.aspect === '1:1'
+      : previewAspect === '1:1'
         ? '1/1'
-        : draft.generatedScene.meta.aspect === '4:5'
+        : previewAspect === '4:5'
           ? '4/5'
           : '9/16';
 
@@ -2073,6 +2151,7 @@ Rules:
           <PreviewPlayer
             projectId={draft.id}
             sceneDoc={draft.generatedScene}
+            videoCode={draft.generatedVideoCode}
             currentTime={currentTime}
             onTimeChange={setCurrentTime}
             onExportSaved={() => refreshProjectExports(draft.id)}
@@ -2163,6 +2242,7 @@ Rules:
         open={exportOpen}
         projectId={draft.id}
         sceneDoc={draft.generatedScene}
+        videoCode={draft.generatedVideoCode}
         onClose={() => setExportOpen(false)}
         onExportSaved={() => refreshProjectExports(draft.id)}
       />

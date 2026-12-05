@@ -11,7 +11,11 @@ import {
 
 export interface WorkerStartMessage {
   type: 'start';
-  sceneDoc: SceneDocument;
+  sceneDoc?: SceneDocument;
+  renderPort?: MessagePort;
+  codeVideoMeta?: {
+    totalDuration: number;
+  };
   width: number;
   height: number;
   fps: number;
@@ -149,7 +153,7 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
   cancelled = false;
   activeReject = null;
 
-  const { sceneDoc, width, height, fps, lowEndMode, codecConfig, imageEntries } = msg;
+  const { sceneDoc, renderPort, codeVideoMeta, width, height, fps, lowEndMode, codecConfig, imageEntries } = msg;
   const imageMap = new Map<string, AnyImageSource>();
   for (const entry of imageEntries) {
     imageMap.set(entry.id, entry.bitmap);
@@ -160,6 +164,47 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
   let currentFrameIndex = -1;
   let encoderError: Error | null = null;
 
+  let portSeq = 0;
+  const portPending = new Map<
+    number,
+    {
+      resolve: (bitmap: ImageBitmap) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+
+  const rejectAllPortRequests = (err: Error) => {
+    for (const [reqId, entry] of portPending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+      portPending.delete(reqId);
+    }
+  };
+
+  if (renderPort) {
+    renderPort.onmessage = (ev: MessageEvent<Record<string, unknown>>) => {
+      const data = ev.data;
+      if (!data || data.type === 'sandbox-ready') return;
+      const reqId = typeof data.reqId === 'number' ? data.reqId : -1;
+      const entry = portPending.get(reqId);
+      if (!entry) return;
+      portPending.delete(reqId);
+      clearTimeout(entry.timer);
+
+      if (data.type === 'frame' && data.bitmap) {
+        entry.resolve(data.bitmap as ImageBitmap);
+        return;
+      }
+      const errMsg =
+        typeof data.message === 'string' && data.message
+          ? data.message
+          : 'Sandbox render failed during export.';
+      entry.reject(new WorkerPhaseError('encode', currentFrameIndex, 'SandboxRenderError', errMsg));
+    };
+    renderPort.start();
+  }
+
   try {
     currentPhase = 'configure';
     await tryLoadWorkerFonts();
@@ -167,6 +212,15 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
     if (cancelled) {
       self.postMessage({ type: 'cancelled' } satisfies WorkerOutboundMessage);
       return;
+    }
+
+    if (!renderPort && !sceneDoc) {
+      throw new WorkerPhaseError(
+        'configure',
+        -1,
+        'MissingSourceError',
+        'No scene document or sandbox render port provided to export worker.'
+      );
     }
 
     if (typeof OffscreenCanvas === 'undefined') {
@@ -199,12 +253,75 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
 
     const totalDuration = Math.max(
       0.5,
-      sceneDoc.scenes.reduce((acc, s) => acc + s.duration, 0)
+      renderPort
+        ? codeVideoMeta?.totalDuration || 30
+        : sceneDoc!.scenes.reduce((acc, s) => acc + s.duration, 0)
     );
     const totalFrames = Math.max(1, Math.ceil(totalDuration * fps));
     const frameDurationUs = Math.max(1, Math.round(1_000_000 / fps));
     const keyframeInterval = Math.max(1, Math.round(fps * 2));
     const maxQueueSize = lowEndMode ? 2 : 4;
+
+    const requestSandboxFrameBitmap = (frameIdx: number, timeSec: number): Promise<ImageBitmap> => {
+      if (!renderPort) {
+        return Promise.reject(
+          new WorkerPhaseError('encode', frameIdx, 'PortError', 'Sandbox render port missing.')
+        );
+      }
+      const reqId = ++portSeq;
+      return new Promise<ImageBitmap>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          portPending.delete(reqId);
+          if (activeReject === onInterrupt) activeReject = null;
+          reject(
+            new WorkerPhaseError(
+              'encode',
+              frameIdx,
+              'TimeoutError',
+              `Frame ${frameIdx} render timed out in sandbox (5000ms).`
+            )
+          );
+        }, 5000);
+
+        const onInterrupt = (err: Error) => {
+          if (portPending.delete(reqId)) {
+            clearTimeout(timer);
+            reject(err);
+          }
+        };
+        activeReject = onInterrupt;
+
+        portPending.set(reqId, {
+          resolve: (bmp) => {
+            if (activeReject === onInterrupt) activeReject = null;
+            resolve(bmp);
+          },
+          reject: (err) => {
+            if (activeReject === onInterrupt) activeReject = null;
+            reject(err);
+          },
+          timer,
+        });
+
+        try {
+          renderPort.postMessage({
+            type: 'render',
+            reqId,
+            timeSec,
+            width,
+            height,
+            duration: totalDuration,
+            fps,
+            frameIndex: frameIdx,
+          });
+        } catch (err) {
+          portPending.delete(reqId);
+          clearTimeout(timer);
+          if (activeReject === onInterrupt) activeReject = null;
+          reject(toWorkerPhaseError('encode', frameIdx, err));
+        }
+      });
+    };
 
     const muxer = new Muxer({
       target: new ArrayBufferTarget(),
@@ -288,11 +405,26 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
       }
 
       const timeSec = i / fps;
-      renderFrame(ctx, sceneDoc, timeSec, width, height, {
-        images: imageMap,
-        cache,
-        lowEndMode,
-      });
+      if (renderPort) {
+        const bitmap = await requestSandboxFrameBitmap(i, timeSec);
+        try {
+          ctx.fillStyle = '#09090b';
+          ctx.fillRect(0, 0, width, height);
+          ctx.drawImage(bitmap, 0, 0, width, height);
+        } finally {
+          try {
+            bitmap.close();
+          } catch {
+            // Ignore bitmap close error
+          }
+        }
+      } else if (sceneDoc) {
+        renderFrame(ctx, sceneDoc, timeSec, width, height, {
+          images: imageMap,
+          cache,
+          lowEndMode,
+        });
+      }
 
       const timestampUs = Math.trunc((i * 1_000_000) / fps);
       const isKeyFrame = i % keyframeInterval === 0;
@@ -436,6 +568,14 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
     } satisfies WorkerOutboundMessage);
   } finally {
     activeReject = null;
+    rejectAllPortRequests(new DOMException('Export worker finished', 'AbortError'));
+    if (renderPort) {
+      try {
+        renderPort.close();
+      } catch {
+        // Ignore port close error
+      }
+    }
     if (encoder) {
       try {
         encoder.close();

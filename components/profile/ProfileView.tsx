@@ -25,6 +25,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { GeneratedVideoCode, GeneratedVideoCodeSchema } from '@/lib/codeVideo/types';
+import { renderCodeVideoThumbnailDataUrl } from '@/lib/codeVideo/sandboxHost';
 import { AspectRatio, ProjectRecord, ProjectSkillBriefSummary, ProjectStatus } from '@/lib/types';
 import { SceneDocument, SceneDocumentSchema } from '@/lib/sceneSchema';
 import {
@@ -109,6 +111,13 @@ function extractSceneDoc(project: ProjectRecord): SceneDocument | null {
   return parsed.success ? parsed.data : null;
 }
 
+function extractVideoCode(project: ProjectRecord): GeneratedVideoCode | null {
+  const sceneObj = parseSceneRecord(project);
+  if (!sceneObj?.generatedVideoCode) return null;
+  const parsed = GeneratedVideoCodeSchema.safeParse(sceneObj.generatedVideoCode);
+  return parsed.success ? parsed.data : null;
+}
+
 function formatShortDate(iso: string): string {
   const date = new Date(iso);
   const diffMs = Date.now() - date.getTime();
@@ -168,7 +177,8 @@ export function ProfileView() {
   const [exportCounts, setExportCounts] = useState<Record<string, string>>({});
   const [exportTarget, setExportTarget] = useState<{
     projectId: string;
-    sceneDoc: SceneDocument;
+    sceneDoc?: SceneDocument | null;
+    videoCode?: GeneratedVideoCode | null;
   } | null>(null);
 
   // UI-only menu state for project card 3-dot dropdown
@@ -304,12 +314,15 @@ export function ProfileView() {
     const generateQueue = async () => {
       for (const proj of missing.slice(0, 12)) {
         if (cancelled) break;
-        const sceneDoc = extractSceneDoc(proj);
-        if (!sceneDoc) continue;
+        const videoCode = extractVideoCode(proj);
+        const sceneDoc = videoCode ? null : extractSceneDoc(proj);
+        if (!videoCode && !sceneDoc) continue;
         generatingThumbsRef.current.add(proj.id);
 
         try {
-          const dataUrl = await renderSceneThumbnailDataUrl(sceneDoc, 220);
+          const dataUrl = videoCode
+            ? await renderCodeVideoThumbnailDataUrl(videoCode, 220)
+            : await renderSceneThumbnailDataUrl(sceneDoc!, 220);
           if (dataUrl && !cancelled) {
             await saveProjectThumbnail(proj.id, dataUrl);
             setThumbnails((prev) => ({ ...prev, [proj.id]: dataUrl }));
@@ -505,17 +518,18 @@ export function ProfileView() {
   };
 
   const handleExportAgain = (project: ProjectRecord) => {
+    const videoCode = extractVideoCode(project);
     const sceneDoc = extractSceneDoc(project);
-    if (!sceneDoc) {
+    if (!videoCode && !sceneDoc) {
       addToast({
         type: 'info',
-        title: 'Generate scenes first',
+        title: 'Generate video first',
         message: 'Opening project so you can generate a preview before exporting.',
       });
       handleOpenProject(project);
       return;
     }
-    setExportTarget({ projectId: project.id, sceneDoc });
+    setExportTarget({ projectId: project.id, sceneDoc, videoCode });
   };
 
   const handleDownloadSavedExport = async (exportId: string) => {
@@ -1152,6 +1166,7 @@ export function ProfileView() {
           open={Boolean(exportTarget)}
           projectId={exportTarget.projectId}
           sceneDoc={exportTarget.sceneDoc}
+          videoCode={exportTarget.videoCode}
           onClose={() => setExportTarget(null)}
           onExportSaved={() => void refreshLocalMetadata()}
         />
@@ -1183,6 +1198,7 @@ export function ProfileView() {
                 originalInputText: undefined,
                 polishedInputText: undefined,
                 generatedScene: null,
+                generatedVideoCode: null,
               };
               if (prov.originalInputText) {
                 if (target.mode === 'script') {

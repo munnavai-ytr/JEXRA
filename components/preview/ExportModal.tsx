@@ -14,6 +14,7 @@ import {
   Share2,
   X,
 } from 'lucide-react';
+import type { GeneratedVideoCode } from '@/lib/codeVideo/types';
 import type { SceneDocument } from '@/lib/sceneSchema';
 import type { ExportErrorInfo } from '@/lib/types';
 import type { ExportProgress, ExportResult } from '@/services/mp4Exporter';
@@ -22,7 +23,8 @@ import { useAppStore } from '@/store/useAppStore';
 interface ExportModalProps {
   open: boolean;
   projectId?: string;
-  sceneDoc: SceneDocument;
+  sceneDoc?: SceneDocument | null;
+  videoCode?: GeneratedVideoCode | null;
   onClose: () => void;
   onExportSaved?: (result: ExportResult) => void;
 }
@@ -82,6 +84,7 @@ export function ExportModal({
   open,
   projectId,
   sceneDoc,
+  videoCode,
   onClose,
   onExportSaved,
 }: ExportModalProps) {
@@ -130,6 +133,7 @@ export function ExportModal({
       const res = await exportSceneToVideo({
         projectId,
         sceneDoc,
+        videoCode,
         resolution: settings.defaultResolution,
         fps: settings.defaultFps,
         lowEndMode: settings.lowEndMode,
@@ -206,6 +210,7 @@ export function ExportModal({
   }, [
     projectId,
     sceneDoc,
+    videoCode,
     settings.defaultResolution,
     settings.defaultFps,
     settings.lowEndMode,
@@ -271,7 +276,7 @@ export function ExportModal({
         (!navigator.canShare || navigator.canShare({ files: [file] }))
       ) {
         await navigator.share({
-          title: sceneDoc.meta.title,
+          title: videoCode?.meta.title || sceneDoc?.meta.title || 'JEXRA Video',
           text: `Created with JEXRA (${result.width}x${result.height})`,
           files: [file],
         });
