@@ -1,0 +1,147 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: var(--font-dm-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-display: var(--font-jakarta), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains), ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  --jx-page: #f6f7f9;
+  --jx-surface: #ffffff;
+  --jx-surface-2: #f1f2f5;
+  --jx-border: rgba(24, 24, 27, 0.08);
+  --jx-text: #18181b;
+  --jx-text-2: #52525b;
+  --jx-text-3: #71717a;
+  --jx-accent: #9A5B0C;
+  --jx-on-accent: #FFFFFF;
+}
+
+.dark {
+  --jx-page: #09090b;
+  --jx-surface: #13141a;
+  --jx-surface-2: #1a1b23;
+  --jx-border: rgba(255, 255, 255, 0.08);
+  --jx-text: #f4f4f5;
+  --jx-text-2: #a1a1aa;
+  --jx-text-3: #71717a;
+  --jx-accent: #E3A63F;
+  --jx-on-accent: #1A1203;
+}
+
+@layer base {
+  html {
+    -webkit-tap-highlight-color: transparent;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--jx-page);
+    color: var(--jx-text);
+    @apply antialiased selection:bg-[#F5C451]/30 selection:text-zinc-950 dark:selection:text-white;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+/* Primary JEXRA flat accent surface */
+.jexra-gradient {
+  background: var(--jx-accent);
+  color: var(--jx-on-accent) !important;
+}
+
+.jexra-gradient-text {
+  color: var(--jx-accent);
+}
+
+/* Safe area padding for iOS/Android PWA bottom nav */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+/* Low-end mode & reduced motion optimization */
+.low-end-mode *,
+.low-end-mode *::before,
+.low-end-mode *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@keyframes jx-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.jx-shimmer {
+  animation: jx-shimmer 1.6s ease-in-out infinite;
+  will-change: transform;
+}
+
+@keyframes jx-toast-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -14px, 0) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.jx-toast-enter {
+  animation: jx-toast-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes jx-sheet-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.jx-sheet-enter {
+  animation: jx-sheet-enter 240ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes jx-backdrop-enter {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.jx-backdrop-enter {
+  animation: jx-backdrop-enter 200ms ease-out forwards;
+  will-change: opacity;
+}

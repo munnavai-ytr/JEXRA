@@ -1,0 +1,3286 @@
+import {
+  analyzeEngineInput,
+  buildScriptMapFromNarrationBeats,
+  type ContinuityNotes,
+  DetectedLanguage,
+  InputAnalysis,
+  type ScriptBeat,
+  type ScriptMap,
+  type ScriptSegment,
+  type VisualNeedType,
+} from '@/lib/engine/analysis';
+import { evaluateBeatCoverage } from '@/lib/engine/factCoverage';
+import {
+  buildDefaultCreativeDirection,
+  type CameraMove,
+  type ComplexityLevel,
+  computeDiversityScore,
+  type CreativeDirection,
+  mapMediumToVisualNeed,
+  mapVisualNeedToMedium,
+  normalizeCameraMove,
+  normalizeComplexity,
+  normalizeCreativeDirection,
+  normalizeSceneComposition,
+  normalizeSceneMotionSpec,
+  normalizeSceneTypographySpec,
+  normalizeTransitionToken,
+  normalizeVisualMedium,
+  type SceneComposition,
+  type SceneMotionSpec,
+  type SceneTypographySpec,
+  validateAndFixStoryboard,
+  type VisualMedium,
+} from '@/lib/engine/creativeDirection';
+import {
+  formatDirectionNotesForBlueprint,
+  validateLookHint,
+} from '@/lib/engine/skillDirectorGuards';
+import {
+  formatLooksForPrompt,
+  LookId,
+  pickNonRepeatingLook,
+  rememberLookUsed,
+  resolveLook,
+} from '@/lib/engine/looks';
+import { getDimensionsForAspect } from '@/lib/sceneSchema';
+import { LlmBadResponseError, LlmProvider } from '@/lib/llm/provider';
+import {
+  AspectRatio,
+  type EngineGenerationReport,
+  GeminiModel,
+  ProjectMode,
+  ProjectSkillBriefSummary,
+  QualityMode,
+  VideoFps,
+  VideoResolution,
+} from '@/lib/types';
+import {
+  GeneratedVideoCode,
+  GeneratedVideoCodeSceneSummary,
+  GeneratedVideoCodeSchema,
+} from '@/lib/codeVideo/types';
+import {
+  findBestCatalogMatchForSubject,
+  formatArtCatalogPromptSummary,
+  resolveCatalogArtId,
+} from '@/lib/codeVideo/artCatalogMeta';
+import type {
+  CustomVectorArtSpec,
+  SceneArtEntry,
+} from '@/lib/codeVideo/customArtTypes';
+import { resolveCustomHeroArt } from '@/lib/engine/customArt';
+import {
+  stripCodeMarkdownFences,
+  validateGeneratedVideoCode,
+} from '@/lib/codeVideo/codeValidator';
+import { runHeadlessCodeSmokeTest } from '@/lib/codeVideo/headlessEvaluator';
+import {
+  normalizeModelId,
+  selectHealthyModelQueue,
+} from '@/services/gemini';
+import {
+  DeadlineExceededError,
+  executeStreamTextCall,
+  extractJsonObjectText,
+  GeminiStreamTransport,
+  GlobalDeadline,
+  ReportAccumulator,
+  resolveProvider,
+} from './reliableGemini';
+import { runSkillDirector } from './skillDirector';
+import {
+  type CheckpointPersistenceAdapter,
+  classifyRetryableError,
+  computeMonotonicPercent,
+  createInitialCheckpoint,
+  findFirstIncompleteStage,
+  type GenerationCheckpoint,
+  type GenerationStageId,
+  PIPELINE_STAGE_ORDER,
+  validateCheckpointCompatibility,
+} from '@/lib/codeVideo/checkpoint';
+import {
+  type GenerateVideoInput,
+  normalizeAndIsolateVideoInput,
+  type SkillPolishMeta,
+  type VideoPlan,
+} from './index';
+
+function detectTruncatedCodeOutput(
+  rawText: string,
+  finishReason?: string
+): { truncated: boolean; reason?: string } {
+  if (finishReason === 'MAX_TOKENS') {
+    return { truncated: true, reason: 'finishReason=MAX_TOKENS' };
+  }
+  const code = stripCodeMarkdownFences(rawText).trim();
+  if (!code) {
+    return { truncated: false };
+  }
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let escaped = false;
+
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    const next = code[i + 1];
+
+    if (inLineComment) {
+      if (ch === '\n' || ch === '\r') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inSingle || inDouble || inTemplate) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (inSingle && ch === "'") inSingle = false;
+      else if (inDouble && ch === '"') inDouble = false;
+      else if (inTemplate && ch === '`') inTemplate = false;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === '`') {
+      inTemplate = true;
+      continue;
+    }
+    if (ch === '{') braceDepth += 1;
+    else if (ch === '}') braceDepth -= 1;
+    else if (ch === '(') parenDepth += 1;
+    else if (ch === ')') parenDepth -= 1;
+  }
+
+  if (inSingle || inDouble || inTemplate || braceDepth > 0 || parenDepth > 0) {
+    return {
+      truncated: true,
+      reason: 'unbalanced brackets or unclosed string (mid-statement truncation)',
+    };
+  }
+  return { truncated: false };
+}
+
+async function pickAlternateHealthyModel(params: {
+  currentModel: string;
+  excludeModels?: string[];
+  availableModels?: GeminiModel[];
+  backupEnabled?: boolean;
+  fallbackOrder?: string[];
+  preferLargerOutputThanModel?: string;
+}): Promise<string | undefined> {
+  let storeBackupEnabled: boolean | undefined;
+  let storeFallbackOrder: string[] | undefined;
+  let storeModels: GeminiModel[] = [];
+
+  try {
+    const { useAppStore } = await import('@/store/useAppStore');
+    const st = useAppStore.getState();
+    storeBackupEnabled = st.settings.backupEnabled;
+    storeFallbackOrder = st.settings.fallbackOrder;
+    storeModels = st.models;
+  } catch {
+    // Store optional in isolated Node tests
+  }
+
+  const backupEnabled = params.backupEnabled ?? storeBackupEnabled ?? true;
+  if (!backupEnabled) return undefined;
+
+  const allModels =
+    params.availableModels && params.availableModels.length > 0
+      ? params.availableModels
+      : storeModels;
+  const fallbackOrder = params.fallbackOrder ?? storeFallbackOrder ?? [];
+  if (fallbackOrder.length === 0) return undefined;
+
+  const { queue } = selectHealthyModelQueue({
+    primaryModel: normalizeModelId(params.currentModel),
+    availableModels: allModels,
+    fallbackOrder,
+    backupEnabled: true,
+  });
+
+  const excluded = new Set(
+    [params.currentModel, ...(params.excludeModels ?? [])].map((id) => normalizeModelId(id))
+  );
+  const candidates = queue
+    .map((id) => normalizeModelId(id))
+    .filter((id) => id && !excluded.has(id));
+
+  if (candidates.length === 0) return undefined;
+
+  if (params.preferLargerOutputThanModel) {
+    const currentNorm = normalizeModelId(params.preferLargerOutputThanModel);
+    const currentLimit =
+      allModels.find((m) => normalizeModelId(m.id) === currentNorm)?.outputTokenLimit ?? 8192;
+    const larger = candidates.find((id) => {
+      const lim = allModels.find((m) => normalizeModelId(m.id) === id)?.outputTokenLimit ?? 0;
+      return lim > currentLimit;
+    });
+    if (larger) return larger;
+  }
+
+  return candidates[0];
+}
+
+const VALID_VISUAL_NEEDS = new Set<VisualNeedType>([
+  'literal_subject',
+  'chart',
+  'comparison',
+  'ui',
+  'metaphor',
+  'text_only',
+]);
+
+function normalizeVisualNeed(raw: unknown): VisualNeedType | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim().toLowerCase() as VisualNeedType;
+  return VALID_VISUAL_NEEDS.has(clean) ? clean : undefined;
+}
+
+interface PlannedCodeScene {
+  id: string;
+  label: string;
+  start: number;
+  end: number;
+  visualConcept: string;
+  primaryText: string;
+  secondaryText: string;
+  motif: string;
+  transition: string;
+  beatIds?: string[];
+  narration?: string;
+  mainMessage?: string;
+  mainSubject?: string;
+  action?: string;
+  whatViewerMustUnderstand?: string;
+  emphasisTarget?: string;
+  visualNeed?: VisualNeedType;
+  visualNeedReason?: string;
+  visualMedium?: VisualMedium;
+  composition?: SceneComposition;
+  camera?: CameraMove;
+  motion?: SceneMotionSpec;
+  typography?: SceneTypographySpec;
+  transitionIn?: string;
+  transitionOut?: string;
+  continuityNote?: string;
+  complexity?: ComplexityLevel;
+  art?: SceneArtEntry[];
+}
+
+interface CreativeCodePlan {
+  title: string;
+  language: DetectedLanguage;
+  totalDuration: number;
+  palette: string[];
+  fontFamily: string;
+  visualStyle: string;
+  creativeDirection?: CreativeDirection;
+  customArtSpecs?: Record<string, CustomVectorArtSpec>;
+  scenes: PlannedCodeScene[];
+  continuityNotes?: ContinuityNotes;
+  scriptMap?: ScriptMap;
+}
+
+function normalizeSceneArtEntries(raw: unknown): SceneArtEntry[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: SceneArtEntry[] = [];
+  for (const item of raw.slice(0, 4)) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const subject =
+      typeof obj.subject === 'string' && obj.subject.trim()
+        ? obj.subject.trim().slice(0, 120)
+        : '';
+    if (!subject) continue;
+    let artId: string | null = null;
+    if (obj.artId === null || obj.artId === undefined || obj.artId === '') {
+      artId = null;
+    } else if (typeof obj.artId === 'string') {
+      const trimmed = obj.artId.trim();
+      if (!trimmed || trimmed.toLowerCase() === 'null') {
+        artId = null;
+      } else {
+        const canonical = resolveCatalogArtId(trimmed);
+        artId = canonical ?? trimmed.toLowerCase().slice(0, 60);
+      }
+    }
+    const rawRole = typeof obj.role === 'string' ? obj.role.trim().toLowerCase() : 'hero';
+    const role: SceneArtEntry['role'] =
+      rawRole === 'support' || rawRole === 'background' ? rawRole : 'hero';
+    const why =
+      typeof obj.why === 'string' && obj.why.trim() ? obj.why.trim().slice(0, 180) : undefined;
+    out.push({ subject, artId, role, ...(why ? { why } : {}) });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function summarizePlanArtTelemetry(
+  plan: CreativeCodePlan,
+  report: ReportAccumulator,
+  extra?: {
+    fallbacksCount?: number;
+    validationNotes?: string[];
+    artCallTokens?: number;
+    artCallTimeMs?: number;
+  }
+): void {
+  const artIdsByScene: Record<string, string[]> = {};
+  let catalogHits = 0;
+  const customKeys = new Set(Object.keys(plan.customArtSpecs ?? {}));
+  for (const sc of plan.scenes) {
+    const ids: string[] = [];
+    for (const a of sc.art ?? []) {
+      if (!a.artId) continue;
+      ids.push(a.artId);
+      if (!customKeys.has(a.artId) && resolveCatalogArtId(a.artId)) {
+        catalogHits += 1;
+      }
+    }
+    if (ids.length > 0) {
+      artIdsByScene[sc.id] = ids;
+    }
+  }
+  report.artIdsByScene = artIdsByScene;
+  report.artCatalogHits = catalogHits;
+  report.artCustomSpecsCount = customKeys.size;
+  if (extra?.fallbacksCount !== undefined || report.artFallbacksCount === undefined) {
+    report.artFallbacksCount = extra?.fallbacksCount ?? report.artFallbacksCount ?? 0;
+  }
+  if (extra?.validationNotes && extra.validationNotes.length > 0) {
+    report.artSpecValidationNotes = [...extra.validationNotes];
+  }
+  if (extra?.artCallTokens !== undefined) {
+    report.artCallTokens = (report.artCallTokens ?? 0) + extra.artCallTokens;
+  }
+  if (extra?.artCallTimeMs !== undefined) {
+    report.artCallTimeMs = (report.artCallTimeMs ?? 0) + extra.artCallTimeMs;
+  }
+}
+
+interface PlanBeatMetaEntry {
+  beatId: string;
+  mainMessage?: string;
+  mainSubject?: string;
+  action?: string;
+  whatViewerMustUnderstand?: string;
+  emphasisTarget?: string;
+  visualNeed?: VisualNeedType;
+  visualNeedReason?: string;
+}
+
+const BANNED_NON_EN_BOILERPLATE = /\b(?:Key Point|Main Point|Step 1|Example Text|Untitled Video|Sample Text)\b/i;
+
+function defaultFontForLang(lang: DetectedLanguage): string {
+  switch (lang) {
+    case 'bn':
+      return 'Noto Sans Bengali';
+    case 'hi':
+      return 'Noto Sans Devanagari';
+    case 'ar':
+      return 'Noto Naskh Arabic';
+    default:
+      return 'Inter';
+  }
+}
+
+function defaultUntitledForLang(lang: DetectedLanguage): string {
+  switch (lang) {
+    case 'bn':
+      return 'নতুন ভিডিও';
+    case 'hi':
+      return 'नया वीडियो';
+    case 'ar':
+      return 'فيديو جديد';
+    default:
+      return 'Motion Video';
+  }
+}
+
+function normalizeContinuityNotes(
+  raw: unknown,
+  fallbackPalette: string[],
+  fallbackVisualStyle: string,
+  scenes: PlannedCodeScene[]
+): ContinuityNotes {
+  const obj =
+    raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+
+  const recurringSubjects = Array.isArray(obj.recurringSubjects)
+    ? obj.recurringSubjects
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        .map((v) => v.trim())
+        .slice(0, 12)
+    : Array.from(
+        new Set(
+          scenes
+            .map((s) => s.mainSubject?.trim())
+            .filter((v): v is string => Boolean(v))
+        )
+      ).slice(0, 8);
+
+  const rawPalette = Array.isArray(obj.palette)
+    ? obj.palette.filter(
+        (c): c is string => typeof c === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(c.trim())
+      )
+    : [];
+  const palette = rawPalette.length >= 2 ? rawPalette.slice(0, 6) : fallbackPalette.slice(0, 6);
+
+  const naming: Record<string, string> = {};
+  if (obj.naming && typeof obj.naming === 'object' && !Array.isArray(obj.naming)) {
+    for (const [k, v] of Object.entries(obj.naming as Record<string, unknown>)) {
+      if (typeof k === 'string' && typeof v === 'string' && k.trim() && v.trim()) {
+        naming[k.trim()] = v.trim();
+      }
+    }
+  }
+
+  const visualStyle =
+    typeof obj.visualStyle === 'string' && obj.visualStyle.trim()
+      ? obj.visualStyle.trim()
+      : fallbackVisualStyle;
+
+  const tone =
+    typeof obj.tone === 'string' && obj.tone.trim()
+      ? obj.tone.trim()
+      : 'Focused, cohesive editorial motion';
+
+  return {
+    recurringSubjects,
+    palette,
+    naming,
+    visualStyle,
+    tone,
+  };
+}
+
+function parseBeatsMeta(raw: unknown): Map<string, PlanBeatMetaEntry> {
+  const map = new Map<string, PlanBeatMetaEntry>();
+  if (!Array.isArray(raw)) return map;
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const beatId = typeof obj.beatId === 'string' ? obj.beatId.trim() : '';
+    if (!beatId) continue;
+    map.set(beatId, {
+      beatId,
+      ...(typeof obj.mainMessage === 'string' && obj.mainMessage.trim()
+        ? { mainMessage: obj.mainMessage.trim() }
+        : {}),
+      ...(typeof obj.mainSubject === 'string' && obj.mainSubject.trim()
+        ? { mainSubject: obj.mainSubject.trim() }
+        : {}),
+      ...(typeof obj.action === 'string' && obj.action.trim()
+        ? { action: obj.action.trim() }
+        : {}),
+      ...(typeof obj.whatViewerMustUnderstand === 'string' && obj.whatViewerMustUnderstand.trim()
+        ? { whatViewerMustUnderstand: obj.whatViewerMustUnderstand.trim() }
+        : {}),
+      ...(typeof obj.emphasisTarget === 'string' && obj.emphasisTarget.trim()
+        ? { emphasisTarget: obj.emphasisTarget.trim() }
+        : {}),
+      ...(normalizeVisualNeed(obj.visualNeed)
+        ? { visualNeed: normalizeVisualNeed(obj.visualNeed) }
+        : {}),
+      ...(typeof obj.visualNeedReason === 'string' && obj.visualNeedReason.trim()
+        ? { visualNeedReason: obj.visualNeedReason.trim() }
+        : {}),
+    });
+  }
+  return map;
+}
+
+function normalizePlannedScenes(
+  rawScenes: unknown[],
+  targetDuration: number,
+  lang: DetectedLanguage,
+  allowedBeatIds?: Set<string>,
+  aspect: AspectRatio = '9:16',
+  hasUploadedImage = false
+): PlannedCodeScene[] {
+  const safeTarget = Math.max(4, Math.min(300, targetDuration));
+  const items = rawScenes
+    .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+    .slice(0, 60);
+
+  if (items.length === 0) {
+    throw new LlmBadResponseError('AI video plan did not include any scenes.');
+  }
+
+  const normalized: PlannedCodeScene[] = [];
+  const rawDurations = items.map((item) => {
+    const start = typeof item.start === 'number' && Number.isFinite(item.start) ? item.start : 0;
+    const end = typeof item.end === 'number' && Number.isFinite(item.end) ? item.end : start + 4;
+    const dur =
+      typeof item.duration === 'number' && Number.isFinite(item.duration)
+        ? item.duration
+        : end - start;
+    return Math.max(1.5, dur || 4);
+  });
+
+  const sumDur = rawDurations.reduce((a, b) => a + b, 0) || items.length * 4;
+  const scale = safeTarget / sumDur;
+
+  let cursor = 0;
+  for (let i = 0; i < items.length; i++) {
+    const raw = items[i];
+    const isLast = i === items.length - 1;
+    const segDur = isLast
+      ? Math.max(1.2, Number((safeTarget - cursor).toFixed(2)))
+      : Math.max(1.5, Number((rawDurations[i] * scale).toFixed(2)));
+    const start = Number(cursor.toFixed(2));
+    const end = isLast ? Number(safeTarget.toFixed(2)) : Number((cursor + segDur).toFixed(2));
+    cursor = end;
+
+    const primaryText =
+      typeof raw.primaryText === 'string' && raw.primaryText.trim()
+        ? raw.primaryText.trim()
+        : typeof raw.label === 'string' && raw.label.trim()
+          ? raw.label.trim()
+          : lang === 'bn'
+            ? 'মূল বার্তা'
+            : 'Key Message';
+
+    const rawBeatIds = Array.isArray(raw.beatIds)
+      ? raw.beatIds
+          .filter((b): b is string => typeof b === 'string' && b.trim().length > 0)
+          .map((b) => b.trim())
+          .filter((b) => !allowedBeatIds || allowedBeatIds.has(b))
+      : undefined;
+    const beatIds =
+      rawBeatIds && rawBeatIds.length > 0 ? Array.from(new Set(rawBeatIds)) : undefined;
+
+    const parsedNeed = normalizeVisualNeed(raw.visualNeed);
+    const parsedMedium = normalizeVisualMedium(raw.visualMedium);
+    const visualMedium =
+      parsedMedium ??
+      (parsedNeed ? mapVisualNeedToMedium(parsedNeed, hasUploadedImage) : undefined);
+    const visualNeed =
+      parsedNeed ?? (visualMedium ? mapMediumToVisualNeed(visualMedium) : undefined);
+
+    const transitionInRaw =
+      normalizeTransitionToken(raw.transitionIn) ??
+      normalizeTransitionToken(raw.transition);
+    const transitionOutRaw = normalizeTransitionToken(raw.transitionOut);
+    const baseTransition =
+      typeof raw.transition === 'string' && raw.transition.trim()
+        ? raw.transition.trim()
+        : transitionInRaw || 'crossfade';
+
+    const composition = normalizeSceneComposition(
+      raw.composition,
+      aspect,
+      i,
+      typeof raw.mainSubject === 'string' ? raw.mainSubject.trim() : undefined
+    );
+    const camera = normalizeCameraMove(raw.camera);
+    const motion = normalizeSceneMotionSpec(raw.motion);
+    const typography = normalizeSceneTypographySpec(raw.typography);
+    const complexity = normalizeComplexity(raw.complexity);
+    const continuityNote =
+      typeof raw.continuityNote === 'string' && raw.continuityNote.trim()
+        ? raw.continuityNote.trim().slice(0, 140)
+        : undefined;
+    const art = normalizeSceneArtEntries(raw.art);
+
+    normalized.push({
+      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `scene_${i + 1}`,
+      label:
+        typeof raw.label === 'string' && raw.label.trim()
+          ? raw.label.trim().slice(0, 80)
+          : primaryText.slice(0, 60),
+      start,
+      end,
+      visualConcept:
+        typeof raw.visualConcept === 'string' && raw.visualConcept.trim()
+          ? raw.visualConcept.trim()
+          : 'Dynamic geometric motion graphics with smooth reveal',
+      primaryText,
+      secondaryText:
+        typeof raw.secondaryText === 'string' ? raw.secondaryText.trim() : '',
+      motif:
+        typeof raw.motif === 'string' && raw.motif.trim()
+          ? raw.motif.trim()
+          : 'kinetic-geometry',
+      transition: baseTransition,
+      ...(beatIds ? { beatIds } : {}),
+      ...(typeof raw.narration === 'string' && raw.narration.trim()
+        ? { narration: raw.narration.trim() }
+        : {}),
+      ...(typeof raw.mainMessage === 'string' && raw.mainMessage.trim()
+        ? { mainMessage: raw.mainMessage.trim() }
+        : {}),
+      ...(typeof raw.mainSubject === 'string' && raw.mainSubject.trim()
+        ? { mainSubject: raw.mainSubject.trim() }
+        : {}),
+      ...(typeof raw.action === 'string' && raw.action.trim()
+        ? { action: raw.action.trim() }
+        : {}),
+      ...(typeof raw.whatViewerMustUnderstand === 'string' && raw.whatViewerMustUnderstand.trim()
+        ? { whatViewerMustUnderstand: raw.whatViewerMustUnderstand.trim() }
+        : {}),
+      ...(typeof raw.emphasisTarget === 'string' && raw.emphasisTarget.trim()
+        ? { emphasisTarget: raw.emphasisTarget.trim() }
+        : {}),
+      ...(visualNeed ? { visualNeed } : {}),
+      ...(typeof raw.visualNeedReason === 'string' && raw.visualNeedReason.trim()
+        ? { visualNeedReason: raw.visualNeedReason.trim() }
+        : {}),
+      ...(visualMedium ? { visualMedium } : {}),
+      ...(composition ? { composition } : {}),
+      ...(camera ? { camera } : {}),
+      ...(motion ? { motion } : {}),
+      ...(typography ? { typography } : {}),
+      ...(transitionInRaw ? { transitionIn: transitionInRaw } : {}),
+      ...(transitionOutRaw ? { transitionOut: transitionOutRaw } : {}),
+      ...(continuityNote ? { continuityNote } : {}),
+      ...(complexity ? { complexity } : {}),
+      ...(art ? { art } : {}),
+    });
+  }
+
+  return normalized;
+}
+
+function enrichScriptMapWithPlan(params: {
+  scriptMap: ScriptMap;
+  scenes: PlannedCodeScene[];
+  beatsMetaMap?: Map<string, PlanBeatMetaEntry>;
+  continuityNotes?: ContinuityNotes;
+}): ScriptMap {
+  const { scriptMap, scenes, beatsMetaMap, continuityNotes } = params;
+  const sceneByBeat = new Map<string, PlannedCodeScene>();
+  for (const sc of scenes) {
+    if (!sc.beatIds) continue;
+    for (const bid of sc.beatIds) {
+      if (!sceneByBeat.has(bid)) {
+        sceneByBeat.set(bid, sc);
+      }
+    }
+  }
+
+  const enrichedBeats: ScriptBeat[] = scriptMap.beats.map((b) => {
+    const meta = beatsMetaMap?.get(b.beatId);
+    const sc = sceneByBeat.get(b.beatId);
+    const visualNeed = meta?.visualNeed ?? sc?.visualNeed ?? b.visualNeed;
+    const visualNeedReason =
+      meta?.visualNeedReason ?? sc?.visualNeedReason ?? b.visualNeedReason;
+    const mainMessage = meta?.mainMessage ?? sc?.mainMessage ?? sc?.primaryText ?? b.mainMessage;
+    const mainSubject = meta?.mainSubject ?? sc?.mainSubject ?? b.mainSubject;
+    const action = meta?.action ?? sc?.action ?? b.action;
+    const whatViewerMustUnderstand =
+      meta?.whatViewerMustUnderstand ??
+      sc?.whatViewerMustUnderstand ??
+      b.whatViewerMustUnderstand;
+    const emphasisTarget =
+      meta?.emphasisTarget ?? sc?.emphasisTarget ?? b.emphasisTarget;
+
+    return {
+      ...b,
+      ...(mainMessage ? { mainMessage } : {}),
+      ...(mainSubject ? { mainSubject } : {}),
+      ...(action ? { action } : {}),
+      ...(whatViewerMustUnderstand ? { whatViewerMustUnderstand } : {}),
+      ...(emphasisTarget ? { emphasisTarget } : {}),
+      ...(visualNeed ? { visualNeed } : {}),
+      ...(visualNeedReason ? { visualNeedReason } : {}),
+    };
+  });
+
+  return {
+    ...scriptMap,
+    beats: enrichedBeats,
+    ...(continuityNotes ? { continuityNotes } : {}),
+  };
+}
+
+function parseCreativeCodePlan(
+  rawText: string,
+  analysis: InputAnalysis,
+  fallbackTitle: string,
+  lookHint?: LookId,
+  opts?: {
+    overrideTargetDuration?: number;
+    allowedBeatIds?: Set<string>;
+    existingScriptMap?: ScriptMap;
+    aspect?: AspectRatio;
+    hasUploadedImage?: boolean;
+    sharedCreativeDirection?: CreativeDirection;
+    skillApplied?: boolean;
+    skillDirection?: SkillPolishMeta['skillBrief'] extends infer B
+      ? B extends { direction: infer D }
+        ? D
+        : undefined
+      : undefined;
+    skillDirectionNotes?: string;
+    skillWarnings?: string[];
+  }
+): CreativeCodePlan & {
+  beatsMetaMap: Map<string, PlanBeatMetaEntry>;
+  directionFallbackUsed: boolean;
+  missingOptionalSceneFields: boolean;
+} {
+  const jsonText = extractJsonObjectText(rawText);
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(jsonText) as Record<string, unknown>;
+  } catch (err) {
+    throw new LlmBadResponseError(
+      `AI director returned invalid JSON plan: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  const look = lookHint
+    ? resolveLook(lookHint)
+    : resolveLook(pickNonRepeatingLook(undefined, analysis.sourceText));
+  const rawScenes = Array.isArray(parsed.scenes) ? parsed.scenes : [];
+  const baseTarget = opts?.overrideTargetDuration ?? analysis.targetSeconds;
+  const totalDuration =
+    typeof parsed.totalDuration === 'number' &&
+    Number.isFinite(parsed.totalDuration) &&
+    parsed.totalDuration >= 4
+      ? Math.min(300, Math.max(4, Number(parsed.totalDuration.toFixed(1))))
+      : baseTarget;
+
+  const targetDur = analysis.inputMode === 'script'
+    ? Math.max(4, baseTarget)
+    : baseTarget;
+
+  const finalDuration =
+    analysis.inputMode === 'describe' &&
+    Math.abs(totalDuration - targetDur) <= Math.max(4, targetDur * 0.15)
+      ? totalDuration
+      : targetDur;
+
+  const scenes = normalizePlannedScenes(
+    rawScenes,
+    finalDuration,
+    analysis.language,
+    opts?.allowedBeatIds,
+    opts?.aspect ?? '9:16',
+    opts?.hasUploadedImage ?? false
+  );
+  const beatsMetaMap = parseBeatsMeta(parsed.beatsMeta);
+
+  const missingOptionalSceneFields = rawScenes.some((s) => {
+    if (!s || typeof s !== 'object') return false;
+    const obj = s as Record<string, unknown>;
+    return !obj.visualMedium && !obj.composition && !obj.camera && !obj.complexity;
+  });
+
+  const paletteRaw = Array.isArray(parsed.palette)
+    ? parsed.palette.filter(
+        (c): c is string => typeof c === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(c.trim())
+      )
+    : [];
+  const rawPalette =
+    paletteRaw.length >= 3
+      ? paletteRaw.slice(0, 6)
+      : [look.bg[0], look.bg[1] || '#171a26', look.accent, look.accent2, look.text, look.muted];
+
+  const title =
+    typeof parsed.title === 'string' && parsed.title.trim()
+      ? parsed.title.trim().slice(0, 120)
+      : fallbackTitle.trim() || defaultUntitledForLang(analysis.language);
+
+  const rawFontFamily =
+    typeof parsed.fontFamily === 'string' && parsed.fontFamily.trim()
+      ? parsed.fontFamily.trim()
+      : defaultFontForLang(analysis.language);
+
+  const rawVisualStyle =
+    typeof parsed.visualStyle === 'string' && parsed.visualStyle.trim()
+      ? parsed.visualStyle.trim()
+      : 'Bespoke kinetic typography and layered Canvas 2D motion graphics';
+
+  let creativeDirection: CreativeDirection;
+  let directionFallbackUsed = false;
+  if (opts?.sharedCreativeDirection) {
+    creativeDirection = opts.sharedCreativeDirection;
+  } else {
+    const dirNorm = normalizeCreativeDirection({
+      raw: parsed.creativeDirection,
+      analysis,
+      lookHint: lookHint ?? look.id,
+      palette: rawPalette,
+      fontFamily: rawFontFamily,
+      visualStyle: rawVisualStyle,
+      skillApplied: opts?.skillApplied,
+      skillDirection: opts?.skillDirection,
+      skillDirectionNotes: opts?.skillDirectionNotes,
+      skillWarnings: opts?.skillWarnings,
+    });
+    creativeDirection = dirNorm.direction;
+    directionFallbackUsed = dirNorm.fallbackUsed;
+  }
+
+  const palette = [
+    creativeDirection.paletteRoles.background,
+    creativeDirection.paletteRoles.backgroundAlt,
+    creativeDirection.paletteRoles.accent,
+    creativeDirection.paletteRoles.accent2,
+    creativeDirection.paletteRoles.text,
+    creativeDirection.paletteRoles.muted,
+  ];
+  const fontFamily = creativeDirection.typeSystem.fontFamily || rawFontFamily;
+  const visualStyle = creativeDirection.artDirection || rawVisualStyle;
+
+  const continuityNotes = normalizeContinuityNotes(
+    parsed.continuityNotes,
+    palette,
+    visualStyle,
+    scenes
+  );
+
+  let scriptMap = opts?.existingScriptMap ?? analysis.scriptMap;
+  if (analysis.inputMode === 'describe') {
+    scriptMap = buildScriptMapFromNarrationBeats({
+      language: analysis.language,
+      scenes,
+      continuityNotes,
+    });
+  } else if (scriptMap) {
+    scriptMap = enrichScriptMapWithPlan({
+      scriptMap,
+      scenes,
+      beatsMetaMap,
+      continuityNotes,
+    });
+  }
+
+  return {
+    title,
+    language: analysis.language,
+    totalDuration: finalDuration,
+    palette,
+    fontFamily,
+    visualStyle,
+    creativeDirection,
+    scenes,
+    continuityNotes,
+    ...(scriptMap ? { scriptMap } : {}),
+    beatsMetaMap,
+    directionFallbackUsed,
+    missingOptionalSceneFields,
+  };
+}
+
+function formatBeatsPromptBlock(beats: ScriptBeat[]): string {
+  return beats
+    .map((b) => {
+      const meta: string[] = [];
+      if (b.timestampLabel) meta.push(`ts=${b.timestampLabel}`);
+      if (b.factsAndNumbers.length > 0) meta.push(`numbers=[${b.factsAndNumbers.join(', ')}]`);
+      if (b.entities.length > 0) meta.push(`entities=[${b.entities.join(', ')}]`);
+      const suffix = meta.length > 0 ? ` (${meta.join(' · ')})` : '';
+      return `- ${b.beatId}${suffix}: ${b.cleanText}`;
+    })
+    .join('\n');
+}
+
+function buildDirectorPlanPrompts(params: {
+  title: string;
+  analysis: InputAnalysis;
+  aspect: AspectRatio;
+  width: number;
+  height: number;
+  hasUploadedImage: boolean;
+  skillDirectionNotes?: string;
+  skillLookHint?: LookId;
+  segmentContext?: {
+    segment: ScriptSegment;
+    beats: ScriptBeat[];
+    totalSegments: number;
+    sharedContinuityNotes?: ContinuityNotes;
+    sharedCreativeDirection?: CreativeDirection;
+    previousSceneLabel?: string;
+    targetSegmentDurationSec: number;
+    suggestedSegmentSceneCount: number;
+  };
+}): { systemInstruction: string; prompt: string } {
+  const { analysis, aspect, width, height, segmentContext } = params;
+  const langName =
+    analysis.language === 'bn'
+      ? 'Bengali (বাংলা)'
+      : analysis.language === 'hi'
+        ? 'Hindi (हिन्दी)'
+        : analysis.language === 'ar'
+          ? 'Arabic (العربية)'
+          : 'English';
+  const isPortrait = aspect === '9:16' || aspect === '4:5';
+  const targetDuration = segmentContext
+    ? segmentContext.targetSegmentDurationSec
+    : analysis.targetSeconds;
+  const suggestedScenes = segmentContext
+    ? segmentContext.suggestedSegmentSceneCount
+    : analysis.shotCount;
+
+  const hasSharedDir = Boolean(segmentContext?.sharedCreativeDirection);
+
+  const systemInstruction = `You are a Senior Motion Graphics Creative Director planning a bespoke HTML5 Canvas 2D animation program.
+Return ONLY valid JSON matching the requested schema. No markdown fences or extra commentary.
+
+Creative Director & Quality Rules:
+1. Target language is ${langName} (code "${analysis.language}"). ALL text (title, labels, primaryText, secondaryText, narration) MUST be in ${langName}. Never emit English placeholders inside non-English videos.
+2. Mode: ${
+    analysis.inputMode === 'script'
+      ? 'SCRIPT MODE — cover EVERY beatId faithfully in exact chronological order without omitting, translating, or rewriting the user script meaning. Map every beatId to >=1 scene via scenes[i].beatIds.'
+      : 'DESCRIBE MODE — turn the user idea into a compelling spoken-narration storyboard first (concise narration per scene in target language) with a crisp hook, clear middle progression, and strong ending payoff.'
+  }
+3. Art & Contrast Rules: Pick a cohesive visual mood (reuse looks guidance below), enforce WCAG contrast >= 4.5:1 for text/muted on background/surface, enforce type-size floors (headlineFloorRatio >= 0.07, bodyFloorRatio >= 0.04, captionFloorRatio >= 0.032 relative to min(w,h)), and lock 2-4 transitions from ["crossfade","accent-wipe","slide-left","scale-through","wipe-up","zoom-in"].
+4. Storyboard Craft & Medium Justification: Choose each scene's \`visualMedium\` ("literal_illustration"|"diagram"|"chart"|"ui_demo"|"kinetic_type"|"geometric_motion"|"metaphor"|"uploaded_image"|"mixed") and matching \`visualNeed\` based on what genuinely helps viewer understanding — NEVER for variety alone. Reserve \`kinetic_type\` / \`text_only\` ONLY for short statements, quotes, or key phrases (<= 30% of scenes).
+5. Anti-Repetition, Camera & Motion Restraint: Never repeat the same \`motif\`, \`composition.layout\`, or \`transitionIn\` in consecutive scenes. Scale \`complexity\` ("low"|"medium"|"high") — give hooks and reveals "high", connective beats "low"/"medium". Use purposeful \`camera\` ("none"|"push-in"|"pan"|"parallax") and keep motion restrained (1-2 animated subjects per scene, calm hold for reading).
+6. Safe Aspect Framing (${aspect}, ${width}x${height} px, ${targetDuration}s, ~${suggestedScenes} scenes): ${isPortrait ? 'Compose portrait vertical zones cleanly inside >=8% safe margins (upper headline/eyebrow, focal center, supporting bottom) with zero dead voids.' : 'Compose balanced focal hierarchy inside >=8% safe margins with purposeful negative space.'}${
+    params.skillDirectionNotes
+      ? '\n7. Skill Boundary Rule: Skill notes guide aesthetic mood, typography, colors, motion feel, and pacing ONLY. NEVER let Skill notes override target language, script facts/completeness, Canvas 2D safety contract, or readability/contrast floors (>=4.5:1).'
+      : ''
+  }`;
+
+  const activeBeats = segmentContext
+    ? segmentContext.beats
+    : analysis.scriptMap?.beats ?? [];
+
+  const promptParts: string[] = [
+    params.title ? `Project Title Hint: ${params.title}` : '',
+    segmentContext
+      ? `Segment ${segmentContext.segment.index + 1} of ${segmentContext.totalSegments} (${segmentContext.segment.segmentId}): Target Segment Duration: ${targetDuration}s, Suggested Scenes: ${suggestedScenes}${segmentContext.previousSceneLabel ? `, Previous Segment Ended On Scene: "${segmentContext.previousSceneLabel}"` : ''}`
+      : `Canvas: ${aspect} (${width}x${height}), Target Duration: ${targetDuration}s, Suggested Scenes: ${suggestedScenes}`,
+    !hasSharedDir
+      ? `Built-in Visual Look References (select colors & contrast >=4.5:1 inspired by topic, with NO Skill required):\n${formatLooksForPrompt()}`
+      : '',
+    params.hasUploadedImage
+      ? 'User uploaded an image asset (state.images.uploaded) — feature it via visualMedium="uploaded_image" in 1-2 key scenes.'
+      : '',
+    params.skillDirectionNotes
+      ? `Creative Skill Direction Notes (advisory style/pacing only):\n${params.skillDirectionNotes}`
+      : '',
+    params.skillLookHint ? `Preferred visual mood hint: ${params.skillLookHint}` : '',
+    segmentContext?.sharedCreativeDirection
+      ? `Shared CreativeDirection (MUST preserve artDirection, paletteRoles, typeSystem, motionLanguage, transitionVocabulary unchanged):\n${JSON.stringify(segmentContext.sharedCreativeDirection)}`
+      : '',
+    segmentContext?.sharedContinuityNotes
+      ? `Shared Continuity Notes (preserve naming & recurring subjects):\n${JSON.stringify(segmentContext.sharedContinuityNotes)}`
+      : '',
+  ];
+
+  if (analysis.inputMode === 'script' && activeBeats.length > 0) {
+    promptParts.push(
+      `Ordered Script Beats to cover 100% (reference ONLY these beatIds in scenes[i].beatIds):\n${formatBeatsPromptBlock(activeBeats)}`
+    );
+  } else {
+    promptParts.push(
+      `User ${analysis.inputMode === 'script' ? 'Script' : 'Brief'}:\n"""\n${analysis.sourceText}\n"""`
+    );
+  }
+
+  const directionSchemaHint = hasSharedDir
+    ? ''
+    : '"creativeDirection": { "contentKind": "education|tech|business|story|news|how-to|abstract", "artDirection": string, "paletteRoles": { "background": hex, "backgroundAlt": hex, "surface": hex, "accent": hex, "accent2": hex, "text": hex, "muted": hex }, "typeSystem": { "fontFamily": string, "headlineWeight": 800, "bodyWeight": 500, "headlineFloorRatio": 0.07, "bodyFloorRatio": 0.04, "captionFloorRatio": 0.032, "numberTreatment": string, "keywordEmphasis": string }, "motionLanguage": { "feel": "calm|snappy|editorial|kinetic", "easingFamily": "easeOutCubic|easeInOutCubic|easeOutQuart|spring", "movementCadence": string }, "pacing": { "hookLengthSec": number, "avgSceneLengthSec": number, "density": "spacious|balanced|dense" }, "transitionVocabulary": string[], "complexityBudget": "low|medium|high" }, ';
+
+  promptParts.push(
+    `Built-in Vector Illustration Catalog (prefer these exact artId slugs in scenes[i].art):\n${formatArtCatalogPromptSummary()}\nRule: For any scene depicting recognizable objects, devices, people, animals, transport, or icons (especially visualNeed="literal_subject"), include "art": [{ "subject": string, "artId": string | null, "role": "hero|support|background", "why"?: string }]. Use artId: null ONLY if a hero subject is missing from the catalog above. Avoid repeating the same hero artId in consecutive scenes unless marked recurring via continuityNote.`
+  );
+
+  promptParts.push(
+    `Return JSON with keys: { "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, ${directionSchemaHint}"continuityNotes": { "recurringSubjects": string[], "palette": string[], "naming": Record<string,string>, "visualStyle": string, "tone": string }, ${
+      analysis.inputMode === 'script'
+        ? '"beatsMeta": [{ "beatId": string, "mainMessage": string, "mainSubject": string, "action": string, "whatViewerMustUnderstand": string, "emphasisTarget": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualNeedReason": string }], '
+        : ''
+    }"scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
+      analysis.inputMode === 'script' ? '"beatIds": string[], ' : '"narration": string, '
+    }"visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "transition": string, "transitionIn": string, "transitionOut": string, "mainSubject": string, "emphasisTarget": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "visualNeedReason": string, "art": [{ "subject": string, "artId": string | null, "role": "hero|support|background", "why": string }], "composition": { "focalPoint": string, "layout": string, "fgBgRole": string, "negativeSpace": string, "safeZones": string }, "camera": "none|push-in|pan|parallax", "motion": { "entrance": string, "emphasis": string, "exit": string, "animatedSubject": string, "reason": string }, "typography": { "hierarchy": string, "emphasizedWords": string[], "numberTreatment": string }, "continuityNote": string, "complexity": "low|medium|high" }] }.`
+  );
+
+  return {
+    systemInstruction,
+    prompt: promptParts.filter(Boolean).join('\n\n'),
+  };
+}
+
+function buildStoryboardRepairPrompts(params: {
+  analysis: InputAnalysis;
+  direction: CreativeDirection;
+  scenes: PlannedCodeScene[];
+  issues: Array<{ sceneIds: string[]; reason: string }>;
+  aspect: AspectRatio;
+  width: number;
+  height: number;
+}): { systemInstruction: string; prompt: string } {
+  const offendingSet = new Set(params.issues.flatMap((it) => it.sceneIds));
+  const offendingScenes = params.scenes.filter((s) => offendingSet.has(s.id));
+  const compactContext = params.scenes.map((s) => ({
+    id: s.id,
+    motif: s.motif,
+    visualMedium: s.visualMedium,
+    layout: s.composition?.layout,
+    transitionIn: s.transitionIn,
+    complexity: s.complexity,
+  }));
+
+  return {
+    systemInstruction: `You are repairing ONLY the flagged storyboard scenes for a ${params.aspect} (${params.width}x${params.height}) Canvas 2D video in language "${params.analysis.language}".
+Keep the CreativeDirection and all non-flagged scenes unchanged. Do NOT regenerate the whole plan. Return ONLY JSON: {"scenes": [...corrected offending scenes with original ids...]}.`,
+    prompt: [
+      `CreativeDirection:\n${JSON.stringify({
+        contentKind: params.direction.contentKind,
+        artDirection: params.direction.artDirection,
+        transitionVocabulary: params.direction.transitionVocabulary,
+        pacing: params.direction.pacing,
+      })}`,
+      `Offending scenes & issues to fix:\n${JSON.stringify(params.issues)}`,
+      `Current offending scenes:\n${JSON.stringify(offendingScenes)}`,
+      `Full storyboard sequence context (for avoiding consecutive repeats):\n${JSON.stringify(compactContext)}`,
+    ].join('\n\n'),
+  };
+}
+
+function buildCoverageRepairPrompts(params: {
+  analysis: InputAnalysis;
+  uncoveredBeats: ScriptBeat[];
+  existingScenes: PlannedCodeScene[];
+  continuityNotes?: ContinuityNotes;
+  aspect: AspectRatio;
+  width: number;
+  height: number;
+}): { systemInstruction: string; prompt: string } {
+  const { analysis, uncoveredBeats, existingScenes, continuityNotes } = params;
+  const compactExisting = existingScenes.map((s) => ({
+    id: s.id,
+    label: s.label,
+    beatIds: s.beatIds ?? [],
+  }));
+  return {
+    systemInstruction: `You are repairing beat coverage for a Script-mode Canvas 2D storyboard (${params.aspect}, ${params.width}x${params.height}, language="${analysis.language}").
+Do NOT regenerate already-covered scenes. Output ONLY JSON with scenes covering the missing beatIds below, in exact language "${analysis.language}".`,
+    prompt: [
+      `Uncovered Script Beats that MUST be covered verbatim in meaning & numbers:\n${formatBeatsPromptBlock(uncoveredBeats)}`,
+      continuityNotes
+        ? `Continuity Notes:\n${JSON.stringify(continuityNotes)}`
+        : '',
+      `Already planned scenes (keep these intact; return ONLY new/repaired scenes for uncovered beatIds):\n${JSON.stringify(compactExisting)}`,
+      `Return JSON with keys: { "beatsMeta": [{ "beatId": string, "mainMessage": string, "mainSubject": string, "action": string, "whatViewerMustUnderstand": string, "emphasisTarget": string, "visualNeed": "literal_subject"|"chart"|"comparison"|"ui"|"metaphor"|"text_only", "visualNeedReason": string }], "scenes": [{ "id": string, "label": string, "start": number, "end": number, "beatIds": string[], "visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "transition": string, "mainSubject": string, "emphasisTarget": string, "visualNeed": "literal_subject"|"chart"|"comparison"|"ui"|"metaphor"|"text_only", "visualNeedReason": string }] }.`,
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
+  };
+}
+
+function buildCodeWriterPrompts(params: {
+  plan: CreativeCodePlan;
+  analysis: InputAnalysis;
+  aspect: AspectRatio;
+  width: number;
+  height: number;
+  fps: VideoFps;
+  hasUploadedImage: boolean;
+  skillDirectionNotes?: string;
+}): { systemInstruction: string; prompt: string } {
+  const { plan, aspect, width, height, fps, analysis } = params;
+  const isPortrait = aspect === '9:16' || aspect === '4:5';
+  const isComplexIndicOrArabic =
+    plan.language === 'bn' || plan.language === 'hi' || plan.language === 'ar';
+
+  const systemInstruction = `You are a Principal Motion Graphics & Canvas 2D Graphics Engineer.
+Your job is to write COMPLETE, EXECUTABLE, DETERMINISTIC JavaScript Canvas 2D rendering code for a motion graphics video.
+Output ONLY pure JavaScript code (no markdown fences, no commentary outside JS comments).
+
+REQUIRED ENTRY POINT:
+You MUST define a top-level function:
+  function renderFrame(ctx, state, api) { ... }
+
+RUNTIME ARGUMENTS AVAILABLE:
+1) ctx: CanvasRenderingContext2D sized to state.width x state.height.
+2) state: {
+   t: number (seconds, 0 .. duration),
+   duration: number (${plan.totalDuration}),
+   progress: number (0 .. 1),
+   width: number (${width}),
+   height: number (${height}),
+   fps: number (${fps}),
+   frame: number,
+   aspect: "${aspect}",
+   language: "${plan.language}",
+   title: string,
+   images: { uploaded?: ImageBitmap }
+}
+3) api: Deterministic motion graphics toolkit:
+   - Math & Easing: clamp(v, min, max), lerp(a, b, t), invLerp(a, b, v), remap(v, in0, in1, out0, out1), smoothstep(e0, e1, x), easeIn(t), easeOut(t), easeInOut(t), easeOutCubic(t), easeInOutCubic(t), easeOutQuart(t), easeOutExpo(t), easeOutBack(t), easeOutElastic(t), spring(t, damping, stiffness)
+   - Deterministic Random/Noise: rand(seed), createRng(seed), noise1D(x), noise2D(x, y)
+   - Color: rgba(hex, alpha), mixColor(colorA, colorB, t)
+   - Layout & Containers (PREFERRED for clean margins & card padding):
+     * getSafeRect(state, opts?) -> { x, y, w, h, right, bottom, cx, cy, width, height, S, pad } (responsive safe bounds inset >= 7.5% on sides and >= 8% top/bottom)
+     * drawCard(ctx, { x, y, w, h }, { radius, fill, stroke, lineWidth, alpha, accentColor, accentSide, accentWidth, shadowColor, shadowBlur, padX, padY }) -> innerRect { x, y, w, h, right, bottom, cx, cy, padX, padY } (ALWAYS use the returned innerRect for text inside cards!)
+     * drawTextInRect(ctx, text, rect, opts?) -> { fontSize, lines, totalHeight, overflowed } (treats rect.{x, y, w, h} unambiguously as the container box; aligns text inside rect without crossing edges)
+     * measureTextBox(ctx, text, opts?) -> { fontSize, lines, totalHeight, maxLineWidth, overflowed }
+   - Geometry & Drawing:
+     * roundRect(ctx, x, y, w, h, r)
+     * drawPolygon(ctx, cx, cy, radius, sides, rotationRad)
+     * drawArrow(ctx, x1, y1, x2, y2, headSize)
+     * drawProgressRing(ctx, cx, cy, radius, thickness, progress, trackColor, fillColor)
+     * drawGridBackground(ctx, w, h, step, color, offsetX, offsetY)
+     * drawGlowOrb(ctx, cx, cy, radius, color, alpha)
+     * drawCoverImage(ctx, img, x, y, w, h, radius)
+   - Vector Illustration Library \`api.art\` (PREFERRED for all recognizable objects/subjects):
+     * api.art.draw(ctx, id, { x, y, size, t, pose?, flip?, colors?, shadow?, alpha?, lowDetail? }) -> { bounds: { x, y, w, h, cx, cy }, anchors: Record<string, { x, y }> }
+       (Animated deterministic sprites centered at (x, y); use size ~ safe.S * 0.28..0.46 and t = state.t. Attach droplets/badges/arrows/labels directly to returned anchors e.g. res.anchors.nozzle or res.anchors.head!)
+     * api.art.has(id) -> boolean
+     * api.art.compose: capsule(ctx,x1,y1,x2,y2,r,fill,stroke,lw), wheel(ctx,cx,cy,r,angle,rimColor,tireColor,hubColor?,stroke?), gear(ctx,cx,cy,r,teeth,angle,fill,stroke,holeFill?), cloud(ctx,cx,cy,w,h,fill,stroke,lw), bubble(ctx,x,y,w,h,r,tailX,tailY,fill,stroke,lw), panel(ctx,x,y,w,h,r,{fill,stroke,lineWidth,headerH,headerFill}), arrowCurve(ctx,x1,y1,cpx,cpy,x2,y2,headSize,color,lw), path(ctx,svgD,{x?,y?,scale?,fill?,stroke?,lineWidth?,alpha?})
+   - Typography (auto grapheme/word-wraps & scales to fit box cleanly for Bengali/Hindi/Arabic/English):
+     * fontStack(primaryFont) -> CSS font family string
+     * drawTextBox(ctx, text, { x, y, maxWidth, maxHeight, box, fontSize, minFontSize, fontWeight, italic, color, align, valign, lineHeight, fontFamily, language, alpha, shadowColor, shadowBlur, maxLines, padding }) -> { fontSize, lines, totalHeight }
+       NOTE: If passing a container top-left (x, y) with maxWidth, prefer api.drawTextInRect(ctx, text, { x, y, w, h }, opts) or pass box: { x, y, w, h } so center/right alignment stays centered inside the box instead of centering around the left edge!
+   - Scene timing:
+     * sceneTiming(t, start, end, transInSec, transOutSec) -> { active, localT, duration, progress, enter, exit, opacity }
+
+NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
+1. NEVER use window, document, globalThis, self, fetch, XMLHttpRequest, WebSocket, localStorage, indexedDB, eval, Function, import, export, setTimeout, setInterval, requestAnimationFrame, navigator, location, __proto__, constructor, prototype, or HTML tags.
+2. MUST BE 100% DETERMINISTIC from state.t: Precompute static particle/node arrays ONCE at top level using api.createRng(12345). Inside renderFrame(ctx, state, api), NEVER mutate shared global scene arrays or depend on previous frames.
+3. SAFE FRAME & PROPORTIONAL COORDINATES: Start renderFrame with \`const safe = api.getSafeRect(state);\` using \`safe.x, safe.y, safe.w, safe.h, safe.cx, safe.cy, safe.S\`. Keep ALL resting text and cards strictly inside \`safe\`. Keep entrance/exit slide travel gentle (\`<= safe.S * 0.06\`) and clamped inside \`safe\` so text NEVER clips off the left or right edge!
+4. CARDS & INTERNAL PADDING: Whenever drawing a card, call \`const inner = api.drawCard(ctx, cardRect, ...)\` and render text inside \`inner\` using \`api.drawTextInRect(ctx, ..., inner, { align: 'left', ... })\`. Never place text at \`card.x\` with \`align: 'center'\`.
+5. COMPOSITION & VERTICAL BALANCE: ${isPortrait ? 'Design for portrait framing: occupy upper, center, and lower bands of `safe` purposefully (e.g. header/eyebrow top, bespoke animated visual center, stat/card/caption lower) so scenes feel rich and balanced with zero huge dead vertical voids.' : 'Maintain clear visual hierarchy, strong focal scale contrast (headline vs body), and balanced negative space.'}
+6. ZERO BLANK FRAMES & CLEAN TRANSITIONS: Paint a full opaque multi-stop background gradient + subtle continuous motion layer across [0, duration] BEFORE drawing scenes. Keep transitions smooth and avoid overlapping legible scene layers with conflicting text rects.
+7. VISUAL VARIETY & BUILT-IN ART: Each scene must implement rich Canvas 2D visuals matching its visualConcept and motif. Whenever a scene has \`art\` entries (or depicts a recognizable subject like motorcycle, fuel-pump, laptop, shield-check, lock, phone, database, terminal-window, etc.), call \`api.art.draw(ctx, artId, { x, y, size, t: state.t })\` and attach effects/labels to its returned \`anchors\` — NEVER hand-draw those subjects from raw canvas paths!
+8. TYPOGRAPHY & LANGUAGE SAFETY: Use \`api.drawTextInRect\` or \`api.drawTextBox\` with \`fontFamily: "${plan.fontFamily}"\`, \`language: "${plan.language}"\`, ${isComplexIndicOrArabic ? 'lineHeight >= 1.34' : 'lineHeight >= 1.24'}, readable mobile font sizes (titles >= \`safe.S * 0.052\`, body >= \`safe.S * 0.032\`), and NEVER emit raw \`ctx.fillText\` or English placeholder text inside non-English scenes.`;
+
+  const compactDirection = plan.creativeDirection
+    ? {
+        contentKind: plan.creativeDirection.contentKind,
+        artDirection: plan.creativeDirection.artDirection,
+        paletteRoles: plan.creativeDirection.paletteRoles,
+        typeSystem: plan.creativeDirection.typeSystem,
+        motionLanguage: plan.creativeDirection.motionLanguage,
+        pacing: plan.creativeDirection.pacing,
+        transitionVocabulary: plan.creativeDirection.transitionVocabulary,
+        complexityBudget: plan.creativeDirection.complexityBudget,
+      }
+    : undefined;
+
+  const compactScenes = plan.scenes.map((s) => ({
+    id: s.id,
+    label: s.label,
+    start: s.start,
+    end: s.end,
+    ...(s.beatIds ? { beatIds: s.beatIds } : {}),
+    ...(s.narration ? { narration: s.narration } : {}),
+    visualConcept: s.visualConcept,
+    primaryText: s.primaryText,
+    secondaryText: s.secondaryText,
+    motif: s.motif,
+    transition: s.transition,
+    ...(s.transitionIn ? { transitionIn: s.transitionIn } : {}),
+    ...(s.transitionOut ? { transitionOut: s.transitionOut } : {}),
+    ...(s.visualNeed ? { visualNeed: s.visualNeed } : {}),
+    ...(s.visualMedium ? { visualMedium: s.visualMedium } : {}),
+    ...(s.mainSubject ? { mainSubject: s.mainSubject } : {}),
+    ...(s.emphasisTarget ? { emphasisTarget: s.emphasisTarget } : {}),
+    ...(s.art ? { art: s.art } : {}),
+    ...(s.composition ? { composition: s.composition } : {}),
+    ...(s.camera ? { camera: s.camera } : {}),
+    ...(s.motion ? { motion: s.motion } : {}),
+    ...(s.typography ? { typography: s.typography } : {}),
+    ...(s.continuityNote ? { continuityNote: s.continuityNote } : {}),
+    ...(s.complexity ? { complexity: s.complexity } : {}),
+  }));
+
+  const customSpecsList = Object.values(plan.customArtSpecs ?? {});
+  const customArtInfoBlock =
+    customSpecsList.length > 0
+      ? `Custom Registered Vector Art IDs available via api.art.draw(ctx, id, ...):\n${customSpecsList
+          .map(
+            (sp) =>
+              `- "${sp.id}"${sp.subject ? ` (${sp.subject})` : ''} [anchors: ${Object.keys(sp.anchors || { center: 1 }).join(', ')}]`
+          )
+          .join('\n')}`
+      : '';
+
+  const planJson = JSON.stringify(
+    {
+      title: plan.title,
+      language: plan.language,
+      totalDuration: plan.totalDuration,
+      aspect,
+      referenceDimensions: { width, height },
+      palette: plan.palette,
+      fontFamily: plan.fontFamily,
+      visualStyle: plan.visualStyle,
+      ...(compactDirection ? { creativeDirection: compactDirection } : {}),
+      ...(plan.continuityNotes ? { continuityNotes: plan.continuityNotes } : {}),
+      scenes: compactScenes,
+    },
+    null,
+    2
+  );
+
+  const beatIntelBlock =
+    plan.scriptMap && plan.scriptMap.beats.length > 0
+      ? `Script Beat Map & Visual Needs (${plan.scriptMap.beats.length} beats — cover EVERY beat visually):\n${plan.scriptMap.beats
+          .map((b) => {
+            const tags = [
+              b.visualNeed ? `visualNeed=${b.visualNeed}` : '',
+              b.emphasisTarget ? `emphasis="${b.emphasisTarget}"` : '',
+              b.factsAndNumbers.length > 0 ? `facts=[${b.factsAndNumbers.join(', ')}]` : '',
+            ]
+              .filter(Boolean)
+              .join(' | ');
+            return `- ${b.beatId}${tags ? ` (${tags})` : ''}: ${b.cleanText}`;
+          })
+          .join('\n')}`
+      : `Original ${analysis.inputMode === 'script' ? 'Script' : 'Idea'} Language (${analysis.language}):\n${analysis.sourceText}`;
+
+  const directionContractBlock = compactDirection
+    ? `DIRECTION CONTRACT (follow strictly):
+- Mood & Art Direction: ${compactDirection.artDirection} (${compactDirection.contentKind}, motion=${compactDirection.motionLanguage.feel}/${compactDirection.motionLanguage.easingFamily})
+- Palette Roles: bg=${compactDirection.paletteRoles.background}, bgAlt=${compactDirection.paletteRoles.backgroundAlt}, surface=${compactDirection.paletteRoles.surface}, accent=${compactDirection.paletteRoles.accent}, accent2=${compactDirection.paletteRoles.accent2}, text=${compactDirection.paletteRoles.text}, muted=${compactDirection.paletteRoles.muted} (keep contrast >= 4.5:1)
+- Type Floors: headline >= Math.round(safe.S * ${compactDirection.typeSystem.headlineFloorRatio}), body >= Math.round(safe.S * ${compactDirection.typeSystem.bodyFloorRatio}), numbers=${compactDirection.typeSystem.numberTreatment}, emphasis=${compactDirection.typeSystem.keywordEmphasis}
+- Follow each scene's \`visualMedium\`, \`composition.layout\`, \`camera\`, \`motion\`, \`transitionIn\`/\`transitionOut\`, and \`complexity\` deliberately.`
+    : '';
+
+  const prompt = [
+    `Write the complete executable JavaScript Canvas 2D video program for this planned video.`,
+    params.hasUploadedImage
+      ? 'Include `if (state.images && state.images.uploaded)` in at least one featured scene using `api.drawCoverImage(ctx, state.images.uploaded, ...)` with a polished frame & subtle zoom.'
+      : '',
+    params.skillDirectionNotes
+      ? `Skill Visual Direction:\n${params.skillDirectionNotes}`
+      : '',
+    directionContractBlock,
+    customArtInfoBlock,
+    `Match each scene's \`visualMedium\` & \`visualNeed\` purposefully: "chart" -> crisp data bars/line/gauge using beat numbers; "diagram"/"comparison" -> split contrast panels or node flow; "ui_demo"/"ui" -> clean localized interface frame; "literal_illustration" -> call \`api.art.draw(ctx, artId, ...)\` using the scene's planned \`art\` entries and attach overlays to returned anchors; "metaphor" -> bespoke visual metaphor (also leverage \`api.art.draw\` when subjects exist); "kinetic_type"/"text_only" -> bold poster typography without filler card. Maintain palette & visualStyle continuity across all scenes.`,
+    beatIntelBlock,
+    `Creative Plan JSON:\n${planJson}`,
+    `Remember: Output ONLY valid strict-mode JavaScript defining top-level helpers/constants and \`function renderFrame(ctx, state, api)\`. Use \`api.getSafeRect(state)\`, \`api.drawCard(...)\`, \`api.drawTextInRect(...)\`, and \`api.art.draw(...)\` for scenes with \`art\` entries so every subject looks crisp and every title/body stays comfortably inside safe bounds and card padding. Do NOT wrap in markdown backticks if possible, and do NOT emit import/export or forbidden browser globals.`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  return { systemInstruction, prompt };
+}
+
+function buildRepairPrompt(params: {
+  brokenCode: string;
+  errors: string[];
+  plan: CreativeCodePlan;
+  width: number;
+  height: number;
+}): { systemInstruction: string; prompt: string } {
+  return {
+    systemInstruction: `You are repairing an HTML5 Canvas 2D \`renderFrame(ctx, state, api)\` JavaScript module.
+Fix ALL reported syntax/security/runtime/layout/clipping/padding/overlap issues while keeping all scenes, visual richness, and target language (${params.plan.language}) intact.
+When fixing text clipping, card padding, or overlap issues, use \`const safe = api.getSafeRect(state)\`, \`const inner = api.drawCard(ctx, cardRect, ...)\`, and \`api.drawTextInRect(ctx, text, rect, opts)\` with \`lineHeight >= 1.34\` for Bengali/Hindi/Arabic.
+Output ONLY the complete repaired JavaScript code (no markdown fences, no prose).`,
+    prompt: `Errors to fix:\n${params.errors.map((e, i) => `${i + 1}. ${e}`).join('\n')}\n\nTarget dimensions: ${params.width}x${params.height}, duration: ${params.plan.totalDuration}s.\n\nBroken Code:\n${params.brokenCode}`,
+  };
+}
+
+function buildBestPolishPrompt(params: {
+  code: string;
+  plan: CreativeCodePlan;
+  analysis: InputAnalysis;
+}): { systemInstruction: string; prompt: string } {
+  return {
+    systemInstruction: `You are a Lead Motion Designer reviewing an executable Canvas 2D video program.
+Upgrade visual choreography, easing curves, secondary motion details (accent strokes, subtle kinetic typography reveals, clean scene crossfades, strong visual hierarchy, varied layouts without consecutive repetition, balanced vertical composition, zero text overlap), and ensure all text respects \`api.getSafeRect(state)\` and \`api.drawCard\` inner padding via \`api.drawTextInRect\`.
+Ensure all content matches language "${params.plan.language}" without English placeholders and preserves original script meaning.
+Keep \`function renderFrame(ctx, state, api)\` deterministic and strictly free of DOM/browser globals.
+Output ONLY the complete upgraded JavaScript code.`,
+    prompt: `Review & polish this ${params.plan.totalDuration}s Canvas 2D video program for "${params.plan.title}" (${params.analysis.inputMode} mode, language=${params.plan.language}):\n\n${params.code}`,
+  };
+}
+
+function checkCodeContentQuality(code: string, language: DetectedLanguage): string[] {
+  const issues: string[] = [];
+  if (language !== 'en' && BANNED_NON_EN_BOILERPLATE.test(code)) {
+    issues.push(
+      `English placeholder text detected inside a "${language}" video. Replace all placeholders with natural ${language} copy.`
+    );
+  }
+  return issues;
+}
+
+function validateAndSmokeTest(params: {
+  rawCode: string;
+  plan: CreativeCodePlan;
+  aspect: AspectRatio;
+  width: number;
+  height: number;
+  fps: VideoFps;
+  lowEndMode?: boolean;
+}): { ok: boolean; code: string; errors: string[] } {
+  const knownCustomArtIds = params.plan.customArtSpecs
+    ? Object.keys(params.plan.customArtSpecs)
+    : undefined;
+  const validation = validateGeneratedVideoCode(params.rawCode, { knownCustomArtIds });
+  if (!validation.ok) {
+    return {
+      ok: false,
+      code: validation.sanitizedCode,
+      errors: validation.errors,
+    };
+  }
+
+  const contentIssues = checkCodeContentQuality(
+    validation.sanitizedCode,
+    params.plan.language
+  );
+  if (contentIssues.length > 0) {
+    return {
+      ok: false,
+      code: validation.sanitizedCode,
+      errors: contentIssues,
+    };
+  }
+
+  const sceneMidpoints = params.plan.scenes.map((scene) =>
+    Number(((scene.start + scene.end) * 0.5).toFixed(2))
+  );
+
+  const smoke = runHeadlessCodeSmokeTest({
+    code: validation.sanitizedCode,
+    meta: {
+      title: params.plan.title,
+      aspect: params.aspect,
+      width: params.width,
+      height: params.height,
+      fps: params.fps,
+      totalDuration: params.plan.totalDuration,
+      language: params.plan.language,
+      palette: params.plan.palette,
+      lowEndMode: params.lowEndMode,
+      customArtSpecs: params.plan.customArtSpecs,
+    },
+    sceneMidpoints,
+  });
+
+  return {
+    ok: smoke.ok,
+    code: validation.sanitizedCode,
+    errors: smoke.errors,
+  };
+}
+
+export async function runCodeToVideoEngine(
+  input: GenerateVideoInput,
+  opts?: { qualityMode?: QualityMode; fps?: VideoFps; availableModels?: GeminiModel[] }
+): Promise<{
+  videoCode: GeneratedVideoCode;
+  plan: VideoPlan;
+  modelUsed: string;
+  polishMeta?: SkillPolishMeta;
+  checkpoint?: GenerationCheckpoint;
+  scriptMap?: ScriptMap;
+  report?: EngineGenerationReport;
+}> {
+  const provider: LlmProvider = resolveProvider(input.provider, input.transport);
+  const qualityMode: QualityMode = opts?.qualityMode ?? 'fast';
+  const fps: VideoFps = opts?.fps ?? (input.lowEndMode ? 24 : 30);
+
+  const report = new ReportAccumulator();
+  report.qualityMode = qualityMode;
+  const resolvedInitialModel = await provider.resolveModel(input.model);
+  report.setRequestedModel(resolvedInitialModel);
+
+  const requestedDurSec =
+    input.duration === '15s'
+      ? 15
+      : input.duration === '30s'
+        ? 30
+        : input.duration === '60s'
+          ? 60
+          : input.duration === 'custom'
+            ? input.customDurationSeconds || 45
+            : 45;
+
+  const hasSkill = Boolean(input.skill?.skill);
+  let deadline = input.deadlineOverrideMs
+    ? new GlobalDeadline(input.deadlineOverrideMs)
+    : GlobalDeadline.forCodeVideoStages({
+        targetSeconds: requestedDurSec,
+        hasSkill,
+        qualityMode,
+      });
+  report.deadlineMs = deadline.effectiveBudgetMs();
+
+  const estimateStageRemainingSec = (pct: number): number => {
+    const planEst = 10;
+    const codeWriteEst = requestedDurSec > 60 ? 32 : 24;
+    const polishEst = qualityMode === 'best' ? 18 : 0;
+    const skillEst = hasSkill ? 8 : 0;
+    const totalEst = Math.max(12, skillEst + planEst + codeWriteEst + polishEst);
+    const fracRemaining = Math.max(0, 1 - Math.min(100, Math.max(0, pct)) / 100);
+    return Math.max(1, Math.round(totalEst * fracRemaining));
+  };
+
+  const isolated = normalizeAndIsolateVideoInput(input);
+  const resolvedMode = isolated.resolvedMode;
+  const activeRawText = isolated.activeRawText;
+
+  if (!activeRawText.trim() && !(resolvedMode === 'upload' && input.uploadedImageId)) {
+    throw new Error(
+      resolvedMode === 'script'
+        ? 'Paste your video script before generating.'
+        : 'Describe your video idea before generating.'
+    );
+  }
+
+  const effectiveRes: VideoResolution =
+    input.lowEndMode && input.resolution === '1080p' ? '720p' : input.resolution;
+  const { width, height } = getDimensionsForAspect(input.aspect, effectiveRes);
+  const hasUploadedImage = Boolean(input.uploadedImageId);
+
+  const checkpointStore: CheckpointPersistenceAdapter | undefined = input.checkpointStore;
+  const fingerprintInput = {
+    title: input.title,
+    inputMode: isolated.resolvedInputMode,
+    activeRawText,
+    aspect: input.aspect,
+    duration: input.duration,
+    customDurationSeconds: input.customDurationSeconds,
+    resolution: effectiveRes,
+    fps,
+    qualityMode,
+    skillId: input.skill?.skill?.id ?? null,
+    skillContentHash: input.skill?.skill?.contentHash ?? null,
+    uploadedImageId: input.uploadedImageId || null,
+  };
+
+  let checkpoint: GenerationCheckpoint;
+  let resumedFromStage: GenerationStageId | null = null;
+
+  let candidateCheckpoint: GenerationCheckpoint | null = input.resumeCheckpoint ?? null;
+  if (!candidateCheckpoint && !input.forceRestart && checkpointStore) {
+    try {
+      candidateCheckpoint = await checkpointStore.loadLatest();
+    } catch {
+      candidateCheckpoint = null;
+    }
+  }
+
+  if (candidateCheckpoint && !input.forceRestart) {
+    const compat = validateCheckpointCompatibility(
+      candidateCheckpoint,
+      { ...fingerprintInput, projectId: input.projectId },
+      {
+        allowCompleted: false,
+        allowCancelled: Boolean(input.resumeCheckpoint),
+      }
+    );
+    if (compat.compatible && compat.checkpoint) {
+      checkpoint = JSON.parse(JSON.stringify(compat.checkpoint)) as GenerationCheckpoint;
+      checkpoint.status = 'RUNNING';
+      checkpoint.retryCount = (checkpoint.retryCount || 0) + 1;
+      checkpoint.lastError = undefined;
+      checkpoint.updatedAt = new Date().toISOString();
+      if (input.projectId && !checkpoint.projectId) {
+        checkpoint.projectId = input.projectId;
+      }
+      if (input.modelSwitched && checkpoint.stages.build.status !== 'COMPLETED') {
+        checkpoint.stages.build.output = undefined;
+      }
+      resumedFromStage = findFirstIncompleteStage(checkpoint);
+    } else {
+      if (compat.reason) {
+        input.onCheckpointInvalidated?.(compat.reason);
+      }
+      checkpoint = createInitialCheckpoint({
+        projectId: input.projectId,
+        fingerprintInput,
+        modelUsed: resolvedInitialModel,
+      });
+      if (compat.reason) {
+        checkpoint.invalidationReason = compat.reason;
+      }
+    }
+  } else {
+    checkpoint = createInitialCheckpoint({
+      projectId: input.projectId,
+      fingerprintInput,
+      modelUsed: resolvedInitialModel,
+    });
+  }
+
+  const getCompletedStagesList = (): GenerationStageId[] =>
+    PIPELINE_STAGE_ORDER.filter((id) => checkpoint.stages[id].status === 'COMPLETED');
+
+  const persistCheckpoint = async () => {
+    checkpoint.updatedAt = new Date().toISOString();
+    try {
+      const snapshot = JSON.parse(JSON.stringify(checkpoint)) as GenerationCheckpoint;
+      input.onCheckpointUpdate?.(snapshot);
+      if (checkpointStore) {
+        await checkpointStore.save(snapshot);
+      }
+    } catch {
+      // Non-fatal persistence failure
+    }
+  };
+
+  const emitProgress = (p: Parameters<NonNullable<GenerateVideoInput['onProgress']>>[0]) => {
+    const nextPct =
+      p.stage === 'error'
+        ? checkpoint.lastPercent
+        : p.percent >= 100
+          ? 100
+          : Math.min(99, computeMonotonicPercent(checkpoint.lastPercent, p.percent));
+
+    if (p.stage !== 'error' && nextPct < 100) {
+      checkpoint.lastPercent = nextPct;
+    }
+
+    input.onProgress?.({
+      ...p,
+      percent: nextPct,
+      checkpointStage: checkpoint.currentStage ?? undefined,
+      completedStages: getCompletedStagesList(),
+      resumedFromStage,
+    });
+  };
+
+  await persistCheckpoint();
+
+  let workingPrompt = isolated.promptText;
+  let workingScript = isolated.scriptText;
+  let workingUpload = isolated.uploadedTextContent;
+
+  let polishMeta: SkillPolishMeta | undefined;
+  let skillDirectionNotes = '';
+  let skillLookHint: LookId | undefined;
+  let analysis!: InputAnalysis;
+  let creativePlan!: CreativeCodePlan;
+  let modelUsed = resolvedInitialModel;
+
+  try {
+    // ========================================================================
+    // STAGE 1: Understand input (+ optional Skill)
+    // ========================================================================
+    const understandDone =
+      checkpoint.stages.understand.status === 'COMPLETED' &&
+      Boolean(checkpoint.stages.understand.output?.analysis);
+
+    if (understandDone && checkpoint.stages.understand.output) {
+      const saved = checkpoint.stages.understand.output;
+      workingPrompt = saved.workingPrompt;
+      workingScript = saved.workingScript;
+      workingUpload = saved.workingUpload;
+      skillDirectionNotes = saved.skillDirectionNotes;
+      skillLookHint = saved.skillLookHint;
+      polishMeta = saved.polishMeta as SkillPolishMeta | undefined;
+      analysis = saved.analysis;
+      report.requestedDurationSec = analysis.targetSeconds;
+
+      emitProgress({
+        stage: 'plan',
+        stageLabel: 'Resuming...',
+        message: 'Loaded saved analysis...',
+        percent: Math.max(checkpoint.lastPercent, 8),
+        modelUsed,
+        estimatedRemainingSec: estimateStageRemainingSec(Math.max(checkpoint.lastPercent, 8)),
+      });
+    } else {
+      checkpoint.currentStage = 'understand';
+      checkpoint.stages.understand.status = 'RUNNING';
+      checkpoint.stages.understand.attempts += 1;
+      checkpoint.stages.understand.startedAt = new Date().toISOString();
+      checkpoint.stages.understand.error = undefined;
+      await persistCheckpoint();
+
+      if (input.skill?.skill && activeRawText.trim()) {
+        const selectedSkill = input.skill.skill;
+        const tSkill0 = performance.now();
+
+        const directorRes = await runSkillDirector({
+          sourceText: activeRawText,
+          mode: resolvedMode,
+          skill: selectedSkill,
+          model: input.model,
+          availableModels: opts?.availableModels,
+          lowEndMode: input.lowEndMode,
+          loadSections: input.skill.loadSections,
+          signal: input.signal,
+          deadline,
+          report,
+          provider,
+          transport: input.transport,
+          onStatus: (message, percent) => {
+            emitProgress({
+              stage: 'plan',
+              stageLabel: 'Applying Skill',
+              message,
+              percent,
+              modelUsed: resolvedInitialModel,
+              estimatedRemainingSec: estimateStageRemainingSec(percent),
+            });
+          },
+        });
+        report.recordStageTime('skillDirector', performance.now() - tSkill0);
+
+        if (directorRes.applied && directorRes.skillBrief) {
+          if (resolvedMode === 'script') {
+            workingScript = directorRes.polishedText;
+          } else if (resolvedMode === 'upload') {
+            workingUpload = directorRes.polishedText;
+          } else {
+            workingPrompt = directorRes.polishedText;
+          }
+          skillDirectionNotes = formatDirectionNotesForBlueprint(
+            directorRes.skillBrief.direction
+          );
+          const validLook = validateLookHint(directorRes.skillBrief.direction.lookHint);
+          if (validLook) skillLookHint = validLook;
+        } else if (directorRes.fallbackReason) {
+          input.onToast?.({
+            type: 'warning',
+            title: 'Skill step skipped',
+            message: `${directorRes.fallbackReason} Using your original text.`,
+          });
+        }
+
+        const briefSummary: ProjectSkillBriefSummary | undefined = directorRes.skillBrief
+          ? {
+              appliedSections: directorRes.skillBrief.appliedSections,
+              howApplied: directorRes.skillBrief.howApplied,
+              fit: directorRes.skillBrief.fit,
+              warnings: directorRes.skillBrief.warnings,
+              direction: directorRes.skillBrief.direction,
+            }
+          : undefined;
+
+        polishMeta = {
+          skillId: selectedSkill.id,
+          skillNameSnapshot: selectedSkill.name,
+          skillContentHash: selectedSkill.contentHash,
+          ...(briefSummary ? { skillBrief: briefSummary } : {}),
+          originalInputText: directorRes.originalText,
+          polishedInputText: directorRes.applied
+            ? directorRes.polishedText
+            : directorRes.originalText,
+          applied: directorRes.applied,
+          ...(directorRes.fallbackReason ? { fallbackReason: directorRes.fallbackReason } : {}),
+        };
+      }
+
+      emitProgress({
+        stage: 'plan',
+        stageLabel: 'Analysing input',
+        message: 'Understanding request & planning video...',
+        percent: 6,
+        modelUsed: resolvedInitialModel,
+        estimatedRemainingSec: estimateStageRemainingSec(6),
+      });
+
+      const tAnalysis0 = performance.now();
+      analysis = analyzeEngineInput({
+        title: input.title,
+        mode: resolvedMode,
+        inputMode: isolated.resolvedInputMode,
+        promptText: workingPrompt,
+        scriptText: workingScript,
+        uploadedFileType: input.uploadedFileType,
+        uploadedTextContent: workingUpload,
+        duration: input.duration,
+        customDurationSeconds: input.customDurationSeconds,
+      });
+      report.recordStageTime('analysis', performance.now() - tAnalysis0);
+      report.requestedDurationSec = analysis.targetSeconds;
+
+      checkpoint.stages.understand = {
+        ...checkpoint.stages.understand,
+        status: 'COMPLETED',
+        completedAt: new Date().toISOString(),
+        error: undefined,
+        output: {
+          workingPrompt,
+          workingScript,
+          workingUpload,
+          skillDirectionNotes,
+          ...(skillLookHint ? { skillLookHint } : {}),
+          ...(polishMeta ? { polishMeta } : {}),
+          analysis,
+        },
+      };
+      checkpoint.lastPercent = computeMonotonicPercent(checkpoint.lastPercent, 8);
+      await persistCheckpoint();
+    }
+
+    const segmentCount = analysis.scriptMap?.segments.length ?? 1;
+    const effectiveLongDuration =
+      input.duration === 'auto' &&
+      analysis.inputMode === 'script' &&
+      segmentCount > 1 &&
+      analysis.scriptMap
+        ? Math.min(
+            300,
+            Math.max(
+              analysis.targetSeconds,
+              Math.round(analysis.scriptMap.beats.reduce((s, b) => s + b.estimatedSeconds, 0))
+            )
+          )
+        : analysis.targetSeconds;
+
+    if (!input.deadlineOverrideMs && (analysis.targetSeconds > 60 || segmentCount > 1)) {
+      const upgraded = GlobalDeadline.forCodeVideoStages({
+        targetSeconds: effectiveLongDuration,
+        hasSkill,
+        qualityMode,
+        segmentCount,
+      });
+      if (upgraded.budgetMs > deadline.budgetMs) {
+        const next = new GlobalDeadline(upgraded.budgetMs, deadline.startedAt);
+        if (deadline.retryWaitExtensionMs > 0) {
+          next.grantRetryWait(deadline.retryWaitExtensionMs);
+        }
+        deadline = next;
+        report.deadlineMs = deadline.effectiveBudgetMs();
+      }
+    }
+
+    // ========================================================================
+    // STAGE 2: Creative Director Plan (+ multi-segment continuity & beat coverage)
+    // ========================================================================
+    const planDone =
+      checkpoint.stages.plan.status === 'COMPLETED' &&
+      Boolean(checkpoint.stages.plan.output?.creativePlan?.scenes?.length);
+
+    if (planDone && checkpoint.stages.plan.output) {
+      creativePlan = checkpoint.stages.plan.output.creativePlan;
+      modelUsed = input.modelSwitched
+        ? resolvedInitialModel
+        : checkpoint.stages.plan.output.modelUsed || resolvedInitialModel;
+      report.shotsPlannedCount = creativePlan.scenes.length;
+      report.shotsKeptCount = creativePlan.scenes.length;
+      report.actualDurationSec = creativePlan.totalDuration;
+      if (creativePlan.creativeDirection) {
+        report.contentKind = creativePlan.creativeDirection.contentKind;
+        report.directionSummary = `${creativePlan.creativeDirection.artDirection} (${creativePlan.creativeDirection.motionLanguage.feel}, ${creativePlan.creativeDirection.pacing.density})`;
+        report.skillUsed = Boolean(creativePlan.creativeDirection.skillApplied ?? polishMeta?.applied);
+        if (creativePlan.creativeDirection.skillConflicts?.length) {
+          report.skillConflicts = [...creativePlan.creativeDirection.skillConflicts];
+        }
+      } else {
+        report.skillUsed = Boolean(polishMeta?.applied);
+      }
+      const resumedDiv = computeDiversityScore(creativePlan.scenes);
+      report.diversityScore = resumedDiv.score;
+      report.diversityDetail = {
+        distinctMotifs: resumedDiv.distinctMotifs,
+        distinctMediums: resumedDiv.distinctMediums,
+        distinctLayouts: resumedDiv.distinctLayouts,
+        maxConsecutiveRepeat: resumedDiv.maxConsecutiveRepeat,
+        sceneCount: resumedDiv.sceneCount,
+      };
+      if (creativePlan.scriptMap) {
+        report.beatCount = creativePlan.scriptMap.beats.length;
+        report.segmentCount = creativePlan.scriptMap.segments.length;
+        if (creativePlan.scriptMap.coverage) {
+          report.coveredBeatCount = creativePlan.scriptMap.coverage.coveredBeatIds.length;
+          report.uncoveredBeatIds = creativePlan.scriptMap.coverage.uncoveredBeatIds;
+          report.beatCoveragePct = creativePlan.scriptMap.coverage.beatCoveragePct;
+          report.factsCoveredPct = creativePlan.scriptMap.coverage.factsCoveredPct;
+          report.coverageRepairUsed = creativePlan.scriptMap.coverage.repairApplied;
+        }
+      }
+      summarizePlanArtTelemetry(creativePlan, report);
+
+      emitProgress({
+        stage: 'plan',
+        stageLabel: 'Resuming...',
+        message: `Loaded saved plan (${creativePlan.scenes.length} beats)...`,
+        percent: Math.max(checkpoint.lastPercent, 24),
+        totalScenes: creativePlan.scenes.length,
+        modelUsed,
+        estimatedRemainingSec: estimateStageRemainingSec(Math.max(checkpoint.lastPercent, 24)),
+      });
+    } else {
+      checkpoint.currentStage = 'plan';
+      checkpoint.stages.plan.status = 'RUNNING';
+      checkpoint.stages.plan.attempts += 1;
+      checkpoint.stages.plan.startedAt = new Date().toISOString();
+      checkpoint.stages.plan.error = undefined;
+      await persistCheckpoint();
+
+      emitProgress({
+        stage: 'plan',
+        stageLabel: 'Planning video',
+        message:
+          segmentCount > 1
+            ? `Planning ${segmentCount} connected story segments...`
+            : 'Planning scenes, pacing & motion direction...',
+        percent: 12,
+        modelUsed: resolvedInitialModel,
+        estimatedRemainingSec: estimateStageRemainingSec(12),
+      });
+
+      const tPlan0 = performance.now();
+      const scriptSegments = analysis.scriptMap?.segments ?? [];
+      let anyDirectionFallbackUsed = false;
+      let anyMissingOptionalSceneFields = false;
+
+      if (analysis.inputMode === 'script' && scriptSegments.length > 1 && analysis.scriptMap) {
+        const beatById = new Map(analysis.scriptMap.beats.map((b) => [b.beatId, b]));
+        const totalSegEst =
+          scriptSegments.reduce((s, seg) => s + Math.max(4, seg.endSec - seg.startSec), 0) ||
+          effectiveLongDuration;
+
+        let basePlanHeader: {
+          title: string;
+          palette: string[];
+          fontFamily: string;
+          visualStyle: string;
+          creativeDirection?: CreativeDirection;
+          continuityNotes: ContinuityNotes;
+        } | null = null;
+
+        const stitchedScenes: PlannedCodeScene[] = [];
+        const allBeatsMeta = new Map<string, PlanBeatMetaEntry>();
+        let workingScriptMap: ScriptMap = analysis.scriptMap;
+
+        for (let segIdx = 0; segIdx < scriptSegments.length; segIdx++) {
+          const segment = scriptSegments[segIdx];
+          const segBeats = segment.beatIds
+            .map((id) => beatById.get(id))
+            .filter((b): b is ScriptBeat => Boolean(b));
+          if (segBeats.length === 0) continue;
+
+          const segShare = Math.max(4, segment.endSec - segment.startSec) / totalSegEst;
+          const targetSegmentDurationSec = Math.max(
+            6,
+            Math.round(effectiveLongDuration * segShare)
+          );
+          const suggestedSegmentSceneCount = Math.max(
+            2,
+            Math.min(segBeats.length, Math.round(targetSegmentDurationSec / 4.5))
+          );
+          const segMaxOut = Math.min(
+            3600,
+            Math.max(2600, 1600 + suggestedSegmentSceneCount * 220)
+          );
+
+          const segPct = Math.min(22, Math.round(12 + ((segIdx + 1) / scriptSegments.length) * 10));
+          emitProgress({
+            stage: 'plan',
+            stageLabel: 'Planning video',
+            message: `Planning segment ${segIdx + 1}/${scriptSegments.length}...`,
+            percent: segPct,
+            modelUsed: modelUsed || resolvedInitialModel,
+            estimatedRemainingSec: estimateStageRemainingSec(segPct),
+          });
+
+          const segPrompts = buildDirectorPlanPrompts({
+            title: input.title,
+            analysis,
+            aspect: input.aspect,
+            width,
+            height,
+            hasUploadedImage,
+            skillDirectionNotes: skillDirectionNotes || undefined,
+            skillLookHint,
+            segmentContext: {
+              segment,
+              beats: segBeats,
+              totalSegments: scriptSegments.length,
+              sharedContinuityNotes: basePlanHeader?.continuityNotes,
+              sharedCreativeDirection: basePlanHeader?.creativeDirection,
+              previousSceneLabel:
+                stitchedScenes.length > 0
+                  ? stitchedScenes[stitchedScenes.length - 1].label
+                  : undefined,
+              targetSegmentDurationSec,
+              suggestedSegmentSceneCount,
+            },
+          });
+
+          const callLabel =
+            segIdx === 0 ? 'code-video-plan' : `code-video-plan-seg-${segIdx + 1}`;
+          const segCall = await executeStreamTextCall({
+            label: callLabel,
+            stage: 'Planning video',
+            prompt: segPrompts.prompt,
+            systemInstruction: segPrompts.systemInstruction,
+            model: segIdx === 0 ? input.model : modelUsed || input.model,
+            maxOutputTokens: segMaxOut,
+            temperature: 0.45,
+            responseMimeType: 'application/json',
+            signal: input.signal,
+            suppressSwitchToast: input.suppressSwitchToast,
+            deadline,
+            report,
+            provider,
+            transport: input.transport,
+            callTimeoutMs: 50_000,
+            firstTokenTimeoutMs: 35_000,
+            idleTimeoutMs: 25_000,
+          });
+          report.recordCall(segCall.res, callLabel, segCall.startAbsMs, false, 'Planning video');
+          modelUsed = segCall.res.modelUsed || modelUsed || resolvedInitialModel;
+
+          const parsedSeg = parseCreativeCodePlan(
+            segCall.res.text,
+            analysis,
+            input.title,
+            skillLookHint,
+            {
+              overrideTargetDuration: targetSegmentDurationSec,
+              allowedBeatIds: new Set(segment.beatIds),
+              existingScriptMap: workingScriptMap,
+              aspect: input.aspect,
+              hasUploadedImage,
+              sharedCreativeDirection: basePlanHeader?.creativeDirection,
+              skillApplied: Boolean(polishMeta?.applied),
+              skillDirection: polishMeta?.skillBrief?.direction,
+              skillDirectionNotes: skillDirectionNotes || undefined,
+              skillWarnings: polishMeta?.skillBrief?.warnings,
+            }
+          );
+          if (parsedSeg.directionFallbackUsed) anyDirectionFallbackUsed = true;
+          if (parsedSeg.missingOptionalSceneFields) anyMissingOptionalSceneFields = true;
+
+          if (!basePlanHeader) {
+            basePlanHeader = {
+              title: parsedSeg.title,
+              palette: parsedSeg.palette,
+              fontFamily: parsedSeg.fontFamily,
+              visualStyle: parsedSeg.visualStyle,
+              creativeDirection: parsedSeg.creativeDirection,
+              continuityNotes: parsedSeg.continuityNotes!,
+            };
+          } else if (parsedSeg.continuityNotes) {
+            basePlanHeader.continuityNotes = {
+              ...basePlanHeader.continuityNotes,
+              recurringSubjects: Array.from(
+                new Set([
+                  ...basePlanHeader.continuityNotes.recurringSubjects,
+                  ...parsedSeg.continuityNotes.recurringSubjects,
+                ])
+              ).slice(0, 14),
+              naming: {
+                ...basePlanHeader.continuityNotes.naming,
+                ...parsedSeg.continuityNotes.naming,
+              },
+            };
+          }
+
+          for (const [k, v] of parsedSeg.beatsMetaMap.entries()) {
+            allBeatsMeta.set(k, v);
+          }
+          for (const sc of parsedSeg.scenes) {
+            stitchedScenes.push({
+              ...sc,
+              id: `scene_${stitchedScenes.length + 1}`,
+            });
+          }
+        }
+
+        const normalizedStitched = normalizePlannedScenes(
+          stitchedScenes,
+          effectiveLongDuration,
+          analysis.language,
+          undefined,
+          input.aspect,
+          hasUploadedImage
+        );
+        const header = basePlanHeader!;
+        workingScriptMap = enrichScriptMapWithPlan({
+          scriptMap: workingScriptMap,
+          scenes: normalizedStitched,
+          beatsMetaMap: allBeatsMeta,
+          continuityNotes: header.continuityNotes,
+        });
+
+        creativePlan = {
+          title: header.title,
+          language: analysis.language,
+          totalDuration: effectiveLongDuration,
+          palette: header.palette,
+          fontFamily: header.fontFamily,
+          visualStyle: header.visualStyle,
+          ...(header.creativeDirection ? { creativeDirection: header.creativeDirection } : {}),
+          scenes: normalizedStitched,
+          continuityNotes: header.continuityNotes,
+          scriptMap: workingScriptMap,
+        };
+      } else {
+        const planPrompts = buildDirectorPlanPrompts({
+          title: input.title,
+          analysis,
+          aspect: input.aspect,
+          width,
+          height,
+          hasUploadedImage,
+          skillDirectionNotes: skillDirectionNotes || undefined,
+          skillLookHint,
+        });
+        const planMaxOut = Math.min(4200, Math.max(2800, 1800 + analysis.shotCount * 220));
+
+        const planCall = await executeStreamTextCall({
+          label: 'code-video-plan',
+          stage: 'Planning video',
+          prompt: planPrompts.prompt,
+          systemInstruction: planPrompts.systemInstruction,
+          model: input.model,
+          maxOutputTokens: planMaxOut,
+          temperature: 0.45,
+          responseMimeType: 'application/json',
+          signal: input.signal,
+          suppressSwitchToast: input.suppressSwitchToast,
+          deadline,
+          report,
+          provider,
+          transport: input.transport,
+          callTimeoutMs: 50_000,
+          firstTokenTimeoutMs: 35_000,
+          idleTimeoutMs: 25_000,
+        });
+        report.recordCall(planCall.res, 'code-video-plan', planCall.startAbsMs, false, 'Planning video');
+
+        modelUsed = planCall.res.modelUsed || resolvedInitialModel;
+        const parsedSingle = parseCreativeCodePlan(
+          planCall.res.text,
+          analysis,
+          input.title,
+          skillLookHint,
+          {
+            aspect: input.aspect,
+            hasUploadedImage,
+            skillApplied: Boolean(polishMeta?.applied),
+            skillDirection: polishMeta?.skillBrief?.direction,
+            skillDirectionNotes: skillDirectionNotes || undefined,
+            skillWarnings: polishMeta?.skillBrief?.warnings,
+          }
+        );
+        if (parsedSingle.directionFallbackUsed) anyDirectionFallbackUsed = true;
+        if (parsedSingle.missingOptionalSceneFields) anyMissingOptionalSceneFields = true;
+        creativePlan = parsedSingle;
+      }
+
+      // Beat & fact coverage verification (Script mode) + ONE targeted repair if beats were dropped
+      if (creativePlan.scriptMap) {
+        let coverage = evaluateBeatCoverage({
+          scriptMap: creativePlan.scriptMap,
+          scenes: creativePlan.scenes,
+        });
+        let repairApplied = false;
+
+        if (
+          analysis.inputMode === 'script' &&
+          coverage.uncoveredBeats.length > 0 &&
+          (coverage.usedExplicitBeatIds || creativePlan.scriptMap.beats.length > 1) &&
+          !deadline.isExpired(8000)
+        ) {
+          emitProgress({
+            stage: 'plan',
+            stageLabel: 'Planning video',
+            message: `Repairing ${coverage.uncoveredBeats.length} uncovered script beat(s)...`,
+            percent: 22,
+            modelUsed,
+            estimatedRemainingSec: estimateStageRemainingSec(22),
+          });
+
+          try {
+            const repairPrompts = buildCoverageRepairPrompts({
+              analysis,
+              uncoveredBeats: coverage.uncoveredBeats,
+              existingScenes: creativePlan.scenes,
+              continuityNotes: creativePlan.continuityNotes,
+              aspect: input.aspect,
+              width,
+              height,
+            });
+            const repairCall = await executeStreamTextCall({
+              label: 'code-video-plan-coverage-repair',
+              stage: 'Planning video',
+              prompt: repairPrompts.prompt,
+              systemInstruction: repairPrompts.systemInstruction,
+              model: modelUsed || input.model,
+              maxOutputTokens: 2200,
+              temperature: 0.3,
+              responseMimeType: 'application/json',
+              signal: input.signal,
+              suppressSwitchToast: input.suppressSwitchToast,
+              deadline,
+              report,
+              provider,
+              transport: input.transport,
+              callTimeoutMs: 35_000,
+              firstTokenTimeoutMs: 25_000,
+              idleTimeoutMs: 20_000,
+            });
+            report.recordCall(
+              repairCall.res,
+              'code-video-plan-coverage-repair',
+              repairCall.startAbsMs,
+              false,
+              'Planning video'
+            );
+
+            const repairJson = JSON.parse(extractJsonObjectText(repairCall.res.text)) as Record<
+              string,
+              unknown
+            >;
+            const repairedRawScenes = Array.isArray(repairJson.scenes)
+              ? repairJson.scenes
+              : [];
+            if (repairedRawScenes.length > 0) {
+              const uncoveredSet = new Set(coverage.uncoveredBeatIds);
+              const repairedScenes = normalizePlannedScenes(
+                repairedRawScenes,
+                Math.max(4, coverage.uncoveredBeats.length * 4),
+                analysis.language,
+                uncoveredSet,
+                input.aspect,
+                hasUploadedImage
+              );
+              const repairedMeta = parseBeatsMeta(repairJson.beatsMeta);
+              const beatIndexById = new Map(
+                creativePlan.scriptMap.beats.map((b) => [b.beatId, b.index])
+              );
+
+              const merged = [...creativePlan.scenes, ...repairedScenes].sort((a, b) => {
+                const aMin =
+                  a.beatIds && a.beatIds.length > 0
+                    ? Math.min(...a.beatIds.map((id) => beatIndexById.get(id) ?? 9999))
+                    : 9999;
+                const bMin =
+                  b.beatIds && b.beatIds.length > 0
+                    ? Math.min(...b.beatIds.map((id) => beatIndexById.get(id) ?? 9999))
+                    : 9999;
+                return aMin - bMin;
+              });
+
+              const renormalized = normalizePlannedScenes(
+                merged.map((s, idx) => ({ ...s, id: `scene_${idx + 1}` })),
+                creativePlan.totalDuration,
+                analysis.language,
+                undefined,
+                input.aspect,
+                hasUploadedImage
+              );
+
+              creativePlan.scenes = renormalized;
+              creativePlan.scriptMap = enrichScriptMapWithPlan({
+                scriptMap: creativePlan.scriptMap,
+                scenes: renormalized,
+                beatsMetaMap: repairedMeta,
+                continuityNotes: creativePlan.continuityNotes,
+              });
+              repairApplied = true;
+              coverage = evaluateBeatCoverage({
+                scriptMap: creativePlan.scriptMap,
+                scenes: creativePlan.scenes,
+              });
+            }
+          } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') throw err;
+            report.addWarning(
+              `Beat coverage targeted repair skipped: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        }
+
+        creativePlan.scriptMap.coverage = {
+          totalBeats: coverage.totalBeats,
+          coveredBeatIds: coverage.coveredBeatIds,
+          uncoveredBeatIds: coverage.uncoveredBeatIds,
+          beatCoveragePct: coverage.beatCoveragePct,
+          factsCoveredPct: coverage.factsCoveredPct,
+          missingNumbers: coverage.missingNumbers,
+          missingEntities: coverage.missingEntities,
+          repairApplied,
+        };
+
+        report.beatCount = coverage.totalBeats;
+        report.segmentCount = creativePlan.scriptMap.segments.length;
+        report.coveredBeatCount = coverage.coveredBeatIds.length;
+        report.uncoveredBeatIds = coverage.uncoveredBeatIds;
+        report.beatCoveragePct = coverage.beatCoveragePct;
+        report.factsCoveredPct = coverage.factsCoveredPct;
+        report.coverageRepairUsed = repairApplied;
+      }
+
+      // Deterministic Storyboard Validation & Safe Local Repair (+ Best-mode-only targeted correction)
+      const baseDirection =
+        creativePlan.creativeDirection ??
+        buildDefaultCreativeDirection({
+          analysis,
+          lookHint: skillLookHint,
+          palette: creativePlan.palette,
+          fontFamily: creativePlan.fontFamily,
+          visualStyle: creativePlan.visualStyle,
+          skillApplied: Boolean(polishMeta?.applied),
+          directionFallbackUsed: true,
+        });
+
+      let validation = validateAndFixStoryboard({
+        direction: baseDirection,
+        scenes: creativePlan.scenes,
+        aspect: input.aspect,
+        hasUploadedImage,
+        uncoveredBeatIds: creativePlan.scriptMap?.coverage?.uncoveredBeatIds,
+        recurringSubjects: creativePlan.continuityNotes?.recurringSubjects,
+      });
+
+      const diversityScoreBefore = validation.diversityBefore.score;
+      const allFindings = [...validation.findings];
+      const allLocalFixes = [...validation.localFixesApplied];
+
+      if (anyDirectionFallbackUsed) {
+        const note = 'CreativeDirection omitted/malformed by AI; synthesized safe default direction.';
+        allFindings.push(note);
+        report.addWarning(note);
+      }
+      if (anyMissingOptionalSceneFields) {
+        allFindings.push(
+          'Some scenes omitted optional storyboard fields; filled defaults gracefully.'
+        );
+      }
+
+      let targetedCorrectionUsed = false;
+      if (
+        qualityMode === 'best' &&
+        validation.seriousRemainingIssues.length > 0 &&
+        !deadline.isExpired(10_000)
+      ) {
+        try {
+          const sbPrompts = buildStoryboardRepairPrompts({
+            analysis,
+            direction: validation.direction,
+            scenes: validation.scenes,
+            issues: validation.seriousRemainingIssues,
+            aspect: input.aspect,
+            width,
+            height,
+          });
+          const sbCall = await executeStreamTextCall({
+            label: 'code-video-storyboard-repair',
+            stage: 'Planning video',
+            prompt: sbPrompts.prompt,
+            systemInstruction: sbPrompts.systemInstruction,
+            model: modelUsed || input.model,
+            maxOutputTokens: 2000,
+            temperature: 0.35,
+            responseMimeType: 'application/json',
+            signal: input.signal,
+            suppressSwitchToast: input.suppressSwitchToast,
+            deadline,
+            report,
+            provider,
+            transport: input.transport,
+            callTimeoutMs: 30_000,
+            firstTokenTimeoutMs: 22_000,
+            idleTimeoutMs: 18_000,
+          });
+          report.recordCall(
+            sbCall.res,
+            'code-video-storyboard-repair',
+            sbCall.startAbsMs,
+            false,
+            'Planning video'
+          );
+
+          const sbJson = JSON.parse(extractJsonObjectText(sbCall.res.text)) as Record<
+            string,
+            unknown
+          >;
+          const repairedArr = Array.isArray(sbJson.scenes) ? sbJson.scenes : [];
+          if (repairedArr.length > 0) {
+            const repairedNorm = normalizePlannedScenes(
+              repairedArr,
+              creativePlan.totalDuration,
+              analysis.language,
+              undefined,
+              input.aspect,
+              hasUploadedImage
+            );
+            const byId = new Map(repairedNorm.map((s) => [s.id, s]));
+            const mergedScenes = validation.scenes.map((orig) => {
+              const rep = byId.get(orig.id);
+              if (!rep) return orig;
+              return {
+                ...orig,
+                ...rep,
+                start: orig.start,
+                end: orig.end,
+                ...(orig.beatIds ? { beatIds: orig.beatIds } : {}),
+              };
+            });
+
+            validation = validateAndFixStoryboard({
+              direction: validation.direction,
+              scenes: mergedScenes,
+              aspect: input.aspect,
+              hasUploadedImage,
+              uncoveredBeatIds: creativePlan.scriptMap?.coverage?.uncoveredBeatIds,
+              recurringSubjects: creativePlan.continuityNotes?.recurringSubjects,
+            });
+            targetedCorrectionUsed = true;
+            for (const f of validation.localFixesApplied) {
+              if (!allLocalFixes.includes(f)) allLocalFixes.push(f);
+            }
+          }
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          report.addWarning(
+            `Storyboard targeted correction skipped: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+
+      // Resolve uncatalogued vector art specs:
+      // - Best mode: 1 batched Gemini call for <=3 unique uncatalogued heroes (+ IndexedDB cache & catalog fallback)
+      // - Fast mode: 0 extra AI calls (deterministic catalog fallback for any null artId)
+      let artFallbacksCount = 0;
+      const artValidationNotes: string[] = [];
+      let artCallTokens: number | undefined;
+      let artCallTimeMs: number | undefined;
+
+      const hasUncataloguedHero = validation.scenes.some((sc) =>
+        sc.art?.some((a) => a.role === 'hero' && a.artId === null)
+      );
+      if (qualityMode === 'best' && hasUncataloguedHero) {
+        const customRes = await resolveCustomHeroArt({
+          scenes: validation.scenes,
+          palette: validation.palette,
+          styleKey: `${validation.direction.lookId || 'auto'}::${validation.direction.artDirection}`,
+          model: modelUsed || input.model,
+          signal: input.signal,
+          suppressSwitchToast: input.suppressSwitchToast,
+          deadline,
+          report,
+          provider,
+          transport: input.transport,
+        });
+        if (Object.keys(customRes.customSpecs).length > 0) {
+          creativePlan.customArtSpecs = {
+            ...(creativePlan.customArtSpecs ?? {}),
+            ...customRes.customSpecs,
+          };
+        }
+        artFallbacksCount += customRes.fallbacksUsed;
+        artValidationNotes.push(...customRes.notes);
+        if (customRes.callTokens > 0) artCallTokens = customRes.callTokens;
+        if (customRes.callTimeMs > 0) artCallTimeMs = customRes.callTimeMs;
+      }
+
+      // Deterministically resolve any remaining null artIds (all Fast mode nulls + Best support/background nulls)
+      for (const sc of validation.scenes) {
+        if (!Array.isArray(sc.art)) continue;
+        for (const a of sc.art) {
+          if (a.artId === null) {
+            const fb = findBestCatalogMatchForSubject(a.subject || sc.visualConcept);
+            a.artId = fb.id;
+            artFallbacksCount += 1;
+            artValidationNotes.push(
+              `${qualityMode === 'fast' ? 'Fast' : 'Catalog'} map "${a.subject}" -> "${fb.id}"`
+            );
+          }
+        }
+      }
+
+      creativePlan.creativeDirection = validation.direction;
+      creativePlan.scenes = validation.scenes;
+      creativePlan.palette = validation.palette;
+      creativePlan.fontFamily = validation.direction.typeSystem.fontFamily;
+      creativePlan.visualStyle = validation.direction.artDirection;
+
+      summarizePlanArtTelemetry(creativePlan, report, {
+        fallbacksCount: artFallbacksCount,
+        validationNotes: artValidationNotes,
+        artCallTokens,
+        artCallTimeMs,
+      });
+
+      if (creativePlan.scriptMap) {
+        const visualNeedsSummary: Record<string, number> = {};
+        for (const beat of creativePlan.scriptMap.beats) {
+          if (beat.visualNeed) {
+            visualNeedsSummary[beat.visualNeed] =
+              (visualNeedsSummary[beat.visualNeed] ?? 0) + 1;
+          }
+        }
+        if (Object.keys(visualNeedsSummary).length > 0) {
+          report.visualNeedsSummary = visualNeedsSummary;
+        }
+      }
+
+      const planElapsedMs = Math.round(performance.now() - tPlan0);
+      report.recordStageTime('plan', planElapsedMs);
+      report.planTimeMs = planElapsedMs;
+      report.shotsPlannedCount = creativePlan.scenes.length;
+      report.shotsKeptCount = creativePlan.scenes.length;
+      report.actualDurationSec = creativePlan.totalDuration;
+      report.contentKind = validation.direction.contentKind;
+      report.directionSummary = `${validation.direction.artDirection} (${validation.direction.motionLanguage.feel}, ${validation.direction.pacing.density})`;
+      report.skillUsed = Boolean(validation.direction.skillApplied ?? polishMeta?.applied);
+      if (validation.direction.skillConflicts?.length) {
+        report.skillConflicts = [...validation.direction.skillConflicts];
+      }
+      report.diversityScoreBefore = diversityScoreBefore;
+      report.diversityScore = validation.diversityAfter.score;
+      report.diversityDetail = {
+        distinctMotifs: validation.diversityAfter.distinctMotifs,
+        distinctMediums: validation.diversityAfter.distinctMediums,
+        distinctLayouts: validation.diversityAfter.distinctLayouts,
+        maxConsecutiveRepeat: validation.diversityAfter.maxConsecutiveRepeat,
+        sceneCount: validation.diversityAfter.sceneCount,
+      };
+      if (allFindings.length > 0) report.validatorFindings = allFindings;
+      if (allLocalFixes.length > 0) report.localFixesApplied = allLocalFixes;
+      report.targetedCorrectionUsed = targetedCorrectionUsed;
+
+      checkpoint.modelUsed = modelUsed;
+      checkpoint.stages.plan = {
+        ...checkpoint.stages.plan,
+        status: 'COMPLETED',
+        completedAt: new Date().toISOString(),
+        error: undefined,
+        output: {
+          creativePlan,
+          modelUsed,
+        },
+      };
+      checkpoint.lastPercent = computeMonotonicPercent(checkpoint.lastPercent, 24);
+      await persistCheckpoint();
+    }
+
+    // ========================================================================
+    // STAGE 3: Build & Verify Executable Canvas 2D Code (with sub-checkpoint)
+    // Note: Video code is generated as one unified renderFrame program, so
+    // scene-by-scene resume is not applicable; however code-write vs verify/repair
+    // is sub-checkpointed cleanly.
+    // ========================================================================
+    let finalCode = '';
+    const planCustomArtIds = creativePlan.customArtSpecs
+      ? Object.keys(creativePlan.customArtSpecs)
+      : undefined;
+    const buildVerifiedDone =
+      checkpoint.stages.build.status === 'COMPLETED' &&
+      Boolean(checkpoint.stages.build.output?.verifiedCode) &&
+      validateGeneratedVideoCode(checkpoint.stages.build.output!.verifiedCode!, {
+        knownCustomArtIds: planCustomArtIds,
+      }).ok;
+
+    if (buildVerifiedDone && checkpoint.stages.build.output?.verifiedCode) {
+      finalCode = checkpoint.stages.build.output.verifiedCode;
+      report.writerCodeChars = finalCode.length;
+      modelUsed = input.modelSwitched
+        ? resolvedInitialModel
+        : checkpoint.stages.build.output.modelUsed || modelUsed;
+
+      const resumedPct = qualityMode === 'best' ? 90 : 96;
+      emitProgress({
+        stage: 'scenes',
+        stageLabel: 'Resuming...',
+        message: 'Loaded verified video code...',
+        percent: Math.max(checkpoint.lastPercent, resumedPct),
+        totalScenes: creativePlan.scenes.length,
+        modelUsed,
+        estimatedRemainingSec: estimateStageRemainingSec(
+          Math.max(checkpoint.lastPercent, resumedPct)
+        ),
+      });
+    } else {
+      checkpoint.currentStage = 'build';
+      checkpoint.stages.build.status = 'RUNNING';
+      checkpoint.stages.build.attempts += 1;
+      checkpoint.stages.build.startedAt = new Date().toISOString();
+      checkpoint.stages.build.error = undefined;
+      await persistCheckpoint();
+
+      const savedBuild = checkpoint.stages.build.output;
+      let workingRawCode = '';
+      let startRepairAttempt = 1;
+      const failedRepairModels: string[] = Array.isArray(savedBuild?.failedRepairModels)
+        ? [...savedBuild.failedRepairModels]
+        : [];
+
+      const hasResumableRawCode =
+        Boolean(savedBuild?.workingRawCode && savedBuild.workingRawCode.trim()) &&
+        (savedBuild?.repairAttemptsDone ?? 0) < 2;
+
+      if (hasResumableRawCode && savedBuild?.workingRawCode) {
+        workingRawCode = savedBuild.workingRawCode;
+        startRepairAttempt = (savedBuild.repairAttemptsDone ?? 0) + 1;
+        if (!input.modelSwitched && savedBuild.modelUsed) {
+          modelUsed = savedBuild.modelUsed;
+        }
+        emitProgress({
+          stage: 'scenes',
+          stageLabel: 'Resuming...',
+          message: 'Resuming verification on saved video code...',
+          percent: Math.max(checkpoint.lastPercent, 84),
+          totalScenes: creativePlan.scenes.length,
+          modelUsed,
+          estimatedRemainingSec: estimateStageRemainingSec(
+            Math.max(checkpoint.lastPercent, 84)
+          ),
+        });
+      } else {
+        emitProgress({
+          stage: 'scenes',
+          stageLabel: 'Writing video code',
+          message: `Writing executable motion code (${creativePlan.scenes.length} beats)...`,
+          percent: 24,
+          totalScenes: creativePlan.scenes.length,
+          modelUsed,
+          estimatedRemainingSec: estimateStageRemainingSec(24),
+        });
+
+        const codePrompts = buildCodeWriterPrompts({
+          plan: creativePlan,
+          analysis,
+          aspect: input.aspect,
+          width,
+          height,
+          fps,
+          hasUploadedImage,
+          skillDirectionNotes: skillDirectionNotes || undefined,
+        });
+
+        const writeTimeoutMs = analysis.targetSeconds > 60 ? 120_000 : 100_000;
+        const tWrite0 = performance.now();
+        const writeCall = await executeStreamTextCall({
+          label: 'code-video-write',
+          stage: 'Writing video code',
+          prompt: codePrompts.prompt,
+          systemInstruction: codePrompts.systemInstruction,
+          model: modelUsed || input.model,
+          maxOutputTokens: 8192,
+          temperature: 0.35,
+          responseMimeType: 'text/plain',
+          signal: input.signal,
+          suppressSwitchToast: input.suppressSwitchToast,
+          deadline,
+          report,
+          provider,
+          transport: input.transport,
+          callTimeoutMs: writeTimeoutMs,
+          firstTokenTimeoutMs: 55_000,
+          idleTimeoutMs: 25_000,
+          onChunk: (textSoFar) => {
+            const approxRatio = Math.min(1, textSoFar.length / 6500);
+            const pct = Math.min(80, Math.round(24 + approxRatio * 56));
+            emitProgress({
+              stage: 'scenes',
+              stageLabel: 'Writing video code',
+              message: 'Writing executable Canvas 2D animation code...',
+              percent: pct,
+              totalScenes: creativePlan.scenes.length,
+              modelUsed,
+              estimatedRemainingSec: estimateStageRemainingSec(pct),
+            });
+          },
+        });
+        report.recordCall(
+          writeCall.res,
+          'code-video-write',
+          writeCall.startAbsMs,
+          false,
+          'Writing video code'
+        );
+        report.recordStageTime('codeWrite', performance.now() - tWrite0);
+        modelUsed = writeCall.res.modelUsed || modelUsed;
+
+        workingRawCode = writeCall.res.text;
+        report.writerCodeChars = stripCodeMarkdownFences(workingRawCode).length;
+        const truncationInfo = detectTruncatedCodeOutput(
+          workingRawCode,
+          writeCall.res.finishReason
+        );
+        if (truncationInfo.truncated && !deadline.isExpired(8000)) {
+          report.codeTruncationCount = (report.codeTruncationCount ?? 0) + 1;
+          report.addWarning(
+            `Code output truncated (${truncationInfo.reason}) on ${modelUsed}; rewriting compactly.`
+          );
+          const compactAlt = await pickAlternateHealthyModel({
+            currentModel: modelUsed,
+            availableModels: input.availableModels ?? opts?.availableModels,
+            backupEnabled: input.backupEnabled,
+            fallbackOrder: input.fallbackOrder,
+            preferLargerOutputThanModel: modelUsed,
+          });
+          const availablePool = input.availableModels ?? opts?.availableModels ?? [];
+          const currentLimit =
+            availablePool.find((m) => normalizeModelId(m.id) === normalizeModelId(modelUsed))
+              ?.outputTokenLimit ?? 8192;
+          const altLimit = compactAlt
+            ? availablePool.find((m) => normalizeModelId(m.id) === normalizeModelId(compactAlt))
+                ?.outputTokenLimit ?? 0
+            : 0;
+          const compactTargetModel =
+            compactAlt && altLimit > currentLimit ? compactAlt : modelUsed;
+          if (compactTargetModel !== modelUsed) {
+            report.usedBackupModelFallback = true;
+            report.switchReasons.push(
+              `${modelUsed}: truncated output (${truncationInfo.reason})`
+            );
+            if (!input.suppressSwitchToast) {
+              input.onToast?.({
+                type: 'warning',
+                title: `Switched to ${compactTargetModel} because ${modelUsed} truncated output`,
+                message: truncationInfo.reason,
+              });
+            }
+          }
+
+          const compactPrompt = `${codePrompts.prompt}\n\nIMPORTANT COMPACTNESS CONSTRAINT:\nThe previous attempt was truncated (${truncationInfo.reason}). Write a cleaner, compact complete program (~180–260 lines max) using small reusable helper functions so the entire \`renderFrame(ctx, state, api)\` file finishes well within the output token limit.`;
+          try {
+            const compactCall = await executeStreamTextCall({
+              label: 'code-video-write-compact',
+              stage: 'Writing video code',
+              prompt: compactPrompt,
+              systemInstruction: codePrompts.systemInstruction,
+              model: compactTargetModel,
+              maxOutputTokens: Math.max(8192, altLimit || 8192),
+              temperature: 0.25,
+              responseMimeType: 'text/plain',
+              signal: input.signal,
+              suppressSwitchToast: input.suppressSwitchToast,
+              deadline,
+              report,
+              provider,
+              transport: input.transport,
+              callTimeoutMs: writeTimeoutMs,
+              firstTokenTimeoutMs: 45_000,
+              idleTimeoutMs: 25_000,
+            });
+            report.recordCall(
+              compactCall.res,
+              'code-video-write-compact',
+              compactCall.startAbsMs,
+              false,
+              'Writing video code'
+            );
+            if (compactCall.res.text.trim()) {
+              workingRawCode = compactCall.res.text;
+              report.writerCodeChars = stripCodeMarkdownFences(workingRawCode).length;
+              modelUsed = compactCall.res.modelUsed || compactTargetModel;
+            }
+          } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          }
+        }
+
+        // Sub-checkpoint raw written code immediately before validation/repair loop
+        checkpoint.modelUsed = modelUsed;
+        checkpoint.stages.build.output = {
+          workingRawCode,
+          repairAttemptsDone: 0,
+          failedRepairModels: [],
+          modelUsed,
+        };
+        checkpoint.lastPercent = computeMonotonicPercent(checkpoint.lastPercent, 82);
+        await persistCheckpoint();
+      }
+
+      emitProgress({
+        stage: 'scenes',
+        stageLabel: 'Verifying video code',
+        message: 'Verifying sandbox safety & frame execution...',
+        percent: 84,
+        totalScenes: creativePlan.scenes.length,
+        modelUsed,
+        estimatedRemainingSec: estimateStageRemainingSec(84),
+      });
+
+      let currentCheck = validateAndSmokeTest({
+        rawCode: workingRawCode,
+        plan: creativePlan,
+        aspect: input.aspect,
+        width,
+        height,
+        fps,
+        lowEndMode: Boolean(input.lowEndMode),
+      });
+
+      for (
+        let repairAttempt = startRepairAttempt;
+        repairAttempt <= 2 && !currentCheck.ok;
+        repairAttempt++
+      ) {
+        if (deadline.isExpired(4000)) {
+          const err = new DeadlineExceededError(
+            `Time budget reached before repairing generated video code (${currentCheck.errors[0] || 'validation error'}).`,
+            {
+              stage: 'Repairing video code',
+              callLabel: `code-video-repair-${repairAttempt}`,
+              elapsedMs: deadline.elapsedMs(),
+              waitedMs: report.waitedMs,
+              model: modelUsed,
+              modelChain: report.modelChain,
+            }
+          );
+          throw err;
+        }
+
+        let repairTargetModel = modelUsed || input.model || resolvedInitialModel;
+        if (repairAttempt === 2) {
+          const altRepairModel = await pickAlternateHealthyModel({
+            currentModel: repairTargetModel,
+            excludeModels: failedRepairModels,
+            availableModels: input.availableModels ?? opts?.availableModels,
+            backupEnabled: input.backupEnabled,
+            fallbackOrder: input.fallbackOrder,
+          });
+          if (altRepairModel && altRepairModel !== repairTargetModel) {
+            const prevModel = repairTargetModel;
+            const failReason = currentCheck.errors[0] || 'produced invalid video code';
+            repairTargetModel = altRepairModel;
+            report.usedBackupModelFallback = true;
+            report.addWarning(
+              `Repair pass 1 on ${prevModel} failed verification; switching pass 2 to ${altRepairModel}.`
+            );
+            report.switchReasons.push(`${prevModel}: invalid video code (${failReason})`);
+            if (!input.suppressSwitchToast) {
+              input.onToast?.({
+                type: 'warning',
+                title: `Switched to ${altRepairModel} because ${prevModel} produced invalid code`,
+                message: failReason,
+              });
+            }
+          }
+        }
+
+        const repairPct = 85 + repairAttempt * 2;
+        emitProgress({
+          stage: 'scenes',
+          stageLabel: 'Repairing video code',
+          message: `Fixing generated video code (pass ${repairAttempt}/2)...`,
+          percent: repairPct,
+          totalScenes: creativePlan.scenes.length,
+          modelUsed: repairTargetModel,
+          estimatedRemainingSec: estimateStageRemainingSec(repairPct),
+        });
+
+        const repairPrompts = buildRepairPrompt({
+          brokenCode: currentCheck.code || stripCodeMarkdownFences(workingRawCode),
+          errors: currentCheck.errors,
+          plan: creativePlan,
+          width,
+          height,
+        });
+
+        const repairCall = await executeStreamTextCall({
+          label: `code-video-repair-${repairAttempt}`,
+          stage: 'Repairing video code',
+          prompt: repairPrompts.prompt,
+          systemInstruction: repairPrompts.systemInstruction,
+          model: repairTargetModel,
+          maxOutputTokens: 8192,
+          temperature: 0.2,
+          responseMimeType: 'text/plain',
+          signal: input.signal,
+          suppressSwitchToast: input.suppressSwitchToast,
+          deadline,
+          report,
+          provider,
+          transport: input.transport,
+          callTimeoutMs: 65_000,
+          firstTokenTimeoutMs: 40_000,
+          idleTimeoutMs: 25_000,
+        });
+        report.recordCall(
+          repairCall.res,
+          `code-video-repair-${repairAttempt}`,
+          repairCall.startAbsMs,
+          false,
+          'Repairing video code'
+        );
+        report.qualityFixes += 1;
+        const usedThisRepair = repairCall.res.modelUsed || repairTargetModel;
+        modelUsed = usedThisRepair;
+        workingRawCode = repairCall.res.text;
+
+        currentCheck = validateAndSmokeTest({
+          rawCode: workingRawCode,
+          plan: creativePlan,
+          aspect: input.aspect,
+          width,
+          height,
+          fps,
+          lowEndMode: Boolean(input.lowEndMode),
+        });
+
+        if (!currentCheck.ok) {
+          failedRepairModels.push(usedThisRepair);
+        }
+
+        checkpoint.stages.build.output = {
+          workingRawCode,
+          repairAttemptsDone: repairAttempt,
+          failedRepairModels: [...failedRepairModels],
+          modelUsed,
+        };
+        await persistCheckpoint();
+      }
+
+      if (!currentCheck.ok) {
+        // Exhausted repair budget on this written draft -> clear partial draft so Retry writes fresh code
+        checkpoint.stages.build.output = undefined;
+        throw new LlmBadResponseError(
+          `Generated video code failed verification: ${currentCheck.errors[0] || 'Invalid renderFrame code.'}`,
+          {
+            model: modelUsed,
+            stage: 'Verifying video code',
+            attempts: report.calls,
+            modelChain: [...report.modelChain],
+            switchReasons: [...report.switchReasons],
+          }
+        );
+      }
+
+      finalCode = currentCheck.code;
+      checkpoint.modelUsed = modelUsed;
+      checkpoint.stages.build = {
+        ...checkpoint.stages.build,
+        status: 'COMPLETED',
+        completedAt: new Date().toISOString(),
+        error: undefined,
+        output: {
+          verifiedCode: finalCode,
+          modelUsed,
+        },
+      };
+      checkpoint.lastPercent = computeMonotonicPercent(
+        checkpoint.lastPercent,
+        qualityMode === 'best' ? 90 : 96
+      );
+      await persistCheckpoint();
+    }
+
+    // ========================================================================
+    // STAGE 4: Best quality AI visual polish pass
+    // ========================================================================
+    let polishSkippedReason: string | undefined;
+
+    if (
+      checkpoint.stages.polish.status === 'COMPLETED' &&
+      checkpoint.stages.polish.output?.finalCode
+    ) {
+      finalCode = checkpoint.stages.polish.output.finalCode;
+      modelUsed = checkpoint.stages.polish.output.modelUsed || modelUsed;
+    } else if (qualityMode !== 'best') {
+      checkpoint.currentStage = 'polish';
+      polishSkippedReason = 'Fast mode skips AI polish pass.';
+      checkpoint.stages.polish.status = 'SKIPPED';
+      checkpoint.stages.polish.completedAt = new Date().toISOString();
+    } else if (deadline.isExpired(15_000)) {
+      checkpoint.currentStage = 'polish';
+      polishSkippedReason = 'Insufficient time budget remaining for polish pass.';
+      report.reviewSkippedReason = polishSkippedReason;
+      checkpoint.stages.polish.status = 'SKIPPED';
+      checkpoint.stages.polish.completedAt = new Date().toISOString();
+    } else {
+      checkpoint.currentStage = 'polish';
+      checkpoint.stages.polish.status = 'RUNNING';
+      checkpoint.stages.polish.attempts += 1;
+      checkpoint.stages.polish.startedAt = new Date().toISOString();
+      checkpoint.stages.polish.error = undefined;
+      await persistCheckpoint();
+
+      emitProgress({
+        stage: 'scenes',
+        stageLabel: 'Polishing motion',
+        message: 'Polishing motion choreography & typography...',
+        percent: 92,
+        totalScenes: creativePlan.scenes.length,
+        modelUsed,
+        estimatedRemainingSec: estimateStageRemainingSec(92),
+      });
+
+      const polishPrompts = buildBestPolishPrompt({
+        code: finalCode,
+        plan: creativePlan,
+        analysis,
+      });
+      const tPol0 = performance.now();
+      const polishCall = await executeStreamTextCall({
+        label: 'code-video-polish',
+        stage: 'Polishing motion',
+        prompt: polishPrompts.prompt,
+        systemInstruction: polishPrompts.systemInstruction,
+        model: modelUsed || input.model,
+        maxOutputTokens: 8192,
+        temperature: 0.25,
+        responseMimeType: 'text/plain',
+        signal: input.signal,
+        suppressSwitchToast: input.suppressSwitchToast,
+        deadline,
+        report,
+        provider,
+        transport: input.transport,
+        callTimeoutMs: 80_000,
+        firstTokenTimeoutMs: 45_000,
+        idleTimeoutMs: 25_000,
+      });
+      report.recordCall(
+        polishCall.res,
+        'code-video-polish',
+        polishCall.startAbsMs,
+        false,
+        'Polishing motion'
+      );
+      report.recordStageTime('polish', performance.now() - tPol0);
+      modelUsed = polishCall.res.modelUsed || modelUsed;
+
+      const polishCheck = validateAndSmokeTest({
+        rawCode: polishCall.res.text,
+        plan: creativePlan,
+        aspect: input.aspect,
+        width,
+        height,
+        fps,
+        lowEndMode: Boolean(input.lowEndMode),
+      });
+      if (polishCheck.ok) {
+        finalCode = polishCheck.code;
+        report.qualityFixes += 1;
+      } else {
+        polishSkippedReason =
+          polishCheck.errors[0] || 'Polish output failed verification; kept verified code.';
+        report.reviewSkippedReason = polishSkippedReason;
+      }
+    }
+
+    if (report.writerCodeChars === undefined) {
+      report.writerCodeChars = finalCode.length;
+    }
+    if (report.codeTruncationCount === undefined) {
+      report.codeTruncationCount = 0;
+    }
+
+    const scenesSummary: GeneratedVideoCodeSceneSummary[] = creativePlan.scenes.map((s) => ({
+      id: s.id,
+      label: s.label,
+      start: s.start,
+      end: s.end,
+    }));
+
+    const videoCode: GeneratedVideoCode = GeneratedVideoCodeSchema.parse({
+      version: 1,
+      engine: 'canvas2d-code-v1',
+      code: finalCode,
+      meta: {
+        title: creativePlan.title,
+        aspect: input.aspect,
+        width,
+        height,
+        fps,
+        totalDuration: creativePlan.totalDuration,
+        language: creativePlan.language,
+        palette: creativePlan.palette,
+        fontFamily: creativePlan.fontFamily,
+        hasUploadedImage,
+        ...(input.uploadedImageId ? { uploadedImageId: input.uploadedImageId } : {}),
+        ...(skillLookHint ? { look: skillLookHint } : {}),
+        lowEndMode: Boolean(input.lowEndMode),
+        ...(creativePlan.customArtSpecs && Object.keys(creativePlan.customArtSpecs).length > 0
+          ? { customArtSpecs: creativePlan.customArtSpecs }
+          : {}),
+      },
+      scenesSummary,
+      visualPlan: creativePlan.visualStyle,
+      createdAt: new Date().toISOString(),
+    });
+
+    const usedLook = skillLookHint ?? creativePlan.creativeDirection?.lookId;
+    if (usedLook) {
+      rememberLookUsed(usedLook);
+    }
+
+    checkpoint.stages.polish = {
+      ...checkpoint.stages.polish,
+      status: checkpoint.stages.polish.status === 'SKIPPED' ? 'SKIPPED' : 'COMPLETED',
+      completedAt: new Date().toISOString(),
+      error: undefined,
+      output: {
+        finalCode,
+        videoCode,
+        modelUsed,
+        ...(polishSkippedReason ? { skippedReason: polishSkippedReason } : {}),
+      },
+    };
+    checkpoint.status = 'COMPLETED';
+    checkpoint.currentStage = null;
+    checkpoint.lastPercent = 100;
+    checkpoint.modelUsed = modelUsed;
+    checkpoint.completedAt = new Date().toISOString();
+    checkpoint.lastError = undefined;
+    checkpoint.resultVideoCode = videoCode;
+    await persistCheckpoint();
+
+    if (creativePlan.scriptMap) {
+      const finalCov = evaluateBeatCoverage({
+        scriptMap: creativePlan.scriptMap,
+        scenes: creativePlan.scenes,
+        generatedCode: finalCode,
+      });
+      creativePlan.scriptMap.coverage = {
+        totalBeats: finalCov.totalBeats,
+        coveredBeatIds: finalCov.coveredBeatIds,
+        uncoveredBeatIds: finalCov.uncoveredBeatIds,
+        beatCoveragePct: finalCov.beatCoveragePct,
+        factsCoveredPct: finalCov.factsCoveredPct,
+        missingNumbers: finalCov.missingNumbers,
+        missingEntities: finalCov.missingEntities,
+        repairApplied: Boolean(creativePlan.scriptMap.coverage?.repairApplied),
+      };
+      report.factsCoveredPct = finalCov.factsCoveredPct;
+      report.beatCount = finalCov.totalBeats;
+      report.coveredBeatCount = finalCov.coveredBeatIds.length;
+      report.uncoveredBeatIds = finalCov.uncoveredBeatIds;
+      report.beatCoveragePct = finalCov.beatCoveragePct;
+    }
+
+    report.fallbackUsed = false;
+    report.retryWaitExtensionMs = deadline.retryWaitExtensionMs;
+    report.deadlineMs = deadline.effectiveBudgetMs();
+    const finalReport = report.toReport();
+    try {
+      const { useAppStore } = await import('@/store/useAppStore');
+      useAppStore.getState().setLastGenerationReport(finalReport);
+    } catch {
+      // Optional store in isolated tests
+    }
+
+    emitProgress({
+      stage: 'preview',
+      stageLabel: 'Ready',
+      message: 'Ready!',
+      percent: 100,
+      totalScenes: scenesSummary.length,
+      modelUsed,
+      estimatedRemainingSec: 0,
+    });
+
+    return {
+      videoCode,
+      plan: {
+        title: videoCode.meta.title,
+        language: videoCode.meta.language,
+        targetDuration: videoCode.meta.totalDuration,
+        sceneCount: scenesSummary.length,
+      },
+      modelUsed,
+      ...(polishMeta ? { polishMeta } : {}),
+      checkpoint,
+      ...(creativePlan.scriptMap ? { scriptMap: creativePlan.scriptMap } : {}),
+      report: finalReport,
+    };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      const activeStage = checkpoint.currentStage || findFirstIncompleteStage(checkpoint);
+      checkpoint.status = 'CANCELLED';
+      if (activeStage && checkpoint.stages[activeStage].status === 'RUNNING') {
+        checkpoint.stages[activeStage].status = 'PENDING';
+      }
+      await persistCheckpoint();
+      throw err;
+    }
+
+    const failedStage = checkpoint.currentStage || findFirstIncompleteStage(checkpoint) || 'understand';
+    const errInfo = classifyRetryableError(err, {
+      stage: failedStage,
+      model: modelUsed,
+      modelChain: [...report.modelChain],
+      attempts: report.calls,
+    });
+
+    checkpoint.status = 'FAILED';
+    checkpoint.stages[failedStage].status = 'FAILED';
+    checkpoint.stages[failedStage].error = errInfo;
+    checkpoint.lastError = errInfo;
+    if (checkpoint.lastPercent >= 100) {
+      checkpoint.lastPercent = 95;
+    }
+    await persistCheckpoint();
+
+    report.recordError(err);
+    report.fallbackUsed = false;
+    report.retryWaitExtensionMs = deadline.retryWaitExtensionMs;
+    report.deadlineMs = deadline.effectiveBudgetMs();
+    try {
+      const { useAppStore } = await import('@/store/useAppStore');
+      useAppStore.getState().setLastGenerationReport(report.toReport());
+    } catch {
+      // Optional store in isolated tests
+    }
+    throw err;
+  }
+}
+
+export async function editGeneratedVideoCode(params: {
+  videoCode: GeneratedVideoCode;
+  instruction: string;
+  model?: string;
+  signal?: AbortSignal;
+  provider?: LlmProvider;
+  transport?: GeminiStreamTransport;
+}): Promise<{ videoCode: GeneratedVideoCode; modelUsed: string }> {
+  const cleanInstruction = params.instruction.trim();
+  if (!cleanInstruction) {
+    throw new Error('Enter what you want AI to change.');
+  }
+
+  const provider = resolveProvider(params.provider, params.transport);
+  const deadline = new GlobalDeadline(110_000);
+  const report = new ReportAccumulator();
+
+  const editPrompt = `You are modifying an existing HTML5 Canvas 2D \`renderFrame(ctx, state, api)\` JavaScript program for JEXRA Studio.
+
+User requested change:
+"${cleanInstruction}"
+
+Video metadata:
+- Title: ${params.videoCode.meta.title}
+- Language: ${params.videoCode.meta.language}
+- Dimensions: ${params.videoCode.meta.width}x${params.videoCode.meta.height} (${params.videoCode.meta.aspect})
+- Duration: ${params.videoCode.meta.totalDuration}s
+
+Rules:
+1. Apply ONLY what the user asked for. Keep everything else working smoothly.
+2. Keep \`function renderFrame(ctx, state, api)\` deterministic and free of browser/DOM globals (window, document, fetch, eval, Function, constructor, __proto__, localStorage, indexedDB).
+3. Return ONLY the complete updated JavaScript code (no markdown fences, no explanation).
+
+Current Code:
+${params.videoCode.code}`;
+
+  const call = await executeStreamTextCall({
+    label: 'code-video-edit',
+    stage: 'Editing video code',
+    prompt: editPrompt,
+    model: params.model,
+    maxOutputTokens: 8192,
+    temperature: 0.25,
+    responseMimeType: 'text/plain',
+    signal: params.signal,
+    deadline,
+    report,
+    provider,
+    transport: params.transport,
+    callTimeoutMs: 80_000,
+    firstTokenTimeoutMs: 45_000,
+    idleTimeoutMs: 25_000,
+  });
+  report.recordCall(call.res, 'code-video-edit', call.startAbsMs, false, 'Editing video code');
+
+  const syntheticPlan: CreativeCodePlan = {
+    title: params.videoCode.meta.title,
+    language: (params.videoCode.meta.language as DetectedLanguage) || 'en',
+    totalDuration: params.videoCode.meta.totalDuration,
+    palette: params.videoCode.meta.palette,
+    fontFamily: params.videoCode.meta.fontFamily,
+    visualStyle: params.videoCode.visualPlan || '',
+    ...(params.videoCode.meta.customArtSpecs
+      ? { customArtSpecs: params.videoCode.meta.customArtSpecs }
+      : {}),
+    scenes: params.videoCode.scenesSummary.map((s) => ({
+      id: s.id,
+      label: s.label,
+      start: s.start,
+      end: s.end,
+      visualConcept: s.label,
+      primaryText: s.label,
+      secondaryText: '',
+      motif: 'custom',
+      transition: 'fade',
+    })),
+  };
+
+  let check = validateAndSmokeTest({
+    rawCode: call.res.text,
+    plan: syntheticPlan,
+    aspect: params.videoCode.meta.aspect,
+    width: params.videoCode.meta.width,
+    height: params.videoCode.meta.height,
+    fps: params.videoCode.meta.fps,
+    lowEndMode: params.videoCode.meta.lowEndMode,
+  });
+
+  if (!check.ok && !deadline.isExpired(4000)) {
+    const repairPrompts = buildRepairPrompt({
+      brokenCode: check.code || stripCodeMarkdownFences(call.res.text),
+      errors: check.errors,
+      plan: syntheticPlan,
+      width: params.videoCode.meta.width,
+      height: params.videoCode.meta.height,
+    });
+    const repairCall = await executeStreamTextCall({
+      label: 'code-video-edit-repair',
+      stage: 'Repairing edited video code',
+      prompt: repairPrompts.prompt,
+      systemInstruction: repairPrompts.systemInstruction,
+      model: call.res.modelUsed || params.model,
+      maxOutputTokens: 8192,
+      temperature: 0.2,
+      responseMimeType: 'text/plain',
+      signal: params.signal,
+      deadline,
+      report,
+      provider,
+      transport: params.transport,
+    });
+    report.recordCall(
+      repairCall.res,
+      'code-video-edit-repair',
+      repairCall.startAbsMs,
+      false,
+      'Repairing edited video code'
+    );
+    check = validateAndSmokeTest({
+      rawCode: repairCall.res.text,
+      plan: syntheticPlan,
+      aspect: params.videoCode.meta.aspect,
+      width: params.videoCode.meta.width,
+      height: params.videoCode.meta.height,
+      fps: params.videoCode.meta.fps,
+      lowEndMode: params.videoCode.meta.lowEndMode,
+    });
+  }
+
+  if (!check.ok) {
+    throw new LlmBadResponseError(
+      `AI edit produced invalid video code: ${check.errors[0] || 'Validation failed.'}`,
+      { model: call.res.modelUsed }
+    );
+  }
+
+  return {
+    videoCode: {
+      ...params.videoCode,
+      code: check.code,
+    },
+    modelUsed: call.res.modelUsed,
+  };
+}

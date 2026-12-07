@@ -1,0 +1,843 @@
+import { z } from 'zod';
+import {
+  AspectRatio,
+  DurationPreset,
+  ProjectSkillBriefSummary,
+  QualityMode,
+  VideoFps,
+  VideoResolution,
+} from '@/lib/types';
+import {
+  ContinuityNotes,
+  DetectedLanguage,
+  InputAnalysis,
+  ScriptMap,
+  VisualNeedType,
+} from '@/lib/engine/analysis';
+import type {
+  CameraMove,
+  ComplexityLevel,
+  CreativeDirection,
+  SceneComposition,
+  SceneMotionSpec,
+  SceneTypographySpec,
+  VisualMedium,
+} from '@/lib/engine/creativeDirection';
+import { LookId } from '@/lib/engine/looks';
+import { LlmAuthError, LlmBadResponseError, LlmError, LlmNetworkError, LlmOverloadedError, LlmRateLimitError, LlmTimeoutError } from '@/lib/llm/provider';
+import { validateGeneratedVideoCode } from './codeValidator';
+import {
+  CustomVectorArtSpec,
+  CustomVectorArtSpecSchema,
+  SceneArtEntry,
+  SceneArtEntrySchema,
+} from './customArtTypes';
+import { GeneratedVideoCode, GeneratedVideoCodeSchema } from './types';
+
+export const CHECKPOINT_VERSION = 1 as const;
+export const ACTIVE_CHECKPOINT_REF_STORAGE_KEY = 'jexra_active_generation_checkpoint_v1';
+
+export const PIPELINE_STAGE_ORDER = [
+  'understand',
+  'plan',
+  'build',
+  'polish',
+] as const;
+
+export type GenerationStageId = (typeof PIPELINE_STAGE_ORDER)[number];
+
+export type StageExecutionStatus =
+  | 'PENDING'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'SKIPPED';
+
+export type JobExecutionStatus =
+  | 'IDLE'
+  | 'RUNNING'
+  | 'FAILED'
+  | 'COMPLETED'
+  | 'CANCELLED';
+
+export interface CheckpointErrorInfo {
+  errorClass: string;
+  message: string;
+  isRetryable: boolean;
+  actionRequired?: 'fix_key' | 'change_model' | 'none';
+  stage?: GenerationStageId;
+  callLabel?: string;
+  model?: string;
+  modelChain?: string[];
+  attempts?: number;
+  technicalDetails?: string[];
+  timestamp: string;
+}
+
+export interface CheckpointPlannedScene {
+  id: string;
+  label: string;
+  start: number;
+  end: number;
+  visualConcept: string;
+  primaryText: string;
+  secondaryText: string;
+  motif: string;
+  transition: string;
+  beatIds?: string[];
+  narration?: string;
+  mainSubject?: string;
+  emphasisTarget?: string;
+  visualNeed?: VisualNeedType;
+  visualNeedReason?: string;
+  visualMedium?: VisualMedium;
+  composition?: SceneComposition;
+  camera?: CameraMove;
+  motion?: SceneMotionSpec;
+  typography?: SceneTypographySpec;
+  transitionIn?: string;
+  transitionOut?: string;
+  continuityNote?: string;
+  complexity?: ComplexityLevel;
+  art?: SceneArtEntry[];
+}
+
+export interface CheckpointCreativePlan {
+  title: string;
+  language: DetectedLanguage;
+  totalDuration: number;
+  palette: string[];
+  fontFamily: string;
+  visualStyle: string;
+  creativeDirection?: CreativeDirection;
+  customArtSpecs?: Record<string, CustomVectorArtSpec>;
+  scenes: CheckpointPlannedScene[];
+  continuityNotes?: ContinuityNotes;
+  scriptMap?: ScriptMap;
+}
+
+export interface CheckpointSkillPolishMeta {
+  skillId: string;
+  skillNameSnapshot: string;
+  skillContentHash: string;
+  skillBrief?: ProjectSkillBriefSummary;
+  originalInputText: string;
+  polishedInputText: string;
+  applied: boolean;
+  fallbackReason?: string;
+}
+
+export interface UnderstandStageOutput {
+  workingPrompt: string;
+  workingScript: string;
+  workingUpload: string;
+  skillDirectionNotes: string;
+  skillLookHint?: LookId;
+  polishMeta?: CheckpointSkillPolishMeta;
+  analysis: InputAnalysis;
+}
+
+export interface PlanStageOutput {
+  creativePlan: CheckpointCreativePlan;
+  modelUsed: string;
+}
+
+export interface BuildStageOutput {
+  workingRawCode?: string;
+  repairAttemptsDone?: number;
+  failedRepairModels?: string[];
+  verifiedCode?: string;
+  modelUsed?: string;
+}
+
+export interface PolishStageOutput {
+  finalCode: string;
+  videoCode: GeneratedVideoCode;
+  modelUsed: string;
+  skippedReason?: string;
+}
+
+export interface StageState<TOutput = unknown> {
+  status: StageExecutionStatus;
+  attempts: number;
+  startedAt?: string;
+  completedAt?: string;
+  error?: CheckpointErrorInfo;
+  output?: TOutput;
+}
+
+export interface CheckpointInputSnapshot {
+  title: string;
+  inputMode: 'describe' | 'script';
+  activeRawTextHash: string;
+  aspect: AspectRatio;
+  duration: DurationPreset;
+  customDurationSeconds?: number;
+  resolution: VideoResolution;
+  fps: VideoFps;
+  qualityMode: QualityMode;
+  skillId?: string | null;
+  skillContentHash?: string | null;
+  uploadedImageId?: string | null;
+}
+
+export interface GenerationCheckpoint {
+  version: 1;
+  jobId: string;
+  projectId?: string;
+  engine: 'canvas2d-code-v1';
+  inputFingerprint: string;
+  inputSnapshot: CheckpointInputSnapshot;
+  status: JobExecutionStatus;
+  currentStage: GenerationStageId | null;
+  lastPercent: number;
+  modelUsed?: string;
+  retryCount: number;
+  invalidationReason?: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+  lastError?: CheckpointErrorInfo;
+  stages: {
+    understand: StageState<UnderstandStageOutput>;
+    plan: StageState<PlanStageOutput>;
+    build: StageState<BuildStageOutput>;
+    polish: StageState<PolishStageOutput>;
+  };
+  resultVideoCode?: GeneratedVideoCode;
+}
+
+export interface CheckpointPersistenceAdapter {
+  save: (checkpoint: GenerationCheckpoint) => Promise<void>;
+  load: (jobId: string) => Promise<GenerationCheckpoint | null>;
+  loadLatest: () => Promise<GenerationCheckpoint | null>;
+  remove: (jobId: string) => Promise<void>;
+}
+
+export interface ActiveCheckpointRef {
+  jobId: string;
+  projectId?: string;
+  inputFingerprint: string;
+  status: JobExecutionStatus;
+  updatedAt: string;
+}
+
+export interface FingerprintInputParams {
+  title: string;
+  inputMode: 'describe' | 'script';
+  activeRawText: string;
+  aspect: AspectRatio;
+  duration: DurationPreset;
+  customDurationSeconds?: number;
+  resolution: VideoResolution;
+  fps: VideoFps;
+  qualityMode: QualityMode;
+  skillId?: string | null;
+  skillContentHash?: string | null;
+  uploadedImageId?: string | null;
+}
+
+const StageExecutionStatusSchema = z.enum([
+  'PENDING',
+  'RUNNING',
+  'COMPLETED',
+  'FAILED',
+  'SKIPPED',
+]);
+
+const JobExecutionStatusSchema = z.enum([
+  'IDLE',
+  'RUNNING',
+  'FAILED',
+  'COMPLETED',
+  'CANCELLED',
+]);
+
+const CheckpointErrorInfoSchema = z.object({
+  errorClass: z.string(),
+  message: z.string(),
+  isRetryable: z.boolean(),
+  actionRequired: z.enum(['fix_key', 'change_model', 'none']).optional(),
+  stage: z.enum(['understand', 'plan', 'build', 'polish']).optional(),
+  callLabel: z.string().optional(),
+  model: z.string().optional(),
+  modelChain: z.array(z.string()).optional(),
+  attempts: z.number().optional(),
+  technicalDetails: z.array(z.string()).optional(),
+  timestamp: z.string(),
+});
+
+const UnderstandOutputSchema = z.object({
+  workingPrompt: z.string(),
+  workingScript: z.string(),
+  workingUpload: z.string(),
+  skillDirectionNotes: z.string(),
+  skillLookHint: z.string().optional(),
+  polishMeta: z.record(z.string(), z.unknown()).optional(),
+  analysis: z.object({
+    language: z.enum(['bn', 'hi', 'ar', 'en']),
+    sourceText: z.string(),
+    wordCount: z.number(),
+    isScript: z.boolean(),
+    inputMode: z.enum(['describe', 'script']).optional(),
+    narrationSeconds: z.number(),
+    targetSeconds: z.number().positive(),
+    shotCount: z.number(),
+    wordsPerSecond: z.number(),
+    hasNumbers: z.boolean(),
+    isHowTo: z.boolean(),
+    scriptMap: z.unknown().optional(),
+  }),
+});
+
+const PlanOutputSchema = z.object({
+  creativePlan: z.object({
+    title: z.string().min(1),
+    language: z.enum(['bn', 'hi', 'ar', 'en']),
+    totalDuration: z.number().positive(),
+    palette: z.array(z.string()).min(1),
+    fontFamily: z.string().min(1),
+    visualStyle: z.string(),
+    continuityNotes: z.unknown().optional(),
+    scriptMap: z.unknown().optional(),
+    creativeDirection: z.unknown().optional(),
+    customArtSpecs: z.record(z.string(), CustomVectorArtSpecSchema).optional(),
+    scenes: z
+      .array(
+        z.object({
+          id: z.string().min(1),
+          label: z.string().min(1),
+          start: z.number().min(0),
+          end: z.number().positive(),
+          visualConcept: z.string(),
+          primaryText: z.string(),
+          secondaryText: z.string(),
+          motif: z.string(),
+          transition: z.string(),
+          beatIds: z.array(z.string()).optional(),
+          narration: z.string().optional(),
+          mainSubject: z.string().optional(),
+          emphasisTarget: z.string().optional(),
+          visualNeed: z.string().optional(),
+          visualNeedReason: z.string().optional(),
+          visualMedium: z.string().optional(),
+          composition: z.unknown().optional(),
+          camera: z.string().optional(),
+          motion: z.unknown().optional(),
+          typography: z.unknown().optional(),
+          transitionIn: z.string().optional(),
+          transitionOut: z.string().optional(),
+          continuityNote: z.string().optional(),
+          complexity: z.string().optional(),
+          art: z.array(SceneArtEntrySchema).optional(),
+        })
+      )
+      .min(1),
+  }),
+  modelUsed: z.string().min(1),
+});
+
+const BuildOutputSchema = z.object({
+  workingRawCode: z.string().optional(),
+  repairAttemptsDone: z.number().int().min(0).max(5).optional(),
+  failedRepairModels: z.array(z.string()).optional(),
+  verifiedCode: z.string().optional(),
+  modelUsed: z.string().optional(),
+});
+
+const PolishOutputSchema = z.object({
+  finalCode: z.string().min(40),
+  videoCode: GeneratedVideoCodeSchema,
+  modelUsed: z.string().min(1),
+  skippedReason: z.string().optional(),
+});
+
+function makeStageSchema<T extends z.ZodTypeAny>(outputSchema: T) {
+  return z.object({
+    status: StageExecutionStatusSchema,
+    attempts: z.number().int().min(0),
+    startedAt: z.string().optional(),
+    completedAt: z.string().optional(),
+    error: CheckpointErrorInfoSchema.optional(),
+    output: outputSchema.optional(),
+  });
+}
+
+export const GenerationCheckpointSchema = z.object({
+  version: z.literal(CHECKPOINT_VERSION),
+  jobId: z.string().min(1),
+  projectId: z.string().optional(),
+  engine: z.literal('canvas2d-code-v1'),
+  inputFingerprint: z.string().min(1),
+  inputSnapshot: z.object({
+    title: z.string(),
+    inputMode: z.enum(['describe', 'script']),
+    activeRawTextHash: z.string().min(1),
+    aspect: z.enum(['9:16', '16:9', '1:1', '4:5']),
+    duration: z.enum(['auto', '15s', '30s', '60s', 'custom']),
+    customDurationSeconds: z.number().optional(),
+    resolution: z.enum(['480p', '720p', '1080p']),
+    fps: z.union([z.literal(24), z.literal(30)]),
+    qualityMode: z.enum(['fast', 'best']),
+    skillId: z.string().nullable().optional(),
+    skillContentHash: z.string().nullable().optional(),
+    uploadedImageId: z.string().nullable().optional(),
+  }),
+  status: JobExecutionStatusSchema,
+  currentStage: z.enum(['understand', 'plan', 'build', 'polish']).nullable(),
+  lastPercent: z.number().min(0).max(100),
+  modelUsed: z.string().optional(),
+  retryCount: z.number().int().min(0),
+  invalidationReason: z.string().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  completedAt: z.string().optional(),
+  lastError: CheckpointErrorInfoSchema.optional(),
+  stages: z.object({
+    understand: makeStageSchema(UnderstandOutputSchema),
+    plan: makeStageSchema(PlanOutputSchema),
+    build: makeStageSchema(BuildOutputSchema),
+    polish: makeStageSchema(PolishOutputSchema),
+  }),
+  resultVideoCode: GeneratedVideoCodeSchema.optional(),
+});
+
+/**
+ * Deterministic cross-runtime 64-bit hash (works synchronously in Browser & Node).
+ */
+export function stableHashString(input: string): string {
+  let h1 = 0xdeadbeef ^ input.length;
+  let h2 = 0x41c6ce57 ^ input.length;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+export function buildInputSnapshot(params: FingerprintInputParams): CheckpointInputSnapshot {
+  const customDur =
+    params.duration === 'custom'
+      ? Math.max(5, Math.min(300, Math.round(params.customDurationSeconds || 45)))
+      : undefined;
+
+  return {
+    title: (params.title || '').trim(),
+    inputMode: params.inputMode,
+    activeRawTextHash: stableHashString((params.activeRawText || '').trim()),
+    aspect: params.aspect,
+    duration: params.duration,
+    ...(customDur !== undefined ? { customDurationSeconds: customDur } : {}),
+    resolution: params.resolution,
+    fps: params.fps,
+    qualityMode: params.qualityMode,
+    skillId: params.skillId ?? null,
+    skillContentHash: params.skillContentHash ?? null,
+    uploadedImageId: params.uploadedImageId || null,
+  };
+}
+
+export function computeInputFingerprint(params: FingerprintInputParams): string {
+  const snap = buildInputSnapshot(params);
+  return stableHashString(
+    JSON.stringify({
+      v: CHECKPOINT_VERSION,
+      engine: 'canvas2d-code-v1',
+      ...snap,
+    })
+  );
+}
+
+export function createCheckpointJobId(): string {
+  return `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function createInitialCheckpoint(params: {
+  jobId?: string;
+  projectId?: string;
+  fingerprintInput: FingerprintInputParams;
+  modelUsed?: string;
+}): GenerationCheckpoint {
+  const now = new Date().toISOString();
+  const inputSnapshot = buildInputSnapshot(params.fingerprintInput);
+  const inputFingerprint = computeInputFingerprint(params.fingerprintInput);
+
+  return {
+    version: CHECKPOINT_VERSION,
+    jobId: params.jobId || createCheckpointJobId(),
+    ...(params.projectId ? { projectId: params.projectId } : {}),
+    engine: 'canvas2d-code-v1',
+    inputFingerprint,
+    inputSnapshot,
+    status: 'RUNNING',
+    currentStage: 'understand',
+    lastPercent: 0,
+    ...(params.modelUsed ? { modelUsed: params.modelUsed } : {}),
+    retryCount: 0,
+    createdAt: now,
+    updatedAt: now,
+    stages: {
+      understand: { status: 'PENDING', attempts: 0 },
+      plan: { status: 'PENDING', attempts: 0 },
+      build: { status: 'PENDING', attempts: 0 },
+      polish: { status: 'PENDING', attempts: 0 },
+    },
+  };
+}
+
+export function findFirstIncompleteStage(
+  checkpoint: GenerationCheckpoint
+): GenerationStageId | null {
+  for (const stageId of PIPELINE_STAGE_ORDER) {
+    const st = checkpoint.stages[stageId];
+    if (st.status !== 'COMPLETED' && st.status !== 'SKIPPED') {
+      return stageId;
+    }
+  }
+  return null;
+}
+
+export function computeMonotonicPercent(prevPercent: number, nextPercent: number): number {
+  const safePrev = Number.isFinite(prevPercent) ? prevPercent : 0;
+  const safeNext = Number.isFinite(nextPercent) ? nextPercent : 0;
+  return Math.max(0, Math.min(100, Math.max(safePrev, safeNext)));
+}
+
+export function classifyRetryableError(
+  err: unknown,
+  opts?: { stage?: GenerationStageId; callLabel?: string; model?: string; modelChain?: string[]; attempts?: number; technicalDetails?: string[] }
+): CheckpointErrorInfo {
+  const msg = err instanceof Error ? err.message : String(err || 'Generation failed.');
+  const lower = msg.toLowerCase();
+
+  const isAuth =
+    err instanceof LlmAuthError ||
+    lower.includes('api key not valid') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('invalid api key') ||
+    lower.includes('permission denied') ||
+    /\b(401|403)\b/.test(lower);
+
+  const isQuotaOrOverload =
+    err instanceof LlmRateLimitError ||
+    err instanceof LlmOverloadedError ||
+    lower.includes('429') ||
+    lower.includes('503') ||
+    lower.includes('quota') ||
+    lower.includes('overload');
+
+  const isTimeoutOrNet =
+    err instanceof LlmTimeoutError ||
+    err instanceof LlmNetworkError ||
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('stalled') ||
+    lower.includes('budget') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('network');
+
+  const isValidation =
+    err instanceof LlmBadResponseError ||
+    lower.includes('describe your video') ||
+    lower.includes('paste your video script');
+
+  const errorClass =
+    err instanceof LlmError
+      ? err.errorClass
+      : err instanceof Error
+        ? err.name || 'Error'
+        : 'Error';
+
+  return {
+    errorClass,
+    message: msg,
+    isRetryable: isAuth ? false : isQuotaOrOverload || isTimeoutOrNet || !isValidation || Boolean(opts?.stage && opts.stage !== 'understand'),
+    actionRequired: isAuth ? 'fix_key' : isQuotaOrOverload ? 'change_model' : 'none',
+    stage: opts?.stage,
+    callLabel: opts?.callLabel ?? (err instanceof LlmError ? err.callLabel : undefined),
+    model: opts?.model ?? (err instanceof LlmError ? err.model : undefined),
+    modelChain: opts?.modelChain ?? (err instanceof LlmError ? err.modelChain : undefined),
+    attempts: opts?.attempts ?? (err instanceof LlmError ? err.attempts : undefined),
+    technicalDetails: opts?.technicalDetails,
+    timestamp: new Date().toISOString(),
+  };
+}
+
+export interface CheckpointCompatibilityResult {
+  compatible: boolean;
+  reason?: string;
+  firstIncompleteStage?: GenerationStageId | null;
+  checkpoint?: GenerationCheckpoint;
+}
+
+export function validateCheckpointCompatibility(
+  rawCheckpoint: unknown,
+  currentInput: FingerprintInputParams & { projectId?: string },
+  opts?: { allowCompleted?: boolean; allowCancelled?: boolean }
+): CheckpointCompatibilityResult {
+  const parsed = GenerationCheckpointSchema.safeParse(rawCheckpoint);
+  if (!parsed.success) {
+    return {
+      compatible: false,
+      reason: 'Saved checkpoint data was corrupted or from an older format — starting fresh.',
+    };
+  }
+
+  const cp = parsed.data as GenerationCheckpoint;
+
+  if (cp.status === 'COMPLETED' && !opts?.allowCompleted) {
+    return {
+      compatible: false,
+      reason: 'Previous generation already completed — starting a fresh generation.',
+    };
+  }
+
+  if (cp.status === 'CANCELLED' && !opts?.allowCancelled) {
+    return {
+      compatible: false,
+      reason: 'Previous generation was cancelled — starting fresh.',
+    };
+  }
+
+  if (currentInput.projectId && cp.projectId && currentInput.projectId !== cp.projectId) {
+    return {
+      compatible: false,
+      reason: 'Switched to a different project — starting fresh.',
+    };
+  }
+
+  const curSnap = buildInputSnapshot(currentInput);
+  const prevSnap = cp.inputSnapshot;
+
+  if (prevSnap.inputMode !== curSnap.inputMode) {
+    return {
+      compatible: false,
+      reason: 'Input mode changed between Describe and Script — starting fresh.',
+    };
+  }
+  if (prevSnap.activeRawTextHash !== curSnap.activeRawTextHash) {
+    return {
+      compatible: false,
+      reason:
+        curSnap.inputMode === 'script'
+          ? 'Your script changed since the last attempt — starting fresh.'
+          : 'Your description changed since the last attempt — starting fresh.',
+    };
+  }
+  if (prevSnap.title !== curSnap.title) {
+    return {
+      compatible: false,
+      reason: 'Project title changed since the last attempt — starting fresh.',
+    };
+  }
+  if ((prevSnap.skillId ?? null) !== (curSnap.skillId ?? null) || (prevSnap.skillContentHash ?? null) !== (curSnap.skillContentHash ?? null)) {
+    return {
+      compatible: false,
+      reason: 'Selected Skill changed or updated — starting fresh.',
+    };
+  }
+  if (prevSnap.aspect !== curSnap.aspect) {
+    return {
+      compatible: false,
+      reason: 'Video format (aspect ratio) changed — starting fresh.',
+    };
+  }
+  if (
+    prevSnap.duration !== curSnap.duration ||
+    prevSnap.customDurationSeconds !== curSnap.customDurationSeconds
+  ) {
+    return {
+      compatible: false,
+      reason: 'Video length changed — starting fresh.',
+    };
+  }
+  if (prevSnap.resolution !== curSnap.resolution || prevSnap.fps !== curSnap.fps) {
+    return {
+      compatible: false,
+      reason: 'Export resolution or FPS changed — starting fresh.',
+    };
+  }
+  if (prevSnap.qualityMode !== curSnap.qualityMode) {
+    return {
+      compatible: false,
+      reason: 'Quality mode changed between Fast and Best — starting fresh.',
+    };
+  }
+  if ((prevSnap.uploadedImageId ?? null) !== (curSnap.uploadedImageId ?? null)) {
+    return {
+      compatible: false,
+      reason: 'Attached reference image changed — starting fresh.',
+    };
+  }
+
+  const expectedFingerprint = computeInputFingerprint(currentInput);
+  if (cp.inputFingerprint !== expectedFingerprint) {
+    return {
+      compatible: false,
+      reason: 'Project settings changed since the last attempt — starting fresh.',
+    };
+  }
+
+  // Validate integrity of completed stage outputs so corrupted partial artifacts are never silently reused.
+  if (cp.stages.understand.status === 'COMPLETED' && !cp.stages.understand.output?.analysis) {
+    return {
+      compatible: false,
+      reason: 'Saved analysis output was incomplete — starting fresh.',
+    };
+  }
+  if (
+    cp.stages.plan.status === 'COMPLETED' &&
+    (!cp.stages.plan.output?.creativePlan ||
+      cp.stages.plan.output.creativePlan.scenes.length === 0)
+  ) {
+    return {
+      compatible: false,
+      reason: 'Saved video plan output was incomplete — starting fresh.',
+    };
+  }
+  const planCustomArtIds = cp.stages.plan.output?.creativePlan?.customArtSpecs
+    ? Object.keys(cp.stages.plan.output.creativePlan.customArtSpecs)
+    : [];
+  const polishCustomArtIds = cp.stages.polish.output?.videoCode?.meta?.customArtSpecs
+    ? Object.keys(cp.stages.polish.output.videoCode.meta.customArtSpecs)
+    : [];
+  const knownCustomArtIds = Array.from(new Set([...planCustomArtIds, ...polishCustomArtIds]));
+
+  if (cp.stages.build.status === 'COMPLETED') {
+    const verifiedCode = cp.stages.build.output?.verifiedCode;
+    if (!verifiedCode || !validateGeneratedVideoCode(verifiedCode, { knownCustomArtIds }).ok) {
+      return {
+        compatible: false,
+        reason: 'Saved scene code failed verification — starting fresh.',
+      };
+    }
+  }
+  if (cp.stages.polish.status === 'COMPLETED') {
+    const polishedVideo = cp.stages.polish.output?.videoCode;
+    if (!polishedVideo || !validateGeneratedVideoCode(polishedVideo.code, { knownCustomArtIds }).ok) {
+      return {
+        compatible: false,
+        reason: 'Saved polished video code failed verification — starting fresh.',
+      };
+    }
+  }
+
+  // Ensure monotonic stage order invariant (later stage cannot be COMPLETED if an earlier required stage is PENDING/FAILED)
+  let seenIncomplete = false;
+  for (const stageId of PIPELINE_STAGE_ORDER) {
+    const st = cp.stages[stageId];
+    if (seenIncomplete && st.status === 'COMPLETED') {
+      return {
+        compatible: false,
+        reason: `Checkpoint stage order was inconsistent at ${stageId} — starting fresh.`,
+      };
+    }
+    if (st.status !== 'COMPLETED' && st.status !== 'SKIPPED') {
+      seenIncomplete = true;
+    }
+  }
+
+  return {
+    compatible: true,
+    checkpoint: cp,
+    firstIncompleteStage: findFirstIncompleteStage(cp),
+  };
+}
+
+/**
+ * Strip any accidental secret fields before persisting checkpoints to device storage.
+ */
+export function sanitizeCheckpointForPersistence(
+  checkpoint: GenerationCheckpoint
+): GenerationCheckpoint {
+  const clone = JSON.parse(JSON.stringify(checkpoint)) as Record<string, unknown>;
+  delete clone.apiKey;
+  delete clone.geminiApiKey;
+  return clone as unknown as GenerationCheckpoint;
+}
+
+export function createMemoryCheckpointStore(
+  backingStore: Map<string, string> = new Map()
+): CheckpointPersistenceAdapter {
+  return {
+    async save(checkpoint) {
+      const clean = sanitizeCheckpointForPersistence(checkpoint);
+      backingStore.set(clean.jobId, JSON.stringify(clean));
+    },
+    async load(jobId) {
+      const raw = backingStore.get(jobId);
+      if (!raw) return null;
+      try {
+        const parsed = GenerationCheckpointSchema.safeParse(JSON.parse(raw));
+        return parsed.success ? (parsed.data as GenerationCheckpoint) : null;
+      } catch {
+        return null;
+      }
+    },
+    async loadLatest() {
+      let latest: GenerationCheckpoint | null = null;
+      for (const raw of backingStore.values()) {
+        try {
+          const parsed = GenerationCheckpointSchema.safeParse(JSON.parse(raw));
+          if (!parsed.success) continue;
+          const cp = parsed.data as GenerationCheckpoint;
+          if (!latest || cp.updatedAt.localeCompare(latest.updatedAt) > 0) {
+            latest = cp;
+          }
+        } catch {
+          // Ignore malformed row
+        }
+      }
+      return latest;
+    },
+    async remove(jobId) {
+      backingStore.delete(jobId);
+    },
+  };
+}
+
+export function saveActiveCheckpointRef(ref: ActiveCheckpointRef): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(ACTIVE_CHECKPOINT_REF_STORAGE_KEY, JSON.stringify(ref));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadActiveCheckpointRef(): ActiveCheckpointRef | null {
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_CHECKPOINT_REF_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ActiveCheckpointRef>;
+    if (typeof parsed.jobId !== 'string' || !parsed.jobId) return null;
+    return {
+      jobId: parsed.jobId,
+      ...(typeof parsed.projectId === 'string' ? { projectId: parsed.projectId } : {}),
+      inputFingerprint: typeof parsed.inputFingerprint === 'string' ? parsed.inputFingerprint : '',
+      status:
+        parsed.status === 'RUNNING' ||
+        parsed.status === 'FAILED' ||
+        parsed.status === 'COMPLETED' ||
+        parsed.status === 'CANCELLED'
+          ? parsed.status
+          : 'IDLE',
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearActiveCheckpointRef(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.removeItem(ACTIVE_CHECKPOINT_REF_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}

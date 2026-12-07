@@ -1,0 +1,381 @@
+import type { GeneratedVideoCode } from './codeVideo/types';
+import type { SceneDocument } from './sceneSchema';
+
+export type AspectRatio = '9:16' | '16:9' | '1:1' | '4:5';
+export type DurationPreset = 'auto' | '15s' | '30s' | '60s' | 'custom';
+export type ContentInputMode = 'describe' | 'script';
+export type ProjectMode = 'idea' | 'script' | 'upload';
+export type ProjectStatus = 'draft' | 'queued' | 'processing' | 'ready' | 'failed';
+export type KeyType = 'free' | 'paid';
+export type VideoResolution = '480p' | '720p' | '1080p';
+export type VideoFps = 24 | 30;
+export type ThemePreference = 'dark' | 'light' | 'system';
+
+export function toContentInputMode(mode: ProjectMode | ContentInputMode): ContentInputMode {
+  return mode === 'script' ? 'script' : 'describe';
+}
+
+export function toProjectMode(inputMode: ContentInputMode): ProjectMode {
+  return inputMode === 'script' ? 'script' : 'idea';
+}
+
+export interface Profile {
+  id: string;
+  name: string | null;
+  avatar_url: string | null;
+}
+
+export type SkillFit = 'high' | 'medium' | 'low';
+
+export interface SkillOutlineItem {
+  id: string;
+  index: number;
+  title: string;
+  firstLine: string;
+  charCount: number;
+  byteCount: number;
+  fileName: string;
+}
+
+export interface SkillSectionRecord {
+  key: string;
+  skillId: string;
+  sectionId: string;
+  index: number;
+  title: string;
+  firstLine: string;
+  text: string;
+  charCount: number;
+  byteCount: number;
+  fileName: string;
+  keywords: string[];
+}
+
+export interface SkillRecord {
+  id: string;
+  name: string;
+  fileNames: string[];
+  totalBytes: number;
+  totalChars: number;
+  sectionCount: number;
+  outline: SkillOutlineItem[];
+  keywordIndex: Record<string, string[]>;
+  contentHash: string;
+  createdAt: string;
+  updatedAt: string;
+  /** Optional tombstone marker kept only for safe cleanup during IDB v5 migration */
+  deleted?: boolean;
+}
+
+export interface SkillDirection {
+  tone: string;
+  structure: string;
+  pacing: string;
+  visualNotes: string;
+  lookHint: string | null;
+}
+
+export interface SkillBrief {
+  polishedText: string;
+  direction: SkillDirection;
+  appliedSections: string[];
+  howApplied: string;
+  fit: SkillFit;
+  warnings: string[];
+}
+
+export interface ProjectSkillBriefSummary {
+  appliedSections: string[];
+  howApplied: string;
+  fit: SkillFit;
+  warnings: string[];
+  direction: SkillDirection;
+}
+
+export interface ProjectSceneData {
+  prompt?: string;
+  script?: string;
+  uploadedFileName?: string;
+  uploadedFileType?: 'text' | 'image';
+  uploadedImageId?: string;
+  uploadedTextPreview?: string;
+  uploadedImagePreview?: string;
+  customDurationSeconds?: number;
+  resolution?: VideoResolution;
+  fps?: VideoFps;
+  templateId?: string;
+  skillId?: string | null;
+  skillNameSnapshot?: string;
+  skillContentHash?: string;
+  skillBrief?: ProjectSkillBriefSummary;
+  /** Legacy field kept only so old saved projects open without errors */
+  skillPromptSnapshot?: string;
+  originalInputText?: string;
+  polishedInputText?: string;
+  /** Legacy ignored fields kept for reading old saved projects */
+  style?: string;
+  paletteId?: string;
+  pace?: string;
+  generatedScene?: SceneDocument;
+  generatedVideoCode?: GeneratedVideoCode;
+  generatedModelUsed?: string;
+}
+
+export interface ProjectRecord {
+  id: string;
+  user_id: string;
+  title: string;
+  mode: ProjectMode;
+  aspect: AspectRatio;
+  duration: string;
+  model: string | null;
+  scene: ProjectSceneData | string | null;
+  status: ProjectStatus;
+  created_at: string;
+  unsynced?: boolean;
+  syncError?: string;
+}
+
+export interface SaveErrorInfo {
+  code?: string;
+  message: string;
+  timestamp: string;
+}
+
+export type ExportPhase = 'configure' | 'encode' | 'flush' | 'finalize' | 'transfer';
+
+export interface ExportErrorInfo {
+  phase: ExportPhase;
+  frameIndex: number;
+  errorName: string;
+  errorMessage: string;
+  attempt?: number;
+  attemptLabel?: string;
+  codec?: string;
+  timestamp: string;
+}
+
+export interface ModelChainAttemptInfo {
+  model: string;
+  elapsedMs: number;
+  status: 'ok' | 'switched' | 'failed';
+  switchReason?: string;
+}
+
+export interface EngineCallLogItem {
+  id: string;
+  label: string;
+  stage?: string;
+  startMs: number;
+  durationMs: number;
+  model: string;
+  attempts?: number;
+  waitedMs?: number;
+  modelChain?: string[];
+  modelTimings?: ModelChainAttemptInfo[];
+  switchReasons?: string[];
+  usedFallback?: boolean;
+  promptTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  finishReason: string;
+  status: 'ok' | 'salvaged' | 'error' | 'timeout' | 'aborted';
+  timeoutPhase?: 'ttft' | 'stream_idle' | 'per_call_cap' | 'global_deadline';
+  sawOverload?: boolean;
+  error?: string;
+}
+
+export type QualityMode = 'fast' | 'best';
+
+export interface ContentGuardCounts {
+  emptyFixed: number;
+  placeholderFixed: number;
+  languageFixed: number;
+  rewrittenShots: number;
+  dropped: number;
+}
+
+export interface EngineGenerationReport {
+  calls: number;
+  attemptsPerCall?: number[];
+  waitedMs?: number;
+  retryWaitExtensionMs?: number;
+  modelChain?: string[];
+  switchReasons?: string[];
+  usedFallback?: boolean;
+  factsCoveredPct?: number;
+  beatCount?: number;
+  segmentCount?: number;
+  coveredBeatCount?: number;
+  uncoveredBeatIds?: string[];
+  beatCoveragePct?: number;
+  coverageRepairUsed?: boolean;
+  visualNeedsSummary?: Record<string, number>;
+  contentKind?: string;
+  directionSummary?: string;
+  skillUsed?: boolean;
+  skillConflicts?: string[];
+  diversityScoreBefore?: number;
+  diversityScore?: number;
+  diversityDetail?: {
+    distinctMotifs: number;
+    distinctMediums: number;
+    distinctLayouts: number;
+    maxConsecutiveRepeat: number;
+    sceneCount: number;
+  };
+  validatorFindings?: string[];
+  localFixesApplied?: string[];
+  targetedCorrectionUsed?: boolean;
+  planPromptTokens?: number;
+  planOutputTokens?: number;
+  planTimeMs?: number;
+  promptTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  finishReason: string;
+  stageTimesMs: Record<string, number>;
+  modelUsed: string;
+  look: string;
+  shotsPerKind: Record<string, number>;
+  componentsUsed: Record<string, number>;
+  qualityFixes: number;
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+  lastError?: string;
+  errorClass?: string;
+  timeoutStage?: string;
+  timeoutCallLabel?: string;
+  timeoutPhase?: 'ttft' | 'stream_idle' | 'per_call_cap' | 'global_deadline';
+  sawOverload?: boolean;
+  qualityMode?: QualityMode;
+  freeShotsCount?: number;
+  contentGuardCounts?: ContentGuardCounts;
+  reviewTokens?: number;
+  reviewDurationMs?: number;
+  reviewSkippedReason?: string;
+  staticFixes?: number;
+  requestedDurationSec?: number;
+  actualDurationSec?: number;
+  shotsPlannedCount?: number;
+  shotsKeptCount?: number;
+  wordBudgetTrims?: number;
+  lengthDropsCount?: number;
+  warnings?: string[];
+  textOnlyBeforePercent?: number;
+  textOnlyAfterPercent?: number;
+  artIdsByScene?: Record<string, string[]>;
+  artCatalogHits?: number;
+  artCustomSpecsCount?: number;
+  artFallbacksCount?: number;
+  artSpecValidationNotes?: string[];
+  artCallTokens?: number;
+  artCallTimeMs?: number;
+  writerCodeChars?: number;
+  codeTruncationCount?: number;
+  deadlineMs?: number;
+  totalDurationMs?: number;
+  callTimeline: EngineCallLogItem[];
+  createdAt: string;
+}
+
+export interface ExportedVideoRecord {
+  id: string;
+  projectId: string;
+  title: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  width: number;
+  height: number;
+  fps: number;
+  duration: number;
+  engine: 'webcodecs' | 'mediarecorder';
+  createdAt: string;
+}
+
+export interface GeminiModel {
+  id: string;
+  name: string;
+  displayName: string;
+  description: string;
+  inputTokenLimit?: number;
+  outputTokenLimit?: number;
+  supportedGenerationMethods: string[];
+}
+
+export interface RecentAccount {
+  id: string;
+  email: string;
+  name: string;
+  avatar_url: string | null;
+  lastUsedAt: string;
+}
+
+export interface VideoTemplate {
+  id: string;
+  title: string;
+  subtitle: string;
+  category: string;
+  aspect: AspectRatio;
+  duration: DurationPreset;
+  mode: ProjectMode;
+  starterContent: string;
+  gradientClass: string;
+  accentHex: string;
+}
+
+export interface ToastItem {
+  id: string;
+  type: 'info' | 'success' | 'warning' | 'error';
+  title: string;
+  message?: string;
+  durationMs?: number;
+  actionLabel?: string;
+  onAction?: () => void;
+}
+
+export interface AppSettings {
+  selectedModel: string;
+  backupEnabled: boolean;
+  retryCount: 1 | 2 | 3;
+  fallbackOrder: string[];
+  defaultResolution: VideoResolution;
+  defaultFps: VideoFps;
+  lowEndMode: boolean;
+  lowEndAutoDetected: boolean;
+  quality: QualityMode;
+  /** Legacy field kept for reading/migrating saved settings */
+  reviewWithAi?: boolean;
+  theme: ThemePreference;
+}
+
+export interface NewProjectDraft {
+  id?: string;
+  title: string;
+  mode: ProjectMode;
+  aspect: AspectRatio;
+  duration: DurationPreset;
+  customDurationSeconds: number;
+  promptText: string;
+  scriptText: string;
+  uploadedFileName: string;
+  uploadedFileType: 'text' | 'image' | null;
+  uploadedImageId: string;
+  uploadedTextContent: string;
+  uploadedImageDataUrl: string;
+  templateId?: string;
+  selectedSkillId?: string | null;
+  skillId?: string | null;
+  skillNameSnapshot?: string;
+  skillContentHash?: string;
+  skillBrief?: ProjectSkillBriefSummary;
+  /** Legacy field kept only for viewing old projects */
+  skillPromptSnapshot?: string;
+  originalInputText?: string;
+  polishedInputText?: string;
+  generatedScene: SceneDocument | null;
+  generatedVideoCode: GeneratedVideoCode | null;
+  generatedModelUsed: string | null;
+}
