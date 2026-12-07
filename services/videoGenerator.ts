@@ -126,10 +126,16 @@ function buildTechnicalDetails(params: {
   if (params.modelTimings && params.modelTimings.length > 0) {
     lines.push(
       `Model chain: ${params.modelTimings
-        .map(
-          (t) =>
-            `${t.model} (${t.switchReason || t.status}, ${(t.elapsedMs / 1000).toFixed(1)}s)`
-        )
+        .map((t) => {
+          const reason = t.endReason || t.switchReason || t.status;
+          const actualSec = ((t.actualWindowMs ?? t.elapsedMs) / 1000).toFixed(1);
+          const cfgPart = t.configuredWindowMs
+            ? ` / ${Math.round(t.configuredWindowMs / 1000)}s window`
+            : '';
+          const attemptsPart = t.attemptCount && t.attemptCount > 1 ? `, ${t.attemptCount} tries` : '';
+          const thinkPart = t.thinkingAdjusted ? ', thinking adjusted' : '';
+          return `${t.model} (${reason}, ${actualSec}s${cfgPart}${attemptsPart}${thinkPart})`;
+        })
         .join(' -> ')}`
     );
   } else if (params.modelChain && params.modelChain.length > 0) {
@@ -266,10 +272,12 @@ function describeGeneratorErrorRaw(
     ? ' No backup models are selected in Settings — open Settings -> Models to select backup models or switch your primary model.'
     : '';
   const allTriedSummary =
-    modelTimings && modelTimings.length > 1
-      ? ` Tried: ${modelTimings
-          .map((t) => `${t.model} (${t.switchReason || 'failed'})`)
-          .join('; ')}.`
+    modelTimings && modelTimings.length > 0
+      ? modelTimings.length > 1
+        ? ` Models tried: ${modelTimings
+            .map((t) => `${t.model}: ${t.endReason || t.switchReason || t.status}`)
+            .join('; ')}.`
+        : ''
       : '';
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -363,8 +371,8 @@ function describeGeneratorErrorRaw(
   if (err instanceof LlmRateLimitError) {
     const waitSec = err.retryAfterSec ?? 20;
     const msg = err.isDailyQuota
-      ? `Free daily limit reached for ${currentModel}. Switch to a lighter model or use Basic layout (no AI).${noBackupMsg}`
-      : `Free limit reached for ${currentModel}. Wait ${waitSec} seconds or use a lighter model.${noBackupMsg}`;
+      ? `Free daily limit reached for ${currentModel}. Switch to a lighter model or use Basic layout (no AI).${allTriedSummary}${noBackupMsg}`
+      : `Free limit reached for ${currentModel}. Wait ${waitSec} seconds or use a lighter model.${allTriedSummary}${noBackupMsg}`;
     return {
       errorClass: err.errorClass,
       message: msg,
@@ -387,6 +395,8 @@ function describeGeneratorErrorRaw(
         callLabel,
         model: currentModel,
         modelChain,
+        modelTimings,
+        switchReasons,
         attempts,
         waitedMs,
         elapsedMs,
@@ -422,6 +432,8 @@ function describeGeneratorErrorRaw(
         callLabel,
         model: currentModel,
         modelChain,
+        modelTimings,
+        switchReasons,
         attempts,
         waitedMs,
         elapsedMs,
@@ -523,7 +535,7 @@ function describeGeneratorErrorRaw(
   if (err instanceof LlmNetworkError) {
     return {
       errorClass: err.errorClass,
-      message: `Network error while reaching the AI service. Check your connection and tap Try again.${noBackupMsg}`,
+      message: `Unable to reach Google's AI service. Check your connection and tap Try again.${allTriedSummary}${noBackupMsg}`,
       isAuthError: false,
       isRateLimit: false,
       isOverloaded: false,
@@ -541,6 +553,8 @@ function describeGeneratorErrorRaw(
         callLabel,
         model: currentModel,
         modelChain,
+        modelTimings,
+        switchReasons,
         attempts,
         waitedMs,
         elapsedMs,

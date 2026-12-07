@@ -160,6 +160,11 @@ export interface ModelChainAttemptInfo {
   elapsedMs: number;
   status: 'ok' | 'switched' | 'failed';
   switchReason?: string;
+  configuredWindowMs?: number;
+  actualWindowMs?: number;
+  endReason?: string;
+  thinkingAdjusted?: boolean;
+  attemptCount?: number;
 }
 
 export interface EngineCallLogItem {
@@ -175,6 +180,7 @@ export interface EngineCallLogItem {
   modelTimings?: ModelChainAttemptInfo[];
   switchReasons?: string[];
   usedFallback?: boolean;
+  thinkingAdjusted?: boolean;
   promptTokens: number;
   outputTokens: number;
   thoughtTokens: number;

@@ -49,7 +49,11 @@ import {
   SceneDocument,
   SceneItem,
 } from '@/lib/sceneSchema';
-import { fetchGeminiModels } from '@/services/gemini';
+import {
+  clearUnavailableModelsForKey,
+  fetchGeminiModels,
+  filterAvailableModelsForKey,
+} from '@/services/gemini';
 import {
   describeGeneratorError,
   editCodeVideoProject,
@@ -143,6 +147,7 @@ export function NewProjectView() {
   const hasApiKey = useAppStore((s) => s.hasApiKey);
   const models = useAppStore((s) => s.models);
   const modelsLoading = useAppStore((s) => s.modelsLoading);
+  const unavailableModels = useAppStore((s) => s.unavailableModels);
   const settings = useAppStore((s) => s.settings);
   const draft = useAppStore((s) => s.draft);
   const skills = useAppStore((s) => s.skills);
@@ -151,6 +156,7 @@ export function NewProjectView() {
   const updateSettings = useAppStore((s) => s.updateSettings);
   const setModels = useAppStore((s) => s.setModels);
   const setModelsLoading = useAppStore((s) => s.setModelsLoading);
+  const syncUnavailableModelsForKey = useAppStore((s) => s.syncUnavailableModelsForKey);
   const setLastSaveError = useAppStore((s) => s.setLastSaveError);
   const addToast = useAppStore((s) => s.addToast);
 
@@ -179,6 +185,7 @@ export function NewProjectView() {
   const [genError, setGenError] = useState('');
   const [genErrorInfo, setGenErrorInfo] = useState<GeneratorErrorActionInfo | null>(null);
   const [techDetailsOpen, setTechDetailsOpen] = useState(false);
+  const [changeModelOpen, setChangeModelOpen] = useState(false);
   const [testingKeyInline, setTestingKeyInline] = useState(false);
   const [indexedDbPreviewUrl, setIndexedDbPreviewUrl] = useState('');
 
@@ -409,7 +416,19 @@ export function NewProjectView() {
     };
   }, [draft.uploadedImageId, draft.uploadedImageDataUrl]);
 
-  const eligibleModels = models;
+  useEffect(() => {
+    if (!hydrated) return;
+    loadEncryptedApiKey()
+      .then((key) => {
+        syncUnavailableModelsForKey(key || '');
+      })
+      .catch(() => undefined);
+  }, [hydrated, hasApiKey, syncUnavailableModelsForKey]);
+
+  const { available: eligibleModels, hiddenCount: hiddenUnavailableCount } = useMemo(
+    () => filterAvailableModelsForKey(models, unavailableModels),
+    [models, unavailableModels]
+  );
 
   const activeModel = useMemo(() => {
     if (eligibleModels.some((m) => m.id === settings.selectedModel)) {
@@ -644,6 +663,8 @@ export function NewProjectView() {
         });
         return;
       }
+      clearUnavailableModelsForKey(apiKey);
+      syncUnavailableModelsForKey(apiKey);
       const fetched = await fetchGeminiModels(apiKey);
       await setModels(fetched);
       addToast({
@@ -884,6 +905,7 @@ export function NewProjectView() {
     setGenError('');
     setGenErrorInfo(null);
     setTechDetailsOpen(false);
+    setChangeModelOpen(false);
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -1124,6 +1146,8 @@ export function NewProjectView() {
         });
         return;
       }
+      clearUnavailableModelsForKey(savedKey);
+      syncUnavailableModelsForKey(savedKey);
       const fetched = await fetchGeminiModels(savedKey);
       await setModels(fetched);
       addToast({
@@ -1541,14 +1565,6 @@ Rules:
   if (generating) {
     const isErrorStage = genProgress.stage === 'error';
     const pct = Math.max(0, Math.min(100, genProgress.percent ?? 0));
-    const remainingSec =
-      !isErrorStage && pct < 100
-        ? genProgress.estimatedRemainingSec !== undefined
-          ? genProgress.estimatedRemainingSec
-          : pct >= 5 && genElapsedSec > 0
-            ? Math.max(1, Math.round((genElapsedSec * (100 - pct)) / pct))
-            : null
-        : null;
 
     const frameSizeClass =
       draft.aspect === '16:9'
@@ -1672,8 +1688,7 @@ Rules:
               </p>
             )}
             <p className="text-xs text-[var(--jx-text-2)]">
-              {pct}% complete
-              {remainingSec !== null ? ` · ~${remainingSec}s remaining` : ''}
+              {pct}% complete{genElapsedSec > 0 ? ` · ${genElapsedSec}s elapsed` : ''}
             </p>
             <p className="font-mono text-[11px] text-[var(--jx-text-3)]">
               {genProgress.modelUsed || activeModel || 'Gemini'}
@@ -1737,6 +1752,16 @@ Rules:
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>Try again</span>
               </button>
+              {eligibleModels.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setChangeModelOpen((v) => !v)}
+                  className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Change model</span>
+                </button>
+              )}
               {genErrorInfo?.suggestedLiteModel &&
                 (genErrorInfo.isOverloaded || genErrorInfo.isRateLimit || genErrorInfo.isTimeout) && (
                   <button
@@ -1771,6 +1796,33 @@ Rules:
                 Open Settings
               </Link>
             </div>
+            {changeModelOpen && eligibleModels.length > 0 && (
+              <div className="pt-2 border-t border-[var(--jx-border)] text-left space-y-1.5">
+                <p className="text-[11px] font-medium text-[var(--jx-text-3)]">
+                  Pick a model and resume from saved stage:
+                </p>
+                <div className="max-h-40 overflow-y-auto rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] divide-y divide-[var(--jx-border)]">
+                  {eligibleModels.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() =>
+                        void handleGenerate({
+                          overrideModel: m.id,
+                          resume: true,
+                        })
+                      }
+                      className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 text-xs font-mono hover:bg-[var(--jx-surface)] ${
+                        m.id === activeModel ? 'text-[var(--jx-accent)] font-semibold' : 'text-[var(--jx-text)]'
+                      }`}
+                    >
+                      <span className="truncate">{m.id}</span>
+                      {m.id === activeModel && <span className="text-[10px] shrink-0">Current</span>}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -1972,6 +2024,12 @@ Rules:
             )}
           </div>
         </section>
+
+        {hiddenUnavailableCount > 0 && (
+          <p className="-mt-3 px-1 text-[11px] text-[var(--jx-text-3)]">
+            {hiddenUnavailableCount} model{hiddenUnavailableCount === 1 ? '' : 's'} hidden (not available for your key)
+          </p>
+        )}
 
         {/* 1. New Project Header */}
         <header className="space-y-1 pt-0.5">

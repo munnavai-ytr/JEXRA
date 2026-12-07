@@ -21,12 +21,19 @@ import { SceneDocumentSchema } from '@/lib/sceneSchema';
 import {
   deleteSkillAndSections,
   loadCachedValue,
+  loadEncryptedApiKey,
   loadLocalSkills,
   renameLocalSkill,
   saveCachedValue,
 } from '@/lib/cryptoVault';
 import { validateSkillName } from '@/lib/skills';
-import { reconcileFallbackOrderWithRemoved } from '@/services/gemini';
+import {
+  filterAvailableModelsForKey,
+  getApiKeyFingerprint,
+  getUnavailableModelsForKey,
+  normalizeModelId,
+  reconcileFallbackOrderWithRemoved,
+} from '@/services/gemini';
 import {
   DEFAULT_APP_SETTINGS,
   parseAndMigrateSettingsJson,
@@ -38,6 +45,7 @@ const SETTINGS_STORAGE_KEY = 'jexra_app_settings_v1';
 const RECENT_ACCOUNTS_KEY = 'jexra_recent_accounts_v1';
 const NEW_PROJECT_DRAFT_KEY = 'jexra_new_project_draft_v1';
 const CACHED_MODELS_ID = 'gemini_models_cache_v1';
+const notifiedUnavailableForKey = new Set<string>();
 
 let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -139,6 +147,8 @@ interface AppState {
   apiKeyUpdatedAt: string | null;
   models: GeminiModel[];
   modelsLoading: boolean;
+  unavailableModels: string[];
+  unavailableKeyFingerprint: string | null;
   removedStaleBackupModels: string[];
   dismissStaleBackupNotice: () => void;
 
@@ -167,6 +177,8 @@ interface AppState {
   setHasApiKey: (exists: boolean, updatedAt?: string | null) => void;
   setModels: (models: GeminiModel[]) => Promise<void>;
   setModelsLoading: (loading: boolean) => void;
+  syncUnavailableModelsForKey: (apiKey: string) => void;
+  reconcileUnavailableModel: (unavailableModelId: string, apiKey: string) => void;
   setProjects: (projects: ProjectRecord[]) => void;
   setProjectsLoading: (loading: boolean) => void;
   setLastSaveError: (err: SaveErrorInfo | null) => void;
@@ -225,6 +237,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   apiKeyUpdatedAt: null,
   models: [],
   modelsLoading: false,
+  unavailableModels: [],
+  unavailableKeyFingerprint: null,
   removedStaleBackupModels: [],
   dismissStaleBackupNotice: () => set({ removedStaleBackupModels: [] }),
 
@@ -362,6 +376,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       draft: restoredDraft ?? state.draft,
       hydrated: true,
     }));
+
+    loadEncryptedApiKey()
+      .then((key) => {
+        if (key) {
+          get().syncUnavailableModelsForKey(key);
+        }
+      })
+      .catch(() => undefined);
   },
 
   setAuthSession: (user, profile) => {
@@ -435,6 +457,89 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setModelsLoading: (modelsLoading) => set({ modelsLoading }),
+
+  syncUnavailableModelsForKey: (apiKey) => {
+    const clean = apiKey.trim();
+    if (!clean) {
+      set({ unavailableModels: [], unavailableKeyFingerprint: null });
+      return;
+    }
+    const fp = getApiKeyFingerprint(clean);
+    const hidden = getUnavailableModelsForKey(clean);
+    set({ unavailableModels: hidden, unavailableKeyFingerprint: fp });
+  },
+
+  reconcileUnavailableModel: (unavailableModelId, apiKey) => {
+    const clean = apiKey.trim();
+    const normUnavailable = normalizeModelId(unavailableModelId);
+    if (!clean || !normUnavailable) return;
+
+    const fp = getApiKeyFingerprint(clean);
+    const activeHidden = getUnavailableModelsForKey(clean);
+    const state = get();
+    const { available } = filterAvailableModelsForKey(state.models, activeHidden);
+    const availableIds = new Set(available.map((m) => normalizeModelId(m.id)));
+
+    const curSelectedNorm = normalizeModelId(state.settings.selectedModel);
+    const curFallbacks = state.settings.fallbackOrder || [];
+    const nextFallbacks = curFallbacks.filter(
+      (id) => !activeHidden.includes(normalizeModelId(id))
+    );
+
+    let nextSelected = state.settings.selectedModel;
+    let primaryReplacedWith: string | null = null;
+    const removedBackup = curFallbacks.some((id) => normalizeModelId(id) === normUnavailable);
+
+    if (curSelectedNorm === normUnavailable) {
+      const replacement =
+        nextFallbacks.find((id) => availableIds.has(normalizeModelId(id))) ||
+        available[0]?.id ||
+        '';
+      if (replacement && normalizeModelId(replacement) !== normUnavailable) {
+        nextSelected = replacement;
+        primaryReplacedWith = replacement;
+      }
+    }
+
+    const cleanedFallbacks = nextFallbacks.filter(
+      (id) => normalizeModelId(id) !== normalizeModelId(nextSelected)
+    );
+
+    const changed =
+      nextSelected !== state.settings.selectedModel ||
+      JSON.stringify(cleanedFallbacks) !== JSON.stringify(state.settings.fallbackOrder);
+
+    if (changed) {
+      const nextSettings: AppSettings = {
+        ...state.settings,
+        selectedModel: nextSelected,
+        fallbackOrder: cleanedFallbacks,
+      };
+      persistSettings(nextSettings);
+      set({
+        settings: nextSettings,
+        unavailableModels: activeHidden,
+        unavailableKeyFingerprint: fp,
+      });
+    } else {
+      set({
+        unavailableModels: activeHidden,
+        unavailableKeyFingerprint: fp,
+      });
+    }
+
+    const dedupeKey = `${fp}:${normUnavailable}`;
+    if (!notifiedUnavailableForKey.has(dedupeKey) && (primaryReplacedWith || removedBackup)) {
+      notifiedUnavailableForKey.add(dedupeKey);
+      get().addToast({
+        type: 'warning',
+        title: `${normUnavailable} is unavailable for your key`,
+        message: primaryReplacedWith
+          ? `Switched primary model to ${primaryReplacedWith} and hid ${normUnavailable} for 24h.`
+          : `Removed ${normUnavailable} from backups and hid it for 24h.`,
+      });
+    }
+  },
 
   setProjects: (projects) => set({ projects }),
   setProjectsLoading: (projectsLoading) => set({ projectsLoading }),
@@ -681,7 +786,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   clearLocalCaches: () => {
-    set({ models: [] });
+    set({ models: [], unavailableModels: [], unavailableKeyFingerprint: null });
   },
 }));
 

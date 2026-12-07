@@ -94,6 +94,27 @@ export interface GeminiUsageStats {
   total: number;
 }
 
+export type GeminiStatusPhase =
+  | 'request_sent'
+  | 'headers_received'
+  | 'first_data'
+  | 'busy_wait'
+  | 'retry'
+  | 'model_switch'
+  | 'thinking_adjusted'
+  | 'streaming';
+
+export interface GeminiCallStatusEvent {
+  phase: GeminiStatusPhase;
+  model: string;
+  attempt?: number;
+  maxAttempts?: number;
+  waitSec?: number;
+  configuredWindowMs?: number;
+  nextModel?: string;
+  message: string;
+}
+
 export interface CallGeminiOptions {
   model?: string;
   systemInstruction?: string;
@@ -112,12 +133,15 @@ export interface CallGeminiOptions {
   availableModels?: GeminiModel[];
   backupEnabled?: boolean;
   retryCount?: 1 | 2 | 3;
+  maxAttempts?: number;
   fallbackOrder?: string[];
   onToast?: (toast: Omit<ToastItem, 'id'>) => void;
+  onStatus?: (event: GeminiCallStatusEvent) => void;
   // Deterministic test hooks
   _fetch?: typeof fetch;
   _now?: () => number;
   _sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  _random?: () => number;
 }
 
 export interface CallGeminiResult {
@@ -129,6 +153,7 @@ export interface CallGeminiResult {
   modelChain?: string[];
   modelTimings?: ModelChainAttemptInfo[];
   switchReasons?: string[];
+  thinkingAdjusted?: boolean;
   finishReason: string;
   usage: GeminiUsageStats;
   raw: unknown;
@@ -142,13 +167,228 @@ export interface ModelHealthEntry {
 }
 
 const MODEL_HEALTH_STORAGE_KEY = 'jexra_model_health_v1';
-const OVERLOAD_BACKOFF_MS = [1500, 3000, 6000] as const;
+const UNAVAILABLE_MODELS_STORAGE_KEY = 'jexra_unavailable_models_v1';
+export const UNAVAILABLE_MODEL_TTL_MS = 24 * 60 * 60 * 1000;
+const OVERLOAD_BACKOFF_MS = [3000, 8000, 15000] as const;
 const MAX_OVERLOAD_ATTEMPTS_PER_MODEL = 4;
 const OVERLOAD_COOLDOWN_MS = 10 * 60 * 1000;
 const TIMEOUT_COOLDOWN_MS = 3 * 60 * 1000;
 
 const modelHealthMap = new Map<string, ModelHealthEntry>();
 let modelHealthHydrated = false;
+
+// 24h key-scoped unavailable (404) model cache: apiKeyFingerprint -> Map<modelId, hiddenUntilMs>
+const unavailableModelsMap = new Map<string, Map<string, number>>();
+let unavailableModelsHydrated = false;
+
+// Session cache for thinking configs rejected with HTTP 400 per model
+const rejectedThinkingCache = new Map<string, Set<string>>();
+
+export function resetRejectedThinkingCache(): void {
+  rejectedThinkingCache.clear();
+}
+
+function getThinkingSignature(cfg: Record<string, unknown>): string {
+  return JSON.stringify(cfg);
+}
+
+function isThinkingConfigRejected(modelId: string, cfg: Record<string, unknown>): boolean {
+  const id = normalizeModelId(modelId);
+  return rejectedThinkingCache.get(id)?.has(getThinkingSignature(cfg)) ?? false;
+}
+
+function markThinkingConfigRejected(modelId: string, cfg: Record<string, unknown>): void {
+  const id = normalizeModelId(modelId);
+  if (!id) return;
+  let set = rejectedThinkingCache.get(id);
+  if (!set) {
+    set = new Set<string>();
+    rejectedThinkingCache.set(id, set);
+  }
+  set.add(getThinkingSignature(cfg));
+}
+
+function isThinkingParameterError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('thinking') ||
+    lower.includes('thinkinglevel') ||
+    lower.includes('thinkingbudget') ||
+    lower.includes('thinking_level') ||
+    lower.includes('thinking_budget') ||
+    lower.includes('thinking_config')
+  );
+}
+
+/**
+ * Computes a deterministic, non-reversible fingerprint of an API key so
+ * 24-hour 404 model caches stay isolated per API key without storing the raw key.
+ */
+export function getApiKeyFingerprint(apiKey: string): string {
+  const clean = apiKey.trim();
+  if (!clean) return 'anon';
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + ((i + 1) & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `k_${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function hydrateUnavailableModels(): void {
+  if (unavailableModelsHydrated) return;
+  unavailableModelsHydrated = true;
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const raw = window.localStorage.getItem(UNAVAILABLE_MODELS_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, Record<string, number>>;
+    if (!parsed || typeof parsed !== 'object') return;
+    for (const [fp, models] of Object.entries(parsed)) {
+      if (!models || typeof models !== 'object') continue;
+      const m = new Map<string, number>();
+      for (const [modelId, until] of Object.entries(models)) {
+        if (typeof until === 'number' && Number.isFinite(until)) {
+          m.set(normalizeModelId(modelId), until);
+        }
+      }
+      if (m.size > 0) {
+        unavailableModelsMap.set(fp, m);
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function persistUnavailableModels(): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const obj: Record<string, Record<string, number>> = {};
+    for (const [fp, models] of unavailableModelsMap.entries()) {
+      if (models.size === 0) continue;
+      const rec: Record<string, number> = {};
+      for (const [modelId, until] of models.entries()) {
+        rec[modelId] = until;
+      }
+      obj[fp] = rec;
+    }
+    window.localStorage.setItem(UNAVAILABLE_MODELS_STORAGE_KEY, JSON.stringify(obj));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function resetUnavailableModelsCache(): void {
+  unavailableModelsMap.clear();
+  unavailableModelsHydrated = true;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(UNAVAILABLE_MODELS_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function markModelUnavailableForKey(
+  apiKey: string,
+  modelId: string,
+  now = Date.now()
+): void {
+  const cleanKey = apiKey.trim();
+  const id = normalizeModelId(modelId);
+  if (!cleanKey || !id) return;
+  hydrateUnavailableModels();
+  const fp = getApiKeyFingerprint(cleanKey);
+  let keyMap = unavailableModelsMap.get(fp);
+  if (!keyMap) {
+    keyMap = new Map<string, number>();
+    unavailableModelsMap.set(fp, keyMap);
+  }
+  keyMap.set(id, now + UNAVAILABLE_MODEL_TTL_MS);
+  persistUnavailableModels();
+}
+
+export function isModelUnavailableForKey(
+  apiKey: string | undefined,
+  modelId: string,
+  now = Date.now()
+): boolean {
+  if (!apiKey || !apiKey.trim()) return false;
+  hydrateUnavailableModels();
+  const fp = getApiKeyFingerprint(apiKey);
+  const keyMap = unavailableModelsMap.get(fp);
+  if (!keyMap) return false;
+  const id = normalizeModelId(modelId);
+  const until = keyMap.get(id);
+  if (until === undefined) return false;
+  if (until > now) return true;
+  keyMap.delete(id);
+  if (keyMap.size === 0) unavailableModelsMap.delete(fp);
+  persistUnavailableModels();
+  return false;
+}
+
+export function getUnavailableModelsForKey(
+  apiKey: string | undefined,
+  now = Date.now()
+): string[] {
+  if (!apiKey || !apiKey.trim()) return [];
+  hydrateUnavailableModels();
+  const fp = getApiKeyFingerprint(apiKey);
+  const keyMap = unavailableModelsMap.get(fp);
+  if (!keyMap) return [];
+  const active: string[] = [];
+  let changed = false;
+  for (const [id, until] of keyMap.entries()) {
+    if (until > now) {
+      active.push(id);
+    } else {
+      keyMap.delete(id);
+      changed = true;
+    }
+  }
+  if (changed) {
+    if (keyMap.size === 0) unavailableModelsMap.delete(fp);
+    persistUnavailableModels();
+  }
+  return active;
+}
+
+export function clearUnavailableModelsForKey(apiKey: string | undefined): void {
+  if (!apiKey || !apiKey.trim()) return;
+  hydrateUnavailableModels();
+  const fp = getApiKeyFingerprint(apiKey);
+  if (unavailableModelsMap.delete(fp)) {
+    persistUnavailableModels();
+  }
+}
+
+export function filterAvailableModelsForKey<T extends { id: string }>(
+  models: T[],
+  unavailableIds: Iterable<string>
+): { available: T[]; hiddenIds: string[]; hiddenCount: number } {
+  const hiddenSet = new Set(Array.from(unavailableIds, (id) => normalizeModelId(id)));
+  if (hiddenSet.size === 0) {
+    return { available: models, hiddenIds: [], hiddenCount: 0 };
+  }
+  const available: T[] = [];
+  const hiddenIds: string[] = [];
+  for (const m of models) {
+    const norm = normalizeModelId(m.id);
+    if (hiddenSet.has(norm)) {
+      hiddenIds.push(norm);
+    } else {
+      available.push(m);
+    }
+  }
+  return { available, hiddenIds, hiddenCount: hiddenIds.length };
+}
 
 function hydrateModelHealth(): void {
   if (modelHealthHydrated) return;
@@ -185,6 +425,8 @@ function persistModelHealth(): void {
 export function resetModelHealth(): void {
   modelHealthMap.clear();
   modelHealthHydrated = true;
+  resetUnavailableModelsCache();
+  resetRejectedThinkingCache();
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.removeItem(MODEL_HEALTH_STORAGE_KEY);
@@ -356,15 +598,16 @@ export function selectHealthyModelQueue(params: {
   availableModels?: GeminiModel[];
   fallbackOrder?: string[];
   backupEnabled: boolean;
+  apiKey?: string;
   now?: number;
-}): { queue: string[]; skippedUnhealthy: string[]; selectedBackupsCount: number } {
+}): { queue: string[]; skippedUnhealthy: string[]; skippedUnavailable: string[]; selectedBackupsCount: number } {
   const now = params.now ?? Date.now();
   const primary = normalizeModelId(params.primaryModel);
   const loadedPool = params.availableModels ?? params.eligibleModels ?? [];
   const loadedIds = new Set(loadedPool.map((m) => normalizeModelId(m.id)));
 
   if (!params.backupEnabled) {
-    return { queue: [primary], skippedUnhealthy: [], selectedBackupsCount: 0 };
+    return { queue: [primary], skippedUnhealthy: [], skippedUnavailable: [], selectedBackupsCount: 0 };
   }
 
   // Strictly use ONLY the backup models the user selected, in the exact user order.
@@ -378,10 +621,21 @@ export function selectHealthyModelQueue(params: {
   }
 
   const allCandidates = [primary, ...orderedBackups];
+  const skippedUnavailable: string[] = [];
+  const availableCandidates: string[] = [];
+  for (const id of allCandidates) {
+    if (params.apiKey && isModelUnavailableForKey(params.apiKey, id, now)) {
+      skippedUnavailable.push(id);
+    } else {
+      availableCandidates.push(id);
+    }
+  }
+
+  const candidatePool = availableCandidates.length > 0 ? availableCandidates : allCandidates;
   const healthyCandidates: string[] = [];
   const skippedUnhealthy: string[] = [];
 
-  for (const id of allCandidates) {
+  for (const id of candidatePool) {
     if (isModelHealthy(id, now)) {
       healthyCandidates.push(id);
     } else {
@@ -393,13 +647,14 @@ export function selectHealthyModelQueue(params: {
     return {
       queue: healthyCandidates,
       skippedUnhealthy,
+      skippedUnavailable,
       selectedBackupsCount: orderedBackups.length,
     };
   }
 
   // Every candidate in the user's primary + selected backups is currently marked unhealthy:
   // order soonest-recovering strictly within the user's configured list.
-  const sortedByRecovery = [...allCandidates].sort((a, b) => {
+  const sortedByRecovery = [...candidatePool].sort((a, b) => {
     const ua = getModelHealthState(a, now).entry?.unhealthyUntilMs ?? 0;
     const ub = getModelHealthState(b, now).entry?.unhealthyUntilMs ?? 0;
     return ua - ub;
@@ -407,6 +662,7 @@ export function selectHealthyModelQueue(params: {
   return {
     queue: sortedByRecovery.length > 0 ? sortedByRecovery : [primary],
     skippedUnhealthy,
+    skippedUnavailable,
     selectedBackupsCount: orderedBackups.length,
   };
 }
@@ -532,31 +788,59 @@ export function parseGoogleErrorDetails(
   };
 }
 
-function buildThinkingConfig(
+export function buildThinkingConfig(
   modelId: string,
   thinking?: GeminiThinkingMode,
   thinkingBudget?: number
 ): Record<string, unknown> | undefined {
+  const lower = normalizeModelId(modelId).toLowerCase();
+  const isGemini4NeonOrHydrogen =
+    lower.includes('gemini-4-neon') ||
+    lower.includes('gemini-4-hydrogen') ||
+    lower.includes('4-neon') ||
+    lower.includes('4-hydrogen');
+  const isGemini4ArgonOrCarbon =
+    lower.includes('gemini-4-argon') ||
+    lower.includes('gemini-4-carbon') ||
+    lower.includes('4-argon') ||
+    lower.includes('4-carbon');
+  const isGemini4 =
+    lower.includes('gemini-4') || isGemini4NeonOrHydrogen || isGemini4ArgonOrCarbon;
+  const isGemini3 = lower.includes('gemini-3');
+  const isGemini3FlashLite =
+    isGemini3 && (lower.includes('flash-lite') || lower.includes('lite'));
+  const isGemini25 = lower.includes('2.5') || lower.includes('2-5');
+  const isPro = lower.includes('pro');
+
   if (thinkingBudget !== undefined && !thinking) {
+    if (isGemini4 || isGemini3) {
+      return { thinkingLevel: 'LOW' };
+    }
+    if (isGemini25 && isPro && thinkingBudget < 128) {
+      return { thinkingBudget: 128 };
+    }
     return { thinkingBudget };
   }
   if (!thinking) return undefined;
 
-  const lower = modelId.toLowerCase();
-  const isFlash = lower.includes('flash') || lower.includes('lite') || lower.includes('hydrogen');
-  const isPro = lower.includes('pro') || lower.includes('neon') || lower.includes('argon') || lower.includes('carbon');
-
-  if (lower.includes('gemini-3') || lower.includes('gemini-4')) {
-    if (isFlash) {
-      return { thinkingLevel: thinking === 'low' ? 'LOW' : 'MINIMAL' };
-    }
-    if (isPro) {
-      return { thinkingLevel: 'LOW' };
-    }
-    return { thinkingLevel: thinking === 'low' ? 'LOW' : 'MINIMAL' };
+  // Gemini 4 (Neon / Hydrogen / Argon / Carbon): uses thinkingLevel only.
+  // Supported levels exclude MINIMAL (400) and exclude thinkingBudget (400).
+  // Neon/Hydrogen support LOW|MEDIUM|HIGH|XHIGH; Argon/Carbon support LOW|MEDIUM|HIGH.
+  if (isGemini4) {
+    return { thinkingLevel: 'LOW' };
   }
 
-  if (lower.includes('2.5') || lower.includes('2-5')) {
+  // Gemini 3: uses thinkingLevel only (never thinkingBudget, never XHIGH).
+  // MINIMAL is only supported on Flash-Lite; other Gemini 3 models safely use LOW.
+  if (isGemini3) {
+    if (isGemini3FlashLite) {
+      return { thinkingLevel: thinking === 'low' ? 'LOW' : 'MINIMAL' };
+    }
+    return { thinkingLevel: 'LOW' };
+  }
+
+  // Gemini 2.5: uses integer thinkingBudget (2.5 Pro minimum is 128; Flash/Lite support 0).
+  if (isGemini25) {
     if (isPro) {
       return { thinkingBudget: 128 };
     }
@@ -604,15 +888,26 @@ function isBlockedOrEmptyFinish(finishReason: string, text: string): boolean {
   return false;
 }
 
-function computeModelSliceBudgetMs(
-  remainingTotalMs: number,
-  remainingCandidates: number
-): number {
-  if (remainingCandidates <= 1) return Math.max(400, remainingTotalMs);
-  const evenShare = Math.floor(remainingTotalMs / remainingCandidates);
-  const reserveForNext = Math.min(6000, Math.floor(remainingTotalMs * 0.3));
-  const minSlice = Math.min(12_000, Math.max(400, Math.floor(remainingTotalMs * 0.5)));
-  return Math.max(minSlice, Math.min(remainingTotalMs - reserveForNext, evenShare));
+function computeOverloadRetryDelayMs(params: {
+  overloadAttempt: number;
+  retryAfterSec?: number;
+  randomFn: () => number;
+  remainingBudgetMs: number;
+  usingMockSleep: boolean;
+}): number {
+  const baseDelay = OVERLOAD_BACKOFF_MS[params.overloadAttempt - 1] ?? 15_000;
+  const jitterRatio = Math.max(0, Math.min(0.15, params.randomFn() * 0.15));
+  let desiredDelay = Math.round(baseDelay * (1 + jitterRatio));
+  if (params.retryAfterSec !== undefined && params.retryAfterSec > 0) {
+    const headerMs = params.retryAfterSec * 1000;
+    if (headerMs > desiredDelay) {
+      desiredDelay = headerMs;
+    }
+  }
+  if (params.usingMockSleep) {
+    return desiredDelay;
+  }
+  return Math.min(Math.max(0, params.remainingBudgetMs - 1500), desiredDelay);
 }
 
 function formatModelFailureSummary(
@@ -622,9 +917,9 @@ function formatModelFailureSummary(
   if (timings.length <= 1) return fallbackMessage;
   const parts = timings.map(
     (entry) =>
-      `${entry.model} (${entry.switchReason || 'failed'}, ${(entry.elapsedMs / 1000).toFixed(1)}s)`
+      `${entry.model}: ${entry.endReason || entry.switchReason || 'failed'} (${(entry.elapsedMs / 1000).toFixed(1)}s)`
   );
-  return `All ${timings.length} models failed: ${parts.join('; ')}`;
+  return `All ${timings.length} models failed — ${parts.join('; ')}`;
 }
 
 /**
@@ -650,6 +945,7 @@ export async function callGemini(
   const fetchImpl = options._fetch ?? fetch;
   const nowFn = options._now ?? Date.now;
   const sleepFn = options._sleep ?? sleep;
+  const randomFn = options._random ?? Math.random;
 
   let storeState:
     | {
@@ -661,6 +957,7 @@ export async function callGemini(
         };
         models: GeminiModel[];
         addToast: (t: Omit<ToastItem, 'id'>) => void;
+        reconcileUnavailableModel?: (unavailableModelId: string, apiKey: string) => void;
       }
     | undefined;
 
@@ -694,15 +991,22 @@ export async function callGemini(
     availableModels: allModels,
     fallbackOrder: options.fallbackOrder ?? storeState?.settings.fallbackOrder,
     backupEnabled,
+    apiKey,
     now: nowFn(),
   });
 
-  const overallCapMs = 90_000;
+  const maxOverloadAttempts =
+    options.maxAttempts !== undefined
+      ? Math.min(MAX_OVERLOAD_ATTEMPTS_PER_MODEL, Math.max(1, options.maxAttempts))
+      : MAX_OVERLOAD_ATTEMPTS_PER_MODEL;
+  const perModelWindowMs = 60_000;
+  const overallCapMs = Math.max(90_000, candidateQueue.length * perModelWindowMs);
   const callStartedAt = nowFn();
   let totalAttempts = 0;
   let totalWaitedMs = 0;
   let retryExtendedCapMs = 0;
   let sawOverload = false;
+  let anyThinkingAdjusted = false;
   const triedModels: string[] = [];
   const modelTimings: ModelChainAttemptInfo[] = [];
   const switchReasons: string[] = [];
@@ -714,7 +1018,7 @@ export async function callGemini(
 
   for (let modelIdx = 0; modelIdx < candidateQueue.length; modelIdx++) {
     const remainingTotalMs = overallCapMs + retryExtendedCapMs - (nowFn() - callStartedAt);
-    if (remainingTotalMs <= 400 && modelIdx > 0) {
+    if (modelIdx > 0 && remainingTotalMs < 1500) {
       break;
     }
 
@@ -725,23 +1029,29 @@ export async function callGemini(
       triedModels.push(currentModel);
     }
 
-    if (modelIdx > 0 && backupEnabled && !options.suppressSwitchToast) {
+    if (modelIdx > 0 && backupEnabled) {
       const reasonText = pendingSwitchReason || 'the previous model was unavailable';
-      notify({
-        type: 'warning',
-        title: `Switched to ${currentModel} because ${reasonText}`,
-        message: `Previous model: ${candidateQueue[modelIdx - 1]}`,
+      options.onStatus?.({
+        phase: 'model_switch',
+        model: candidateQueue[modelIdx - 1],
+        nextModel: currentModel,
+        configuredWindowMs: perModelWindowMs,
+        message: `Switching to backup ${currentModel} (${reasonText})`,
       });
+      if (!options.suppressSwitchToast) {
+        notify({
+          type: 'warning',
+          title: `Switched to ${currentModel} because ${reasonText}`,
+          message: `Previous model: ${candidateQueue[modelIdx - 1]}`,
+        });
+      }
     }
 
-    const remainingCandidates = candidateQueue.length - modelIdx;
-    const modelSliceBaseMs = computeModelSliceBudgetMs(
-      Math.max(800, remainingTotalMs),
-      remainingCandidates
-    );
     const modelStartedAt = nowFn();
     let modelRetryExtendMs = 0;
     let modelFailureReason = '';
+    let modelAttemptsCount = 0;
+    let modelThinkingAdjusted = false;
 
     let allowThinkingConfig =
       options.thinking !== undefined || options.thinkingBudget !== undefined;
@@ -750,7 +1060,7 @@ export async function callGemini(
     let genericAttempts = 0;
     const maxGenericAttempts = Math.min(
       3,
-      Math.max(1, options.retryCount ?? storeState?.settings.retryCount ?? 2)
+      Math.max(1, options.maxAttempts ?? options.retryCount ?? storeState?.settings.retryCount ?? 2)
     );
 
     const recordAttemptOutcome = (
@@ -763,6 +1073,11 @@ export async function callGemini(
         elapsedMs: elapsedForModel,
         status,
         ...(reason ? { switchReason: reason } : {}),
+        configuredWindowMs: perModelWindowMs,
+        actualWindowMs: elapsedForModel,
+        endReason: reason || (status === 'ok' ? 'completed' : status),
+        ...(modelThinkingAdjusted ? { thinkingAdjusted: true } : {}),
+        attemptCount: modelAttemptsCount,
       });
       if (status === 'switched' && reason) {
         pendingSwitchReason = reason;
@@ -772,11 +1087,14 @@ export async function callGemini(
 
     while (true) {
       const modelElapsedMs = nowFn() - modelStartedAt;
-      const effectiveModelSliceMs = modelSliceBaseMs + modelRetryExtendMs;
-      const remainingSliceMs = effectiveModelSliceMs - modelElapsedMs;
+      const effectiveModelSliceMs = perModelWindowMs + modelRetryExtendMs;
+      const remainingSliceMs = Math.min(
+        overallCapMs + retryExtendedCapMs - (nowFn() - callStartedAt),
+        effectiveModelSliceMs - modelElapsedMs
+      );
       if (remainingSliceMs <= 400) {
         markModelFailure(currentModel, { isTimeout: true }, nowFn());
-        modelFailureReason = 'timed out';
+        modelFailureReason = `timed out after ${Math.round(modelElapsedMs / 1000)}s`;
         lastError = new GeminiApiError(
           `Model ${currentModel} timed out after ${Math.round(modelElapsedMs / 1000)}s.`,
           {
@@ -785,6 +1103,7 @@ export async function callGemini(
             isCallTimeout: true,
             timeoutPhase: 'per_call_cap',
             sawOverload,
+            thinkingAdjusted: anyThinkingAdjusted,
             elapsedMs: nowFn() - callStartedAt,
             model: currentModel,
             attempts: totalAttempts,
@@ -799,13 +1118,19 @@ export async function callGemini(
       }
 
       totalAttempts += 1;
+      modelAttemptsCount += 1;
       let timedOut = false;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
       try {
         const endpoint = `${GEMINI_API_BASE}/models/${encodeURIComponent(currentModel)}:generateContent`;
-        const thinkingCfg = allowThinkingConfig
+        let thinkingCfg = allowThinkingConfig
           ? buildThinkingConfig(currentModel, options.thinking, options.thinkingBudget)
           : undefined;
+        if (thinkingCfg && isThinkingConfigRejected(currentModel, thinkingCfg)) {
+          thinkingCfg = undefined;
+          modelThinkingAdjusted = true;
+          anyThinkingAdjusted = true;
+        }
         const userParts: GeminiContentPart[] =
           options.parts && options.parts.length > 0
             ? [...options.parts, ...(prompt ? [{ text: prompt }] : [])]
@@ -826,6 +1151,15 @@ export async function callGemini(
         if (options.systemInstruction) {
           body.systemInstruction = { parts: [{ text: options.systemInstruction }] };
         }
+
+        options.onStatus?.({
+          phase: 'request_sent',
+          model: currentModel,
+          attempt: modelAttemptsCount,
+          maxAttempts: maxOverloadAttempts,
+          configuredWindowMs: perModelWindowMs,
+          message: `Waiting for ${currentModel} (attempt ${modelAttemptsCount})...`,
+        });
 
         const timeoutController = new AbortController();
         timeoutId = setTimeout(() => {
@@ -866,9 +1200,19 @@ export async function callGemini(
           if (
             res.status === 400 &&
             allowThinkingConfig &&
-            parsedErr.message.toLowerCase().includes('thinking')
+            thinkingCfg &&
+            isThinkingParameterError(parsedErr.message)
           ) {
+            markThinkingConfigRejected(currentModel, thinkingCfg);
             allowThinkingConfig = false;
+            modelThinkingAdjusted = true;
+            anyThinkingAdjusted = true;
+            options.onStatus?.({
+              phase: 'thinking_adjusted',
+              model: currentModel,
+              attempt: modelAttemptsCount,
+              message: `Thinking setting adjusted for ${currentModel}, retrying...`,
+            });
             continue;
           }
 
@@ -896,6 +1240,7 @@ export async function callGemini(
             quotaMetric: parsedErr.quotaMetric,
             retryAfterSec: parsedErr.retryAfterSec,
             sawOverload,
+            thinkingAdjusted: anyThinkingAdjusted,
             elapsedMs: nowFn() - callStartedAt,
             model: currentModel,
             attempts: totalAttempts,
@@ -916,7 +1261,9 @@ export async function callGemini(
           }
 
           if (isNotFound) {
+            markModelUnavailableForKey(apiKey, currentModel, nowFn());
             markModelFailure(currentModel, { isNotFound: true }, nowFn());
+            storeState?.reconcileUnavailableModel?.(currentModel, apiKey);
             modelFailureReason = 'was not found (404)';
             recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
             break;
@@ -925,17 +1272,31 @@ export async function callGemini(
           if (parsedErr.isOverloaded) {
             markModelFailure(currentModel, { isOverloaded: true }, nowFn());
             overloadAttempt += 1;
-            const rawDelayMs = OVERLOAD_BACKOFF_MS[overloadAttempt - 1] ?? 6000;
-            const canRetrySameModel =
-              overloadAttempt < MAX_OVERLOAD_ATTEMPTS_PER_MODEL &&
-              (!hasNextCandidate || overloadAttempt <= 2) &&
-              (Boolean(options._sleep) || rawDelayMs <= remainingSliceMs - 1000);
-            if (canRetrySameModel) {
-              await sleepFn(rawDelayMs, options.signal);
-              totalWaitedMs += rawDelayMs;
-              modelRetryExtendMs += rawDelayMs;
-              retryExtendedCapMs = Math.min(35_000, retryExtendedCapMs + rawDelayMs);
-              continue;
+            if (overloadAttempt < maxOverloadAttempts) {
+              const delayMs = computeOverloadRetryDelayMs({
+                overloadAttempt,
+                retryAfterSec: parsedErr.retryAfterSec,
+                randomFn,
+                remainingBudgetMs: overallCapMs + retryExtendedCapMs - (nowFn() - callStartedAt),
+                usingMockSleep: Boolean(options._sleep),
+              });
+              if (delayMs > 100 || options._sleep) {
+                const waitSec = Math.max(1, Math.round(delayMs / 1000));
+                options.onStatus?.({
+                  phase: 'busy_wait',
+                  model: currentModel,
+                  attempt: overloadAttempt + 1,
+                  maxAttempts: maxOverloadAttempts,
+                  waitSec,
+                  configuredWindowMs: perModelWindowMs,
+                  message: `Google is busy, retrying in ${waitSec} s (${currentModel}, attempt ${overloadAttempt + 1} of ${maxOverloadAttempts})`,
+                });
+                await sleepFn(delayMs, options.signal);
+                totalWaitedMs += delayMs;
+                modelRetryExtendMs += delayMs;
+                retryExtendedCapMs = Math.min(60_000, retryExtendedCapMs + delayMs);
+                continue;
+              }
             }
             modelFailureReason = '503 overloaded';
             recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
@@ -953,10 +1314,16 @@ export async function callGemini(
             ) {
               retried429Once = true;
               const delayMs = waitSec * 1000;
+              options.onStatus?.({
+                phase: 'busy_wait',
+                model: currentModel,
+                waitSec,
+                message: `Rate limit reached on ${currentModel}, retrying in ${waitSec} s`,
+              });
               await sleepFn(delayMs, options.signal);
               totalWaitedMs += delayMs;
               modelRetryExtendMs += delayMs;
-              retryExtendedCapMs = Math.min(35_000, retryExtendedCapMs + delayMs);
+              retryExtendedCapMs = Math.min(60_000, retryExtendedCapMs + delayMs);
               continue;
             }
             markModelFailure(
@@ -1021,6 +1388,7 @@ export async function callGemini(
             {
               isTransient: true,
               sawOverload,
+              thinkingAdjusted: anyThinkingAdjusted,
               elapsedMs: nowFn() - callStartedAt,
               model: currentModel,
               attempts: totalAttempts,
@@ -1061,6 +1429,7 @@ export async function callGemini(
           modelChain: [...triedModels],
           modelTimings: [...modelTimings],
           switchReasons: [...switchReasons],
+          ...(anyThinkingAdjusted ? { thinkingAdjusted: true } : {}),
           finishReason,
           usage,
           raw: json,
@@ -1077,7 +1446,7 @@ export async function callGemini(
         }
         if (timedOut) {
           markModelFailure(currentModel, { isTimeout: true }, nowFn());
-          modelFailureReason = 'timed out';
+          modelFailureReason = `timed out after ${Math.round((nowFn() - modelStartedAt) / 1000)}s`;
           lastError = new GeminiApiError(
             `Model ${currentModel} timed out after ${Math.round((nowFn() - modelStartedAt) / 1000)}s.`,
             {
@@ -1086,6 +1455,7 @@ export async function callGemini(
               isCallTimeout: true,
               timeoutPhase: 'per_call_cap',
               sawOverload,
+              thinkingAdjusted: anyThinkingAdjusted,
               elapsedMs: nowFn() - callStartedAt,
               model: currentModel,
               attempts: totalAttempts,
@@ -1119,6 +1489,7 @@ export async function callGemini(
                   isTransient: !offline,
                   isNetworkError: netErr,
                   sawOverload,
+                  thinkingAdjusted: anyThinkingAdjusted,
                   elapsedMs: nowFn() - callStartedAt,
                   model: currentModel,
                   attempts: totalAttempts,
@@ -1158,6 +1529,7 @@ export async function callGemini(
   lastError.waitedMs = totalWaitedMs;
   lastError.elapsedMs = nowFn() - callStartedAt;
   lastError.sawOverload = lastError.sawOverload || sawOverload;
+  lastError.thinkingAdjusted = lastError.thinkingAdjusted || anyThinkingAdjusted;
   lastError.modelChain = [...triedModels];
   lastError.modelTimings = [...modelTimings];
   lastError.switchReasons = [...switchReasons];
@@ -1203,6 +1575,7 @@ export class GeminiApiError extends Error {
   modelChain?: string[];
   modelTimings?: ModelChainAttemptInfo[];
   switchReasons?: string[];
+  thinkingAdjusted?: boolean;
 
   constructor(
     message: string,
@@ -1228,6 +1601,7 @@ export class GeminiApiError extends Error {
       modelChain?: string[];
       modelTimings?: ModelChainAttemptInfo[];
       switchReasons?: string[];
+      thinkingAdjusted?: boolean;
     }
   ) {
     super(message);
@@ -1253,6 +1627,7 @@ export class GeminiApiError extends Error {
     this.modelChain = opts?.modelChain ? [...opts.modelChain] : undefined;
     this.modelTimings = opts?.modelTimings ? [...opts.modelTimings] : undefined;
     this.switchReasons = opts?.switchReasons ? [...opts.switchReasons] : undefined;
+    this.thinkingAdjusted = opts?.thinkingAdjusted;
   }
 }
 
@@ -1290,6 +1665,7 @@ export async function callGeminiStream(
   const fetchImpl = options._fetch ?? fetch;
   const nowFn = options._now ?? Date.now;
   const sleepFn = options._sleep ?? sleep;
+  const randomFn = options._random ?? Math.random;
 
   let storeState:
     | {
@@ -1301,6 +1677,7 @@ export async function callGeminiStream(
         };
         models: GeminiModel[];
         addToast: (t: Omit<ToastItem, 'id'>) => void;
+        reconcileUnavailableModel?: (unavailableModelId: string, apiKey: string) => void;
       }
     | undefined;
 
@@ -1334,6 +1711,7 @@ export async function callGeminiStream(
     availableModels: allModels,
     fallbackOrder: options.fallbackOrder ?? storeState?.settings.fallbackOrder,
     backupEnabled,
+    apiKey,
     now: nowFn(),
   });
 
@@ -1342,22 +1720,28 @@ export async function callGeminiStream(
     Math.max(1, options.maxAttempts ?? MAX_OVERLOAD_ATTEMPTS_PER_MODEL)
   );
   const idleTimeoutMs = Math.max(500, options.idleTimeoutMs ?? 25_000);
-  // Generous time-to-first-token timeout before first byte arrives; preserves explicit tiny test timeouts (<10s)
+  // Every model attempt gets the full configured first-token window (never shrunk or split)
   const firstTokenTimeoutMs =
     options.firstTokenTimeoutMs !== undefined
       ? Math.max(500, options.firstTokenTimeoutMs)
       : options.idleTimeoutMs !== undefined && options.idleTimeoutMs < 10_000
         ? idleTimeoutMs
         : Math.max(idleTimeoutMs, 45_000);
-  const overallCapMs = Math.max(1000, options.timeoutMs ?? 75_000);
+  const defaultMultiCandidateCap = Math.max(
+    75_000,
+    candidateQueue.length * (firstTokenTimeoutMs + idleTimeoutMs + 15_000)
+  );
+  const overallCapMs = Math.max(
+    1000,
+    options.timeoutMs !== undefined ? options.timeoutMs : defaultMultiCandidateCap
+  );
   const callStartedAt = nowFn();
 
-  let allowThinkingConfig =
-    options.thinking !== undefined || options.thinkingBudget !== undefined;
   let totalAttempts = 0;
   let totalWaitedMs = 0;
   let retryExtendedCapMs = 0;
   let sawOverload = false;
+  let anyThinkingAdjusted = false;
   const triedModels: string[] = [];
   const modelTimings: ModelChainAttemptInfo[] = [];
   const switchReasons: string[] = [];
@@ -1369,7 +1753,27 @@ export async function callGeminiStream(
 
   for (let modelIdx = 0; modelIdx < candidateQueue.length; modelIdx++) {
     const remainingTotalMs = overallCapMs + retryExtendedCapMs - (nowFn() - callStartedAt);
-    if (remainingTotalMs <= 400 && modelIdx > 0) {
+    if (modelIdx > 0 && remainingTotalMs < firstTokenTimeoutMs) {
+      // Stop cleanly instead of launching a truncated backup window smaller than firstTokenTimeoutMs
+      const skippedModel = candidateQueue[modelIdx];
+      lastError = new GeminiApiError(
+        `Stopped before trying backup ${skippedModel}: remaining time budget (${Math.max(0, Math.round(remainingTotalMs / 1000))}s) is smaller than the configured ${Math.round(firstTokenTimeoutMs / 1000)}s response window.`,
+        {
+          status: 504,
+          isTransient: true,
+          isCallTimeout: true,
+          timeoutPhase: 'global_deadline',
+          sawOverload,
+          thinkingAdjusted: anyThinkingAdjusted,
+          elapsedMs: nowFn() - callStartedAt,
+          model: lastError.model || candidateQueue[modelIdx - 1],
+          attempts: totalAttempts,
+          waitedMs: totalWaitedMs,
+          modelChain: [...triedModels],
+          modelTimings: [...modelTimings],
+          switchReasons: [...switchReasons],
+        }
+      );
       break;
     }
 
@@ -1380,24 +1784,30 @@ export async function callGeminiStream(
       triedModels.push(currentModel);
     }
 
-    if (modelIdx > 0 && backupEnabled && !options.suppressSwitchToast) {
+    if (modelIdx > 0 && backupEnabled) {
       const reasonText = pendingSwitchReason || 'the previous model was unavailable';
-      notify({
-        type: 'warning',
-        title: `Switched to ${currentModel} because ${reasonText}`,
-        message: `Previous model: ${candidateQueue[modelIdx - 1]}`,
+      options.onStatus?.({
+        phase: 'model_switch',
+        model: candidateQueue[modelIdx - 1],
+        nextModel: currentModel,
+        configuredWindowMs: firstTokenTimeoutMs,
+        message: `Switching to backup ${currentModel} (${reasonText})`,
       });
+      if (!options.suppressSwitchToast) {
+        notify({
+          type: 'warning',
+          title: `Switched to ${currentModel} because ${reasonText}`,
+          message: `Previous model: ${candidateQueue[modelIdx - 1]}`,
+        });
+      }
     }
 
-    const remainingCandidates = candidateQueue.length - modelIdx;
-    const modelSliceBaseMs = computeModelSliceBudgetMs(
-      Math.max(800, remainingTotalMs),
-      remainingCandidates
-    );
     const modelStartedAt = nowFn();
-    let modelRetryExtendMs = 0;
+    let allowThinkingConfig =
+      options.thinking !== undefined || options.thinkingBudget !== undefined;
     let modelFailureReason = '';
-
+    let modelAttemptsCount = 0;
+    let modelThinkingAdjusted = false;
     let overloadAttempt = 0;
     let retried429Once = false;
     let genericAttempts = 0;
@@ -1412,6 +1822,11 @@ export async function callGeminiStream(
         elapsedMs: elapsedForModel,
         status,
         ...(reason ? { switchReason: reason } : {}),
+        configuredWindowMs: firstTokenTimeoutMs,
+        actualWindowMs: elapsedForModel,
+        endReason: reason || (status === 'ok' ? 'completed' : status),
+        ...(modelThinkingAdjusted ? { thinkingAdjusted: true } : {}),
+        attemptCount: modelAttemptsCount,
       });
       if (status === 'switched' && reason) {
         pendingSwitchReason = reason;
@@ -1421,26 +1836,27 @@ export async function callGeminiStream(
 
     while (true) {
       const elapsedTotal = nowFn() - callStartedAt;
-      const modelElapsed = nowFn() - modelStartedAt;
       const effectiveCapMs = overallCapMs + retryExtendedCapMs;
       const remainingTotalCapMs = effectiveCapMs - elapsedTotal;
-      const effectiveModelSliceMs = modelSliceBaseMs + modelRetryExtendMs;
-      const remainingModelSliceMs = Math.min(
-        remainingTotalCapMs,
-        effectiveModelSliceMs - modelElapsed
-      );
 
-      if (remainingModelSliceMs <= 400) {
+      // Give every attempt its full configured firstTokenTimeoutMs (only clamped if caller explicitly set an overall timeoutMs < firstTokenTimeoutMs)
+      const candidateTtftMs =
+        options.timeoutMs !== undefined
+          ? Math.min(firstTokenTimeoutMs, Math.max(500, remainingTotalCapMs))
+          : firstTokenTimeoutMs;
+
+      if (remainingTotalCapMs <= 400 || (options.timeoutMs !== undefined && modelAttemptsCount > 0 && remainingTotalCapMs < candidateTtftMs)) {
         markModelFailure(currentModel, { isTimeout: true }, nowFn());
-        modelFailureReason = 'timed out';
+        modelFailureReason = `timed out after ${Math.round((nowFn() - modelStartedAt) / 1000)}s`;
         lastError = new GeminiApiError(
-          `Model ${currentModel} exceeded per-model time slice (${Math.round(effectiveModelSliceMs / 1000)}s).`,
+          `Model ${currentModel} exceeded available stage time budget (${Math.round(effectiveCapMs / 1000)}s).`,
           {
             status: 504,
             isTransient: hasNextCandidate,
             isCallTimeout: true,
             timeoutPhase: 'per_call_cap',
             sawOverload,
+            thinkingAdjusted: anyThinkingAdjusted,
             elapsedMs: elapsedTotal,
             model: currentModel,
             attempts: totalAttempts,
@@ -1454,15 +1870,8 @@ export async function callGeminiStream(
         break;
       }
 
-      const candidateTtftMs =
-        remainingCandidates > 1
-          ? Math.min(
-              firstTokenTimeoutMs,
-              Math.max(500, Math.floor(remainingModelSliceMs * 0.72))
-            )
-          : Math.min(firstTokenTimeoutMs, remainingModelSliceMs);
-
       totalAttempts += 1;
+      modelAttemptsCount += 1;
       let ttftTimedOut = false;
       let idleTimedOut = false;
       let callTimedOut = false;
@@ -1489,13 +1898,7 @@ export async function callGeminiStream(
           ttftTimer = undefined;
         }
         if (idleTimer !== undefined) clearTimeout(idleTimer);
-        const capLeft = Math.max(
-          500,
-          Math.min(
-            effectiveCapMs - (nowFn() - callStartedAt),
-            effectiveModelSliceMs - (nowFn() - modelStartedAt)
-          )
-        );
+        const capLeft = Math.max(500, effectiveCapMs - (nowFn() - callStartedAt));
         idleTimer = setTimeout(() => {
           idleTimedOut = true;
           attemptAbort.abort();
@@ -1519,9 +1922,15 @@ export async function callGeminiStream(
 
       try {
         const endpoint = `${GEMINI_API_BASE}/models/${encodeURIComponent(currentModel)}:streamGenerateContent?alt=sse`;
-        const thinkingCfg = allowThinkingConfig
+        let thinkingCfg = allowThinkingConfig
           ? buildThinkingConfig(currentModel, options.thinking, options.thinkingBudget)
           : undefined;
+        if (thinkingCfg && isThinkingConfigRejected(currentModel, thinkingCfg)) {
+          thinkingCfg = undefined;
+          modelThinkingAdjusted = true;
+          anyThinkingAdjusted = true;
+        }
+
         const userParts: GeminiContentPart[] =
           options.parts && options.parts.length > 0
             ? [...options.parts, ...(prompt ? [{ text: prompt }] : [])]
@@ -1544,12 +1953,22 @@ export async function callGeminiStream(
           body.systemInstruction = { parts: [{ text: options.systemInstruction }] };
         }
 
+        const attemptCapMs = Math.max(candidateTtftMs + 200, remainingTotalCapMs);
         capTimer = setTimeout(() => {
           callTimedOut = true;
           attemptAbort.abort();
-        }, remainingModelSliceMs);
-        // Measure TTFT before first chunk arrives; post-first-token idleTimer starts ONLY after first data arrives
+        }, attemptCapMs);
+        // Measure full TTFT window before first chunk arrives; post-first-token idleTimer starts ONLY after first data arrives
         startTtftTimer();
+
+        options.onStatus?.({
+          phase: 'request_sent',
+          model: currentModel,
+          attempt: modelAttemptsCount,
+          maxAttempts: maxOverloadAttempts,
+          configuredWindowMs: candidateTtftMs,
+          message: `Waiting for first data from ${currentModel} (attempt ${modelAttemptsCount} of ${maxOverloadAttempts})...`,
+        });
 
         const combinedSignal = AbortSignal.any(
           [attemptAbort.signal, options.signal].filter((s): s is AbortSignal => Boolean(s))
@@ -1584,9 +2003,20 @@ export async function callGeminiStream(
           const isThinkingErr =
             res.status === 400 &&
             allowThinkingConfig &&
-            parsedErr.message.toLowerCase().includes('thinking');
-          if (isThinkingErr) {
+            thinkingCfg &&
+            isThinkingParameterError(parsedErr.message);
+          if (isThinkingErr && thinkingCfg) {
+            markThinkingConfigRejected(currentModel, thinkingCfg);
             allowThinkingConfig = false;
+            modelThinkingAdjusted = true;
+            anyThinkingAdjusted = true;
+            options.onStatus?.({
+              phase: 'thinking_adjusted',
+              model: currentModel,
+              attempt: modelAttemptsCount,
+              configuredWindowMs: candidateTtftMs,
+              message: `Thinking setting adjusted for ${currentModel}, retrying...`,
+            });
             continue;
           }
 
@@ -1614,6 +2044,7 @@ export async function callGeminiStream(
             quotaMetric: parsedErr.quotaMetric,
             retryAfterSec: parsedErr.retryAfterSec,
             sawOverload,
+            thinkingAdjusted: anyThinkingAdjusted,
             elapsedMs: nowFn() - callStartedAt,
             model: currentModel,
             attempts: totalAttempts,
@@ -1634,7 +2065,9 @@ export async function callGeminiStream(
           }
 
           if (isNotFound) {
+            markModelUnavailableForKey(apiKey, currentModel, nowFn());
             markModelFailure(currentModel, { isNotFound: true }, nowFn());
+            storeState?.reconcileUnavailableModel?.(currentModel, apiKey);
             modelFailureReason = 'was not found (404)';
             recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
             break;
@@ -1644,15 +2077,27 @@ export async function callGeminiStream(
             markModelFailure(currentModel, { isOverloaded: true }, nowFn());
             overloadAttempt += 1;
             if (overloadAttempt < maxOverloadAttempts) {
-              const rawDelayMs = OVERLOAD_BACKOFF_MS[overloadAttempt - 1] ?? 6000;
-              const boundedDelay = options._sleep
-                ? rawDelayMs
-                : Math.min(Math.max(0, remainingModelSliceMs - 500), rawDelayMs);
+              const boundedDelay = computeOverloadRetryDelayMs({
+                overloadAttempt,
+                retryAfterSec: parsedErr.retryAfterSec,
+                randomFn,
+                remainingBudgetMs: effectiveCapMs - (nowFn() - callStartedAt),
+                usingMockSleep: Boolean(options._sleep),
+              });
               if (boundedDelay > 100 || options._sleep) {
+                const waitSec = Math.max(1, Math.round(boundedDelay / 1000));
+                options.onStatus?.({
+                  phase: 'busy_wait',
+                  model: currentModel,
+                  attempt: overloadAttempt + 1,
+                  maxAttempts: maxOverloadAttempts,
+                  waitSec,
+                  configuredWindowMs: candidateTtftMs,
+                  message: `Google is busy, retrying in ${waitSec} s (${currentModel}, attempt ${overloadAttempt + 1} of ${maxOverloadAttempts})`,
+                });
                 await sleepFn(boundedDelay, options.signal);
                 totalWaitedMs += boundedDelay;
-                modelRetryExtendMs += boundedDelay;
-                retryExtendedCapMs = Math.min(35_000, retryExtendedCapMs + boundedDelay);
+                retryExtendedCapMs = Math.min(60_000, retryExtendedCapMs + boundedDelay);
                 continue;
               }
             }
@@ -1673,12 +2118,18 @@ export async function callGeminiStream(
               const rawDelayMs = waitSec * 1000;
               const boundedDelay = options._sleep
                 ? rawDelayMs
-                : Math.min(Math.max(0, remainingModelSliceMs - 500), rawDelayMs);
+                : Math.min(Math.max(0, remainingTotalCapMs - 1500), rawDelayMs);
               if (boundedDelay > 100 || options._sleep) {
+                options.onStatus?.({
+                  phase: 'busy_wait',
+                  model: currentModel,
+                  waitSec,
+                  configuredWindowMs: candidateTtftMs,
+                  message: `Rate limit reached on ${currentModel}, retrying in ${waitSec} s`,
+                });
                 await sleepFn(boundedDelay, options.signal);
                 totalWaitedMs += boundedDelay;
-                modelRetryExtendMs += boundedDelay;
-                retryExtendedCapMs = Math.min(35_000, retryExtendedCapMs + boundedDelay);
+                retryExtendedCapMs = Math.min(60_000, retryExtendedCapMs + boundedDelay);
                 continue;
               }
             }
@@ -1695,12 +2146,11 @@ export async function callGeminiStream(
           if (isRetryableStatus(res.status)) {
             genericAttempts += 1;
             if (!hasNextCandidate && genericAttempts < 2) {
-              const boundedDelay = Math.min(Math.max(0, remainingModelSliceMs - 500), 900);
+              const boundedDelay = Math.min(Math.max(0, remainingTotalCapMs - 500), 900);
               if (boundedDelay > 100) {
                 await sleepFn(boundedDelay, options.signal);
                 totalWaitedMs += boundedDelay;
-                modelRetryExtendMs += boundedDelay;
-                retryExtendedCapMs = Math.min(35_000, retryExtendedCapMs + boundedDelay);
+                retryExtendedCapMs = Math.min(60_000, retryExtendedCapMs + boundedDelay);
                 continue;
               }
             }
@@ -1709,6 +2159,15 @@ export async function callGeminiStream(
           recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
           break;
         }
+
+        options.onStatus?.({
+          phase: 'headers_received',
+          model: currentModel,
+          attempt: modelAttemptsCount,
+          maxAttempts: maxOverloadAttempts,
+          configuredWindowMs: candidateTtftMs,
+          message: `Connected to ${currentModel}, waiting for response...`,
+        });
 
         let accumulated = '';
         let finishReason = 'STOP';
@@ -1776,6 +2235,13 @@ export async function callGeminiStream(
             if (done) break;
             if (!hasReceivedFirstChunk && value && value.byteLength > 0) {
               hasReceivedFirstChunk = true;
+              options.onStatus?.({
+                phase: 'first_data',
+                model: currentModel,
+                attempt: modelAttemptsCount,
+                configuredWindowMs: candidateTtftMs,
+                message: `Streaming response from ${currentModel}...`,
+              });
             }
             if (hasReceivedFirstChunk) {
               resetIdleTimer();
@@ -1795,6 +2261,13 @@ export async function callGeminiStream(
           }
         } else {
           hasReceivedFirstChunk = true;
+          options.onStatus?.({
+            phase: 'first_data',
+            model: currentModel,
+            attempt: modelAttemptsCount,
+            configuredWindowMs: candidateTtftMs,
+            message: `Streaming response from ${currentModel}...`,
+          });
           resetIdleTimer();
           const rawText = await res.text();
           try {
@@ -1824,6 +2297,7 @@ export async function callGeminiStream(
             {
               isTransient: true,
               sawOverload,
+              thinkingAdjusted: anyThinkingAdjusted,
               elapsedMs: nowFn() - callStartedAt,
               model: currentModel,
               attempts: totalAttempts,
@@ -1861,6 +2335,7 @@ export async function callGeminiStream(
           modelChain: [...triedModels],
           modelTimings: [...modelTimings],
           switchReasons: [...switchReasons],
+          ...(anyThinkingAdjusted ? { thinkingAdjusted: true } : {}),
           finishReason,
           usage,
           raw: lastPayload,
@@ -1885,15 +2360,16 @@ export async function callGeminiStream(
 
         if (callTimedOut) {
           markModelFailure(currentModel, { isTimeout: true }, nowFn());
-          modelFailureReason = 'timed out';
+          modelFailureReason = `timed out after ${Math.round((nowFn() - modelStartedAt) / 1000)}s`;
           lastError = new GeminiApiError(
-            `Model ${currentModel} exceeded time slice (${Math.round(effectiveModelSliceMs / 1000)}s).`,
+            `Model ${currentModel} exceeded time cap (${Math.round(effectiveCapMs / 1000)}s).`,
             {
               status: 504,
               isTransient: hasNextCandidate,
               isCallTimeout: true,
               timeoutPhase: 'per_call_cap',
               sawOverload,
+              thinkingAdjusted: anyThinkingAdjusted,
               elapsedMs,
               model: currentModel,
               usage: partialUsage,
@@ -1919,6 +2395,7 @@ export async function callGeminiStream(
               isIdleTimeout: true,
               timeoutPhase: 'ttft',
               sawOverload,
+              thinkingAdjusted: anyThinkingAdjusted,
               elapsedMs,
               model: currentModel,
               usage: partialUsage,
@@ -1944,6 +2421,7 @@ export async function callGeminiStream(
               isIdleTimeout: true,
               timeoutPhase: 'stream_idle',
               sawOverload,
+              thinkingAdjusted: anyThinkingAdjusted,
               elapsedMs,
               model: currentModel,
               usage: partialUsage,
@@ -1966,6 +2444,7 @@ export async function callGeminiStream(
           err.waitedMs = totalWaitedMs;
           err.elapsedMs = elapsedMs;
           err.sawOverload = err.sawOverload || sawOverload;
+          err.thinkingAdjusted = err.thinkingAdjusted || anyThinkingAdjusted;
           err.modelChain = [...triedModels];
           err.modelTimings = [...modelTimings];
           err.switchReasons = [...switchReasons];
@@ -1988,6 +2467,7 @@ export async function callGeminiStream(
             isTransient: !offline,
             isNetworkError: netErr,
             sawOverload,
+            thinkingAdjusted: anyThinkingAdjusted,
             elapsedMs,
             model: currentModel,
             usage: partialUsage,
@@ -2025,6 +2505,7 @@ export async function callGeminiStream(
   lastError.waitedMs = totalWaitedMs;
   lastError.elapsedMs = nowFn() - callStartedAt;
   lastError.sawOverload = lastError.sawOverload || sawOverload;
+  lastError.thinkingAdjusted = lastError.thinkingAdjusted || anyThinkingAdjusted;
   lastError.modelChain = [...triedModels];
   lastError.modelTimings = [...modelTimings];
   lastError.switchReasons = [...switchReasons];

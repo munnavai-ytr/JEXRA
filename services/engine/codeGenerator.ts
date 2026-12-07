@@ -102,6 +102,7 @@ import {
 } from '@/lib/codeVideo/checkpoint';
 import {
   type GenerateVideoInput,
+  type GenerationStage,
   normalizeAndIsolateVideoInput,
   type SkillPolishMeta,
   type VideoPlan,
@@ -1424,6 +1425,18 @@ export async function runCodeToVideoEngine(
             ? input.customDurationSeconds || 45
             : 45;
 
+  const backupCandidates =
+    input.backupEnabled === false
+      ? []
+      : Array.from(
+          new Set(
+            (input.fallbackOrder ?? [])
+              .map((id) => normalizeModelId(id))
+              .filter((id) => id && id !== normalizeModelId(resolvedInitialModel))
+          )
+        );
+  const candidateCount = 1 + backupCandidates.length;
+
   const hasSkill = Boolean(input.skill?.skill);
   let deadline = input.deadlineOverrideMs
     ? new GlobalDeadline(input.deadlineOverrideMs)
@@ -1431,17 +1444,35 @@ export async function runCodeToVideoEngine(
         targetSeconds: requestedDurSec,
         hasSkill,
         qualityMode,
+        candidateCount,
       });
   report.deadlineMs = deadline.effectiveBudgetMs();
 
-  const estimateStageRemainingSec = (pct: number): number => {
-    const planEst = 10;
-    const codeWriteEst = requestedDurSec > 60 ? 32 : 24;
-    const polishEst = qualityMode === 'best' ? 18 : 0;
-    const skillEst = hasSkill ? 8 : 0;
-    const totalEst = Math.max(12, skillEst + planEst + codeWriteEst + polishEst);
-    const fracRemaining = Math.max(0, 1 - Math.min(100, Math.max(0, pct)) / 100);
-    return Math.max(1, Math.round(totalEst * fracRemaining));
+  const forwardLlmStatus = (
+    stage: GenerationStage,
+    stageLabel: string,
+    basePct: number,
+    maxPct: number,
+    ev: import('@/lib/llm/provider').LlmStatusEvent,
+    totalScenes?: number
+  ) => {
+    const stepOffset =
+      ev.phase === 'first_data' || ev.phase === 'streaming'
+        ? 3
+        : ev.phase === 'headers_received' || ev.phase === 'busy_wait' || ev.phase === 'model_switch'
+          ? 2
+          : ev.phase === 'request_sent' || ev.phase === 'thinking_adjusted'
+            ? 1
+            : 0;
+    const pct = Math.min(maxPct, basePct + stepOffset);
+    emitProgress({
+      stage,
+      stageLabel,
+      message: ev.message,
+      percent: pct,
+      ...(totalScenes !== undefined ? { totalScenes } : {}),
+      modelUsed: ev.model || modelUsed || resolvedInitialModel,
+    });
   };
 
   const isolated = normalizeAndIsolateVideoInput(input);
@@ -1607,7 +1638,6 @@ export async function runCodeToVideoEngine(
         message: 'Loaded saved analysis...',
         percent: Math.max(checkpoint.lastPercent, 8),
         modelUsed,
-        estimatedRemainingSec: estimateStageRemainingSec(Math.max(checkpoint.lastPercent, 8)),
       });
     } else {
       checkpoint.currentStage = 'understand';
@@ -1634,6 +1664,7 @@ export async function runCodeToVideoEngine(
           report,
           provider,
           transport: input.transport,
+          candidateCount,
           onStatus: (message, percent) => {
             emitProgress({
               stage: 'plan',
@@ -1641,8 +1672,10 @@ export async function runCodeToVideoEngine(
               message,
               percent,
               modelUsed: resolvedInitialModel,
-              estimatedRemainingSec: estimateStageRemainingSec(percent),
             });
+          },
+          onLlmStatus: (ev) => {
+            forwardLlmStatus('plan', 'Applying Skill', 2, 5, ev);
           },
         });
         report.recordStageTime('skillDirector', performance.now() - tSkill0);
@@ -1698,7 +1731,6 @@ export async function runCodeToVideoEngine(
         message: 'Understanding request & planning video...',
         percent: 6,
         modelUsed: resolvedInitialModel,
-        estimatedRemainingSec: estimateStageRemainingSec(6),
       });
 
       const tAnalysis0 = performance.now();
@@ -1756,6 +1788,7 @@ export async function runCodeToVideoEngine(
         hasSkill,
         qualityMode,
         segmentCount,
+        candidateCount,
       });
       if (upgraded.budgetMs > deadline.budgetMs) {
         const next = new GlobalDeadline(upgraded.budgetMs, deadline.startedAt);
@@ -1821,7 +1854,6 @@ export async function runCodeToVideoEngine(
         percent: Math.max(checkpoint.lastPercent, 24),
         totalScenes: creativePlan.scenes.length,
         modelUsed,
-        estimatedRemainingSec: estimateStageRemainingSec(Math.max(checkpoint.lastPercent, 24)),
       });
     } else {
       checkpoint.currentStage = 'plan';
@@ -1840,7 +1872,6 @@ export async function runCodeToVideoEngine(
             : 'Planning scenes, pacing & motion direction...',
         percent: 12,
         modelUsed: resolvedInitialModel,
-        estimatedRemainingSec: estimateStageRemainingSec(12),
       });
 
       const tPlan0 = performance.now();
@@ -1888,14 +1919,13 @@ export async function runCodeToVideoEngine(
             Math.max(2600, 1600 + suggestedSegmentSceneCount * 220)
           );
 
-          const segPct = Math.min(22, Math.round(12 + ((segIdx + 1) / scriptSegments.length) * 10));
+          const segPct = Math.min(20, Math.round(12 + ((segIdx + 1) / scriptSegments.length) * 8));
           emitProgress({
             stage: 'plan',
             stageLabel: 'Planning video',
             message: `Planning segment ${segIdx + 1}/${scriptSegments.length}...`,
             percent: segPct,
             modelUsed: modelUsed || resolvedInitialModel,
-            estimatedRemainingSec: estimateStageRemainingSec(segPct),
           });
 
           const segPrompts = buildDirectorPlanPrompts({
@@ -1939,6 +1969,10 @@ export async function runCodeToVideoEngine(
             report,
             provider,
             transport: input.transport,
+            candidateCount,
+            onStatus: (ev) => {
+              forwardLlmStatus('plan', 'Planning video', segPct, Math.min(21, segPct + 2), ev);
+            },
             callTimeoutMs: 50_000,
             firstTokenTimeoutMs: 35_000,
             idleTimeoutMs: 25_000,
@@ -2059,6 +2093,10 @@ export async function runCodeToVideoEngine(
           report,
           provider,
           transport: input.transport,
+          candidateCount,
+          onStatus: (ev) => {
+            forwardLlmStatus('plan', 'Planning video', 12, 21, ev);
+          },
           callTimeoutMs: 50_000,
           firstTokenTimeoutMs: 35_000,
           idleTimeoutMs: 25_000,
@@ -2105,7 +2143,6 @@ export async function runCodeToVideoEngine(
             message: `Repairing ${coverage.uncoveredBeats.length} uncovered script beat(s)...`,
             percent: 22,
             modelUsed,
-            estimatedRemainingSec: estimateStageRemainingSec(22),
           });
 
           try {
@@ -2133,6 +2170,10 @@ export async function runCodeToVideoEngine(
               report,
               provider,
               transport: input.transport,
+              candidateCount,
+              onStatus: (ev) => {
+                forwardLlmStatus('plan', 'Planning video', 22, 23, ev);
+              },
               callTimeoutMs: 35_000,
               firstTokenTimeoutMs: 25_000,
               idleTimeoutMs: 20_000,
@@ -2297,6 +2338,10 @@ export async function runCodeToVideoEngine(
             report,
             provider,
             transport: input.transport,
+            candidateCount,
+            onStatus: (ev) => {
+              forwardLlmStatus('plan', 'Planning video', 22, 23, ev);
+            },
             callTimeoutMs: 30_000,
             firstTokenTimeoutMs: 22_000,
             idleTimeoutMs: 18_000,
@@ -2380,6 +2425,10 @@ export async function runCodeToVideoEngine(
           report,
           provider,
           transport: input.transport,
+          candidateCount,
+          onStatus: (ev) => {
+            forwardLlmStatus('plan', 'Planning video', 22, 23, ev);
+          },
         });
         if (Object.keys(customRes.customSpecs).length > 0) {
           creativePlan.customArtSpecs = {
@@ -2506,9 +2555,6 @@ export async function runCodeToVideoEngine(
         percent: Math.max(checkpoint.lastPercent, resumedPct),
         totalScenes: creativePlan.scenes.length,
         modelUsed,
-        estimatedRemainingSec: estimateStageRemainingSec(
-          Math.max(checkpoint.lastPercent, resumedPct)
-        ),
       });
     } else {
       checkpoint.currentStage = 'build';
@@ -2542,9 +2588,6 @@ export async function runCodeToVideoEngine(
           percent: Math.max(checkpoint.lastPercent, 84),
           totalScenes: creativePlan.scenes.length,
           modelUsed,
-          estimatedRemainingSec: estimateStageRemainingSec(
-            Math.max(checkpoint.lastPercent, 84)
-          ),
         });
       } else {
         emitProgress({
@@ -2554,7 +2597,6 @@ export async function runCodeToVideoEngine(
           percent: 24,
           totalScenes: creativePlan.scenes.length,
           modelUsed,
-          estimatedRemainingSec: estimateStageRemainingSec(24),
         });
 
         const codePrompts = buildCodeWriterPrompts({
@@ -2585,9 +2627,13 @@ export async function runCodeToVideoEngine(
           report,
           provider,
           transport: input.transport,
+          candidateCount,
           callTimeoutMs: writeTimeoutMs,
           firstTokenTimeoutMs: 55_000,
           idleTimeoutMs: 25_000,
+          onStatus: (ev) => {
+            forwardLlmStatus('scenes', 'Writing video code', 24, 27, ev, creativePlan.scenes.length);
+          },
           onChunk: (textSoFar) => {
             const approxRatio = Math.min(1, textSoFar.length / 6500);
             const pct = Math.min(80, Math.round(24 + approxRatio * 56));
@@ -2598,7 +2644,6 @@ export async function runCodeToVideoEngine(
               percent: pct,
               totalScenes: creativePlan.scenes.length,
               modelUsed,
-              estimatedRemainingSec: estimateStageRemainingSec(pct),
             });
           },
         });
@@ -2671,6 +2716,10 @@ export async function runCodeToVideoEngine(
               report,
               provider,
               transport: input.transport,
+              candidateCount,
+              onStatus: (ev) => {
+                forwardLlmStatus('scenes', 'Writing video code', 78, 80, ev, creativePlan.scenes.length);
+              },
               callTimeoutMs: writeTimeoutMs,
               firstTokenTimeoutMs: 45_000,
               idleTimeoutMs: 25_000,
@@ -2711,7 +2760,6 @@ export async function runCodeToVideoEngine(
         percent: 84,
         totalScenes: creativePlan.scenes.length,
         modelUsed,
-        estimatedRemainingSec: estimateStageRemainingSec(84),
       });
 
       let currentCheck = validateAndSmokeTest({
@@ -2780,7 +2828,6 @@ export async function runCodeToVideoEngine(
           percent: repairPct,
           totalScenes: creativePlan.scenes.length,
           modelUsed: repairTargetModel,
-          estimatedRemainingSec: estimateStageRemainingSec(repairPct),
         });
 
         const repairPrompts = buildRepairPrompt({
@@ -2806,6 +2853,17 @@ export async function runCodeToVideoEngine(
           report,
           provider,
           transport: input.transport,
+          candidateCount,
+          onStatus: (ev) => {
+            forwardLlmStatus(
+              'scenes',
+              'Repairing video code',
+              repairPct,
+              repairPct,
+              ev,
+              creativePlan.scenes.length
+            );
+          },
           callTimeoutMs: 65_000,
           firstTokenTimeoutMs: 40_000,
           idleTimeoutMs: 25_000,
@@ -2916,7 +2974,6 @@ export async function runCodeToVideoEngine(
         percent: 92,
         totalScenes: creativePlan.scenes.length,
         modelUsed,
-        estimatedRemainingSec: estimateStageRemainingSec(92),
       });
 
       const polishPrompts = buildBestPolishPrompt({
@@ -2940,6 +2997,10 @@ export async function runCodeToVideoEngine(
         report,
         provider,
         transport: input.transport,
+        candidateCount,
+        onStatus: (ev) => {
+          forwardLlmStatus('scenes', 'Polishing motion', 92, 92, ev, creativePlan.scenes.length);
+        },
         callTimeoutMs: 80_000,
         firstTokenTimeoutMs: 45_000,
         idleTimeoutMs: 25_000,
@@ -3081,7 +3142,6 @@ export async function runCodeToVideoEngine(
       percent: 100,
       totalScenes: scenesSummary.length,
       modelUsed,
-      estimatedRemainingSec: 0,
     });
 
     return {

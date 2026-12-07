@@ -58,6 +58,7 @@ export function classifyLlmError(err: unknown, requestedModel?: string): LlmErro
     modelChain: apiErr?.modelChain,
     modelTimings: apiErr?.modelTimings,
     switchReasons: apiErr?.switchReasons,
+    thinkingAdjusted: apiErr?.thinkingAdjusted,
     cause: err,
   };
 
@@ -211,6 +212,8 @@ export class GeminiProvider implements LlmProvider {
         retryCount: request.maxAttempts
           ? (Math.min(3, Math.max(1, request.maxAttempts)) as 1 | 2 | 3)
           : 1,
+        maxAttempts: request.maxAttempts,
+        onStatus: request.onStatus,
       });
       return {
         text: res.text,
@@ -221,6 +224,7 @@ export class GeminiProvider implements LlmProvider {
         modelChain: res.modelChain,
         modelTimings: res.modelTimings,
         switchReasons: res.switchReasons,
+        thinkingAdjusted: res.thinkingAdjusted,
         finishReason: res.finishReason,
         usage: { ...res.usage },
         raw: res.raw,
@@ -254,6 +258,7 @@ export class GeminiProvider implements LlmProvider {
         timeoutMs: request.timeoutMs,
         maxAttempts: request.maxAttempts,
         onChunk: request.onChunk,
+        onStatus: request.onStatus,
       });
       return {
         text: res.text,
@@ -264,6 +269,7 @@ export class GeminiProvider implements LlmProvider {
         modelChain: res.modelChain,
         modelTimings: res.modelTimings,
         switchReasons: res.switchReasons,
+        thinkingAdjusted: res.thinkingAdjusted,
         finishReason: res.finishReason,
         usage: { ...res.usage },
         raw: res.raw,
@@ -318,6 +324,7 @@ export function createTransportLlmProvider(
           timeoutMs: request.timeoutMs,
           maxAttempts: request.maxAttempts,
           onChunk: request.onChunk,
+          onStatus: request.onStatus,
         });
         return {
           text: res.text,
@@ -328,6 +335,7 @@ export function createTransportLlmProvider(
           modelChain: res.modelChain,
           modelTimings: res.modelTimings,
           switchReasons: res.switchReasons,
+          thinkingAdjusted: res.thinkingAdjusted,
           finishReason: res.finishReason,
           usage: { ...res.usage },
           raw: res.raw,

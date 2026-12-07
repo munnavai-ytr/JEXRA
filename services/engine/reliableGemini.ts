@@ -10,6 +10,7 @@ import {
   LlmProvider,
   LlmRequest,
   LlmResult,
+  LlmStatusEvent,
   LlmTimeoutPhase,
 } from '@/lib/llm/provider';
 import {
@@ -64,12 +65,27 @@ export const CODE_VIDEO_STAGE_BUDGET_MS = {
   polish: 80_000,
 } as const;
 
+export function computeStageDeadlineBudgetMs(params: {
+  candidateCount?: number;
+  firstTokenTimeoutMs?: number;
+  generationMs?: number;
+  maxRetryWaitMs?: number;
+  safetyCapMs?: number;
+}): number {
+  const candidates = Math.max(1, Math.round(params.candidateCount ?? 1));
+  const ttft = Math.max(1000, Math.round(params.firstTokenTimeoutMs ?? 35_000));
+  const gen = Math.max(5000, Math.round(params.generationMs ?? 30_000));
+  const waits = Math.max(0, Math.round(params.maxRetryWaitMs ?? 26_000));
+  const cap = Math.max(45_000, Math.round(params.safetyCapMs ?? 360_000));
+  return Math.min(cap, candidates * ttft + gen + waits);
+}
+
 export class GlobalDeadline {
   readonly startedAt: number;
   readonly budgetMs: number;
   private _expiresAt: number;
   private _retryWaitExtensionMs = 0;
-  private readonly maxRetryWaitExtensionMs = 120_000;
+  private readonly maxRetryWaitExtensionMs = 180_000;
 
   constructor(budgetMs: number, startedAt = Date.now()) {
     this.startedAt = startedAt;
@@ -114,8 +130,10 @@ export class GlobalDeadline {
     hasSkill: boolean;
     qualityMode: QualityMode;
     segmentCount?: number;
+    candidateCount?: number;
   }): GlobalDeadline {
     const extraSegments = Math.max(0, (opts.segmentCount ?? 1) - 1);
+    const candidates = Math.max(1, Math.round(opts.candidateCount ?? 1));
     let sum =
       CODE_VIDEO_STAGE_BUDGET_MS.plan +
       extraSegments * 35_000 +
@@ -129,7 +147,10 @@ export class GlobalDeadline {
     if (opts.qualityMode === 'best') {
       sum += CODE_VIDEO_STAGE_BUDGET_MS.polish;
     }
-    return new GlobalDeadline(sum);
+    if (candidates > 1) {
+      sum += Math.min(180_000, (candidates - 1) * 35_000 + 26_000);
+    }
+    return new GlobalDeadline(Math.min(540_000, sum));
   }
 
   remainingMs(): number {
@@ -302,6 +323,10 @@ export class ReportAccumulator {
       this.finishedCallDurationsMs.push(durationMs);
     }
 
+    const thinkingAdjusted = Boolean(
+      res.thinkingAdjusted || res.modelTimings?.some((t) => t.thinkingAdjusted)
+    );
+
     this.callTimeline.push({
       id: `call_${this.callTimeline.length + 1}`,
       label,
@@ -314,6 +339,7 @@ export class ReportAccumulator {
       modelChain: chain,
       ...(res.modelTimings && res.modelTimings.length > 0 ? { modelTimings: [...res.modelTimings] } : {}),
       ...(res.switchReasons && res.switchReasons.length > 0 ? { switchReasons: [...res.switchReasons] } : {}),
+      ...(thinkingAdjusted ? { thinkingAdjusted: true } : {}),
       usedFallback: Boolean(res.usedFallback || chain.length > 1),
       promptTokens: res.usage.prompt,
       outputTokens: res.usage.output,
@@ -405,6 +431,10 @@ export class ReportAccumulator {
             ? err.name
             : 'UnknownError');
 
+    const thinkingAdjusted = Boolean(
+      llmErr?.thinkingAdjusted || llmErr?.modelTimings?.some((t) => t.thinkingAdjusted)
+    );
+
     this.callTimeline.push({
       id: `call_${this.callTimeline.length + 1}`,
       label,
@@ -421,6 +451,7 @@ export class ReportAccumulator {
       ...(llmErr?.switchReasons && llmErr.switchReasons.length > 0
         ? { switchReasons: [...llmErr.switchReasons] }
         : {}),
+      ...(thinkingAdjusted ? { thinkingAdjusted: true } : {}),
       usedFallback: chain.length > 1,
       promptTokens: pTok,
       outputTokens: oTok,
@@ -614,11 +645,13 @@ export async function executeStreamTextCall(params: {
   deadline?: GlobalDeadline;
   report?: ReportAccumulator;
   onChunk?: (textSoFar: string) => void;
+  onStatus?: (event: LlmStatusEvent) => void;
   provider?: LlmProvider;
   transport?: GeminiStreamTransport;
   idleTimeoutMs?: number;
   firstTokenTimeoutMs?: number;
   callTimeoutMs?: number;
+  candidateCount?: number;
 }): Promise<{ res: LlmResult; startAbsMs: number }> {
   if (params.signal?.aborted) {
     throw new DOMException('Aborted', 'AbortError');
@@ -645,11 +678,21 @@ export async function executeStreamTextCall(params: {
   }
 
   const startAbsMs = Date.now();
-  const remainingBudget = params.deadline ? params.deadline.remainingMs() : 75_000;
-  const effectiveTimeoutMs = Math.max(
-    1200,
-    Math.min(params.callTimeoutMs ?? 75_000, remainingBudget)
-  );
+  const candidates = Math.max(1, Math.round(params.candidateCount ?? 1));
+  const resolvedFirstTokenMs = params.firstTokenTimeoutMs ?? 45_000;
+  const baseCallMs = params.callTimeoutMs ?? 75_000;
+  const desiredCallBudgetMs =
+    candidates > 1
+      ? computeStageDeadlineBudgetMs({
+          candidateCount: candidates,
+          firstTokenTimeoutMs: resolvedFirstTokenMs,
+          generationMs: baseCallMs,
+          maxRetryWaitMs: 26_000,
+          safetyCapMs: 360_000,
+        })
+      : baseCallMs;
+  const remainingBudget = params.deadline ? params.deadline.remainingMs() : desiredCallBudgetMs;
+  const effectiveTimeoutMs = Math.max(1200, Math.min(desiredCallBudgetMs, remainingBudget));
 
   const req: LlmRequest = {
     model: requestedModel,
@@ -665,8 +708,9 @@ export async function executeStreamTextCall(params: {
     suppressSwitchToast: params.suppressSwitchToast,
     signal: params.signal,
     onChunk: params.onChunk,
+    onStatus: params.onStatus,
     idleTimeoutMs: params.idleTimeoutMs ?? 25_000,
-    firstTokenTimeoutMs: params.firstTokenTimeoutMs ?? 45_000,
+    firstTokenTimeoutMs: resolvedFirstTokenMs,
     timeoutMs: effectiveTimeoutMs,
     maxAttempts: 4,
   };

@@ -166,6 +166,7 @@ interface SettingsModelsScreenProps {
   retryCount: 1 | 2 | 3;
   selectedBackupModels: string[];
   removedStaleBackupModels: string[];
+  hiddenUnavailableCount?: number;
   onDismissStaleNotice: () => void;
   onRefreshModels: () => void;
   onSelectPrimary: (modelId: string) => void;
@@ -186,6 +187,7 @@ export function SettingsModelsScreen({
   retryCount,
   selectedBackupModels,
   removedStaleBackupModels,
+  hiddenUnavailableCount = 0,
   onDismissStaleNotice,
   onRefreshModels,
   onSelectPrimary,
@@ -257,6 +259,12 @@ export function SettingsModelsScreen({
           <span>Refresh</span>
         </button>
       </div>
+
+      {hiddenUnavailableCount > 0 && (
+        <p className="px-2 text-xs text-[var(--jx-text-3)]">
+          {hiddenUnavailableCount} model{hiddenUnavailableCount === 1 ? '' : 's'} hidden (not available for your key)
+        </p>
+      )}
 
       {/* Removed stale backup notice */}
       {removedStaleBackupModels.length > 0 && (

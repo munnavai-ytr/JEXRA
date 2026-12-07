@@ -674,6 +674,8 @@ export async function resolveCustomHeroArt<
   report?: ReportAccumulator;
   provider: LlmProvider;
   transport?: GeminiStreamTransport;
+  candidateCount?: number;
+  onStatus?: (event: import('@/lib/llm/provider').LlmStatusEvent) => void;
 }): Promise<CustomHeroResolutionResult> {
   const customSpecs: Record<string, CustomVectorArtSpec> = {};
   const updatedArtIds = new Map<string, string>();
@@ -835,6 +837,8 @@ Return JSON: { "specs": [ { "id": string, "subject": string, "aspect": number, "
       report: params.report,
       provider: params.provider,
       transport: params.transport,
+      candidateCount: params.candidateCount,
+      onStatus: params.onStatus,
       callTimeoutMs: 32_000,
       firstTokenTimeoutMs: 22_000,
       idleTimeoutMs: 18_000,

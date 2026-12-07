@@ -36,7 +36,9 @@ import {
   saveEncryptedApiKey,
 } from '@/lib/cryptoVault';
 import {
+  clearUnavailableModelsForKey,
   fetchGeminiModels,
+  filterAvailableModelsForKey,
   reconcileFallbackOrder,
 } from '@/services/gemini';
 import {
@@ -116,6 +118,7 @@ export function SettingsView() {
   const apiKeyUpdatedAt = useAppStore((s) => s.apiKeyUpdatedAt);
   const models = useAppStore((s) => s.models);
   const modelsLoading = useAppStore((s) => s.modelsLoading);
+  const unavailableModels = useAppStore((s) => s.unavailableModels);
   const removedStaleBackupModels = useAppStore((s) => s.removedStaleBackupModels);
   const settings = useAppStore((s) => s.settings);
   const skills = useAppStore((s) => s.skills);
@@ -124,6 +127,7 @@ export function SettingsView() {
   const setHasApiKey = useAppStore((s) => s.setHasApiKey);
   const setModels = useAppStore((s) => s.setModels);
   const setModelsLoading = useAppStore((s) => s.setModelsLoading);
+  const syncUnavailableModelsForKey = useAppStore((s) => s.syncUnavailableModelsForKey);
   const dismissStaleBackupNotice = useAppStore((s) => s.dismissStaleBackupNotice);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const setAuthSession = useAppStore((s) => s.setAuthSession);
@@ -222,10 +226,13 @@ export function SettingsView() {
     loadEncryptedApiKey().then((stored) => {
       if (stored) {
         setApiKeyInput(stored);
+        syncUnavailableModelsForKey(stored);
         if (
           typeof window !== 'undefined' &&
           new URLSearchParams(window.location.search).get('testKey') === '1'
         ) {
+          clearUnavailableModelsForKey(stored);
+          syncUnavailableModelsForKey(stored);
           fetchGeminiModels(stored)
             .then(async (fetched) => {
               const store = useAppStore.getState();
@@ -270,11 +277,16 @@ export function SettingsView() {
         setUnsyncedLocalCount(rows.filter((r) => !r.synced).length);
       });
     }
-  }, [user?.id]);
+  }, [user?.id, syncUnavailableModelsForKey]);
+
+  const { available: visibleModels, hiddenCount: hiddenUnavailableCount } = useMemo(
+    () => filterAvailableModelsForKey(models, unavailableModels),
+    [models, unavailableModels]
+  );
 
   const selectedBackupModels = useMemo(
-    () => reconcileFallbackOrder(settings.fallbackOrder, models),
-    [models, settings.fallbackOrder]
+    () => reconcileFallbackOrder(settings.fallbackOrder, visibleModels),
+    [visibleModels, settings.fallbackOrder]
   );
 
   const handleSaveKey = async () => {
@@ -312,6 +324,8 @@ export function SettingsView() {
     setTestingKey(true);
     setModelsLoading(true);
     try {
+      clearUnavailableModelsForKey(keyToTest);
+      syncUnavailableModelsForKey(keyToTest);
       const fetched = await fetchGeminiModels(keyToTest);
       await saveEncryptedApiKey(keyToTest);
       setHasApiKey(true, new Date().toISOString());
@@ -342,6 +356,8 @@ export function SettingsView() {
     }
     setModelsLoading(true);
     try {
+      clearUnavailableModelsForKey(key);
+      syncUnavailableModelsForKey(key);
       const fetched = await fetchGeminiModels(key);
       await setModels(fetched);
       addToast({
@@ -358,7 +374,7 @@ export function SettingsView() {
     } finally {
       setModelsLoading(false);
     }
-  }, [apiKeyInput, addToast, setModels, setModelsLoading]);
+  }, [apiKeyInput, addToast, setModels, setModelsLoading, syncUnavailableModelsForKey]);
 
   const handleRemoveKeyConfirmed = async () => {
     setConfirmRemoveKeyOpen(false);
@@ -936,13 +952,14 @@ export function SettingsView() {
 
         {renderedSubScreen === 'models' && (
           <SettingsModelsScreen
-            models={models}
+            models={visibleModels}
             modelsLoading={modelsLoading}
             selectedModel={settings.selectedModel}
             backupEnabled={settings.backupEnabled}
             retryCount={settings.retryCount}
             selectedBackupModels={selectedBackupModels}
             removedStaleBackupModels={removedStaleBackupModels}
+            hiddenUnavailableCount={hiddenUnavailableCount}
             onDismissStaleNotice={dismissStaleBackupNotice}
             onRefreshModels={() => void handleRefreshModels()}
             onSelectPrimary={(modelId) => updateSettings({ selectedModel: modelId })}

@@ -827,16 +827,22 @@ export function SettingsDeveloperSection({
                       {c.outputTokens}/th={c.thoughtTokens} · {c.finishReason}
                       {c.timeoutPhase ? ` · phase=${c.timeoutPhase}` : ''}
                       {c.sawOverload ? ' · 503-overload' : ''}
+                      {c.thinkingAdjusted ? ' · thinking-adjusted' : ''}
                       {c.error ? ` · err=${c.error}` : ''}
                     </p>
                     {c.modelTimings && c.modelTimings.length > 0 ? (
                       <p className="pl-3 text-[var(--jx-text-3)]">
                         chain:{' '}
                         {c.modelTimings
-                          .map(
-                            (t) =>
-                              `${t.model} (${(t.elapsedMs / 1000).toFixed(1)}s, ${t.status}${t.switchReason ? `: ${t.switchReason}` : ''})`
-                          )
+                          .map((t) => {
+                            const actualSec = ((t.actualWindowMs ?? t.elapsedMs) / 1000).toFixed(1);
+                            const cfgSec = t.configuredWindowMs
+                              ? `/${Math.round(t.configuredWindowMs / 1000)}s`
+                              : '';
+                            const reason = t.endReason || t.switchReason || t.status;
+                            const think = t.thinkingAdjusted ? ', thinking-adjusted' : '';
+                            return `${t.model} (${actualSec}s${cfgSec}, ${reason}${think})`;
+                          })
                           .join(' -> ')}
                       </p>
                     ) : c.modelChain && c.modelChain.length > 1 ? (

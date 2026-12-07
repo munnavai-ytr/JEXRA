@@ -23,6 +23,27 @@ export interface LlmCapabilities {
   thinkingControl: boolean;
 }
 
+export type LlmStatusPhase =
+  | 'request_sent'
+  | 'headers_received'
+  | 'first_data'
+  | 'busy_wait'
+  | 'retry'
+  | 'model_switch'
+  | 'thinking_adjusted'
+  | 'streaming';
+
+export interface LlmStatusEvent {
+  phase: LlmStatusPhase;
+  model: string;
+  attempt?: number;
+  maxAttempts?: number;
+  waitSec?: number;
+  configuredWindowMs?: number;
+  nextModel?: string;
+  message: string;
+}
+
 export interface LlmRequest {
   prompt: string;
   systemInstruction?: string;
@@ -42,6 +63,7 @@ export interface LlmRequest {
   timeoutMs?: number;
   maxAttempts?: number;
   onChunk?: (textSoFar: string) => void;
+  onStatus?: (event: LlmStatusEvent) => void;
 }
 
 export interface LlmResult {
@@ -53,6 +75,7 @@ export interface LlmResult {
   modelChain?: string[];
   modelTimings?: ModelChainAttemptInfo[];
   switchReasons?: string[];
+  thinkingAdjusted?: boolean;
   finishReason: string;
   usage: LlmUsage;
   raw: unknown;
@@ -82,6 +105,7 @@ export interface LlmErrorOptions {
   modelChain?: string[];
   modelTimings?: ModelChainAttemptInfo[];
   switchReasons?: string[];
+  thinkingAdjusted?: boolean;
   stage?: string;
   callLabel?: string;
   elapsedMs?: number;
@@ -106,6 +130,7 @@ export class LlmError extends Error {
   readonly modelChain?: string[];
   readonly modelTimings?: ModelChainAttemptInfo[];
   readonly switchReasons?: string[];
+  readonly thinkingAdjusted?: boolean;
   stage?: string;
   callLabel?: string;
   elapsedMs?: number;
@@ -134,6 +159,7 @@ export class LlmError extends Error {
     this.modelChain = opts.modelChain ? [...opts.modelChain] : undefined;
     this.modelTimings = opts.modelTimings ? [...opts.modelTimings] : undefined;
     this.switchReasons = opts.switchReasons ? [...opts.switchReasons] : undefined;
+    this.thinkingAdjusted = opts.thinkingAdjusted;
     this.stage = opts.stage;
     this.callLabel = opts.callLabel;
     this.elapsedMs = opts.elapsedMs;

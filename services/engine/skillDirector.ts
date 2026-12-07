@@ -10,7 +10,7 @@ import {
 } from '@/lib/engine/skillDirectorGuards';
 import { scoreOutlineSectionsLocally } from '@/lib/skillChunker';
 import { loadSkillSections } from '@/lib/cryptoVault';
-import { LlmProvider } from '@/lib/llm/provider';
+import { LlmProvider, LlmStatusEvent } from '@/lib/llm/provider';
 import {
   GeminiModel,
   ProjectMode,
@@ -53,7 +53,9 @@ export async function runSkillDirector(params: {
   report?: ReportAccumulator;
   provider?: LlmProvider;
   transport?: GeminiStreamTransport;
+  candidateCount?: number;
   onStatus?: (message: string, percent: number) => void;
+  onLlmStatus?: (event: LlmStatusEvent) => void;
 }): Promise<SkillDirectorResult> {
   const originalText = (params.sourceText || '').trim();
   const { skill } = params;
@@ -126,6 +128,8 @@ export async function runSkillDirector(params: {
             report: params.report,
             provider,
             transport: params.transport,
+            candidateCount: params.candidateCount,
+            onStatus: params.onLlmStatus,
             callTimeoutMs: 30_000,
             firstTokenTimeoutMs: 20_000,
             idleTimeoutMs: 15_000,
@@ -207,6 +211,8 @@ export async function runSkillDirector(params: {
       report: params.report,
       provider,
       transport: params.transport,
+      candidateCount: params.candidateCount,
+      onStatus: params.onLlmStatus,
       callTimeoutMs: 45_000,
       firstTokenTimeoutMs: 30_000,
       idleTimeoutMs: 20_000,
