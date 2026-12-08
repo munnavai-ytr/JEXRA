@@ -201,12 +201,17 @@ export class ReportAccumulator {
   targetedCorrectionUsed?: boolean;
   planPromptTokens = 0;
   planOutputTokens = 0;
+  planMaxOutputTokens?: number;
   planTimeMs = 0;
   promptTokens = 0;
   outputTokens = 0;
   thoughtTokens = 0;
   totalTokens = 0;
   finishReason = 'STOP';
+  lastOutputTokens?: number;
+  lastMaxOutputTokens?: number;
+  jsonErrorPosition?: number;
+  responseFailureKind?: 'truncated' | 'invalid_json' | 'safety_blocked' | 'empty';
   stageTimesMs: Record<string, number> = {};
   modelUsed = '';
   requestedModel = '';
@@ -285,7 +290,14 @@ export class ReportAccumulator {
     }
   }
 
-  recordCall(res: LlmResult, label = 'llm', startAbsMs?: number, salvaged = false, stage?: string) {
+  recordCall(
+    res: LlmResult,
+    label = 'llm',
+    startAbsMs?: number,
+    salvaged = false,
+    stage?: string,
+    maxOutputTokens?: number
+  ) {
     const endAt = Date.now();
     const durationMs = startAbsMs ? Math.max(1, endAt - startAbsMs) : 0;
     const startMs = startAbsMs ? Math.max(0, startAbsMs - this.startedAt) : 0;
@@ -315,8 +327,15 @@ export class ReportAccumulator {
     if (label.startsWith('code-video-plan') || label === 'code-video-storyboard-repair') {
       this.planPromptTokens += res.usage.prompt;
       this.planOutputTokens += res.usage.output;
+      if (maxOutputTokens !== undefined) {
+        this.planMaxOutputTokens = Math.max(this.planMaxOutputTokens ?? 0, maxOutputTokens);
+      }
     }
     this.finishReason = res.finishReason || this.finishReason;
+    this.lastOutputTokens = res.usage.output;
+    if (maxOutputTokens !== undefined) {
+      this.lastMaxOutputTokens = maxOutputTokens;
+    }
     this.modelUsed = res.modelUsed || this.modelUsed || this.requestedModel;
 
     if (durationMs > 0) {
@@ -344,12 +363,40 @@ export class ReportAccumulator {
       promptTokens: res.usage.prompt,
       outputTokens: res.usage.output,
       thoughtTokens: res.usage.thoughts,
-      finishReason: res.finishReason || 'STOP',
+      ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+      finishReason: res.finishReason || 'UNKNOWN',
       status: salvaged ? 'salvaged' : 'ok',
     });
   }
 
-  recordCallFailure(label: string, model: string, startAbsMs: number, err: unknown, stage?: string) {
+  markLastTimelineItemParseFailure(opts: {
+    jsonErrorPosition?: number;
+    responseFailureKind?: 'truncated' | 'invalid_json' | 'safety_blocked' | 'empty';
+    error?: string;
+  }) {
+    const last = this.callTimeline[this.callTimeline.length - 1];
+    if (!last) return;
+    if (opts.jsonErrorPosition !== undefined) {
+      last.jsonErrorPosition = opts.jsonErrorPosition;
+      this.jsonErrorPosition = opts.jsonErrorPosition;
+    }
+    if (opts.responseFailureKind) {
+      last.responseFailureKind = opts.responseFailureKind;
+      this.responseFailureKind = opts.responseFailureKind;
+    }
+    if (opts.error) {
+      last.error = opts.error;
+    }
+  }
+
+  recordCallFailure(
+    label: string,
+    model: string,
+    startAbsMs: number,
+    err: unknown,
+    stage?: string,
+    maxOutputTokens?: number
+  ) {
     const durationMs = Math.max(1, Date.now() - startAbsMs);
     const startMs = Math.max(0, startAbsMs - this.startedAt);
     const message = err instanceof Error ? err.message : String(err);
@@ -401,6 +448,20 @@ export class ReportAccumulator {
       this.totalTokens += totTok;
     }
 
+    const resolvedCap = llmErr?.maxOutputTokens ?? maxOutputTokens;
+    if (resolvedCap !== undefined) {
+      this.lastMaxOutputTokens = resolvedCap;
+    }
+    if (llmErr?.usage?.output !== undefined) {
+      this.lastOutputTokens = llmErr.usage.output;
+    }
+    if (llmErr?.jsonErrorPosition !== undefined) {
+      this.jsonErrorPosition = llmErr.jsonErrorPosition;
+    }
+    if (llmErr?.responseFailureKind) {
+      this.responseFailureKind = llmErr.responseFailureKind;
+    }
+
     const timeoutPhase = llmErr?.timeoutPhase ?? deadlineErr?.timeoutPhase;
     const sawOverload = Boolean(llmErr?.sawOverload || llmErr?.errorClass === 'LlmOverloadedError');
     if (sawOverload) {
@@ -418,6 +479,12 @@ export class ReportAccumulator {
       if (timeoutPhase) {
         this.timeoutPhase = timeoutPhase;
       }
+    }
+
+    const resolvedFinishReason =
+      llmErr?.finishReason || (isAborted ? 'ABORTED' : isTimeout ? 'TIMEOUT' : 'ERROR');
+    if (llmErr?.finishReason) {
+      this.finishReason = llmErr.finishReason;
     }
 
     this.calls += 1;
@@ -456,7 +523,14 @@ export class ReportAccumulator {
       promptTokens: pTok,
       outputTokens: oTok,
       thoughtTokens: tTok,
-      finishReason: isAborted ? 'ABORTED' : isTimeout ? 'TIMEOUT' : 'ERROR',
+      ...(resolvedCap !== undefined ? { maxOutputTokens: resolvedCap } : {}),
+      finishReason: resolvedFinishReason,
+      ...(llmErr?.jsonErrorPosition !== undefined
+        ? { jsonErrorPosition: llmErr.jsonErrorPosition }
+        : {}),
+      ...(llmErr?.responseFailureKind
+        ? { responseFailureKind: llmErr.responseFailureKind }
+        : {}),
       status: isAborted ? 'aborted' : isTimeout ? 'timeout' : 'error',
       ...(timeoutPhase ? { timeoutPhase } : {}),
       ...(sawOverload ? { sawOverload } : {}),
@@ -487,6 +561,11 @@ export class ReportAccumulator {
       if (err.stage) this.timeoutStage = err.stage;
       if (err.callLabel) this.timeoutCallLabel = err.callLabel;
       if (err.timeoutPhase) this.timeoutPhase = err.timeoutPhase;
+      if (err.finishReason) this.finishReason = err.finishReason;
+      if (err.usage?.output !== undefined) this.lastOutputTokens = err.usage.output;
+      if (err.maxOutputTokens !== undefined) this.lastMaxOutputTokens = err.maxOutputTokens;
+      if (err.jsonErrorPosition !== undefined) this.jsonErrorPosition = err.jsonErrorPosition;
+      if (err.responseFailureKind) this.responseFailureKind = err.responseFailureKind;
       if (err.sawOverload || err.errorClass === 'LlmOverloadedError') this.sawOverload = true;
     } else if (err instanceof DeadlineExceededError) {
       this.errorClass = 'DeadlineExceededError';
@@ -544,12 +623,23 @@ export class ReportAccumulator {
             planOutputTokens: this.planOutputTokens,
           }
         : {}),
+      ...(this.planMaxOutputTokens !== undefined
+        ? { planMaxOutputTokens: this.planMaxOutputTokens }
+        : {}),
       ...(this.planTimeMs > 0 ? { planTimeMs: this.planTimeMs } : {}),
       promptTokens: this.promptTokens,
       outputTokens: this.outputTokens,
       thoughtTokens: this.thoughtTokens,
       totalTokens: this.totalTokens,
       finishReason: this.finishReason,
+      ...(this.lastOutputTokens !== undefined ? { lastOutputTokens: this.lastOutputTokens } : {}),
+      ...(this.lastMaxOutputTokens !== undefined
+        ? { lastMaxOutputTokens: this.lastMaxOutputTokens }
+        : {}),
+      ...(this.jsonErrorPosition !== undefined
+        ? { jsonErrorPosition: this.jsonErrorPosition }
+        : {}),
+      ...(this.responseFailureKind ? { responseFailureKind: this.responseFailureKind } : {}),
       stageTimesMs: { ...this.stageTimesMs },
       modelUsed: this.modelUsed || this.requestedModel || 'gemini-2.5-flash',
       look: this.look,
@@ -642,6 +732,8 @@ export async function executeStreamTextCall(params: {
   signal?: AbortSignal;
   suppressToast?: boolean;
   suppressSwitchToast?: boolean;
+  backupEnabled?: boolean;
+  fallbackOrder?: string[];
   deadline?: GlobalDeadline;
   report?: ReportAccumulator;
   onChunk?: (textSoFar: string) => void;
@@ -706,6 +798,8 @@ export async function executeStreamTextCall(params: {
     parts: params.parts,
     suppressToast: params.suppressToast ?? true,
     suppressSwitchToast: params.suppressSwitchToast,
+    ...(params.backupEnabled !== undefined ? { backupEnabled: params.backupEnabled } : {}),
+    ...(params.fallbackOrder !== undefined ? { fallbackOrder: params.fallbackOrder } : {}),
     signal: params.signal,
     onChunk: params.onChunk,
     onStatus: params.onStatus,
@@ -733,6 +827,7 @@ export async function executeStreamTextCall(params: {
     classified.stage = params.stage ?? classified.stage;
     classified.callLabel = params.label;
     classified.elapsedMs = classified.elapsedMs ?? Math.max(1, Date.now() - startAbsMs);
+    classified.maxOutputTokens = classified.maxOutputTokens ?? params.maxOutputTokens;
     if (classified.waitedMs && params.deadline) {
       params.deadline.grantRetryWait(classified.waitedMs);
       if (params.report) {
@@ -740,7 +835,14 @@ export async function executeStreamTextCall(params: {
         params.report.deadlineMs = params.deadline.effectiveBudgetMs();
       }
     }
-    params.report?.recordCallFailure(params.label, requestedModel, startAbsMs, classified, params.stage);
+    params.report?.recordCallFailure(
+      params.label,
+      requestedModel,
+      startAbsMs,
+      classified,
+      params.stage,
+      params.maxOutputTokens
+    );
     throw classified;
   }
 }

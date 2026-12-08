@@ -12,6 +12,11 @@ import type {
 } from '@/lib/codeVideo/customArtTypes';
 import type { LlmProvider } from '@/lib/llm/provider';
 import {
+  computeCustomArtMaxOutputTokens,
+  extractJsonErrorPosition,
+} from '@/lib/engine/planTokenBudget';
+import type { GeminiModel } from '@/lib/types';
+import {
   DeadlineExceededError,
   executeStreamTextCall,
   extractJsonObjectText,
@@ -668,6 +673,7 @@ export async function resolveCustomHeroArt<
   palette: string[];
   styleKey: string;
   model?: string;
+  availableModels?: GeminiModel[];
   signal?: AbortSignal;
   suppressSwitchToast?: boolean;
   deadline: GlobalDeadline;
@@ -822,13 +828,18 @@ ${JSON.stringify(reqList)}
 
 Return JSON: { "specs": [ { "id": string, "subject": string, "aspect": number, "layers": [...], "anchors": {...} } ] }.`;
 
+    const customArtCap = computeCustomArtMaxOutputTokens({
+      itemCount: misses.length,
+      modelId: params.model,
+      availableModels: params.availableModels,
+    });
     const callRes = await executeStreamTextCall({
       label: 'code-video-custom-art',
       stage: 'Planning video',
       prompt,
       systemInstruction,
       model: params.model,
-      maxOutputTokens: 3200,
+      maxOutputTokens: customArtCap,
       temperature: 0.45,
       responseMimeType: 'application/json',
       signal: params.signal,
@@ -848,15 +859,84 @@ Return JSON: { "specs": [ { "id": string, "subject": string, "aspect": number, "
     callTokens =
       callRes.res.usage.total ||
       callRes.res.usage.prompt + callRes.res.usage.output + callRes.res.usage.thoughts;
-    params.report?.recordCall(callRes.res, 'code-video-custom-art', callRes.startAbsMs, false, 'Planning video');
+    params.report?.recordCall(
+      callRes.res,
+      'code-video-custom-art',
+      callRes.startAbsMs,
+      false,
+      'Planning video',
+      customArtCap
+    );
 
-    const jsonText = extractJsonObjectText(callRes.res.text);
-    const parsed = JSON.parse(jsonText) as Record<string, unknown>;
-    const specsRaw = Array.isArray(parsed.specs)
-      ? parsed.specs
-      : Array.isArray(parsed)
-        ? (parsed as unknown[])
-        : [];
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const jsonText = extractJsonObjectText(callRes.res.text);
+      parsed = JSON.parse(jsonText) as Record<string, unknown>;
+    } catch (parseErr) {
+      const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+      params.report?.markLastTimelineItemParseFailure({
+        jsonErrorPosition: extractJsonErrorPosition(parseMsg),
+        responseFailureKind:
+          callRes.res.finishReason === 'MAX_TOKENS' ? 'truncated' : 'invalid_json',
+        error: parseMsg,
+      });
+    }
+
+    if (
+      (!parsed || callRes.res.finishReason === 'MAX_TOKENS') &&
+      !params.deadline.isExpired(4000)
+    ) {
+      const usedArtModel = callRes.res.modelUsed || params.model;
+      const customArtRetryCap = computeCustomArtMaxOutputTokens({
+        itemCount: misses.length,
+        modelId: usedArtModel,
+        availableModels: params.availableModels,
+        retry: true,
+      });
+      const retryCall = await executeStreamTextCall({
+        label: 'code-video-custom-art-retry',
+        stage: 'Planning video',
+        prompt: `${prompt}\n\nIMPORTANT: Keep layers <= 8 per item and short SVG paths so JSON finishes cleanly.`,
+        systemInstruction,
+        model: usedArtModel,
+        maxOutputTokens: customArtRetryCap,
+        temperature: 0.25,
+        responseMimeType: 'application/json',
+        signal: params.signal,
+        suppressSwitchToast: params.suppressSwitchToast,
+        backupEnabled: false,
+        deadline: params.deadline,
+        report: params.report,
+        provider: params.provider,
+        transport: params.transport,
+        candidateCount: 1,
+        onStatus: params.onStatus,
+        callTimeoutMs: 32_000,
+        firstTokenTimeoutMs: 22_000,
+        idleTimeoutMs: 18_000,
+      });
+      callTimeMs = Math.round(performance.now() - t0);
+      callTokens +=
+        retryCall.res.usage.total ||
+        retryCall.res.usage.prompt + retryCall.res.usage.output + retryCall.res.usage.thoughts;
+      params.report?.recordCall(
+        retryCall.res,
+        'code-video-custom-art-retry',
+        retryCall.startAbsMs,
+        false,
+        'Planning video',
+        customArtRetryCap
+      );
+      const retryText = extractJsonObjectText(retryCall.res.text);
+      parsed = JSON.parse(retryText) as Record<string, unknown>;
+    }
+
+    const specsRaw =
+      parsed && Array.isArray(parsed.specs)
+        ? parsed.specs
+        : Array.isArray(parsed)
+          ? (parsed as unknown[])
+          : [];
 
     const byIdOrSubj = new Map<string, unknown>();
     for (const s of specsRaw) {

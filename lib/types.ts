@@ -184,7 +184,10 @@ export interface EngineCallLogItem {
   promptTokens: number;
   outputTokens: number;
   thoughtTokens: number;
+  maxOutputTokens?: number;
   finishReason: string;
+  jsonErrorPosition?: number;
+  responseFailureKind?: 'truncated' | 'invalid_json' | 'safety_blocked' | 'empty';
   status: 'ok' | 'salvaged' | 'error' | 'timeout' | 'aborted';
   timeoutPhase?: 'ttft' | 'stream_idle' | 'per_call_cap' | 'global_deadline';
   sawOverload?: boolean;
@@ -235,12 +238,17 @@ export interface EngineGenerationReport {
   targetedCorrectionUsed?: boolean;
   planPromptTokens?: number;
   planOutputTokens?: number;
+  planMaxOutputTokens?: number;
   planTimeMs?: number;
   promptTokens: number;
   outputTokens: number;
   thoughtTokens: number;
   totalTokens: number;
   finishReason: string;
+  lastOutputTokens?: number;
+  lastMaxOutputTokens?: number;
+  jsonErrorPosition?: number;
+  responseFailureKind?: 'truncated' | 'invalid_json' | 'safety_blocked' | 'empty';
   stageTimesMs: Record<string, number>;
   modelUsed: string;
   look: string;

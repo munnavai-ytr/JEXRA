@@ -593,6 +593,12 @@ export function SettingsDeveloperSection({
               Model: {lastGenerationReport.modelUsed} · Quality:{' '}
               {lastGenerationReport.qualityMode ?? 'fast'} · Look: {lastGenerationReport.look} ·
               Finish: {lastGenerationReport.finishReason}
+              {(lastGenerationReport.lastOutputTokens !== undefined ||
+                lastGenerationReport.lastMaxOutputTokens !== undefined) &&
+                ` · out=${lastGenerationReport.lastOutputTokens ?? '?'}/cap=${lastGenerationReport.lastMaxOutputTokens ?? '?'}`}
+              {lastGenerationReport.jsonErrorPosition !== undefined
+                ? ` · jsonPos=${lastGenerationReport.jsonErrorPosition}`
+                : ''}
             </p>
             <p>
               Calls: {lastGenerationReport.calls} · Attempts/call:{' '}
@@ -680,8 +686,11 @@ export function SettingsDeveloperSection({
               lastGenerationReport.planTimeMs !== undefined) && (
               <p>
                 Plan cost: in={lastGenerationReport.planPromptTokens ?? 0}, out=
-                {lastGenerationReport.planOutputTokens ?? 0} · time=
-                {lastGenerationReport.planTimeMs ?? 0}ms
+                {lastGenerationReport.planOutputTokens ?? 0}
+                {lastGenerationReport.planMaxOutputTokens !== undefined
+                  ? `/cap ${lastGenerationReport.planMaxOutputTokens}`
+                  : ''}{' '}
+                · time={lastGenerationReport.planTimeMs ?? 0}ms
               </p>
             )}
             {lastGenerationReport.switchReasons && lastGenerationReport.switchReasons.length > 0 && (
@@ -824,7 +833,10 @@ export function SettingsDeveloperSection({
                       +{Math.round(c.startMs)}ms [{c.stage ? `${c.stage}:` : ''}
                       {c.label}] {c.status.toUpperCase()} in {c.durationMs}ms · {c.model} ·
                       fb={c.usedFallback ? 'yes' : 'no'} · in={c.promptTokens}/out=
-                      {c.outputTokens}/th={c.thoughtTokens} · {c.finishReason}
+                      {c.outputTokens}
+                      {c.maxOutputTokens !== undefined ? `/cap=${c.maxOutputTokens}` : ''}/th=
+                      {c.thoughtTokens} · {c.finishReason}
+                      {c.jsonErrorPosition !== undefined ? ` · jsonPos=${c.jsonErrorPosition}` : ''}
                       {c.timeoutPhase ? ` · phase=${c.timeoutPhase}` : ''}
                       {c.sawOverload ? ' · 503-overload' : ''}
                       {c.thinkingAdjusted ? ' · thinking-adjusted' : ''}

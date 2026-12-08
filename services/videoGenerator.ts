@@ -6,10 +6,12 @@ import {
   LlmOverloadedError,
   LlmRateLimitError,
   LlmTimeoutError,
+  type LlmResponseFailureKind,
   type LlmTimeoutPhase,
 } from '@/lib/llm/provider';
 import { SceneDocument, SceneItem } from '@/lib/sceneSchema';
 import type { GeneratedVideoCode } from '@/lib/codeVideo/types';
+import { extractJsonErrorPosition } from '@/lib/engine/planTokenBudget';
 import {
   isLiteModelId,
   isOverloadStatusOrMessage,
@@ -101,6 +103,16 @@ function describeTimeoutPhase(phase?: LlmTimeoutPhase): string | undefined {
   return undefined;
 }
 
+const BLOCKED_FINISH_REASONS = new Set([
+  'SAFETY',
+  'RECITATION',
+  'PROHIBITED_CONTENT',
+  'BLOCKLIST',
+  'SPII',
+  'IMAGE_SAFETY',
+  'MALFORMED_FUNCTION_CALL',
+]);
+
 function buildTechnicalDetails(params: {
   stage?: string;
   callLabel?: string;
@@ -115,6 +127,10 @@ function buildTechnicalDetails(params: {
   sawOverload?: boolean;
   noBackupModelsSelected?: boolean;
   status?: number;
+  finishReason?: string;
+  outputTokens?: number;
+  maxOutputTokens?: number;
+  jsonErrorPosition?: number;
   rawMessage?: string;
 }): string[] {
   const lines: string[] = [];
@@ -169,6 +185,17 @@ function buildTechnicalDetails(params: {
   }
   if (params.status) {
     lines.push(`HTTP status: ${params.status}`);
+  }
+  if (params.finishReason) {
+    lines.push(`Finish reason: ${params.finishReason}`);
+  }
+  if (params.outputTokens !== undefined || params.maxOutputTokens !== undefined) {
+    lines.push(
+      `Output tokens: ${params.outputTokens ?? '?'} / cap ${params.maxOutputTokens ?? '?'}`
+    );
+  }
+  if (params.jsonErrorPosition !== undefined) {
+    lines.push(`JSON error position: ${params.jsonErrorPosition}`);
   }
   if (params.rawMessage) {
     lines.push(`Detail: ${params.rawMessage}`);
@@ -268,6 +295,21 @@ function describeGeneratorErrorRaw(
   const switchReasons =
     (err instanceof LlmError ? err.switchReasons : undefined) ?? report?.switchReasons;
   const rawMessage = err instanceof Error ? err.message : String(err);
+  const finishReason =
+    (err instanceof LlmError ? err.finishReason : undefined) ??
+    (report?.finishReason && report.finishReason !== 'STOP' ? report.finishReason : undefined);
+  const outputTokens =
+    (err instanceof LlmError ? err.usage?.output : undefined) ?? report?.lastOutputTokens;
+  const maxOutputTokens =
+    (err instanceof LlmError ? err.maxOutputTokens : undefined) ??
+    report?.lastMaxOutputTokens ??
+    report?.planMaxOutputTokens;
+  const jsonErrorPosition =
+    (err instanceof LlmError ? err.jsonErrorPosition : undefined) ??
+    report?.jsonErrorPosition ??
+    extractJsonErrorPosition(rawMessage);
+  const failureKind: LlmResponseFailureKind | undefined =
+    (err instanceof LlmError ? err.responseFailureKind : undefined) ?? report?.responseFailureKind;
   const noBackupMsg = noBackupModelsSelected
     ? ' No backup models are selected in Settings — open Settings -> Models to select backup models or switch your primary model.'
     : '';
@@ -489,6 +531,29 @@ function describeGeneratorErrorRaw(
   }
 
   if (err instanceof LlmBadResponseError) {
+    const upperFinish = (finishReason || '').toUpperCase();
+    const isSafetyBlocked =
+      failureKind === 'safety_blocked' || BLOCKED_FINISH_REASONS.has(upperFinish);
+    const isTruncated =
+      !isSafetyBlocked &&
+      (failureKind === 'truncated' ||
+        upperFinish === 'MAX_TOKENS' ||
+        /max_tokens|cut off|truncated/i.test(rawMessage));
+    const isInvalidJson =
+      !isSafetyBlocked &&
+      !isTruncated &&
+      (failureKind === 'invalid_json' ||
+        jsonErrorPosition !== undefined ||
+        /invalid json|unexpected token|expected .* json|expected ','|unterminated string/i.test(
+          rawMessage
+        ));
+    const isEmpty =
+      !isSafetyBlocked &&
+      !isTruncated &&
+      !isInvalidJson &&
+      (failureKind === 'empty' ||
+        /empty response|empty stream|did not include any scenes/i.test(rawMessage));
+
     const badMsg =
       err.status === 400
         ? `Invalid AI request (400): ${rawMessage}`
@@ -496,9 +561,17 @@ function describeGeneratorErrorRaw(
           ? noBackupModelsSelected
             ? `Selected model "${currentModel}" was not found (404). No backup models are selected in Settings — select backup models in Settings -> Models or switch your primary model.${allTriedSummary}`
             : `Selected model "${currentModel}" was not found (404). Pick another model in Settings or select backup models in Settings -> Models.${allTriedSummary}`
-          : allTriedSummary
-            ? `Every tried model failed to return a usable response.${allTriedSummary}`
-            : `The model returned an unusable or blocked response. Tap Try again or simplify your prompt.${noBackupMsg}`;
+          : isSafetyBlocked
+            ? `The AI response was blocked by safety or content filters (${upperFinish || 'SAFETY'}). Adjust your wording and tap Try again.${allTriedSummary}${noBackupMsg}`
+            : isTruncated
+              ? `The AI's plan was cut off (token limit). Tap Try again, choose a model with a higher output limit, or add a backup model in Settings.${allTriedSummary}${noBackupMsg}`
+              : isInvalidJson
+                ? `The AI returned a plan with a format error. Tap Try again or switch to another model.${allTriedSummary}${noBackupMsg}`
+                : isEmpty
+                  ? `The AI returned an empty response. Tap Try again or switch to another model.${allTriedSummary}${noBackupMsg}`
+                  : allTriedSummary
+                    ? `Every tried model failed to return a usable response.${allTriedSummary}`
+                    : `The AI returned an incomplete or unusable response. Tap Try again or simplify your prompt.${noBackupMsg}`;
     return {
       errorClass: err.errorClass,
       message: badMsg,
@@ -527,6 +600,10 @@ function describeGeneratorErrorRaw(
         elapsedMs,
         noBackupModelsSelected,
         status: err.status,
+        finishReason,
+        outputTokens,
+        maxOutputTokens,
+        jsonErrorPosition,
         rawMessage,
       }),
     };
@@ -732,6 +809,10 @@ function describeGeneratorErrorRaw(
       attempts,
       waitedMs,
       elapsedMs,
+      finishReason,
+      outputTokens,
+      maxOutputTokens,
+      jsonErrorPosition,
       rawMessage: msg,
     }),
   };

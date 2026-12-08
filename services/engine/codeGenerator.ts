@@ -44,7 +44,14 @@ import {
   resolveLook,
 } from '@/lib/engine/looks';
 import { getDimensionsForAspect } from '@/lib/sceneSchema';
-import { LlmBadResponseError, LlmProvider } from '@/lib/llm/provider';
+import {
+  LlmAuthError,
+  LlmBadResponseError,
+  LlmError,
+  LlmProvider,
+  type LlmResponseFailureKind,
+  type LlmResult,
+} from '@/lib/llm/provider';
 import {
   AspectRatio,
   type EngineGenerationReport,
@@ -70,6 +77,23 @@ import type {
   SceneArtEntry,
 } from '@/lib/codeVideo/customArtTypes';
 import { resolveCustomHeroArt } from '@/lib/engine/customArt';
+import {
+  computeCoverageRepairMaxOutputTokens,
+  computePlanMaxOutputTokens,
+  computePlanRetryMaxOutputTokens,
+  computeStoryboardRepairMaxOutputTokens,
+  extractJsonErrorPosition,
+  measurePlanOutputTokens,
+  resolveModelOutputTokenLimit,
+} from '@/lib/engine/planTokenBudget';
+import {
+  extractTopLevelNumberField,
+  extractTopLevelObjectField,
+  extractTopLevelStringArrayField,
+  extractTopLevelStringField,
+  scanCompleteObjectsInArray,
+  stripFencesAndNoise,
+} from '@/lib/engine/salvage';
 import {
   stripCodeMarkdownFences,
   validateGeneratedVideoCode,
@@ -107,6 +131,27 @@ import {
   type SkillPolishMeta,
   type VideoPlan,
 } from './index';
+
+export {
+  measurePlanOutputTokens,
+  computePlanMaxOutputTokens,
+  resolveModelOutputTokenLimit,
+  extractJsonErrorPosition,
+};
+
+async function resolveAvailableModelsPool(explicit?: GeminiModel[]): Promise<GeminiModel[]> {
+  if (explicit && explicit.length > 0) return explicit;
+  try {
+    const { useAppStore } = await import('@/store/useAppStore');
+    const st = useAppStore.getState();
+    if (Array.isArray(st.models) && st.models.length > 0) {
+      return st.models;
+    }
+  } catch {
+    // Store optional in isolated Node tests
+  }
+  return [];
+}
 
 function detectTruncatedCodeOutput(
   rawText: string,
@@ -760,8 +805,14 @@ function parseCreativeCodePlan(
   try {
     parsed = JSON.parse(jsonText) as Record<string, unknown>;
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    const jsonPos = extractJsonErrorPosition(errMsg);
     throw new LlmBadResponseError(
-      `AI director returned invalid JSON plan: ${err instanceof Error ? err.message : String(err)}`
+      `AI director returned invalid JSON plan: ${errMsg}`,
+      {
+        ...(jsonPos !== undefined ? { jsonErrorPosition: jsonPos } : {}),
+        responseFailureKind: 'invalid_json',
+      }
     );
   }
 
@@ -913,6 +964,112 @@ function formatBeatsPromptBlock(beats: ScriptBeat[]): string {
     .join('\n');
 }
 
+type ParsedCreativeCodePlan = ReturnType<typeof parseCreativeCodePlan>;
+
+/**
+ * Strictly salvages a truncated JSON plan response ONLY when:
+ * 1) Complete JSON scene objects can be extracted from `"scenes": [...]`, AND
+ * 2) Either all required script beats are already covered by those complete scenes (Script mode),
+ *    or all expected scenes are present and intact (Describe mode).
+ * Returns `null` if ANY required script beat or scene would be dropped.
+ */
+export function tryStrictTruncatedPlanRepair(params: {
+  rawText: string;
+  analysis: InputAnalysis;
+  fallbackTitle: string;
+  lookHint?: LookId;
+  expectedSceneCount: number;
+  parseOpts?: Parameters<typeof parseCreativeCodePlan>[4];
+}): { plan: ParsedCreativeCodePlan; repairedSceneCount: number } | null {
+  const cleaned = stripFencesAndNoise(params.rawText);
+  if (!cleaned || !/"scenes"\s*:\s*\[/i.test(cleaned)) {
+    return null;
+  }
+
+  const rawScenes = scanCompleteObjectsInArray(cleaned, 'scenes').filter((obj) => {
+    const hasTitleOrLabel =
+      (typeof obj.primaryText === 'string' && obj.primaryText.trim().length > 0) ||
+      (typeof obj.label === 'string' && obj.label.trim().length > 0);
+    const hasVisualOrBeat =
+      (typeof obj.visualConcept === 'string' && obj.visualConcept.trim().length > 0) ||
+      (typeof obj.motif === 'string' && obj.motif.trim().length > 0) ||
+      (Array.isArray(obj.beatIds) && obj.beatIds.length > 0);
+    return hasTitleOrLabel && hasVisualOrBeat;
+  });
+
+  if (rawScenes.length === 0) {
+    return null;
+  }
+
+  const title = extractTopLevelStringField(cleaned, 'title');
+  const language = extractTopLevelStringField(cleaned, 'language');
+  const totalDuration = extractTopLevelNumberField(cleaned, 'totalDuration');
+  const palette = extractTopLevelStringArrayField(cleaned, 'palette');
+  const fontFamily = extractTopLevelStringField(cleaned, 'fontFamily');
+  const visualStyle = extractTopLevelStringField(cleaned, 'visualStyle');
+  const creativeDirection = extractTopLevelObjectField(cleaned, 'creativeDirection');
+  const continuityNotes = extractTopLevelObjectField(cleaned, 'continuityNotes');
+  const beatsMeta = scanCompleteObjectsInArray(cleaned, 'beatsMeta');
+
+  const reconstructed = JSON.stringify({
+    ...(title ? { title } : {}),
+    ...(language ? { language } : {}),
+    ...(totalDuration !== undefined ? { totalDuration } : {}),
+    ...(palette && palette.length > 0 ? { palette } : {}),
+    ...(fontFamily ? { fontFamily } : {}),
+    ...(visualStyle ? { visualStyle } : {}),
+    ...(creativeDirection ? { creativeDirection } : {}),
+    ...(continuityNotes ? { continuityNotes } : {}),
+    ...(beatsMeta.length > 0 ? { beatsMeta } : {}),
+    scenes: rawScenes,
+  });
+
+  let parsed: ParsedCreativeCodePlan;
+  try {
+    parsed = parseCreativeCodePlan(
+      reconstructed,
+      params.analysis,
+      params.fallbackTitle,
+      params.lookHint,
+      params.parseOpts
+    );
+  } catch {
+    return null;
+  }
+
+  if (params.analysis.inputMode === 'script') {
+    const allowedIds = params.parseOpts?.allowedBeatIds;
+    const allBeats = (params.parseOpts?.existingScriptMap ?? params.analysis.scriptMap)?.beats ?? [];
+    const requiredBeats = allowedIds
+      ? allBeats.filter((b) => allowedIds.has(b.beatId))
+      : allBeats;
+    if (requiredBeats.length === 0) {
+      return null;
+    }
+    const subsetMap: ScriptMap = {
+      ...(params.parseOpts?.existingScriptMap ?? params.analysis.scriptMap!),
+      beats: requiredBeats,
+    };
+    const cov = evaluateBeatCoverage({
+      scriptMap: subsetMap,
+      scenes: parsed.scenes,
+    });
+    if (cov.uncoveredBeats.length > 0) {
+      return null;
+    }
+    if (requiredBeats.length >= 2 && !cov.usedExplicitBeatIds) {
+      return null;
+    }
+  } else {
+    const minScenes = Math.max(2, params.expectedSceneCount);
+    if (rawScenes.length < minScenes) {
+      return null;
+    }
+  }
+
+  return { plan: parsed, repairedSceneCount: rawScenes.length };
+}
+
 function buildDirectorPlanPrompts(params: {
   title: string;
   analysis: InputAnalysis;
@@ -922,6 +1079,7 @@ function buildDirectorPlanPrompts(params: {
   hasUploadedImage: boolean;
   skillDirectionNotes?: string;
   skillLookHint?: LookId;
+  compactSchema?: boolean;
   segmentContext?: {
     segment: ScriptSegment;
     beats: ScriptBeat[];
@@ -934,6 +1092,7 @@ function buildDirectorPlanPrompts(params: {
   };
 }): { systemInstruction: string; prompt: string } {
   const { analysis, aspect, width, height, segmentContext } = params;
+  const compactSchema = Boolean(params.compactSchema);
   const langName =
     analysis.language === 'bn'
       ? 'Bengali (বাংলা)'
@@ -1008,23 +1167,41 @@ Creative Director & Quality Rules:
     );
   }
 
-  const directionSchemaHint = hasSharedDir
-    ? ''
-    : '"creativeDirection": { "contentKind": "education|tech|business|story|news|how-to|abstract", "artDirection": string, "paletteRoles": { "background": hex, "backgroundAlt": hex, "surface": hex, "accent": hex, "accent2": hex, "text": hex, "muted": hex }, "typeSystem": { "fontFamily": string, "headlineWeight": 800, "bodyWeight": 500, "headlineFloorRatio": 0.07, "bodyFloorRatio": 0.04, "captionFloorRatio": 0.032, "numberTreatment": string, "keywordEmphasis": string }, "motionLanguage": { "feel": "calm|snappy|editorial|kinetic", "easingFamily": "easeOutCubic|easeInOutCubic|easeOutQuart|spring", "movementCadence": string }, "pacing": { "hookLengthSec": number, "avgSceneLengthSec": number, "density": "spacious|balanced|dense" }, "transitionVocabulary": string[], "complexityBudget": "low|medium|high" }, ';
+  if (compactSchema) {
+    promptParts.push(
+      `Built-in Vector Art IDs (use exact artId slug in scenes[i].art when depicting recognizable objects):\n${formatArtCatalogPromptSummary()}`
+    );
+    promptParts.push(
+      `COMPACT SCHEMA MODE (keep output concise so EVERY required scene & beat finishes inside the token limit):
+- Keep visualConcept <= 12 words, primaryText concise, secondaryText <= 14 words.
+- Output ONLY these required fields (OMIT optional beatsMeta, composition, motion, typography, visualNeedReason, continuityNote — defaults are filled automatically):
+{ "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, ${
+        hasSharedDir
+          ? ''
+          : '"creativeDirection": { "contentKind": "education|tech|business|story|news|how-to|abstract", "artDirection": string, "paletteRoles": { "background": hex, "backgroundAlt": hex, "surface": hex, "accent": hex, "accent2": hex, "text": hex, "muted": hex }, "transitionVocabulary": string[] }, '
+      }"scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
+        analysis.inputMode === 'script' ? '"beatIds": string[], ' : '"narration": string, '
+      }"visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "transition": string, "mainSubject": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "art": [{ "subject": string, "artId": string | null, "role": "hero" }] }] }.`
+    );
+  } else {
+    const directionSchemaHint = hasSharedDir
+      ? ''
+      : '"creativeDirection": { "contentKind": "education|tech|business|story|news|how-to|abstract", "artDirection": string, "paletteRoles": { "background": hex, "backgroundAlt": hex, "surface": hex, "accent": hex, "accent2": hex, "text": hex, "muted": hex }, "typeSystem": { "fontFamily": string, "headlineWeight": 800, "bodyWeight": 500, "headlineFloorRatio": 0.07, "bodyFloorRatio": 0.04, "captionFloorRatio": 0.032, "numberTreatment": string, "keywordEmphasis": string }, "motionLanguage": { "feel": "calm|snappy|editorial|kinetic", "easingFamily": "easeOutCubic|easeInOutCubic|easeOutQuart|spring", "movementCadence": string }, "pacing": { "hookLengthSec": number, "avgSceneLengthSec": number, "density": "spacious|balanced|dense" }, "transitionVocabulary": string[], "complexityBudget": "low|medium|high" }, ';
 
-  promptParts.push(
-    `Built-in Vector Illustration Catalog (prefer these exact artId slugs in scenes[i].art):\n${formatArtCatalogPromptSummary()}\nRule: For any scene depicting recognizable objects, devices, people, animals, transport, or icons (especially visualNeed="literal_subject"), include "art": [{ "subject": string, "artId": string | null, "role": "hero|support|background", "why"?: string }]. Use artId: null ONLY if a hero subject is missing from the catalog above. Avoid repeating the same hero artId in consecutive scenes unless marked recurring via continuityNote.`
-  );
+    promptParts.push(
+      `Built-in Vector Illustration Catalog (prefer these exact artId slugs in scenes[i].art):\n${formatArtCatalogPromptSummary()}\nRule: For any scene depicting recognizable objects, devices, people, animals, transport, or icons (especially visualNeed="literal_subject"), include "art": [{ "subject": string, "artId": string | null, "role": "hero|support|background", "why"?: string }]. Use artId: null ONLY if a hero subject is missing from the catalog above. Avoid repeating the same hero artId in consecutive scenes unless marked recurring via continuityNote.`
+    );
 
-  promptParts.push(
-    `Return JSON with keys: { "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, ${directionSchemaHint}"continuityNotes": { "recurringSubjects": string[], "palette": string[], "naming": Record<string,string>, "visualStyle": string, "tone": string }, ${
-      analysis.inputMode === 'script'
-        ? '"beatsMeta": [{ "beatId": string, "mainMessage": string, "mainSubject": string, "action": string, "whatViewerMustUnderstand": string, "emphasisTarget": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualNeedReason": string }], '
-        : ''
-    }"scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
-      analysis.inputMode === 'script' ? '"beatIds": string[], ' : '"narration": string, '
-    }"visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "transition": string, "transitionIn": string, "transitionOut": string, "mainSubject": string, "emphasisTarget": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "visualNeedReason": string, "art": [{ "subject": string, "artId": string | null, "role": "hero|support|background", "why": string }], "composition": { "focalPoint": string, "layout": string, "fgBgRole": string, "negativeSpace": string, "safeZones": string }, "camera": "none|push-in|pan|parallax", "motion": { "entrance": string, "emphasis": string, "exit": string, "animatedSubject": string, "reason": string }, "typography": { "hierarchy": string, "emphasizedWords": string[], "numberTreatment": string }, "continuityNote": string, "complexity": "low|medium|high" }] }.`
-  );
+    promptParts.push(
+      `Return JSON with keys: { "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, ${directionSchemaHint}"continuityNotes": { "recurringSubjects": string[], "palette": string[], "naming": Record<string,string>, "visualStyle": string, "tone": string }, ${
+        analysis.inputMode === 'script'
+          ? '"beatsMeta": [{ "beatId": string, "mainMessage": string, "mainSubject": string, "action": string, "whatViewerMustUnderstand": string, "emphasisTarget": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualNeedReason": string }], '
+          : ''
+      }"scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
+        analysis.inputMode === 'script' ? '"beatIds": string[], ' : '"narration": string, '
+      }"visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "transition": string, "transitionIn": string, "transitionOut": string, "mainSubject": string, "emphasisTarget": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "visualNeedReason": string, "art": [{ "subject": string, "artId": string | null, "role": "hero|support|background", "why": string }], "composition": { "focalPoint": string, "layout": string, "fgBgRole": string, "negativeSpace": string, "safeZones": string }, "camera": "none|push-in|pan|parallax", "motion": { "entrance": string, "emphasis": string, "exit": string, "animatedSubject": string, "reason": string }, "typography": { "hierarchy": string, "emphasizedWords": string[], "numberTreatment": string }, "continuityNote": string, "complexity": "low|medium|high" }] }.`
+    );
+  }
 
   return {
     systemInstruction,
@@ -1393,6 +1570,440 @@ function validateAndSmokeTest(params: {
   };
 }
 
+interface ExecutePlanRecoveryParams {
+  label: string;
+  initialModel?: string;
+  availableModels: GeminiModel[];
+  backupEnabled?: boolean;
+  fallbackOrder?: string[];
+  backupCandidates: string[];
+  sceneCount: number;
+  isScriptMode: boolean;
+  hasSharedDirection: boolean;
+  language: DetectedLanguage;
+  analysis: InputAnalysis;
+  fallbackTitle: string;
+  skillLookHint?: LookId;
+  parseOpts?: Parameters<typeof parseCreativeCodePlan>[4];
+  promptArgs: Omit<Parameters<typeof buildDirectorPlanPrompts>[0], 'compactSchema'>;
+  signal?: AbortSignal;
+  suppressSwitchToast?: boolean;
+  onToast?: GenerateVideoInput['onToast'];
+  deadline: GlobalDeadline;
+  report: ReportAccumulator;
+  provider: LlmProvider;
+  transport?: GeminiStreamTransport;
+  candidateCount: number;
+  progressBasePct: number;
+  progressMaxPct: number;
+  emitProgress: (p: Parameters<NonNullable<GenerateVideoInput['onProgress']>>[0]) => void;
+  forwardLlmStatus: (
+    stage: GenerationStage,
+    stageLabel: string,
+    basePct: number,
+    maxPct: number,
+    ev: import('@/lib/llm/provider').LlmStatusEvent,
+    totalScenes?: number
+  ) => void;
+}
+
+async function executePlanCallWithRecovery(
+  params: ExecutePlanRecoveryParams
+): Promise<{ plan: ParsedCreativeCodePlan; modelUsed: string }> {
+  const {
+    label,
+    initialModel,
+    availableModels,
+    backupEnabled,
+    fallbackOrder,
+    backupCandidates,
+    sceneCount,
+    isScriptMode,
+    hasSharedDirection,
+    language,
+    analysis,
+    fallbackTitle,
+    skillLookHint,
+    parseOpts,
+    promptArgs,
+    signal,
+    suppressSwitchToast,
+    onToast,
+    deadline,
+    report,
+    provider,
+    transport,
+    candidateCount,
+    progressBasePct,
+    progressMaxPct,
+    emitProgress,
+    forwardLlmStatus,
+  } = params;
+
+  const inspectResult = (
+    res: LlmResult,
+    maxOutputTokens: number
+  ):
+    | { ok: true; plan: ParsedCreativeCodePlan }
+    | {
+        ok: false;
+        errMsg: string;
+        jsonPos?: number;
+        kind: LlmResponseFailureKind;
+        finishReason: string;
+        res: LlmResult;
+        maxOutputTokens: number;
+      } => {
+    const finish = res.finishReason || 'UNKNOWN';
+    try {
+      const parsed = parseCreativeCodePlan(
+        res.text,
+        analysis,
+        fallbackTitle,
+        skillLookHint,
+        parseOpts
+      );
+      // Inspect finishReason even when JSON happened to parse cleanly:
+      // never accept a MAX_TOKENS plan in Script mode if any required script beat was missed.
+      if (finish === 'MAX_TOKENS' && analysis.inputMode === 'script') {
+        const allBeats =
+          (parseOpts?.existingScriptMap ?? analysis.scriptMap)?.beats ?? [];
+        const allowedIds = parseOpts?.allowedBeatIds;
+        const requiredBeats = allowedIds
+          ? allBeats.filter((b) => allowedIds.has(b.beatId))
+          : allBeats;
+        if (requiredBeats.length > 0) {
+          const subsetMap: ScriptMap = {
+            ...(parseOpts?.existingScriptMap ?? analysis.scriptMap!),
+            beats: requiredBeats,
+          };
+          const cov = evaluateBeatCoverage({
+            scriptMap: subsetMap,
+            scenes: parsed.scenes,
+          });
+          if (cov.uncoveredBeats.length > 0) {
+            const errMsg = `AI director plan reached MAX_TOKENS and missed ${cov.uncoveredBeats.length} required script beat(s).`;
+            report.markLastTimelineItemParseFailure({
+              responseFailureKind: 'truncated',
+              error: errMsg,
+            });
+            return {
+              ok: false,
+              errMsg,
+              kind: 'truncated',
+              finishReason: finish,
+              res,
+              maxOutputTokens,
+            };
+          }
+        }
+      }
+      return { ok: true, plan: parsed };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const jsonPos =
+        err instanceof LlmBadResponseError && err.jsonErrorPosition !== undefined
+          ? err.jsonErrorPosition
+          : extractJsonErrorPosition(errMsg);
+      const kind: LlmResponseFailureKind =
+        finish === 'MAX_TOKENS' ? 'truncated' : 'invalid_json';
+
+      report.markLastTimelineItemParseFailure({
+        jsonErrorPosition: jsonPos,
+        responseFailureKind: kind,
+        error: errMsg,
+      });
+
+      const repaired = tryStrictTruncatedPlanRepair({
+        rawText: res.text,
+        analysis,
+        fallbackTitle,
+        lookHint: skillLookHint,
+        expectedSceneCount: sceneCount,
+        parseOpts,
+      });
+      if (repaired) {
+        const last = report.callTimeline[report.callTimeline.length - 1];
+        if (last) last.status = 'salvaged';
+        report.addWarning(
+          `Plan output had a truncated tail (${finish}) on ${res.modelUsed}; preserved all ${repaired.repairedSceneCount} complete scene(s).`
+        );
+        return { ok: true, plan: repaired.plan };
+      }
+
+      return {
+        ok: false,
+        errMsg,
+        jsonPos,
+        kind,
+        finishReason: finish,
+        res,
+        maxOutputTokens,
+      };
+    }
+  };
+
+  const resolvedStartModel = await provider.resolveModel(initialModel);
+  const initialCap = computePlanMaxOutputTokens({
+    sceneCount,
+    isScriptMode,
+    hasSharedDirection,
+    language,
+    modelId: resolvedStartModel,
+    availableModels,
+  });
+
+  const fullPrompts = buildDirectorPlanPrompts({
+    ...promptArgs,
+    compactSchema: false,
+  });
+
+  const call1 = await executeStreamTextCall({
+    label,
+    stage: 'Planning video',
+    prompt: fullPrompts.prompt,
+    systemInstruction: fullPrompts.systemInstruction,
+    model: initialModel,
+    maxOutputTokens: initialCap,
+    temperature: 0.45,
+    responseMimeType: 'application/json',
+    signal,
+    suppressSwitchToast,
+    backupEnabled,
+    fallbackOrder,
+    deadline,
+    report,
+    provider,
+    transport,
+    candidateCount,
+    onStatus: (ev) => {
+      forwardLlmStatus('plan', 'Planning video', progressBasePct, progressMaxPct, ev);
+    },
+    callTimeoutMs: 50_000,
+    firstTokenTimeoutMs: 35_000,
+    idleTimeoutMs: 25_000,
+  });
+  report.recordCall(call1.res, label, call1.startAbsMs, false, 'Planning video', initialCap);
+
+  const check1 = inspectResult(call1.res, initialCap);
+  if (check1.ok) {
+    return {
+      plan: check1.plan,
+      modelUsed: call1.res.modelUsed || resolvedStartModel,
+    };
+  }
+
+  let lastFailure = check1;
+  let lastAttemptModel = call1.res.modelUsed || resolvedStartModel;
+  const triedModels = new Set<string>([
+    normalizeModelId(resolvedStartModel),
+    normalizeModelId(lastAttemptModel),
+  ]);
+
+  // Step (b): Retry the SAME model once with a higher token budget + compact JSON schema
+  const compactPrompts = buildDirectorPlanPrompts({
+    ...promptArgs,
+    compactSchema: true,
+  });
+
+  if (!deadline.isExpired(4000)) {
+    const retryCap = computePlanRetryMaxOutputTokens({
+      previousMaxOutputTokens: initialCap,
+      sceneCount,
+      isScriptMode,
+      hasSharedDirection,
+      language,
+      modelId: lastAttemptModel,
+      availableModels,
+    });
+    report.addWarning(
+      `Plan call on ${lastAttemptModel} ${
+        lastFailure.kind === 'truncated' ? 'hit token limit' : 'returned invalid JSON'
+      } (${lastFailure.finishReason}); retrying same model with compact schema (cap=${retryCap}).`
+    );
+    emitProgress({
+      stage: 'plan',
+      stageLabel: 'Planning video',
+      message: 'Retrying plan with compact schema & higher output budget...',
+      percent: progressBasePct,
+      modelUsed: lastAttemptModel,
+    });
+
+    try {
+      const retryCall = await executeStreamTextCall({
+        label: `${label}-retry`,
+        stage: 'Planning video',
+        prompt: compactPrompts.prompt,
+        systemInstruction: compactPrompts.systemInstruction,
+        model: lastAttemptModel,
+        maxOutputTokens: retryCap,
+        temperature: 0.3,
+        responseMimeType: 'application/json',
+        signal,
+        suppressSwitchToast,
+        backupEnabled: false,
+        deadline,
+        report,
+        provider,
+        transport,
+        candidateCount: 1,
+        onStatus: (ev) => {
+          forwardLlmStatus('plan', 'Planning video', progressBasePct, progressMaxPct, ev);
+        },
+        callTimeoutMs: 50_000,
+        firstTokenTimeoutMs: 35_000,
+        idleTimeoutMs: 25_000,
+      });
+      report.recordCall(
+        retryCall.res,
+        `${label}-retry`,
+        retryCall.startAbsMs,
+        false,
+        'Planning video',
+        retryCap
+      );
+      lastAttemptModel = retryCall.res.modelUsed || lastAttemptModel;
+      const check2 = inspectResult(retryCall.res, retryCap);
+      if (check2.ok) {
+        return {
+          plan: check2.plan,
+          modelUsed: lastAttemptModel,
+        };
+      }
+      lastFailure = check2;
+    } catch (err) {
+      if ((err instanceof DOMException && err.name === 'AbortError') || err instanceof LlmAuthError) {
+        throw err;
+      }
+      if (err instanceof LlmError && err.finishReason) {
+        lastFailure = {
+          ...lastFailure,
+          errMsg: err.message,
+          finishReason: err.finishReason,
+          jsonPos: err.jsonErrorPosition ?? lastFailure.jsonPos,
+          kind: err.responseFailureKind ?? lastFailure.kind,
+          maxOutputTokens: err.maxOutputTokens ?? retryCap,
+        };
+      }
+    }
+  }
+
+  // Step (c): Switch strictly through user-selected backup models if same-model retry failed
+  while (!deadline.isExpired(4000)) {
+    const nextBackup = await pickAlternateHealthyModel({
+      currentModel: lastAttemptModel,
+      excludeModels: Array.from(triedModels),
+      availableModels,
+      backupEnabled,
+      fallbackOrder,
+    });
+    if (!nextBackup) break;
+
+    const normBackup = normalizeModelId(nextBackup);
+    triedModels.add(normBackup);
+
+    const switchReason = `${lastAttemptModel}: ${
+      lastFailure.kind === 'truncated' ? 'plan truncated (MAX_TOKENS)' : 'invalid plan JSON'
+    } (${lastFailure.finishReason})`;
+    report.usedBackupModelFallback = true;
+    if (!report.switchReasons.includes(switchReason)) {
+      report.switchReasons.push(switchReason);
+    }
+    report.addWarning(`Plan retry failed on ${lastAttemptModel}; switching to backup ${nextBackup}.`);
+    if (!suppressSwitchToast) {
+      onToast?.({
+        type: 'warning',
+        title: `Switched to ${nextBackup}`,
+        message: `${lastAttemptModel} could not complete a valid plan (${lastFailure.finishReason}).`,
+      });
+    }
+
+    const backupCap = computePlanRetryMaxOutputTokens({
+      previousMaxOutputTokens: initialCap,
+      sceneCount,
+      isScriptMode,
+      hasSharedDirection,
+      language,
+      modelId: nextBackup,
+      availableModels,
+    });
+
+    try {
+      const backupCall = await executeStreamTextCall({
+        label: `${label}-backup`,
+        stage: 'Planning video',
+        prompt: compactPrompts.prompt,
+        systemInstruction: compactPrompts.systemInstruction,
+        model: nextBackup,
+        maxOutputTokens: backupCap,
+        temperature: 0.3,
+        responseMimeType: 'application/json',
+        signal,
+        suppressSwitchToast,
+        backupEnabled: false,
+        deadline,
+        report,
+        provider,
+        transport,
+        candidateCount: 1,
+        onStatus: (ev) => {
+          forwardLlmStatus('plan', 'Planning video', progressBasePct, progressMaxPct, ev);
+        },
+        callTimeoutMs: 50_000,
+        firstTokenTimeoutMs: 35_000,
+        idleTimeoutMs: 25_000,
+      });
+      report.recordCall(
+        backupCall.res,
+        `${label}-backup`,
+        backupCall.startAbsMs,
+        false,
+        'Planning video',
+        backupCap
+      );
+      lastAttemptModel = backupCall.res.modelUsed || nextBackup;
+      const checkBackup = inspectResult(backupCall.res, backupCap);
+      if (checkBackup.ok) {
+        return {
+          plan: checkBackup.plan,
+          modelUsed: lastAttemptModel,
+        };
+      }
+      lastFailure = checkBackup;
+    } catch (err) {
+      if ((err instanceof DOMException && err.name === 'AbortError') || err instanceof LlmAuthError) {
+        throw err;
+      }
+      lastAttemptModel = nextBackup;
+      if (err instanceof LlmError && err.finishReason) {
+        lastFailure = {
+          ...lastFailure,
+          errMsg: err.message,
+          finishReason: err.finishReason,
+          jsonPos: err.jsonErrorPosition ?? lastFailure.jsonPos,
+          kind: err.responseFailureKind ?? lastFailure.kind,
+          maxOutputTokens: err.maxOutputTokens ?? backupCap,
+        };
+      }
+    }
+  }
+
+  throw new LlmBadResponseError(lastFailure.errMsg, {
+    model: lastAttemptModel,
+    stage: 'Planning video',
+    callLabel: label,
+    finishReason: lastFailure.finishReason,
+    usage: lastFailure.res.usage,
+    maxOutputTokens: lastFailure.maxOutputTokens,
+    jsonErrorPosition: lastFailure.jsonPos,
+    responseFailureKind: lastFailure.kind,
+    modelChain: [...report.modelChain],
+    switchReasons: [...report.switchReasons],
+    attempts: report.calls,
+    noBackupModelsSelected: backupEnabled === false || backupCandidates.length === 0,
+  });
+}
+
 export async function runCodeToVideoEngine(
   input: GenerateVideoInput,
   opts?: { qualityMode?: QualityMode; fps?: VideoFps; availableModels?: GeminiModel[] }
@@ -1406,6 +2017,9 @@ export async function runCodeToVideoEngine(
   report?: EngineGenerationReport;
 }> {
   const provider: LlmProvider = resolveProvider(input.provider, input.transport);
+  const availModels = await resolveAvailableModelsPool(
+    input.availableModels ?? opts?.availableModels
+  );
   const qualityMode: QualityMode = opts?.qualityMode ?? 'fast';
   const fps: VideoFps = opts?.fps ?? (input.lowEndMode ? 24 : 30);
 
@@ -1656,7 +2270,7 @@ export async function runCodeToVideoEngine(
           mode: resolvedMode,
           skill: selectedSkill,
           model: input.model,
-          availableModels: opts?.availableModels,
+          availableModels: availModels,
           lowEndMode: input.lowEndMode,
           loadSections: input.skill.loadSections,
           signal: input.signal,
@@ -1914,10 +2528,6 @@ export async function runCodeToVideoEngine(
             2,
             Math.min(segBeats.length, Math.round(targetSegmentDurationSec / 4.5))
           );
-          const segMaxOut = Math.min(
-            3600,
-            Math.max(2600, 1600 + suggestedSegmentSceneCount * 220)
-          );
 
           const segPct = Math.min(20, Math.round(12 + ((segIdx + 1) / scriptSegments.length) * 8));
           emitProgress({
@@ -1928,64 +2538,23 @@ export async function runCodeToVideoEngine(
             modelUsed: modelUsed || resolvedInitialModel,
           });
 
-          const segPrompts = buildDirectorPlanPrompts({
-            title: input.title,
-            analysis,
-            aspect: input.aspect,
-            width,
-            height,
-            hasUploadedImage,
-            skillDirectionNotes: skillDirectionNotes || undefined,
-            skillLookHint,
-            segmentContext: {
-              segment,
-              beats: segBeats,
-              totalSegments: scriptSegments.length,
-              sharedContinuityNotes: basePlanHeader?.continuityNotes,
-              sharedCreativeDirection: basePlanHeader?.creativeDirection,
-              previousSceneLabel:
-                stitchedScenes.length > 0
-                  ? stitchedScenes[stitchedScenes.length - 1].label
-                  : undefined,
-              targetSegmentDurationSec,
-              suggestedSegmentSceneCount,
-            },
-          });
-
           const callLabel =
             segIdx === 0 ? 'code-video-plan' : `code-video-plan-seg-${segIdx + 1}`;
-          const segCall = await executeStreamTextCall({
+          const segOutcome = await executePlanCallWithRecovery({
             label: callLabel,
-            stage: 'Planning video',
-            prompt: segPrompts.prompt,
-            systemInstruction: segPrompts.systemInstruction,
-            model: segIdx === 0 ? input.model : modelUsed || input.model,
-            maxOutputTokens: segMaxOut,
-            temperature: 0.45,
-            responseMimeType: 'application/json',
-            signal: input.signal,
-            suppressSwitchToast: input.suppressSwitchToast,
-            deadline,
-            report,
-            provider,
-            transport: input.transport,
-            candidateCount,
-            onStatus: (ev) => {
-              forwardLlmStatus('plan', 'Planning video', segPct, Math.min(21, segPct + 2), ev);
-            },
-            callTimeoutMs: 50_000,
-            firstTokenTimeoutMs: 35_000,
-            idleTimeoutMs: 25_000,
-          });
-          report.recordCall(segCall.res, callLabel, segCall.startAbsMs, false, 'Planning video');
-          modelUsed = segCall.res.modelUsed || modelUsed || resolvedInitialModel;
-
-          const parsedSeg = parseCreativeCodePlan(
-            segCall.res.text,
+            initialModel: segIdx === 0 ? input.model : modelUsed || input.model,
+            availableModels: availModels,
+            backupEnabled: input.backupEnabled,
+            fallbackOrder: input.fallbackOrder,
+            backupCandidates,
+            sceneCount: suggestedSegmentSceneCount,
+            isScriptMode: true,
+            hasSharedDirection: Boolean(basePlanHeader?.creativeDirection),
+            language: analysis.language,
             analysis,
-            input.title,
+            fallbackTitle: input.title,
             skillLookHint,
-            {
+            parseOpts: {
               overrideTargetDuration: targetSegmentDurationSec,
               allowedBeatIds: new Set(segment.beatIds),
               existingScriptMap: workingScriptMap,
@@ -1996,8 +2565,45 @@ export async function runCodeToVideoEngine(
               skillDirection: polishMeta?.skillBrief?.direction,
               skillDirectionNotes: skillDirectionNotes || undefined,
               skillWarnings: polishMeta?.skillBrief?.warnings,
-            }
-          );
+            },
+            promptArgs: {
+              title: input.title,
+              analysis,
+              aspect: input.aspect,
+              width,
+              height,
+              hasUploadedImage,
+              skillDirectionNotes: skillDirectionNotes || undefined,
+              skillLookHint,
+              segmentContext: {
+                segment,
+                beats: segBeats,
+                totalSegments: scriptSegments.length,
+                sharedContinuityNotes: basePlanHeader?.continuityNotes,
+                sharedCreativeDirection: basePlanHeader?.creativeDirection,
+                previousSceneLabel:
+                  stitchedScenes.length > 0
+                    ? stitchedScenes[stitchedScenes.length - 1].label
+                    : undefined,
+                targetSegmentDurationSec,
+                suggestedSegmentSceneCount,
+              },
+            },
+            signal: input.signal,
+            suppressSwitchToast: input.suppressSwitchToast,
+            onToast: input.onToast,
+            deadline,
+            report,
+            provider,
+            transport: input.transport,
+            candidateCount,
+            progressBasePct: segPct,
+            progressMaxPct: Math.min(21, segPct + 2),
+            emitProgress,
+            forwardLlmStatus,
+          });
+          modelUsed = segOutcome.modelUsed || modelUsed || resolvedInitialModel;
+          const parsedSeg = segOutcome.plan;
           if (parsedSeg.directionFallbackUsed) anyDirectionFallbackUsed = true;
           if (parsedSeg.missingOptionalSceneFields) anyMissingOptionalSceneFields = true;
 
@@ -2066,58 +2672,54 @@ export async function runCodeToVideoEngine(
           scriptMap: workingScriptMap,
         };
       } else {
-        const planPrompts = buildDirectorPlanPrompts({
-          title: input.title,
-          analysis,
-          aspect: input.aspect,
-          width,
-          height,
-          hasUploadedImage,
-          skillDirectionNotes: skillDirectionNotes || undefined,
-          skillLookHint,
-        });
-        const planMaxOut = Math.min(4200, Math.max(2800, 1800 + analysis.shotCount * 220));
-
-        const planCall = await executeStreamTextCall({
+        const singleOutcome = await executePlanCallWithRecovery({
           label: 'code-video-plan',
-          stage: 'Planning video',
-          prompt: planPrompts.prompt,
-          systemInstruction: planPrompts.systemInstruction,
-          model: input.model,
-          maxOutputTokens: planMaxOut,
-          temperature: 0.45,
-          responseMimeType: 'application/json',
-          signal: input.signal,
-          suppressSwitchToast: input.suppressSwitchToast,
-          deadline,
-          report,
-          provider,
-          transport: input.transport,
-          candidateCount,
-          onStatus: (ev) => {
-            forwardLlmStatus('plan', 'Planning video', 12, 21, ev);
-          },
-          callTimeoutMs: 50_000,
-          firstTokenTimeoutMs: 35_000,
-          idleTimeoutMs: 25_000,
-        });
-        report.recordCall(planCall.res, 'code-video-plan', planCall.startAbsMs, false, 'Planning video');
-
-        modelUsed = planCall.res.modelUsed || resolvedInitialModel;
-        const parsedSingle = parseCreativeCodePlan(
-          planCall.res.text,
+          initialModel: input.model,
+          availableModels: availModels,
+          backupEnabled: input.backupEnabled,
+          fallbackOrder: input.fallbackOrder,
+          backupCandidates,
+          sceneCount: analysis.shotCount,
+          isScriptMode: analysis.inputMode === 'script',
+          hasSharedDirection: false,
+          language: analysis.language,
           analysis,
-          input.title,
+          fallbackTitle: input.title,
           skillLookHint,
-          {
+          parseOpts: {
             aspect: input.aspect,
             hasUploadedImage,
             skillApplied: Boolean(polishMeta?.applied),
             skillDirection: polishMeta?.skillBrief?.direction,
             skillDirectionNotes: skillDirectionNotes || undefined,
             skillWarnings: polishMeta?.skillBrief?.warnings,
-          }
-        );
+          },
+          promptArgs: {
+            title: input.title,
+            analysis,
+            aspect: input.aspect,
+            width,
+            height,
+            hasUploadedImage,
+            skillDirectionNotes: skillDirectionNotes || undefined,
+            skillLookHint,
+          },
+          signal: input.signal,
+          suppressSwitchToast: input.suppressSwitchToast,
+          onToast: input.onToast,
+          deadline,
+          report,
+          provider,
+          transport: input.transport,
+          candidateCount,
+          progressBasePct: 12,
+          progressMaxPct: 21,
+          emitProgress,
+          forwardLlmStatus,
+        });
+
+        modelUsed = singleOutcome.modelUsed || resolvedInitialModel;
+        const parsedSingle = singleOutcome.plan;
         if (parsedSingle.directionFallbackUsed) anyDirectionFallbackUsed = true;
         if (parsedSingle.missingOptionalSceneFields) anyMissingOptionalSceneFields = true;
         creativePlan = parsedSingle;
@@ -2155,17 +2757,26 @@ export async function runCodeToVideoEngine(
               width,
               height,
             });
-            const repairCall = await executeStreamTextCall({
+            const covTargetModel = modelUsed || input.model;
+            const covCap = computeCoverageRepairMaxOutputTokens({
+              uncoveredBeatCount: coverage.uncoveredBeats.length,
+              language: analysis.language,
+              modelId: covTargetModel,
+              availableModels: availModels,
+            });
+            let repairCall = await executeStreamTextCall({
               label: 'code-video-plan-coverage-repair',
               stage: 'Planning video',
               prompt: repairPrompts.prompt,
               systemInstruction: repairPrompts.systemInstruction,
-              model: modelUsed || input.model,
-              maxOutputTokens: 2200,
+              model: covTargetModel,
+              maxOutputTokens: covCap,
               temperature: 0.3,
               responseMimeType: 'application/json',
               signal: input.signal,
               suppressSwitchToast: input.suppressSwitchToast,
+              backupEnabled: input.backupEnabled,
+              fallbackOrder: input.fallbackOrder,
               deadline,
               report,
               provider,
@@ -2183,14 +2794,77 @@ export async function runCodeToVideoEngine(
               'code-video-plan-coverage-repair',
               repairCall.startAbsMs,
               false,
-              'Planning video'
+              'Planning video',
+              covCap
             );
 
-            const repairJson = JSON.parse(extractJsonObjectText(repairCall.res.text)) as Record<
-              string,
-              unknown
-            >;
-            const repairedRawScenes = Array.isArray(repairJson.scenes)
+            let repairJson: Record<string, unknown> | null = null;
+            try {
+              repairJson = JSON.parse(extractJsonObjectText(repairCall.res.text)) as Record<
+                string,
+                unknown
+              >;
+            } catch (parseErr) {
+              const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+              report.markLastTimelineItemParseFailure({
+                jsonErrorPosition: extractJsonErrorPosition(parseMsg),
+                responseFailureKind:
+                  repairCall.res.finishReason === 'MAX_TOKENS' ? 'truncated' : 'invalid_json',
+                error: parseMsg,
+              });
+            }
+
+            if (
+              (!repairJson || repairCall.res.finishReason === 'MAX_TOKENS') &&
+              !deadline.isExpired(4000)
+            ) {
+              const usedCovModel = repairCall.res.modelUsed || covTargetModel || resolvedInitialModel;
+              const covRetryCap = computeCoverageRepairMaxOutputTokens({
+                uncoveredBeatCount: coverage.uncoveredBeats.length,
+                language: analysis.language,
+                modelId: usedCovModel,
+                availableModels: availModels,
+                retry: true,
+              });
+              repairCall = await executeStreamTextCall({
+                label: 'code-video-plan-coverage-repair-retry',
+                stage: 'Planning video',
+                prompt: `${repairPrompts.prompt}\n\nIMPORTANT: Return ONLY compact valid JSON with concise scene text (<= 10 words/field) covering all missing beatIds.`,
+                systemInstruction: repairPrompts.systemInstruction,
+                model: usedCovModel,
+                maxOutputTokens: covRetryCap,
+                temperature: 0.2,
+                responseMimeType: 'application/json',
+                signal: input.signal,
+                suppressSwitchToast: input.suppressSwitchToast,
+                backupEnabled: false,
+                deadline,
+                report,
+                provider,
+                transport: input.transport,
+                candidateCount: 1,
+                onStatus: (ev) => {
+                  forwardLlmStatus('plan', 'Planning video', 22, 23, ev);
+                },
+                callTimeoutMs: 35_000,
+                firstTokenTimeoutMs: 25_000,
+                idleTimeoutMs: 20_000,
+              });
+              report.recordCall(
+                repairCall.res,
+                'code-video-plan-coverage-repair-retry',
+                repairCall.startAbsMs,
+                false,
+                'Planning video',
+                covRetryCap
+              );
+              repairJson = JSON.parse(extractJsonObjectText(repairCall.res.text)) as Record<
+                string,
+                unknown
+              >;
+            }
+
+            const repairedRawScenes = Array.isArray(repairJson?.scenes)
               ? repairJson.scenes
               : [];
             if (repairedRawScenes.length > 0) {
@@ -2203,7 +2877,7 @@ export async function runCodeToVideoEngine(
                 input.aspect,
                 hasUploadedImage
               );
-              const repairedMeta = parseBeatsMeta(repairJson.beatsMeta);
+              const repairedMeta = parseBeatsMeta(repairJson?.beatsMeta);
               const beatIndexById = new Map(
                 creativePlan.scriptMap.beats.map((b) => [b.beatId, b.index])
               );
@@ -2323,17 +2997,30 @@ export async function runCodeToVideoEngine(
             width,
             height,
           });
-          const sbCall = await executeStreamTextCall({
+          const sbTargetModel = modelUsed || input.model;
+          const flaggedSceneCount = Math.max(
+            1,
+            new Set(validation.seriousRemainingIssues.flatMap((it) => it.sceneIds)).size
+          );
+          const sbCap = computeStoryboardRepairMaxOutputTokens({
+            flaggedSceneCount,
+            language: analysis.language,
+            modelId: sbTargetModel,
+            availableModels: availModels,
+          });
+          let sbCall = await executeStreamTextCall({
             label: 'code-video-storyboard-repair',
             stage: 'Planning video',
             prompt: sbPrompts.prompt,
             systemInstruction: sbPrompts.systemInstruction,
-            model: modelUsed || input.model,
-            maxOutputTokens: 2000,
+            model: sbTargetModel,
+            maxOutputTokens: sbCap,
             temperature: 0.35,
             responseMimeType: 'application/json',
             signal: input.signal,
             suppressSwitchToast: input.suppressSwitchToast,
+            backupEnabled: input.backupEnabled,
+            fallbackOrder: input.fallbackOrder,
             deadline,
             report,
             provider,
@@ -2351,14 +3038,74 @@ export async function runCodeToVideoEngine(
             'code-video-storyboard-repair',
             sbCall.startAbsMs,
             false,
-            'Planning video'
+            'Planning video',
+            sbCap
           );
 
-          const sbJson = JSON.parse(extractJsonObjectText(sbCall.res.text)) as Record<
-            string,
-            unknown
-          >;
-          const repairedArr = Array.isArray(sbJson.scenes) ? sbJson.scenes : [];
+          let sbJson: Record<string, unknown> | null = null;
+          try {
+            sbJson = JSON.parse(extractJsonObjectText(sbCall.res.text)) as Record<
+              string,
+              unknown
+            >;
+          } catch (parseErr) {
+            const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+            report.markLastTimelineItemParseFailure({
+              jsonErrorPosition: extractJsonErrorPosition(parseMsg),
+              responseFailureKind:
+                sbCall.res.finishReason === 'MAX_TOKENS' ? 'truncated' : 'invalid_json',
+              error: parseMsg,
+            });
+          }
+
+          if ((!sbJson || sbCall.res.finishReason === 'MAX_TOKENS') && !deadline.isExpired(4000)) {
+            const usedSbModel = sbCall.res.modelUsed || sbTargetModel || resolvedInitialModel;
+            const sbRetryCap = computeStoryboardRepairMaxOutputTokens({
+              flaggedSceneCount,
+              language: analysis.language,
+              modelId: usedSbModel,
+              availableModels: availModels,
+              retry: true,
+            });
+            sbCall = await executeStreamTextCall({
+              label: 'code-video-storyboard-repair-retry',
+              stage: 'Planning video',
+              prompt: `${sbPrompts.prompt}\n\nIMPORTANT: Return ONLY concise valid JSON for the flagged scenes (short field strings).`,
+              systemInstruction: sbPrompts.systemInstruction,
+              model: usedSbModel,
+              maxOutputTokens: sbRetryCap,
+              temperature: 0.2,
+              responseMimeType: 'application/json',
+              signal: input.signal,
+              suppressSwitchToast: input.suppressSwitchToast,
+              backupEnabled: false,
+              deadline,
+              report,
+              provider,
+              transport: input.transport,
+              candidateCount: 1,
+              onStatus: (ev) => {
+                forwardLlmStatus('plan', 'Planning video', 22, 23, ev);
+              },
+              callTimeoutMs: 30_000,
+              firstTokenTimeoutMs: 22_000,
+              idleTimeoutMs: 18_000,
+            });
+            report.recordCall(
+              sbCall.res,
+              'code-video-storyboard-repair-retry',
+              sbCall.startAbsMs,
+              false,
+              'Planning video',
+              sbRetryCap
+            );
+            sbJson = JSON.parse(extractJsonObjectText(sbCall.res.text)) as Record<
+              string,
+              unknown
+            >;
+          }
+
+          const repairedArr = Array.isArray(sbJson?.scenes) ? sbJson.scenes : [];
           if (repairedArr.length > 0) {
             const repairedNorm = normalizePlannedScenes(
               repairedArr,
@@ -2419,6 +3166,7 @@ export async function runCodeToVideoEngine(
           palette: validation.palette,
           styleKey: `${validation.direction.lookId || 'auto'}::${validation.direction.artDirection}`,
           model: modelUsed || input.model,
+          availableModels: availModels,
           signal: input.signal,
           suppressSwitchToast: input.suppressSwitchToast,
           deadline,
@@ -2611,18 +3359,25 @@ export async function runCodeToVideoEngine(
         });
 
         const writeTimeoutMs = analysis.targetSeconds > 60 ? 120_000 : 100_000;
+        const writeModel = modelUsed || input.model;
+        const writeMaxOut = Math.min(
+          8192,
+          resolveModelOutputTokenLimit(writeModel || resolvedInitialModel, availModels, 8192)
+        );
         const tWrite0 = performance.now();
         const writeCall = await executeStreamTextCall({
           label: 'code-video-write',
           stage: 'Writing video code',
           prompt: codePrompts.prompt,
           systemInstruction: codePrompts.systemInstruction,
-          model: modelUsed || input.model,
-          maxOutputTokens: 8192,
+          model: writeModel,
+          maxOutputTokens: writeMaxOut,
           temperature: 0.35,
           responseMimeType: 'text/plain',
           signal: input.signal,
           suppressSwitchToast: input.suppressSwitchToast,
+          backupEnabled: input.backupEnabled,
+          fallbackOrder: input.fallbackOrder,
           deadline,
           report,
           provider,
@@ -2652,7 +3407,8 @@ export async function runCodeToVideoEngine(
           'code-video-write',
           writeCall.startAbsMs,
           false,
-          'Writing video code'
+          'Writing video code',
+          writeMaxOut
         );
         report.recordStageTime('codeWrite', performance.now() - tWrite0);
         modelUsed = writeCall.res.modelUsed || modelUsed;
@@ -2699,6 +3455,13 @@ export async function runCodeToVideoEngine(
             }
           }
 
+          const compactCap = resolveModelOutputTokenLimit(
+            compactTargetModel,
+            availModels,
+            8192
+          );
+          const compactMaxOut =
+            altLimit > currentLimit ? Math.min(16_384, compactCap) : Math.min(8192, compactCap);
           const compactPrompt = `${codePrompts.prompt}\n\nIMPORTANT COMPACTNESS CONSTRAINT:\nThe previous attempt was truncated (${truncationInfo.reason}). Write a cleaner, compact complete program (~180–260 lines max) using small reusable helper functions so the entire \`renderFrame(ctx, state, api)\` file finishes well within the output token limit.`;
           try {
             const compactCall = await executeStreamTextCall({
@@ -2707,11 +3470,13 @@ export async function runCodeToVideoEngine(
               prompt: compactPrompt,
               systemInstruction: codePrompts.systemInstruction,
               model: compactTargetModel,
-              maxOutputTokens: Math.max(8192, altLimit || 8192),
+              maxOutputTokens: compactMaxOut,
               temperature: 0.25,
               responseMimeType: 'text/plain',
               signal: input.signal,
               suppressSwitchToast: input.suppressSwitchToast,
+              backupEnabled: input.backupEnabled,
+              fallbackOrder: input.fallbackOrder,
               deadline,
               report,
               provider,
@@ -2729,7 +3494,8 @@ export async function runCodeToVideoEngine(
               'code-video-write-compact',
               compactCall.startAbsMs,
               false,
-              'Writing video code'
+              'Writing video code',
+              compactMaxOut
             );
             if (compactCall.res.text.trim()) {
               workingRawCode = compactCall.res.text;
@@ -2838,17 +3604,23 @@ export async function runCodeToVideoEngine(
           height,
         });
 
+        const repairMaxOut = Math.min(
+          8192,
+          resolveModelOutputTokenLimit(repairTargetModel, availModels, 8192)
+        );
         const repairCall = await executeStreamTextCall({
           label: `code-video-repair-${repairAttempt}`,
           stage: 'Repairing video code',
           prompt: repairPrompts.prompt,
           systemInstruction: repairPrompts.systemInstruction,
           model: repairTargetModel,
-          maxOutputTokens: 8192,
+          maxOutputTokens: repairMaxOut,
           temperature: 0.2,
           responseMimeType: 'text/plain',
           signal: input.signal,
           suppressSwitchToast: input.suppressSwitchToast,
+          backupEnabled: input.backupEnabled,
+          fallbackOrder: input.fallbackOrder,
           deadline,
           report,
           provider,
@@ -2873,7 +3645,8 @@ export async function runCodeToVideoEngine(
           `code-video-repair-${repairAttempt}`,
           repairCall.startAbsMs,
           false,
-          'Repairing video code'
+          'Repairing video code',
+          repairMaxOut
         );
         report.qualityFixes += 1;
         const usedThisRepair = repairCall.res.modelUsed || repairTargetModel;
@@ -2981,18 +3754,25 @@ export async function runCodeToVideoEngine(
         plan: creativePlan,
         analysis,
       });
+      const polishModel = modelUsed || input.model;
+      const polishMaxOut = Math.min(
+        8192,
+        resolveModelOutputTokenLimit(polishModel || resolvedInitialModel, availModels, 8192)
+      );
       const tPol0 = performance.now();
       const polishCall = await executeStreamTextCall({
         label: 'code-video-polish',
         stage: 'Polishing motion',
         prompt: polishPrompts.prompt,
         systemInstruction: polishPrompts.systemInstruction,
-        model: modelUsed || input.model,
-        maxOutputTokens: 8192,
+        model: polishModel,
+        maxOutputTokens: polishMaxOut,
         temperature: 0.25,
         responseMimeType: 'text/plain',
         signal: input.signal,
         suppressSwitchToast: input.suppressSwitchToast,
+        backupEnabled: input.backupEnabled,
+        fallbackOrder: input.fallbackOrder,
         deadline,
         report,
         provider,
@@ -3010,7 +3790,8 @@ export async function runCodeToVideoEngine(
         'code-video-polish',
         polishCall.startAbsMs,
         false,
-        'Polishing motion'
+        'Polishing motion',
+        polishMaxOut
       );
       report.recordStageTime('polish', performance.now() - tPol0);
       modelUsed = polishCall.res.modelUsed || modelUsed;
@@ -3236,12 +4017,18 @@ Rules:
 Current Code:
 ${params.videoCode.code}`;
 
+  const availModels = await resolveAvailableModelsPool();
+  const editTargetModel = await provider.resolveModel(params.model);
+  const editMaxOut = Math.min(
+    8192,
+    resolveModelOutputTokenLimit(editTargetModel, availModels, 8192)
+  );
   const call = await executeStreamTextCall({
     label: 'code-video-edit',
     stage: 'Editing video code',
     prompt: editPrompt,
     model: params.model,
-    maxOutputTokens: 8192,
+    maxOutputTokens: editMaxOut,
     temperature: 0.25,
     responseMimeType: 'text/plain',
     signal: params.signal,
@@ -3253,7 +4040,14 @@ ${params.videoCode.code}`;
     firstTokenTimeoutMs: 45_000,
     idleTimeoutMs: 25_000,
   });
-  report.recordCall(call.res, 'code-video-edit', call.startAbsMs, false, 'Editing video code');
+  report.recordCall(
+    call.res,
+    'code-video-edit',
+    call.startAbsMs,
+    false,
+    'Editing video code',
+    editMaxOut
+  );
 
   const syntheticPlan: CreativeCodePlan = {
     title: params.videoCode.meta.title,
@@ -3296,13 +4090,18 @@ ${params.videoCode.code}`;
       width: params.videoCode.meta.width,
       height: params.videoCode.meta.height,
     });
+    const repairModel = call.res.modelUsed || editTargetModel;
+    const repairEditMaxOut = Math.min(
+      8192,
+      resolveModelOutputTokenLimit(repairModel, availModels, 8192)
+    );
     const repairCall = await executeStreamTextCall({
       label: 'code-video-edit-repair',
       stage: 'Repairing edited video code',
       prompt: repairPrompts.prompt,
       systemInstruction: repairPrompts.systemInstruction,
-      model: call.res.modelUsed || params.model,
-      maxOutputTokens: 8192,
+      model: repairModel,
+      maxOutputTokens: repairEditMaxOut,
       temperature: 0.2,
       responseMimeType: 'text/plain',
       signal: params.signal,
@@ -3316,7 +4115,8 @@ ${params.videoCode.code}`;
       'code-video-edit-repair',
       repairCall.startAbsMs,
       false,
-      'Repairing edited video code'
+      'Repairing edited video code',
+      repairEditMaxOut
     );
     check = validateAndSmokeTest({
       rawCode: repairCall.res.text,

@@ -49,6 +49,9 @@ export function classifyLlmError(err: unknown, requestedModel?: string): LlmErro
     status,
     model,
     usage,
+    finishReason: apiErr?.finishReason,
+    maxOutputTokens: apiErr?.maxOutputTokens,
+    responseFailureKind: apiErr?.responseFailureKind,
     attempts: apiErr?.attempts,
     waitedMs: apiErr?.waitedMs,
     elapsedMs: apiErr?.elapsedMs,
@@ -213,6 +216,8 @@ export class GeminiProvider implements LlmProvider {
           ? (Math.min(3, Math.max(1, request.maxAttempts)) as 1 | 2 | 3)
           : 1,
         maxAttempts: request.maxAttempts,
+        backupEnabled: request.backupEnabled,
+        fallbackOrder: request.fallbackOrder,
         onStatus: request.onStatus,
       });
       return {
@@ -257,6 +262,8 @@ export class GeminiProvider implements LlmProvider {
         firstTokenTimeoutMs: request.firstTokenTimeoutMs,
         timeoutMs: request.timeoutMs,
         maxAttempts: request.maxAttempts,
+        backupEnabled: request.backupEnabled,
+        fallbackOrder: request.fallbackOrder,
         onChunk: request.onChunk,
         onStatus: request.onStatus,
       });
@@ -323,6 +330,8 @@ export function createTransportLlmProvider(
           firstTokenTimeoutMs: request.firstTokenTimeoutMs,
           timeoutMs: request.timeoutMs,
           maxAttempts: request.maxAttempts,
+          backupEnabled: request.backupEnabled,
+          fallbackOrder: request.fallbackOrder,
           onChunk: request.onChunk,
           onStatus: request.onStatus,
         });

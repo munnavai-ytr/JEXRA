@@ -10,6 +10,12 @@ import { runQualityPass } from '@/lib/engine/quality';
 import { normalizeSceneKind } from '@/lib/engine/sceneKinds';
 import { ArtElement, BlueprintShot } from '@/lib/engine/types';
 import { LlmContentPart, LlmProvider } from '@/lib/llm/provider';
+import {
+  computeReviewCritiqueMaxOutputTokens,
+  computeReviewRewriteMaxOutputTokens,
+  extractJsonErrorPosition,
+} from '@/lib/engine/planTokenBudget';
+import type { GeminiModel } from '@/lib/types';
 import { getDimensionsForAspect, SceneDocument, SceneItem } from '@/lib/sceneSchema';
 import { createRendererCache, renderFrame } from '@/src/lib/renderer';
 import { sanitizeBlueprintShot } from './blueprint';
@@ -203,39 +209,59 @@ export async function buildContactSheets(
   return sheets;
 }
 
-function parseCritiqueItems(rawText: string): ReviewCritiqueItem[] {
+function parseCritiqueItemsStrict(rawText: string): {
+  items: ReviewCritiqueItem[];
+  parseFailed: boolean;
+  jsonErrorPosition?: number;
+  error?: string;
+} {
   const clean = extractJsonObjectText(rawText);
   try {
     const parsed = JSON.parse(clean) as unknown;
-    if (Array.isArray(parsed)) return parsed as ReviewCritiqueItem[];
+    if (Array.isArray(parsed)) return { items: parsed as ReviewCritiqueItem[], parseFailed: false };
     if (parsed && typeof parsed === 'object') {
       const obj = parsed as Record<string, unknown>;
-      if (Array.isArray(obj.shots)) return obj.shots as ReviewCritiqueItem[];
-      if (Array.isArray(obj.items)) return obj.items as ReviewCritiqueItem[];
-      if (Array.isArray(obj.reviews)) return obj.reviews as ReviewCritiqueItem[];
+      if (Array.isArray(obj.shots)) return { items: obj.shots as ReviewCritiqueItem[], parseFailed: false };
+      if (Array.isArray(obj.items)) return { items: obj.items as ReviewCritiqueItem[], parseFailed: false };
+      if (Array.isArray(obj.reviews)) return { items: obj.reviews as ReviewCritiqueItem[], parseFailed: false };
     }
-  } catch {
-    // ignore invalid critique payload
+    return { items: [], parseFailed: true, error: 'Critique JSON missing expected array' };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    return {
+      items: [],
+      parseFailed: true,
+      jsonErrorPosition: extractJsonErrorPosition(error),
+      error,
+    };
   }
-  return [];
 }
 
-function parseRewriteItems(
-  rawText: string
-): Array<{ index?: number; n?: number; k?: unknown; say?: unknown; tree?: unknown; fx?: unknown }> {
+function parseRewriteItemsStrict(rawText: string): {
+  items: Array<{ index?: number; n?: number; k?: unknown; say?: unknown; tree?: unknown; fx?: unknown }>;
+  parseFailed: boolean;
+  jsonErrorPosition?: number;
+  error?: string;
+} {
   const clean = extractJsonObjectText(rawText);
   try {
     const parsed = JSON.parse(clean) as unknown;
-    if (Array.isArray(parsed)) return parsed;
+    if (Array.isArray(parsed)) return { items: parsed, parseFailed: false };
     if (parsed && typeof parsed === 'object') {
       const obj = parsed as Record<string, unknown>;
-      if (Array.isArray(obj.shots)) return obj.shots;
-      if (Array.isArray(obj.rewritten)) return obj.rewritten;
+      if (Array.isArray(obj.shots)) return { items: obj.shots, parseFailed: false };
+      if (Array.isArray(obj.rewritten)) return { items: obj.rewritten, parseFailed: false };
     }
-  } catch {
-    // ignore invalid rewrite payload
+    return { items: [], parseFailed: true, error: 'Rewrite JSON missing expected shots array' };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    return {
+      items: [],
+      parseFailed: true,
+      jsonErrorPosition: extractJsonErrorPosition(error),
+      error,
+    };
   }
-  return [];
 }
 
 function buildReviewAnalysis(sceneDoc: SceneDocument): InputAnalysis {
@@ -274,6 +300,7 @@ export async function reviewRenderedVideoWithAi(params: {
   look: EngineLook;
   artMap?: Map<string, ArtElement[]>;
   model?: string;
+  availableModels?: GeminiModel[];
   signal?: AbortSignal;
   report?: ReportAccumulator;
   provider?: LlmProvider;
@@ -320,26 +347,90 @@ export async function reviewRenderedVideoWithAi(params: {
       },
     ];
 
+    const critiqueCap = computeReviewCritiqueMaxOutputTokens({
+      shotCount: totalInspected,
+      modelId: params.model,
+      availableModels: params.availableModels,
+    });
     const cStart = Date.now();
     const critiqueRes = await provider.generate({
       prompt: 'Inspect video contact sheet frames.',
       model: params.model,
       parts: critiqueParts,
-      maxOutputTokens: 1200,
+      maxOutputTokens: critiqueCap,
       temperature: 0.2,
       thinking: 'off',
       responseMimeType: 'application/json',
       suppressToast: true,
       signal: params.signal,
     });
-    params.report?.recordCall(critiqueRes, 'review_critique', cStart);
+    params.report?.recordCall(
+      critiqueRes,
+      'review_critique',
+      cStart,
+      false,
+      'Visual review',
+      critiqueCap
+    );
     if (params.report) {
       params.report.reviewTokens +=
         critiqueRes.usage.total ||
         critiqueRes.usage.prompt + critiqueRes.usage.output + critiqueRes.usage.thoughts;
     }
 
-    const items = parseCritiqueItems(critiqueRes.text);
+    let critiqueParsed = parseCritiqueItemsStrict(critiqueRes.text);
+    if (
+      (critiqueRes.finishReason === 'MAX_TOKENS' || critiqueParsed.parseFailed) &&
+      !params.deadline?.isExpired(4000)
+    ) {
+      params.report?.markLastTimelineItemParseFailure({
+        jsonErrorPosition: critiqueParsed.jsonErrorPosition,
+        responseFailureKind:
+          critiqueRes.finishReason === 'MAX_TOKENS' ? 'truncated' : 'invalid_json',
+        error: critiqueParsed.error,
+      });
+      const critiqueRetryCap = computeReviewCritiqueMaxOutputTokens({
+        shotCount: totalInspected,
+        modelId: critiqueRes.modelUsed || params.model,
+        availableModels: params.availableModels,
+        retry: true,
+      });
+      const cRetryStart = Date.now();
+      const critiqueRetryRes = await provider.generate({
+        prompt:
+          'Inspect video contact sheet frames. Keep every issue and note concise (<= 6 words) and return ONLY compact valid JSON.',
+        model: critiqueRes.modelUsed || params.model,
+        parts: critiqueParts,
+        maxOutputTokens: critiqueRetryCap,
+        temperature: 0.1,
+        thinking: 'off',
+        responseMimeType: 'application/json',
+        suppressToast: true,
+        backupEnabled: false,
+        signal: params.signal,
+      });
+      params.report?.recordCall(
+        critiqueRetryRes,
+        'review_critique_retry',
+        cRetryStart,
+        false,
+        'Visual review',
+        critiqueRetryCap
+      );
+      if (params.report) {
+        params.report.reviewTokens +=
+          critiqueRetryRes.usage.total ||
+          critiqueRetryRes.usage.prompt +
+            critiqueRetryRes.usage.output +
+            critiqueRetryRes.usage.thoughts;
+      }
+      const retryParsed = parseCritiqueItemsStrict(critiqueRetryRes.text);
+      if (!retryParsed.parseFailed || retryParsed.items.length > 0) {
+        critiqueParsed = retryParsed;
+      }
+    }
+
+    const items = critiqueParsed.items;
     const flagged = items
       .filter((item) => item && item.ok === false)
       .map((item) => {
@@ -383,31 +474,95 @@ export async function reviewRenderedVideoWithAi(params: {
       };
     });
 
+    const rewritePrompt = [
+      `REWRITE ONLY THESE ${rewriteRequestItems.length} FLAGGED SHOTS for "${sceneDoc.meta.title}" in language "${lang}".`,
+      `Address every "issue" and "note". Keep strong hero visual contrast and target-language copy.`,
+      `Return ONLY JSON: {"shots":[{"index":0,"k":"...","say":"...","slots":{...}}]} (or "tree" for ui-demo/free).`,
+      JSON.stringify(rewriteRequestItems),
+    ].join('\n');
+    const rewriteCap = computeReviewRewriteMaxOutputTokens({
+      flaggedCount: rewriteRequestItems.length,
+      modelId: params.model,
+      availableModels: params.availableModels,
+    });
     const rStart = Date.now();
     const rewriteRes = await provider.generate({
       systemInstruction: brain.systemInstruction,
-      prompt: [
-        `REWRITE ONLY THESE ${rewriteRequestItems.length} FLAGGED SHOTS for "${sceneDoc.meta.title}" in language "${lang}".`,
-        `Address every "issue" and "note". Keep strong hero visual contrast and target-language copy.`,
-        `Return ONLY JSON: {"shots":[{"index":0,"k":"...","say":"...","slots":{...}}]} (or "tree" for ui-demo/free).`,
-        JSON.stringify(rewriteRequestItems),
-      ].join('\n'),
+      prompt: rewritePrompt,
       model: params.model,
-      maxOutputTokens: Math.min(3600, Math.max(1000, rewriteRequestItems.length * 360 + 450)),
+      maxOutputTokens: rewriteCap,
       temperature: 0.3,
       thinking: 'off',
       responseMimeType: 'application/json',
       suppressToast: true,
       signal: params.signal,
     });
-    params.report?.recordCall(rewriteRes, 'review_rewrite', rStart);
+    params.report?.recordCall(
+      rewriteRes,
+      'review_rewrite',
+      rStart,
+      false,
+      'Visual review',
+      rewriteCap
+    );
     if (params.report) {
       params.report.reviewTokens +=
         rewriteRes.usage.total ||
         rewriteRes.usage.prompt + rewriteRes.usage.output + rewriteRes.usage.thoughts;
     }
 
-    const rewritten = parseRewriteItems(rewriteRes.text);
+    let rewriteParsed = parseRewriteItemsStrict(rewriteRes.text);
+    if (
+      (rewriteRes.finishReason === 'MAX_TOKENS' || rewriteParsed.parseFailed) &&
+      !params.deadline?.isExpired(4000)
+    ) {
+      params.report?.markLastTimelineItemParseFailure({
+        jsonErrorPosition: rewriteParsed.jsonErrorPosition,
+        responseFailureKind:
+          rewriteRes.finishReason === 'MAX_TOKENS' ? 'truncated' : 'invalid_json',
+        error: rewriteParsed.error,
+      });
+      const rewriteRetryCap = computeReviewRewriteMaxOutputTokens({
+        flaggedCount: rewriteRequestItems.length,
+        modelId: rewriteRes.modelUsed || params.model,
+        availableModels: params.availableModels,
+        retry: true,
+      });
+      const rRetryStart = Date.now();
+      const rewriteRetryRes = await provider.generate({
+        systemInstruction: brain.systemInstruction,
+        prompt: `${rewritePrompt}\n\nIMPORTANT: Keep text slots concise and return ONLY compact valid JSON.`,
+        model: rewriteRes.modelUsed || params.model,
+        maxOutputTokens: rewriteRetryCap,
+        temperature: 0.2,
+        thinking: 'off',
+        responseMimeType: 'application/json',
+        suppressToast: true,
+        backupEnabled: false,
+        signal: params.signal,
+      });
+      params.report?.recordCall(
+        rewriteRetryRes,
+        'review_rewrite_retry',
+        rRetryStart,
+        false,
+        'Visual review',
+        rewriteRetryCap
+      );
+      if (params.report) {
+        params.report.reviewTokens +=
+          rewriteRetryRes.usage.total ||
+          rewriteRetryRes.usage.prompt +
+            rewriteRetryRes.usage.output +
+            rewriteRetryRes.usage.thoughts;
+      }
+      const retryParsed = parseRewriteItemsStrict(rewriteRetryRes.text);
+      if (!retryParsed.parseFailed || retryParsed.items.length > 0) {
+        rewriteParsed = retryParsed;
+      }
+    }
+
+    const rewritten = rewriteParsed.items;
     const touchedIndices = new Set<number>();
 
     for (let i = 0; i < rewritten.length; i++) {

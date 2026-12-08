@@ -62,6 +62,8 @@ export interface LlmRequest {
   firstTokenTimeoutMs?: number;
   timeoutMs?: number;
   maxAttempts?: number;
+  backupEnabled?: boolean;
+  fallbackOrder?: string[];
   onChunk?: (textSoFar: string) => void;
   onStatus?: (event: LlmStatusEvent) => void;
 }
@@ -91,11 +93,21 @@ export type LlmErrorClass =
 
 export type LlmTimeoutPhase = 'ttft' | 'stream_idle' | 'per_call_cap' | 'global_deadline';
 
+export type LlmResponseFailureKind =
+  | 'truncated'
+  | 'invalid_json'
+  | 'safety_blocked'
+  | 'empty';
+
 export interface LlmErrorOptions {
   status?: number;
   model?: string;
   retryable?: boolean;
   usage?: LlmUsage;
+  finishReason?: string;
+  maxOutputTokens?: number;
+  jsonErrorPosition?: number;
+  responseFailureKind?: LlmResponseFailureKind;
   isTimeout?: boolean;
   retryAfterSec?: number;
   isDailyQuota?: boolean;
@@ -121,6 +133,10 @@ export class LlmError extends Error {
   readonly model?: string;
   readonly retryable: boolean;
   readonly usage?: LlmUsage;
+  finishReason?: string;
+  maxOutputTokens?: number;
+  jsonErrorPosition?: number;
+  responseFailureKind?: LlmResponseFailureKind;
   readonly isTimeout: boolean;
   readonly retryAfterSec?: number;
   readonly isDailyQuota?: boolean;
@@ -150,6 +166,10 @@ export class LlmError extends Error {
     this.model = opts.model;
     this.retryable = Boolean(opts.retryable);
     this.usage = opts.usage;
+    this.finishReason = opts.finishReason;
+    this.maxOutputTokens = opts.maxOutputTokens;
+    this.jsonErrorPosition = opts.jsonErrorPosition;
+    this.responseFailureKind = opts.responseFailureKind;
     this.isTimeout = Boolean(opts.isTimeout);
     this.retryAfterSec = opts.retryAfterSec;
     this.isDailyQuota = opts.isDailyQuota;

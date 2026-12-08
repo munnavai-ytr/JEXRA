@@ -1364,7 +1364,7 @@ export async function callGemini(
         timeoutId = undefined;
 
         const firstCandidate = json.candidates?.[0];
-        const finishReason = firstCandidate?.finishReason || 'STOP';
+        const finishReason = firstCandidate?.finishReason || 'UNKNOWN';
         const text =
           firstCandidate?.content?.parts
             ?.filter((part) => !part.thought)
@@ -1380,7 +1380,8 @@ export async function callGemini(
         };
 
         if (isBlockedOrEmptyFinish(finishReason, text)) {
-          const reasonLabel = BLOCKED_FINISH_REASONS.has(finishReason)
+          const isSafetyBlocked = BLOCKED_FINISH_REASONS.has(finishReason);
+          const reasonLabel = isSafetyBlocked
             ? `blocked (${finishReason})`
             : `empty response (${finishReason})`;
           lastError = new GeminiApiError(
@@ -1391,6 +1392,10 @@ export async function callGemini(
               thinkingAdjusted: anyThinkingAdjusted,
               elapsedMs: nowFn() - callStartedAt,
               model: currentModel,
+              usage,
+              finishReason,
+              maxOutputTokens: options.maxOutputTokens,
+              responseFailureKind: isSafetyBlocked ? 'safety_blocked' : 'empty',
               attempts: totalAttempts,
               waitedMs: totalWaitedMs,
               modelChain: [...triedModels],
@@ -1398,7 +1403,7 @@ export async function callGemini(
               switchReasons: [...switchReasons],
             }
           );
-          if (!hasNextCandidate && genericAttempts + 1 < maxGenericAttempts && !BLOCKED_FINISH_REASONS.has(finishReason)) {
+          if (!hasNextCandidate && genericAttempts + 1 < maxGenericAttempts && !isSafetyBlocked) {
             genericAttempts += 1;
             const delayMs = 600 * Math.pow(2, genericAttempts - 1);
             await sleepFn(delayMs, options.signal);
@@ -1576,6 +1581,9 @@ export class GeminiApiError extends Error {
   modelTimings?: ModelChainAttemptInfo[];
   switchReasons?: string[];
   thinkingAdjusted?: boolean;
+  finishReason?: string;
+  maxOutputTokens?: number;
+  responseFailureKind?: 'truncated' | 'invalid_json' | 'safety_blocked' | 'empty';
 
   constructor(
     message: string,
@@ -1602,6 +1610,9 @@ export class GeminiApiError extends Error {
       modelTimings?: ModelChainAttemptInfo[];
       switchReasons?: string[];
       thinkingAdjusted?: boolean;
+      finishReason?: string;
+      maxOutputTokens?: number;
+      responseFailureKind?: 'truncated' | 'invalid_json' | 'safety_blocked' | 'empty';
     }
   ) {
     super(message);
@@ -1628,6 +1639,9 @@ export class GeminiApiError extends Error {
     this.modelTimings = opts?.modelTimings ? [...opts.modelTimings] : undefined;
     this.switchReasons = opts?.switchReasons ? [...opts.switchReasons] : undefined;
     this.thinkingAdjusted = opts?.thinkingAdjusted;
+    this.finishReason = opts?.finishReason;
+    this.maxOutputTokens = opts?.maxOutputTokens;
+    this.responseFailureKind = opts?.responseFailureKind;
   }
 }
 
@@ -2170,7 +2184,8 @@ export async function callGeminiStream(
         });
 
         let accumulated = '';
-        let finishReason = 'STOP';
+        let finishReason = 'UNKNOWN';
+        let sawFinishReason = false;
         let usage: GeminiUsageStats = { prompt: 0, output: 0, thoughts: 0, total: 0 };
         let lastPayload: unknown = null;
 
@@ -2179,6 +2194,7 @@ export async function callGeminiStream(
           const cand = payload.candidates?.[0];
           if (cand?.finishReason) {
             finishReason = cand.finishReason;
+            sawFinishReason = true;
           }
           const chunkText =
             cand?.content?.parts
@@ -2287,9 +2303,13 @@ export async function callGeminiStream(
 
         clearTimers();
         const finalText = accumulated.trim();
+        if (!sawFinishReason && !finalText) {
+          finishReason = 'UNKNOWN';
+        }
 
         if (isBlockedOrEmptyFinish(finishReason, finalText)) {
-          const reasonLabel = BLOCKED_FINISH_REASONS.has(finishReason)
+          const isSafetyBlocked = BLOCKED_FINISH_REASONS.has(finishReason);
+          const reasonLabel = isSafetyBlocked
             ? `blocked (${finishReason})`
             : `empty stream (${finishReason})`;
           lastError = new GeminiApiError(
@@ -2300,6 +2320,10 @@ export async function callGeminiStream(
               thinkingAdjusted: anyThinkingAdjusted,
               elapsedMs: nowFn() - callStartedAt,
               model: currentModel,
+              usage,
+              finishReason,
+              maxOutputTokens: options.maxOutputTokens,
+              responseFailureKind: isSafetyBlocked ? 'safety_blocked' : 'empty',
               attempts: totalAttempts,
               waitedMs: totalWaitedMs,
               modelChain: [...triedModels],
@@ -2307,7 +2331,7 @@ export async function callGeminiStream(
               switchReasons: [...switchReasons],
             }
           );
-          if (!hasNextCandidate && genericAttempts + 1 < 2 && !BLOCKED_FINISH_REASONS.has(finishReason)) {
+          if (!hasNextCandidate && genericAttempts + 1 < 2 && !isSafetyBlocked) {
             genericAttempts += 1;
             continue;
           }

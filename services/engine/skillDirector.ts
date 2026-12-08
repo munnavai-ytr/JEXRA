@@ -8,6 +8,11 @@ import {
   parseSelectedSectionIds,
   validateAndSanitizeSkillBrief,
 } from '@/lib/engine/skillDirectorGuards';
+import {
+  computeSkillApplyMaxOutputTokens,
+  computeSkillSelectMaxOutputTokens,
+  extractJsonErrorPosition,
+} from '@/lib/engine/planTokenBudget';
 import { scoreOutlineSectionsLocally } from '@/lib/skillChunker';
 import { loadSkillSections } from '@/lib/cryptoVault';
 import { LlmProvider, LlmStatusEvent } from '@/lib/llm/provider';
@@ -72,9 +77,21 @@ export async function runSkillDirector(params: {
 
   const provider = resolveProvider(params.provider, params.transport);
   const resolvedModel = await provider.resolveModel(params.model);
+  let availableModels = params.availableModels;
+  if (!availableModels || availableModels.length === 0) {
+    try {
+      const { useAppStore } = await import('@/store/useAppStore');
+      const st = useAppStore.getState();
+      if (Array.isArray(st.models) && st.models.length > 0) {
+        availableModels = st.models;
+      }
+    } catch {
+      // Optional in tests
+    }
+  }
   const budgetTokens = computeSkillTokenBudget({
     modelId: resolvedModel,
-    availableModels: params.availableModels,
+    availableModels,
     lowEndMode: params.lowEndMode,
   });
 
@@ -114,13 +131,18 @@ export async function runSkillDirector(params: {
             outline: skill.outline,
             maxSections: 8,
           });
+          const selectMaxOut = computeSkillSelectMaxOutputTokens({
+            maxSections: 8,
+            modelId: resolvedModel,
+            availableModels,
+          });
           const selectCall = await executeStreamTextCall({
             label: 'skill-select',
             stage: 'Skill selection',
             prompt: selectPrompts.prompt,
             systemInstruction: selectPrompts.systemInstruction,
             model: resolvedModel,
-            maxOutputTokens: 512,
+            maxOutputTokens: selectMaxOut,
             temperature: 0.2,
             responseMimeType: 'application/json',
             signal: params.signal,
@@ -134,8 +156,66 @@ export async function runSkillDirector(params: {
             firstTokenTimeoutMs: 20_000,
             idleTimeoutMs: 15_000,
           });
-          params.report?.recordCall(selectCall.res, 'skill-select', selectCall.startAbsMs, false, 'Skill selection');
+          params.report?.recordCall(
+            selectCall.res,
+            'skill-select',
+            selectCall.startAbsMs,
+            false,
+            'Skill selection',
+            selectMaxOut
+          );
           selectedIds = parseSelectedSectionIds(selectCall.res.text, validIds, 8);
+
+          if (
+            (selectCall.res.finishReason === 'MAX_TOKENS' || selectedIds.length === 0) &&
+            !params.deadline?.isExpired(4000)
+          ) {
+            params.report?.markLastTimelineItemParseFailure({
+              responseFailureKind:
+                selectCall.res.finishReason === 'MAX_TOKENS' ? 'truncated' : 'invalid_json',
+              error: `skill-select ${selectCall.res.finishReason === 'MAX_TOKENS' ? 'truncated' : 'invalid JSON'}`,
+            });
+            const selectUsedModel = selectCall.res.modelUsed || resolvedModel;
+            const selectRetryMaxOut = computeSkillSelectMaxOutputTokens({
+              maxSections: 8,
+              modelId: selectUsedModel,
+              availableModels,
+              retry: true,
+            });
+            const selectRetry = await executeStreamTextCall({
+              label: 'skill-select-retry',
+              stage: 'Skill selection',
+              prompt: `${selectPrompts.prompt}\n\nIMPORTANT: Return ONLY compact JSON {"selectedSectionIds":[...],"reason":"brief"}.`,
+              systemInstruction: selectPrompts.systemInstruction,
+              model: selectUsedModel,
+              maxOutputTokens: selectRetryMaxOut,
+              temperature: 0.1,
+              responseMimeType: 'application/json',
+              signal: params.signal,
+              backupEnabled: false,
+              deadline: params.deadline,
+              report: params.report,
+              provider,
+              transport: params.transport,
+              candidateCount: 1,
+              onStatus: params.onLlmStatus,
+              callTimeoutMs: 25_000,
+              firstTokenTimeoutMs: 20_000,
+              idleTimeoutMs: 15_000,
+            });
+            params.report?.recordCall(
+              selectRetry.res,
+              'skill-select-retry',
+              selectRetry.startAbsMs,
+              false,
+              'Skill selection',
+              selectRetryMaxOut
+            );
+            const retryIds = parseSelectedSectionIds(selectRetry.res.text, validIds, 8);
+            if (retryIds.length > 0) {
+              selectedIds = retryIds;
+            }
+          }
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') throw err;
           selectedIds = [];
@@ -197,13 +277,20 @@ export async function runSkillDirector(params: {
       omittedTitles,
     });
 
+    const applyMaxOut = computeSkillApplyMaxOutputTokens({
+      sourceText: originalText,
+      mode: params.mode,
+      language,
+      modelId: resolvedModel,
+      availableModels,
+    });
     const applyCall = await executeStreamTextCall({
       label: 'skill-apply',
       stage: 'Applying Skill',
       prompt: applyPrompts.prompt,
       systemInstruction: applyPrompts.systemInstruction,
       model: resolvedModel,
-      maxOutputTokens: 2048,
+      maxOutputTokens: applyMaxOut,
       temperature: 0.45,
       responseMimeType: 'application/json',
       signal: params.signal,
@@ -217,15 +304,80 @@ export async function runSkillDirector(params: {
       firstTokenTimeoutMs: 30_000,
       idleTimeoutMs: 20_000,
     });
-    params.report?.recordCall(applyCall.res, 'skill-apply', applyCall.startAbsMs, false, 'Applying Skill');
+    params.report?.recordCall(
+      applyCall.res,
+      'skill-apply',
+      applyCall.startAbsMs,
+      false,
+      'Applying Skill',
+      applyMaxOut
+    );
 
-    const validation = validateAndSanitizeSkillBrief({
+    let validation = validateAndSanitizeSkillBrief({
       rawResponse: applyCall.res.text,
       originalText,
       mode: params.mode,
       validSectionIds: validIds,
       fallbackAppliedIds: keptSections.map((s) => s.sectionId),
     });
+
+    const applyNeedsRetry =
+      applyCall.res.finishReason === 'MAX_TOKENS' ||
+      (!validation.ok && /unreadable json|not a json object|empty/i.test(validation.reason || ''));
+
+    if (applyNeedsRetry && !params.deadline?.isExpired(4000)) {
+      params.report?.markLastTimelineItemParseFailure({
+        jsonErrorPosition: extractJsonErrorPosition(validation.reason || ''),
+        responseFailureKind:
+          applyCall.res.finishReason === 'MAX_TOKENS' ? 'truncated' : 'invalid_json',
+        error: validation.reason,
+      });
+      const applyUsedModel = applyCall.res.modelUsed || resolvedModel;
+      const applyRetryMaxOut = computeSkillApplyMaxOutputTokens({
+        sourceText: originalText,
+        mode: params.mode,
+        language,
+        modelId: applyUsedModel,
+        availableModels,
+        retry: true,
+      });
+      const applyRetry = await executeStreamTextCall({
+        label: 'skill-apply-retry',
+        stage: 'Applying Skill',
+        prompt: `${applyPrompts.prompt}\n\nIMPORTANT: Keep direction strings concise (<= 8 words each) and howApplied <= 120 chars while returning complete valid JSON.`,
+        systemInstruction: applyPrompts.systemInstruction,
+        model: applyUsedModel,
+        maxOutputTokens: applyRetryMaxOut,
+        temperature: 0.25,
+        responseMimeType: 'application/json',
+        signal: params.signal,
+        backupEnabled: false,
+        deadline: params.deadline,
+        report: params.report,
+        provider,
+        transport: params.transport,
+        candidateCount: 1,
+        onStatus: params.onLlmStatus,
+        callTimeoutMs: 45_000,
+        firstTokenTimeoutMs: 30_000,
+        idleTimeoutMs: 20_000,
+      });
+      params.report?.recordCall(
+        applyRetry.res,
+        'skill-apply-retry',
+        applyRetry.startAbsMs,
+        false,
+        'Applying Skill',
+        applyRetryMaxOut
+      );
+      validation = validateAndSanitizeSkillBrief({
+        rawResponse: applyRetry.res.text,
+        originalText,
+        mode: params.mode,
+        validSectionIds: validIds,
+        fallbackAppliedIds: keptSections.map((s) => s.sectionId),
+      });
+    }
 
     if (!validation.ok || !validation.brief) {
       return {

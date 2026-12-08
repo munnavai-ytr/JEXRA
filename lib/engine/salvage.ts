@@ -43,7 +43,7 @@ export function sanitizeBriefObject(raw: unknown): BlueprintBrief | undefined {
   return { topic, audience, claim, facts, subjects, arc };
 }
 
-function extractTopLevelObjectField(source: string, key: string): Record<string, unknown> | undefined {
+export function extractTopLevelObjectField(source: string, key: string): Record<string, unknown> | undefined {
   const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const re = new RegExp(`"${escapedKey}"\\s*:\\s*\\{`, 'i');
   const match = re.exec(source);
@@ -75,7 +75,52 @@ function extractTopLevelObjectField(source: string, key: string): Record<string,
   return undefined;
 }
 
-function stripFencesAndNoise(raw: string): string {
+export function extractTopLevelNumberField(source: string, key: string): number | undefined {
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`"${escapedKey}"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)`, 'i');
+  const m = re.exec(source);
+  if (!m) return undefined;
+  const n = Number(m[1]);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+export function extractTopLevelStringArrayField(source: string, key: string): string[] | undefined {
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`"${escapedKey}"\\s*:\\s*\\[`, 'i');
+  const match = re.exec(source);
+  if (!match) return undefined;
+  const arrStart = match.index + match[0].length - 1;
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  for (let i = arrStart; i < source.length; i++) {
+    const ch = source[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '[') depth += 1;
+    else if (ch === ']') {
+      depth -= 1;
+      if (depth === 0) {
+        const parsed = tryJsonParse<unknown>(source.slice(arrStart, i + 1));
+        if (Array.isArray(parsed)) {
+          return parsed.filter((x): x is string => typeof x === 'string');
+        }
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function stripFencesAndNoise(raw: string): string {
   return raw
     .trim()
     .replace(/^```(?:json)?\s*/i, '')
@@ -119,7 +164,7 @@ function removeTrailingCommas(jsonText: string): string {
   return out;
 }
 
-function tryJsonParse<T = unknown>(text: string): T | null {
+export function tryJsonParse<T = unknown>(text: string): T | null {
   try {
     return JSON.parse(text) as T;
   } catch {
@@ -131,7 +176,7 @@ function tryJsonParse<T = unknown>(text: string): T | null {
   }
 }
 
-function extractTopLevelStringField(source: string, key: string): string | undefined {
+export function extractTopLevelStringField(source: string, key: string): string | undefined {
   const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const re = new RegExp(`"${escapedKey}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`, 'i');
   const m = re.exec(source);
@@ -148,7 +193,7 @@ function extractTopLevelStringField(source: string, key: string): string | undef
  * inside an array property (e.g. "shots": [ ... ] or "beats": [ ... ]),
  * even when the response is truncated mid-object or has trailing commas.
  */
-function scanCompleteObjectsInArray(source: string, arrayKey?: string): Record<string, unknown>[] {
+export function scanCompleteObjectsInArray(source: string, arrayKey?: string): Record<string, unknown>[] {
   let startIdx = -1;
   if (arrayKey) {
     const keyRe = new RegExp(`"${arrayKey}"\\s*:\\s*\\[`, 'i');
