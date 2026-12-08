@@ -62,6 +62,10 @@ export function classifyLlmError(err: unknown, requestedModel?: string): LlmErro
     modelTimings: apiErr?.modelTimings,
     switchReasons: apiErr?.switchReasons,
     thinkingAdjusted: apiErr?.thinkingAdjusted,
+    requestSent: apiErr?.requestSent,
+    httpStatus: apiErr?.httpStatus ?? status,
+    headersMs: apiErr?.headersMs,
+    firstDataMs: apiErr?.firstDataMs,
     cause: err,
   };
 
@@ -232,6 +236,10 @@ export class GeminiProvider implements LlmProvider {
         thinkingAdjusted: res.thinkingAdjusted,
         finishReason: res.finishReason,
         usage: { ...res.usage },
+        requestSent: res.requestSent,
+        httpStatus: res.httpStatus,
+        headersMs: res.headersMs,
+        firstDataMs: res.firstDataMs,
         raw: res.raw,
       };
     } catch (err) {
@@ -279,6 +287,10 @@ export class GeminiProvider implements LlmProvider {
         thinkingAdjusted: res.thinkingAdjusted,
         finishReason: res.finishReason,
         usage: { ...res.usage },
+        requestSent: res.requestSent,
+        httpStatus: res.httpStatus,
+        headersMs: res.headersMs,
+        firstDataMs: res.firstDataMs,
         raw: res.raw,
       };
     } catch (err) {
@@ -347,6 +359,10 @@ export function createTransportLlmProvider(
           thinkingAdjusted: res.thinkingAdjusted,
           finishReason: res.finishReason,
           usage: { ...res.usage },
+          requestSent: res.requestSent,
+          httpStatus: res.httpStatus,
+          headersMs: res.headersMs,
+          firstDataMs: res.firstDataMs,
           raw: res.raw,
         };
       } catch (err) {

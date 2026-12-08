@@ -41,6 +41,9 @@ export interface LlmStatusEvent {
   waitSec?: number;
   configuredWindowMs?: number;
   nextModel?: string;
+  httpStatus?: number;
+  headersMs?: number;
+  firstDataMs?: number;
   message: string;
 }
 
@@ -80,6 +83,10 @@ export interface LlmResult {
   thinkingAdjusted?: boolean;
   finishReason: string;
   usage: LlmUsage;
+  requestSent?: boolean;
+  httpStatus?: number;
+  headersMs?: number;
+  firstDataMs?: number;
   raw: unknown;
 }
 
@@ -124,6 +131,10 @@ export interface LlmErrorOptions {
   timeoutPhase?: LlmTimeoutPhase;
   sawOverload?: boolean;
   noBackupModelsSelected?: boolean;
+  requestSent?: boolean;
+  httpStatus?: number;
+  headersMs?: number;
+  firstDataMs?: number;
   cause?: unknown;
 }
 
@@ -153,6 +164,10 @@ export class LlmError extends Error {
   timeoutPhase?: LlmTimeoutPhase;
   sawOverload?: boolean;
   noBackupModelsSelected?: boolean;
+  requestSent?: boolean;
+  httpStatus?: number;
+  headersMs?: number;
+  firstDataMs?: number;
 
   constructor(
     errorClass: LlmErrorClass,
@@ -186,6 +201,10 @@ export class LlmError extends Error {
     this.timeoutPhase = opts.timeoutPhase;
     this.sawOverload = opts.sawOverload;
     this.noBackupModelsSelected = opts.noBackupModelsSelected;
+    this.requestSent = opts.requestSent;
+    this.httpStatus = opts.httpStatus ?? opts.status;
+    this.headersMs = opts.headersMs;
+    this.firstDataMs = opts.firstDataMs;
     if (opts.cause !== undefined) {
       (this as Error & { cause?: unknown }).cause = opts.cause;
     }

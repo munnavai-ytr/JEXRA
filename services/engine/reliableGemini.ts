@@ -345,6 +345,11 @@ export class ReportAccumulator {
     const thinkingAdjusted = Boolean(
       res.thinkingAdjusted || res.modelTimings?.some((t) => t.thinkingAdjusted)
     );
+    const retries = Math.max(0, attempts - 1);
+    const switches =
+      res.switchReasons && res.switchReasons.length > 0
+        ? res.switchReasons.length
+        : Math.max(0, chain.length - 1);
 
     this.callTimeline.push({
       id: `call_${this.callTimeline.length + 1}`,
@@ -354,6 +359,8 @@ export class ReportAccumulator {
       durationMs,
       model: res.modelUsed || this.modelUsed || this.requestedModel || 'gemini-2.5-flash',
       attempts,
+      retries,
+      switches,
       waitedMs: waited,
       modelChain: chain,
       ...(res.modelTimings && res.modelTimings.length > 0 ? { modelTimings: [...res.modelTimings] } : {}),
@@ -365,6 +372,11 @@ export class ReportAccumulator {
       thoughtTokens: res.usage.thoughts,
       ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
       finishReason: res.finishReason || 'UNKNOWN',
+      requestSent: res.requestSent ?? true,
+      ...(res.httpStatus !== undefined ? { httpStatus: res.httpStatus } : {}),
+      ...(res.headersMs !== undefined ? { headersMs: res.headersMs } : {}),
+      ...(res.firstDataMs !== undefined ? { firstDataMs: res.firstDataMs } : {}),
+      parseStatus: salvaged ? 'salvaged' : 'ok',
       status: salvaged ? 'salvaged' : 'ok',
     });
   }
@@ -382,6 +394,7 @@ export class ReportAccumulator {
     }
     if (opts.responseFailureKind) {
       last.responseFailureKind = opts.responseFailureKind;
+      last.parseStatus = opts.responseFailureKind;
       this.responseFailureKind = opts.responseFailureKind;
     }
     if (opts.error) {
@@ -501,6 +514,18 @@ export class ReportAccumulator {
     const thinkingAdjusted = Boolean(
       llmErr?.thinkingAdjusted || llmErr?.modelTimings?.some((t) => t.thinkingAdjusted)
     );
+    const retries = Math.max(0, attempts - 1);
+    const switches =
+      llmErr?.switchReasons && llmErr.switchReasons.length > 0
+        ? llmErr.switchReasons.length
+        : Math.max(0, chain.length - 1);
+    const httpStatus = llmErr?.httpStatus ?? llmErr?.status;
+    const requestSent =
+      llmErr?.requestSent !== undefined
+        ? llmErr.requestSent
+        : deadlineErr
+          ? false
+          : httpStatus !== undefined;
 
     this.callTimeline.push({
       id: `call_${this.callTimeline.length + 1}`,
@@ -510,6 +535,8 @@ export class ReportAccumulator {
       durationMs,
       model: resolvedModel,
       attempts,
+      retries,
+      switches,
       waitedMs: waited,
       modelChain: chain,
       ...(llmErr?.modelTimings && llmErr.modelTimings.length > 0
@@ -531,6 +558,11 @@ export class ReportAccumulator {
       ...(llmErr?.responseFailureKind
         ? { responseFailureKind: llmErr.responseFailureKind }
         : {}),
+      requestSent,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      ...(llmErr?.headersMs !== undefined ? { headersMs: llmErr.headersMs } : {}),
+      ...(llmErr?.firstDataMs !== undefined ? { firstDataMs: llmErr.firstDataMs } : {}),
+      parseStatus: llmErr?.responseFailureKind ?? 'not_applicable',
       status: isAborted ? 'aborted' : isTimeout ? 'timeout' : 'error',
       ...(timeoutPhase ? { timeoutPhase } : {}),
       ...(sawOverload ? { sawOverload } : {}),

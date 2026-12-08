@@ -191,6 +191,20 @@ export interface EngineCallLogItem {
   status: 'ok' | 'salvaged' | 'error' | 'timeout' | 'aborted';
   timeoutPhase?: 'ttft' | 'stream_idle' | 'per_call_cap' | 'global_deadline';
   sawOverload?: boolean;
+  requestSent?: boolean;
+  httpStatus?: number;
+  headersMs?: number;
+  firstDataMs?: number;
+  parseStatus?:
+    | 'ok'
+    | 'salvaged'
+    | 'truncated'
+    | 'invalid_json'
+    | 'safety_blocked'
+    | 'empty'
+    | 'not_applicable';
+  retries?: number;
+  switches?: number;
   error?: string;
 }
 
@@ -290,6 +304,8 @@ export interface EngineGenerationReport {
   codeTruncationCount?: number;
   deadlineMs?: number;
   totalDurationMs?: number;
+  verdict?: string;
+  verdictCategory?: string;
   callTimeline: EngineCallLogItem[];
   createdAt: string;
 }

@@ -958,6 +958,7 @@ export function NewProjectView() {
     }
 
     const latestProjectId = useAppStore.getState().draft.id;
+    const reportBeforeRun = useAppStore.getState().lastGenerationReport;
 
     try {
       const { videoCode, sceneDoc, modelUsed, polishMeta } = await generateVideoProject({
@@ -1081,7 +1082,34 @@ export function NewProjectView() {
         return;
       }
       console.error('[JEXRA Generation Error]', err);
-      const latestReport = useAppStore.getState().lastGenerationReport;
+      let latestReport = useAppStore.getState().lastGenerationReport;
+      if (latestReport === reportBeforeRun) {
+        const errObj = err as { name?: string; message?: string; errorClass?: string };
+        const errMsg = err instanceof Error ? err.message : String(err);
+        useAppStore.getState().setLastGenerationReport({
+          createdAt: new Date().toISOString(),
+          modelUsed: modelToUse || 'unknown',
+          modelChain: modelToUse ? [modelToUse] : [],
+          calls: 0,
+          promptTokens: 0,
+          outputTokens: 0,
+          thoughtTokens: 0,
+          totalTokens: 0,
+          finishReason: 'UNKNOWN',
+          usedFallback: false,
+          fallbackUsed: false,
+          switchReasons: [],
+          shotsPerKind: {},
+          qualityFixes: 0,
+          componentsUsed: {},
+          stageTimesMs: {},
+          look: 'midnight',
+          errorClass: errObj?.errorClass || (err instanceof Error ? err.name : 'Error'),
+          lastError: errMsg,
+          callTimeline: [],
+        });
+        latestReport = useAppStore.getState().lastGenerationReport;
+      }
       const info = describeGeneratorError(err, {
         currentModel: modelToUse,
         availableModels: models,

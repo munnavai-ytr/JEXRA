@@ -40,6 +40,10 @@ import {
 } from '@/lib/settingsMigration';
 
 import { clearActiveCheckpointRef } from '@/lib/codeVideo/checkpoint';
+import {
+  redactSensitiveText,
+  saveGenerationReportToHistory,
+} from '@/lib/engine/generationInspector';
 
 const SETTINGS_STORAGE_KEY = 'jexra_app_settings_v1';
 const RECENT_ACCOUNTS_KEY = 'jexra_recent_accounts_v1';
@@ -545,7 +549,51 @@ export const useAppStore = create<AppState>((set, get) => ({
   setProjectsLoading: (projectsLoading) => set({ projectsLoading }),
   setLastSaveError: (lastSaveError) => set({ lastSaveError }),
   setLastExportError: (lastExportError) => set({ lastExportError }),
-  setLastGenerationReport: (lastGenerationReport) => set({ lastGenerationReport }),
+  setLastGenerationReport: (lastGenerationReport) => {
+    if (!lastGenerationReport) {
+      set({ lastGenerationReport: null });
+      return;
+    }
+    const draft = get().draft;
+    const sensitiveTexts = [
+      draft.promptText,
+      draft.scriptText,
+      draft.uploadedTextContent,
+      draft.originalInputText,
+      draft.polishedInputText,
+    ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+    const savedRecord = saveGenerationReportToHistory(lastGenerationReport, {
+      sensitiveTexts,
+    });
+    const sanitizedReport: EngineGenerationReport = {
+      ...lastGenerationReport,
+      createdAt: savedRecord.createdAt,
+      verdict: savedRecord.verdict,
+      verdictCategory: savedRecord.verdictCategory,
+      ...(savedRecord.lastError ? { lastError: savedRecord.lastError } : {}),
+      switchReasons: savedRecord.switchReasons,
+      callTimeline: lastGenerationReport.callTimeline?.map((item, idx) => {
+        const sanitizedItem = savedRecord.callTimeline[idx];
+        return {
+          ...item,
+          ...(sanitizedItem
+            ? {
+                requestSent: sanitizedItem.requestSent,
+                parseStatus: sanitizedItem.parseStatus,
+                retries: sanitizedItem.retries,
+                switches: sanitizedItem.switches,
+                ...(sanitizedItem.error
+                  ? { error: sanitizedItem.error }
+                  : item.error
+                    ? { error: redactSensitiveText(item.error, { sensitiveTexts }) }
+                    : {}),
+              }
+            : {}),
+        };
+      }),
+    };
+    set({ lastGenerationReport: sanitizedReport });
+  },
 
   loadSkillsFromDevice: async () => {
     if (typeof window === 'undefined') return;

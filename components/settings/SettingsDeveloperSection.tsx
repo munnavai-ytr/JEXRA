@@ -1,13 +1,18 @@
 'use client';
 
-import { useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
+  Activity,
   AlertCircle,
   BarChart3,
   CheckCircle2,
   Copy,
+  Cpu,
+  FileCode2,
   Loader2,
+  Trash2,
+  Wifi,
 } from 'lucide-react';
 import { loadEncryptedApiKey } from '@/lib/cryptoVault';
 import { testSupabaseProjectRoundTrip } from '@/services/supabase';
@@ -15,6 +20,25 @@ import { useAppStore } from '@/store/useAppStore';
 import type { DiagnosticExportResult } from '@/services/mp4Exporter';
 import type { EngineSelfTestReport } from '@/lib/engine/selfTest';
 import type { VisualMetricsReport } from '@/lib/engine/benchmark';
+import {
+  type ConnectionDiagnosticResult,
+  formatDiagnosticsCopyText,
+  getSelectedModelsForDiagnostics,
+  runConnectionCheck,
+  runSamplePlanDiagnostics,
+  runSelectedModelsDiagnostics,
+  type SamplePlanDiagnosticResult,
+  type SelectedModelDiagnosticEntry,
+  type SelectedModelsDiagnosticsResult,
+} from '@/lib/engine/aiDiagnostics';
+import {
+  clearGenerationHistory,
+  formatGenerationRecordReport,
+  loadGenerationHistory,
+  maskApiKey,
+  sanitizeGenerationReportForStorage,
+  type StoredGenerationRecord,
+} from '@/lib/engine/generationInspector';
 import {
   BENCHMARK_BASELINE_STORAGE_KEY,
   BENCHMARK_PAUSE_MS,
@@ -49,6 +73,8 @@ export function SettingsDeveloperSection({
 }) {
   const router = useRouter();
   const settings = useAppStore((s) => s.settings);
+  const models = useAppStore((s) => s.models);
+  const hasApiKey = useAppStore((s) => s.hasApiKey);
   const draft = useAppStore((s) => s.draft);
   const lastSaveError = useAppStore((s) => s.lastSaveError);
   const lastExportError = useAppStore((s) => s.lastExportError);
@@ -59,7 +85,25 @@ export function SettingsDeveloperSection({
   const addToast = useAppStore((s) => s.addToast);
 
   const diagAbortRef = useRef<AbortController | null>(null);
+  const aiDiagAbortRef = useRef<AbortController | null>(null);
   const benchmarkAbortRef = useRef<AbortController | null>(null);
+
+  const [storedMaskedKey, setStoredMaskedKey] = useState<string>('none');
+  const [runningConnCheck, setRunningConnCheck] = useState(false);
+  const [connResult, setConnResult] = useState<ConnectionDiagnosticResult | null>(null);
+  const [confirmModelsTestOpen, setConfirmModelsTestOpen] = useState(false);
+  const [runningModelsTest, setRunningModelsTest] = useState(false);
+  const [modelsTestProgress, setModelsTestProgress] = useState<{
+    done: number;
+    total: number;
+    entries: SelectedModelDiagnosticEntry[];
+  } | null>(null);
+  const [modelsTestResult, setModelsTestResult] = useState<SelectedModelsDiagnosticsResult | null>(null);
+  const [runningPlanCheck, setRunningPlanCheck] = useState(false);
+  const [planCheckResult, setPlanCheckResult] = useState<SamplePlanDiagnosticResult | null>(null);
+
+  const [historyRev, setHistoryRev] = useState(0);
+  const [selectedRecordId, setSelectedRecordId] = useState<string | null>(null);
 
   const [testingInsert, setTestingInsert] = useState(false);
   const [testInsertResult, setTestInsertResult] = useState<{
@@ -92,6 +136,199 @@ export function SettingsDeveloperSection({
       return null;
     }
   });
+
+  useEffect(() => {
+    let active = true;
+    void loadEncryptedApiKey()
+      .then((stored) => {
+        if (active) setStoredMaskedKey(maskApiKey(stored));
+      })
+      .catch(() => {
+        if (active) setStoredMaskedKey('none');
+      });
+    return () => {
+      active = false;
+    };
+  }, [hasApiKey]);
+
+  const maskedKeyPreview = apiKeyInput.trim()
+    ? maskApiKey(apiKeyInput)
+    : storedMaskedKey;
+
+  const primaryModelId = settings.selectedModel || models[0]?.id || 'gemini-2.5-flash';
+  const selectedModelsPlan = useMemo(
+    () =>
+      getSelectedModelsForDiagnostics({
+        primaryModel: primaryModelId,
+        fallbackOrder: settings.fallbackOrder,
+        backupEnabled: settings.backupEnabled,
+        availableModels: models,
+      }),
+    [primaryModelId, settings.fallbackOrder, settings.backupEnabled, models]
+  );
+
+  const inspectorRecords = useMemo<StoredGenerationRecord[]>(() => {
+    void historyRev;
+    const stored = loadGenerationHistory();
+    if (stored.length > 0) return stored;
+    if (lastGenerationReport) {
+      return [sanitizeGenerationReportForStorage(lastGenerationReport)];
+    }
+    return [];
+  }, [historyRev, lastGenerationReport]);
+
+  const selectedRecord = useMemo(
+    () =>
+      inspectorRecords.find((r) => r.id === selectedRecordId) ??
+      inspectorRecords[0] ??
+      null,
+    [inspectorRecords, selectedRecordId]
+  );
+
+  const resolveActiveApiKey = async (): Promise<string> => {
+    const typed = apiKeyInput.trim();
+    if (typed) return typed;
+    return ((await loadEncryptedApiKey()) || '').trim();
+  };
+
+  const handleCheckConnection = async () => {
+    aiDiagAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiDiagAbortRef.current = controller;
+    setRunningConnCheck(true);
+    try {
+      const key = await resolveActiveApiKey();
+      setStoredMaskedKey(maskApiKey(key));
+      const res = await runConnectionCheck({
+        apiKey: key,
+        model: primaryModelId,
+        availableModels: models,
+        signal: controller.signal,
+      });
+      if (!controller.signal.aborted) {
+        setConnResult(res);
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      addToast({
+        type: 'error',
+        title: 'Connection check failed',
+        message: err instanceof Error ? err.message : 'Unexpected failure',
+      });
+    } finally {
+      setRunningConnCheck(false);
+    }
+  };
+
+  const handleConfirmTestSelectedModels = async () => {
+    setConfirmModelsTestOpen(false);
+    aiDiagAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiDiagAbortRef.current = controller;
+    setRunningModelsTest(true);
+    setModelsTestResult(null);
+    setModelsTestProgress({
+      done: 0,
+      total: selectedModelsPlan.count,
+      entries: [],
+    });
+
+    try {
+      const key = await resolveActiveApiKey();
+      setStoredMaskedKey(maskApiKey(key));
+      const res = await runSelectedModelsDiagnostics({
+        apiKey: key,
+        models: selectedModelsPlan.models,
+        availableModels: models,
+        signal: controller.signal,
+        onModelDone: (entry, idx, total) => {
+          if (!controller.signal.aborted) {
+            setModelsTestProgress((prev) => ({
+              done: idx + 1,
+              total,
+              entries: [...(prev?.entries ?? []), entry],
+            }));
+          }
+        },
+      });
+      if (!controller.signal.aborted) {
+        setModelsTestResult(res);
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        addToast({ type: 'info', title: 'Model test cancelled' });
+        return;
+      }
+      addToast({
+        type: 'error',
+        title: 'Model test failed',
+        message: err instanceof Error ? err.message : 'Unexpected failure',
+      });
+    } finally {
+      setRunningModelsTest(false);
+      setModelsTestProgress(null);
+    }
+  };
+
+  const handleTestPlanCall = async () => {
+    aiDiagAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiDiagAbortRef.current = controller;
+    setRunningPlanCheck(true);
+    try {
+      const key = await resolveActiveApiKey();
+      setStoredMaskedKey(maskApiKey(key));
+      const res = await runSamplePlanDiagnostics({
+        apiKey: key,
+        model: primaryModelId,
+        availableModels: models,
+        signal: controller.signal,
+      });
+      if (!controller.signal.aborted) {
+        setPlanCheckResult(res);
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      addToast({
+        type: 'error',
+        title: 'Plan check failed',
+        message: err instanceof Error ? err.message : 'Unexpected failure',
+      });
+    } finally {
+      setRunningPlanCheck(false);
+    }
+  };
+
+  const handleCopyDiagnostics = async () => {
+    try {
+      const text = formatDiagnosticsCopyText({
+        connection: connResult,
+        selectedModels: modelsTestResult,
+        planCall: planCheckResult,
+      });
+      await navigator.clipboard.writeText(text);
+      addToast({ type: 'success', title: 'AI diagnostics copied' });
+    } catch {
+      addToast({ type: 'error', title: 'Clipboard unavailable' });
+    }
+  };
+
+  const handleCopyInspectorReport = async (record: StoredGenerationRecord) => {
+    try {
+      await navigator.clipboard.writeText(formatGenerationRecordReport(record));
+      addToast({ type: 'success', title: 'Generation report copied (redacted)' });
+    } catch {
+      addToast({ type: 'error', title: 'Clipboard unavailable' });
+    }
+  };
+
+  const handleClearInspectorHistory = () => {
+    clearGenerationHistory();
+    setSelectedRecordId(null);
+    setLastGenerationReport(null);
+    setHistoryRev((r) => r + 1);
+    addToast({ type: 'info', title: 'Generation inspector cleared' });
+  };
 
   const handleTestSupabaseInsert = async () => {
     setTestingInsert(true);
@@ -449,7 +686,213 @@ export function SettingsDeveloperSection({
         </div>
       )}
 
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {/* AI Diagnostics */}
+      <div className="pt-3 border-t border-[var(--jx-border)] space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="text-xs font-semibold text-[var(--jx-text)]">AI diagnostics</p>
+            <p className="text-[11px] font-mono text-[var(--jx-text-3)]">
+              Key: {maskedKeyPreview !== 'none' ? `Present (${maskedKeyPreview})` : 'None saved'} · Primary: {primaryModelId}
+            </p>
+          </div>
+          {(connResult || modelsTestResult || planCheckResult) && (
+            <button
+              type="button"
+              onClick={() => void handleCopyDiagnostics()}
+              className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text)] text-xs font-medium inline-flex items-center gap-1.5 hover:opacity-90"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              <span>Copy diagnostics</span>
+            </button>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleCheckConnection()}
+            disabled={runningConnCheck || runningModelsTest || runningPlanCheck}
+            className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text)] text-xs font-semibold inline-flex items-center gap-2 hover:opacity-90 disabled:opacity-60"
+          >
+            {runningConnCheck ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <Wifi className="w-4 h-4 text-[var(--jx-accent)]" />
+            )}
+            <span>{runningConnCheck ? 'Checking...' : 'Check connection'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setConfirmModelsTestOpen((v) => !v)}
+            disabled={runningConnCheck || runningModelsTest || runningPlanCheck || selectedModelsPlan.count === 0}
+            className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text)] text-xs font-semibold inline-flex items-center gap-2 hover:opacity-90 disabled:opacity-60"
+          >
+            {runningModelsTest ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <Cpu className="w-4 h-4 text-[var(--jx-accent)]" />
+            )}
+            <span>
+              {runningModelsTest && modelsTestProgress
+                ? `Testing (${modelsTestProgress.done}/${modelsTestProgress.total})...`
+                : 'Test selected models'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleTestPlanCall()}
+            disabled={runningConnCheck || runningModelsTest || runningPlanCheck}
+            className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text)] text-xs font-semibold inline-flex items-center gap-2 hover:opacity-90 disabled:opacity-60"
+          >
+            {runningPlanCheck ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <FileCode2 className="w-4 h-4 text-[var(--jx-accent)]" />
+            )}
+            <span>{runningPlanCheck ? 'Testing plan...' : 'Test plan call'}</span>
+          </button>
+        </div>
+
+        {confirmModelsTestOpen && !runningModelsTest && (
+          <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-accent)]/35 p-3.5 space-y-2.5 text-xs">
+            <p className="font-semibold text-[var(--jx-text)]">
+              Uses {selectedModelsPlan.count} request{selectedModelsPlan.count === 1 ? '' : 's'} (1 small ping per model)
+            </p>
+            <p className="font-mono text-[11px] text-[var(--jx-text-2)] break-all">
+              Models: {selectedModelsPlan.models.join(', ')}
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleConfirmTestSelectedModels()}
+                className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-xs font-semibold"
+              >
+                Send {selectedModelsPlan.count} request{selectedModelsPlan.count === 1 ? '' : 's'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmModelsTestOpen(false)}
+                className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[var(--jx-text-2)] text-xs font-medium"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {connResult && (
+          <div
+            role="status"
+            className={`rounded-xl border p-3.5 space-y-1.5 text-xs ${
+              connResult.ok
+                ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
+                : 'bg-rose-500/10 border-rose-500/25 text-rose-700 dark:text-rose-300'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                {connResult.ok ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                )}
+                <span>Connection: {connResult.resultLabel}</span>
+              </span>
+              <span className="font-mono text-[11px] tabular-nums">
+                HTTP {connResult.httpStatus ?? '—'}
+              </span>
+            </div>
+            <p className="font-mono text-[11px] tabular-nums opacity-90">
+              Key: {connResult.keyPresent ? `present (${connResult.keyMasked})` : 'none'} · Model: {connResult.model} · Headers: {connResult.headersMs !== undefined ? `${connResult.headersMs}ms` : '—'} · First data: {connResult.firstDataMs !== undefined ? `${connResult.firstDataMs}ms` : '—'} · Total: {connResult.totalMs}ms
+            </p>
+            <p className="text-[11px] opacity-90">{connResult.detail}</p>
+          </div>
+        )}
+
+        {(modelsTestProgress || modelsTestResult) && (
+          <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3.5 space-y-2 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-[var(--jx-text)]">
+                Selected models check
+              </span>
+              <span className="font-mono text-[11px] text-[var(--jx-text-3)] tabular-nums">
+                {modelsTestResult
+                  ? `${modelsTestResult.requestsUsed} request${modelsTestResult.requestsUsed === 1 ? '' : 's'} sent`
+                  : `${modelsTestProgress?.done ?? 0}/${modelsTestProgress?.total ?? 0}`}
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              {(modelsTestResult?.results ?? modelsTestProgress?.entries ?? []).map((item) => (
+                <div
+                  key={`${item.role}:${item.model}`}
+                  className="rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] p-2.5 flex flex-col gap-1"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] font-semibold text-[var(--jx-text)] truncate">
+                      [{item.role}] {item.model}
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold shrink-0 ${
+                        item.ok
+                          ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                          : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {item.ok ? (
+                        <CheckCircle2 className="w-3 h-3" />
+                      ) : (
+                        <AlertCircle className="w-3 h-3" />
+                      )}
+                      {item.badge}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[var(--jx-text-2)]">{item.reason}</p>
+                  <p className="font-mono text-[10px] text-[var(--jx-text-3)] tabular-nums">
+                    HTTP {item.httpStatus ?? '—'} · hdr {item.headersMs !== undefined ? `${item.headersMs}ms` : '—'} · first {item.firstDataMs !== undefined ? `${item.firstDataMs}ms` : '—'}
+                    {item.thinkingAdjusted ? ' · Thinking setting adjusted' : ''}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {planCheckResult && (
+          <div
+            role="status"
+            className={`rounded-xl border p-3.5 space-y-1.5 text-xs ${
+              planCheckResult.ok
+                ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
+                : 'bg-amber-500/10 border-amber-500/25 text-amber-700 dark:text-amber-300'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                {planCheckResult.ok ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                )}
+                <span>Plan check: {planCheckResult.verdict}</span>
+              </span>
+            </div>
+            <p className="font-mono text-[11px] tabular-nums opacity-95">
+              Time: {(planCheckResult.elapsedMs / 1000).toFixed(1)}s · Finish: {planCheckResult.finishReason} · Output: {planCheckResult.outputTokens} / cap {planCheckResult.maxOutputTokens} · JSON valid: {planCheckResult.jsonValid ? 'Yes' : 'No'}
+              {planCheckResult.jsonErrorPosition !== undefined
+                ? ` (pos ${planCheckResult.jsonErrorPosition})`
+                : ''}
+            </p>
+            <p className="font-mono text-[10px] tabular-nums opacity-80">
+              Model: {planCheckResult.model} · HTTP: {planCheckResult.httpStatus ?? '—'} · Headers: {planCheckResult.headersMs !== undefined ? `${planCheckResult.headersMs}ms` : '—'} · First data: {planCheckResult.firstDataMs !== undefined ? `${planCheckResult.firstDataMs}ms` : '—'}
+              {planCheckResult.thinkingAdjusted ? ' · Thinking setting adjusted' : ''}
+            </p>
+          </div>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--jx-border)]">
         <button
           type="button"
           onClick={handleTestSupabaseInsert}
@@ -580,322 +1023,209 @@ export function SettingsDeveloperSection({
         )}
       </div>
 
-      {/* Last generation report */}
-      <div className="pt-4 border-t border-[var(--jx-border)] space-y-2.5">
-        <p className="text-xs font-semibold text-[var(--jx-text-2)]">Last generation report</p>
-        {!lastGenerationReport ? (
+      {/* Generation Inspector (Last 10 Runs, Local Storage Only) */}
+      <div className="pt-4 border-t border-[var(--jx-border)] space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <Activity className="w-4 h-4 text-[var(--jx-accent)]" />
+            <p className="text-xs font-semibold text-[var(--jx-text)]">
+              Generation inspector ({inspectorRecords.length}/10 saved)
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {selectedRecord && (
+              <button
+                type="button"
+                onClick={() => void handleCopyInspectorReport(selectedRecord)}
+                className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text)] text-xs font-medium inline-flex items-center gap-1.5 hover:opacity-90"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copy report</span>
+              </button>
+            )}
+            {inspectorRecords.length > 0 && (
+              <button
+                type="button"
+                onClick={handleClearInspectorHistory}
+                className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text-2)] text-xs font-medium inline-flex items-center gap-1.5 hover:text-rose-500"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Clear</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {inspectorRecords.length === 0 ? (
           <p className="text-xs text-[var(--jx-text-3)]">
-            No generation recorded yet in this session.
+            No generations recorded yet on this device.
           </p>
         ) : (
-          <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3.5 text-xs font-mono text-[var(--jx-text-2)] space-y-1.5 break-all">
-            <p>
-              Model: {lastGenerationReport.modelUsed} · Quality:{' '}
-              {lastGenerationReport.qualityMode ?? 'fast'} · Look: {lastGenerationReport.look} ·
-              Finish: {lastGenerationReport.finishReason}
-              {(lastGenerationReport.lastOutputTokens !== undefined ||
-                lastGenerationReport.lastMaxOutputTokens !== undefined) &&
-                ` · out=${lastGenerationReport.lastOutputTokens ?? '?'}/cap=${lastGenerationReport.lastMaxOutputTokens ?? '?'}`}
-              {lastGenerationReport.jsonErrorPosition !== undefined
-                ? ` · jsonPos=${lastGenerationReport.jsonErrorPosition}`
-                : ''}
-            </p>
-            <p>
-              Calls: {lastGenerationReport.calls} · Attempts/call:{' '}
-              {lastGenerationReport.attemptsPerCall?.join(', ') || '1'} · Waited:{' '}
-              {((lastGenerationReport.waitedMs ?? 0) / 1000).toFixed(1)}s · usedFallback:{' '}
-              {lastGenerationReport.usedFallback ? 'yes' : 'no'} · Tokens: prompt=
-              {lastGenerationReport.promptTokens}, output=
-              {lastGenerationReport.outputTokens}, thoughts=
-              {lastGenerationReport.thoughtTokens}, total=
-              {lastGenerationReport.totalTokens}
-            </p>
-            {((lastGenerationReport.modelChain && lastGenerationReport.modelChain.length > 0) ||
-              lastGenerationReport.factsCoveredPct !== undefined) && (
-              <p>
-                Model chain:{' '}
-                {lastGenerationReport.modelChain?.join(' -> ') || lastGenerationReport.modelUsed}
-                {lastGenerationReport.factsCoveredPct !== undefined
-                  ? ` · Facts covered: ${lastGenerationReport.factsCoveredPct}%`
-                  : ''}
-              </p>
-            )}
-            {lastGenerationReport.beatCount !== undefined && (
-              <p>
-                Script beats: {lastGenerationReport.coveredBeatCount ?? 0}/
-                {lastGenerationReport.beatCount} covered (
-                {lastGenerationReport.beatCoveragePct ?? 100}%) · Segments:{' '}
-                {lastGenerationReport.segmentCount ?? 1} · Coverage repair:{' '}
-                {lastGenerationReport.coverageRepairUsed ? 'yes' : 'no'}
-                {lastGenerationReport.uncoveredBeatIds &&
-                lastGenerationReport.uncoveredBeatIds.length > 0
-                  ? ` · Uncovered: ${lastGenerationReport.uncoveredBeatIds.join(', ')}`
-                  : ''}
-              </p>
-            )}
-            {lastGenerationReport.visualNeedsSummary &&
-              Object.keys(lastGenerationReport.visualNeedsSummary).length > 0 && (
-                <p>
-                  Visual needs:{' '}
-                  {Object.entries(lastGenerationReport.visualNeedsSummary)
-                    .map(([k, v]) => `${k}=${v}`)
-                    .join(', ')}
+          <div className="space-y-3">
+            {/* Run picker (up to last 10 runs) */}
+            <div className="space-y-1.5 max-h-[220px] overflow-y-auto pr-0.5">
+              {inspectorRecords.map((rec) => {
+                const isSelected = rec.id === selectedRecord?.id;
+                const isOk = rec.verdictCategory === 'ok';
+                const timeStr = new Date(rec.createdAt).toLocaleTimeString([], {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  second: '2-digit',
+                });
+                return (
+                  <button
+                    key={rec.id}
+                    type="button"
+                    onClick={() => setSelectedRecordId(rec.id)}
+                    className={`w-full min-h-[44px] px-3 py-2 rounded-xl border text-left flex items-center justify-between gap-2 transition-colors ${
+                      isSelected
+                        ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]/10'
+                        : 'border-[var(--jx-border)] bg-[var(--jx-surface-2)] hover:opacity-90'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      {isOk ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-medium text-[var(--jx-text)] truncate">
+                          {rec.verdict}
+                        </p>
+                        <p className="text-[10px] font-mono text-[var(--jx-text-3)] truncate tabular-nums">
+                          {timeStr} · {rec.modelUsed} · {rec.calls} call{rec.calls === 1 ? '' : 's'}
+                        </p>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {selectedRecord && (
+              <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3.5 text-xs font-mono text-[var(--jx-text-2)] space-y-2 break-all">
+                {/* Plain-words Verdict */}
+                <div
+                  className={`rounded-lg border px-3 py-2 font-sans text-xs font-semibold flex items-center gap-2 ${
+                    selectedRecord.verdictCategory === 'ok'
+                      ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-rose-500/10 border-rose-500/25 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  {selectedRecord.verdictCategory === 'ok' ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>Verdict: {selectedRecord.verdict}</span>
+                </div>
+
+                <p className="tabular-nums">
+                  Model: {selectedRecord.modelUsed} · Quality: {selectedRecord.qualityMode ?? 'fast'} · Finish: {selectedRecord.finishReason} · Fallback used: {selectedRecord.usedFallback ? 'yes' : 'no'}
+                  {(selectedRecord.lastOutputTokens !== undefined ||
+                    selectedRecord.lastMaxOutputTokens !== undefined) &&
+                    ` · out=${selectedRecord.lastOutputTokens ?? '?'}/cap=${selectedRecord.lastMaxOutputTokens ?? '?'}`}
+                  {selectedRecord.jsonErrorPosition !== undefined
+                    ? ` · jsonPos=${selectedRecord.jsonErrorPosition}`
+                    : ''}
                 </p>
-              )}
-            {(lastGenerationReport.contentKind ||
-              lastGenerationReport.directionSummary ||
-              lastGenerationReport.skillUsed !== undefined) && (
-              <p>
-                Direction: {lastGenerationReport.contentKind ?? 'n/a'} ·{' '}
-                {lastGenerationReport.directionSummary || 'auto'} · Skill used:{' '}
-                {lastGenerationReport.skillUsed ? 'yes' : 'no'}
-              </p>
-            )}
-            {lastGenerationReport.skillConflicts &&
-              lastGenerationReport.skillConflicts.length > 0 && (
-                <p className="text-amber-600 dark:text-amber-400">
-                  Skill conflicts ignored ({lastGenerationReport.skillConflicts.length}):{' '}
-                  {lastGenerationReport.skillConflicts.join(' | ')}
+
+                <p className="tabular-nums">
+                  Calls: {selectedRecord.calls} · Tokens: in={selectedRecord.promptTokens}, out={selectedRecord.outputTokens}, thoughts={selectedRecord.thoughtTokens}, total={selectedRecord.totalTokens}
+                  {selectedRecord.totalDurationMs !== undefined
+                    ? ` · Time: ${(selectedRecord.totalDurationMs / 1000).toFixed(1)}s`
+                    : ''}
                 </p>
-              )}
-            {lastGenerationReport.diversityScore !== undefined && (
-              <p>
-                Diversity score:{' '}
-                {lastGenerationReport.diversityScoreBefore !== undefined
-                  ? `${lastGenerationReport.diversityScoreBefore} -> ${lastGenerationReport.diversityScore}/100`
-                  : `${lastGenerationReport.diversityScore}/100`}
-                {lastGenerationReport.diversityDetail
-                  ? ` (motifs=${lastGenerationReport.diversityDetail.distinctMotifs}, mediums=${lastGenerationReport.diversityDetail.distinctMediums}, layouts=${lastGenerationReport.diversityDetail.distinctLayouts}, maxRepeat=${lastGenerationReport.diversityDetail.maxConsecutiveRepeat})`
-                  : ''}
-              </p>
-            )}
-            {(lastGenerationReport.validatorFindings?.length ||
-              lastGenerationReport.localFixesApplied?.length ||
-              lastGenerationReport.targetedCorrectionUsed !== undefined) && (
-              <p>
-                Validator findings: {lastGenerationReport.validatorFindings?.length ?? 0} · Local
-                fixes: {lastGenerationReport.localFixesApplied?.length ?? 0} · Targeted
-                correction: {lastGenerationReport.targetedCorrectionUsed ? 'yes' : 'no'}
-                {lastGenerationReport.localFixesApplied &&
-                lastGenerationReport.localFixesApplied.length > 0
-                  ? ` (${lastGenerationReport.localFixesApplied.slice(0, 4).join('; ')})`
-                  : ''}
-              </p>
-            )}
-            {(lastGenerationReport.planPromptTokens !== undefined ||
-              lastGenerationReport.planTimeMs !== undefined) && (
-              <p>
-                Plan cost: in={lastGenerationReport.planPromptTokens ?? 0}, out=
-                {lastGenerationReport.planOutputTokens ?? 0}
-                {lastGenerationReport.planMaxOutputTokens !== undefined
-                  ? `/cap ${lastGenerationReport.planMaxOutputTokens}`
-                  : ''}{' '}
-                · time={lastGenerationReport.planTimeMs ?? 0}ms
-              </p>
-            )}
-            {lastGenerationReport.switchReasons && lastGenerationReport.switchReasons.length > 0 && (
-              <p className="text-amber-600 dark:text-amber-400">
-                Model switches: {lastGenerationReport.switchReasons.join(' · ')}
-              </p>
-            )}
-            {(lastGenerationReport.totalDurationMs !== undefined ||
-              lastGenerationReport.textOnlyBeforePercent !== undefined) && (
-              <p>
-                Duration:{' '}
-                {lastGenerationReport.totalDurationMs !== undefined
-                  ? `${(lastGenerationReport.totalDurationMs / 1000).toFixed(1)}s`
-                  : 'n/a'}
-                {lastGenerationReport.deadlineMs !== undefined
-                  ? ` / ${(lastGenerationReport.deadlineMs / 1000).toFixed(0)}s budget`
-                  : ''}
-                {lastGenerationReport.retryWaitExtensionMs !== undefined &&
-                lastGenerationReport.retryWaitExtensionMs > 0
-                  ? ` (+${(lastGenerationReport.retryWaitExtensionMs / 1000).toFixed(1)}s retry ext)`
-                  : ''}
-                {lastGenerationReport.textOnlyBeforePercent !== undefined
-                  ? ` · Text-only shots: ${lastGenerationReport.textOnlyBeforePercent}% -> ${lastGenerationReport.textOnlyAfterPercent ?? lastGenerationReport.textOnlyBeforePercent}%`
-                  : ''}
-              </p>
-            )}
-            {(lastGenerationReport.requestedDurationSec !== undefined ||
-              lastGenerationReport.shotsPlannedCount !== undefined) && (
-              <p>
-                Video length: requested=
-                {lastGenerationReport.requestedDurationSec ?? 'n/a'}s -&gt; actual=
-                {lastGenerationReport.actualDurationSec ?? 'n/a'}s · Shots: planned=
-                {lastGenerationReport.shotsPlannedCount ?? 'n/a'} -&gt; kept=
-                {lastGenerationReport.shotsKeptCount ?? 'n/a'} · Word trims:{' '}
-                {lastGenerationReport.wordBudgetTrims ?? 0} · Length drops:{' '}
-                {lastGenerationReport.lengthDropsCount ?? 0}
-              </p>
-            )}
-            <p>
-              Stage times (ms):{' '}
-              {Object.entries(lastGenerationReport.stageTimesMs)
-                .map(([k, v]) => `${k}=${v}`)
-                .join(', ') || 'n/a'}
-            </p>
-            <p>
-              Shots per kind:{' '}
-              {Object.entries(lastGenerationReport.shotsPerKind)
-                .map(([k, v]) => `${k}=${v}`)
-                .join(', ') || 'none'}{' '}
-              · Free shots: {lastGenerationReport.freeShotsCount ?? 0} · Quality fixes:{' '}
-              {lastGenerationReport.qualityFixes} · Static fixes:{' '}
-              {lastGenerationReport.staticFixes ?? 0}
-            </p>
-            {lastGenerationReport.contentGuardCounts && (
-              <p>
-                Content guard: empty={lastGenerationReport.contentGuardCounts.emptyFixed},
-                placeholder={lastGenerationReport.contentGuardCounts.placeholderFixed}, lang=
-                {lastGenerationReport.contentGuardCounts.languageFixed}, rewritten=
-                {lastGenerationReport.contentGuardCounts.rewrittenShots}, dropped=
-                {lastGenerationReport.contentGuardCounts.dropped}
-              </p>
-            )}
-            {(lastGenerationReport.reviewTokens !== undefined ||
-              lastGenerationReport.reviewSkippedReason) && (
-              <p>
-                Best review: tokens={lastGenerationReport.reviewTokens ?? 0}, time=
-                {lastGenerationReport.reviewDurationMs ?? 0}ms
-                {lastGenerationReport.reviewSkippedReason
-                  ? ` (${lastGenerationReport.reviewSkippedReason})`
-                  : ''}
-              </p>
-            )}
-            <p>
-              Components:{' '}
-              {Object.entries(lastGenerationReport.componentsUsed)
-                .map(([k, v]) => `${k}=${v}`)
-                .join(', ') || 'none'}
-            </p>
-            {(lastGenerationReport.artCatalogHits !== undefined ||
-              lastGenerationReport.artCustomSpecsCount !== undefined ||
-              lastGenerationReport.artFallbacksCount !== undefined ||
-              lastGenerationReport.writerCodeChars !== undefined ||
-              lastGenerationReport.codeTruncationCount !== undefined) && (
-              <div className="space-y-0.5">
-                {(lastGenerationReport.artCatalogHits !== undefined ||
-                  lastGenerationReport.artCustomSpecsCount !== undefined ||
-                  lastGenerationReport.artFallbacksCount !== undefined) && (
-                  <p>
-                    Art library: catalogHits={lastGenerationReport.artCatalogHits ?? 0} ·
-                    customSpecs={lastGenerationReport.artCustomSpecsCount ?? 0} · fallbacks=
-                    {lastGenerationReport.artFallbacksCount ?? 0}
-                    {lastGenerationReport.artCallTokens !== undefined ||
-                    lastGenerationReport.artCallTimeMs !== undefined
-                      ? ` · customCall=${lastGenerationReport.artCallTokens ?? 0}tok/${lastGenerationReport.artCallTimeMs ?? 0}ms`
-                      : ''}
+
+                {selectedRecord.modelChain.length > 0 && (
+                  <p>Model chain: {selectedRecord.modelChain.join(' -> ')}</p>
+                )}
+
+                {selectedRecord.switchReasons.length > 0 && (
+                  <p className="text-amber-600 dark:text-amber-400">
+                    Switches: {selectedRecord.switchReasons.join(' · ')}
                   </p>
                 )}
-                {lastGenerationReport.artIdsByScene &&
-                  Object.keys(lastGenerationReport.artIdsByScene).length > 0 && (
-                    <p>
-                      Scene art:{' '}
-                      {Object.entries(lastGenerationReport.artIdsByScene)
-                        .map(([scId, ids]) => `${scId}:[${ids.join(',')}]`)
-                        .join(' · ')}
-                    </p>
-                  )}
-                {lastGenerationReport.artSpecValidationNotes &&
-                  lastGenerationReport.artSpecValidationNotes.length > 0 && (
-                    <p className="text-[11px] text-[var(--jx-text-3)]">
-                      Art notes: {lastGenerationReport.artSpecValidationNotes.slice(0, 4).join(' | ')}
-                    </p>
-                  )}
-                {(lastGenerationReport.writerCodeChars !== undefined ||
-                  lastGenerationReport.codeTruncationCount !== undefined) && (
-                  <p>
-                    Writer code: {lastGenerationReport.writerCodeChars ?? 0} chars · truncations=
-                    {lastGenerationReport.codeTruncationCount ?? 0}
+
+                {selectedRecord.lastError && (
+                  <p className="text-rose-500 dark:text-rose-400">
+                    Error{selectedRecord.errorClass ? ` (${selectedRecord.errorClass})` : ''}: {selectedRecord.lastError}
                   </p>
                 )}
-              </div>
-            )}
-            {lastGenerationReport.warnings && lastGenerationReport.warnings.length > 0 && (
-              <div className="pt-1 text-amber-600 dark:text-amber-400 space-y-0.5">
-                <p className="font-semibold">Warnings ({lastGenerationReport.warnings.length}):</p>
-                {lastGenerationReport.warnings.map((w, idx) => (
-                  <p key={idx} className="text-[11px]">
-                    • {w}
-                  </p>
-                ))}
-              </div>
-            )}
-            {lastGenerationReport.callTimeline && lastGenerationReport.callTimeline.length > 0 && (
-              <div className="pt-2 mt-1 border-t border-[var(--jx-border)] space-y-1">
-                <p className="text-[11px] font-semibold text-[var(--jx-text-3)]">
-                  Call Timeline ({lastGenerationReport.callTimeline.length})
-                </p>
-                {lastGenerationReport.callTimeline.map((c) => (
-                  <div key={c.id} className="text-[11px] leading-snug space-y-0.5">
-                    <p>
-                      +{Math.round(c.startMs)}ms [{c.stage ? `${c.stage}:` : ''}
-                      {c.label}] {c.status.toUpperCase()} in {c.durationMs}ms · {c.model} ·
-                      fb={c.usedFallback ? 'yes' : 'no'} · in={c.promptTokens}/out=
-                      {c.outputTokens}
-                      {c.maxOutputTokens !== undefined ? `/cap=${c.maxOutputTokens}` : ''}/th=
-                      {c.thoughtTokens} · {c.finishReason}
-                      {c.jsonErrorPosition !== undefined ? ` · jsonPos=${c.jsonErrorPosition}` : ''}
-                      {c.timeoutPhase ? ` · phase=${c.timeoutPhase}` : ''}
-                      {c.sawOverload ? ' · 503-overload' : ''}
-                      {c.thinkingAdjusted ? ' · thinking-adjusted' : ''}
-                      {c.error ? ` · err=${c.error}` : ''}
+
+                {/* Per-call timeline */}
+                {selectedRecord.callTimeline.length > 0 && (
+                  <div className="pt-2 border-t border-[var(--jx-border)] space-y-2">
+                    <p className="text-[11px] font-semibold text-[var(--jx-text-3)]">
+                      Per-call timeline ({selectedRecord.callTimeline.length})
                     </p>
-                    {c.modelTimings && c.modelTimings.length > 0 ? (
-                      <p className="pl-3 text-[var(--jx-text-3)]">
-                        chain:{' '}
-                        {c.modelTimings
-                          .map((t) => {
-                            const actualSec = ((t.actualWindowMs ?? t.elapsedMs) / 1000).toFixed(1);
-                            const cfgSec = t.configuredWindowMs
-                              ? `/${Math.round(t.configuredWindowMs / 1000)}s`
-                              : '';
-                            const reason = t.endReason || t.switchReason || t.status;
-                            const think = t.thinkingAdjusted ? ', thinking-adjusted' : '';
-                            return `${t.model} (${actualSec}s${cfgSec}, ${reason}${think})`;
-                          })
-                          .join(' -> ')}
-                      </p>
-                    ) : c.modelChain && c.modelChain.length > 1 ? (
-                      <p className="pl-3 text-[var(--jx-text-3)]">
-                        chain: {c.modelChain.join(' -> ')}
-                        {c.switchReasons && c.switchReasons.length > 0
-                          ? ` (${c.switchReasons.join('; ')})`
-                          : ''}
-                      </p>
-                    ) : null}
+                    {selectedRecord.callTimeline.map((c) => (
+                      <div
+                        key={c.id}
+                        className="rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] p-2.5 text-[11px] leading-relaxed space-y-1"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="font-semibold text-[var(--jx-text)]">
+                            [{c.stage || c.label}] {c.model}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                              c.status === 'ok' || c.status === 'salvaged'
+                                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                            }`}
+                          >
+                            {c.status.toUpperCase()}
+                          </span>
+                        </div>
+                        <p className="tabular-nums text-[var(--jx-text-2)]">
+                          request sent: {c.requestSent ? 'yes' : 'no'} · HTTP: {c.httpStatus ?? '—'} · headers: {c.headersMs !== undefined ? `${c.headersMs}ms` : '—'} · first data: {c.firstDataMs !== undefined ? `${c.firstDataMs}ms` : '—'} · total: {c.durationMs}ms
+                        </p>
+                        <p className="tabular-nums text-[var(--jx-text-2)]">
+                          finish: {c.finishReason} · tokens: {c.promptTokens} -&gt; {c.outputTokens}
+                          {c.maxOutputTokens !== undefined ? `/${c.maxOutputTokens}` : ''}
+                          {c.thoughtTokens > 0 ? ` (th ${c.thoughtTokens})` : ''} · parse: {c.parseStatus}
+                          {c.jsonErrorPosition !== undefined ? ` (pos ${c.jsonErrorPosition})` : ''}
+                        </p>
+                        <p className="tabular-nums text-[var(--jx-text-3)]">
+                          retries: {c.retries} · switches: {c.switches} · fallback used: {c.usedFallback ? 'yes' : 'no'}
+                          {c.thinkingAdjusted ? ' · thinking setting adjusted' : ''}
+                          {c.timeoutPhase ? ` · timeoutPhase=${c.timeoutPhase}` : ''}
+                          {c.sawOverload ? ' · 503 overload' : ''}
+                        </p>
+                        {c.error && (
+                          <p className="text-rose-500 dark:text-rose-400">err: {c.error}</p>
+                        )}
+                      </div>
+                    ))}
                   </div>
-                ))}
+                )}
+
+                {/* Extended engine telemetry when viewing active session report */}
+                {lastGenerationReport &&
+                  (selectedRecord.id === inspectorRecords[0]?.id ||
+                    lastGenerationReport.createdAt === selectedRecord.createdAt) && (
+                    <div className="pt-2 border-t border-[var(--jx-border)] space-y-1 text-[11px] text-[var(--jx-text-3)]">
+                      {lastGenerationReport.beatCount !== undefined && (
+                        <p>
+                          Script beats: {lastGenerationReport.coveredBeatCount ?? 0}/
+                          {lastGenerationReport.beatCount} ({lastGenerationReport.beatCoveragePct ?? 100}%) · Segments:{' '}
+                          {lastGenerationReport.segmentCount ?? 1}
+                        </p>
+                      )}
+                      {(lastGenerationReport.artCatalogHits !== undefined ||
+                        lastGenerationReport.writerCodeChars !== undefined) && (
+                        <p>
+                          Art hits: {lastGenerationReport.artCatalogHits ?? 0} · Custom specs:{' '}
+                          {lastGenerationReport.artCustomSpecsCount ?? 0} · Writer chars:{' '}
+                          {lastGenerationReport.writerCodeChars ?? 0} · Truncations:{' '}
+                          {lastGenerationReport.codeTruncationCount ?? 0}
+                        </p>
+                      )}
+                    </div>
+                  )}
               </div>
-            )}
-            {lastGenerationReport.fallbackUsed && lastGenerationReport.fallbackReason && (
-              <p className="text-amber-500 dark:text-amber-400">
-                Partial/Fallback: {lastGenerationReport.fallbackReason}
-              </p>
-            )}
-            {(lastGenerationReport.timeoutStage ||
-              lastGenerationReport.timeoutPhase ||
-              lastGenerationReport.sawOverload) && (
-              <p className="text-amber-600 dark:text-amber-400">
-                Failure diagnostics:
-                {lastGenerationReport.timeoutStage
-                  ? ` stage=${lastGenerationReport.timeoutStage}`
-                  : ''}
-                {lastGenerationReport.timeoutCallLabel
-                  ? ` (${lastGenerationReport.timeoutCallLabel})`
-                  : ''}
-                {lastGenerationReport.timeoutPhase
-                  ? ` · phase=${lastGenerationReport.timeoutPhase}`
-                  : ''}
-                {lastGenerationReport.sawOverload ? ' · sawOverload=yes' : ''}
-              </p>
-            )}
-            {lastGenerationReport.lastError && (
-              <p className="text-rose-500 dark:text-rose-400">
-                Last error{lastGenerationReport.errorClass ? ` (${lastGenerationReport.errorClass})` : ''}:{' '}
-                {lastGenerationReport.lastError}
-              </p>
             )}
           </div>
         )}

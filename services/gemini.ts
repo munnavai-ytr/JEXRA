@@ -112,6 +112,9 @@ export interface GeminiCallStatusEvent {
   waitSec?: number;
   configuredWindowMs?: number;
   nextModel?: string;
+  httpStatus?: number;
+  headersMs?: number;
+  firstDataMs?: number;
   message: string;
 }
 
@@ -156,6 +159,10 @@ export interface CallGeminiResult {
   thinkingAdjusted?: boolean;
   finishReason: string;
   usage: GeminiUsageStats;
+  requestSent?: boolean;
+  httpStatus?: number;
+  headersMs?: number;
+  firstDataMs?: number;
   raw: unknown;
 }
 
@@ -939,6 +946,14 @@ export async function callGemini(
   if (!apiKey) {
     throw new GeminiApiError('No Gemini API key configured. Add your key in Settings.', {
       isTransient: false,
+      requestSent: false,
+    });
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new GeminiApiError('No internet connection (device is offline).', {
+      isTransient: false,
+      isNetworkError: true,
+      requestSent: false,
     });
   }
 
@@ -980,7 +995,7 @@ export async function callGemini(
   if (!primaryCandidate) {
     throw new GeminiApiError(
       'No compatible Gemini model available. Refresh your model list in Settings.',
-      { isTransient: false }
+      { isTransient: false, requestSent: false }
     );
   }
 
@@ -1011,9 +1026,14 @@ export async function callGemini(
   const modelTimings: ModelChainAttemptInfo[] = [];
   const switchReasons: string[] = [];
   let pendingSwitchReason = '';
+  let anyRequestSent = false;
+  let lastHttpStatus: number | undefined;
+  let lastHeadersMs: number | undefined;
+  let lastFirstDataMs: number | undefined;
   let lastError: GeminiApiError = new GeminiApiError('Gemini request failed.', {
     isTransient: false,
     model: primaryModel,
+    requestSent: false,
   });
 
   for (let modelIdx = 0; modelIdx < candidateQueue.length; modelIdx++) {
@@ -1121,6 +1141,11 @@ export async function callGemini(
       modelAttemptsCount += 1;
       let timedOut = false;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      const attemptStartedAt = nowFn();
+      let attemptRequestSent = false;
+      let attemptHttpStatus: number | undefined;
+      let attemptHeadersMs: number | undefined;
+      let attemptFirstDataMs: number | undefined;
       try {
         const endpoint = `${GEMINI_API_BASE}/models/${encodeURIComponent(currentModel)}:generateContent`;
         let thinkingCfg = allowThinkingConfig
@@ -1170,6 +1195,8 @@ export async function callGemini(
           [timeoutController.signal, options.signal].filter((s): s is AbortSignal => Boolean(s))
         );
 
+        attemptRequestSent = true;
+        anyRequestSent = true;
         const res = await fetchImpl(endpoint, {
           method: 'POST',
           headers: {
@@ -1178,6 +1205,19 @@ export async function callGemini(
           },
           body: JSON.stringify(body),
           signal: combinedSignal,
+        });
+        attemptHttpStatus = res.status;
+        lastHttpStatus = res.status;
+        attemptHeadersMs = Math.max(0, nowFn() - attemptStartedAt);
+        lastHeadersMs = attemptHeadersMs;
+        options.onStatus?.({
+          phase: 'headers_received',
+          model: currentModel,
+          attempt: modelAttemptsCount,
+          maxAttempts: maxOverloadAttempts,
+          httpStatus: res.status,
+          headersMs: attemptHeadersMs,
+          message: `Connected to ${currentModel} (HTTP ${res.status})...`,
         });
 
         if (!res.ok) {
@@ -1233,6 +1273,10 @@ export async function callGemini(
 
           lastError = new GeminiApiError(parsedErr.message, {
             status: res.status,
+            httpStatus: res.status,
+            requestSent: attemptRequestSent,
+            headersMs: attemptHeadersMs,
+            firstDataMs: attemptFirstDataMs,
             isTransient: isSwitchable,
             isOverloaded: parsedErr.isOverloaded,
             isRateLimit: parsedErr.isRateLimit,
@@ -1306,6 +1350,7 @@ export async function callGemini(
           if (parsedErr.isRateLimit) {
             const waitSec = parsedErr.retryAfterSec ?? 20;
             if (
+              options.maxAttempts !== 1 &&
               !parsedErr.isDailyQuota &&
               !retried429Once &&
               parsedErr.retryAfterSec !== undefined &&
@@ -1362,6 +1407,8 @@ export async function callGemini(
         };
         clearTimeout(timeoutId);
         timeoutId = undefined;
+        attemptFirstDataMs = Math.max(attemptHeadersMs ?? 0, nowFn() - attemptStartedAt);
+        lastFirstDataMs = attemptFirstDataMs;
 
         const firstCandidate = json.candidates?.[0];
         const finishReason = firstCandidate?.finishReason || 'UNKNOWN';
@@ -1401,6 +1448,10 @@ export async function callGemini(
               modelChain: [...triedModels],
               modelTimings: [...modelTimings],
               switchReasons: [...switchReasons],
+              requestSent: attemptRequestSent,
+              httpStatus: attemptHttpStatus,
+              headersMs: attemptHeadersMs,
+              firstDataMs: attemptFirstDataMs,
             }
           );
           if (!hasNextCandidate && genericAttempts + 1 < maxGenericAttempts && !isSafetyBlocked) {
@@ -1437,6 +1488,10 @@ export async function callGemini(
           ...(anyThinkingAdjusted ? { thinkingAdjusted: true } : {}),
           finishReason,
           usage,
+          requestSent: anyRequestSent,
+          httpStatus: attemptHttpStatus,
+          headersMs: attemptHeadersMs,
+          firstDataMs: attemptFirstDataMs,
           raw: json,
         };
       } catch (err) {
@@ -1468,6 +1523,10 @@ export async function callGemini(
               modelChain: [...triedModels],
               modelTimings: [...modelTimings],
               switchReasons: [...switchReasons],
+              requestSent: attemptRequestSent,
+              httpStatus: attemptHttpStatus,
+              headersMs: attemptHeadersMs,
+              firstDataMs: attemptFirstDataMs,
             }
           );
           recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
@@ -1502,6 +1561,10 @@ export async function callGemini(
                   modelChain: [...triedModels],
                   modelTimings: [...modelTimings],
                   switchReasons: [...switchReasons],
+                  requestSent: attemptRequestSent,
+                  httpStatus: attemptHttpStatus,
+                  headersMs: attemptHeadersMs,
+                  firstDataMs: attemptFirstDataMs,
                 }
               );
 
@@ -1538,6 +1601,10 @@ export async function callGemini(
   lastError.modelChain = [...triedModels];
   lastError.modelTimings = [...modelTimings];
   lastError.switchReasons = [...switchReasons];
+  if (lastError.requestSent === undefined) lastError.requestSent = anyRequestSent;
+  if (lastError.httpStatus === undefined && lastHttpStatus !== undefined) lastError.httpStatus = lastHttpStatus;
+  if (lastError.headersMs === undefined && lastHeadersMs !== undefined) lastError.headersMs = lastHeadersMs;
+  if (lastError.firstDataMs === undefined && lastFirstDataMs !== undefined) lastError.firstDataMs = lastFirstDataMs;
   lastError.message = formatModelFailureSummary(modelTimings, lastError.message);
   if (backupEnabled && selectedBackupsCount === 0) {
     lastError.noBackupModelsSelected = true;
@@ -1584,6 +1651,10 @@ export class GeminiApiError extends Error {
   finishReason?: string;
   maxOutputTokens?: number;
   responseFailureKind?: 'truncated' | 'invalid_json' | 'safety_blocked' | 'empty';
+  requestSent?: boolean;
+  httpStatus?: number;
+  headersMs?: number;
+  firstDataMs?: number;
 
   constructor(
     message: string,
@@ -1613,6 +1684,10 @@ export class GeminiApiError extends Error {
       finishReason?: string;
       maxOutputTokens?: number;
       responseFailureKind?: 'truncated' | 'invalid_json' | 'safety_blocked' | 'empty';
+      requestSent?: boolean;
+      httpStatus?: number;
+      headersMs?: number;
+      firstDataMs?: number;
     }
   ) {
     super(message);
@@ -1642,6 +1717,10 @@ export class GeminiApiError extends Error {
     this.finishReason = opts?.finishReason;
     this.maxOutputTokens = opts?.maxOutputTokens;
     this.responseFailureKind = opts?.responseFailureKind;
+    this.requestSent = opts?.requestSent;
+    this.httpStatus = opts?.httpStatus ?? opts?.status;
+    this.headersMs = opts?.headersMs;
+    this.firstDataMs = opts?.firstDataMs;
   }
 }
 
@@ -1673,6 +1752,14 @@ export async function callGeminiStream(
   if (!apiKey) {
     throw new GeminiApiError('No Gemini API key configured. Add your key in Settings.', {
       isTransient: false,
+      requestSent: false,
+    });
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new GeminiApiError('No internet connection (device is offline).', {
+      isTransient: false,
+      isNetworkError: true,
+      requestSent: false,
     });
   }
 
@@ -1714,7 +1801,7 @@ export async function callGeminiStream(
   if (!primaryCandidate) {
     throw new GeminiApiError(
       'No compatible Gemini model available. Refresh your model list in Settings.',
-      { isTransient: false }
+      { isTransient: false, requestSent: false }
     );
   }
 
@@ -1760,9 +1847,14 @@ export async function callGeminiStream(
   const modelTimings: ModelChainAttemptInfo[] = [];
   const switchReasons: string[] = [];
   let pendingSwitchReason = '';
+  let anyRequestSent = false;
+  let lastHttpStatus: number | undefined;
+  let lastHeadersMs: number | undefined;
+  let lastFirstDataMs: number | undefined;
   let lastError: GeminiApiError = new GeminiApiError('Gemini stream failed.', {
     isTransient: false,
     model: primaryModel,
+    requestSent: false,
   });
 
   for (let modelIdx = 0; modelIdx < candidateQueue.length; modelIdx++) {
@@ -1890,6 +1982,11 @@ export async function callGeminiStream(
       let idleTimedOut = false;
       let callTimedOut = false;
       let hasReceivedFirstChunk = false;
+      const attemptStartedAt = nowFn();
+      let attemptRequestSent = false;
+      let attemptHttpStatus: number | undefined;
+      let attemptHeadersMs: number | undefined;
+      let attemptFirstDataMs: number | undefined;
       let ttftTimer: ReturnType<typeof setTimeout> | undefined;
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
       let capTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1988,6 +2085,8 @@ export async function callGeminiStream(
           [attemptAbort.signal, options.signal].filter((s): s is AbortSignal => Boolean(s))
         );
 
+        attemptRequestSent = true;
+        anyRequestSent = true;
         const res = await fetchImpl(endpoint, {
           method: 'POST',
           headers: {
@@ -1997,6 +2096,10 @@ export async function callGeminiStream(
           body: JSON.stringify(body),
           signal: combinedSignal,
         });
+        attemptHttpStatus = res.status;
+        lastHttpStatus = res.status;
+        attemptHeadersMs = Math.max(0, nowFn() - attemptStartedAt);
+        lastHeadersMs = attemptHeadersMs;
 
         if (!res.ok) {
           let rawErrBody: unknown = undefined;
@@ -2051,6 +2154,10 @@ export async function callGeminiStream(
 
           lastError = new GeminiApiError(parsedErr.message, {
             status: res.status,
+            httpStatus: res.status,
+            requestSent: attemptRequestSent,
+            headersMs: attemptHeadersMs,
+            firstDataMs: attemptFirstDataMs,
             isTransient: isSwitchable,
             isOverloaded: parsedErr.isOverloaded,
             isRateLimit: parsedErr.isRateLimit,
@@ -2123,6 +2230,7 @@ export async function callGeminiStream(
           if (parsedErr.isRateLimit) {
             const waitSec = parsedErr.retryAfterSec ?? 20;
             if (
+              options.maxAttempts !== 1 &&
               !parsedErr.isDailyQuota &&
               !retried429Once &&
               parsedErr.retryAfterSec !== undefined &&
@@ -2157,7 +2265,7 @@ export async function callGeminiStream(
             break;
           }
 
-          if (isRetryableStatus(res.status)) {
+          if (options.maxAttempts !== 1 && isRetryableStatus(res.status)) {
             genericAttempts += 1;
             if (!hasNextCandidate && genericAttempts < 2) {
               const boundedDelay = Math.min(Math.max(0, remainingTotalCapMs - 500), 900);
@@ -2180,6 +2288,8 @@ export async function callGeminiStream(
           attempt: modelAttemptsCount,
           maxAttempts: maxOverloadAttempts,
           configuredWindowMs: candidateTtftMs,
+          httpStatus: attemptHttpStatus,
+          headersMs: attemptHeadersMs,
           message: `Connected to ${currentModel}, waiting for response...`,
         });
 
@@ -2251,11 +2361,16 @@ export async function callGeminiStream(
             if (done) break;
             if (!hasReceivedFirstChunk && value && value.byteLength > 0) {
               hasReceivedFirstChunk = true;
+              attemptFirstDataMs = Math.max(attemptHeadersMs ?? 0, nowFn() - attemptStartedAt);
+              lastFirstDataMs = attemptFirstDataMs;
               options.onStatus?.({
                 phase: 'first_data',
                 model: currentModel,
                 attempt: modelAttemptsCount,
                 configuredWindowMs: candidateTtftMs,
+                httpStatus: attemptHttpStatus,
+                headersMs: attemptHeadersMs,
+                firstDataMs: attemptFirstDataMs,
                 message: `Streaming response from ${currentModel}...`,
               });
             }
@@ -2277,11 +2392,16 @@ export async function callGeminiStream(
           }
         } else {
           hasReceivedFirstChunk = true;
+          attemptFirstDataMs = Math.max(attemptHeadersMs ?? 0, nowFn() - attemptStartedAt);
+          lastFirstDataMs = attemptFirstDataMs;
           options.onStatus?.({
             phase: 'first_data',
             model: currentModel,
             attempt: modelAttemptsCount,
             configuredWindowMs: candidateTtftMs,
+            httpStatus: attemptHttpStatus,
+            headersMs: attemptHeadersMs,
+            firstDataMs: attemptFirstDataMs,
             message: `Streaming response from ${currentModel}...`,
           });
           resetIdleTimer();
@@ -2329,9 +2449,13 @@ export async function callGeminiStream(
               modelChain: [...triedModels],
               modelTimings: [...modelTimings],
               switchReasons: [...switchReasons],
+              requestSent: attemptRequestSent,
+              httpStatus: attemptHttpStatus,
+              headersMs: attemptHeadersMs,
+              firstDataMs: attemptFirstDataMs,
             }
           );
-          if (!hasNextCandidate && genericAttempts + 1 < 2 && !isSafetyBlocked) {
+          if (options.maxAttempts !== 1 && !hasNextCandidate && genericAttempts + 1 < 2 && !isSafetyBlocked) {
             genericAttempts += 1;
             continue;
           }
@@ -2362,6 +2486,10 @@ export async function callGeminiStream(
           ...(anyThinkingAdjusted ? { thinkingAdjusted: true } : {}),
           finishReason,
           usage,
+          requestSent: anyRequestSent,
+          httpStatus: attemptHttpStatus,
+          headersMs: attemptHeadersMs,
+          firstDataMs: attemptFirstDataMs,
           raw: lastPayload,
         };
       } catch (err) {
@@ -2402,6 +2530,10 @@ export async function callGeminiStream(
               modelChain: [...triedModels],
               modelTimings: [...modelTimings],
               switchReasons: [...switchReasons],
+              requestSent: attemptRequestSent,
+              httpStatus: attemptHttpStatus,
+              headersMs: attemptHeadersMs,
+              firstDataMs: attemptFirstDataMs,
             }
           );
           recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
@@ -2428,6 +2560,10 @@ export async function callGeminiStream(
               modelChain: [...triedModels],
               modelTimings: [...modelTimings],
               switchReasons: [...switchReasons],
+              requestSent: attemptRequestSent,
+              httpStatus: attemptHttpStatus,
+              headersMs: attemptHeadersMs,
+              firstDataMs: attemptFirstDataMs,
             }
           );
           recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
@@ -2454,6 +2590,10 @@ export async function callGeminiStream(
               modelChain: [...triedModels],
               modelTimings: [...modelTimings],
               switchReasons: [...switchReasons],
+              requestSent: attemptRequestSent,
+              httpStatus: attemptHttpStatus,
+              headersMs: attemptHeadersMs,
+              firstDataMs: attemptFirstDataMs,
             }
           );
           recordAttemptOutcome(hasNextCandidate ? 'switched' : 'failed', modelFailureReason);
@@ -2472,6 +2612,10 @@ export async function callGeminiStream(
           err.modelChain = [...triedModels];
           err.modelTimings = [...modelTimings];
           err.switchReasons = [...switchReasons];
+          if (err.requestSent === undefined) err.requestSent = attemptRequestSent;
+          if (err.httpStatus === undefined && attemptHttpStatus !== undefined) err.httpStatus = attemptHttpStatus;
+          if (err.headersMs === undefined && attemptHeadersMs !== undefined) err.headersMs = attemptHeadersMs;
+          if (err.firstDataMs === undefined && attemptFirstDataMs !== undefined) err.firstDataMs = attemptFirstDataMs;
           lastError = err;
           if (err.status === 401 || err.status === 403 || err.status === 400 || !err.isTransient) {
             throw err;
@@ -2500,6 +2644,10 @@ export async function callGeminiStream(
             modelChain: [...triedModels],
             modelTimings: [...modelTimings],
             switchReasons: [...switchReasons],
+            requestSent: attemptRequestSent,
+            httpStatus: attemptHttpStatus,
+            headersMs: attemptHeadersMs,
+            firstDataMs: attemptFirstDataMs,
           }
         );
 
@@ -2533,6 +2681,10 @@ export async function callGeminiStream(
   lastError.modelChain = [...triedModels];
   lastError.modelTimings = [...modelTimings];
   lastError.switchReasons = [...switchReasons];
+  if (lastError.requestSent === undefined) lastError.requestSent = anyRequestSent;
+  if (lastError.httpStatus === undefined && lastHttpStatus !== undefined) lastError.httpStatus = lastHttpStatus;
+  if (lastError.headersMs === undefined && lastHeadersMs !== undefined) lastError.headersMs = lastHeadersMs;
+  if (lastError.firstDataMs === undefined && lastFirstDataMs !== undefined) lastError.firstDataMs = lastFirstDataMs;
   lastError.message = formatModelFailureSummary(modelTimings, lastError.message);
   if (backupEnabled && selectedBackupsCount === 0) {
     lastError.noBackupModelsSelected = true;

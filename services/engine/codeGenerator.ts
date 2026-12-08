@@ -774,7 +774,7 @@ function enrichScriptMapWithPlan(params: {
   };
 }
 
-function parseCreativeCodePlan(
+export function parseCreativeCodePlan(
   rawText: string,
   analysis: InputAnalysis,
   fallbackTitle: string,
@@ -1070,7 +1070,7 @@ export function tryStrictTruncatedPlanRepair(params: {
   return { plan: parsed, repairedSceneCount: rawScenes.length };
 }
 
-function buildDirectorPlanPrompts(params: {
+export function buildDirectorPlanPrompts(params: {
   title: string;
   analysis: InputAnalysis;
   aspect: AspectRatio;
@@ -1724,7 +1724,10 @@ async function executePlanCallWithRecovery(
       });
       if (repaired) {
         const last = report.callTimeline[report.callTimeline.length - 1];
-        if (last) last.status = 'salvaged';
+        if (last) {
+          last.status = 'salvaged';
+          last.parseStatus = 'salvaged';
+        }
         report.addWarning(
           `Plan output had a truncated tail (${finish}) on ${res.modelUsed}; preserved all ${repaired.repairedSceneCount} complete scene(s).`
         );
