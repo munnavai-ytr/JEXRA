@@ -218,6 +218,16 @@ export interface ContentGuardCounts {
   dropped: number;
 }
 
+export interface SceneTelemetryEntry {
+  sceneId: string;
+  layout: string;
+  camera: string;
+  transitionIn: string;
+  transitionOut: string;
+  motion: string;
+  apiHelpersUsed: string[];
+}
+
 export interface EngineGenerationReport {
   calls: number;
   attemptsPerCall?: number[];
@@ -253,7 +263,13 @@ export interface EngineGenerationReport {
   planPromptTokens?: number;
   planOutputTokens?: number;
   planMaxOutputTokens?: number;
+  planTokensPerScene?: number;
   planTimeMs?: number;
+  sceneTelemetry?: SceneTelemetryEntry[];
+  layoutConsecutiveRepeats?: number;
+  layoutMaxRepeatStreak?: number;
+  opacityOnlyScenesCount?: number;
+  apiHelpersCalled?: string[];
   promptTokens: number;
   outputTokens: number;
   thoughtTokens: number;

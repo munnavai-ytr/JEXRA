@@ -114,6 +114,7 @@ export interface SceneComposition {
 
 export interface SceneMotionSpec {
   entrance: string;
+  idle?: string;
   emphasis?: string;
   exit?: string;
   animatedSubject?: string;
@@ -213,7 +214,7 @@ export const ALLOWED_TRANSITIONS = [
   'zoom-in',
 ] as const;
 
-const PORTRAIT_LAYOUTS = [
+export const PORTRAIT_LAYOUTS = [
   'centered-hero',
   'stacked-zones',
   'split-vertical',
@@ -222,7 +223,7 @@ const PORTRAIT_LAYOUTS = [
   'poster',
 ] as const;
 
-const LANDSCAPE_LAYOUTS = [
+export const LANDSCAPE_LAYOUTS = [
   'split-left',
   'centered-hero',
   'split-right',
@@ -365,18 +366,51 @@ export function normalizeTransitionToken(raw: unknown): string | undefined {
   return clean;
 }
 
+export function canonicalizeLayoutName(
+  rawLayout: unknown,
+  aspect: AspectRatio,
+  index = 0
+): string {
+  const isPortrait = aspect === '9:16' || aspect === '4:5';
+  const layoutPool = isPortrait ? PORTRAIT_LAYOUTS : LANDSCAPE_LAYOUTS;
+  if (typeof rawLayout !== 'string' || !rawLayout.trim()) {
+    return layoutPool[index % layoutPool.length];
+  }
+  const clean = rawLayout.trim().toLowerCase().replace(/[\s_]+/g, '-').slice(0, 48);
+  if ((layoutPool as readonly string[]).includes(clean)) {
+    return clean;
+  }
+  if (clean === 'hero-center' || clean === 'default' || clean === 'center') {
+    return 'centered-hero';
+  }
+  if (clean === 'top-bottom' || clean === 'stacked' || clean === 'stacked-zones') {
+    return isPortrait ? 'stacked-zones' : 'centered-hero';
+  }
+  if (clean === 'diagram-flow' || clean === 'stat-stage' || clean === 'chart-stage') {
+    return 'data-stage';
+  }
+  if (clean === 'poster-quote' || clean === 'quote') {
+    return 'poster';
+  }
+  if (clean === 'split-vertical') {
+    return isPortrait ? 'split-vertical' : 'split-left';
+  }
+  if (clean === 'split-left' || clean === 'split-right') {
+    return isPortrait ? 'split-vertical' : clean;
+  }
+  return layoutPool[index % layoutPool.length];
+}
+
 export function normalizeSceneComposition(
   raw: unknown,
   aspect: AspectRatio,
   index: number,
   fallbackFocal?: string
 ): SceneComposition | undefined {
-  const layoutPool =
-    aspect === '9:16' || aspect === '4:5' ? PORTRAIT_LAYOUTS : LANDSCAPE_LAYOUTS;
   if (typeof raw === 'string' && raw.trim()) {
     return {
-      focalPoint: fallbackFocal || raw.trim().slice(0, 80),
-      layout: layoutPool[index % layoutPool.length],
+      focalPoint: fallbackFocal || 'Primary visual & headline center',
+      layout: canonicalizeLayoutName(raw, aspect, index),
       safeZones: `inset>=8% (${aspect})`,
     };
   }
@@ -386,10 +420,7 @@ export function normalizeSceneComposition(
     typeof obj.focalPoint === 'string' && obj.focalPoint.trim()
       ? obj.focalPoint.trim().slice(0, 100)
       : fallbackFocal || 'Primary visual & headline center';
-  const layout =
-    typeof obj.layout === 'string' && obj.layout.trim()
-      ? obj.layout.trim().toLowerCase().replace(/\s+/g, '-').slice(0, 48)
-      : layoutPool[index % layoutPool.length];
+  const layout = canonicalizeLayoutName(obj.layout, aspect, index);
   return {
     focalPoint,
     layout,
@@ -407,16 +438,31 @@ export function normalizeSceneComposition(
 
 export function normalizeSceneMotionSpec(raw: unknown): SceneMotionSpec | undefined {
   if (typeof raw === 'string' && raw.trim()) {
-    return { entrance: raw.trim().slice(0, 80) };
+    const parts = raw
+      .trim()
+      .split(/[+,|/]/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    const entrance = (parts[0] || 'fade-rise').slice(0, 60);
+    const idle = parts[1] ? parts[1].slice(0, 40) : undefined;
+    const emphasis = parts[2] ? parts[2].slice(0, 40) : undefined;
+    return {
+      entrance,
+      ...(idle ? { idle } : {}),
+      ...(emphasis ? { emphasis } : {}),
+    };
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
   const entrance =
     typeof obj.entrance === 'string' && obj.entrance.trim()
       ? obj.entrance.trim().slice(0, 80)
-      : 'easeOutCubic fade-rise';
+      : 'fade-rise';
   return {
     entrance,
+    ...(typeof obj.idle === 'string' && obj.idle.trim()
+      ? { idle: obj.idle.trim().slice(0, 40) }
+      : {}),
     ...(typeof obj.emphasis === 'string' && obj.emphasis.trim()
       ? { emphasis: obj.emphasis.trim().slice(0, 80) }
       : {}),
@@ -1128,19 +1174,35 @@ export function validateAndFixStoryboard<T extends StoryboardSceneLike>(params: 
         layout: layoutPool[i % layoutPool.length],
         safeZones: `safe>=8% (${aspect})`,
       };
+    } else {
+      sc.composition.layout = canonicalizeLayoutName(sc.composition.layout, aspect, i);
     }
     if (!sc.camera) {
-      sc.camera = i === 0 ? 'push-in' : i % 2 === 1 ? 'none' : 'parallax';
+      const defaultCameras: CameraMove[] = ['push-in', 'pan', 'parallax', 'push-in'];
+      sc.camera = defaultCameras[i % defaultCameras.length];
     }
-    if (!sc.transitionIn) {
-      sc.transitionIn =
-        normalizeTransitionToken(sc.transition) ??
-        direction.transitionVocabulary[i % direction.transitionVocabulary.length];
+    if (!sc.motion) {
+      const idlePresets = ['float', 'pulse', 'sway', 'orbit'] as const;
+      const entrancePresets = ['fade-rise', 'pop', 'slide-left', 'slide-right'] as const;
+      sc.motion = {
+        entrance: entrancePresets[i % entrancePresets.length],
+        idle: idlePresets[i % idlePresets.length],
+        emphasis: 'pulse',
+      };
+    } else if (!sc.motion.idle) {
+      const idlePresets = ['float', 'pulse', 'sway', 'orbit'] as const;
+      sc.motion.idle = idlePresets[i % idlePresets.length];
     }
-    if (!sc.transitionOut) {
-      sc.transitionOut =
-        direction.transitionVocabulary[(i + 1) % direction.transitionVocabulary.length];
-    }
+    const normIn = normalizeTransitionToken(sc.transitionIn || sc.transition);
+    sc.transitionIn =
+      normIn && (ALLOWED_TRANSITIONS as readonly string[]).includes(normIn)
+        ? normIn
+        : direction.transitionVocabulary[i % direction.transitionVocabulary.length];
+    const normOut = normalizeTransitionToken(sc.transitionOut);
+    sc.transitionOut =
+      normOut && (ALLOWED_TRANSITIONS as readonly string[]).includes(normOut)
+        ? normOut
+        : direction.transitionVocabulary[(i + 1) % direction.transitionVocabulary.length];
     sc.transition = sc.transitionIn;
     if (!sc.complexity) {
       sc.complexity =

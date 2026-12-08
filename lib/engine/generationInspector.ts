@@ -1,4 +1,9 @@
-import type { EngineCallLogItem, EngineGenerationReport, QualityMode } from '@/lib/types';
+import type {
+  EngineCallLogItem,
+  EngineGenerationReport,
+  QualityMode,
+  SceneTelemetryEntry,
+} from '@/lib/types';
 
 export const GENERATION_INSPECTOR_STORAGE_KEY = 'jexra_generation_inspector_v1';
 export const MAX_STORED_GENERATION_RECORDS = 10;
@@ -78,6 +83,12 @@ export interface StoredGenerationRecord {
   verdictCategory: VerdictCategory;
   errorClass?: string;
   lastError?: string;
+  planTokensPerScene?: number;
+  layoutConsecutiveRepeats?: number;
+  layoutMaxRepeatStreak?: number;
+  opacityOnlyScenesCount?: number;
+  apiHelpersCalled?: string[];
+  sceneTelemetry?: SceneTelemetryEntry[];
   callTimeline: SanitizedCallTimelineItem[];
 }
 
@@ -454,6 +465,30 @@ export function sanitizeGenerationReportForStorage(
     verdictCategory: category,
     ...(report.errorClass ? { errorClass: report.errorClass } : {}),
     ...(redactedLastError ? { lastError: redactedLastError } : {}),
+    ...(report.planTokensPerScene !== undefined ? { planTokensPerScene: report.planTokensPerScene } : {}),
+    ...(report.layoutConsecutiveRepeats !== undefined
+      ? { layoutConsecutiveRepeats: report.layoutConsecutiveRepeats }
+      : {}),
+    ...(report.layoutMaxRepeatStreak !== undefined
+      ? { layoutMaxRepeatStreak: report.layoutMaxRepeatStreak }
+      : {}),
+    ...(report.opacityOnlyScenesCount !== undefined
+      ? { opacityOnlyScenesCount: report.opacityOnlyScenesCount }
+      : {}),
+    ...(report.apiHelpersCalled ? { apiHelpersCalled: [...report.apiHelpersCalled] } : {}),
+    ...(report.sceneTelemetry && report.sceneTelemetry.length > 0
+      ? {
+          sceneTelemetry: report.sceneTelemetry.map((s) => ({
+            sceneId: String(s.sceneId || '').slice(0, 48),
+            layout: String(s.layout || 'default').slice(0, 48),
+            camera: String(s.camera || 'none').slice(0, 32),
+            transitionIn: String(s.transitionIn || 'crossfade').slice(0, 32),
+            transitionOut: String(s.transitionOut || 'crossfade').slice(0, 32),
+            motion: String(s.motion || 'none').slice(0, 80),
+            apiHelpersUsed: Array.isArray(s.apiHelpersUsed) ? s.apiHelpersUsed.slice(0, 24) : [],
+          })),
+        }
+      : {}),
     callTimeline: sanitizedTimeline,
   };
 }
@@ -525,6 +560,25 @@ export function formatGenerationRecordReport(record: StoredGenerationRecord): st
   }
   if (record.lastError) {
     lines.push(`Error (${record.errorClass || 'Error'}): ${record.lastError}`);
+  }
+  if (record.sceneTelemetry && record.sceneTelemetry.length > 0) {
+    const streak = record.layoutMaxRepeatStreak ?? 1;
+    const repeatDesc =
+      streak >= 2 ? `layout repeated ${streak} times in a row` : 'no consecutive layout repeat';
+    const opacityCount = record.opacityOnlyScenesCount ?? 0;
+    const tokScenePart =
+      record.planTokensPerScene !== undefined ? ` | Plan tokens/scene: ${record.planTokensPerScene}` : '';
+    lines.push(
+      `Scenes (${record.sceneTelemetry.length}): ${repeatDesc} (${record.layoutConsecutiveRepeats ?? 0} consecutive) | scenes using only opacity transitions: ${opacityCount}/${record.sceneTelemetry.length}${tokScenePart}`
+    );
+    lines.push(
+      `Runtime helpers called: ${record.apiHelpersCalled && record.apiHelpersCalled.length > 0 ? record.apiHelpersCalled.join(', ') : 'none'}`
+    );
+    for (const sc of record.sceneTelemetry) {
+      lines.push(
+        `  - ${sc.sceneId}: layout=${sc.layout} | cam=${sc.camera} | in=${sc.transitionIn} | out=${sc.transitionOut} | motion=${sc.motion}`
+      );
+    }
   }
   if (record.callTimeline.length > 0) {
     lines.push('', `Call Timeline (${record.callTimeline.length}):`);

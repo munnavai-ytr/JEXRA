@@ -379,7 +379,9 @@ function createTrackingMockContext(width: number, height: number) {
       expandPathPoint(c2x, c2y);
       expandPathPoint(x, y);
     },
-    clip: noop,
+    clip: () => {
+      resetPathTracker();
+    },
     fill: () => {
       drawCalls += 1;
       if (currentPathRect) {
@@ -586,6 +588,7 @@ export function runHeadlessCodeSmokeTest(params: {
     customArtSpecs?: Record<string, CustomVectorArtSpec>;
   };
   sceneMidpoints?: number[];
+  transitionSamples?: number[];
 }): HeadlessSmokeTestResult {
   const knownCustomArtIds = params.meta.customArtSpecs
     ? Object.keys(params.meta.customArtSpecs)
@@ -799,11 +802,14 @@ export function runHeadlessCodeSmokeTest(params: {
   const extraTimes = (params.sceneMidpoints ?? [])
     .filter((t) => Number.isFinite(t) && t >= 0 && t <= dur)
     .slice(0, 8);
+  const transTimes = (params.transitionSamples ?? [])
+    .filter((t) => Number.isFinite(t) && t >= 0 && t <= dur)
+    .slice(0, 4);
   const sampleSet = new Set<number>();
-  for (const t of [...baseTimes, ...extraTimes]) {
+  for (const t of [...baseTimes, ...extraTimes, ...transTimes]) {
     sampleSet.add(Number(t.toFixed(2)));
   }
-  const sampleTimes = Array.from(sampleSet).sort((a, b) => a - b);
+  const sampleTimes = Array.from(sampleSet).sort((a, b) => a - b).slice(0, 16);
 
   const mockSurface = createTrackingMockContext(params.meta.width, params.meta.height);
   let totalDraws = 0;

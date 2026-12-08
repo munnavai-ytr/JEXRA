@@ -26,6 +26,8 @@ import {
   normalizeSceneTypographySpec,
   normalizeTransitionToken,
   normalizeVisualMedium,
+  PORTRAIT_LAYOUTS,
+  LANDSCAPE_LAYOUTS,
   type SceneComposition,
   type SceneMotionSpec,
   type SceneTypographySpec,
@@ -86,6 +88,7 @@ import {
   measurePlanOutputTokens,
   resolveModelOutputTokenLimit,
 } from '@/lib/engine/planTokenBudget';
+import { computeSceneTelemetrySummary } from '@/lib/engine/sceneTelemetry';
 import {
   extractTopLevelNumberField,
   extractTopLevelObjectField,
@@ -647,8 +650,14 @@ function normalizePlannedScenes(
         ? raw.transition.trim()
         : transitionInRaw || 'crossfade';
 
+    const rawLayoutComp =
+      raw.composition !== undefined && raw.composition !== null
+        ? raw.composition
+        : typeof raw.layout === 'string' && raw.layout.trim()
+          ? raw.layout.trim()
+          : undefined;
     const composition = normalizeSceneComposition(
-      raw.composition,
+      rawLayoutComp,
       aspect,
       i,
       typeof raw.mainSubject === 'string' ? raw.mainSubject.trim() : undefined
@@ -851,7 +860,7 @@ export function parseCreativeCodePlan(
   const missingOptionalSceneFields = rawScenes.some((s) => {
     if (!s || typeof s !== 'object') return false;
     const obj = s as Record<string, unknown>;
-    return !obj.visualMedium && !obj.composition && !obj.camera && !obj.complexity;
+    return !obj.visualMedium && !obj.composition && !obj.layout && !obj.camera && !obj.complexity;
   });
 
   const paletteRaw = Array.isArray(parsed.palette)
@@ -1111,6 +1120,9 @@ export function buildDirectorPlanPrompts(params: {
 
   const hasSharedDir = Boolean(segmentContext?.sharedCreativeDirection);
 
+  const layoutVocab = isPortrait ? PORTRAIT_LAYOUTS : LANDSCAPE_LAYOUTS;
+  const layoutListText = layoutVocab.join(' | ');
+
   const systemInstruction = `You are a Senior Motion Graphics Creative Director planning a bespoke HTML5 Canvas 2D animation program.
 Return ONLY valid JSON matching the requested schema. No markdown fences or extra commentary.
 
@@ -1122,9 +1134,14 @@ Creative Director & Quality Rules:
       : 'DESCRIBE MODE — turn the user idea into a compelling spoken-narration storyboard first (concise narration per scene in target language) with a crisp hook, clear middle progression, and strong ending payoff.'
   }
 3. Art & Contrast Rules: Pick a cohesive visual mood (reuse looks guidance below), enforce WCAG contrast >= 4.5:1 for text/muted on background/surface, enforce type-size floors (headlineFloorRatio >= 0.07, bodyFloorRatio >= 0.04, captionFloorRatio >= 0.032 relative to min(w,h)), and lock 2-4 transitions from ["crossfade","accent-wipe","slide-left","scale-through","wipe-up","zoom-in"].
-4. Storyboard Craft & Medium Justification: Choose each scene's \`visualMedium\` ("literal_illustration"|"diagram"|"chart"|"ui_demo"|"kinetic_type"|"geometric_motion"|"metaphor"|"uploaded_image"|"mixed") and matching \`visualNeed\` based on what genuinely helps viewer understanding — NEVER for variety alone. Reserve \`kinetic_type\` / \`text_only\` ONLY for short statements, quotes, or key phrases (<= 30% of scenes).
-5. Anti-Repetition, Camera & Motion Restraint: Never repeat the same \`motif\`, \`composition.layout\`, or \`transitionIn\` in consecutive scenes. Scale \`complexity\` ("low"|"medium"|"high") — give hooks and reveals "high", connective beats "low"/"medium". Use purposeful \`camera\` ("none"|"push-in"|"pan"|"parallax") and keep motion restrained (1-2 animated subjects per scene, calm hold for reading).
-6. Safe Aspect Framing (${aspect}, ${width}x${height} px, ${targetDuration}s, ~${suggestedScenes} scenes): ${isPortrait ? 'Compose portrait vertical zones cleanly inside >=8% safe margins (upper headline/eyebrow, focal center, supporting bottom) with zero dead voids.' : 'Compose balanced focal hierarchy inside >=8% safe margins with purposeful negative space.'}${
+4. Storyboard Craft & Medium Justification: Choose each scene's \`visualMedium\` ("literal_illustration"|"diagram"|"chart"|"ui_demo"|"kinetic_type"|"geometric_motion"|"metaphor"|"uploaded_image"|"mixed") and matching \`visualNeed\` based on clarity — NEVER repeat \`text_only\` / \`kinetic_type\` beyond <= 30% of scenes.
+5. Runtime Choreography Vocabulary (emit SHORT token names ONLY — runtime handles geometry & animation curves automatically):
+   - \`layout\`: choose from [${layoutListText}] — NEVER repeat the same \`layout\` in consecutive scenes!
+   - \`transitionIn\` / \`transitionOut\`: choose from ["crossfade","accent-wipe","slide-left","scale-through","wipe-up","zoom-in"] — NEVER repeat the same \`transitionIn\` in consecutive scenes!
+   - \`camera\`: "push-in"|"pan"|"parallax"|"none" (prefer active camera moves "push-in"|"pan"|"parallax" for continuous motion).
+   - \`motion\`: short combo token "<entrance>+<idle>" where entrance in (fade-rise|pop|slide-left|slide-right) and idle in (float|pulse|sway|orbit), e.g. "fade-rise+float", "pop+pulse", "slide-left+sway".
+   - Scale \`complexity\` ("low"|"medium"|"high") and never repeat \`motif\` consecutively.
+6. Safe Aspect Framing (${aspect}, ${width}x${height} px, ${targetDuration}s, ~${suggestedScenes} scenes): ${isPortrait ? 'Layouts vary vertical framing across scenes automatically inside safe margins.' : 'Compose balanced focal hierarchy inside >=8% safe margins.'}${
     params.skillDirectionNotes
       ? '\n7. Skill Boundary Rule: Skill notes guide aesthetic mood, typography, colors, motion feel, and pacing ONLY. NEVER let Skill notes override target language, script facts/completeness, Canvas 2D safety contract, or readability/contrast floors (>=4.5:1).'
       : ''
@@ -1173,15 +1190,15 @@ Creative Director & Quality Rules:
     );
     promptParts.push(
       `COMPACT SCHEMA MODE (keep output concise so EVERY required scene & beat finishes inside the token limit):
-- Keep visualConcept <= 12 words, primaryText concise, secondaryText <= 14 words.
-- Output ONLY these required fields (OMIT optional beatsMeta, composition, motion, typography, visualNeedReason, continuityNote — defaults are filled automatically):
+- Keep visualConcept <= 10 words, primaryText concise, secondaryText <= 14 words. Vary layout & transitionIn every scene.
+- Output ONLY these required fields (OMIT verbose descriptions):
 { "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, ${
         hasSharedDir
           ? ''
           : '"creativeDirection": { "contentKind": "education|tech|business|story|news|how-to|abstract", "artDirection": string, "paletteRoles": { "background": hex, "backgroundAlt": hex, "surface": hex, "accent": hex, "accent2": hex, "text": hex, "muted": hex }, "transitionVocabulary": string[] }, '
       }"scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
         analysis.inputMode === 'script' ? '"beatIds": string[], ' : '"narration": string, '
-      }"visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "transition": string, "mainSubject": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "art": [{ "subject": string, "artId": string | null, "role": "hero" }] }] }.`
+      }"visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "layout": "${layoutListText}", "camera": "push-in|pan|parallax|none", "transition": string, "transitionIn": string, "transitionOut": string, "motion": "fade-rise+float|pop+pulse|slide-left+sway|slide-right+orbit", "mainSubject": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "art": [{ "subject": string, "artId": string | null, "role": "hero" }] }] }.`
     );
   } else {
     const directionSchemaHint = hasSharedDir
@@ -1189,17 +1206,13 @@ Creative Director & Quality Rules:
       : '"creativeDirection": { "contentKind": "education|tech|business|story|news|how-to|abstract", "artDirection": string, "paletteRoles": { "background": hex, "backgroundAlt": hex, "surface": hex, "accent": hex, "accent2": hex, "text": hex, "muted": hex }, "typeSystem": { "fontFamily": string, "headlineWeight": 800, "bodyWeight": 500, "headlineFloorRatio": 0.07, "bodyFloorRatio": 0.04, "captionFloorRatio": 0.032, "numberTreatment": string, "keywordEmphasis": string }, "motionLanguage": { "feel": "calm|snappy|editorial|kinetic", "easingFamily": "easeOutCubic|easeInOutCubic|easeOutQuart|spring", "movementCadence": string }, "pacing": { "hookLengthSec": number, "avgSceneLengthSec": number, "density": "spacious|balanced|dense" }, "transitionVocabulary": string[], "complexityBudget": "low|medium|high" }, ';
 
     promptParts.push(
-      `Built-in Vector Illustration Catalog (prefer these exact artId slugs in scenes[i].art):\n${formatArtCatalogPromptSummary()}\nRule: For any scene depicting recognizable objects, devices, people, animals, transport, or icons (especially visualNeed="literal_subject"), include "art": [{ "subject": string, "artId": string | null, "role": "hero|support|background", "why"?: string }]. Use artId: null ONLY if a hero subject is missing from the catalog above. Avoid repeating the same hero artId in consecutive scenes unless marked recurring via continuityNote.`
+      `Built-in Vector Illustration Catalog (prefer these exact artId slugs in scenes[i].art):\n${formatArtCatalogPromptSummary()}\nRule: For recognizable objects/devices/people/transport/icons, include "art": [{ "subject": string, "artId": string | null, "role": "hero|support|background" }]. Use artId: null ONLY if missing from catalog. Avoid consecutive hero artId repeats unless marked via continuityNote.`
     );
 
     promptParts.push(
-      `Return JSON with keys: { "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, ${directionSchemaHint}"continuityNotes": { "recurringSubjects": string[], "palette": string[], "naming": Record<string,string>, "visualStyle": string, "tone": string }, ${
-        analysis.inputMode === 'script'
-          ? '"beatsMeta": [{ "beatId": string, "mainMessage": string, "mainSubject": string, "action": string, "whatViewerMustUnderstand": string, "emphasisTarget": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualNeedReason": string }], '
-          : ''
-      }"scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
+      `Use SHORT choreography tokens (do NOT emit verbose prose inside layout/motion).\nReturn JSON with keys: { "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, ${directionSchemaHint}"continuityNotes": { "recurringSubjects": string[], "palette": string[], "naming": Record<string,string>, "visualStyle": string, "tone": string }, "scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
         analysis.inputMode === 'script' ? '"beatIds": string[], ' : '"narration": string, '
-      }"visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "transition": string, "transitionIn": string, "transitionOut": string, "mainSubject": string, "emphasisTarget": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "visualNeedReason": string, "art": [{ "subject": string, "artId": string | null, "role": "hero|support|background", "why": string }], "composition": { "focalPoint": string, "layout": string, "fgBgRole": string, "negativeSpace": string, "safeZones": string }, "camera": "none|push-in|pan|parallax", "motion": { "entrance": string, "emphasis": string, "exit": string, "animatedSubject": string, "reason": string }, "typography": { "hierarchy": string, "emphasizedWords": string[], "numberTreatment": string }, "continuityNote": string, "complexity": "low|medium|high" }] }.`
+      }"visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "layout": "${layoutListText}", "camera": "push-in|pan|parallax|none", "transition": string, "transitionIn": string, "transitionOut": string, "motion": "fade-rise+float|pop+pulse|slide-left+sway|slide-right+orbit", "mainSubject": string, "emphasisTarget": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "art": [{ "subject": string, "artId": string | null, "role": "hero|support|background" }], "complexity": "low|medium|high", "continuityNote"?: string }] }.`
     );
   }
 
@@ -1319,40 +1332,52 @@ RUNTIME ARGUMENTS AVAILABLE:
    - Math & Easing: clamp(v, min, max), lerp(a, b, t), invLerp(a, b, v), remap(v, in0, in1, out0, out1), smoothstep(e0, e1, x), easeIn(t), easeOut(t), easeInOut(t), easeOutCubic(t), easeInOutCubic(t), easeOutQuart(t), easeOutExpo(t), easeOutBack(t), easeOutElastic(t), spring(t, damping, stiffness)
    - Deterministic Random/Noise: rand(seed), createRng(seed), noise1D(x), noise2D(x, y)
    - Color: rgba(hex, alpha), mixColor(colorA, colorB, t)
-   - Layout & Containers (PREFERRED for clean margins & card padding):
-     * getSafeRect(state, opts?) -> { x, y, w, h, right, bottom, cx, cy, width, height, S, pad } (responsive safe bounds inset >= 7.5% on sides and >= 8% top/bottom)
-     * drawCard(ctx, { x, y, w, h }, { radius, fill, stroke, lineWidth, alpha, accentColor, accentSide, accentWidth, shadowColor, shadowBlur, padX, padY }) -> innerRect { x, y, w, h, right, bottom, cx, cy, padX, padY } (ALWAYS use the returned innerRect for text inside cards!)
-     * drawTextInRect(ctx, text, rect, opts?) -> { fontSize, lines, totalHeight, overflowed } (treats rect.{x, y, w, h} unambiguously as the container box; aligns text inside rect without crossing edges)
-     * measureTextBox(ctx, text, opts?) -> { fontSize, lines, totalHeight, maxLineWidth, overflowed }
-   - Geometry & Drawing:
-     * roundRect(ctx, x, y, w, h, r)
-     * drawPolygon(ctx, cx, cy, radius, sides, rotationRad)
-     * drawArrow(ctx, x1, y1, x2, y2, headSize)
-     * drawProgressRing(ctx, cx, cy, radius, thickness, progress, trackColor, fillColor)
-     * drawGridBackground(ctx, w, h, step, color, offsetX, offsetY)
-     * drawGlowOrb(ctx, cx, cy, radius, color, alpha)
-     * drawCoverImage(ctx, img, x, y, w, h, radius)
-   - Vector Illustration Library \`api.art\` (PREFERRED for all recognizable objects/subjects):
-     * api.art.draw(ctx, id, { x, y, size, t, pose?, flip?, colors?, shadow?, alpha?, lowDetail? }) -> { bounds: { x, y, w, h, cx, cy }, anchors: Record<string, { x, y }> }
-       (Animated deterministic sprites centered at (x, y); use size ~ safe.S * 0.28..0.46 and t = state.t. Attach droplets/badges/arrows/labels directly to returned anchors e.g. res.anchors.nozzle or res.anchors.head!)
-     * api.art.has(id) -> boolean
-     * api.art.compose: capsule(ctx,x1,y1,x2,y2,r,fill,stroke,lw), wheel(ctx,cx,cy,r,angle,rimColor,tireColor,hubColor?,stroke?), gear(ctx,cx,cy,r,teeth,angle,fill,stroke,holeFill?), cloud(ctx,cx,cy,w,h,fill,stroke,lw), bubble(ctx,x,y,w,h,r,tailX,tailY,fill,stroke,lw), panel(ctx,x,y,w,h,r,{fill,stroke,lineWidth,headerH,headerFill}), arrowCurve(ctx,x1,y1,cpx,cpy,x2,y2,headSize,color,lw), path(ctx,svgD,{x?,y?,scale?,fill?,stroke?,lineWidth?,alpha?})
-   - Typography (auto grapheme/word-wraps & scales to fit box cleanly for Bengali/Hindi/Arabic/English):
-     * fontStack(primaryFont) -> CSS font family string
-     * drawTextBox(ctx, text, { x, y, maxWidth, maxHeight, box, fontSize, minFontSize, fontWeight, italic, color, align, valign, lineHeight, fontFamily, language, alpha, shadowColor, shadowBlur, maxLines, padding }) -> { fontSize, lines, totalHeight }
-       NOTE: If passing a container top-left (x, y) with maxWidth, prefer api.drawTextInRect(ctx, text, { x, y, w, h }, opts) or pass box: { x, y, w, h } so center/right alignment stays centered inside the box instead of centering around the left edge!
-   - Scene timing:
-     * sceneTiming(t, start, end, transInSec, transOutSec) -> { active, localT, duration, progress, enter, exit, opacity }
+   - Choreography Helpers (STRONGLY PREFERRED — eliminates boilerplate & creates varied dynamic motion):
+     * api.layout(name, state, opts?) -> { name, isPortrait, align, safe, badge, title, hero, caption, stage, accentBar }
+       Responsive non-overlapping rects strictly inside \`safe\` (portrait: \`centered-hero\`, \`stacked-zones\`, \`split-vertical\`, \`data-stage\`, \`rule-of-thirds\`, \`poster\` with \`hero.w\` 41-59% of frame width; landscape: \`split-left\`, \`centered-hero\`, \`split-right\`, \`data-stage\`, \`rule-of-thirds\`, \`poster\`). Every rect has \`.size\` for \`api.art.draw\`.
+     * api.transition(ctx, state, t, start, end, transIn, transOut, (info) => { ... }, opts?) -> info { active, visible, localT, duration, progress, enter, exit, opacity }
+       Runs smooth 0.4-0.6s scene transitions ("crossfade"|"accent-wipe"|"slide-left"|"scale-through"|"wipe-up"|"zoom-in") and invokes drawFn ONLY when visible. Pass \`{ accentColor }\` in opts for accent wipes!
+     * api.cam(ctx, state, localT, dur, mode, (camState) => { ... }, opts?) & api.cam.layer(ctx, state, localT, dur, depth, drawFn)
+       Applies continuous camera motion ("push-in"|"pan"|"parallax"|"none" gentle breathe) so NO scene ever looks frozen still.
+     * api.motion:
+       - entrance(localT, preset, opts?) -> { alpha, dx, dy, scale } ("fade-rise"|"pop"|"slide-left"|"slide-right")
+       - idle(localT, preset, opts?) -> { dx, dy, scale, rot, pulse } ("float"|"pulse"|"sway"|"orbit") — keeps hero art & accents alive throughout the scene!
+       - emphasis(localT, dur, preset, opts?) -> { active, intensity, scale, underlineProgress, glowAlpha }
+       - exit(localT, dur, preset, opts?) -> { progress, alpha, dx, dy, scale }
+       - stagger(index, localT, opts?) -> { alpha, dx, dy, scale } (sequential card/badge/bar stagger)
+       - captionWords(ctx, text, rect, opts?) -> word-by-word highlight + emphasized word tint (auto-handles Bengali/Hindi/Arabic safely!)
+   - Containers & Text (keep text strictly inside bounds):
+     * getSafeRect(state, opts?) -> { x, y, w, h, right, bottom, cx, cy, width, height, S, pad }
+     * drawCard(ctx, rect, { radius, fill, stroke, lineWidth, alpha, accentColor, accentSide, accentWidth, shadowColor, shadowBlur, padX, padY }) -> innerRect
+     * drawTextInRect(ctx, text, rect, opts?) -> { fontSize, lines, totalHeight, overflowed }
+     * drawTextBox(ctx, text, opts), measureTextBox(ctx, text, opts)
+     * roundRect, drawPolygon, drawArrow, drawProgressRing, drawGridBackground, drawGlowOrb, drawCoverImage, fontStack, sceneTiming
+   - Vector Illustration Library \`api.art\`:
+     * api.art.draw(ctx, id, { x, y, size, t, pose?, flip?, colors?, shadow?, alpha?, lowDetail? }) -> { bounds, anchors }
+     * api.art.has(id), api.art.compose.{ capsule, wheel, gear, cloud, bubble, panel, arrowCurve, path }
+
+PREFERRED IDIOMATIC SCENE LOOP:
+  for (const sc of SCENES) {
+    api.transition(ctx, state, state.t, sc.start, sc.end, sc.transitionIn, sc.transitionOut, function(info) {
+      const L = api.layout(sc.layout, state);
+      api.cam(ctx, state, info.localT, info.duration, sc.camera, function() {
+        const ent = api.motion.entrance(info.localT, sc.entrance);
+        const idl = api.motion.idle(info.localT, sc.idle, { S: L.safe.S });
+        const emp = api.motion.emphasis(info.localT, info.duration, sc.emphasis);
+        // Render L.badge (with stagger(0)), L.title, animated art/chart/diagram inside L.hero (scaled/shifted by idl), and L.caption (drawCard + motion.captionWords or drawTextInRect)!
+      });
+    }, { accentColor: PAL.accent });
+  }
 
 NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
 1. NEVER use window, document, globalThis, self, fetch, XMLHttpRequest, WebSocket, localStorage, indexedDB, eval, Function, import, export, setTimeout, setInterval, requestAnimationFrame, navigator, location, __proto__, constructor, prototype, or HTML tags.
 2. MUST BE 100% DETERMINISTIC from state.t: Precompute static particle/node arrays ONCE at top level using api.createRng(12345). Inside renderFrame(ctx, state, api), NEVER mutate shared global scene arrays or depend on previous frames.
-3. SAFE FRAME & PROPORTIONAL COORDINATES: Start renderFrame with \`const safe = api.getSafeRect(state);\` using \`safe.x, safe.y, safe.w, safe.h, safe.cx, safe.cy, safe.S\`. Keep ALL resting text and cards strictly inside \`safe\`. Keep entrance/exit slide travel gentle (\`<= safe.S * 0.06\`) and clamped inside \`safe\` so text NEVER clips off the left or right edge!
-4. CARDS & INTERNAL PADDING: Whenever drawing a card, call \`const inner = api.drawCard(ctx, cardRect, ...)\` and render text inside \`inner\` using \`api.drawTextInRect(ctx, ..., inner, { align: 'left', ... })\`. Never place text at \`card.x\` with \`align: 'center'\`.
-5. COMPOSITION & VERTICAL BALANCE: ${isPortrait ? 'Design for portrait framing: occupy upper, center, and lower bands of `safe` purposefully (e.g. header/eyebrow top, bespoke animated visual center, stat/card/caption lower) so scenes feel rich and balanced with zero huge dead vertical voids.' : 'Maintain clear visual hierarchy, strong focal scale contrast (headline vs body), and balanced negative space.'}
-6. ZERO BLANK FRAMES & CLEAN TRANSITIONS: Paint a full opaque multi-stop background gradient + subtle continuous motion layer across [0, duration] BEFORE drawing scenes. Keep transitions smooth and avoid overlapping legible scene layers with conflicting text rects.
-7. VISUAL VARIETY & BUILT-IN ART: Each scene must implement rich Canvas 2D visuals matching its visualConcept and motif. Whenever a scene has \`art\` entries (or depicts a recognizable subject like motorcycle, fuel-pump, laptop, shield-check, lock, phone, database, terminal-window, etc.), call \`api.art.draw(ctx, artId, { x, y, size, t: state.t })\` and attach effects/labels to its returned \`anchors\` — NEVER hand-draw those subjects from raw canvas paths!
-8. TYPOGRAPHY & LANGUAGE SAFETY: Use \`api.drawTextInRect\` or \`api.drawTextBox\` with \`fontFamily: "${plan.fontFamily}"\`, \`language: "${plan.language}"\`, ${isComplexIndicOrArabic ? 'lineHeight >= 1.34' : 'lineHeight >= 1.24'}, readable mobile font sizes (titles >= \`safe.S * 0.052\`, body >= \`safe.S * 0.032\`), and NEVER emit raw \`ctx.fillText\` or English placeholder text inside non-English scenes.`;
+3. SAFE LAYOUT & NO COLLISIONS: ALWAYS use \`api.layout(sc.layout, state)\` to position \`L.badge\`, \`L.title\`, \`L.hero\`, and \`L.caption\` rather than repeating one fixed Y coordinate across scenes! Keep entrance slide travel gentle (\`<= L.safe.S * 0.05\`).
+4. CARDS & INTERNAL PADDING: Whenever drawing a card, call \`const inner = api.drawCard(ctx, cardRect, ...)\` and render text inside \`inner\` using \`api.drawTextInRect\` or \`api.motion.captionWords\`. Never place text at \`card.x\` with \`align: 'center'\`.
+5. CONTINUOUS INNER-SCENE MOTION: Use \`api.cam\` + \`api.motion.idle\` + \`api.motion.stagger\` so every scene has continuous living motion (drifting particles/grid, floating/pulsing hero art, animated progress gauges/bars, word highlights) — NEVER leave any scene visually static for >1s.
+6. ZERO BLANK FRAMES & REAL TRANSITIONS: Paint a full opaque multi-stop background gradient + subtle drifting \`drawGridBackground\` / \`drawGlowOrb\` across [0, duration] BEFORE drawing scenes. Execute each scene's planned \`transitionIn\` / \`transitionOut\` through \`api.transition(...)\` (not raw opacity fade alone!).
+7. VISUAL VARIETY & BUILT-IN ART: Match each scene's \`visualMedium\` and \`motif\`. Whenever a scene has \`art\` entries (or depicts recognizable subjects like motorcycle, fuel-pump, laptop, shield-check, lock, phone, database, terminal-window, etc.), call \`api.art.draw(ctx, artId, { x: L.hero.cx + idl.dx, y: L.hero.cy + idl.dy, size: L.hero.size * 0.88 * idl.scale, t: state.t })\` and attach badges/labels/arrows to returned \`anchors\` — NEVER hand-draw those subjects from raw paths!
+8. TYPOGRAPHY & LANGUAGE SAFETY: Use \`api.drawTextInRect\`, \`api.motion.captionWords\`, or \`api.drawTextBox\` with \`fontFamily: "${plan.fontFamily}"\`, \`language: "${plan.language}"\`, ${isComplexIndicOrArabic ? 'lineHeight >= 1.34' : 'lineHeight >= 1.24'}, readable mobile font sizes (titles >= \`L.safe.S * 0.052\`, body >= \`L.safe.S * 0.032\`), and NEVER emit raw \`ctx.fillText\` or English placeholder text inside non-English scenes.`;
 
   const compactDirection = plan.creativeDirection
     ? {
@@ -1378,17 +1403,17 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
     primaryText: s.primaryText,
     secondaryText: s.secondaryText,
     motif: s.motif,
+    layout: s.composition?.layout || (isPortrait ? 'centered-hero' : 'split-left'),
+    camera: s.camera || 'push-in',
     transition: s.transition,
-    ...(s.transitionIn ? { transitionIn: s.transitionIn } : {}),
-    ...(s.transitionOut ? { transitionOut: s.transitionOut } : {}),
+    transitionIn: s.transitionIn || s.transition || 'crossfade',
+    transitionOut: s.transitionOut || 'crossfade',
+    ...(s.motion ? { motion: s.motion } : {}),
     ...(s.visualNeed ? { visualNeed: s.visualNeed } : {}),
     ...(s.visualMedium ? { visualMedium: s.visualMedium } : {}),
     ...(s.mainSubject ? { mainSubject: s.mainSubject } : {}),
     ...(s.emphasisTarget ? { emphasisTarget: s.emphasisTarget } : {}),
     ...(s.art ? { art: s.art } : {}),
-    ...(s.composition ? { composition: s.composition } : {}),
-    ...(s.camera ? { camera: s.camera } : {}),
-    ...(s.motion ? { motion: s.motion } : {}),
     ...(s.typography ? { typography: s.typography } : {}),
     ...(s.continuityNote ? { continuityNote: s.continuityNote } : {}),
     ...(s.complexity ? { complexity: s.complexity } : {}),
@@ -1444,23 +1469,23 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
 - Mood & Art Direction: ${compactDirection.artDirection} (${compactDirection.contentKind}, motion=${compactDirection.motionLanguage.feel}/${compactDirection.motionLanguage.easingFamily})
 - Palette Roles: bg=${compactDirection.paletteRoles.background}, bgAlt=${compactDirection.paletteRoles.backgroundAlt}, surface=${compactDirection.paletteRoles.surface}, accent=${compactDirection.paletteRoles.accent}, accent2=${compactDirection.paletteRoles.accent2}, text=${compactDirection.paletteRoles.text}, muted=${compactDirection.paletteRoles.muted} (keep contrast >= 4.5:1)
 - Type Floors: headline >= Math.round(safe.S * ${compactDirection.typeSystem.headlineFloorRatio}), body >= Math.round(safe.S * ${compactDirection.typeSystem.bodyFloorRatio}), numbers=${compactDirection.typeSystem.numberTreatment}, emphasis=${compactDirection.typeSystem.keywordEmphasis}
-- Follow each scene's \`visualMedium\`, \`composition.layout\`, \`camera\`, \`motion\`, \`transitionIn\`/\`transitionOut\`, and \`complexity\` deliberately.`
+- Execute EVERY scene's \`layout\` via \`api.layout\`, \`camera\` via \`api.cam\`, \`transitionIn\`/\`transitionOut\` via \`api.transition\`, and \`motion\` via \`api.motion\`.`
     : '';
 
   const prompt = [
     `Write the complete executable JavaScript Canvas 2D video program for this planned video.`,
     params.hasUploadedImage
-      ? 'Include `if (state.images && state.images.uploaded)` in at least one featured scene using `api.drawCoverImage(ctx, state.images.uploaded, ...)` with a polished frame & subtle zoom.'
+      ? 'Include `if (state.images && state.images.uploaded)` in at least one featured scene using `api.drawCoverImage(ctx, state.images.uploaded, ...)` inside L.hero.'
       : '',
     params.skillDirectionNotes
       ? `Skill Visual Direction:\n${params.skillDirectionNotes}`
       : '',
     directionContractBlock,
     customArtInfoBlock,
-    `Match each scene's \`visualMedium\` & \`visualNeed\` purposefully: "chart" -> crisp data bars/line/gauge using beat numbers; "diagram"/"comparison" -> split contrast panels or node flow; "ui_demo"/"ui" -> clean localized interface frame; "literal_illustration" -> call \`api.art.draw(ctx, artId, ...)\` using the scene's planned \`art\` entries and attach overlays to returned anchors; "metaphor" -> bespoke visual metaphor (also leverage \`api.art.draw\` when subjects exist); "kinetic_type"/"text_only" -> bold poster typography without filler card. Maintain palette & visualStyle continuity across all scenes.`,
+    `Match each scene's \`visualMedium\` & \`visualNeed\` inside \`L.hero\`/\`L.stage\`: "chart" -> crisp animated data bars/line/gauge using beat numbers; "diagram"/"comparison" -> split contrast panels or node flow; "ui_demo"/"ui" -> localized interface card; "literal_illustration" -> \`api.art.draw(ctx, artId, ...)\` sized cleanly to \`L.hero.size * 0.88\` animated with \`api.motion.idle\`; "metaphor" -> animated vector/shape metaphor; "kinetic_type"/"text_only" -> bold poster typography with \`api.motion.captionWords\` or staggered reveal. Maintain palette & visualStyle continuity.`,
     beatIntelBlock,
     `Creative Plan JSON:\n${planJson}`,
-    `Remember: Output ONLY valid strict-mode JavaScript defining top-level helpers/constants and \`function renderFrame(ctx, state, api)\`. Use \`api.getSafeRect(state)\`, \`api.drawCard(...)\`, \`api.drawTextInRect(...)\`, and \`api.art.draw(...)\` for scenes with \`art\` entries so every subject looks crisp and every title/body stays comfortably inside safe bounds and card padding. Do NOT wrap in markdown backticks if possible, and do NOT emit import/export or forbidden browser globals.`,
+    `Remember: Output ONLY valid strict-mode JavaScript defining top-level helpers/constants and \`function renderFrame(ctx, state, api)\`. Use \`api.transition\`, \`api.layout\`, \`api.cam\`, \`api.motion\`, \`api.drawCard\`, \`api.drawTextInRect\`, and \`api.art.draw\`. Do NOT wrap in markdown backticks if possible, and do NOT emit import/export or forbidden browser globals.`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -1478,7 +1503,7 @@ function buildRepairPrompt(params: {
   return {
     systemInstruction: `You are repairing an HTML5 Canvas 2D \`renderFrame(ctx, state, api)\` JavaScript module.
 Fix ALL reported syntax/security/runtime/layout/clipping/padding/overlap issues while keeping all scenes, visual richness, and target language (${params.plan.language}) intact.
-When fixing text clipping, card padding, or overlap issues, use \`const safe = api.getSafeRect(state)\`, \`const inner = api.drawCard(ctx, cardRect, ...)\`, and \`api.drawTextInRect(ctx, text, rect, opts)\` with \`lineHeight >= 1.34\` for Bengali/Hindi/Arabic.
+When fixing text clipping, card padding, or overlap issues, use \`const L = api.layout(sc.layout, state)\`, \`const inner = api.drawCard(ctx, cardRect, ...)\`, and \`api.drawTextInRect(ctx, text, rect, opts)\` with \`lineHeight >= 1.34\` for Bengali/Hindi/Arabic.
 Output ONLY the complete repaired JavaScript code (no markdown fences, no prose).`,
     prompt: `Errors to fix:\n${params.errors.map((e, i) => `${i + 1}. ${e}`).join('\n')}\n\nTarget dimensions: ${params.width}x${params.height}, duration: ${params.plan.totalDuration}s.\n\nBroken Code:\n${params.brokenCode}`,
   };
@@ -1491,7 +1516,7 @@ function buildBestPolishPrompt(params: {
 }): { systemInstruction: string; prompt: string } {
   return {
     systemInstruction: `You are a Lead Motion Designer reviewing an executable Canvas 2D video program.
-Upgrade visual choreography, easing curves, secondary motion details (accent strokes, subtle kinetic typography reveals, clean scene crossfades, strong visual hierarchy, varied layouts without consecutive repetition, balanced vertical composition, zero text overlap), and ensure all text respects \`api.getSafeRect(state)\` and \`api.drawCard\` inner padding via \`api.drawTextInRect\`.
+Upgrade visual choreography using \`api.layout\`, \`api.transition\`, \`api.cam\`, and \`api.motion\` (\`entrance\`, \`idle\`, \`emphasis\`, \`stagger\`, \`captionWords\`) so each scene uses varied non-repeating layouts, real 0.4-0.6s transitions, continuous inner-scene motion, balanced framing, and zero text overlap, while respecting \`api.getSafeRect(state)\` and \`api.drawCard\` inner padding via \`api.drawTextInRect\`.
 Ensure all content matches language "${params.plan.language}" without English placeholders and preserves original script meaning.
 Keep \`function renderFrame(ctx, state, api)\` deterministic and strictly free of DOM/browser globals.
 Output ONLY the complete upgraded JavaScript code.`,
@@ -1545,6 +1570,16 @@ function validateAndSmokeTest(params: {
   const sceneMidpoints = params.plan.scenes.map((scene) =>
     Number(((scene.start + scene.end) * 0.5).toFixed(2))
   );
+  const transitionSamples: number[] = [];
+  for (const sc of params.plan.scenes.slice(0, 4)) {
+    if (sc.end - sc.start >= 1.2) {
+      transitionSamples.push(Number((sc.start + 0.24).toFixed(2)));
+      if (transitionSamples.length < 4) {
+        transitionSamples.push(Number((sc.end - 0.24).toFixed(2)));
+      }
+    }
+    if (transitionSamples.length >= 4) break;
+  }
 
   const smoke = runHeadlessCodeSmokeTest({
     code: validation.sanitizedCode,
@@ -1561,6 +1596,7 @@ function validateAndSmokeTest(params: {
       customArtSpecs: params.plan.customArtSpecs,
     },
     sceneMidpoints,
+    transitionSamples,
   });
 
   return {
@@ -3906,6 +3942,18 @@ export async function runCodeToVideoEngine(
       report.coveredBeatCount = finalCov.coveredBeatIds.length;
       report.uncoveredBeatIds = finalCov.uncoveredBeatIds;
       report.beatCoveragePct = finalCov.beatCoveragePct;
+    }
+
+    if (creativePlan.scenes.length > 0) {
+      const telemetrySummary = computeSceneTelemetrySummary(creativePlan.scenes, finalCode);
+      report.sceneTelemetry = telemetrySummary.sceneTelemetry;
+      report.layoutConsecutiveRepeats = telemetrySummary.layoutConsecutiveRepeats;
+      report.layoutMaxRepeatStreak = telemetrySummary.layoutMaxRepeatStreak;
+      report.opacityOnlyScenesCount = telemetrySummary.opacityOnlyScenesCount;
+      report.apiHelpersCalled = telemetrySummary.apiHelpersCalled;
+      if (report.planOutputTokens > 0) {
+        report.planTokensPerScene = Math.round(report.planOutputTokens / creativePlan.scenes.length);
+      }
     }
 
     report.fallbackUsed = false;

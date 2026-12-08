@@ -1202,6 +1202,45 @@ export function SettingsDeveloperSection({
                   </div>
                 )}
 
+                {/* Per-scene layout/transition/motion telemetry */}
+                {selectedRecord.sceneTelemetry && selectedRecord.sceneTelemetry.length > 0 && (
+                  <div className="pt-2 border-t border-[var(--jx-border)] space-y-1.5">
+                    <p className="text-[11px] font-semibold text-[var(--jx-text-3)]">
+                      Scene telemetry ({selectedRecord.sceneTelemetry.length} scenes)
+                    </p>
+                    <p className="text-[11px] text-[var(--jx-text-2)] tabular-nums">
+                      {(selectedRecord.layoutMaxRepeatStreak ?? 1) >= 2
+                        ? `layout repeated ${selectedRecord.layoutMaxRepeatStreak} times in a row`
+                        : 'layout repeated 0 times in a row'}{' '}
+                      · scenes using only opacity transitions:{' '}
+                      {selectedRecord.opacityOnlyScenesCount ?? 0}/
+                      {selectedRecord.sceneTelemetry.length}
+                      {selectedRecord.planTokensPerScene !== undefined
+                        ? ` · plan tok/scene: ${selectedRecord.planTokensPerScene}`
+                        : ''}
+                    </p>
+                    {selectedRecord.apiHelpersCalled && (
+                      <p className="text-[10px] text-[var(--jx-text-3)]">
+                        Helpers called:{' '}
+                        {selectedRecord.apiHelpersCalled.length > 0
+                          ? selectedRecord.apiHelpersCalled.join(', ')
+                          : 'none'}
+                      </p>
+                    )}
+                    <div className="space-y-1 max-h-[160px] overflow-y-auto">
+                      {selectedRecord.sceneTelemetry.map((sc) => (
+                        <div
+                          key={sc.sceneId}
+                          className="rounded bg-[var(--jx-surface)] border border-[var(--jx-border)] px-2 py-1 text-[10px] text-[var(--jx-text-2)]"
+                        >
+                          <span className="font-semibold text-[var(--jx-text)]">{sc.sceneId}</span>
+                          {' · '}layout={sc.layout} · cam={sc.camera} · in={sc.transitionIn} · out={sc.transitionOut} · motion={sc.motion}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {/* Extended engine telemetry when viewing active session report */}
                 {lastGenerationReport &&
                   (selectedRecord.id === inspectorRecords[0]?.id ||

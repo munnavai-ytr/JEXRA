@@ -18,6 +18,7 @@ import {
   EngineCallLogItem,
   EngineGenerationReport,
   QualityMode,
+  SceneTelemetryEntry,
 } from '@/lib/types';
 
 export type { GeminiStreamTransport };
@@ -202,7 +203,13 @@ export class ReportAccumulator {
   planPromptTokens = 0;
   planOutputTokens = 0;
   planMaxOutputTokens?: number;
+  planTokensPerScene?: number;
   planTimeMs = 0;
+  sceneTelemetry?: SceneTelemetryEntry[];
+  layoutConsecutiveRepeats?: number;
+  layoutMaxRepeatStreak?: number;
+  opacityOnlyScenesCount?: number;
+  apiHelpersCalled?: string[];
   promptTokens = 0;
   outputTokens = 0;
   thoughtTokens = 0;
@@ -658,7 +665,23 @@ export class ReportAccumulator {
       ...(this.planMaxOutputTokens !== undefined
         ? { planMaxOutputTokens: this.planMaxOutputTokens }
         : {}),
+      ...(this.planTokensPerScene !== undefined
+        ? { planTokensPerScene: this.planTokensPerScene }
+        : {}),
       ...(this.planTimeMs > 0 ? { planTimeMs: this.planTimeMs } : {}),
+      ...(this.sceneTelemetry && this.sceneTelemetry.length > 0
+        ? { sceneTelemetry: this.sceneTelemetry.map((s) => ({ ...s, apiHelpersUsed: [...s.apiHelpersUsed] })) }
+        : {}),
+      ...(this.layoutConsecutiveRepeats !== undefined
+        ? { layoutConsecutiveRepeats: this.layoutConsecutiveRepeats }
+        : {}),
+      ...(this.layoutMaxRepeatStreak !== undefined
+        ? { layoutMaxRepeatStreak: this.layoutMaxRepeatStreak }
+        : {}),
+      ...(this.opacityOnlyScenesCount !== undefined
+        ? { opacityOnlyScenesCount: this.opacityOnlyScenesCount }
+        : {}),
+      ...(this.apiHelpersCalled ? { apiHelpersCalled: [...this.apiHelpersCalled] } : {}),
       promptTokens: this.promptTokens,
       outputTokens: this.outputTokens,
       thoughtTokens: this.thoughtTokens,

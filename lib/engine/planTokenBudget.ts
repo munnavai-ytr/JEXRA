@@ -86,12 +86,12 @@ const SAMPLE_NEEDS = [
 ] as const;
 
 const SAMPLE_LAYOUTS = [
-  'hero-center',
-  'split-left',
-  'top-bottom',
-  'diagram-flow',
-  'stat-stage',
-  'poster-quote',
+  'centered-hero',
+  'stacked-zones',
+  'split-vertical',
+  'data-stage',
+  'rule-of-thirds',
+  'poster',
 ] as const;
 
 const SAMPLE_TRANSITIONS = [
@@ -103,29 +103,36 @@ const SAMPLE_TRANSITIONS = [
   'zoom-in',
 ] as const;
 
-const SAMPLE_CAMERAS = ['push-in', 'pan', 'parallax', 'none'] as const;
+const SAMPLE_CAMERAS = ['push-in', 'pan', 'parallax', 'push-in'] as const;
+
+const SAMPLE_MOTIONS = [
+  'fade-rise+float',
+  'pop+pulse',
+  'slide-left+sway',
+  'slide-right+orbit',
+] as const;
 
 function sampleLocalizedPhrase(lang: DetectedLanguage, index: number, kind: 'title' | 'secondary' | 'concept'): string {
   if (lang === 'bn') {
     if (kind === 'title') return `মূল ধাপ ${index + 1}: কার্যকরী সমাধান`;
-    if (kind === 'secondary') return `প্রতিটি ধাপে স্পষ্ট অগ্রগতি ও পরিমাপযোগ্য ফলাফল ${index + 1} গুণ দ্রুত`;
-    return `কেন্দ্রীয় ভিজ্যুয়াল দৃশ্যে পরিষ্কার অ্যানিমেশন, উপাদান ${index + 1} এবং নির্দেশক তীর`;
+    if (kind === 'secondary') return `প্রতিটি ধাপে স্পষ্ট অগ্রগতি ও ফলাফল ${index + 1} গুণ দ্রুত`;
+    return `ভিজ্যুয়াল উপাদান ${index + 1} এবং নির্দেশক সূচক`;
   }
   if (lang === 'hi') {
     if (kind === 'title') return `मुख्य चरण ${index + 1}: स्मार्ट समाधान`;
-    if (kind === 'secondary') return `हर चरण में स्पष्ट प्रगति और मापने योग्य परिणाम ${index + 1} गुना तेज`;
-    return `केंद्रीय दृश्य में स्पष्ट एनीमेशन, घटक ${index + 1} और संकेतक तीर का उपयोग`;
+    if (kind === 'secondary') return `हर चरण में स्पष्ट प्रगति ${index + 1} गुना तेज`;
+    return `दृश्य घटक ${index + 1} और संकेतक स्तर`;
   }
   if (lang === 'ar') {
     if (kind === 'title') return `الخطوة الرئيسية ${index + 1}: الحل الذكي`;
-    if (kind === 'secondary') return `تقدم واضح ونتائج قابلة للقياس أسرع بمقدار ${index + 1} مرات`;
-    return `مشهد بصري مركزي مع حركة واضحة وعنصر ${index + 1} وأسهم توجيه`;
+    if (kind === 'secondary') return `تقدم واضح أسرع بمقدار ${index + 1} مرات`;
+    return `عنصر بصري ${index + 1} ومؤشر تقدم`;
   }
-  if (kind === 'title') return `Core Mechanism Step ${index + 1}: Real Impact`;
+  if (kind === 'title') return `Step ${index + 1}: Real Impact`;
   if (kind === 'secondary') {
-    return `Clear breakdown showing measurable throughput gain of ${12 + index * 4}% across every stage`;
+    return `Measurable throughput gain of ${12 + index * 4}% at this stage`;
   }
-  return `Animated hero illustration slides into focal center with supporting metric badge and subtle connecting arc`;
+  return `Hero visual ${index + 1} with live metric badge`;
 }
 
 /**
@@ -145,26 +152,15 @@ export function generateRealisticSamplePlanJson(opts: {
   const segDur = Number((totalDuration / sceneCount).toFixed(2));
   const compact = Boolean(opts.compact);
 
-  const beatsMeta =
-    opts.isScriptMode && !compact
-      ? Array.from({ length: sceneCount }, (_, i) => ({
-          beatId: `b${i + 1}`,
-          mainMessage: sampleLocalizedPhrase(lang, i, 'secondary'),
-          mainSubject: SAMPLE_ART_IDS[i % SAMPLE_ART_IDS.length].replace(/-/g, ' '),
-          action: 'reveals clearly and highlights the measurable change',
-          whatViewerMustUnderstand: sampleLocalizedPhrase(lang, i, 'title'),
-          emphasisTarget: `${12 + i * 4}%`,
-          visualNeed: SAMPLE_NEEDS[i % SAMPLE_NEEDS.length],
-          visualNeedReason: 'Directly reinforces the spoken beat with concrete visual anchor',
-        }))
-      : undefined;
-
   const scenes = Array.from({ length: sceneCount }, (_, i) => {
     const start = Number((i * segDur).toFixed(2));
     const end = i === sceneCount - 1 ? totalDuration : Number(((i + 1) * segDur).toFixed(2));
     const artId = SAMPLE_ART_IDS[i % SAMPLE_ART_IDS.length];
     const transIn = SAMPLE_TRANSITIONS[i % SAMPLE_TRANSITIONS.length];
     const transOut = SAMPLE_TRANSITIONS[(i + 1) % SAMPLE_TRANSITIONS.length];
+    const layout = SAMPLE_LAYOUTS[i % SAMPLE_LAYOUTS.length];
+    const camera = SAMPLE_CAMERAS[i % SAMPLE_CAMERAS.length];
+    const motion = SAMPLE_MOTIONS[i % SAMPLE_MOTIONS.length];
 
     if (compact) {
       return {
@@ -175,11 +171,16 @@ export function generateRealisticSamplePlanJson(opts: {
         ...(opts.isScriptMode
           ? { beatIds: [`b${i + 1}`] }
           : { narration: sampleLocalizedPhrase(lang, i, 'secondary') }),
-        visualConcept: `Hero ${artId} enters center above concise caption`,
+        visualConcept: sampleLocalizedPhrase(lang, i, 'concept'),
         primaryText: sampleLocalizedPhrase(lang, i, 'title'),
         secondaryText: sampleLocalizedPhrase(lang, i, 'secondary'),
         motif: `motif-${i % 5}`,
+        layout,
+        camera,
         transition: transIn,
+        transitionIn: transIn,
+        transitionOut: transOut,
+        motion,
         mainSubject: artId.replace(/-/g, ' '),
         visualNeed: SAMPLE_NEEDS[i % SAMPLE_NEEDS.length],
         art: [{ subject: artId.replace(/-/g, ' '), artId, role: 'hero' }],
@@ -188,7 +189,7 @@ export function generateRealisticSamplePlanJson(opts: {
 
     return {
       id: `scene_${i + 1}`,
-      label: `Scene ${i + 1} Focus`,
+      label: `Scene ${i + 1}`,
       start,
       end,
       ...(opts.isScriptMode
@@ -198,53 +199,32 @@ export function generateRealisticSamplePlanJson(opts: {
       primaryText: sampleLocalizedPhrase(lang, i, 'title'),
       secondaryText: sampleLocalizedPhrase(lang, i, 'secondary'),
       motif: `motif-${i % 6}`,
+      layout,
+      camera,
       transition: transIn,
       transitionIn: transIn,
       transitionOut: transOut,
+      motion,
       mainSubject: artId.replace(/-/g, ' '),
       emphasisTarget: `${12 + i * 4}%`,
       visualNeed: SAMPLE_NEEDS[i % SAMPLE_NEEDS.length],
       visualMedium: SAMPLE_MEDIUMS[i % SAMPLE_MEDIUMS.length],
-      visualNeedReason: 'Visualizes the concrete concept and numeric proof without clutter',
       art: [
         {
           subject: artId.replace(/-/g, ' '),
           artId,
           role: 'hero',
-          why: 'Primary visual anchor for the beat',
         },
         ...(i % 2 === 0
           ? [
               {
-                subject: 'gauge indicator',
+                subject: 'gauge',
                 artId: 'gauge',
                 role: 'support',
-                why: 'Supports progress delta readout',
               },
             ]
           : []),
       ],
-      composition: {
-        focalPoint: 'center upper-mid focal band inside safe rect',
-        layout: SAMPLE_LAYOUTS[i % SAMPLE_LAYOUTS.length],
-        fgBgRole: 'high-contrast hero foreground over subtle tonal grid depth',
-        negativeSpace: 'clean 22% breathing room around typography edges',
-        safeZones: 'all text inside 8% safe margin inset',
-      },
-      camera: SAMPLE_CAMERAS[i % SAMPLE_CAMERAS.length],
-      motion: {
-        entrance: 'easeOutCubic settle over 0.45s from subtle Y offset',
-        emphasis: 'gentle breathing pulse + anchor counter reveal',
-        exit: 'soft fade glide into next transition',
-        animatedSubject: artId.replace(/-/g, ' '),
-        reason: 'Guides viewer attention directly to the key takeaway',
-      },
-      typography: {
-        hierarchy: 'bold headline on top band, medium body stat below hero',
-        emphasizedWords: ['Impact', `${12 + i * 4}%`],
-        numberTreatment: 'tabular accent pill highlight with steady contrast',
-      },
-      continuityNote: i > 0 ? `Connects smoothly from scene_${i} color & motion flow` : 'Establishes signature visual language',
       complexity: i === 0 || i === sceneCount - 1 ? 'high' : i % 2 === 0 ? 'medium' : 'low',
     };
   });
@@ -262,7 +242,7 @@ export function generateRealisticSamplePlanJson(opts: {
           : lang === 'ar'
             ? 'Noto Naskh Arabic'
             : 'Inter',
-    visualStyle: 'Crisp layered editorial Canvas 2D motion graphics with high contrast',
+    visualStyle: 'Editorial dark vector motion graphics',
     ...(opts.hasSharedDirection
       ? {}
       : {
@@ -303,13 +283,12 @@ export function generateRealisticSamplePlanJson(opts: {
           },
         }),
     continuityNotes: {
-      recurringSubjects: ['motorcycle', 'gauge indicator', 'laptop'],
+      recurringSubjects: ['motorcycle', 'gauge', 'laptop'],
       palette: ['#0b1020', '#171f36', '#38bdf8', '#f59e0b', '#f8fafc', '#94a3b8'],
       naming: { primaryMetric: 'Throughput Gain' },
-      visualStyle: 'Crisp layered vector motion',
+      visualStyle: 'Editorial dark vector motion',
       tone: 'Clear, authoritative, engaging',
     },
-    ...(beatsMeta ? { beatsMeta } : {}),
     scenes,
   };
 

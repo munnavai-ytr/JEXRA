@@ -395,6 +395,66 @@ export function validateGeneratedVideoCode(
     }
   }
 
+  // Non-blocking warnings for literal unknown layout/transition tokens
+  const knownLayouts = new Set([
+    'centered-hero',
+    'stacked-zones',
+    'split-vertical',
+    'split-left',
+    'split-right',
+    'data-stage',
+    'rule-of-thirds',
+    'poster',
+    'hero-center',
+    'top-bottom',
+    'diagram-flow',
+    'stat-stage',
+    'chart-stage',
+    'poster-quote',
+    'default',
+    'center',
+    'stacked',
+    'quote',
+  ]);
+  const layoutLiteralRe = /\bapi\s*\.\s*layout\s*\(\s*(?:'([^'\n]+)'|"([^"\n]+)")/g;
+  let layM: RegExpExecArray | null;
+  while ((layM = layoutLiteralRe.exec(noComments)) !== null) {
+    const rawLay = (layM[1] ?? layM[2] ?? '').trim().toLowerCase().replace(/[\s_]+/g, '-');
+    if (rawLay && !knownLayouts.has(rawLay)) {
+      warnings.push(`Unknown literal layout "${rawLay}" in api.layout(); will fall back safely.`);
+    }
+  }
+
+  const knownTrans = new Set([
+    'crossfade',
+    'accent-wipe',
+    'slide-left',
+    'scale-through',
+    'wipe-up',
+    'zoom-in',
+    'fade',
+    'dissolve',
+    'wipe',
+    'smooth-wipe',
+    'slide',
+    'push',
+    'zoom',
+    'scale',
+  ]);
+  const transLiteralRe =
+    /\bapi\s*\.\s*transition\s*\([^;\n]*?,\s*(?:'([^'\n]+)'|"([^"\n]+)")\s*(?:,\s*(?:'([^'\n]+)'|"([^"\n]+)"))?/g;
+  let trM: RegExpExecArray | null;
+  while ((trM = transLiteralRe.exec(noComments)) !== null) {
+    const tIn = (trM[1] ?? trM[2] ?? '').trim().toLowerCase().replace(/[\s_]+/g, '-');
+    const tOut = (trM[3] ?? trM[4] ?? '').trim().toLowerCase().replace(/[\s_]+/g, '-');
+    if (tIn && !knownTrans.has(tIn)) {
+      warnings.push(`Unknown literal transitionIn "${tIn}" in api.transition(); falls back to crossfade.`);
+    }
+    if (tOut && !knownTrans.has(tOut)) {
+      warnings.push(`Unknown literal transitionOut "${tOut}" in api.transition(); falls back to crossfade.`);
+    }
+  }
+
   // Check syntax validity when Function constructor is allowed in this JS environment
   if (errors.length === 0) {
     try {
