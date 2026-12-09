@@ -396,6 +396,7 @@ export interface AppSettings {
   /** Legacy field kept for reading/migrating saved settings */
   reviewWithAi?: boolean;
   theme: ThemePreference;
+  autoVoiceOnCreate: boolean;
 }
 
 export interface NewProjectDraft {

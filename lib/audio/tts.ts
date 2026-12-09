@@ -176,6 +176,7 @@ export async function generateGeminiTtsAudio(params: {
   apiKey: string;
   signal?: AbortSignal;
   onStatus?: (msg: string) => void;
+  maxQuotaRetries?: number;
   _fetch?: typeof fetch;
   _sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }): Promise<{
@@ -186,10 +187,6 @@ export async function generateGeminiTtsAudio(params: {
   const cleanText = params.text.trim();
   if (!cleanText) {
     throw new Error('ভয়েস জেনারেট করার জন্য ন্যারেশন টেক্সট লিখুন।');
-  }
-  const cleanKey = params.apiKey.trim();
-  if (!cleanKey) {
-    throw new Error('সেটিংসে আপনার Gemini API কী যোগ করুন।');
   }
   const cleanModel = params.modelId.replace(/^models\//, '').trim();
   if (!cleanModel) {
@@ -213,12 +210,18 @@ export async function generateGeminiTtsAudio(params: {
     };
   }
 
+  const cleanKey = params.apiKey.trim();
+  if (!cleanKey) {
+    throw new Error('সেটিংসে আপনার Gemini API কী যোগ করুন।');
+  }
+
   const fetchImpl = params._fetch ?? fetch;
   const sleepImpl = params._sleep ?? abortableSleep;
   const url = `${GEMINI_API_BASE}/models/${encodeURIComponent(cleanModel)}:generateContent`;
 
   let useSpeechMetadata = Boolean(cleanStyle);
-  let quotaRetried = false;
+  const maxQuotaRetries = Math.max(0, Math.round(params.maxQuotaRetries ?? 1));
+  let quotaRetriesUsed = 0;
 
   for (let attempt = 0; attempt < 3; attempt++) {
     if (params.signal?.aborted) {
@@ -283,8 +286,8 @@ export async function generateGeminiTtsAudio(params: {
 
       if (isQuota) {
         const waitMs = parseRetryDelayMs(res.status, res.headers, errText);
-        if (!quotaRetried) {
-          quotaRetried = true;
+        if (quotaRetriesUsed < maxQuotaRetries) {
+          quotaRetriesUsed += 1;
           const waitSec = Math.max(2, Math.round(waitMs / 1000));
           params.onStatus?.(
             `ফ্রি সীমা পূর্ণ হয়েছে — ${waitSec} সেকেন্ড অপেক্ষা করে আবার চেষ্টা করা হচ্ছে...`

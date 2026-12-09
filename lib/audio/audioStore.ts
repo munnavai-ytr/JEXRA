@@ -48,7 +48,7 @@ export function subscribeProjectAudioChanges(
   };
 }
 
-function notifyProjectAudioChange(projectId: string): void {
+export function notifyProjectAudioChange(projectId: string): void {
   for (const listener of audioChangeListeners) {
     try {
       listener(projectId);
@@ -68,7 +68,7 @@ export function createDefaultProjectAudioSettings(
 ): ProjectAudioSettings {
   return {
     projectId: getAudioKeyForProject(projectId),
-    sfxEnabled: false,
+    sfxEnabled: true,
     sfxStyle: 'subtle',
     sfxGain: 0.7,
     voiceSource: null,
@@ -178,29 +178,47 @@ export async function saveProjectAudioSettings(
   notifyProjectAudioChange(key);
 }
 
+async function loadRawProjectAudioRow(
+  db: IDBDatabase,
+  key: string
+): Promise<Partial<ProjectAudioSettings> | null> {
+  return new Promise<Partial<ProjectAudioSettings> | null>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_PROJECT_AUDIO, 'readonly');
+      const req = tx.objectStore(STORE_PROJECT_AUDIO).get(key);
+      req.onsuccess = () =>
+        resolve((req.result as Partial<ProjectAudioSettings> | undefined) ?? null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
 export async function migrateDraftAudioToProject(newProjectId: string): Promise<void> {
   const targetKey = newProjectId.trim();
   if (!targetKey || targetKey === ACTIVE_DRAFT_AUDIO_KEY) return;
   const db = await openAudioDb();
   if (!db) return;
 
-  const existingTarget = await loadProjectAudioSettings(targetKey);
-  if (existingTarget.voiceBytes || existingTarget.sfxEnabled) {
+  const existingTargetRow = await loadRawProjectAudioRow(db, targetKey);
+  if (
+    existingTargetRow &&
+    (Boolean(existingTargetRow.voiceBytes) || existingTargetRow.voiceSource === 'upload')
+  ) {
     return;
   }
 
-  const draftAudio = await loadProjectAudioSettings(ACTIVE_DRAFT_AUDIO_KEY);
-  const hasMeaningfulDraft =
-    Boolean(draftAudio.voiceBytes) ||
-    draftAudio.sfxEnabled ||
-    Boolean(draftAudio.voiceText?.trim());
-  if (!hasMeaningfulDraft) return;
+  const draftRow = await loadRawProjectAudioRow(db, ACTIVE_DRAFT_AUDIO_KEY);
+  if (!draftRow) return;
 
+  const defaults = createDefaultProjectAudioSettings(targetKey);
   await saveProjectAudioSettings({
-    ...draftAudio,
+    ...defaults,
+    ...(existingTargetRow ?? {}),
+    ...draftRow,
     projectId: targetKey,
   });
-  notifyProjectAudioChange(targetKey);
 }
 
 export async function clearDraftAudioSettings(): Promise<void> {

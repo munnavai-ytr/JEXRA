@@ -35,8 +35,10 @@ import {
   PREBUILT_GEMINI_VOICES,
   TtsQuotaError,
 } from '@/lib/audio/tts';
+import { resolveProjectNarrationText } from '@/lib/audio/autoVoice';
 import { loadEncryptedApiKey } from '@/lib/cryptoVault';
 import type { GeminiModel } from '@/lib/types';
+import { useAppStore } from '@/store/useAppStore';
 
 export interface AudioControlsPanelProps {
   projectId?: string;
@@ -73,6 +75,8 @@ export function AudioControlsPanel({
 }: AudioControlsPanelProps) {
   const audioKey = useMemo(() => getAudioKeyForProject(projectId), [projectId]);
   const ttsModels = useMemo(() => discoverTtsModels(availableModels), [availableModels]);
+  const autoVoiceOnCreate = useAppStore((s) => s.settings.autoVoiceOnCreate ?? true);
+  const updateSettings = useAppStore((s) => s.updateSettings);
 
   const [audioState, setAudioState] = useState<ProjectAudioSettings>(() =>
     createDefaultProjectAudioSettings(audioKey)
@@ -97,13 +101,10 @@ export function AudioControlsPanel({
   const fallbackSeedText = useMemo(() => {
     const script = (defaultScriptText || '').trim();
     if (script) return script;
-    if (Array.isArray(describeNarrations) && describeNarrations.length > 0) {
-      return describeNarrations
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .join('\n');
-    }
-    return '';
+    return resolveProjectNarrationText({
+      mode: 'describe',
+      describeNarrations,
+    });
   }, [defaultScriptText, describeNarrations]);
 
   const stopVoicePreview = useCallback(() => {
@@ -407,7 +408,7 @@ export function AudioControlsPanel({
         </div>
         <span className="text-[11px] font-medium text-[var(--jx-text-3)] shrink-0">
           {hasVoiceAudio && sfxActive
-            ? 'ভয়েস + সাউন্ড ইফেক্ট'
+            ? 'ভয়েস + সাউন্ড সহ প্রস্তুত'
             : hasVoiceAudio
               ? 'ভয়েস যুক্ত'
               : sfxActive
@@ -531,6 +532,34 @@ export function AudioControlsPanel({
           </div>
         </div>
 
+        {/* Auto-generate voice switch on Create */}
+        <div className="flex items-center justify-between gap-3 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3 py-2">
+          <div className="min-w-0">
+            <p className="text-xs font-medium text-[var(--jx-text)]">
+              Create করলে ভয়েস অটো তৈরি হবে
+            </p>
+            <p className="text-[11px] text-[var(--jx-text-3)]">
+              প্রতি Create-এ ১টা TTS অনুরোধ লাগে
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoVoiceOnCreate}
+            aria-label="Create করলে ভয়েস অটো তৈরি হবে"
+            onClick={() => updateSettings({ autoVoiceOnCreate: !autoVoiceOnCreate })}
+            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451] ${
+              autoVoiceOnCreate ? 'bg-[#F5C451]' : 'bg-zinc-600/50'
+            }`}
+          >
+            <span
+              className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition duration-150 ${
+                autoVoiceOnCreate ? 'translate-x-5' : 'translate-x-0'
+              }`}
+            />
+          </button>
+        </div>
+
         {/* Alignment & Timing Note */}
         <p className="text-[11px] leading-relaxed text-[var(--jx-text-3)]">
           বিঃদ্রঃ ভয়েস ০:০০ থেকে শুরু হয়; এই ভার্সনে দৃশ্য অনুযায়ী আলাদাভাবে সিঙ্ক করা নেই।
@@ -622,7 +651,11 @@ export function AudioControlsPanel({
                   <select
                     aria-label="Gemini TTS মডেল"
                     value={effectiveTtsModel}
-                    onChange={(e) => setSelectedTtsModel(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSelectedTtsModel(val);
+                      void persistAudioPatch({ voiceModel: val });
+                    }}
                     className="w-full min-h-[38px] rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] px-2.5 font-mono text-xs text-[var(--jx-text)] focus:outline-none"
                   >
                     {ttsModels.map((m) => (

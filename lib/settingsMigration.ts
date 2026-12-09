@@ -12,6 +12,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   quality: 'fast',
   reviewWithAi: false,
   theme: 'dark',
+  autoVoiceOnCreate: true,
 };
 
 function isValidResolution(val: unknown): val is VideoResolution {
@@ -84,6 +85,10 @@ export function migrateParsedSettings(rawInput: unknown): {
     quality: migratedQuality,
     reviewWithAi: migratedQuality === 'best',
     theme: isValidTheme(parsed.theme) ? parsed.theme : DEFAULT_APP_SETTINGS.theme,
+    autoVoiceOnCreate:
+      typeof parsed.autoVoiceOnCreate === 'boolean'
+        ? parsed.autoVoiceOnCreate
+        : DEFAULT_APP_SETTINGS.autoVoiceOnCreate,
   };
 
   return {

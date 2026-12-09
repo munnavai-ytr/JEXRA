@@ -101,6 +101,7 @@ import {
   migrateDraftAudioToProject,
   subscribeProjectAudioChanges,
 } from '@/lib/audio/audioStore';
+import { runAutoVoiceForProject } from '@/lib/audio/autoVoice';
 
 const SkillSheet = dynamic(
   () => import('@/components/skills/SkillSheet').then((m) => m.SkillSheet),
@@ -213,6 +214,7 @@ export function NewProjectView() {
   const [audioEditorOpen, setAudioEditorOpen] = useState(false);
   const [audioModalOpen, setAudioModalOpen] = useState(false);
   const [hasProjectAudio, setHasProjectAudio] = useState(false);
+  const [hasVoiceAndSfx, setHasVoiceAndSfx] = useState(false);
   const [aiEditPrompt, setAiEditPrompt] = useState('');
   const [isAiEditing, setIsAiEditing] = useState(false);
   const [aiEditScanY, setAiEditScanY] = useState(0);
@@ -234,6 +236,7 @@ export function NewProjectView() {
         const hasV = Boolean(cfg.voiceBytes && cfg.voiceBytes.byteLength > 0);
         const hasS = cfg.sfxEnabled && cfg.sfxStyle !== 'off';
         setHasProjectAudio(hasV || hasS);
+        setHasVoiceAndSfx(hasV && hasS);
       });
     };
     syncAudioBadge();
@@ -597,7 +600,7 @@ export function NewProjectView() {
       });
 
       if (!latestDraft.id && result.record.id) {
-        void migrateDraftAudioToProject(result.record.id).catch(() => undefined);
+        await migrateDraftAudioToProject(result.record.id).catch(() => undefined);
       }
       setDraft({ id: result.record.id, title: result.record.title });
 
@@ -836,6 +839,56 @@ export function NewProjectView() {
     }
   };
 
+  const handleRetryVoice = useCallback(
+    async (retryParams: {
+      projectId?: string;
+      mode: ContentInputMode;
+      scriptText: string;
+      describeNarrations?: string[];
+    }) => {
+      async function executeRetry(): Promise<void> {
+        const currentModels = useAppStore.getState().models;
+        const targetPid = retryParams.projectId ?? useAppStore.getState().draft.id;
+        const res = await runAutoVoiceForProject({
+          projectId: targetPid,
+          mode: retryParams.mode,
+          scriptText: retryParams.scriptText,
+          describeNarrations: retryParams.describeNarrations,
+          availableModels: currentModels,
+          autoVoiceOnCreate: true,
+          isManualRetry: true,
+        });
+
+        if (res.status === 'generated' || res.status === 'reused_cache') {
+          addToast({
+            type: 'success',
+            title: 'ভয়েস যুক্ত হয়েছে',
+            message:
+              res.status === 'reused_cache'
+                ? 'সংরক্ষিত ক্যাশ থেকে ভয়েস লোড করা হয়েছে।'
+                : 'AI ভয়েস ভিডিওর সাথে যুক্ত হয়েছে।',
+          });
+        } else if (res.status === 'error') {
+          addToast({
+            type: 'warning',
+            durationMs: 9000,
+            title: res.isQuotaError
+              ? 'ভয়েস তৈরি করা যায়নি (Quota সীমা)'
+              : 'ভয়েস তৈরি করা যায়নি',
+            message: res.errorMessage,
+            actionLabel: 'ভয়েস পুনরায় চেষ্টা করুন',
+            onAction: () => {
+              void executeRetry();
+            },
+          });
+        }
+      }
+
+      await executeRetry();
+    },
+    [addToast]
+  );
+
   const handleGenerate = async (opts?: {
     overrideModel?: string;
     skipSkill?: boolean;
@@ -1038,14 +1091,15 @@ export function NewProjectView() {
           });
         },
         onProgress: (p) => {
+          const reserveVoicePct = latestSettings.autoVoiceOnCreate !== false ? 95 : 99;
           setGenProgress((prev) => ({
             ...p,
             percent:
               p.stage === 'error'
                 ? Math.max(prev.percent ?? 0, activeCheckpointRef.current?.lastPercent ?? 0)
                 : p.percent >= 100
-                  ? 100
-                  : Math.min(99, Math.max(prev.percent ?? 0, p.percent)),
+                  ? reserveVoicePct
+                  : Math.min(reserveVoicePct, Math.max(prev.percent ?? 0, p.percent)),
           }));
         },
         onToast: addToast,
@@ -1090,11 +1144,8 @@ export function NewProjectView() {
         generatedModelUsed: modelUsed,
         ...provenancePatch,
       });
-      setCurrentTime(0);
-      setShowEditorPane(false);
-      setGenProgress({ stage: 'idle', message: '', percent: 100, modelUsed });
 
-      // Update project row to status "ready" with generated video code JSON
+      // Update project row to status "ready" BEFORE voice attachment so finalProjectId & draft migration are settled
       if (user) {
         try {
           const readySave = await persistProjectToSupabase({
@@ -1122,6 +1173,80 @@ export function NewProjectView() {
           });
         }
       }
+
+      const willRunAutoVoice = useAppStore.getState().settings.autoVoiceOnCreate !== false;
+      if (willRunAutoVoice) {
+        setGenProgress({
+          stage: 'voice',
+          stageLabel: 'ভয়েস তৈরি',
+          message: 'AI ভয়েস তৈরি হচ্ছে...',
+          percent: 96,
+          modelUsed,
+          completedStages: [...PIPELINE_STAGE_ORDER],
+        });
+
+        const voiceNarrations =
+          generatedNarrations ??
+          sceneDoc?.scenes.map((s) => s.narration).filter(Boolean);
+        const finalProjectId = useAppStore.getState().draft.id;
+
+        const voiceResult = await runAutoVoiceForProject({
+          projectId: finalProjectId,
+          mode: activeMode,
+          scriptText: latestDraft.scriptText,
+          describeNarrations: voiceNarrations,
+          availableModels: useAppStore.getState().models,
+          autoVoiceOnCreate: true,
+          signal: controller.signal,
+          onStatus: (voiceMsg) => {
+            setGenProgress({
+              stage: 'voice',
+              stageLabel: 'ভয়েস তৈরি',
+              message: voiceMsg,
+              percent: 97,
+              modelUsed,
+              completedStages: [...PIPELINE_STAGE_ORDER],
+            });
+          },
+        });
+
+        if (voiceResult.status === 'skipped_empty') {
+          addToast({
+            type: 'info',
+            title: 'ভয়েস তৈরির জন্য ন্যারেশন টেক্সট নেই',
+            message: 'ন্যারেশন টেক্সট খালি থাকায় ভয়েস ছাড়া ভিডিও তৈরি হয়েছে।',
+          });
+        } else if (voiceResult.status === 'error' || voiceResult.status === 'cancelled') {
+          addToast({
+            type: 'warning',
+            durationMs: 9000,
+            title:
+              voiceResult.status === 'cancelled'
+                ? 'ভয়েস তৈরি বাতিল হয়েছে'
+                : voiceResult.isQuotaError
+                  ? 'ভয়েস তৈরি করা যায়নি (Quota সীমা)'
+                  : 'ভয়েস তৈরি করা যায়নি',
+            message:
+              voiceResult.status === 'cancelled'
+                ? 'ভিডিও প্রস্তুত আছে; প্রিভিউ থেকে আবার ভয়েস তৈরি করতে পারবেন।'
+                : voiceResult.errorMessage,
+            actionLabel: 'ভয়েস পুনরায় চেষ্টা করুন',
+            onAction: () => {
+              void handleRetryVoice({
+                projectId: finalProjectId,
+                mode: activeMode,
+                scriptText: latestDraft.scriptText,
+                describeNarrations: voiceNarrations,
+              });
+            },
+          });
+        }
+      }
+
+      setCurrentTime(0);
+      setShowEditorPane(false);
+      setGenProgress({ stage: 'idle', message: '', percent: 100, modelUsed });
+      setGenerating(false);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         clearActiveCheckpointRef();
@@ -1521,7 +1646,8 @@ Rules:
   const isGenerating =
     genProgress.stage === 'plan' ||
     genProgress.stage === 'scenes' ||
-    genProgress.stage === 'preview';
+    genProgress.stage === 'preview' ||
+    genProgress.stage === 'voice';
 
   const imagePreviewSrc = draft.uploadedImageDataUrl || indexedDbPreviewUrl;
 
@@ -1671,6 +1797,10 @@ Rules:
             type="button"
             onClick={() => {
               handleCancelGeneration();
+              if (genProgress.stage === 'voice' && (draft.generatedVideoCode || draft.generatedScene)) {
+                setShowEditorPane(false);
+                setGenProgress({ stage: 'idle', message: '', percent: 100 });
+              }
               setGenerating(false);
             }}
             className="text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] px-3 py-2 transition-colors duration-150 ease-out"
@@ -1708,10 +1838,16 @@ Rules:
               genProgress.completedStages?.includes(step.id)
             );
             const done =
+              genProgress.stage === 'voice' ||
               savedStatus === 'COMPLETED' ||
               completedInProgress ||
               (!isErrorStage && (pct >= 100 || activeChecklistStep > idx));
-            const active = !isErrorStage && !done && pct < 100 && activeChecklistStep === idx;
+            const active =
+              genProgress.stage !== 'voice' &&
+              !isErrorStage &&
+              !done &&
+              pct < 100 &&
+              activeChecklistStep === idx;
             const label =
               idx === 0 && generatingWithSkill
                 ? done
@@ -1748,6 +1884,28 @@ Rules:
               </div>
             );
           })}
+          {(settings.autoVoiceOnCreate !== false || genProgress.stage === 'voice') && (
+            <div className="flex items-center gap-3 text-sm transition-colors duration-150 ease-out">
+              <span className="w-5 h-5 flex items-center justify-center shrink-0">
+                {!isErrorStage && pct >= 100 ? (
+                  <Check className="w-4 h-4 text-[var(--jx-accent)]" />
+                ) : !isErrorStage && genProgress.stage === 'voice' ? (
+                  <span className="w-2.5 h-2.5 rounded-full bg-[var(--jx-accent)] animate-pulse" />
+                ) : (
+                  <span className="w-2 h-2 rounded-full bg-[var(--jx-border)]" />
+                )}
+              </span>
+              <span
+                className={
+                  genProgress.stage === 'voice' || (!isErrorStage && pct >= 100)
+                    ? 'font-medium text-[var(--jx-text)]'
+                    : 'text-[var(--jx-text-3)]'
+                }
+              >
+                ভয়েস তৈরি হচ্ছে
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Percent + remaining time + model name */}
@@ -2424,11 +2582,17 @@ Rules:
                 aria-expanded={audioEditorOpen}
                 className="w-full min-h-[44px] px-4 flex items-center justify-between gap-2 text-xs font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)]/60 transition-colors"
               >
-                <span className="inline-flex items-center gap-2">
-                  <Volume2 className="w-4 h-4 text-[#F5C451]" />
+                <span className="inline-flex items-center gap-2 min-w-0">
+                  <Volume2 className="w-4 h-4 text-[#F5C451] shrink-0" />
                   <span>অডিও ও ভয়েস</span>
-                  {hasProjectAudio && (
-                    <span className="w-2 h-2 rounded-full bg-[#F5C451]" aria-hidden="true" />
+                  {hasVoiceAndSfx ? (
+                    <span className="text-[11px] font-medium text-emerald-400 truncate">
+                      ভয়েস + সাউন্ড সহ প্রস্তুত
+                    </span>
+                  ) : (
+                    hasProjectAudio && (
+                      <span className="w-2 h-2 rounded-full bg-[#F5C451]" aria-hidden="true" />
+                    )
                   )}
                 </span>
                 <ChevronDown

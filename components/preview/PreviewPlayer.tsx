@@ -10,6 +10,7 @@ import {
   Play,
   Repeat,
   RotateCcw,
+  Volume2,
 } from 'lucide-react';
 import type { GeneratedVideoCode } from '@/lib/codeVideo/types';
 import {
@@ -123,6 +124,7 @@ export function PreviewPlayer({
   }, [videoCode, sceneDoc]);
 
   const [audioDurationSec, setAudioDurationSec] = useState(0);
+  const [hasVoiceAndSfx, setHasVoiceAndSfx] = useState(false);
 
   const audioKey = useMemo(() => getAudioKeyForProject(projectId), [projectId]);
   const audioSettingsRef = useRef<ProjectAudioSettings>(createDefaultProjectAudioSettings(audioKey));
@@ -502,6 +504,9 @@ export function PreviewPlayer({
       void loadProjectAudioSettings(audioKey).then(async (loaded) => {
         if (!active) return;
         audioSettingsRef.current = loaded;
+        const hasV = Boolean(loaded.voiceBytes && loaded.voiceBytes.byteLength > 0);
+        const hasS = loaded.sfxEnabled && loaded.sfxStyle !== 'off';
+        setHasVoiceAndSfx(hasV && hasS);
 
         if (voiceGainNodeRef.current) {
           voiceGainNodeRef.current.gain.value = Math.max(0, Math.min(1.5, loaded.voiceGain));
@@ -725,6 +730,12 @@ export function PreviewPlayer({
             {activeMeta.aspect} · {activeMeta.width}×{activeMeta.height} ·{' '}
             {activeMeta.sceneCount} {activeMeta.sceneCount === 1 ? 'scene' : 'scenes'}
           </p>
+          {hasVoiceAndSfx && (
+            <span className="mt-1 inline-flex items-center gap-1 rounded-md bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
+              <Volume2 className="w-3 h-3 shrink-0" />
+              <span>ভয়েস + সাউন্ড সহ প্রস্তুত</span>
+            </span>
+          )}
         </div>
 
         <button
