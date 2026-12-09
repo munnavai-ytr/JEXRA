@@ -1,16 +1,3 @@
-import { SANDBOX_ART_LIBRARY_SOURCE } from './artLibrarySource';
-export {
-  ART_CATALOG_ENTRIES,
-  ART_CATALOG_IDS,
-  findBestCatalogMatchForSubject,
-  formatArtCatalogPromptSummary,
-  getCatalogArtEntry,
-  isCatalogArtId,
-  resolveCatalogArtId,
-  type ArtCatalogEntry,
-  type ArtCategory,
-} from './artCatalogMeta';
-
 /**
  * Pure deterministic ES2020 helper source injected into both:
  * 1) the opaque-origin sandboxed iframe runtime, and
@@ -1857,17 +1844,6 @@ function createVideoRuntimeApi() {
     captionWords: motionCaptionWords
   };
 
-  ${SANDBOX_ART_LIBRARY_SOURCE}
-
-  var artModule = createArtModule({
-    clamp: clamp,
-    lerp: lerp,
-    rgba: rgba,
-    mixColor: mixColor,
-    roundRect: roundRect,
-    drawPolygon: drawPolygon
-  });
-
   return {
     clamp: clamp,
     lerp: lerp,
@@ -1909,8 +1885,7 @@ function createVideoRuntimeApi() {
     layout: layoutHelper,
     cam: camHelper,
     transition: transitionHelper,
-    motion: motionHelper,
-    art: artModule
+    motion: motionHelper
   };
 }
 `;

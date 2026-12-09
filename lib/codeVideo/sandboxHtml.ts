@@ -260,13 +260,6 @@ export function buildSandboxIframeHtml(): string {
             msg.meta
           );
         }
-        if (api && api.art) {
-          if (Array.isArray(videoMeta.palette)) {
-            api.art.setDefaultPalette(videoMeta.palette);
-          }
-          api.art.setLowEnd(Boolean(videoMeta.lowEndMode));
-          api.art.registerCustomSpecs(videoMeta.customArtSpecs || {});
-        }
         if (Array.isArray(msg.imageEntries)) {
           for (var i = 0; i < msg.imageEntries.length; i++) {
             var item = msg.imageEntries[i];

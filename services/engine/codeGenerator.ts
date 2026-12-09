@@ -71,16 +71,6 @@ import {
   GeneratedVideoCodeSchema,
 } from '@/lib/codeVideo/types';
 import {
-  findBestCatalogMatchForSubject,
-  formatArtCatalogPromptSummary,
-  resolveCatalogArtId,
-} from '@/lib/codeVideo/artCatalogMeta';
-import type {
-  CustomVectorArtSpec,
-  SceneArtEntry,
-} from '@/lib/codeVideo/customArtTypes';
-import { resolveCustomHeroArt } from '@/lib/engine/customArt';
-import {
   computeCoverageRepairMaxOutputTokens,
   computePlanMaxOutputTokens,
   computePlanRetryMaxOutputTokens,
@@ -351,7 +341,7 @@ interface PlannedCodeScene {
   transitionOut?: string;
   continuityNote?: string;
   complexity?: ComplexityLevel;
-  art?: SceneArtEntry[];
+  visual?: string;
 }
 
 interface CreativeCodePlan {
@@ -362,86 +352,15 @@ interface CreativeCodePlan {
   fontFamily: string;
   visualStyle: string;
   creativeDirection?: CreativeDirection;
-  customArtSpecs?: Record<string, CustomVectorArtSpec>;
   scenes: PlannedCodeScene[];
   continuityNotes?: ContinuityNotes;
   scriptMap?: ScriptMap;
 }
 
-function normalizeSceneArtEntries(raw: unknown): SceneArtEntry[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const out: SceneArtEntry[] = [];
-  for (const item of raw.slice(0, 4)) {
-    if (!item || typeof item !== 'object') continue;
-    const obj = item as Record<string, unknown>;
-    const subject =
-      typeof obj.subject === 'string' && obj.subject.trim()
-        ? obj.subject.trim().slice(0, 120)
-        : '';
-    if (!subject) continue;
-    let artId: string | null = null;
-    if (obj.artId === null || obj.artId === undefined || obj.artId === '') {
-      artId = null;
-    } else if (typeof obj.artId === 'string') {
-      const trimmed = obj.artId.trim();
-      if (!trimmed || trimmed.toLowerCase() === 'null') {
-        artId = null;
-      } else {
-        const canonical = resolveCatalogArtId(trimmed);
-        artId = canonical ?? trimmed.toLowerCase().slice(0, 60);
-      }
-    }
-    const rawRole = typeof obj.role === 'string' ? obj.role.trim().toLowerCase() : 'hero';
-    const role: SceneArtEntry['role'] =
-      rawRole === 'support' || rawRole === 'background' ? rawRole : 'hero';
-    const why =
-      typeof obj.why === 'string' && obj.why.trim() ? obj.why.trim().slice(0, 180) : undefined;
-    out.push({ subject, artId, role, ...(why ? { why } : {}) });
-  }
-  return out.length > 0 ? out : undefined;
-}
-
-function summarizePlanArtTelemetry(
-  plan: CreativeCodePlan,
-  report: ReportAccumulator,
-  extra?: {
-    fallbacksCount?: number;
-    validationNotes?: string[];
-    artCallTokens?: number;
-    artCallTimeMs?: number;
-  }
-): void {
-  const artIdsByScene: Record<string, string[]> = {};
-  let catalogHits = 0;
-  const customKeys = new Set(Object.keys(plan.customArtSpecs ?? {}));
-  for (const sc of plan.scenes) {
-    const ids: string[] = [];
-    for (const a of sc.art ?? []) {
-      if (!a.artId) continue;
-      ids.push(a.artId);
-      if (!customKeys.has(a.artId) && resolveCatalogArtId(a.artId)) {
-        catalogHits += 1;
-      }
-    }
-    if (ids.length > 0) {
-      artIdsByScene[sc.id] = ids;
-    }
-  }
-  report.artIdsByScene = artIdsByScene;
-  report.artCatalogHits = catalogHits;
-  report.artCustomSpecsCount = customKeys.size;
-  if (extra?.fallbacksCount !== undefined || report.artFallbacksCount === undefined) {
-    report.artFallbacksCount = extra?.fallbacksCount ?? report.artFallbacksCount ?? 0;
-  }
-  if (extra?.validationNotes && extra.validationNotes.length > 0) {
-    report.artSpecValidationNotes = [...extra.validationNotes];
-  }
-  if (extra?.artCallTokens !== undefined) {
-    report.artCallTokens = (report.artCallTokens ?? 0) + extra.artCallTokens;
-  }
-  if (extra?.artCallTimeMs !== undefined) {
-    report.artCallTimeMs = (report.artCallTimeMs ?? 0) + extra.artCallTimeMs;
-  }
+function normalizeSceneVisual(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const words = raw.trim().split(/\s+/).filter(Boolean).slice(0, 12);
+  return words.length > 0 ? words.join(' ').slice(0, 120) : undefined;
 }
 
 interface PlanBeatMetaEntry {
@@ -673,7 +592,7 @@ function normalizePlannedScenes(
       typeof raw.continuityNote === 'string' && raw.continuityNote.trim()
         ? raw.continuityNote.trim().slice(0, 140)
         : undefined;
-    const art = normalizeSceneArtEntries(raw.art);
+    const visual = normalizeSceneVisual(raw.visual);
 
     normalized.push({
       id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `scene_${i + 1}`,
@@ -727,7 +646,7 @@ function normalizePlannedScenes(
       ...(transitionOutRaw ? { transitionOut: transitionOutRaw } : {}),
       ...(continuityNote ? { continuityNote } : {}),
       ...(complexity ? { complexity } : {}),
-      ...(art ? { art } : {}),
+      ...(visual ? { visual } : {}),
     });
   }
 
@@ -1189,11 +1108,8 @@ Creative Director & Quality Rules:
 
   if (compactSchema) {
     promptParts.push(
-      `Built-in Vector Art IDs (use exact artId slug in scenes[i].art when depicting recognizable objects):\n${formatArtCatalogPromptSummary()}`
-    );
-    promptParts.push(
       `COMPACT SCHEMA MODE (keep output concise so EVERY required scene & beat finishes inside the token limit):
-- Keep visualConcept <= 10 words, primaryText concise, secondaryText <= 14 words. Vary layout & transitionIn every scene.
+- Keep visualConcept <= 10 words, visual (optional, <= 12 words: main thing to draw in that scene), primaryText concise, secondaryText <= 14 words. Vary layout & transitionIn every scene.
 - Output ONLY these required fields (OMIT verbose descriptions):
 { "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, ${
         hasSharedDir
@@ -1201,7 +1117,7 @@ Creative Director & Quality Rules:
           : '"creativeDirection": { "contentKind": "education|tech|business|story|news|how-to|abstract", "artDirection": string, "paletteRoles": { "background": hex, "backgroundAlt": hex, "surface": hex, "accent": hex, "accent2": hex, "text": hex, "muted": hex }, "transitionVocabulary": string[] }, '
       }"scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
         analysis.inputMode === 'script' ? '"beatIds": string[], ' : '"narration": string, '
-      }"visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "layout": "${layoutListText}", "camera": "push-in|pan|parallax|none", "transition": string, "transitionIn": string, "transitionOut": string, "motion": "fade-rise+float|pop+pulse|slide-left+sway|slide-right+orbit", "mainSubject": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "art": [{ "subject": string, "artId": string | null, "role": "hero" }] }] }.`
+      }"visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "layout": "${layoutListText}", "camera": "push-in|pan|parallax|none", "transition": string, "transitionIn": string, "transitionOut": string, "motion": "fade-rise+float|pop+pulse|slide-left+sway|slide-right+orbit", "mainSubject": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "visual"?: string }] }.`
     );
   } else {
     const directionSchemaHint = hasSharedDir
@@ -1209,13 +1125,9 @@ Creative Director & Quality Rules:
       : '"creativeDirection": { "contentKind": "education|tech|business|story|news|how-to|abstract", "artDirection": string, "paletteRoles": { "background": hex, "backgroundAlt": hex, "surface": hex, "accent": hex, "accent2": hex, "text": hex, "muted": hex }, "typeSystem": { "fontFamily": string, "headlineWeight": 800, "bodyWeight": 500, "headlineFloorRatio": 0.07, "bodyFloorRatio": 0.04, "captionFloorRatio": 0.032, "numberTreatment": string, "keywordEmphasis": string }, "motionLanguage": { "feel": "calm|snappy|editorial|kinetic", "easingFamily": "easeOutCubic|easeInOutCubic|easeOutQuart|spring", "movementCadence": string }, "pacing": { "hookLengthSec": number, "avgSceneLengthSec": number, "density": "spacious|balanced|dense" }, "transitionVocabulary": string[], "complexityBudget": "low|medium|high" }, ';
 
     promptParts.push(
-      `Built-in Vector Illustration Catalog (prefer these exact artId slugs in scenes[i].art):\n${formatArtCatalogPromptSummary()}\nRule: For recognizable objects/devices/people/transport/icons, include "art": [{ "subject": string, "artId": string | null, "role": "hero|support|background" }]. Use artId: null ONLY if missing from catalog. Avoid consecutive hero artId repeats unless marked via continuityNote.`
-    );
-
-    promptParts.push(
-      `Use SHORT choreography tokens (do NOT emit verbose prose inside layout/motion).\nReturn JSON with keys: { "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, ${directionSchemaHint}"continuityNotes": { "recurringSubjects": string[], "palette": string[], "naming": Record<string,string>, "visualStyle": string, "tone": string }, "scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
+      `Use SHORT choreography tokens (do NOT emit verbose prose inside layout/motion). Optionally set "visual" (max 12 words) to name the main thing to draw in that scene.\nReturn JSON with keys: { "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, ${directionSchemaHint}"continuityNotes": { "recurringSubjects": string[], "palette": string[], "naming": Record<string,string>, "visualStyle": string, "tone": string }, "scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
         analysis.inputMode === 'script' ? '"beatIds": string[], ' : '"narration": string, '
-      }"visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "layout": "${layoutListText}", "camera": "push-in|pan|parallax|none", "transition": string, "transitionIn": string, "transitionOut": string, "motion": "fade-rise+float|pop+pulse|slide-left+sway|slide-right+orbit", "mainSubject": string, "emphasisTarget": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "art": [{ "subject": string, "artId": string | null, "role": "hero|support|background" }], "complexity": "low|medium|high", "continuityNote"?: string }] }.`
+      }"visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "layout": "${layoutListText}", "camera": "push-in|pan|parallax|none", "transition": string, "transitionIn": string, "transitionOut": string, "motion": "fade-rise+float|pop+pulse|slide-left+sway|slide-right+orbit", "mainSubject": string, "emphasisTarget": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "visual"?: string, "complexity": "low|medium|high", "continuityNote"?: string }] }.`
     );
   }
 
@@ -1337,14 +1249,14 @@ RUNTIME ARGUMENTS AVAILABLE:
    - Color: rgba(hex, alpha), mixColor(colorA, colorB, t)
    - Choreography Helpers (STRONGLY PREFERRED — eliminates boilerplate & creates varied dynamic motion):
      * api.layout(name, state, opts?) -> { name, isPortrait, align, safe, badge, title, hero, caption, stage, accentBar }
-       Responsive non-overlapping rects strictly inside \`safe\` (portrait: \`centered-hero\`, \`stacked-zones\`, \`split-vertical\`, \`data-stage\`, \`rule-of-thirds\`, \`poster\` with \`hero.w\` 41-59% of frame width; landscape: \`split-left\`, \`centered-hero\`, \`split-right\`, \`data-stage\`, \`rule-of-thirds\`, \`poster\`). Every rect has \`.size\` for \`api.art.draw\`.
+       Responsive non-overlapping rects strictly inside \`safe\` (portrait: \`centered-hero\`, \`stacked-zones\`, \`split-vertical\`, \`data-stage\`, \`rule-of-thirds\`, \`poster\` with \`hero.w\` 41-59% of frame width; landscape: \`split-left\`, \`centered-hero\`, \`split-right\`, \`data-stage\`, \`rule-of-thirds\`, \`poster\`). Every rect has \`.size\` for sizing visuals cleanly inside \`L.hero\`.
      * api.transition(ctx, state, t, start, end, transIn, transOut, (info) => { ... }, opts?) -> info { active, visible, localT, duration, progress, enter, exit, opacity }
        Runs smooth 0.4-0.6s scene transitions ("crossfade"|"accent-wipe"|"slide-left"|"scale-through"|"wipe-up"|"zoom-in") and invokes drawFn ONLY when visible. Pass \`{ accentColor }\` in opts for accent wipes!
      * api.cam(ctx, state, localT, dur, mode, (camState) => { ... }, opts?) & api.cam.layer(ctx, state, localT, dur, depth, drawFn)
        Applies continuous camera motion ("push-in"|"pan"|"parallax"|"none" gentle breathe) so NO scene ever looks frozen still.
      * api.motion:
        - entrance(localT, preset, opts?) -> { alpha, dx, dy, scale } ("fade-rise"|"pop"|"slide-left"|"slide-right")
-       - idle(localT, preset, opts?) -> { dx, dy, scale, rot, pulse } ("float"|"pulse"|"sway"|"orbit") — keeps hero art & accents alive throughout the scene!
+       - idle(localT, preset, opts?) -> { dx, dy, scale, rot, pulse } ("float"|"pulse"|"sway"|"orbit") — keeps hero visuals & accents alive throughout the scene!
        - emphasis(localT, dur, preset, opts?) -> { active, intensity, scale, underlineProgress, glowAlpha }
        - exit(localT, dur, preset, opts?) -> { progress, alpha, dx, dy, scale }
        - stagger(index, localT, opts?) -> { alpha, dx, dy, scale } (sequential card/badge/bar stagger)
@@ -1355,9 +1267,6 @@ RUNTIME ARGUMENTS AVAILABLE:
      * drawTextInRect(ctx, text, rect, opts?) -> { fontSize, lines, totalHeight, overflowed }
      * drawTextBox(ctx, text, opts), measureTextBox(ctx, text, opts)
      * roundRect, drawPolygon, drawArrow, drawProgressRing, drawGridBackground, drawGlowOrb, drawCoverImage, fontStack, sceneTiming
-   - Vector Illustration Library \`api.art\`:
-     * api.art.draw(ctx, id, { x, y, size, t, pose?, flip?, colors?, shadow?, alpha?, lowDetail? }) -> { bounds, anchors }
-     * api.art.has(id), api.art.compose.{ capsule, wheel, gear, cloud, bubble, panel, arrowCurve, path }
 
 PREFERRED IDIOMATIC SCENE LOOP:
   for (const sc of SCENES) {
@@ -1367,7 +1276,7 @@ PREFERRED IDIOMATIC SCENE LOOP:
         const ent = api.motion.entrance(info.localT, sc.entrance);
         const idl = api.motion.idle(info.localT, sc.idle, { S: L.safe.S });
         const emp = api.motion.emphasis(info.localT, info.duration, sc.emphasis);
-        // Render L.badge (with stagger(0)), L.title, animated art/chart/diagram inside L.hero (scaled/shifted by idl), and L.caption (drawCard + motion.captionWords or drawTextInRect)!
+        // Render L.badge (with stagger(0)), L.title, custom Canvas 2D illustration/chart/diagram inside L.hero (scaled/shifted by idl), and L.caption (drawCard + motion.captionWords or drawTextInRect)!
       });
     }, { accentColor: PAL.accent });
   }
@@ -1377,9 +1286,9 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
 2. MUST BE 100% DETERMINISTIC from state.t: Precompute static particle/node arrays ONCE at top level using api.createRng(12345). Inside renderFrame(ctx, state, api), NEVER mutate shared global scene arrays or depend on previous frames.
 3. SAFE LAYOUT & NO COLLISIONS: ALWAYS use \`api.layout(sc.layout, state)\` to position \`L.badge\`, \`L.title\`, \`L.hero\`, and \`L.caption\` rather than repeating one fixed Y coordinate across scenes! Keep entrance slide travel gentle (\`<= L.safe.S * 0.05\`).
 4. CARDS & INTERNAL PADDING: Whenever drawing a card, call \`const inner = api.drawCard(ctx, cardRect, ...)\` and render text inside \`inner\` using \`api.drawTextInRect\` or \`api.motion.captionWords\`. Never place text at \`card.x\` with \`align: 'center'\`.
-5. CONTINUOUS INNER-SCENE MOTION: Use \`api.cam\` + \`api.motion.idle\` + \`api.motion.stagger\` so every scene has continuous living motion (drifting particles/grid, floating/pulsing hero art, animated progress gauges/bars, word highlights) — NEVER leave any scene visually static for >1s.
+5. CONTINUOUS INNER-SCENE MOTION: Use \`api.cam\` + \`api.motion.idle\` + \`api.motion.stagger\` so every scene has continuous living motion (drifting particles/grid, floating/pulsing hero visuals, animated progress gauges/bars, word highlights) — NEVER leave any scene visually static for >1s.
 6. ZERO BLANK FRAMES & REAL TRANSITIONS: Paint a full opaque multi-stop background gradient + subtle drifting \`drawGridBackground\` / \`drawGlowOrb\` across [0, duration] BEFORE drawing scenes. Execute each scene's planned \`transitionIn\` / \`transitionOut\` through \`api.transition(...)\` (not raw opacity fade alone!).
-7. VISUAL VARIETY & BUILT-IN ART: Match each scene's \`visualMedium\` and \`motif\`. Whenever a scene has \`art\` entries (or depicts recognizable subjects like motorcycle, fuel-pump, laptop, shield-check, lock, phone, database, terminal-window, etc.), call \`api.art.draw(ctx, artId, { x: L.hero.cx + idl.dx, y: L.hero.cy + idl.dy, size: L.hero.size * 0.88 * idl.scale, t: state.t })\` and attach badges/labels/arrows to returned \`anchors\` — NEVER hand-draw those subjects from raw paths!
+7. BESPOKE CANVAS 2D PRIMITIVES: Match each scene's \`visualMedium\`, \`motif\`, and optional \`visual\` inside \`L.hero\`/\`L.stage\`. Every object is drawn in code from Canvas 2D primitives (paths, arcs, gradients, shadows); define each recurring object once as a function and reuse it so it looks the same across scenes.
 8. TYPOGRAPHY & LANGUAGE SAFETY: Use \`api.drawTextInRect\`, \`api.motion.captionWords\`, or \`api.drawTextBox\` with \`fontFamily: "${plan.fontFamily}"\`, \`language: "${plan.language}"\`, ${isComplexIndicOrArabic ? 'lineHeight >= 1.34' : 'lineHeight >= 1.24'}, readable mobile font sizes (titles >= \`L.safe.S * 0.052\`, body >= \`L.safe.S * 0.032\`), and NEVER emit raw \`ctx.fillText\` or English placeholder text inside non-English scenes.`;
 
   const compactDirection = plan.creativeDirection
@@ -1416,22 +1325,11 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
     ...(s.visualMedium ? { visualMedium: s.visualMedium } : {}),
     ...(s.mainSubject ? { mainSubject: s.mainSubject } : {}),
     ...(s.emphasisTarget ? { emphasisTarget: s.emphasisTarget } : {}),
-    ...(s.art ? { art: s.art } : {}),
+    ...(s.visual ? { visual: s.visual } : {}),
     ...(s.typography ? { typography: s.typography } : {}),
     ...(s.continuityNote ? { continuityNote: s.continuityNote } : {}),
     ...(s.complexity ? { complexity: s.complexity } : {}),
   }));
-
-  const customSpecsList = Object.values(plan.customArtSpecs ?? {});
-  const customArtInfoBlock =
-    customSpecsList.length > 0
-      ? `Custom Registered Vector Art IDs available via api.art.draw(ctx, id, ...):\n${customSpecsList
-          .map(
-            (sp) =>
-              `- "${sp.id}"${sp.subject ? ` (${sp.subject})` : ''} [anchors: ${Object.keys(sp.anchors || { center: 1 }).join(', ')}]`
-          )
-          .join('\n')}`
-      : '';
 
   const planJson = JSON.stringify(
     {
@@ -1484,11 +1382,10 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
       ? `Skill Visual Direction:\n${params.skillDirectionNotes}`
       : '',
     directionContractBlock,
-    customArtInfoBlock,
-    `Match each scene's \`visualMedium\` & \`visualNeed\` inside \`L.hero\`/\`L.stage\`: "chart" -> crisp animated data bars/line/gauge using beat numbers; "diagram"/"comparison" -> split contrast panels or node flow; "ui_demo"/"ui" -> localized interface card; "literal_illustration" -> \`api.art.draw(ctx, artId, ...)\` sized cleanly to \`L.hero.size * 0.88\` animated with \`api.motion.idle\`; "metaphor" -> animated vector/shape metaphor; "kinetic_type"/"text_only" -> bold poster typography with \`api.motion.captionWords\` or staggered reveal. Maintain palette & visualStyle continuity.`,
+    `Match each scene's \`visualMedium\`, \`visualNeed\`, and \`visual\` inside \`L.hero\`/\`L.stage\`: "chart" -> crisp animated data bars/line/gauge using beat numbers; "diagram"/"comparison" -> split contrast panels or node flow; "ui_demo"/"ui" -> localized interface card; "literal_illustration" -> crisp custom Canvas 2D illustration drawn from primitives inside \`L.hero\` sized cleanly to \`L.hero.size * 0.88\` animated with \`api.motion.idle\`; "metaphor" -> animated vector/shape metaphor; "kinetic_type"/"text_only" -> bold poster typography with \`api.motion.captionWords\` or staggered reveal. Maintain palette & visualStyle continuity.`,
     beatIntelBlock,
     `Creative Plan JSON:\n${planJson}`,
-    `Remember: Output ONLY valid strict-mode JavaScript defining top-level helpers/constants and \`function renderFrame(ctx, state, api)\`. Use \`api.transition\`, \`api.layout\`, \`api.cam\`, \`api.motion\`, \`api.drawCard\`, \`api.drawTextInRect\`, and \`api.art.draw\`. Do NOT wrap in markdown backticks if possible, and do NOT emit import/export or forbidden browser globals.`,
+    `Remember: Output ONLY valid strict-mode JavaScript defining top-level helpers/constants and \`function renderFrame(ctx, state, api)\`. Use \`api.transition\`, \`api.layout\`, \`api.cam\`, \`api.motion\`, \`api.drawCard\`, and \`api.drawTextInRect\`. Do NOT wrap in markdown backticks if possible, and do NOT emit import/export or forbidden browser globals.`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -1550,10 +1447,7 @@ function validateAndSmokeTest(params: {
   fps: VideoFps;
   lowEndMode?: boolean;
 }): { ok: boolean; code: string; errors: string[] } {
-  const knownCustomArtIds = params.plan.customArtSpecs
-    ? Object.keys(params.plan.customArtSpecs)
-    : undefined;
-  const validation = validateGeneratedVideoCode(params.rawCode, { knownCustomArtIds });
+  const validation = validateGeneratedVideoCode(params.rawCode);
   if (!validation.ok) {
     return {
       ok: false,
@@ -1600,7 +1494,6 @@ function validateAndSmokeTest(params: {
       language: params.plan.language,
       palette: params.plan.palette,
       lowEndMode: params.lowEndMode,
-      customArtSpecs: params.plan.customArtSpecs,
     },
     sceneMidpoints,
     transitionSamples,
@@ -2517,8 +2410,6 @@ export async function runCodeToVideoEngine(
           report.coverageRepairUsed = creativePlan.scriptMap.coverage.repairApplied;
         }
       }
-      summarizePlanArtTelemetry(creativePlan, report);
-
       emitProgress({
         stage: 'plan',
         stageLabel: 'Resuming...',
@@ -3207,74 +3098,11 @@ export async function runCodeToVideoEngine(
         }
       }
 
-      // Resolve uncatalogued vector art specs:
-      // - Best mode: 1 batched Gemini call for <=3 unique uncatalogued heroes (+ IndexedDB cache & catalog fallback)
-      // - Fast mode: 0 extra AI calls (deterministic catalog fallback for any null artId)
-      let artFallbacksCount = 0;
-      const artValidationNotes: string[] = [];
-      let artCallTokens: number | undefined;
-      let artCallTimeMs: number | undefined;
-
-      const hasUncataloguedHero = validation.scenes.some((sc) =>
-        sc.art?.some((a) => a.role === 'hero' && a.artId === null)
-      );
-      if (qualityMode === 'best' && hasUncataloguedHero) {
-        const customRes = await resolveCustomHeroArt({
-          scenes: validation.scenes,
-          palette: validation.palette,
-          styleKey: `${validation.direction.lookId || 'auto'}::${validation.direction.artDirection}`,
-          model: modelUsed || input.model,
-          availableModels: availModels,
-          signal: input.signal,
-          suppressSwitchToast: input.suppressSwitchToast,
-          deadline,
-          report,
-          provider,
-          transport: input.transport,
-          candidateCount,
-          onStatus: (ev) => {
-            forwardLlmStatus('plan', 'Planning video', 22, 23, ev);
-          },
-        });
-        if (Object.keys(customRes.customSpecs).length > 0) {
-          creativePlan.customArtSpecs = {
-            ...(creativePlan.customArtSpecs ?? {}),
-            ...customRes.customSpecs,
-          };
-        }
-        artFallbacksCount += customRes.fallbacksUsed;
-        artValidationNotes.push(...customRes.notes);
-        if (customRes.callTokens > 0) artCallTokens = customRes.callTokens;
-        if (customRes.callTimeMs > 0) artCallTimeMs = customRes.callTimeMs;
-      }
-
-      // Deterministically resolve any remaining null artIds (all Fast mode nulls + Best support/background nulls)
-      for (const sc of validation.scenes) {
-        if (!Array.isArray(sc.art)) continue;
-        for (const a of sc.art) {
-          if (a.artId === null) {
-            const fb = findBestCatalogMatchForSubject(a.subject || sc.visualConcept);
-            a.artId = fb.id;
-            artFallbacksCount += 1;
-            artValidationNotes.push(
-              `${qualityMode === 'fast' ? 'Fast' : 'Catalog'} map "${a.subject}" -> "${fb.id}"`
-            );
-          }
-        }
-      }
-
       creativePlan.creativeDirection = validation.direction;
       creativePlan.scenes = validation.scenes;
       creativePlan.palette = validation.palette;
       creativePlan.fontFamily = validation.direction.typeSystem.fontFamily;
       creativePlan.visualStyle = validation.direction.artDirection;
-
-      summarizePlanArtTelemetry(creativePlan, report, {
-        fallbacksCount: artFallbacksCount,
-        validationNotes: artValidationNotes,
-        artCallTokens,
-        artCallTimeMs,
-      });
 
       if (creativePlan.scriptMap) {
         const visualNeedsSummary: Record<string, number> = {};
@@ -3336,15 +3164,10 @@ export async function runCodeToVideoEngine(
     // is sub-checkpointed cleanly.
     // ========================================================================
     let finalCode = '';
-    const planCustomArtIds = creativePlan.customArtSpecs
-      ? Object.keys(creativePlan.customArtSpecs)
-      : undefined;
     const buildVerifiedDone =
       checkpoint.stages.build.status === 'COMPLETED' &&
       Boolean(checkpoint.stages.build.output?.verifiedCode) &&
-      validateGeneratedVideoCode(checkpoint.stages.build.output!.verifiedCode!, {
-        knownCustomArtIds: planCustomArtIds,
-      }).ok;
+      validateGeneratedVideoCode(checkpoint.stages.build.output!.verifiedCode!).ok;
 
     if (buildVerifiedDone && checkpoint.stages.build.output?.verifiedCode) {
       finalCode = checkpoint.stages.build.output.verifiedCode;
@@ -4010,9 +3833,6 @@ export async function runCodeToVideoEngine(
         ...(input.uploadedImageId ? { uploadedImageId: input.uploadedImageId } : {}),
         ...(skillLookHint ? { look: skillLookHint } : {}),
         lowEndMode: Boolean(input.lowEndMode),
-        ...(creativePlan.customArtSpecs && Object.keys(creativePlan.customArtSpecs).length > 0
-          ? { customArtSpecs: creativePlan.customArtSpecs }
-          : {}),
       },
       scenesSummary,
       visualPlan: creativePlan.visualStyle,
@@ -4272,9 +4092,6 @@ ${params.videoCode.code}`;
     palette: params.videoCode.meta.palette,
     fontFamily: params.videoCode.meta.fontFamily,
     visualStyle: params.videoCode.visualPlan || '',
-    ...(params.videoCode.meta.customArtSpecs
-      ? { customArtSpecs: params.videoCode.meta.customArtSpecs }
-      : {}),
     scenes: params.videoCode.scenesSummary.map((s) => ({
       id: s.id,
       label: s.label,

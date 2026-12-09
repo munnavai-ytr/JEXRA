@@ -17,12 +17,6 @@ import {
   resolveLook,
 } from '@/lib/engine/looks';
 import { TOKENS } from '@/lib/engine/tokens';
-import {
-  ART_CATALOG_IDS,
-  findBestCatalogMatchForSubject,
-  resolveCatalogArtId,
-} from '@/lib/codeVideo/artCatalogMeta';
-import type { SceneArtEntry } from '@/lib/codeVideo/customArtTypes';
 import type { AspectRatio, SkillDirection } from '@/lib/types';
 
 export type ContentKind =
@@ -155,7 +149,7 @@ export interface StoryboardSceneLike {
   transitionOut?: string;
   continuityNote?: string;
   complexity?: ComplexityLevel;
-  art?: SceneArtEntry[];
+  visual?: string;
 }
 
 export interface StoryboardDiversityScore {
@@ -1086,7 +1080,6 @@ export function validateAndFixStoryboard<T extends StoryboardSceneLike>(params: 
   hasUploadedImage?: boolean;
   uncoveredBeatIds?: string[];
   recurringSubjects?: string[];
-  knownCustomArtIds?: string[];
 }): StoryboardValidationResult<T> {
   const { aspect } = params;
   const layoutPool =
@@ -1154,7 +1147,6 @@ export function validateAndFixStoryboard<T extends StoryboardSceneLike>(params: 
     ...(sc.composition ? { composition: { ...sc.composition } } : {}),
     ...(sc.motion ? { motion: { ...sc.motion } } : {}),
     ...(sc.typography ? { typography: { ...sc.typography } } : {}),
-    ...(sc.art ? { art: sc.art.map((a) => ({ ...a })) } : {}),
   }));
 
   const diversityBefore = computeDiversityScore(working);
@@ -1441,120 +1433,6 @@ export function validateAndFixStoryboard<T extends StoryboardSceneLike>(params: 
   // 11. Beat coverage gap finding
   if (params.uncoveredBeatIds && params.uncoveredBeatIds.length > 0) {
     findings.push(`Beat coverage gap: ${params.uncoveredBeatIds.join(', ')}`);
-  }
-
-  // 12. Vector illustration (`api.art`) validation & deterministic repairs
-  const knownCustomSet = new Set(
-    (params.knownCustomArtIds ?? []).map((id) => String(id || '').trim().toLowerCase()).filter(Boolean)
-  );
-  const recurringHints = (params.recurringSubjects ?? [])
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-
-  for (const sc of working) {
-    if (!Array.isArray(sc.art)) continue;
-    for (const entry of sc.art) {
-      if (entry.artId === null) continue;
-      const raw = String(entry.artId || '').trim();
-      const canonical = resolveCatalogArtId(raw);
-      if (canonical) {
-        entry.artId = canonical;
-      } else if (knownCustomSet.has(raw.toLowerCase())) {
-        entry.artId = raw.toLowerCase();
-      } else {
-        findings.push(`Invalid artId "${raw}" in ${sc.id} ("${entry.subject}")`);
-        const replacement = findBestCatalogMatchForSubject(entry.subject || sc.visualConcept);
-        entry.artId = replacement.id;
-        localFixesApplied.push(
-          `Replaced unknown artId "${raw}" in ${sc.id} with "${replacement.id}"`
-        );
-      }
-    }
-  }
-
-  // Literal subject scenes must have hero art (unless uploaded_image or explicit visualNeedReason)
-  for (const sc of working) {
-    const isLiteralScene =
-      sc.visualMedium !== 'uploaded_image' &&
-      (sc.visualNeed === 'literal_subject' || sc.visualMedium === 'literal_illustration');
-    if (!isLiteralScene) continue;
-    const hasHeroArt = Array.isArray(sc.art) && sc.art.some((a) => a.role === 'hero');
-    const hasReason =
-      Boolean(sc.visualNeedReason?.trim()) ||
-      Boolean(sc.art?.some((a) => Boolean(a.why?.trim())));
-    if (!hasHeroArt && !hasReason) {
-      findings.push(`Literal-subject scene ${sc.id} missing hero art entry`);
-      const inferred = findBestCatalogMatchForSubject(
-        `${sc.mainSubject || ''} ${sc.visualConcept || ''} ${sc.label || ''}`
-      );
-      const nextEntry: SceneArtEntry = {
-        subject: sc.mainSubject || sc.label || inferred.id,
-        artId: inferred.id,
-        role: 'hero',
-        why: 'Inferred catalog hero for literal-subject scene',
-      };
-      sc.art = Array.isArray(sc.art) ? [nextEntry, ...sc.art] : [nextEntry];
-      localFixesApplied.push(`Assigned hero art "${inferred.id}" to literal scene ${sc.id}`);
-    }
-  }
-
-  // Enforce consistent artId for recurring subjects across scenes
-  const seenSubjectArt = new Map<string, string>();
-  for (const sc of working) {
-    if (!Array.isArray(sc.art)) continue;
-    for (const entry of sc.art) {
-      const subjKey = entry.subject.trim().toLowerCase();
-      if (!subjKey) continue;
-      if (entry.artId && !seenSubjectArt.has(subjKey)) {
-        seenSubjectArt.set(subjKey, entry.artId);
-      } else if (entry.artId && seenSubjectArt.has(subjKey)) {
-        const expected = seenSubjectArt.get(subjKey)!;
-        if (entry.artId !== expected) {
-          findings.push(
-            `Inconsistent artId "${entry.artId}" for recurring subject "${entry.subject}" in ${sc.id}`
-          );
-          entry.artId = expected;
-          localFixesApplied.push(
-            `Aligned recurring subject "${entry.subject}" in ${sc.id} to "${expected}"`
-          );
-        }
-      }
-    }
-  }
-
-  // Prevent consecutive identical hero artIds unless marked as recurring
-  for (let i = 1; i < working.length; i++) {
-    const prevHero = working[i - 1].art?.find((a) => a.role === 'hero' && a.artId);
-    const curHero = working[i].art?.find((a) => a.role === 'hero' && a.artId);
-    if (prevHero && curHero && prevHero.artId && prevHero.artId === curHero.artId) {
-      const curSubjLower = curHero.subject.trim().toLowerCase();
-      const isMarkedRecurring =
-        Boolean(working[i].continuityNote?.trim()) ||
-        recurringHints.some(
-          (hint) =>
-            curSubjLower.includes(hint) ||
-            hint.includes(curSubjLower) ||
-            hint.includes(curHero.artId!.toLowerCase())
-        );
-      if (!isMarkedRecurring) {
-        findings.push(
-          `Consecutive hero artId repeat "${curHero.artId}" at ${working[i].id}`
-        );
-        const altCandidate = findBestCatalogMatchForSubject(
-          `${working[i].visualConcept || ''} ${working[i].label || ''} ${working[i].motif || ''}`
-        );
-        const fallbackAlt =
-          altCandidate.id !== prevHero.artId
-            ? altCandidate.id
-            : ART_CATALOG_IDS.find((id) => id !== prevHero.artId) || prevHero.artId;
-        if (fallbackAlt !== prevHero.artId) {
-          curHero.artId = fallbackAlt;
-          localFixesApplied.push(
-            `Swapped repeated hero artId at ${working[i].id} to "${fallbackAlt}"`
-          );
-        }
-      }
-    }
   }
 
   const palette = [

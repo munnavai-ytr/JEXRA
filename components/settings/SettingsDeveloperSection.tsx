@@ -1253,12 +1253,9 @@ export function SettingsDeveloperSection({
                           {lastGenerationReport.segmentCount ?? 1}
                         </p>
                       )}
-                      {(lastGenerationReport.artCatalogHits !== undefined ||
-                        lastGenerationReport.writerCodeChars !== undefined) && (
+                      {lastGenerationReport.writerCodeChars !== undefined && (
                         <p>
-                          Art hits: {lastGenerationReport.artCatalogHits ?? 0} · Custom specs:{' '}
-                          {lastGenerationReport.artCustomSpecsCount ?? 0} · Writer chars:{' '}
-                          {lastGenerationReport.writerCodeChars ?? 0} · Truncations:{' '}
+                          Writer chars: {lastGenerationReport.writerCodeChars} · Truncations:{' '}
                           {lastGenerationReport.codeTruncationCount ?? 0}
                         </p>
                       )}

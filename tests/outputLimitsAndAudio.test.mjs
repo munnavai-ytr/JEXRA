@@ -56,7 +56,7 @@ function makeCompletePlanJson(sceneCount = 4) {
     mainSubject: 'motorcycle',
     visualNeed: i % 2 === 0 ? 'literal_subject' : 'chart',
     visualMedium: i % 2 === 0 ? 'literal_illustration' : 'chart',
-    art: [{ subject: 'motorcycle', artId: 'motorcycle', role: 'hero' }],
+    visual: 'Motorcycle beside glowing performance gauge',
     composition: { layout: ['hero-center', 'split-left', 'top-bottom', 'stat-stage'][i % 4] },
   }));
   return JSON.stringify({

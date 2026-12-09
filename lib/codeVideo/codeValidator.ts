@@ -1,9 +1,3 @@
-import { ART_CATALOG_IDS, resolveCatalogArtId } from './artCatalogMeta';
-
-export interface CodeValidationOptions {
-  knownCustomArtIds?: string[];
-}
-
 export interface CodeValidationResult {
   ok: boolean;
   sanitizedCode: string;
@@ -267,8 +261,7 @@ function scanJsCode(code: string): {
 }
 
 export function validateGeneratedVideoCode(
-  rawCode: string,
-  opts?: CodeValidationOptions
+  rawCode: string
 ): CodeValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -368,31 +361,6 @@ export function validateGeneratedVideoCode(
     /\b(?:const|let|var)\s+renderFrame\s*=/.test(executableOnly);
   if (!hasRenderFrameDef) {
     errors.push('Generated code must define a `renderFrame(ctx, state, api)` function.');
-  }
-
-  // Validate static api.art.draw(ctx, 'id', ...) calls against catalog + known custom art IDs
-  const knownCustomSet = new Set(
-    (opts?.knownCustomArtIds ?? []).map((id) => String(id || '').trim().toLowerCase()).filter(Boolean)
-  );
-  const artDrawRe =
-    /\bapi\s*\.\s*art\s*\.\s*draw\s*\(\s*(?:[^,()]+|\([^()]*\))+\s*,\s*(?:'([^'\n]+)'|"([^"\n]+)"|`([^`\n$]+)`)/g;
-  const unknownArtIds = new Set<string>();
-  let artMatch: RegExpExecArray | null;
-  while ((artMatch = artDrawRe.exec(noComments)) !== null) {
-    const rawId = (artMatch[1] ?? artMatch[2] ?? artMatch[3] ?? '').trim();
-    if (!rawId) continue;
-    const norm = rawId.toLowerCase();
-    if (!resolveCatalogArtId(rawId) && !knownCustomSet.has(norm)) {
-      unknownArtIds.add(rawId);
-    }
-  }
-  if (unknownArtIds.size > 0) {
-    const sampleCatalog = ART_CATALOG_IDS.slice(0, 10).join(', ');
-    for (const badId of unknownArtIds) {
-      errors.push(
-        `Unknown art id "${badId}" in api.art.draw(). Use a valid catalog id (e.g. ${sampleCatalog}, ...) or registered custom id.`
-      );
-    }
   }
 
   // Non-blocking warnings for literal unknown layout/transition tokens

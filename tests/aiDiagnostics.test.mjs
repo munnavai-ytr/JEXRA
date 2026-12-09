@@ -114,7 +114,7 @@ function makeSamplePlanJson(sceneCount = 5) {
       transition: 'crossfade',
       mainSubject: 'smartphone',
       visualNeed: 'literal_subject',
-      art: [{ subject: 'smartphone', artId: 'smartphone', role: 'hero' }],
+      visual: 'Smartphone displaying battery curve',
     })),
   });
 }

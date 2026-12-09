@@ -1,7 +1,6 @@
 import { z } from 'zod';
 import { getDimensionsForAspect } from '@/lib/sceneSchema';
 import { AspectRatio, VideoFps, VideoResolution } from '@/lib/types';
-import { CustomVectorArtSpecSchema } from './customArtTypes';
 
 export const GeneratedVideoCodeSceneSummarySchema = z.object({
   id: z.string().min(1),
@@ -28,7 +27,6 @@ export const GeneratedVideoCodeMetaSchema = z.object({
   uploadedImageId: z.string().optional(),
   look: z.string().optional(),
   lowEndMode: z.boolean().optional(),
-  customArtSpecs: z.record(z.string(), CustomVectorArtSpecSchema).optional(),
 });
 
 export type GeneratedVideoCodeMeta = z.infer<typeof GeneratedVideoCodeMetaSchema>;

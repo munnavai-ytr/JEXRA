@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 
 import {
   computeCoverageRepairMaxOutputTokens,
-  computeCustomArtMaxOutputTokens,
   computePlanMaxOutputTokens,
   computePlanRetryMaxOutputTokens,
   computeReviewCritiqueMaxOutputTokens,
@@ -19,7 +18,6 @@ import {
   runCodeToVideoEngine,
   tryStrictTruncatedPlanRepair,
 } from '../services/engine/codeGenerator.ts';
-import { resolveCustomHeroArt } from '../lib/engine/customArt.ts';
 import { runSkillDirector } from '../services/engine/skillDirector.ts';
 import { GlobalDeadline, ReportAccumulator } from '../services/engine/reliableGemini.ts';
 import { describeGeneratorError } from '../services/videoGenerator.ts';
@@ -78,7 +76,7 @@ function makeCompletePlanJson(sceneCount = 4, beatIdsPerScene) {
     mainSubject: 'motorcycle',
     visualNeed: i % 2 === 0 ? 'literal_subject' : 'chart',
     visualMedium: i % 2 === 0 ? 'literal_illustration' : 'chart',
-    art: [{ subject: 'motorcycle', artId: 'motorcycle', role: 'hero' }],
+    visual: 'Motorcycle silhouette beside glowing badge',
     composition: { layout: ['hero-center', 'split-left', 'top-bottom', 'stat-stage'][i % 4] },
   }));
   return JSON.stringify({
@@ -143,7 +141,6 @@ test('Plan token measurement scales cleanly across N=6, 8, 12, 16 and never exce
     computeSkillApplyMaxOutputTokens({ sourceText: 'word '.repeat(2500), mode: 'script', modelId: 'small-lite', availableModels: smallModels, retry: true }),
     computeReviewCritiqueMaxOutputTokens({ shotCount: 24, modelId: 'small-lite', availableModels: smallModels, retry: true }),
     computeReviewRewriteMaxOutputTokens({ flaggedCount: 6, modelId: 'small-lite', availableModels: smallModels, retry: true }),
-    computeCustomArtMaxOutputTokens({ itemCount: 3, modelId: 'small-lite', availableModels: smallModels, retry: true }),
   ]) {
     assert.ok(cap <= 4096, `Budget helper exceeded model outputTokenLimit 4096: got ${cap}`);
   }
@@ -555,71 +552,7 @@ test('callGemini & callGeminiStream report UNKNOWN (not STOP) when candidate fin
   assert.equal(streamRes.finishReason, 'UNKNOWN');
 });
 
-test('Secondary JSON callers (skill-apply & code-video-custom-art) retry once on MAX_TOKENS', async () => {
-  let artCalls = 0;
-  const report = new ReportAccumulator();
-  const artRes = await resolveCustomHeroArt({
-    scenes: [
-      {
-        id: 'scene_1',
-        art: [{ subject: 'Quantum Spectrometer Device', artId: null, role: 'hero' }],
-      },
-    ],
-    palette: ['#0b1020', '#38bdf8', '#f8fafc'],
-    styleKey: 'editorial-dark',
-    model: 'gemini-3.5-flash-lite',
-    availableModels: [makeModel('gemini-3.5-flash-lite', 16384)],
-    deadline: new GlobalDeadline(30_000),
-    report,
-    provider: {
-      name: 'mock',
-      capabilities: { streaming: true, vision: false, systemInstruction: true, jsonMode: true, thinkingControl: true },
-      async resolveModel(m) { return m || 'gemini-3.5-flash-lite'; },
-      async generate() { throw new Error('unused'); },
-      async stream() {
-        artCalls += 1;
-        if (artCalls === 1) {
-          return {
-            text: '{"specs":[{"id":"quantum-spectrometer-device","subject":"Quantum',
-            modelUsed: 'gemini-3.5-flash-lite',
-            usedFallback: false,
-            attempts: 1,
-            finishReason: 'MAX_TOKENS',
-            usage: { prompt: 300, output: 1900, thoughts: 0, total: 2200 },
-            raw: null,
-          };
-        }
-        return {
-          text: JSON.stringify({
-            specs: [
-              {
-                id: 'quantum-spectrometer-device',
-                subject: 'Quantum Spectrometer Device',
-                aspect: 1,
-                layers: [
-                  { path: 'M 15 20 L 85 20 L 85 80 L 15 80 Z', fill: '#38bdf8' },
-                  { path: 'M 28 32 L 72 32 L 72 68 L 28 68 Z', fill: '#0b1020' },
-                ],
-                anchors: { center: { x: 50, y: 50 } },
-              },
-            ],
-          }),
-          modelUsed: 'gemini-3.5-flash-lite',
-          usedFallback: false,
-          attempts: 1,
-          finishReason: 'STOP',
-          usage: { prompt: 320, output: 450, thoughts: 0, total: 770 },
-          raw: null,
-        };
-      },
-    },
-  });
-
-  assert.equal(artCalls, 2);
-  assert.ok(artRes.customSpecs['custom-quantum-spectrometer-device']);
-  assert.equal(report.callTimeline[0].responseFailureKind, 'truncated');
-
-  // Now verify skill-apply retry on MAX_TOKENS
+test('Secondary JSON callers (skill-apply) retry once on MAX_TOKENS', async () => {
   let skillCalls = 0;
   const skillReport = new ReportAccumulator();
   const skillRes = await runSkillDirector({

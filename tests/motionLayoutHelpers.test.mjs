@@ -299,7 +299,6 @@ const SCENES = ${JSON.stringify(
       transitionOut: ['accent-wipe', 'slide-left', 'scale-through', 'wipe-up', 'zoom-in', 'crossfade'][idx],
       camera: ['push-in', 'pan', 'parallax', 'push-in', 'pan', 'parallax'][idx],
       idle: ['float', 'pulse', 'sway', 'orbit', 'float', 'pulse'][idx],
-      artId: ['motorcycle', 'fuel-pump', 'laptop', 'shield-check', 'gauge', 'lock'][idx],
       badge: 'STEP ' + (idx + 1),
       title: 'Step ' + (idx + 1) + ' Dynamic Headline',
       caption: 'Smooth continuous motion inside safe bounds',
@@ -325,7 +324,8 @@ function renderFrame(ctx, state, api) {
         const innerBadge = api.drawCard(ctx, L.badge, { fill: '#1E293B', stroke: '#38BDF8', alpha: bStag.alpha, padX: 12, padY: 6 });
         api.drawTextInRect(ctx, sc.badge, innerBadge, { fontSize: Math.round(L.safe.S * 0.032), fontWeight: 700, color: '#38BDF8', align: 'center', language: state.language });
         api.drawTextInRect(ctx, sc.title, L.title, { fontSize: Math.round(L.safe.S * 0.056), fontWeight: 800, color: '#F8FAFC', align: L.align, language: state.language });
-        api.art.draw(ctx, sc.artId, { x: L.hero.cx + idl.dx, y: L.hero.cy + idl.dy, size: L.hero.size * 0.85 * idl.scale, t: state.t });
+        api.drawGlowOrb(ctx, L.hero.cx + idl.dx, L.hero.cy + idl.dy, L.hero.size * 0.36 * idl.scale, '#38BDF8', 0.32);
+        api.drawProgressRing(ctx, L.hero.cx + idl.dx, L.hero.cy + idl.dy, L.hero.size * 0.28 * idl.scale, info.progress, { trackColor: '#1E293B', fillColor: '#F59E0B', lineWidth: 10 });
         const innerCap = api.drawCard(ctx, L.caption, { fill: '#141B2D', stroke: '#334155', accentColor: '#F59E0B', padX: 18, padY: 14 });
         api.motion.captionWords(ctx, sc.caption, innerCap, { localT: info.localT, dur: info.duration, fontSize: Math.round(L.safe.S * 0.036), color: '#F8FAFC', accentColor: '#F59E0B', language: state.language });
       });
@@ -414,7 +414,7 @@ test('6. Scene telemetry & inspector record structural metrics cleanly with zero
               language: 'en',
               totalDuration: 15,
               scenes: [
-                { id: 's1', label: 'Start', start: 0, end: 5, visualConcept: 'Pump', primaryText: 'Clean Fuel Start', secondaryText: 'First stage', motif: 'a', layout: 'centered-hero', camera: 'push-in', transition: 'crossfade', transitionIn: 'crossfade', motion: 'fade-rise+float', visualMedium: 'literal_illustration', visualNeed: 'literal_subject', art: [{ subject: 'pump', artId: 'fuel-pump', role: 'hero' }], complexity: 'high' },
+                { id: 's1', label: 'Start', start: 0, end: 5, visualConcept: 'Pump', primaryText: 'Clean Fuel Start', secondaryText: 'First stage', motif: 'a', layout: 'centered-hero', camera: 'push-in', transition: 'crossfade', transitionIn: 'crossfade', motion: 'fade-rise+float', visualMedium: 'literal_illustration', visualNeed: 'literal_subject', visual: 'Fuel pump beside flow meter', complexity: 'high' },
                 { id: 's2', label: 'Filter', start: 5, end: 10, visualConcept: 'Shield', primaryText: 'Filtered Purity', secondaryText: 'Second stage', motif: 'b', layout: 'stacked-zones', camera: 'pan', transition: 'accent-wipe', transitionIn: 'accent-wipe', motion: 'pop+pulse', visualMedium: 'diagram', visualNeed: 'comparison', complexity: 'medium' },
                 { id: 's3', label: 'Finish', start: 10, end: 15, visualConcept: 'Gauge', primaryText: 'Peak Efficiency', secondaryText: 'Final result', motif: 'c', layout: 'split-vertical', camera: 'parallax', transition: 'wipe-up', transitionIn: 'wipe-up', motion: 'slide-left+sway', visualMedium: 'chart', visualNeed: 'chart', complexity: 'high' },
               ],
@@ -437,7 +437,8 @@ function renderFrame(ctx, state, api) {
     const L = api.layout('stacked-zones', state);
     api.cam(ctx, state, info.localT, info.duration, 'push-in', function() {
       const idl = api.motion.idle(info.localT, 'float', { S: L.safe.S });
-      api.art.draw(ctx, 'fuel-pump', { x: L.hero.cx + idl.dx, y: L.hero.cy + idl.dy, size: L.hero.size * 0.85, t: state.t });
+      api.drawGlowOrb(ctx, L.hero.cx + idl.dx, L.hero.cy + idl.dy, L.hero.size * 0.35, '#38bdf8', 0.35);
+      api.drawProgressRing(ctx, L.hero.cx + idl.dx, L.hero.cy + idl.dy, L.hero.size * 0.26, 0.72, { fillColor: '#f59e0b', trackColor: '#1e293b', lineWidth: 8 });
       const inner = api.drawCard(ctx, L.caption, { fill: '#182238' });
       api.motion.captionWords(ctx, 'Peak efficiency every mile', inner, { localT: info.localT, dur: info.duration, fontSize: 28, color: '#ffffff', language: 'en' });
     });

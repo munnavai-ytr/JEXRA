@@ -26,15 +26,10 @@ import type {
 import { LookId } from '@/lib/engine/looks';
 import { LlmAuthError, LlmBadResponseError, LlmError, LlmNetworkError, LlmOverloadedError, LlmRateLimitError, LlmTimeoutError } from '@/lib/llm/provider';
 import { validateGeneratedVideoCode } from './codeValidator';
-import {
-  CustomVectorArtSpec,
-  CustomVectorArtSpecSchema,
-  SceneArtEntry,
-  SceneArtEntrySchema,
-} from './customArtTypes';
 import { GeneratedVideoCode, GeneratedVideoCodeSchema } from './types';
 
 export const CHECKPOINT_VERSION = 1 as const;
+export const CHECKPOINT_FINGERPRINT_VERSION = 2 as const;
 export const ACTIVE_CHECKPOINT_REF_STORAGE_KEY = 'jexra_active_generation_checkpoint_v1';
 
 export const PIPELINE_STAGE_ORDER = [
@@ -99,7 +94,7 @@ export interface CheckpointPlannedScene {
   transitionOut?: string;
   continuityNote?: string;
   complexity?: ComplexityLevel;
-  art?: SceneArtEntry[];
+  visual?: string;
 }
 
 export interface CheckpointCreativePlan {
@@ -110,7 +105,6 @@ export interface CheckpointCreativePlan {
   fontFamily: string;
   visualStyle: string;
   creativeDirection?: CreativeDirection;
-  customArtSpecs?: Record<string, CustomVectorArtSpec>;
   scenes: CheckpointPlannedScene[];
   continuityNotes?: ContinuityNotes;
   scriptMap?: ScriptMap;
@@ -303,7 +297,6 @@ const PlanOutputSchema = z.object({
     continuityNotes: z.unknown().optional(),
     scriptMap: z.unknown().optional(),
     creativeDirection: z.unknown().optional(),
-    customArtSpecs: z.record(z.string(), CustomVectorArtSpecSchema).optional(),
     scenes: z
       .array(
         z.object({
@@ -331,7 +324,7 @@ const PlanOutputSchema = z.object({
           transitionOut: z.string().optional(),
           continuityNote: z.string().optional(),
           complexity: z.string().optional(),
-          art: z.array(SceneArtEntrySchema).optional(),
+          visual: z.string().optional(),
         })
       )
       .min(1),
@@ -451,7 +444,7 @@ export function computeInputFingerprint(params: FingerprintInputParams): string 
   const snap = buildInputSnapshot(params);
   return stableHashString(
     JSON.stringify({
-      v: CHECKPOINT_VERSION,
+      v: CHECKPOINT_FINGERPRINT_VERSION,
       engine: 'canvas2d-code-v1',
       ...snap,
     })
@@ -711,17 +704,9 @@ export function validateCheckpointCompatibility(
       reason: 'Saved video plan output was incomplete — starting fresh.',
     };
   }
-  const planCustomArtIds = cp.stages.plan.output?.creativePlan?.customArtSpecs
-    ? Object.keys(cp.stages.plan.output.creativePlan.customArtSpecs)
-    : [];
-  const polishCustomArtIds = cp.stages.polish.output?.videoCode?.meta?.customArtSpecs
-    ? Object.keys(cp.stages.polish.output.videoCode.meta.customArtSpecs)
-    : [];
-  const knownCustomArtIds = Array.from(new Set([...planCustomArtIds, ...polishCustomArtIds]));
-
   if (cp.stages.build.status === 'COMPLETED') {
     const verifiedCode = cp.stages.build.output?.verifiedCode;
-    if (!verifiedCode || !validateGeneratedVideoCode(verifiedCode, { knownCustomArtIds }).ok) {
+    if (!verifiedCode || !validateGeneratedVideoCode(verifiedCode).ok) {
       return {
         compatible: false,
         reason: 'Saved scene code failed verification — starting fresh.',
@@ -730,7 +715,7 @@ export function validateCheckpointCompatibility(
   }
   if (cp.stages.polish.status === 'COMPLETED') {
     const polishedVideo = cp.stages.polish.output?.videoCode;
-    if (!polishedVideo || !validateGeneratedVideoCode(polishedVideo.code, { knownCustomArtIds }).ok) {
+    if (!polishedVideo || !validateGeneratedVideoCode(polishedVideo.code).ok) {
       return {
         compatible: false,
         reason: 'Saved polished video code failed verification — starting fresh.',

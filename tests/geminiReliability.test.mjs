@@ -569,7 +569,7 @@ test('Honest progress: runCodeToVideoEngine emits monotonic progress without fak
     if (st1.active) {
       ctx.save();
       ctx.globalAlpha = st1.opacity;
-      api.art.draw(ctx, 'sun', w * 0.5, h * 0.36, S * 0.28, { progress: st1.enter, palette: ['#38bdf8', '#f8fafc', '#f59e0b'] });
+      api.drawGlowOrb(ctx, w * 0.5, h * 0.36, S * 0.28 * Math.max(0.2, st1.enter), '#f59e0b', 0.45);
       api.drawTextBox(ctx, 'Clean Power', {
         x: w * 0.08,
         y: h * 0.56,
@@ -588,7 +588,7 @@ test('Honest progress: runCodeToVideoEngine emits monotonic progress without fak
     if (st2.active) {
       ctx.save();
       ctx.globalAlpha = st2.opacity;
-      api.art.draw(ctx, 'gauge', w * 0.5, h * 0.36, S * 0.28, { progress: st2.enter, palette: ['#38bdf8', '#f8fafc', '#f59e0b'] });
+      api.drawProgressRing(ctx, w * 0.5, h * 0.36, S * 0.24, Math.max(0.1, st2.enter), { fillColor: '#38bdf8', trackColor: '#1e293b', lineWidth: 10 });
       api.drawTextBox(ctx, 'Grid Ready', {
         x: w * 0.08,
         y: h * 0.56,

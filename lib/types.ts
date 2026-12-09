@@ -311,13 +311,6 @@ export interface EngineGenerationReport {
   warnings?: string[];
   textOnlyBeforePercent?: number;
   textOnlyAfterPercent?: number;
-  artIdsByScene?: Record<string, string[]>;
-  artCatalogHits?: number;
-  artCustomSpecsCount?: number;
-  artFallbacksCount?: number;
-  artSpecValidationNotes?: string[];
-  artCallTokens?: number;
-  artCallTimeMs?: number;
   writerCodeChars?: number;
   codeTruncationCount?: number;
   deadlineMs?: number;

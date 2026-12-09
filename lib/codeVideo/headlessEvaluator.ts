@@ -1,5 +1,4 @@
 import { validateGeneratedVideoCode } from './codeValidator';
-import type { CustomVectorArtSpec } from './customArtTypes';
 import { SANDBOX_RUNTIME_API_SOURCE } from './runtimeHelpers';
 import type { GeneratedVideoCode } from './types';
 
@@ -585,15 +584,11 @@ export function runHeadlessCodeSmokeTest(params: {
   > & {
     palette?: string[];
     lowEndMode?: boolean;
-    customArtSpecs?: Record<string, CustomVectorArtSpec>;
   };
   sceneMidpoints?: number[];
   transitionSamples?: number[];
 }): HeadlessSmokeTestResult {
-  const knownCustomArtIds = params.meta.customArtSpecs
-    ? Object.keys(params.meta.customArtSpecs)
-    : undefined;
-  const validation = validateGeneratedVideoCode(params.code, { knownCustomArtIds });
+  const validation = validateGeneratedVideoCode(params.code);
   if (!validation.ok) {
     return {
       ok: false,
@@ -711,11 +706,6 @@ export function runHeadlessCodeSmokeTest(params: {
     renderFrame: (ctx: unknown, state: unknown, api: unknown) => void;
     api: {
       rand: (s: number) => number;
-      art?: {
-        setDefaultPalette?: (pal: string[]) => void;
-        setLowEnd?: (v: boolean) => void;
-        registerCustomSpecs?: (specs: Record<string, CustomVectorArtSpec>) => number;
-      };
     };
   };
 
@@ -778,15 +768,6 @@ export function runHeadlessCodeSmokeTest(params: {
       MockDate
     ) as typeof compiled;
     runtimeApi = compiled.api;
-    if (compiled.api.art) {
-      if (Array.isArray(params.meta.palette) && params.meta.palette.length >= 2) {
-        compiled.api.art.setDefaultPalette?.(params.meta.palette);
-      }
-      compiled.api.art.setLowEnd?.(Boolean(params.meta.lowEndMode));
-      if (params.meta.customArtSpecs) {
-        compiled.api.art.registerCustomSpecs?.(params.meta.customArtSpecs);
-      }
-    }
   } catch (err) {
     return {
       ok: false,

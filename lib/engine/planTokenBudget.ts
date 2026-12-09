@@ -74,23 +74,15 @@ function clampToModelLimit(desired: number, modelLimit: number, floor: number): 
   return Math.min(safeLimit, target);
 }
 
-const SAMPLE_ART_IDS = [
+const SAMPLE_SUBJECTS = [
   'motorcycle',
-  'fuel-pump',
+  'fuel pump',
   'laptop',
-  'shield-check',
+  'shield',
   'gauge',
   'database',
-  'warning-triangle',
-  'coin-stack',
-  'terminal-window',
-  'magnifying-glass',
-  'lock',
-  'robot-ai',
-  'document-report',
-  'folder-repository',
-  'gear',
-  'cloud',
+  'battery',
+  'terminal',
 ] as const;
 
 const SAMPLE_MEDIUMS = [
@@ -185,12 +177,13 @@ export function generateRealisticSamplePlanJson(opts: {
   const scenes = Array.from({ length: sceneCount }, (_, i) => {
     const start = Number((i * segDur).toFixed(2));
     const end = i === sceneCount - 1 ? totalDuration : Number(((i + 1) * segDur).toFixed(2));
-    const artId = SAMPLE_ART_IDS[i % SAMPLE_ART_IDS.length];
+    const subject = SAMPLE_SUBJECTS[i % SAMPLE_SUBJECTS.length];
     const transIn = SAMPLE_TRANSITIONS[i % SAMPLE_TRANSITIONS.length];
     const transOut = SAMPLE_TRANSITIONS[(i + 1) % SAMPLE_TRANSITIONS.length];
     const layout = SAMPLE_LAYOUTS[i % SAMPLE_LAYOUTS.length];
     const camera = SAMPLE_CAMERAS[i % SAMPLE_CAMERAS.length];
     const motion = SAMPLE_MOTIONS[i % SAMPLE_MOTIONS.length];
+    const visual = `Animated ${subject} with glow`;
 
     if (compact) {
       return {
@@ -211,9 +204,9 @@ export function generateRealisticSamplePlanJson(opts: {
         transitionIn: transIn,
         transitionOut: transOut,
         motion,
-        mainSubject: artId.replace(/-/g, ' '),
+        mainSubject: subject,
         visualNeed: SAMPLE_NEEDS[i % SAMPLE_NEEDS.length],
-        art: [{ subject: artId.replace(/-/g, ' '), artId, role: 'hero' }],
+        visual,
       };
     }
 
@@ -235,26 +228,11 @@ export function generateRealisticSamplePlanJson(opts: {
       transitionIn: transIn,
       transitionOut: transOut,
       motion,
-      mainSubject: artId.replace(/-/g, ' '),
+      mainSubject: subject,
       emphasisTarget: `${12 + i * 4}%`,
       visualNeed: SAMPLE_NEEDS[i % SAMPLE_NEEDS.length],
       visualMedium: SAMPLE_MEDIUMS[i % SAMPLE_MEDIUMS.length],
-      art: [
-        {
-          subject: artId.replace(/-/g, ' '),
-          artId,
-          role: 'hero',
-        },
-        ...(i % 2 === 0
-          ? [
-              {
-                subject: 'gauge',
-                artId: 'gauge',
-                role: 'support',
-              },
-            ]
-          : []),
-      ],
+      visual,
       complexity: i === 0 || i === sceneCount - 1 ? 'high' : i % 2 === 0 ? 'medium' : 'low',
     };
   });
@@ -528,17 +506,4 @@ export function computeReviewRewriteMaxOutputTokens(params: {
   const base = 700 + count * 520;
   const scaled = Math.ceil(base * (params.retry ? 1.6 : 1.3));
   return clampToModelLimit(scaled, modelLimit, 1600);
-}
-
-export function computeCustomArtMaxOutputTokens(params: {
-  itemCount: number;
-  modelId?: string;
-  availableModels?: GeminiModel[];
-  retry?: boolean;
-}): number {
-  const modelLimit = resolveModelOutputTokenLimit(params.modelId, params.availableModels);
-  const count = Math.max(1, Math.round(params.itemCount));
-  const base = 650 + count * 950;
-  const scaled = Math.ceil(base * (params.retry ? 1.55 : 1.25));
-  return clampToModelLimit(scaled, modelLimit, 2400);
 }

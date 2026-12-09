@@ -256,13 +256,6 @@ export class ReportAccumulator {
   lengthDropsCount = 0;
   textOnlyBeforePercent?: number;
   textOnlyAfterPercent?: number;
-  artIdsByScene?: Record<string, string[]>;
-  artCatalogHits?: number;
-  artCustomSpecsCount?: number;
-  artFallbacksCount?: number;
-  artSpecValidationNotes?: string[];
-  artCallTokens?: number;
-  artCallTimeMs?: number;
   writerCodeChars?: number;
   codeTruncationCount?: number;
   deadlineMs?: number;
@@ -725,15 +718,6 @@ export class ReportAccumulator {
       warnings: this.warnings.length > 0 ? [...this.warnings] : undefined,
       textOnlyBeforePercent: this.textOnlyBeforePercent,
       textOnlyAfterPercent: this.textOnlyAfterPercent,
-      ...(this.artIdsByScene ? { artIdsByScene: { ...this.artIdsByScene } } : {}),
-      ...(this.artCatalogHits !== undefined ? { artCatalogHits: this.artCatalogHits } : {}),
-      ...(this.artCustomSpecsCount !== undefined ? { artCustomSpecsCount: this.artCustomSpecsCount } : {}),
-      ...(this.artFallbacksCount !== undefined ? { artFallbacksCount: this.artFallbacksCount } : {}),
-      ...(this.artSpecValidationNotes && this.artSpecValidationNotes.length > 0
-        ? { artSpecValidationNotes: [...this.artSpecValidationNotes] }
-        : {}),
-      ...(this.artCallTokens !== undefined ? { artCallTokens: this.artCallTokens } : {}),
-      ...(this.artCallTimeMs !== undefined ? { artCallTimeMs: this.artCallTimeMs } : {}),
       ...(this.writerCodeChars !== undefined ? { writerCodeChars: this.writerCodeChars } : {}),
       ...(this.codeTruncationCount !== undefined ? { codeTruncationCount: this.codeTruncationCount } : {}),
       deadlineMs: this.deadlineMs,

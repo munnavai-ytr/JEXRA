@@ -32,8 +32,6 @@ const HELPER_PATTERNS: Array<{ name: string; re: RegExp }> = [
   { name: 'api.cam', re: /\bapi\s*\.\s*cam(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)?/g },
   { name: 'api.transition', re: /\bapi\s*\.\s*transition(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)?/g },
   { name: 'api.motion', re: /\bapi\s*\.\s*motion(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)?/g },
-  { name: 'api.art.draw', re: /\bapi\s*\.\s*art\s*\.\s*draw\b/g },
-  { name: 'api.art.compose', re: /\bapi\s*\.\s*art\s*\.\s*compose\b/g },
   { name: 'api.sceneTiming', re: /\bapi\s*\.\s*sceneTiming\b/g },
   { name: 'api.drawCard', re: /\bapi\s*\.\s*drawCard\b/g },
   { name: 'api.drawTextInRect', re: /\bapi\s*\.\s*drawTextInRect\b/g },
