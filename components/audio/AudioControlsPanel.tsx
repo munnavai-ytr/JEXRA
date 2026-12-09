@@ -51,9 +51,9 @@ export interface AudioControlsPanelProps {
 }
 
 const SFX_STYLE_OPTIONS: Array<{ value: SfxStyle; label: string }> = [
-  { value: 'off', label: 'বন্ধ' },
-  { value: 'subtle', label: 'হালকা' },
-  { value: 'punchy', label: 'জোরালো' },
+  { value: 'off', label: 'Off' },
+  { value: 'subtle', label: 'Subtle' },
+  { value: 'punchy', label: 'Punchy' },
 ];
 
 function formatDurationBn(sec?: number): string {
@@ -221,12 +221,12 @@ export function AudioControlsPanel({
     setTtsStatusMsg('');
 
     if (!textToSpeak) {
-      setVoiceError('ভয়েস তৈরি করতে ন্যারেশন টেক্সট লিখুন।');
+      setVoiceError('Enter narration text to generate a voice-over.');
       return;
     }
     if (!effectiveTtsModel) {
       setVoiceError(
-        'লোড করা মডেলের তালিকায় কোনো Gemini TTS মডেল পাওয়া যায়নি।'
+        'No Gemini TTS model found in the loaded model list.'
       );
       return;
     }
@@ -240,10 +240,10 @@ export function AudioControlsPanel({
     try {
       const apiKey = await loadEncryptedApiKey();
       if (!apiKey) {
-        throw new Error('সেটিংসে গিয়ে প্রথমে আপনার Gemini API কী সংরক্ষণ করুন।');
+        throw new Error('Save your Gemini API key in Settings first.');
       }
 
-      setTtsStatusMsg('AI ভয়েস তৈরি হচ্ছে...');
+      setTtsStatusMsg('Generating AI voice...');
       const res = await generateGeminiTtsAudio({
         text: textToSpeak,
         modelId: effectiveTtsModel,
@@ -271,8 +271,8 @@ export function AudioControlsPanel({
 
       setTtsStatusMsg(
         res.cached
-          ? 'সংরক্ষিত ক্যাশ থেকে ভয়েস লোড হয়েছে।'
-          : 'AI ভয়েস তৈরি ও সংরক্ষণ সম্পন্ন হয়েছে।'
+          ? 'Loaded voice from cache.'
+          : 'AI voice generated and saved.'
       );
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -282,7 +282,7 @@ export function AudioControlsPanel({
       setVoiceError(
         err instanceof Error
           ? err.message
-          : 'AI ভয়েস তৈরি করা যায়নি। আবার চেষ্টা করুন।'
+          : 'Could not generate AI voice. Please try again.'
       );
     } finally {
       setTtsGenerating(false);
@@ -301,7 +301,7 @@ export function AudioControlsPanel({
     setTtsStatusMsg('');
 
     if (file.size > MAX_VOICE_UPLOAD_BYTES) {
-      setVoiceError('ফাইলের আকার ২৫ মেগাবাইটের বেশি হওয়া যাবে না।');
+      setVoiceError('File size cannot exceed 25 MB.');
       return;
     }
 
@@ -320,7 +320,7 @@ export function AudioControlsPanel({
       setVoiceError(
         err instanceof Error
           ? err.message
-          : 'এই অডিও ফাইলটি পড়া যায়নি। অনুগ্রহ করে MP3, WAV, M4A, OGG বা WebM ফাইল দিন।'
+          : 'Could not read this audio file. Please choose an MP3, WAV, M4A, OGG, or WebM file.'
       );
     } finally {
       setUploading(false);
@@ -340,7 +340,7 @@ export function AudioControlsPanel({
       }
       const ctx = previewCtxRef.current;
       if (!ctx) {
-        setVoiceError('এই ব্রাউজারে অডিও প্লেব্যাক সাপোর্ট নেই।');
+        setVoiceError('Audio playback is not supported in this browser.');
         return;
       }
       if (ctx.state === 'suspended') {
@@ -365,7 +365,7 @@ export function AudioControlsPanel({
       setIsPlayingVoice(true);
       src.start(0);
     } catch {
-      setVoiceError('ভয়েস শোনানো যায়নি।');
+      setVoiceError('Could not play voice preview.');
       setIsPlayingVoice(false);
     }
   };
@@ -394,7 +394,7 @@ export function AudioControlsPanel({
 
   return (
     <section
-      aria-label="অডিও ও ভয়েস"
+      aria-label="Audio & Voice"
       data-loaded-key={loadedKey}
       className="rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-4"
     >
@@ -403,27 +403,27 @@ export function AudioControlsPanel({
         <div className="flex items-center gap-2 min-w-0">
           <Volume2 className="w-4 h-4 text-[#F5C451] shrink-0" />
           <h3 className="text-sm font-semibold text-[var(--jx-text)] truncate">
-            অডিও ও ভয়েস
+            Audio & Voice
           </h3>
         </div>
         <span className="text-[11px] font-medium text-[var(--jx-text-3)] shrink-0">
           {hasVoiceAudio && sfxActive
-            ? 'ভয়েস + সাউন্ড সহ প্রস্তুত'
+            ? 'Ready with voice + SFX'
             : hasVoiceAudio
-              ? 'ভয়েস যুক্ত'
+              ? 'Voice added'
               : sfxActive
-                ? 'সাউন্ড ইফেক্ট চালু'
-                : 'নীরব'}
+                ? 'SFX on'
+                : 'Silent'}
         </span>
       </div>
 
-      {/* SECTION 1: সাউন্ড ইফেক্টস */}
+      {/* SECTION 1: Sound effects */}
       <div className="rounded-xl bg-[var(--jx-surface-2)]/70 border border-[var(--jx-border)] p-3 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Sliders className="w-3.5 h-3.5 text-[#60A5FA]" />
             <span className="text-xs font-semibold text-[var(--jx-text)]">
-              সাউন্ড ইফেক্টস
+              Sound effects
             </span>
           </div>
           <button
@@ -436,11 +436,11 @@ export function AudioControlsPanel({
                 : 'bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[var(--jx-text-2)]'
             }`}
           >
-            {sfxActive ? 'চালু আছে' : 'বন্ধ'}
+            {sfxActive ? 'On' : 'Off'}
           </button>
         </div>
 
-        <div className="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label="সাউন্ড ইফেক্টের ধরন">
+        <div className="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label="Sound effect style">
           {SFX_STYLE_OPTIONS.map((opt) => {
             const active =
               opt.value === 'off'
@@ -467,14 +467,14 @@ export function AudioControlsPanel({
 
         <div className="flex items-center gap-3">
           <span className="text-[11px] font-medium text-[var(--jx-text-2)] shrink-0">
-            ভলিউম
+            Volume
           </span>
           <input
             type="range"
             min={0}
             max={1.5}
             step={0.05}
-            aria-label="সাউন্ড ইফেক্টস ভলিউম"
+            aria-label="Sound effects volume"
             value={audioState.sfxGain}
             disabled={!sfxActive}
             onChange={(e) => {
@@ -488,17 +488,17 @@ export function AudioControlsPanel({
         </div>
       </div>
 
-      {/* SECTION 2: ভয়েস */}
+      {/* SECTION 2: Voice */}
       <div className="rounded-xl bg-[var(--jx-surface-2)]/70 border border-[var(--jx-border)] p-3 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Mic className="w-3.5 h-3.5 text-[#F5C451]" />
             <span className="text-xs font-semibold text-[var(--jx-text)]">
-              ভয়েস
+              Voice
             </span>
           </div>
 
-          {/* Tabs: AI ভয়েস | আপলোড */}
+          {/* Tabs: AI Voice | Upload */}
           <div className="inline-flex rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] p-0.5">
             <button
               type="button"
@@ -512,7 +512,7 @@ export function AudioControlsPanel({
                   : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
               }`}
             >
-              AI ভয়েস
+              AI Voice
             </button>
             <button
               type="button"
@@ -527,7 +527,7 @@ export function AudioControlsPanel({
                   : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
               }`}
             >
-              আপলোড
+              Upload
             </button>
           </div>
         </div>
@@ -536,17 +536,17 @@ export function AudioControlsPanel({
         <div className="flex items-center justify-between gap-3 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3 py-2">
           <div className="min-w-0">
             <p className="text-xs font-medium text-[var(--jx-text)]">
-              Create করলে ভয়েস অটো তৈরি হবে
+              Auto-generate voice on Create
             </p>
             <p className="text-[11px] text-[var(--jx-text-3)]">
-              প্রতি Create-এ ১টা TTS অনুরোধ লাগে
+              Uses 1 TTS request per Create
             </p>
           </div>
           <button
             type="button"
             role="switch"
             aria-checked={autoVoiceOnCreate}
-            aria-label="Create করলে ভয়েস অটো তৈরি হবে"
+            aria-label="Auto-generate voice on Create"
             onClick={() => updateSettings({ autoVoiceOnCreate: !autoVoiceOnCreate })}
             className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451] ${
               autoVoiceOnCreate ? 'bg-[#F5C451]' : 'bg-zinc-600/50'
@@ -562,9 +562,9 @@ export function AudioControlsPanel({
 
         {/* Alignment & Timing Note */}
         <p className="text-[11px] leading-relaxed text-[var(--jx-text-3)]">
-          বিঃদ্রঃ ভয়েস ০:০০ থেকে শুরু হয়; এই ভার্সনে দৃশ্য অনুযায়ী আলাদাভাবে সিঙ্ক করা নেই।
+          Note: Voice starts at 0:00 and is not synced per scene in this version.
           {voiceExceedsVideo
-            ? ' ভয়েসের দৈর্ঘ্য ভিডিওর চেয়ে বেশি হওয়ায় এক্সপোর্টে শেষ ফ্রেম ধরে রেখে দৈর্ঘ্য বাড়বে।'
+            ? ' Voice exceeds video length, so export will hold the last frame.'
             : ''}
         </p>
 
@@ -575,11 +575,11 @@ export function AudioControlsPanel({
               <div className="min-w-0">
                 <p className="text-xs font-semibold text-[var(--jx-text)] truncate">
                   {audioState.voiceSource === 'upload'
-                    ? audioState.voiceFileName || 'আপলোড করা ভয়েস'
-                    : `AI ভয়েস (${audioState.voiceName || 'Zephyr'})`}
+                    ? audioState.voiceFileName || 'Uploaded voice'
+                    : `AI Voice (${audioState.voiceName || 'Zephyr'})`}
                 </p>
                 <p className="text-[11px] font-mono text-[var(--jx-text-3)]">
-                  দৈর্ঘ্য: {formatDurationBn(audioState.voiceDurationSec)}
+                  Duration: {formatDurationBn(audioState.voiceDurationSec)}
                 </p>
               </div>
 
@@ -592,19 +592,19 @@ export function AudioControlsPanel({
                   {isPlayingVoice ? (
                     <>
                       <Pause className="w-3.5 h-3.5" />
-                      <span>থামুন</span>
+                      <span>Stop</span>
                     </>
                   ) : (
                     <>
                       <Play className="w-3.5 h-3.5" />
-                      <span>শুনুন</span>
+                      <span>Play</span>
                     </>
                   )}
                 </button>
                 <button
                   type="button"
                   onClick={handleRemoveVoice}
-                  aria-label="ভয়েস বাদ দিন"
+                  aria-label="Remove voice"
                   className="min-h-[36px] min-w-[36px] rounded-lg bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 flex items-center justify-center transition-colors"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -614,14 +614,14 @@ export function AudioControlsPanel({
 
             <div className="flex items-center gap-3">
               <span className="text-[11px] font-medium text-[var(--jx-text-2)] shrink-0">
-                ভয়েস ভলিউম
+                Voice volume
               </span>
               <input
                 type="range"
                 min={0}
                 max={1.5}
                 step={0.05}
-                aria-label="ভয়েস ভলিউম"
+                aria-label="Voice volume"
                 value={audioState.voiceGain}
                 onChange={(e) => {
                   void persistAudioPatch({ voiceGain: Number(e.target.value) });
@@ -635,21 +635,21 @@ export function AudioControlsPanel({
           </div>
         )}
 
-        {/* TAB: AI ভয়েস */}
+        {/* TAB: AI Voice */}
         {activeTab === 'ai' && (
           <div className="space-y-2.5">
             {ttsModels.length === 0 ? (
               <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 p-2.5 text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
-                লোড করা মডেলের তালিকায় কোনো Gemini TTS মডেল পাওয়া যায়নি। সেটিংস থেকে আপনার API কী যাচাই করে মডেল তালিকা রিফ্রেশ করুন, অথবা নিজের ভয়েস আপলোড করুন।
+                No Gemini TTS model found in your loaded models. Verify your API key and refresh models in Settings, or upload your own voice.
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <div>
                   <label className="block text-[11px] font-medium text-[var(--jx-text-2)] mb-1">
-                    TTS মডেল
+                    TTS model
                   </label>
                   <select
-                    aria-label="Gemini TTS মডেল"
+                    aria-label="Gemini TTS model"
                     value={effectiveTtsModel}
                     onChange={(e) => {
                       const val = e.target.value;
@@ -668,10 +668,10 @@ export function AudioControlsPanel({
 
                 <div>
                   <label className="block text-[11px] font-medium text-[var(--jx-text-2)] mb-1">
-                    কণ্ঠস্বর (৩০টি)
+                    Voice (30)
                   </label>
                   <select
-                    aria-label="কণ্ঠস্বর নির্বাচন করুন"
+                    aria-label="Select voice"
                     value={audioState.voiceName || 'Zephyr'}
                     onChange={(e) => {
                       void persistAudioPatch({ voiceName: e.target.value });
@@ -690,7 +690,7 @@ export function AudioControlsPanel({
 
             <div>
               <label className="block text-[11px] font-medium text-[var(--jx-text-2)] mb-1">
-                স্টাইল নির্দেশনা (ঐচ্ছিক)
+                Style instruction (optional)
               </label>
               <input
                 type="text"
@@ -698,14 +698,14 @@ export function AudioControlsPanel({
                 onChange={(e) => {
                   void persistAudioPatch({ voiceStyle: e.target.value });
                 }}
-                placeholder="যেমন: শান্ত, স্পষ্ট ও উষ্ণ কণ্ঠে পড়ুন"
+                placeholder="e.g. Calm, clear, and warm tone"
                 className="w-full min-h-[38px] rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3 text-xs text-[var(--jx-text)] placeholder-[var(--jx-text-3)] focus:outline-none"
               />
             </div>
 
             <div>
               <label className="block text-[11px] font-medium text-[var(--jx-text-2)] mb-1">
-                ন্যারেশন টেক্সট
+                Narration text
               </label>
               <textarea
                 rows={compact ? 3 : 4}
@@ -714,7 +714,7 @@ export function AudioControlsPanel({
                   setHasEditedNarration(true);
                   setNarrationText(e.target.value);
                 }}
-                placeholder="যে কথাগুলো ভয়েস-ওভারে শোনাতে চান তা এখানে লিখুন বা পেস্ট করুন..."
+                placeholder="Type or paste the narration for your voice-over..."
                 className="w-full rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3 py-2 text-xs leading-relaxed text-[var(--jx-text)] placeholder-[var(--jx-text-3)] resize-y focus:outline-none"
               />
             </div>
@@ -728,15 +728,15 @@ export function AudioControlsPanel({
               {ttsGenerating ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>{ttsStatusMsg || 'AI ভয়েস তৈরি হচ্ছে...'}</span>
+                  <span>{ttsStatusMsg || 'Generating AI voice...'}</span>
                 </>
               ) : (
                 <>
                   <Sparkles className="w-4 h-4" />
                   <span>
                     {hasVoiceAudio && audioState.voiceSource === 'ai'
-                      ? 'AI ভয়েস পুনরায় তৈরি করুন'
-                      : 'AI ভয়েস তৈরি করুন'}
+                      ? 'Regenerate AI voice'
+                      : 'Generate AI voice'}
                   </span>
                 </>
               )}
@@ -744,7 +744,7 @@ export function AudioControlsPanel({
           </div>
         )}
 
-        {/* TAB: আপলোড */}
+        {/* TAB: Upload */}
         {activeTab === 'upload' && (
           <div className="space-y-2.5">
             <input
@@ -763,21 +763,21 @@ export function AudioControlsPanel({
               {uploading ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin text-[#F5C451]" />
-                  <span>অডিও ফাইল যাচাই করা হচ্ছে...</span>
+                  <span>Checking audio file...</span>
                 </>
               ) : (
                 <>
                   <Upload className="w-4 h-4 text-[#F5C451]" />
                   <span>
                     {hasVoiceAudio && audioState.voiceSource === 'upload'
-                      ? 'ভয়েস ফাইল পরিবর্তন করুন'
-                      : 'অডিও ফাইল আপলোড করুন (.mp3, .wav, .m4a, .ogg, .webm)'}
+                      ? 'Replace voice file'
+                      : 'Upload audio file (.mp3, .wav, .m4a, .ogg, .webm)'}
                   </span>
                 </>
               )}
             </button>
             <p className="text-[11px] text-[var(--jx-text-3)] leading-relaxed">
-              সর্বোচ্চ ফাইল সাইজ ২৫ মেগাবাইট। আপলোড করা অডিও শুধু এই ডিভাইসের ব্রাউজারে সংরক্ষিত থাকবে।
+              Max file size 25 MB. Uploaded audio stays in this browser only.
             </p>
           </div>
         )}
@@ -800,7 +800,7 @@ export function AudioControlsPanel({
                   onClick={() => void handleGenerateAiVoice()}
                   className="min-h-[32px] px-2.5 rounded-md bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 font-semibold transition-colors"
                 >
-                  আবার চেষ্টা করুন
+                  Try again
                 </button>
                 <button
                   type="button"
@@ -811,7 +811,7 @@ export function AudioControlsPanel({
                   }}
                   className="min-h-[32px] px-2.5 rounded-md bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[var(--jx-text)] font-semibold transition-colors"
                 >
-                  নিজের ভয়েস আপলোড করুন
+                  Upload your voice
                 </button>
               </div>
             )}
@@ -822,7 +822,7 @@ export function AudioControlsPanel({
       {!hasVoiceAudio && !sfxActive && (
         <div className="flex items-center gap-1.5 text-[11px] text-[var(--jx-text-3)]">
           <VolumeX className="w-3.5 h-3.5 shrink-0" />
-          <span>বর্তমানে ভিডিওটি নীরব অবস্থায় প্রিভিউ ও এক্সপোর্ট হবে।</span>
+          <span>Video currently previews and exports silent.</span>
         </div>
       )}
     </section>

@@ -364,10 +364,10 @@ export function ExportModal({
               <p className="text-xs text-zinc-500 dark:text-zinc-400 font-mono truncate">
                 {effectiveResLabel} · {effectiveFpsLabel} ·{' '}
                 {result?.hasAudio || progress?.hasAudio
-                  ? 'অডিও সহ'
+                  ? 'With audio'
                   : result?.audioFallbackWavBlob
-                    ? 'নীরব ভিডিও + WAV'
-                    : 'নীরব'}
+                    ? 'Silent video + WAV'
+                    : 'Silent'}
               </p>
             </div>
           </div>
@@ -489,7 +489,7 @@ export function ExportModal({
               <div className="rounded-xl bg-amber-500/10 border border-amber-500/25 p-3.5 space-y-2.5 text-xs text-amber-800 dark:text-amber-200">
                 <p className="leading-relaxed">
                   {result.audioFallbackNotice ||
-                    'এই ডিভাইসে MP4-এর ভেতরে অডিও এনকোড করা যায়নি, তাই আলাদা WAV অডিও দেওয়া হয়েছে।'}
+                    'Could not encode audio inside MP4 on this device, so a separate WAV audio file is provided.'}
                 </p>
                 {wavDownloadUrl && (
                   <button
@@ -498,7 +498,7 @@ export function ExportModal({
                     className="min-h-[40px] px-3.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-900 dark:text-amber-100 font-semibold inline-flex items-center gap-2 transition-colors"
                   >
                     <Volume2 className="w-4 h-4" />
-                    <span>WAV অডিও ডাউনলোড করুন</span>
+                    <span>Download WAV audio</span>
                   </button>
                 )}
               </div>

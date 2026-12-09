@@ -186,11 +186,11 @@ export async function generateGeminiTtsAudio(params: {
 }> {
   const cleanText = params.text.trim();
   if (!cleanText) {
-    throw new Error('ভয়েস জেনারেট করার জন্য ন্যারেশন টেক্সট লিখুন।');
+    throw new Error('Enter narration text to generate a voice-over.');
   }
   const cleanModel = params.modelId.replace(/^models\//, '').trim();
   if (!cleanModel) {
-    throw new Error('কোনো TTS মডেল নির্বাচন করা হয়নি।');
+    throw new Error('No TTS model selected.');
   }
 
   const cleanStyle = (params.style || '').trim();
@@ -212,7 +212,7 @@ export async function generateGeminiTtsAudio(params: {
 
   const cleanKey = params.apiKey.trim();
   if (!cleanKey) {
-    throw new Error('সেটিংসে আপনার Gemini API কী যোগ করুন।');
+    throw new Error('Add your Gemini API key in Settings.');
   }
 
   const fetchImpl = params._fetch ?? fetch;
@@ -290,23 +290,23 @@ export async function generateGeminiTtsAudio(params: {
           quotaRetriesUsed += 1;
           const waitSec = Math.max(2, Math.round(waitMs / 1000));
           params.onStatus?.(
-            `ফ্রি সীমা পূর্ণ হয়েছে — ${waitSec} সেকেন্ড অপেক্ষা করে আবার চেষ্টা করা হচ্ছে...`
+            `Free quota limit reached — retrying in ${waitSec}s...`
           );
           await sleepImpl(waitMs, params.signal);
           continue;
         }
         throw new TtsQuotaError(
-          'AI ভয়েসের অনুরোধ সীমা (Quota) অতিক্রম করেছে। কিছুক্ষণ অপেক্ষা করে আবার চেষ্টা করুন, অথবা নিজের ভয়েস আপলোড করুন।',
+          'AI voice quota exceeded. Wait a moment and try again, or upload your own voice.',
           res.status,
           waitMs
         );
       }
 
       if (res.status === 401 || res.status === 403) {
-        throw new Error('আপনার Gemini API কী গ্রহণ করা হয়নি। সেটিংস থেকে কী পরীক্ষা করুন।');
+        throw new Error('Your Gemini API key was rejected. Check your key in Settings.');
       }
 
-      let apiMsg = `TTS অনুরোধ ব্যর্থ হয়েছে (HTTP ${res.status})`;
+      let apiMsg = `TTS request failed (HTTP ${res.status})`;
       try {
         const parsedErr = JSON.parse(errText) as { error?: { message?: string } };
         if (parsedErr?.error?.message) {
@@ -335,8 +335,8 @@ export async function generateGeminiTtsAudio(params: {
       const finishReason = data.candidates?.[0]?.finishReason || 'UNKNOWN';
       throw new Error(
         finishReason === 'SAFETY'
-          ? 'নিরাপত্তা নীতির কারণে এই লেখাটি থেকে ভয়েস তৈরি করা যায়নি।'
-          : 'মডেল কোনো অডিও আউটপুট পাঠায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।'
+          ? 'Voice generation was blocked by safety policies for this text.'
+          : 'Model did not return any audio output. Please try again.'
       );
     }
 
@@ -367,6 +367,6 @@ export async function generateGeminiTtsAudio(params: {
   }
 
   throw new TtsQuotaError(
-    'AI ভয়েসের অনুরোধ সীমা (Quota) অতিক্রম করেছে। কিছুক্ষণ অপেক্ষা করে আবার চেষ্টা করুন, অথবা নিজের ভয়েস আপলোড করুন।'
+    'AI voice quota exceeded. Wait a moment and try again, or upload your own voice.'
   );
 }

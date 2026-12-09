@@ -1228,13 +1228,13 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
         } else {
           audioFallbackWavBlob = createAudioFallbackWav(mixedAudioBuffer);
           audioFallbackNotice =
-            'এই ডিভাইসে MP4-এর ভেতরে অডিও এনকোড করা যায়নি, তাই নীরব MP4 ভিডিও এবং আলাদা WAV অডিও তৈরি হয়েছে।';
+            'Could not encode audio inside MP4 on this device, so a silent MP4 and separate WAV audio were created.';
         }
       }
     } catch {
       preEncodedAudio = undefined;
       audioFallbackNotice =
-        'অডিও মিক্সিংয়ে সমস্যা হওয়ায় ভিডিওটি অডিও ছাড়াই এক্সপোর্ট করা হয়েছে।';
+        'Audio mixing failed, so the video was exported without audio.';
     }
   }
 
@@ -1615,7 +1615,7 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
         if (mixedAudioBuffer && !audioFallbackWavBlob) {
           audioFallbackWavBlob = createAudioFallbackWav(mixedAudioBuffer);
           audioFallbackNotice =
-            'সেফ মোডে (MediaRecorder) শুধু ভিডিও এক্সপোর্ট হয়েছে; আলাদা WAV অডিও ফাইল ডাউনলোড করুন।';
+            'Safe mode (MediaRecorder) exported video only; download the separate WAV audio file.';
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') throw err;

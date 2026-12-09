@@ -84,14 +84,14 @@ export function parseAndValidateStyleCardJson(
     if (!trimmed) {
       return {
         ok: false,
-        errors: ['JSON ফাইলটি খালি। একটি বৈধ স্টাইল কার্ড JSON নির্বাচন করুন।'],
+        errors: ['JSON file is empty. Please choose a valid style card JSON.'],
       };
     }
     if (trimmed.length > STYLE_CARD_MAX_FILE_BYTES) {
       return {
         ok: false,
         errors: [
-          'ফাইলের আকার খুব বড়। স্টাইল কার্ড JSON ফাইল ৬৪ কিলোবাইটের মধ্যে হতে হবে।',
+          'File is too large. Style card JSON must be 64 KB or smaller.',
         ],
       };
     }
@@ -100,7 +100,7 @@ export function parseAndValidateStyleCardJson(
     } catch {
       return {
         ok: false,
-        errors: ['ফাইলটি বৈধ JSON নয়। অনুগ্রহ করে সঠিক JSON সিনট্যাক্স যাচাই করুন।'],
+        errors: ['Invalid JSON file. Please check the JSON syntax.'],
       };
     }
   }
@@ -108,7 +108,7 @@ export function parseAndValidateStyleCardJson(
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return {
       ok: false,
-      errors: ['স্টাইল কার্ড JSON অবশ্যই একটি object ({ ... }) হতে হবে।'],
+      errors: ['Style card JSON must be an object ({ ... }).'],
     };
   }
 
@@ -116,9 +116,9 @@ export function parseAndValidateStyleCardJson(
   const errors: string[] = [];
 
   if (obj.schemaVersion === undefined) {
-    errors.push("'schemaVersion' ফিল্ডটি আবশ্যক (মান অবশ্যই 1 হতে হবে)।");
+    errors.push("'schemaVersion' is required (must be 1).");
   } else if (typeof obj.schemaVersion !== 'number' || obj.schemaVersion !== 1) {
-    errors.push("'schemaVersion' অবশ্যই সংখ্যা 1 হতে হবে।");
+    errors.push("'schemaVersion' must be the number 1.");
   }
 
   const normalizedStrings: Partial<Record<StyleCardStringField, string>> = {};
@@ -127,27 +127,27 @@ export function parseAndValidateStyleCardJson(
   for (const field of STYLE_CARD_REQUIRED_STRING_FIELDS) {
     const val = obj[field];
     if (val === undefined) {
-      errors.push(`'${FIELD_LABELS_BN[field]}' ফিল্ডটি আবশ্যক।`);
+      errors.push(`'${FIELD_LABELS_BN[field]}' is required.`);
       continue;
     }
     if (typeof val !== 'string') {
-      errors.push(`'${FIELD_LABELS_BN[field]}' ফিল্ডটি অবশ্যই টেক্সট (string) হতে হবে।`);
+      errors.push(`'${FIELD_LABELS_BN[field]}' must be a string.`);
       continue;
     }
     const clean = val.replace(/\u0000/g, '').trim();
     if (!clean) {
-      errors.push(`'${FIELD_LABELS_BN[field]}' ফিল্ডটি খালি রাখা যাবে না।`);
+      errors.push(`'${FIELD_LABELS_BN[field]}' cannot be empty.`);
       continue;
     }
     if (containsHtmlMarkup(clean)) {
-      errors.push(`'${FIELD_LABELS_BN[field]}' ফিল্ডে HTML ট্যাগ ব্যবহার করা যাবে না।`);
+      errors.push(`'${FIELD_LABELS_BN[field]}' cannot contain HTML tags.`);
     }
     if (field === 'id') {
       if (clean === 'auto') {
-        errors.push("'id' হিসেবে 'auto' ব্যবহার করা যাবে না — এটি ডিফল্ট Auto মোডের জন্য সংরক্ষিত।");
+        errors.push("'id' cannot be 'auto' — it is reserved for default Auto mode.");
       } else if (!isValidStyleCardId(clean)) {
         errors.push(
-          `'id' অবশ্যই kebab-case ফরম্যাটে হতে হবে (যেমন "editorial-ink-v1", সর্বোচ্চ ${STYLE_CARD_MAX_ID_LENGTH} অক্ষর)।`
+          `'id' must use kebab-case (e.g. "editorial-ink-v1", max ${STYLE_CARD_MAX_ID_LENGTH} chars).`
         );
       }
     }
@@ -159,13 +159,13 @@ export function parseAndValidateStyleCardJson(
     const val = obj[field];
     if (val === undefined) continue;
     if (typeof val !== 'string') {
-      errors.push(`'${FIELD_LABELS_BN[field]}' ফিল্ডটি অবশ্যই টেক্সট (string) হতে হবে।`);
+      errors.push(`'${FIELD_LABELS_BN[field]}' must be a string.`);
       continue;
     }
     const clean = val.replace(/\u0000/g, '').trim();
     if (!clean) continue;
     if (containsHtmlMarkup(clean)) {
-      errors.push(`'${FIELD_LABELS_BN[field]}' ফিল্ডে HTML ট্যাগ ব্যবহার করা যাবে না।`);
+      errors.push(`'${FIELD_LABELS_BN[field]}' cannot contain HTML tags.`);
     }
     normalizedStrings[field] = clean;
     totalChars += clean.length;
@@ -173,7 +173,7 @@ export function parseAndValidateStyleCardJson(
 
   if (totalChars > STYLE_CARD_MAX_TOTAL_CHARS) {
     errors.push(
-      `সব ফিল্ড মিলিয়ে মোট অক্ষর ${totalChars}টি হয়েছে, যা সর্বোচ্চ সীমা ${STYLE_CARD_MAX_TOTAL_CHARS} অক্ষরের বেশি। লেখা কিছুটা ছোট করুন।`
+      `Total characters across all fields (${totalChars}) exceed the ${STYLE_CARD_MAX_TOTAL_CHARS}-character limit. Please shorten the text.`
     );
   }
 

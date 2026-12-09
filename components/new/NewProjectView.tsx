@@ -882,21 +882,21 @@ export function NewProjectView() {
         if (res.status === 'generated' || res.status === 'reused_cache') {
           addToast({
             type: 'success',
-            title: 'ভয়েস যুক্ত হয়েছে',
+            title: 'Voice added',
             message:
               res.status === 'reused_cache'
-                ? 'সংরক্ষিত ক্যাশ থেকে ভয়েস লোড করা হয়েছে।'
-                : 'AI ভয়েস ভিডিওর সাথে যুক্ত হয়েছে।',
+                ? 'Voice loaded from cache.'
+                : 'AI voice attached to video.',
           });
         } else if (res.status === 'error') {
           addToast({
             type: 'warning',
             durationMs: 9000,
             title: res.isQuotaError
-              ? 'ভয়েস তৈরি করা যায়নি (Quota সীমা)'
-              : 'ভয়েস তৈরি করা যায়নি',
+              ? 'Could not generate voice (Quota limit)'
+              : 'Could not generate voice',
             message: res.errorMessage,
-            actionLabel: 'ভয়েস পুনরায় চেষ্টা করুন',
+            actionLabel: 'Retry voice',
             onAction: () => {
               void executeRetry();
             },
@@ -1204,8 +1204,8 @@ export function NewProjectView() {
       if (willRunAutoVoice) {
         setGenProgress({
           stage: 'voice',
-          stageLabel: 'ভয়েস তৈরি',
-          message: 'AI ভয়েস তৈরি হচ্ছে...',
+          stageLabel: 'Generating voice',
+          message: 'Generating AI voice...',
           percent: 96,
           modelUsed,
           completedStages: [...PIPELINE_STAGE_ORDER],
@@ -1227,7 +1227,7 @@ export function NewProjectView() {
           onStatus: (voiceMsg) => {
             setGenProgress({
               stage: 'voice',
-              stageLabel: 'ভয়েস তৈরি',
+              stageLabel: 'Generating voice',
               message: voiceMsg,
               percent: 97,
               modelUsed,
@@ -1239,8 +1239,8 @@ export function NewProjectView() {
         if (voiceResult.status === 'skipped_empty') {
           addToast({
             type: 'info',
-            title: 'ভয়েস তৈরির জন্য ন্যারেশন টেক্সট নেই',
-            message: 'ন্যারেশন টেক্সট খালি থাকায় ভয়েস ছাড়া ভিডিও তৈরি হয়েছে।',
+            title: 'No narration text for voice',
+            message: 'Narration text is empty, so video was created without voice.',
           });
         } else if (voiceResult.status === 'error' || voiceResult.status === 'cancelled') {
           addToast({
@@ -1248,15 +1248,15 @@ export function NewProjectView() {
             durationMs: 9000,
             title:
               voiceResult.status === 'cancelled'
-                ? 'ভয়েস তৈরি বাতিল হয়েছে'
+                ? 'Voice generation cancelled'
                 : voiceResult.isQuotaError
-                  ? 'ভয়েস তৈরি করা যায়নি (Quota সীমা)'
-                  : 'ভয়েস তৈরি করা যায়নি',
+                  ? 'Could not generate voice (Quota limit)'
+                  : 'Could not generate voice',
             message:
               voiceResult.status === 'cancelled'
-                ? 'ভিডিও প্রস্তুত আছে; প্রিভিউ থেকে আবার ভয়েস তৈরি করতে পারবেন।'
+                ? 'Video is ready; you can generate the voice again from Preview.'
                 : voiceResult.errorMessage,
-            actionLabel: 'ভয়েস পুনরায় চেষ্টা করুন',
+            actionLabel: 'Retry voice',
             onAction: () => {
               void handleRetryVoice({
                 projectId: finalProjectId,
@@ -1928,7 +1928,7 @@ Rules:
                     : 'text-[var(--jx-text-3)]'
                 }
               >
-                ভয়েস তৈরি হচ্ছে
+                Generating voice
               </span>
             </div>
           )}
@@ -2662,10 +2662,10 @@ Rules:
               >
                 <span className="inline-flex items-center gap-2 min-w-0">
                   <Volume2 className="w-4 h-4 text-[#F5C451] shrink-0" />
-                  <span>অডিও ও ভয়েস</span>
+                  <span>Audio & Voice</span>
                   {hasVoiceAndSfx ? (
                     <span className="text-[11px] font-medium text-emerald-400 truncate">
-                      ভয়েস + সাউন্ড সহ প্রস্তুত
+                      Ready with voice + SFX
                     </span>
                   ) : (
                     hasProjectAudio && (
@@ -2882,11 +2882,11 @@ Rules:
           <button
             type="button"
             onClick={() => setAudioModalOpen(true)}
-            aria-label="অডিও ও ভয়েস সেটিংস"
+            aria-label="Audio & Voice settings"
             className="min-h-[44px] px-3 rounded-xl bg-white/[0.06] border border-white/[0.08] flex items-center gap-1.5 hover:bg-white/[0.1] transition-colors text-xs font-medium text-zinc-200 relative"
           >
             <Volume2 className="w-4 h-4 text-[#F5C451]" />
-            <span>অডিও</span>
+            <span>Audio</span>
             {hasProjectAudio && (
               <span className="w-1.5 h-1.5 rounded-full bg-[#F5C451]" aria-hidden="true" />
             )}
@@ -3018,7 +3018,7 @@ Rules:
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="অডিও ও ভয়েস"
+          aria-label="Audio & Voice"
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
           onClick={() => setAudioModalOpen(false)}
         >
@@ -3028,12 +3028,12 @@ Rules:
           >
             <div className="flex items-center justify-between">
               <span className="text-sm font-semibold text-[var(--jx-text)]">
-                ভিডিওর অডিও সেটিংস
+                Video Audio Settings
               </span>
               <button
                 type="button"
                 onClick={() => setAudioModalOpen(false)}
-                aria-label="বন্ধ করুন"
+                aria-label="Close"
                 className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)]"
               >
                 <X className="w-4 h-4" />

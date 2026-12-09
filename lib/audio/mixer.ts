@@ -57,7 +57,7 @@ export async function decodeAudioBytes(
           reject(
             err instanceof Error
               ? err
-              : new Error('অডিও ফাইল ডিকোড করা যায়নি।')
+              : new Error('Could not decode the audio file.')
           )
       );
       if (maybePromise && typeof maybePromise.then === 'function') {
@@ -77,7 +77,7 @@ export async function decodeAudioBlobDuration(blob: Blob): Promise<{
   const bytes = await blob.arrayBuffer();
   const ctx = createWebAudioContext();
   if (!ctx) {
-    throw new Error('এই ব্রাউজারে WebAudio সাপোর্ট নেই।');
+    throw new Error('WebAudio is not supported in this browser.');
   }
   try {
     const buffer = await decodeAudioBytes(ctx, bytes);
@@ -110,7 +110,7 @@ export async function mixProjectAudioOffline(params: {
     (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
       .webkitOfflineAudioContext;
   if (!OfflineCtor) {
-    throw new Error('OfflineAudioContext এই ব্রাউজারে সাপোর্ট করে না।');
+    throw new Error('OfflineAudioContext is not supported in this browser.');
   }
 
   const durationSec = Math.max(0.5, params.targetDurationSec);
@@ -188,7 +188,7 @@ export async function encodeAudioForMp4(
   ) {
     return {
       supported: false,
-      reason: 'এই ব্রাউজারে WebCodecs AudioEncoder সাপোর্ট নেই।',
+      reason: 'WebCodecs AudioEncoder is not supported in this browser.',
     };
   }
 
@@ -235,7 +235,7 @@ export async function encodeAudioForMp4(
   if (!chosen) {
     return {
       supported: false,
-      reason: 'AAC অথবা Opus অডিও এনকোডিং এই ডিভাইসে সাপোর্ট করছে না।',
+      reason: 'AAC or Opus audio encoding is not supported on this device.',
     };
   }
 
@@ -313,7 +313,7 @@ export async function encodeAudioForMp4(
     if (chunks.length === 0) {
       return {
         supported: false,
-        reason: 'অডিও এনকোডার কোনো ডাটা আউটপুট দেয়নি।',
+        reason: 'Audio encoder produced no output data.',
       };
     }
 
@@ -333,7 +333,7 @@ export async function encodeAudioForMp4(
       reason:
         err instanceof Error
           ? err.message
-          : 'অডিও এনকোডিং সফল হয়নি।',
+          : 'Audio encoding failed.',
     };
   } finally {
     if (encoder) {

@@ -192,7 +192,7 @@ test('parseAndValidateStyleCardJson accepts valid full and minimal v1 cards', ()
   }
 });
 
-test('parseAndValidateStyleCardJson rejects bad JSON, missing fields, wrong types, oversized >2800, bad id, and HTML with Bengali errors', () => {
+test('parseAndValidateStyleCardJson rejects bad JSON, missing fields, wrong types, oversized >2800, bad id, and HTML with clear English errors', () => {
   // Invalid JSON / corrupted string never crashes
   const badJson = parseAndValidateStyleCardJson('{broken json');
   assert.equal(badJson.ok, false);
@@ -280,7 +280,7 @@ test('parseAndValidateStyleCardJson rejects bad JSON, missing fields, wrong type
   );
   assert.equal(over2800.ok, false);
   if (!over2800.ok) {
-    assert.ok(over2800.errors.some((e) => e.includes('২৮০০') || e.includes('2800')));
+    assert.ok(over2800.errors.some((e) => e.includes('2800')));
   }
 });
 

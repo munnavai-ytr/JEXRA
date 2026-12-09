@@ -58,11 +58,11 @@ export function StyleSheet({
       onSelectStyle(saved.id);
       addToast({
         type: 'success',
-        title: isReplacement ? 'স্টাইল আপডেট হয়েছে' : 'স্টাইল যোগ হয়েছে',
+        title: isReplacement ? 'Style updated' : 'Style added',
         message: saved.name,
       });
     } catch {
-      setImportErrors(['স্টাইলটি ডিভাইসে সংরক্ষণ করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।']);
+      setImportErrors(['Could not save the style on this device. Please try again.']);
     } finally {
       setImporting(false);
     }
@@ -79,13 +79,13 @@ export function StyleSheet({
 
     const lowerName = file.name.toLowerCase();
     if (!lowerName.endsWith('.json') && file.type !== 'application/json') {
-      setImportErrors(['অনুগ্রহ করে একটি .json স্টাইল কার্ড ফাইল নির্বাচন করুন।']);
+      setImportErrors(['Please choose a .json style card file.']);
       return;
     }
 
     if (file.size > STYLE_CARD_MAX_FILE_BYTES) {
       setImportErrors([
-        'ফাইলের আকার খুব বড়। স্টাইল কার্ড JSON ফাইল ৬৪ কিলোবাইটের মধ্যে হতে হবে।',
+        'File is too large. Style card JSON must be 64 KB or smaller.',
       ]);
       return;
     }
@@ -94,7 +94,7 @@ export function StyleSheet({
     try {
       rawText = await file.text();
     } catch {
-      setImportErrors(['ফাইলটি পড়া যায়নি। অনুগ্রহ করে অন্য একটি JSON ফাইল চেষ্টা করুন।']);
+      setImportErrors(['Could not read the file. Please try another JSON file.']);
       return;
     }
 
@@ -121,7 +121,7 @@ export function StyleSheet({
     await deleteStyle(id);
     setBusyId(null);
     setConfirmDeleteId(null);
-    addToast({ type: 'info', title: 'স্টাইল মুছে ফেলা হয়েছে' });
+    addToast({ type: 'info', title: 'Style deleted' });
   };
 
   return (
@@ -148,7 +148,7 @@ export function StyleSheet({
               Style
             </h2>
             <p className="text-[11px] text-[var(--jx-text-3)] mt-0.5 truncate">
-              স্টাইল কার্ড এই ডিভাইসে সংরক্ষিত থাকে।
+              Style cards are saved on this device.
             </p>
           </div>
 
@@ -164,7 +164,7 @@ export function StyleSheet({
 
         {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto overscroll-contain p-4 space-y-2.5">
-          {/* Validation Errors (Bengali list) */}
+          {/* Validation Errors */}
           {importErrors.length > 0 && (
             <div
               role="alert"
@@ -173,7 +173,7 @@ export function StyleSheet({
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-semibold text-rose-500 dark:text-rose-400">
                   <AlertCircle className="w-4 h-4 shrink-0" />
-                  <span>স্টাইল JSON যাচাই করা যায়নি</span>
+                  <span>Invalid style JSON</span>
                 </div>
                 <button
                   type="button"
@@ -196,9 +196,8 @@ export function StyleSheet({
           {pendingReplace && (
             <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 space-y-2.5">
               <p className="text-xs text-[var(--jx-text)] leading-relaxed">
-                <span className="font-mono text-[11px]">{pendingReplace.incoming.id}</span>{' '}
-                আইডির স্টাইল (&ldquo;{pendingReplace.existingName}&rdquo;) আগে থেকেই আছে।
-                নতুন &ldquo;{pendingReplace.incoming.name}&rdquo; দিয়ে কি প্রতিস্থাপন করবেন?
+                Style <span className="font-mono text-[11px]">{pendingReplace.incoming.id}</span>{' '}
+                (&ldquo;{pendingReplace.existingName}&rdquo;) already exists. Replace it with &ldquo;{pendingReplace.incoming.name}&rdquo;?
               </p>
               <div className="flex items-center justify-end gap-2">
                 <button
@@ -207,7 +206,7 @@ export function StyleSheet({
                   onClick={() => setPendingReplace(null)}
                   className="min-h-[40px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)]"
                 >
-                  বাতিল
+                  Cancel
                 </button>
                 <button
                   type="button"
@@ -215,7 +214,7 @@ export function StyleSheet({
                   onClick={() => void commitStyleImport(pendingReplace.incoming, true)}
                   className="min-h-[40px] px-4 rounded-xl jexra-gradient text-xs font-semibold"
                 >
-                  {importing ? 'সংরক্ষণ হচ্ছে...' : 'প্রতিস্থাপন করুন'}
+                  {importing ? 'Saving...' : 'Replace'}
                 </button>
               </div>
             </div>
@@ -236,10 +235,10 @@ export function StyleSheet({
           >
             <div className="min-w-0">
               <p className="text-sm font-medium text-[var(--jx-text)]">
-                Auto (কোনো স্টাইল নয়)
+                Auto (No style)
               </p>
               <p className="text-xs text-[var(--jx-text-3)] leading-[1.6] mt-0.5">
-                স্বাভাবিক ডিফল্ট স্টাইল ও লেআউট ব্যবহার করে ভিডিও তৈরি হবে
+                Uses the default visual style and layout
               </p>
             </div>
             {!selectedStyleId && (
@@ -258,10 +257,10 @@ export function StyleSheet({
                 <Palette className="w-4 h-4 text-[var(--jx-accent)]" />
               </div>
               <p className="text-sm font-semibold text-[var(--jx-text)]">
-                কোনো স্টাইল যোগ করা হয়নি
+                No styles added yet
               </p>
               <p className="text-xs text-[var(--jx-text-3)] leading-[1.6] max-w-xs mx-auto">
-                নিচের বাটন থেকে আপনার .json স্টাইল কার্ড ফাইল যোগ করুন।
+                Add a .json style card file using the button below.
               </p>
             </div>
           ) : (
@@ -321,7 +320,7 @@ export function StyleSheet({
                     {isConfirming && (
                       <div className="mt-2.5 pt-2.5 border-t border-rose-500/20 flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs text-rose-500 dark:text-rose-400 font-medium">
-                          &ldquo;{style.name}&rdquo; মুছে ফেলবেন?
+                          Delete &ldquo;{style.name}&rdquo;?
                         </span>
                         <div className="flex items-center gap-2">
                           <button
@@ -329,7 +328,7 @@ export function StyleSheet({
                             onClick={() => setConfirmDeleteId(null)}
                             className="min-h-[40px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)]"
                           >
-                            বাতিল
+                            Cancel
                           </button>
                           <button
                             type="button"
@@ -337,7 +336,7 @@ export function StyleSheet({
                             onClick={() => void handleDelete(style.id)}
                             className="min-h-[40px] px-4 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs font-semibold text-rose-500 dark:text-rose-400"
                           >
-                            {isBusy ? 'মুছছে...' : 'মুছুন'}
+                            {isBusy ? 'Deleting...' : 'Delete'}
                           </button>
                         </div>
                       </div>

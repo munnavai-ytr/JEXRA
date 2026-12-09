@@ -733,7 +733,7 @@ export function PreviewPlayer({
           {hasVoiceAndSfx && (
             <span className="mt-1 inline-flex items-center gap-1 rounded-md bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
               <Volume2 className="w-3 h-3 shrink-0" />
-              <span>ভয়েস + সাউন্ড সহ প্রস্তুত</span>
+              <span>Ready with voice + SFX</span>
             </span>
           )}
         </div>

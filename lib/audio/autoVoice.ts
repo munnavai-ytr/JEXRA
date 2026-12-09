@@ -251,7 +251,7 @@ export async function runAutoVoiceForProject(params: {
           return {
             status: 'error',
             errorMessage:
-              'লোড করা মডেলের তালিকায় কোনো Gemini TTS মডেল পাওয়া যায়নি। সেটিংস থেকে মডেল রিফ্রেশ করুন বা নিজের ভয়েস আপলোড করুন।',
+              'No Gemini TTS model found in loaded models. Refresh models in Settings or upload your own voice.',
             isQuotaError: false,
           };
         }
@@ -267,7 +267,7 @@ export async function runAutoVoiceForProject(params: {
       if (!apiKey) {
         return {
           status: 'error',
-          errorMessage: 'সেটিংসে গিয়ে প্রথমে আপনার Gemini API কী সংরক্ষণ করুন।',
+          errorMessage: 'Save your Gemini API key in Settings first.',
           isQuotaError: false,
         };
       }
@@ -275,8 +275,8 @@ export async function runAutoVoiceForProject(params: {
 
     params.onStatus?.(
       decision.shouldCallTtsApi
-        ? 'AI ভয়েস তৈরি হচ্ছে...'
-        : 'সংরক্ষিত ক্যাশ থেকে ভয়েস যুক্ত হচ্ছে...'
+        ? 'Generating AI voice...'
+        : 'Attaching voice from cache...'
     );
 
     const ttsRes = await generateGeminiTtsAudio({
@@ -323,7 +323,7 @@ export async function runAutoVoiceForProject(params: {
       errorMessage:
         err instanceof Error
           ? err.message
-          : 'AI ভয়েস তৈরি করা যায়নি। আবার চেষ্টা করুন।',
+          : 'Could not generate AI voice. Please try again.',
       isQuotaError: err instanceof TtsQuotaError,
     };
   }
