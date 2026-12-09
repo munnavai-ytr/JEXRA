@@ -105,6 +105,7 @@ export interface ProjectSceneData {
   fps?: VideoFps;
   templateId?: string;
   skillId?: string | null;
+  selectedStyleId?: string | null;
   skillNameSnapshot?: string;
   skillContentHash?: string;
   skillBrief?: ProjectSkillBriefSummary;
@@ -415,6 +416,7 @@ export interface NewProjectDraft {
   uploadedImageDataUrl: string;
   templateId?: string;
   selectedSkillId?: string | null;
+  selectedStyleId?: string | null;
   skillId?: string | null;
   skillNameSnapshot?: string;
   skillContentHash?: string;

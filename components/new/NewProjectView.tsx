@@ -17,6 +17,7 @@ import {
   Lightbulb,
   Loader2,
   Monitor,
+  Palette,
   Paperclip,
   RectangleVertical,
   RefreshCw,
@@ -107,6 +108,10 @@ const SkillSheet = dynamic(
   () => import('@/components/skills/SkillSheet').then((m) => m.SkillSheet),
   { ssr: false }
 );
+const StyleSheet = dynamic(
+  () => import('@/components/styles/StyleSheet').then((m) => m.StyleSheet),
+  { ssr: false }
+);
 const SkillUploadSheet = dynamic(
   () => import('@/components/skills/SkillUploadSheet').then((m) => m.SkillUploadSheet),
   { ssr: false }
@@ -160,6 +165,7 @@ export function NewProjectView() {
   const settings = useAppStore((s) => s.settings);
   const draft = useAppStore((s) => s.draft);
   const skills = useAppStore((s) => s.skills);
+  const styles = useAppStore((s) => s.styles);
 
   const setDraft = useAppStore((s) => s.setDraft);
   const updateSettings = useAppStore((s) => s.updateSettings);
@@ -219,8 +225,9 @@ export function NewProjectView() {
   const [isAiEditing, setIsAiEditing] = useState(false);
   const [aiEditScanY, setAiEditScanY] = useState(0);
 
-  // Skill UI state (upload-only, local device)
+  // Skill & Style UI state (local device)
   const [skillSheetOpen, setSkillSheetOpen] = useState(false);
+  const [styleSheetOpen, setStyleSheetOpen] = useState(false);
   const [skillUploadOpen, setSkillUploadOpen] = useState(false);
   const [replaceTargetSkill, setReplaceTargetSkill] = useState<SkillRecord | null>(null);
   const [skillDetailsOpen, setSkillDetailsOpen] = useState(false);
@@ -286,6 +293,9 @@ export function NewProjectView() {
         const chosenSkill = curDraft.selectedSkillId
           ? st.skills.find((s) => s.id === curDraft.selectedSkillId && !s.deleted) ?? null
           : null;
+        const chosenStyle = curDraft.selectedStyleId
+          ? st.styles.find((s) => s.id === curDraft.selectedStyleId) ?? null
+          : null;
         const qualityMode: 'best' | 'fast' =
           curSettings.quality === 'best' || curSettings.reviewWithAi ? 'best' : 'fast';
         const fps = curSettings.lowEndMode ? 24 : curSettings.defaultFps;
@@ -306,6 +316,7 @@ export function NewProjectView() {
           qualityMode,
           skillId: chosenSkill?.id ?? null,
           skillContentHash: chosenSkill?.contentHash ?? null,
+          styleId: chosenStyle?.id ?? null,
           uploadedImageId: curDraft.uploadedImageId || null,
           projectId: curDraft.id,
         };
@@ -481,6 +492,14 @@ export function NewProjectView() {
     [skills, draft.selectedSkillId]
   );
 
+  const selectedStyle = useMemo(
+    () =>
+      draft.selectedStyleId
+        ? styles.find((st) => st.id === draft.selectedStyleId) ?? null
+        : null,
+    [styles, draft.selectedStyleId]
+  );
+
   const persistProjectToSupabase = useCallback(
     async (
       overrides?: Partial<{
@@ -569,6 +588,7 @@ export function NewProjectView() {
         resolution: settings.defaultResolution,
         fps: settings.defaultFps,
         templateId: latestDraft.templateId,
+        selectedStyleId: latestDraft.selectedStyleId ?? null,
         ...(resolvedSkillId !== undefined ? { skillId: resolvedSkillId } : {}),
         ...(resolvedSkillName ? { skillNameSnapshot: resolvedSkillName } : {}),
         ...(resolvedSkillHash ? { skillContentHash: resolvedSkillHash } : {}),
@@ -939,6 +959,10 @@ export function NewProjectView() {
         ? null
         : skills.find((s) => s.id === latestDraft.selectedSkillId && !s.deleted) ?? null;
 
+    const chosenStyle = latestDraft.selectedStyleId
+      ? styles.find((st) => st.id === latestDraft.selectedStyleId) ?? null
+      : null;
+
     const qualityMode =
       latestSettings.quality === 'best' || latestSettings.reviewWithAi ? 'best' : 'fast';
     const fps = latestSettings.lowEndMode ? 24 : latestSettings.defaultFps;
@@ -978,6 +1002,7 @@ export function NewProjectView() {
           qualityMode,
           skillId: chosenSkill?.id ?? null,
           skillContentHash: chosenSkill?.contentHash ?? null,
+          styleId: chosenStyle?.id ?? null,
           uploadedImageId: latestDraft.uploadedImageId || null,
           projectId: latestDraft.id,
         },
@@ -1073,6 +1098,7 @@ export function NewProjectView() {
         model: modelToUse || undefined,
         lowEndMode: latestSettings.lowEndMode,
         skill: chosenSkill ? { skill: chosenSkill } : null,
+        styleCard: chosenStyle,
         signal: controller.signal,
         projectId: latestProjectId,
         checkpointStore,
@@ -2276,70 +2302,122 @@ Rules:
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           {/* Left / Primary Creation Flow */}
           <div className="lg:col-span-7 flex flex-col gap-4 min-w-0">
-            {/* 2. Skill Selection Card */}
-            <section aria-label="Skill Selection" className="space-y-2">
-              <div
-                className={`rounded-[16px] bg-[var(--jx-surface)] border transition-colors duration-150 ease-out flex items-center gap-2 pr-2 ${
-                  selectedSkill
-                    ? 'border-[var(--jx-accent)]/45'
-                    : 'border-[var(--jx-border)] hover:border-[var(--jx-text-3)]/50'
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => setSkillSheetOpen(true)}
-                  className="flex-1 min-w-0 min-h-[64px] px-3.5 py-3 rounded-[16px] flex items-center gap-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            {/* 2. Skill & Style Selection Chips */}
+            <section aria-label="Skill and Style Selection" className="space-y-2">
+              <div className="grid grid-cols-2 gap-2.5">
+                {/* Skill Chip */}
+                <div
+                  className={`rounded-[16px] bg-[var(--jx-surface)] border transition-colors duration-150 ease-out flex items-center gap-1 pr-1 min-w-0 ${
+                    selectedSkill
+                      ? 'border-[var(--jx-accent)]/45'
+                      : 'border-[var(--jx-border)] hover:border-[var(--jx-text-3)]/50'
+                  }`}
                 >
-                  <span
-                    className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 transition-colors duration-150 ${
-                      selectedSkill
-                        ? 'bg-[var(--jx-accent)]/15 text-[var(--jx-accent)]'
-                        : 'bg-[var(--jx-surface-2)] text-[var(--jx-text-3)]'
-                    }`}
-                  >
-                    <Sparkles className="w-4 h-4" />
-                  </span>
-
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="flex items-center gap-2">
-                      <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--jx-text-3)]">
-                        Skill
-                      </span>
-                      {selectedSkill && (
-                        <span className="text-[11px] text-[var(--jx-accent)] font-medium">
-                          Active
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-sm font-semibold text-[var(--jx-text)] truncate">
-                      {selectedSkill ? selectedSkill.name : 'No Skill selected'}
-                    </p>
-                    <p className="text-xs text-[var(--jx-text-2)] truncate">
-                      {selectedSkill
-                        ? `${selectedSkill.fileNames.length} file${
-                            selectedSkill.fileNames.length === 1 ? '' : 's'
-                          } · shapes visual style & pacing`
-                        : 'Optional · choose a Skill to guide direction'}
-                    </p>
-                  </div>
-
-                  <span className="inline-flex items-center gap-1 text-xs font-medium text-[var(--jx-text-2)] shrink-0">
-                    <span>{selectedSkill ? 'Change' : 'Choose'}</span>
-                    <ChevronRight className="w-4 h-4 text-[var(--jx-text-3)]" />
-                  </span>
-                </button>
-
-                {selectedSkill && (
                   <button
                     type="button"
-                    onClick={() => setDraft({ selectedSkillId: null })}
-                    aria-label="Clear selected Skill"
-                    title="Clear Skill"
-                    className="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] transition-colors duration-150 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                    onClick={() => setSkillSheetOpen(true)}
+                    className="flex-1 min-w-0 min-h-[58px] px-3 py-2.5 rounded-[16px] flex items-center gap-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                   >
-                    <X className="w-4 h-4" />
+                    <span
+                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 transition-colors duration-150 ${
+                        selectedSkill
+                          ? 'bg-[var(--jx-accent)]/15 text-[var(--jx-accent)]'
+                          : 'bg-[var(--jx-surface-2)] text-[var(--jx-text-3)]'
+                      }`}
+                    >
+                      <Sparkles className="w-4 h-4" />
+                    </span>
+
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--jx-text-3)]">
+                          Skill
+                        </span>
+                        {selectedSkill && (
+                          <span className="text-[10px] text-[var(--jx-accent)] font-medium">
+                            Active
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-sm font-semibold text-[var(--jx-text)] truncate">
+                        {selectedSkill ? selectedSkill.name : 'No Skill'}
+                      </p>
+                    </div>
+
+                    {!selectedSkill && (
+                      <ChevronRight className="w-4 h-4 text-[var(--jx-text-3)] shrink-0" />
+                    )}
                   </button>
-                )}
+
+                  {selectedSkill && (
+                    <button
+                      type="button"
+                      onClick={() => setDraft({ selectedSkillId: null })}
+                      aria-label="Clear selected Skill"
+                      title="Clear Skill"
+                      className="min-w-[36px] min-h-[44px] rounded-xl flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] transition-colors duration-150 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Style Chip */}
+                <div
+                  className={`rounded-[16px] bg-[var(--jx-surface)] border transition-colors duration-150 ease-out flex items-center gap-1 pr-1 min-w-0 ${
+                    selectedStyle
+                      ? 'border-[var(--jx-accent)]/45'
+                      : 'border-[var(--jx-border)] hover:border-[var(--jx-text-3)]/50'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setStyleSheetOpen(true)}
+                    className="flex-1 min-w-0 min-h-[58px] px-3 py-2.5 rounded-[16px] flex items-center gap-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                  >
+                    <span
+                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 transition-colors duration-150 ${
+                        selectedStyle
+                          ? 'bg-[var(--jx-accent)]/15 text-[var(--jx-accent)]'
+                          : 'bg-[var(--jx-surface-2)] text-[var(--jx-text-3)]'
+                      }`}
+                    >
+                      <Palette className="w-4 h-4" />
+                    </span>
+
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--jx-text-3)]">
+                          Style
+                        </span>
+                        {selectedStyle && (
+                          <span className="text-[10px] text-[var(--jx-accent)] font-medium">
+                            Active
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-sm font-semibold text-[var(--jx-text)] truncate">
+                        {selectedStyle ? selectedStyle.name : 'Auto'}
+                      </p>
+                    </div>
+
+                    {!selectedStyle && (
+                      <ChevronRight className="w-4 h-4 text-[var(--jx-text-3)] shrink-0" />
+                    )}
+                  </button>
+
+                  {selectedStyle && (
+                    <button
+                      type="button"
+                      onClick={() => setDraft({ selectedStyleId: null })}
+                      aria-label="Clear selected Style"
+                      title="Auto (No Style)"
+                      className="min-w-[36px] min-h-[44px] rounded-xl flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] transition-colors duration-150 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
               </div>
 
               {(draft.polishedInputText || draft.skillNameSnapshot || draft.skillBrief) && (
@@ -2696,6 +2774,17 @@ Rules:
               setSkillUploadOpen(true);
             }}
             onClose={() => setSkillSheetOpen(false)}
+          />
+        )}
+
+        {styleSheetOpen && (
+          <StyleSheet
+            open={styleSheetOpen}
+            selectedStyleId={selectedStyle ? selectedStyle.id : null}
+            onSelectStyle={(id) => {
+              setDraft({ selectedStyleId: id });
+            }}
+            onClose={() => setStyleSheetOpen(false)}
           />
         )}
 

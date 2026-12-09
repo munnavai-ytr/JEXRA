@@ -45,6 +45,13 @@ import {
   saveGenerationReportToHistory,
 } from '@/lib/engine/generationInspector';
 import { clearDraftAudioSettings } from '@/lib/audio/audioStore';
+import type { StyleCard } from '@/lib/styles';
+import {
+  deleteLocalStyle,
+  loadLocalStyles,
+  saveLocalStyle,
+  sortStylesNewestFirst,
+} from '@/lib/styleStore';
 
 const SETTINGS_STORAGE_KEY = 'jexra_app_settings_v1';
 const RECENT_ACCOUNTS_KEY = 'jexra_recent_accounts_v1';
@@ -67,6 +74,7 @@ interface PersistedDraftFields {
   uploadedFileType?: 'text' | 'image' | null;
   uploadedImageId?: string;
   selectedSkillId?: string | null;
+  selectedStyleId?: string | null;
   templateId?: string;
 }
 
@@ -88,6 +96,7 @@ function schedulePersistDraft(draft: NewProjectDraft) {
         ...(draft.uploadedFileType ? { uploadedFileType: draft.uploadedFileType } : {}),
         ...(draft.uploadedImageId ? { uploadedImageId: draft.uploadedImageId } : {}),
         selectedSkillId: draft.selectedSkillId ?? null,
+        selectedStyleId: draft.selectedStyleId ?? null,
         templateId: draft.templateId,
       };
       window.localStorage.setItem(NEW_PROJECT_DRAFT_KEY, JSON.stringify(payload));
@@ -134,6 +143,7 @@ const DEFAULT_DRAFT: NewProjectDraft = {
   uploadedTextContent: '',
   uploadedImageDataUrl: '',
   selectedSkillId: null,
+  selectedStyleId: null,
   generatedScene: null,
   generatedVideoCode: null,
   generatedModelUsed: null,
@@ -169,6 +179,10 @@ interface AppState {
   skills: SkillRecord[];
   skillsLoading: boolean;
 
+  // Styles (device-only, separate DB)
+  styles: StyleCard[];
+  stylesLoading: boolean;
+
   // Settings & Draft
   settings: AppSettings;
   draft: NewProjectDraft;
@@ -197,6 +211,9 @@ interface AppState {
     newName: string
   ) => Promise<{ ok: boolean; skill?: SkillRecord; error?: string }>;
   deleteSkill: (id: string) => Promise<void>;
+  loadStylesFromDevice: () => Promise<void>;
+  importStyleCard: (style: StyleCard) => Promise<StyleCard>;
+  deleteStyle: (id: string) => Promise<void>;
   updateSettings: (partial: Partial<AppSettings>) => void;
   setDraft: (partial: Partial<NewProjectDraft>) => void;
   prefillFromTemplate: (template: VideoTemplate) => void;
@@ -256,6 +273,9 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   skills: [],
   skillsLoading: false,
+
+  styles: [],
+  stylesLoading: false,
 
   settings: DEFAULT_SETTINGS,
   draft: DEFAULT_DRAFT,
@@ -352,6 +372,10 @@ export const useAppStore = create<AppState>((set, get) => ({
               typeof parsedDraft.uploadedImageId === 'string' ? parsedDraft.uploadedImageId : '',
             selectedSkillId:
               typeof parsedDraft.selectedSkillId === 'string' ? parsedDraft.selectedSkillId : null,
+            selectedStyleId:
+              typeof parsedDraft.selectedStyleId === 'string' && parsedDraft.selectedStyleId.trim()
+                ? parsedDraft.selectedStyleId
+                : null,
             templateId: typeof parsedDraft.templateId === 'string' ? parsedDraft.templateId : undefined,
           };
         }
@@ -659,6 +683,65 @@ export const useAppStore = create<AppState>((set, get) => ({
     await deleteSkillAndSections(id).catch(() => undefined);
   },
 
+  loadStylesFromDevice: async () => {
+    if (typeof window === 'undefined') return;
+    set({ stylesLoading: true });
+    try {
+      const localStyles = await loadLocalStyles();
+      const sorted = sortStylesNewestFirst(localStyles);
+      set((prev) => {
+        const curStyleId = prev.draft.selectedStyleId;
+        const missingStoredStyle =
+          Boolean(curStyleId) && !sorted.some((st) => st.id === curStyleId);
+        const nextDraft = missingStoredStyle
+          ? { ...prev.draft, selectedStyleId: null }
+          : prev.draft;
+        if (missingStoredStyle) {
+          schedulePersistDraft(nextDraft);
+        }
+        return {
+          styles: sorted,
+          stylesLoading: false,
+          draft: nextDraft,
+        };
+      });
+    } catch {
+      set({ stylesLoading: false });
+    }
+  },
+
+  importStyleCard: async (style) => {
+    const existing = get().styles.find((s) => s.id === style.id);
+    const saved = await saveLocalStyle({
+      ...style,
+      importedAt: existing?.importedAt || style.importedAt,
+    });
+    set((prev) => ({
+      styles: sortStylesNewestFirst([saved, ...prev.styles.filter((s) => s.id !== saved.id)]),
+    }));
+    return saved;
+  },
+
+  deleteStyle: async (id) => {
+    const state = get();
+    const shouldClearDraftStyle = state.draft.selectedStyleId === id;
+
+    set((prev) => {
+      const nextDraft = shouldClearDraftStyle
+        ? { ...prev.draft, selectedStyleId: null }
+        : prev.draft;
+      if (shouldClearDraftStyle) {
+        schedulePersistDraft(nextDraft);
+      }
+      return {
+        styles: prev.styles.filter((s) => s.id !== id),
+        draft: nextDraft,
+      };
+    });
+
+    await deleteLocalStyle(id).catch(() => undefined);
+  },
+
   updateSettings: (partial) => {
     set((state) => {
       const merged = { ...state.settings, ...partial };
@@ -695,6 +778,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       scriptText: template.mode === 'script' ? template.starterContent : '',
       templateId: template.id,
       selectedSkillId: null,
+      selectedStyleId: null,
     };
     schedulePersistDraft(nextDraft);
     set({ draft: nextDraft });
@@ -774,6 +858,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         uploadedImageDataUrl:
           typeof sceneObj.uploadedImagePreview === 'string' ? sceneObj.uploadedImagePreview : '',
         selectedSkillId: restoredSkillId,
+        selectedStyleId:
+          typeof sceneObj.selectedStyleId === 'string' && sceneObj.selectedStyleId.trim()
+            ? sceneObj.selectedStyleId
+            : null,
         skillId: restoredSkillId,
         skillNameSnapshot:
           typeof sceneObj.skillNameSnapshot === 'string' ? sceneObj.skillNameSnapshot : undefined,

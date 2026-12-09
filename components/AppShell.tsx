@@ -33,6 +33,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const hydrateFromDevice = useAppStore((s) => s.hydrateFromDevice);
   const loadSkillsFromDevice = useAppStore((s) => s.loadSkillsFromDevice);
+  const loadStylesFromDevice = useAppStore((s) => s.loadStylesFromDevice);
   const setAuthSession = useAppStore((s) => s.setAuthSession);
   const setHasApiKey = useAppStore((s) => s.setHasApiKey);
   const addToast = useAppStore((s) => s.addToast);
@@ -43,7 +44,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let mounted = true;
 
-    Promise.all([hydrateFromDevice(), hasStoredApiKey(), loadSkillsFromDevice()]).then(
+    Promise.all([
+      hydrateFromDevice(),
+      hasStoredApiKey(),
+      loadSkillsFromDevice(),
+      loadStylesFromDevice(),
+    ]).then(
       ([, keyStatus]) => {
         if (!mounted) return;
         setHasApiKey(keyStatus.exists, keyStatus.updatedAt);
@@ -107,7 +113,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return () => {
       mounted = false;
     };
-  }, [hydrateFromDevice, loadSkillsFromDevice, setHasApiKey, addToast]);
+  }, [hydrateFromDevice, loadSkillsFromDevice, loadStylesFromDevice, setHasApiKey, addToast]);
 
   // 1b. Background auto-retry for unsynced local projects on sign-in / reconnect / focus
   useEffect(() => {

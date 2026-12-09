@@ -178,6 +178,7 @@ export interface CheckpointInputSnapshot {
   qualityMode: QualityMode;
   skillId?: string | null;
   skillContentHash?: string | null;
+  styleId?: string | null;
   uploadedImageId?: string | null;
 }
 
@@ -234,6 +235,7 @@ export interface FingerprintInputParams {
   qualityMode: QualityMode;
   skillId?: string | null;
   skillContentHash?: string | null;
+  styleId?: string | null;
   uploadedImageId?: string | null;
 }
 
@@ -381,6 +383,7 @@ export const GenerationCheckpointSchema = z.object({
     qualityMode: z.enum(['fast', 'best']),
     skillId: z.string().nullable().optional(),
     skillContentHash: z.string().nullable().optional(),
+    styleId: z.string().nullable().optional(),
     uploadedImageId: z.string().nullable().optional(),
   }),
   status: JobExecutionStatusSchema,
@@ -436,6 +439,10 @@ export function buildInputSnapshot(params: FingerprintInputParams): CheckpointIn
     qualityMode: params.qualityMode,
     skillId: params.skillId ?? null,
     skillContentHash: params.skillContentHash ?? null,
+    styleId:
+      typeof params.styleId === 'string' && params.styleId.trim()
+        ? params.styleId.trim()
+        : 'auto',
     uploadedImageId: params.uploadedImageId || null,
   };
 }
@@ -637,6 +644,12 @@ export function validateCheckpointCompatibility(
     return {
       compatible: false,
       reason: 'Selected Skill changed or updated — starting fresh.',
+    };
+  }
+  if ((prevSnap.styleId ?? 'auto') !== (curSnap.styleId ?? 'auto')) {
+    return {
+      compatible: false,
+      reason: 'Selected Style changed — starting fresh.',
     };
   }
   if (prevSnap.aspect !== curSnap.aspect) {

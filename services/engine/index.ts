@@ -44,6 +44,10 @@ import {
   formatDirectionNotesForBlueprint,
   validateLookHint,
 } from '@/lib/engine/skillDirectorGuards';
+import {
+  formatStyleCardDirectionBlock,
+  type StyleCard,
+} from '@/lib/styles';
 import { useAppStore } from '@/store/useAppStore';
 import { generateBlueprint, regenerateSingleShotBlueprint, sanitizeBlueprintShot } from './blueprint';
 import { resolveBlueprintArt } from './illustrator';
@@ -113,6 +117,8 @@ export interface GenerateVideoInput {
   resolution: VideoResolution;
   model?: string;
   skill?: SkillGenerationSelection | null;
+  styleCard?: StyleCard | null;
+  styleDirectionBlock?: string;
   lowEndMode?: boolean;
   signal?: AbortSignal;
   onProgress?: (progress: GenerationProgress) => void;
@@ -131,6 +137,16 @@ export interface GenerateVideoInput {
   modelSwitched?: boolean;
   onCheckpointUpdate?: (checkpoint: GenerationCheckpoint) => void;
   onCheckpointInvalidated?: (reason: string) => void;
+}
+
+export function appendStyleDirectionNotes(
+  baseNotes: string,
+  styleCard?: StyleCard | null
+): string {
+  if (!styleCard) return baseNotes;
+  const block = formatStyleCardDirectionBlock(styleCard);
+  if (!block) return baseNotes;
+  return baseNotes ? `${baseNotes}\n\n${block}` : block;
 }
 
 export function normalizeAndIsolateVideoInput(
@@ -428,6 +444,8 @@ export async function runStudioEngine(
       ...(directorRes.fallbackReason ? { fallbackReason: directorRes.fallbackReason } : {}),
     };
   }
+
+  skillDirectionNotes = appendStyleDirectionNotes(skillDirectionNotes, input.styleCard);
 
   const tAnalysis0 = performance.now();
   input.onProgress?.({ stage: 'plan', message: 'Analysing your brief...', percent: 4 });
@@ -771,10 +789,14 @@ export async function runCodeToVideoStudioEngine(input: GenerateVideoInput) {
     storeSettings.quality === 'best' || storeSettings.reviewWithAi ? 'best' : 'fast';
   const lowEndMode = input.lowEndMode ?? storeSettings.lowEndMode;
   const fps = lowEndMode ? 24 : storeSettings.defaultFps;
+  const styleDirectionBlock = input.styleCard
+    ? formatStyleCardDirectionBlock(input.styleCard)
+    : undefined;
 
   return runCodeToVideoEngine(
     {
       ...input,
+      ...(styleDirectionBlock ? { styleDirectionBlock } : {}),
       availableModels: input.availableModels ?? storeState.models,
       backupEnabled: input.backupEnabled ?? storeSettings.backupEnabled,
       fallbackOrder: input.fallbackOrder ?? storeSettings.fallbackOrder,

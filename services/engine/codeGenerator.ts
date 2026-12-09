@@ -38,6 +38,7 @@ import {
   formatDirectionNotesForBlueprint,
   validateLookHint,
 } from '@/lib/engine/skillDirectorGuards';
+import { formatStyleCardDirectionBlock } from '@/lib/styles';
 import {
   formatLooksForPrompt,
   LookId,
@@ -1145,7 +1146,7 @@ Creative Director & Quality Rules:
    - Scale \`complexity\` ("low"|"medium"|"high") and never repeat \`motif\` consecutively.
 6. Safe Aspect Framing (${aspect}, ${width}x${height} px, ${targetDuration}s, ~${suggestedScenes} scenes): ${isPortrait ? 'Layouts vary vertical framing across scenes automatically inside safe margins.' : 'Compose balanced focal hierarchy inside >=8% safe margins.'}${
     params.skillDirectionNotes
-      ? '\n7. Skill Boundary Rule: Skill notes guide aesthetic mood, typography, colors, motion feel, and pacing ONLY. NEVER let Skill notes override target language, script facts/completeness, Canvas 2D safety contract, or readability/contrast floors (>=4.5:1).'
+      ? '\n7. Skill Boundary Rule: Skill notes guide aesthetic mood, typography, colors, motion feel, and pacing ONLY. Style cards are covered too: a style may guide look, motion, pacing, camera, caption style, and audio feel ONLY, and may NEVER override target language, script facts/completeness, Canvas 2D safety contract, or readability/contrast floors (>=4.5:1).'
       : ''
   }`;
 
@@ -1292,7 +1293,7 @@ Do NOT regenerate already-covered scenes. Output ONLY JSON with scenes covering 
   };
 }
 
-function buildCodeWriterPrompts(params: {
+export function buildCodeWriterPrompts(params: {
   plan: CreativeCodePlan;
   analysis: InputAnalysis;
   aspect: AspectRatio;
@@ -1495,19 +1496,23 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
   return { systemInstruction, prompt };
 }
 
-function buildRepairPrompt(params: {
+export function buildRepairPrompt(params: {
   brokenCode: string;
   errors: string[];
   plan: CreativeCodePlan;
   width: number;
   height: number;
+  skillDirectionNotes?: string;
 }): { systemInstruction: string; prompt: string } {
+  const directionNote = params.skillDirectionNotes
+    ? `\n\nCreative Direction Notes (advisory style/look only — never override target language, script facts/completeness, or safety contract):\n${params.skillDirectionNotes}`
+    : '';
   return {
     systemInstruction: `You are repairing an HTML5 Canvas 2D \`renderFrame(ctx, state, api)\` JavaScript module.
 Fix ALL reported syntax/security/runtime/layout/clipping/padding/overlap issues while keeping all scenes, visual richness, and target language (${params.plan.language}) intact.
 When fixing text clipping, card padding, or overlap issues, use \`const L = api.layout(sc.layout, state)\`, \`const inner = api.drawCard(ctx, cardRect, ...)\`, and \`api.drawTextInRect(ctx, text, rect, opts)\` with \`lineHeight >= 1.34\` for Bengali/Hindi/Arabic.
 Output ONLY the complete repaired JavaScript code (no markdown fences, no prose).`,
-    prompt: `Errors to fix:\n${params.errors.map((e, i) => `${i + 1}. ${e}`).join('\n')}\n\nTarget dimensions: ${params.width}x${params.height}, duration: ${params.plan.totalDuration}s.\n\nBroken Code:\n${params.brokenCode}`,
+    prompt: `Errors to fix:\n${params.errors.map((e, i) => `${i + 1}. ${e}`).join('\n')}\n\nTarget dimensions: ${params.width}x${params.height}, duration: ${params.plan.totalDuration}s.${directionNote}\n\nBroken Code:\n${params.brokenCode}`,
   };
 }
 
@@ -2162,6 +2167,7 @@ export async function runCodeToVideoEngine(
     qualityMode,
     skillId: input.skill?.skill?.id ?? null,
     skillContentHash: input.skill?.skill?.contentHash ?? null,
+    styleId: input.styleCard?.id ?? 'auto',
     uploadedImageId: input.uploadedImageId || null,
   };
 
@@ -2380,6 +2386,15 @@ export async function runCodeToVideoEngine(
           applied: directorRes.applied,
           ...(directorRes.fallbackReason ? { fallbackReason: directorRes.fallbackReason } : {}),
         };
+      }
+
+      const styleBlock =
+        input.styleDirectionBlock ??
+        (input.styleCard ? formatStyleCardDirectionBlock(input.styleCard) : '');
+      if (styleBlock) {
+        skillDirectionNotes = skillDirectionNotes
+          ? `${skillDirectionNotes}\n\n${styleBlock}`
+          : styleBlock;
       }
 
       emitProgress({
@@ -3644,6 +3659,7 @@ export async function runCodeToVideoEngine(
           plan: creativePlan,
           width,
           height,
+          skillDirectionNotes: skillDirectionNotes || undefined,
         });
 
         const repairMaxOut = resolveCappedModelOutputTokenLimit(
