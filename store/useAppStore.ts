@@ -44,6 +44,7 @@ import {
   redactSensitiveText,
   saveGenerationReportToHistory,
 } from '@/lib/engine/generationInspector';
+import { clearDraftAudioSettings } from '@/lib/audio/audioStore';
 
 const SETTINGS_STORAGE_KEY = 'jexra_app_settings_v1';
 const RECENT_ACCOUNTS_KEY = 'jexra_recent_accounts_v1';
@@ -136,6 +137,7 @@ const DEFAULT_DRAFT: NewProjectDraft = {
   generatedScene: null,
   generatedVideoCode: null,
   generatedModelUsed: null,
+  generatedNarrations: undefined,
 };
 
 interface AppState {
@@ -795,6 +797,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           typeof sceneObj.generatedModelUsed === 'string'
             ? sceneObj.generatedModelUsed
             : project.model,
+        generatedNarrations: Array.isArray(sceneObj.generatedNarrations)
+          ? sceneObj.generatedNarrations.filter((v): v is string => typeof v === 'string')
+          : undefined,
       },
     });
   },
@@ -802,6 +807,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   resetDraft: () => {
     clearPersistedDraft();
     clearActiveCheckpointRef();
+    void clearDraftAudioSettings().catch(() => undefined);
     set({ draft: DEFAULT_DRAFT });
   },
 

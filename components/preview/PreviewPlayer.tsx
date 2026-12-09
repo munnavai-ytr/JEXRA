@@ -25,6 +25,22 @@ import {
   renderFrame,
 } from '@/src/lib/renderer';
 import { useAppStore } from '@/store/useAppStore';
+import {
+  createDefaultProjectAudioSettings,
+  getAudioKeyForProject,
+  loadProjectAudioSettings,
+  type ProjectAudioSettings,
+  subscribeProjectAudioChanges,
+} from '@/lib/audio/audioStore';
+import {
+  createWebAudioContext,
+  decodeAudioBytes,
+} from '@/lib/audio/mixer';
+import {
+  buildSceneSfxCues,
+  createSfxAudioBuffer,
+  extractSceneStartTimes,
+} from '@/lib/audio/sfx';
 import { ExportModal } from './ExportModal';
 
 interface PreviewPlayerProps {
@@ -106,7 +122,24 @@ export function PreviewPlayer({
     };
   }, [videoCode, sceneDoc]);
 
-  const totalDuration = useMemo(() => {
+  const [audioDurationSec, setAudioDurationSec] = useState(0);
+
+  const audioKey = useMemo(() => getAudioKeyForProject(projectId), [projectId]);
+  const audioSettingsRef = useRef<ProjectAudioSettings>(createDefaultProjectAudioSettings(audioKey));
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const voiceBufferRef = useRef<AudioBuffer | null>(null);
+  const decodedBytesRef = useRef<ArrayBuffer | null>(null);
+  const sfxBufferCacheRef = useRef<Map<string, AudioBuffer>>(new Map());
+  const activeAudioSourcesRef = useRef<AudioBufferSourceNode[]>([]);
+  const voiceGainNodeRef = useRef<GainNode | null>(null);
+  const sfxGainNodeRef = useRef<GainNode | null>(null);
+
+  const sceneStartTimes = useMemo(
+    () => extractSceneStartTimes({ videoCode, sceneDoc }),
+    [videoCode, sceneDoc]
+  );
+
+  const baseVideoDuration = useMemo(() => {
     if (videoCode) {
       return Math.max(0.5, videoCode.meta.totalDuration);
     }
@@ -118,6 +151,11 @@ export function PreviewPlayer({
     }
     return 0.5;
   }, [videoCode, sceneDoc]);
+
+  const totalDuration = useMemo(
+    () => Math.max(baseVideoDuration, audioDurationSec),
+    [baseVideoDuration, audioDurationSec]
+  );
 
   // Load Google fonts & assets OR initialize isolated Code-to-Video sandbox
   useEffect(() => {
@@ -280,14 +318,18 @@ export function PreviewPlayer({
             canvas.height = targetH;
           }
 
+          const clampedTargetT =
+            targetT >= baseVideoDuration
+              ? Math.max(0, baseVideoDuration - 0.001)
+              : targetT;
           const effectiveFps = lowEndMode ? 24 : activeMeta.fps;
           const bitmap = await sandboxHostRef.current.renderFrameBitmap({
-            timeSec: targetT,
+            timeSec: clampedTargetT,
             width: targetW,
             height: targetH,
-            duration: totalDuration,
+            duration: baseVideoDuration,
             fps: effectiveFps,
-            frameIndex: Math.floor(targetT * effectiveFps),
+            frameIndex: Math.floor(clampedTargetT * effectiveFps),
           });
 
           try {
@@ -315,7 +357,7 @@ export function PreviewPlayer({
         renderInFlightRef.current = false;
       }
     },
-    [videoCode, computeSurfaceSize, lowEndMode, activeMeta.fps, totalDuration]
+    [videoCode, computeSurfaceSize, lowEndMode, activeMeta.fps, baseVideoDuration]
   );
 
   const drawAtTime = useCallback(
@@ -323,8 +365,10 @@ export function PreviewPlayer({
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         return;
       }
+      const safeT =
+        t >= baseVideoDuration ? Math.max(0, baseVideoDuration - 0.001) : t;
       if (videoCode) {
-        void drawSandboxTime(t);
+        void drawSandboxTime(safeT);
         return;
       }
       if (!sceneDoc) return;
@@ -340,14 +384,190 @@ export function PreviewPlayer({
         canvas.height = targetH;
       }
 
-      renderFrame(ctx, sceneDoc, t, targetW, targetH, {
+      renderFrame(ctx, sceneDoc, safeT, targetW, targetH, {
         images: imagesRef.current,
         cache: cacheRef.current,
         lowEndMode,
       });
     },
-    [videoCode, sceneDoc, computeSurfaceSize, lowEndMode, drawSandboxTime]
+    [videoCode, sceneDoc, computeSurfaceSize, lowEndMode, drawSandboxTime, baseVideoDuration]
   );
+
+  const stopPreviewAudio = useCallback(() => {
+    const sources = activeAudioSourcesRef.current;
+    activeAudioSourcesRef.current = [];
+    for (const src of sources) {
+      try {
+        src.onended = null;
+        src.stop();
+        src.disconnect();
+      } catch {
+        // Ignore stopped node errors
+      }
+    }
+  }, []);
+
+  const ensureAudioContext = useCallback((): AudioContext | null => {
+    if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+      const ctx = createWebAudioContext();
+      if (!ctx) return null;
+      audioCtxRef.current = ctx;
+      sfxBufferCacheRef.current.clear();
+      voiceGainNodeRef.current = ctx.createGain();
+      voiceGainNodeRef.current.connect(ctx.destination);
+      sfxGainNodeRef.current = ctx.createGain();
+      sfxGainNodeRef.current.connect(ctx.destination);
+    }
+    return audioCtxRef.current;
+  }, []);
+
+  const startPreviewAudioAt = useCallback(
+    async (offsetSec: number) => {
+      stopPreviewAudio();
+      const cfg = audioSettingsRef.current;
+      const hasVoice = Boolean(cfg.voiceBytes && cfg.voiceBytes.byteLength > 0);
+      const hasSfx = cfg.sfxEnabled && cfg.sfxStyle !== 'off';
+      if (!hasVoice && !hasSfx) return;
+
+      const ctx = ensureAudioContext();
+      if (!ctx) return;
+
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => undefined);
+      }
+
+      if (voiceGainNodeRef.current) {
+        voiceGainNodeRef.current.gain.value = Math.max(0, Math.min(1.5, cfg.voiceGain));
+      }
+      if (sfxGainNodeRef.current) {
+        sfxGainNodeRef.current.gain.value = Math.max(0, Math.min(1.5, cfg.sfxGain));
+      }
+
+      if (hasVoice && cfg.voiceBytes && !voiceBufferRef.current) {
+        try {
+          voiceBufferRef.current = await decodeAudioBytes(ctx, cfg.voiceBytes);
+          decodedBytesRef.current = cfg.voiceBytes;
+        } catch {
+          voiceBufferRef.current = null;
+        }
+      }
+
+      const startAtCtxTime = ctx.currentTime + 0.015;
+      const safeOffset = Math.max(0, offsetSec);
+
+      if (hasVoice && voiceBufferRef.current && voiceGainNodeRef.current) {
+        if (safeOffset < voiceBufferRef.current.duration) {
+          const src = ctx.createBufferSource();
+          src.buffer = voiceBufferRef.current;
+          src.connect(voiceGainNodeRef.current);
+          src.start(startAtCtxTime, safeOffset);
+          activeAudioSourcesRef.current.push(src);
+        }
+      }
+
+      if (hasSfx && sfxGainNodeRef.current) {
+        const cues = buildSceneSfxCues({
+          sceneStartTimes,
+          totalDuration,
+          style: cfg.sfxStyle,
+        });
+        for (const cue of cues) {
+          if (cue.timeSec + 0.02 < safeOffset) continue;
+          const cacheId = `${cue.type}:${cue.seed}`;
+          let sfxBuf = sfxBufferCacheRef.current.get(cacheId);
+          if (!sfxBuf) {
+            sfxBuf = createSfxAudioBuffer(ctx, cue.type, cue.seed);
+            sfxBufferCacheRef.current.set(cacheId, sfxBuf);
+          }
+          const src = ctx.createBufferSource();
+          src.buffer = sfxBuf;
+          const cueGain = ctx.createGain();
+          cueGain.gain.value = cue.gain;
+          src.connect(cueGain);
+          cueGain.connect(sfxGainNodeRef.current);
+          const delaySec = Math.max(0, cue.timeSec - safeOffset);
+          src.start(startAtCtxTime + delaySec);
+          activeAudioSourcesRef.current.push(src);
+        }
+      }
+    },
+    [stopPreviewAudio, ensureAudioContext, sceneStartTimes, totalDuration]
+  );
+
+  // Sync per-project audio settings from IndexedDB
+  useEffect(() => {
+    let active = true;
+
+    const loadAudio = () => {
+      void loadProjectAudioSettings(audioKey).then(async (loaded) => {
+        if (!active) return;
+        audioSettingsRef.current = loaded;
+
+        if (voiceGainNodeRef.current) {
+          voiceGainNodeRef.current.gain.value = Math.max(0, Math.min(1.5, loaded.voiceGain));
+        }
+        if (sfxGainNodeRef.current) {
+          sfxGainNodeRef.current.gain.value = Math.max(0, Math.min(1.5, loaded.sfxGain));
+        }
+
+        if (!loaded.voiceBytes || loaded.voiceBytes.byteLength === 0) {
+          voiceBufferRef.current = null;
+          decodedBytesRef.current = null;
+          setAudioDurationSec(0);
+          return;
+        }
+
+        if (decodedBytesRef.current !== loaded.voiceBytes) {
+          const ctx = audioCtxRef.current ?? createWebAudioContext();
+          if (ctx) {
+            const tempCtx = audioCtxRef.current ? null : ctx;
+            try {
+              const decoded = await decodeAudioBytes(ctx, loaded.voiceBytes);
+              if (active) {
+                voiceBufferRef.current = decoded;
+                decodedBytesRef.current = loaded.voiceBytes;
+                setAudioDurationSec(decoded.duration);
+              }
+            } catch {
+              if (active) {
+                setAudioDurationSec(loaded.voiceDurationSec ?? 0);
+              }
+            } finally {
+              if (tempCtx) {
+                void tempCtx.close().catch(() => undefined);
+              }
+            }
+          } else {
+            setAudioDurationSec(loaded.voiceDurationSec ?? 0);
+          }
+        } else {
+          setAudioDurationSec(voiceBufferRef.current?.duration ?? loaded.voiceDurationSec ?? 0);
+        }
+      });
+    };
+
+    loadAudio();
+    const unsub = subscribeProjectAudioChanges((changedKey) => {
+      if (changedKey === audioKey) {
+        loadAudio();
+      }
+    });
+
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [audioKey]);
+
+  useEffect(() => {
+    return () => {
+      stopPreviewAudio();
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close().catch(() => undefined);
+        audioCtxRef.current = null;
+      }
+    };
+  }, [stopPreviewAudio]);
 
   // Instant redraw whenever videoCode/sceneDoc, currentTime, or assetsReady updates while paused
   useEffect(() => {
@@ -369,18 +589,24 @@ export function PreviewPlayer({
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
-  // Playback RAF loop (throttled to 24fps in low-end mode)
+  // Playback RAF loop (throttled to 24fps in low-end mode) + WebAudio sync
   useEffect(() => {
-    if (!isPlaying || !assetsReady) return;
+    if (!isPlaying || !assetsReady) {
+      stopPreviewAudio();
+      return;
+    }
 
     let rafId = 0;
     let lastTs = performance.now();
     let lastRenderTs = 0;
-    let localCursor = timeRef.current;
+    let localCursor = timeRef.current >= totalDuration - 0.05 ? 0 : timeRef.current;
     const minFrameGapMs = lowEndMode ? 1000 / 24 : 0;
+
+    void startPreviewAudioAt(localCursor);
 
     const tick = (now: number) => {
       if (document.visibilityState === 'hidden') {
+        stopPreviewAudio();
         setIsPlaying(false);
         return;
       }
@@ -392,10 +618,12 @@ export function PreviewPlayer({
       if (localCursor >= totalDuration) {
         if (loop) {
           localCursor = localCursor % totalDuration;
+          void startPreviewAudioAt(localCursor);
         } else {
           localCursor = totalDuration;
           drawAtTime(localCursor);
           onTimeChange(localCursor);
+          stopPreviewAudio();
           setIsPlaying(false);
           return;
         }
@@ -411,8 +639,21 @@ export function PreviewPlayer({
     };
 
     rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, assetsReady, totalDuration, loop, lowEndMode, drawAtTime, onTimeChange]);
+    return () => {
+      cancelAnimationFrame(rafId);
+      stopPreviewAudio();
+    };
+  }, [
+    isPlaying,
+    assetsReady,
+    totalDuration,
+    loop,
+    lowEndMode,
+    drawAtTime,
+    onTimeChange,
+    startPreviewAudioAt,
+    stopPreviewAudio,
+  ]);
 
   // Sync fullscreen state
   useEffect(() => {
@@ -424,8 +665,16 @@ export function PreviewPlayer({
   }, []);
 
   const togglePlay = () => {
-    if (!isPlaying && currentTime >= totalDuration - 0.05) {
-      onTimeChange(0);
+    if (!isPlaying) {
+      const ctx = ensureAudioContext();
+      if (ctx && ctx.state === 'suspended') {
+        void ctx.resume().catch(() => undefined);
+      }
+      if (currentTime >= totalDuration - 0.05) {
+        onTimeChange(0);
+      }
+    } else {
+      stopPreviewAudio();
     }
     setIsPlaying((p) => !p);
   };
@@ -530,6 +779,7 @@ export function PreviewPlayer({
           aria-label="Timeline scrubber"
           value={Math.min(currentTime, totalDuration)}
           onChange={(e) => {
+            stopPreviewAudio();
             setIsPlaying(false);
             onTimeChange(Number(e.target.value));
           }}
@@ -552,6 +802,7 @@ export function PreviewPlayer({
             <button
               type="button"
               onClick={() => {
+                stopPreviewAudio();
                 setIsPlaying(false);
                 onTimeChange(0);
               }}

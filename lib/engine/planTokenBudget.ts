@@ -3,6 +3,7 @@ import { estimateTokensForText } from '@/lib/engine/skillDirectorGuards';
 import type { GeminiModel, ProjectMode } from '@/lib/types';
 
 export const DEFAULT_MODEL_OUTPUT_TOKEN_LIMIT = 8192;
+export const MAX_CODEGEN_OUTPUT_TOKEN_CAP = 32768;
 
 export function extractJsonErrorPosition(message: string): number | undefined {
   if (!message) return undefined;
@@ -33,6 +34,35 @@ export function resolveModelOutputTokenLimit(
       matched.outputTokenLimit > 0
     ) {
       return Math.round(matched.outputTokenLimit);
+    }
+  }
+  return fallback;
+}
+
+/**
+ * Resolves the effective output token ceiling for codegen, repair, polish, edit, and plan retries:
+ * - Uses `min(modelOutputTokenLimit, 32768)` when the model limit is known from `availableModels`.
+ * - Falls back to `8192` only when the model's limit is unknown.
+ */
+export function resolveCappedModelOutputTokenLimit(
+  modelId?: string,
+  availableModels?: GeminiModel[],
+  fallback = DEFAULT_MODEL_OUTPUT_TOKEN_LIMIT
+): number {
+  const cleanTarget = (modelId || '').replace(/^models\//, '').trim().toLowerCase();
+  if (cleanTarget && Array.isArray(availableModels) && availableModels.length > 0) {
+    const matched = availableModels.find((m) => {
+      const idClean = (m.id || '').replace(/^models\//, '').trim().toLowerCase();
+      const nameClean = (m.name || '').replace(/^models\//, '').trim().toLowerCase();
+      return idClean === cleanTarget || nameClean === cleanTarget;
+    });
+    if (
+      matched &&
+      typeof matched.outputTokenLimit === 'number' &&
+      Number.isFinite(matched.outputTokenLimit) &&
+      matched.outputTokenLimit > 0
+    ) {
+      return Math.max(256, Math.min(MAX_CODEGEN_OUTPUT_TOKEN_CAP, Math.round(matched.outputTokenLimit)));
     }
   }
   return fallback;
@@ -371,7 +401,7 @@ export function computePlanMaxOutputTokens(params: {
   compact?: boolean;
   retryAttempt?: boolean;
 }): number {
-  const modelLimit = resolveModelOutputTokenLimit(params.modelId, params.availableModels);
+  const modelLimit = resolveCappedModelOutputTokenLimit(params.modelId, params.availableModels);
   const measured = measurePlanOutputTokens({
     isScriptMode: params.isScriptMode,
     hasSharedDirection: params.hasSharedDirection,
@@ -395,13 +425,17 @@ export function computePlanRetryMaxOutputTokens(params: {
   language?: DetectedLanguage;
   modelId?: string;
   availableModels?: GeminiModel[];
+  hitMaxTokens?: boolean;
 }): number {
-  const modelLimit = resolveModelOutputTokenLimit(params.modelId, params.availableModels);
+  const modelLimit = resolveCappedModelOutputTokenLimit(params.modelId, params.availableModels);
   const boostedFull = computePlanMaxOutputTokens({
     ...params,
     compact: false,
     retryAttempt: true,
   });
+  if (params.hitMaxTokens) {
+    return Math.min(modelLimit, Math.max(1800, modelLimit));
+  }
   const bumped = Math.max(
     boostedFull,
     params.previousMaxOutputTokens + 1500,

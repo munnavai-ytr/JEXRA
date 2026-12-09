@@ -9,6 +9,8 @@ import {
   renderFrame,
 } from '@/src/lib/renderer';
 
+import type { PreEncodedMp4Audio } from '@/lib/audio/mixer';
+
 export interface WorkerStartMessage {
   type: 'start';
   sceneDoc?: SceneDocument;
@@ -16,6 +18,8 @@ export interface WorkerStartMessage {
   codeVideoMeta?: {
     totalDuration: number;
   };
+  videoDuration?: number;
+  preEncodedAudio?: PreEncodedMp4Audio;
   width: number;
   height: number;
   fps: number;
@@ -153,7 +157,19 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
   cancelled = false;
   activeReject = null;
 
-  const { sceneDoc, renderPort, codeVideoMeta, width, height, fps, lowEndMode, codecConfig, imageEntries } = msg;
+  const {
+    sceneDoc,
+    renderPort,
+    codeVideoMeta,
+    videoDuration,
+    preEncodedAudio,
+    width,
+    height,
+    fps,
+    lowEndMode,
+    codecConfig,
+    imageEntries,
+  } = msg;
   const imageMap = new Map<string, AnyImageSource>();
   for (const entry of imageEntries) {
     imageMap.set(entry.id, entry.bitmap);
@@ -251,11 +267,17 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
       );
     }
 
-    const totalDuration = Math.max(
+    const baseVideoDuration = Math.max(
       0.5,
-      renderPort
-        ? codeVideoMeta?.totalDuration || 30
-        : sceneDoc!.scenes.reduce((acc, s) => acc + s.duration, 0)
+      videoDuration ??
+        (renderPort
+          ? codeVideoMeta?.totalDuration || 30
+          : sceneDoc!.scenes.reduce((acc, s) => acc + s.duration, 0))
+    );
+    const totalDuration = Math.max(
+      baseVideoDuration,
+      renderPort ? codeVideoMeta?.totalDuration || baseVideoDuration : baseVideoDuration,
+      preEncodedAudio?.durationSec ?? 0
     );
     const totalFrames = Math.max(1, Math.ceil(totalDuration * fps));
     const frameDurationUs = Math.max(1, Math.round(1_000_000 / fps));
@@ -310,7 +332,7 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
             timeSec,
             width,
             height,
-            duration: totalDuration,
+            duration: baseVideoDuration,
             fps,
             frameIndex: frameIdx,
           });
@@ -331,6 +353,15 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
         height,
         frameRate: fps,
       },
+      ...(preEncodedAudio
+        ? {
+            audio: {
+              codec: preEncodedAudio.codec,
+              numberOfChannels: preEncodedAudio.numberOfChannels,
+              sampleRate: preEncodedAudio.sampleRate,
+            },
+          }
+        : {}),
       fastStart: 'in-memory',
       firstTimestampBehavior: 'offset',
     });
@@ -404,7 +435,11 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
         throw encoderError;
       }
 
-      const timeSec = i / fps;
+      const rawTimeSec = i / fps;
+      const timeSec =
+        rawTimeSec >= baseVideoDuration
+          ? Math.max(0, baseVideoDuration - 0.001)
+          : rawTimeSec;
       if (renderPort) {
         const bitmap = await requestSandboxFrameBitmap(i, timeSec);
         try {
@@ -537,6 +572,28 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
     let buffer: ArrayBuffer;
     try {
       currentPhase = 'finalize';
+      if (preEncodedAudio) {
+        for (const pkt of preEncodedAudio.chunks) {
+          muxer.addAudioChunkRaw(
+            pkt.data,
+            pkt.type,
+            pkt.timestamp,
+            pkt.duration,
+            pkt.decoderConfig
+              ? {
+                  decoderConfig: {
+                    codec: pkt.decoderConfig.codec,
+                    sampleRate: pkt.decoderConfig.sampleRate,
+                    numberOfChannels: pkt.decoderConfig.numberOfChannels,
+                    ...(pkt.decoderConfig.description
+                      ? { description: new Uint8Array(pkt.decoderConfig.description) }
+                      : {}),
+                  },
+                }
+              : undefined
+          );
+        }
+      }
       muxer.finalize();
       buffer = muxer.target.buffer;
     } catch (err) {

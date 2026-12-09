@@ -86,6 +86,7 @@ import {
   computeStoryboardRepairMaxOutputTokens,
   extractJsonErrorPosition,
   measurePlanOutputTokens,
+  resolveCappedModelOutputTokenLimit,
   resolveModelOutputTokenLimit,
 } from '@/lib/engine/planTokenBudget';
 import { computeSceneTelemetrySummary } from '@/lib/engine/sceneTelemetry';
@@ -138,6 +139,7 @@ import {
 export {
   measurePlanOutputTokens,
   computePlanMaxOutputTokens,
+  resolveCappedModelOutputTokenLimit,
   resolveModelOutputTokenLimit,
   extractJsonErrorPosition,
 };
@@ -1854,6 +1856,7 @@ async function executePlanCallWithRecovery(
       language,
       modelId: lastAttemptModel,
       availableModels,
+      hitMaxTokens: lastFailure.kind === 'truncated',
     });
     report.addWarning(
       `Plan call on ${lastAttemptModel} ${
@@ -1965,6 +1968,7 @@ async function executePlanCallWithRecovery(
       language,
       modelId: nextBackup,
       availableModels,
+      hitMaxTokens: lastFailure.kind === 'truncated',
     });
 
     try {
@@ -3399,9 +3403,10 @@ export async function runCodeToVideoEngine(
 
         const writeTimeoutMs = analysis.targetSeconds > 60 ? 120_000 : 100_000;
         const writeModel = modelUsed || input.model;
-        const writeMaxOut = Math.min(
-          8192,
-          resolveModelOutputTokenLimit(writeModel || resolvedInitialModel, availModels, 8192)
+        const writeMaxOut = resolveCappedModelOutputTokenLimit(
+          writeModel || resolvedInitialModel,
+          availModels,
+          8192
         );
         const tWrite0 = performance.now();
         const writeCall = await executeStreamTextCall({
@@ -3494,13 +3499,11 @@ export async function runCodeToVideoEngine(
             }
           }
 
-          const compactCap = resolveModelOutputTokenLimit(
+          const compactMaxOut = resolveCappedModelOutputTokenLimit(
             compactTargetModel,
             availModels,
             8192
           );
-          const compactMaxOut =
-            altLimit > currentLimit ? Math.min(16_384, compactCap) : Math.min(8192, compactCap);
           const compactPrompt = `${codePrompts.prompt}\n\nIMPORTANT COMPACTNESS CONSTRAINT:\nThe previous attempt was truncated (${truncationInfo.reason}). Write a cleaner, compact complete program (~180–260 lines max) using small reusable helper functions so the entire \`renderFrame(ctx, state, api)\` file finishes well within the output token limit.`;
           try {
             const compactCall = await executeStreamTextCall({
@@ -3643,9 +3646,10 @@ export async function runCodeToVideoEngine(
           height,
         });
 
-        const repairMaxOut = Math.min(
-          8192,
-          resolveModelOutputTokenLimit(repairTargetModel, availModels, 8192)
+        const repairMaxOut = resolveCappedModelOutputTokenLimit(
+          repairTargetModel,
+          availModels,
+          8192
         );
         const repairCall = await executeStreamTextCall({
           label: `code-video-repair-${repairAttempt}`,
@@ -3691,6 +3695,59 @@ export async function runCodeToVideoEngine(
         const usedThisRepair = repairCall.res.modelUsed || repairTargetModel;
         modelUsed = usedThisRepair;
         workingRawCode = repairCall.res.text;
+
+        const repairTrunc = detectTruncatedCodeOutput(
+          workingRawCode,
+          repairCall.res.finishReason
+        );
+        if (repairCall.res.finishReason === 'MAX_TOKENS' && repairTrunc.truncated && !deadline.isExpired(6000)) {
+          report.codeTruncationCount = (report.codeTruncationCount ?? 0) + 1;
+          const retryRepairCap = resolveCappedModelOutputTokenLimit(
+            usedThisRepair,
+            availModels,
+            8192
+          );
+          report.addWarning(
+            `Repair call on ${usedThisRepair} hit MAX_TOKENS; retrying once with cap=${retryRepairCap}.`
+          );
+          try {
+            const repairRetryCall = await executeStreamTextCall({
+              label: `code-video-repair-${repairAttempt}-retry`,
+              stage: 'Repairing video code',
+              prompt: `${repairPrompts.prompt}\n\nIMPORTANT COMPACTNESS CONSTRAINT: Keep helper code concise so the complete repaired renderFrame(ctx, state, api) program fits within ${retryRepairCap} tokens without truncation.`,
+              systemInstruction: repairPrompts.systemInstruction,
+              model: usedThisRepair,
+              maxOutputTokens: retryRepairCap,
+              temperature: 0.15,
+              responseMimeType: 'text/plain',
+              signal: input.signal,
+              suppressSwitchToast: input.suppressSwitchToast,
+              backupEnabled: false,
+              deadline,
+              report,
+              provider,
+              transport: input.transport,
+              candidateCount: 1,
+              callTimeoutMs: 65_000,
+              firstTokenTimeoutMs: 40_000,
+              idleTimeoutMs: 25_000,
+            });
+            report.recordCall(
+              repairRetryCall.res,
+              `code-video-repair-${repairAttempt}-retry`,
+              repairRetryCall.startAbsMs,
+              false,
+              'Repairing video code',
+              retryRepairCap
+            );
+            if (repairRetryCall.res.text.trim()) {
+              workingRawCode = repairRetryCall.res.text;
+              modelUsed = repairRetryCall.res.modelUsed || usedThisRepair;
+            }
+          } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          }
+        }
 
         currentCheck = validateAndSmokeTest({
           rawCode: workingRawCode,
@@ -3794,9 +3851,10 @@ export async function runCodeToVideoEngine(
         analysis,
       });
       const polishModel = modelUsed || input.model;
-      const polishMaxOut = Math.min(
-        8192,
-        resolveModelOutputTokenLimit(polishModel || resolvedInitialModel, availModels, 8192)
+      const polishMaxOut = resolveCappedModelOutputTokenLimit(
+        polishModel || resolvedInitialModel,
+        availModels,
+        8192
       );
       const tPol0 = performance.now();
       const polishCall = await executeStreamTextCall({
@@ -3835,8 +3893,58 @@ export async function runCodeToVideoEngine(
       report.recordStageTime('polish', performance.now() - tPol0);
       modelUsed = polishCall.res.modelUsed || modelUsed;
 
+      let polishRawText = polishCall.res.text;
+      if (polishCall.res.finishReason === 'MAX_TOKENS' && !deadline.isExpired(6000)) {
+        report.codeTruncationCount = (report.codeTruncationCount ?? 0) + 1;
+        const retryPolishCap = resolveCappedModelOutputTokenLimit(
+          modelUsed || resolvedInitialModel,
+          availModels,
+          8192
+        );
+        report.addWarning(
+          `Polish call on ${modelUsed} hit MAX_TOKENS; retrying once with cap=${retryPolishCap}.`
+        );
+        try {
+          const polishRetryCall = await executeStreamTextCall({
+            label: 'code-video-polish-retry',
+            stage: 'Polishing motion',
+            prompt: `${polishPrompts.prompt}\n\nIMPORTANT COMPACTNESS CONSTRAINT: Keep helper code concise so the complete renderFrame(ctx, state, api) program fits within ${retryPolishCap} tokens without truncation.`,
+            systemInstruction: polishPrompts.systemInstruction,
+            model: modelUsed,
+            maxOutputTokens: retryPolishCap,
+            temperature: 0.2,
+            responseMimeType: 'text/plain',
+            signal: input.signal,
+            suppressSwitchToast: input.suppressSwitchToast,
+            backupEnabled: false,
+            deadline,
+            report,
+            provider,
+            transport: input.transport,
+            candidateCount: 1,
+            callTimeoutMs: 80_000,
+            firstTokenTimeoutMs: 45_000,
+            idleTimeoutMs: 25_000,
+          });
+          report.recordCall(
+            polishRetryCall.res,
+            'code-video-polish-retry',
+            polishRetryCall.startAbsMs,
+            false,
+            'Polishing motion',
+            retryPolishCap
+          );
+          if (polishRetryCall.res.text.trim()) {
+            polishRawText = polishRetryCall.res.text;
+            modelUsed = polishRetryCall.res.modelUsed || modelUsed;
+          }
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        }
+      }
+
       const polishCheck = validateAndSmokeTest({
-        rawCode: polishCall.res.text,
+        rawCode: polishRawText,
         plan: creativePlan,
         aspect: input.aspect,
         width,
@@ -3976,6 +4084,13 @@ export async function runCodeToVideoEngine(
       modelUsed,
     });
 
+    const describeNarrations =
+      analysis.inputMode === 'describe'
+        ? creativePlan.scenes
+            .map((s) => (typeof s.narration === 'string' ? s.narration.trim() : ''))
+            .filter(Boolean)
+        : [];
+
     return {
       videoCode,
       plan: {
@@ -3983,6 +4098,7 @@ export async function runCodeToVideoEngine(
         language: videoCode.meta.language,
         targetDuration: videoCode.meta.totalDuration,
         sceneCount: scenesSummary.length,
+        ...(describeNarrations.length > 0 ? { describeNarrations } : {}),
       },
       modelUsed,
       ...(polishMeta ? { polishMeta } : {}),
@@ -4036,6 +4152,7 @@ export async function editGeneratedVideoCode(params: {
   videoCode: GeneratedVideoCode;
   instruction: string;
   model?: string;
+  availableModels?: GeminiModel[];
   signal?: AbortSignal;
   provider?: LlmProvider;
   transport?: GeminiStreamTransport;
@@ -4068,12 +4185,9 @@ Rules:
 Current Code:
 ${params.videoCode.code}`;
 
-  const availModels = await resolveAvailableModelsPool();
+  const availModels = await resolveAvailableModelsPool(params.availableModels);
   const editTargetModel = await provider.resolveModel(params.model);
-  const editMaxOut = Math.min(
-    8192,
-    resolveModelOutputTokenLimit(editTargetModel, availModels, 8192)
-  );
+  const editMaxOut = resolveCappedModelOutputTokenLimit(editTargetModel, availModels, 8192);
   const call = await executeStreamTextCall({
     label: 'code-video-edit',
     stage: 'Editing video code',
@@ -4100,6 +4214,41 @@ ${params.videoCode.code}`;
     editMaxOut
   );
 
+  let editedRawCode = call.res.text;
+  let editedModelUsed = call.res.modelUsed || editTargetModel;
+  if (call.res.finishReason === 'MAX_TOKENS' && !deadline.isExpired(6000)) {
+    const retryEditCap = resolveCappedModelOutputTokenLimit(editedModelUsed, availModels, 8192);
+    const editRetryCall = await executeStreamTextCall({
+      label: 'code-video-edit-retry',
+      stage: 'Editing video code',
+      prompt: `${editPrompt}\n\nIMPORTANT COMPACTNESS CONSTRAINT: Keep helper code concise so the complete edited renderFrame(ctx, state, api) program fits within ${retryEditCap} tokens without truncation.`,
+      model: editedModelUsed,
+      maxOutputTokens: retryEditCap,
+      temperature: 0.2,
+      responseMimeType: 'text/plain',
+      signal: params.signal,
+      deadline,
+      report,
+      provider,
+      transport: params.transport,
+      callTimeoutMs: 80_000,
+      firstTokenTimeoutMs: 45_000,
+      idleTimeoutMs: 25_000,
+    });
+    report.recordCall(
+      editRetryCall.res,
+      'code-video-edit-retry',
+      editRetryCall.startAbsMs,
+      false,
+      'Editing video code',
+      retryEditCap
+    );
+    if (editRetryCall.res.text.trim()) {
+      editedRawCode = editRetryCall.res.text;
+      editedModelUsed = editRetryCall.res.modelUsed || editedModelUsed;
+    }
+  }
+
   const syntheticPlan: CreativeCodePlan = {
     title: params.videoCode.meta.title,
     language: (params.videoCode.meta.language as DetectedLanguage) || 'en',
@@ -4124,7 +4273,7 @@ ${params.videoCode.code}`;
   };
 
   let check = validateAndSmokeTest({
-    rawCode: call.res.text,
+    rawCode: editedRawCode,
     plan: syntheticPlan,
     aspect: params.videoCode.meta.aspect,
     width: params.videoCode.meta.width,
@@ -4135,17 +4284,14 @@ ${params.videoCode.code}`;
 
   if (!check.ok && !deadline.isExpired(4000)) {
     const repairPrompts = buildRepairPrompt({
-      brokenCode: check.code || stripCodeMarkdownFences(call.res.text),
+      brokenCode: check.code || stripCodeMarkdownFences(editedRawCode),
       errors: check.errors,
       plan: syntheticPlan,
       width: params.videoCode.meta.width,
       height: params.videoCode.meta.height,
     });
-    const repairModel = call.res.modelUsed || editTargetModel;
-    const repairEditMaxOut = Math.min(
-      8192,
-      resolveModelOutputTokenLimit(repairModel, availModels, 8192)
-    );
+    const repairModel = editedModelUsed;
+    const repairEditMaxOut = resolveCappedModelOutputTokenLimit(repairModel, availModels, 8192);
     const repairCall = await executeStreamTextCall({
       label: 'code-video-edit-repair',
       stage: 'Repairing edited video code',
@@ -4169,8 +4315,39 @@ ${params.videoCode.code}`;
       'Repairing edited video code',
       repairEditMaxOut
     );
+    let repairRawCode = repairCall.res.text;
+    if (repairCall.res.finishReason === 'MAX_TOKENS' && !deadline.isExpired(4000)) {
+      const repairUsed = repairCall.res.modelUsed || repairModel;
+      const retryCap = resolveCappedModelOutputTokenLimit(repairUsed, availModels, 8192);
+      const retryRepairCall = await executeStreamTextCall({
+        label: 'code-video-edit-repair-retry',
+        stage: 'Repairing edited video code',
+        prompt: `${repairPrompts.prompt}\n\nIMPORTANT COMPACTNESS CONSTRAINT: Keep helper code concise so the complete repaired program fits within ${retryCap} tokens.`,
+        systemInstruction: repairPrompts.systemInstruction,
+        model: repairUsed,
+        maxOutputTokens: retryCap,
+        temperature: 0.15,
+        responseMimeType: 'text/plain',
+        signal: params.signal,
+        deadline,
+        report,
+        provider,
+        transport: params.transport,
+      });
+      report.recordCall(
+        retryRepairCall.res,
+        'code-video-edit-repair-retry',
+        retryRepairCall.startAbsMs,
+        false,
+        'Repairing edited video code',
+        retryCap
+      );
+      if (retryRepairCall.res.text.trim()) {
+        repairRawCode = retryRepairCall.res.text;
+      }
+    }
     check = validateAndSmokeTest({
-      rawCode: repairCall.res.text,
+      rawCode: repairRawCode,
       plan: syntheticPlan,
       aspect: params.videoCode.meta.aspect,
       width: params.videoCode.meta.width,

@@ -16,6 +16,16 @@ import {
   renderFrame,
 } from '@/src/lib/renderer';
 import { saveExportedVideo } from '@/lib/cryptoVault';
+import { loadProjectAudioSettings } from '@/lib/audio/audioStore';
+import { extractSceneStartTimes } from '@/lib/audio/sfx';
+import {
+  createAudioFallbackWav,
+  createWebAudioContext,
+  decodeAudioBytes,
+  encodeAudioForMp4,
+  mixProjectAudioOffline,
+  type PreEncodedMp4Audio,
+} from '@/lib/audio/mixer';
 import type {
   WorkerOutboundMessage,
   WorkerStartMessage,
@@ -39,6 +49,7 @@ export interface ExportProgress {
   attemptLabel: string;
   lastFailureReason?: string;
   attemptErrors: ExportErrorInfo[];
+  hasAudio?: boolean;
 }
 
 export interface ExportResult {
@@ -54,6 +65,9 @@ export interface ExportResult {
   engine: ExportEngineKind;
   attemptUsed: number;
   attemptErrors: ExportErrorInfo[];
+  hasAudio?: boolean;
+  audioFallbackWavBlob?: Blob;
+  audioFallbackNotice?: string;
 }
 
 export interface ExportOptions {
@@ -290,7 +304,9 @@ interface AttemptContext {
 async function encodeViaWorker(params: {
   sceneDoc?: SceneDocument | null;
   sandboxHost?: SandboxVideoHost | null;
+  videoDuration: number;
   totalDuration: number;
+  preEncodedAudio?: PreEncodedMp4Audio;
   width: number;
   height: number;
   fps: number;
@@ -303,7 +319,9 @@ async function encodeViaWorker(params: {
   const {
     sceneDoc,
     sandboxHost,
+    videoDuration,
     totalDuration,
+    preEncodedAudio,
     width,
     height,
     fps,
@@ -477,6 +495,8 @@ async function encodeViaWorker(params: {
       type: 'start',
       ...(sceneDoc ? { sceneDoc } : {}),
       ...(renderPortForWorker ? { renderPort: renderPortForWorker, codeVideoMeta: { totalDuration } } : {}),
+      videoDuration,
+      ...(preEncodedAudio ? { preEncodedAudio } : {}),
       width,
       height,
       fps,
@@ -507,7 +527,9 @@ async function encodeViaWorker(params: {
 async function encodeViaMainThreadWebCodecs(params: {
   sceneDoc?: SceneDocument | null;
   sandboxHost?: SandboxVideoHost | null;
+  videoDuration: number;
   totalDuration: number;
+  preEncodedAudio?: PreEncodedMp4Audio;
   width: number;
   height: number;
   fps: number;
@@ -520,7 +542,9 @@ async function encodeViaMainThreadWebCodecs(params: {
   const {
     sceneDoc,
     sandboxHost,
+    videoDuration,
     totalDuration,
+    preEncodedAudio,
     width,
     height,
     fps,
@@ -597,6 +621,15 @@ async function encodeViaMainThreadWebCodecs(params: {
         height,
         frameRate: fps,
       },
+      ...(preEncodedAudio
+        ? {
+            audio: {
+              codec: preEncodedAudio.codec,
+              numberOfChannels: preEncodedAudio.numberOfChannels,
+              sampleRate: preEncodedAudio.sampleRate,
+            },
+          }
+        : {}),
       fastStart: 'in-memory',
       firstTimestampBehavior: 'offset',
     });
@@ -648,13 +681,14 @@ async function encodeViaMainThreadWebCodecs(params: {
       if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
       if (encoderError) throw encoderError;
 
-      const t = i / fps;
+      const rawT = i / fps;
+      const t = rawT >= videoDuration ? Math.max(0, videoDuration - 0.001) : rawT;
       if (sandboxHost) {
         const bitmap = await sandboxHost.renderFrameBitmap({
           timeSec: t,
           width,
           height,
-          duration: totalDuration,
+          duration: videoDuration,
           fps,
           frameIndex: i,
         });
@@ -771,6 +805,28 @@ async function encodeViaMainThreadWebCodecs(params: {
     let buffer: ArrayBuffer;
     try {
       currentPhase = 'finalize';
+      if (preEncodedAudio) {
+        for (const pkt of preEncodedAudio.chunks) {
+          muxer.addAudioChunkRaw(
+            pkt.data,
+            pkt.type,
+            pkt.timestamp,
+            pkt.duration,
+            pkt.decoderConfig
+              ? {
+                  decoderConfig: {
+                    codec: pkt.decoderConfig.codec,
+                    sampleRate: pkt.decoderConfig.sampleRate,
+                    numberOfChannels: pkt.decoderConfig.numberOfChannels,
+                    ...(pkt.decoderConfig.description
+                      ? { description: new Uint8Array(pkt.decoderConfig.description) }
+                      : {}),
+                  },
+                }
+              : undefined
+          );
+        }
+      }
       muxer.finalize();
       buffer = muxer.target.buffer;
     } catch (err) {
@@ -819,6 +875,7 @@ function pickMediaRecorderMimeType(): string {
 async function encodeViaMediaRecorderFallback(params: {
   sceneDoc?: SceneDocument | null;
   sandboxHost?: SandboxVideoHost | null;
+  videoDuration: number;
   totalDuration: number;
   width: number;
   height: number;
@@ -832,6 +889,7 @@ async function encodeViaMediaRecorderFallback(params: {
   const {
     sceneDoc,
     sandboxHost,
+    videoDuration,
     totalDuration,
     width,
     height,
@@ -898,12 +956,14 @@ async function encodeViaMediaRecorderFallback(params: {
 
   const cache = createRendererCache();
   const drawExportCanvasAtTime = async (timeSec: number, frameIndex: number) => {
+    const safeT =
+      timeSec >= videoDuration ? Math.max(0, videoDuration - 0.001) : timeSec;
     if (sandboxHost) {
       const bitmap = await sandboxHost.renderFrameBitmap({
-        timeSec,
+        timeSec: safeT,
         width,
         height,
-        duration: totalDuration,
+        duration: videoDuration,
         fps,
         frameIndex,
       });
@@ -919,7 +979,7 @@ async function encodeViaMediaRecorderFallback(params: {
         }
       }
     } else if (sceneDoc) {
-      renderFrame(ctx, sceneDoc, timeSec, width, height, { images, cache, lowEndMode });
+      renderFrame(ctx, sceneDoc, safeT, width, height, { images, cache, lowEndMode });
     }
   };
 
@@ -1112,12 +1172,73 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
   const height = toEvenDimension(rawDims.height);
   const bitrate = getBitrateForResolution(effectiveResolution);
 
-  const totalDuration = Math.max(
+  const baseVideoDuration = Math.max(
     0.5,
     videoCode
       ? videoCode.meta.totalDuration
       : sceneDoc!.scenes.reduce((acc, s) => acc + s.duration, 0)
   );
+
+  // Load optional per-project audio settings (Voice + procedural SFX) from IndexedDB
+  let totalDuration = baseVideoDuration;
+  let mixedAudioBuffer: AudioBuffer | null = null;
+  let preEncodedAudio: PreEncodedMp4Audio | undefined;
+  let audioFallbackWavBlob: Blob | undefined;
+  let audioFallbackNotice: string | undefined;
+
+  const audioSettings = await loadProjectAudioSettings(projectId);
+  const hasVoice = Boolean(audioSettings.voiceBytes && audioSettings.voiceBytes.byteLength > 0);
+  const hasSfx = audioSettings.sfxEnabled && audioSettings.sfxStyle !== 'off';
+
+  if (hasVoice || hasSfx) {
+    try {
+      let voiceBuffer: AudioBuffer | null = null;
+      if (hasVoice && audioSettings.voiceBytes) {
+        const decodeCtx = createWebAudioContext();
+        if (decodeCtx) {
+          try {
+            voiceBuffer = await decodeAudioBytes(decodeCtx, audioSettings.voiceBytes);
+          } finally {
+            void decodeCtx.close().catch(() => undefined);
+          }
+        }
+      }
+      const voiceDurationSec = voiceBuffer?.duration ?? audioSettings.voiceDurationSec ?? 0;
+      totalDuration = Math.max(baseVideoDuration, voiceDurationSec);
+
+      const sceneStartTimes = extractSceneStartTimes({
+        videoCode,
+        sceneDoc,
+      });
+
+      mixedAudioBuffer = await mixProjectAudioOffline({
+        targetDurationSec: totalDuration,
+        voiceBuffer,
+        voiceGain: audioSettings.voiceGain,
+        sfxEnabled: audioSettings.sfxEnabled,
+        sfxStyle: audioSettings.sfxStyle,
+        sfxGain: audioSettings.sfxGain,
+        sceneStartTimes,
+      });
+
+      if (mixedAudioBuffer) {
+        const encoded = await encodeAudioForMp4(mixedAudioBuffer);
+        if (encoded.supported) {
+          preEncodedAudio = encoded.audio;
+        } else {
+          audioFallbackWavBlob = createAudioFallbackWav(mixedAudioBuffer);
+          audioFallbackNotice =
+            'এই ডিভাইসে MP4-এর ভেতরে অডিও এনকোড করা যায়নি, তাই নীরব MP4 ভিডিও এবং আলাদা WAV অডিও তৈরি হয়েছে।';
+        }
+      }
+    } catch {
+      preEncodedAudio = undefined;
+      audioFallbackNotice =
+        'অডিও মিক্সিংয়ে সমস্যা হওয়ায় ভিডিওটি অডিও ছাড়াই এক্সপোর্ট করা হয়েছে।';
+    }
+  }
+
+  const hasEncodedAudio = Boolean(preEncodedAudio);
   const totalFrames = Math.max(1, Math.ceil(totalDuration * effectiveFps));
   const totalAttempts = 4;
 
@@ -1239,13 +1360,16 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
         totalAttempts,
         attemptLabel: attempt1Label,
         attemptErrors: [...attemptErrors],
+        hasAudio: hasEncodedAudio,
       });
 
       try {
         blob = await encodeViaWorker({
           sceneDoc,
           sandboxHost,
+          videoDuration: baseVideoDuration,
           totalDuration,
+          preEncodedAudio,
           width,
           height,
           fps: effectiveFps,
@@ -1258,7 +1382,7 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
             attemptErrors: [...attemptErrors],
           },
           signal,
-          onProgress,
+          onProgress: (p) => onProgress({ ...p, hasAudio: hasEncodedAudio }),
         });
         attemptUsed = 1;
         engine = 'webcodecs';
@@ -1325,13 +1449,16 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
           attemptLabel: attempt2Label,
           lastFailureReason,
           attemptErrors: [...attemptErrors],
+          hasAudio: hasEncodedAudio,
         });
 
         try {
           blob = await encodeViaWorker({
             sceneDoc,
             sandboxHost,
+            videoDuration: baseVideoDuration,
             totalDuration,
+            preEncodedAudio,
             width,
             height,
             fps: effectiveFps,
@@ -1345,7 +1472,7 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
               attemptErrors: [...attemptErrors],
             },
             signal,
-            onProgress,
+            onProgress: (p) => onProgress({ ...p, hasAudio: hasEncodedAudio }),
           });
           attemptUsed = 2;
           engine = 'webcodecs';
@@ -1401,13 +1528,16 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
           attemptLabel: attempt3Label,
           lastFailureReason,
           attemptErrors: [...attemptErrors],
+          hasAudio: hasEncodedAudio,
         });
 
         try {
           blob = await encodeViaMainThreadWebCodecs({
             sceneDoc,
             sandboxHost,
+            videoDuration: baseVideoDuration,
             totalDuration,
+            preEncodedAudio,
             width,
             height,
             fps: effectiveFps,
@@ -1421,7 +1551,7 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
               attemptErrors: [...attemptErrors],
             },
             signal,
-            onProgress,
+            onProgress: (p) => onProgress({ ...p, hasAudio: hasEncodedAudio }),
           });
           attemptUsed = 3;
           engine = 'webcodecs';
@@ -1461,6 +1591,7 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
         const fallback = await encodeViaMediaRecorderFallback({
           sceneDoc,
           sandboxHost,
+          videoDuration: baseVideoDuration,
           totalDuration,
           width,
           height,
@@ -1481,6 +1612,11 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
         mimeType = fallback.mimeType;
         engine = 'mediarecorder';
         attemptUsed = 4;
+        if (mixedAudioBuffer && !audioFallbackWavBlob) {
+          audioFallbackWavBlob = createAudioFallbackWav(mixedAudioBuffer);
+          audioFallbackNotice =
+            'সেফ মোডে (MediaRecorder) শুধু ভিডিও এক্সপোর্ট হয়েছে; আলাদা WAV অডিও ফাইল ডাউনলোড করুন।';
+        }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') throw err;
         const last = recordFailure(4, attempt4Label, pickMediaRecorderMimeType() || undefined, err);
@@ -1507,6 +1643,8 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
   const filename = sanitizeFilename(activeMeta.title, ext);
   const exportId = `exp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
+  const finalHasAudio = Boolean(preEncodedAudio && engine === 'webcodecs');
+
   onProgress({
     engine,
     isRealtimeFallback: engine === 'mediarecorder',
@@ -1526,6 +1664,7 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
         : `Completed on Attempt ${attemptUsed} of ${totalAttempts}`,
     lastFailureReason: lastFailureReason || undefined,
     attemptErrors: [...attemptErrors],
+    hasAudio: finalHasAudio,
   });
 
   if (projectId) {
@@ -1559,6 +1698,9 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
     engine,
     attemptUsed,
     attemptErrors,
+    hasAudio: finalHasAudio,
+    ...(audioFallbackWavBlob ? { audioFallbackWavBlob } : {}),
+    ...(audioFallbackNotice ? { audioFallbackNotice } : {}),
   };
 }
 

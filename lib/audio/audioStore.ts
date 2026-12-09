@@ -1,0 +1,253 @@
+import type { SfxStyle } from './sfx';
+
+const AUDIO_DB_NAME = 'jexra-audio-db';
+const AUDIO_DB_VERSION = 1;
+const STORE_PROJECT_AUDIO = 'project_audio';
+const STORE_TTS_CACHE = 'tts_cache';
+
+export const ACTIVE_DRAFT_AUDIO_KEY = '__active_draft__';
+
+export interface ProjectAudioSettings {
+  projectId: string;
+  sfxEnabled: boolean;
+  sfxStyle: SfxStyle;
+  sfxGain: number;
+  voiceSource: 'ai' | 'upload' | null;
+  voiceGain: number;
+  voiceText?: string;
+  voiceModel?: string;
+  voiceName?: string;
+  voiceStyle?: string;
+  voiceFileName?: string;
+  voiceMimeType?: string;
+  voiceDurationSec?: number;
+  voiceBytes?: ArrayBuffer;
+  updatedAt: string;
+}
+
+export interface TtsCacheEntry {
+  cacheKey: string;
+  textHash: string;
+  voiceName: string;
+  modelId: string;
+  style: string;
+  mimeType: string;
+  wavBytes: ArrayBuffer;
+  durationSec?: number;
+  createdAt: string;
+}
+
+const audioChangeListeners = new Set<(projectId: string) => void>();
+
+export function subscribeProjectAudioChanges(
+  listener: (projectId: string) => void
+): () => void {
+  audioChangeListeners.add(listener);
+  return () => {
+    audioChangeListeners.delete(listener);
+  };
+}
+
+function notifyProjectAudioChange(projectId: string): void {
+  for (const listener of audioChangeListeners) {
+    try {
+      listener(projectId);
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
+
+export function getAudioKeyForProject(projectId?: string | null): string {
+  const clean = typeof projectId === 'string' ? projectId.trim() : '';
+  return clean || ACTIVE_DRAFT_AUDIO_KEY;
+}
+
+export function createDefaultProjectAudioSettings(
+  projectId?: string | null
+): ProjectAudioSettings {
+  return {
+    projectId: getAudioKeyForProject(projectId),
+    sfxEnabled: false,
+    sfxStyle: 'subtle',
+    sfxGain: 0.7,
+    voiceSource: null,
+    voiceGain: 1.0,
+    voiceName: 'Zephyr',
+    voiceStyle: '',
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function openAudioDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(AUDIO_DB_NAME, AUDIO_DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_PROJECT_AUDIO)) {
+          db.createObjectStore(STORE_PROJECT_AUDIO, { keyPath: 'projectId' });
+        }
+        if (!db.objectStoreNames.contains(STORE_TTS_CACHE)) {
+          db.createObjectStore(STORE_TTS_CACHE, { keyPath: 'cacheKey' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function loadProjectAudioSettings(
+  projectId?: string | null
+): Promise<ProjectAudioSettings> {
+  const key = getAudioKeyForProject(projectId);
+  const defaults = createDefaultProjectAudioSettings(key);
+  const db = await openAudioDb();
+  if (!db) return defaults;
+
+  return new Promise<ProjectAudioSettings>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_PROJECT_AUDIO, 'readonly');
+      const store = tx.objectStore(STORE_PROJECT_AUDIO);
+      const req = store.get(key);
+      req.onsuccess = () => {
+        const row = req.result as Partial<ProjectAudioSettings> | undefined;
+        if (!row) {
+          resolve(defaults);
+          return;
+        }
+        resolve({
+          ...defaults,
+          ...row,
+          projectId: key,
+          sfxStyle:
+            row.sfxStyle === 'off' || row.sfxStyle === 'subtle' || row.sfxStyle === 'punchy'
+              ? row.sfxStyle
+              : defaults.sfxStyle,
+          sfxGain:
+            typeof row.sfxGain === 'number' && Number.isFinite(row.sfxGain)
+              ? Math.max(0, Math.min(1.5, row.sfxGain))
+              : defaults.sfxGain,
+          voiceGain:
+            typeof row.voiceGain === 'number' && Number.isFinite(row.voiceGain)
+              ? Math.max(0, Math.min(1.5, row.voiceGain))
+              : defaults.voiceGain,
+        });
+      };
+      req.onerror = () => resolve(defaults);
+    } catch {
+      resolve(defaults);
+    }
+  });
+}
+
+export async function saveProjectAudioSettings(
+  settings: ProjectAudioSettings
+): Promise<void> {
+  const key = getAudioKeyForProject(settings.projectId);
+  const record: ProjectAudioSettings = {
+    ...settings,
+    projectId: key,
+    updatedAt: new Date().toISOString(),
+  };
+
+  const db = await openAudioDb();
+  if (!db) {
+    notifyProjectAudioChange(key);
+    return;
+  }
+
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_PROJECT_AUDIO, 'readwrite');
+      const store = tx.objectStore(STORE_PROJECT_AUDIO);
+      store.put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+
+  notifyProjectAudioChange(key);
+}
+
+export async function migrateDraftAudioToProject(newProjectId: string): Promise<void> {
+  const targetKey = newProjectId.trim();
+  if (!targetKey || targetKey === ACTIVE_DRAFT_AUDIO_KEY) return;
+  const db = await openAudioDb();
+  if (!db) return;
+
+  const existingTarget = await loadProjectAudioSettings(targetKey);
+  if (existingTarget.voiceBytes || existingTarget.sfxEnabled) {
+    return;
+  }
+
+  const draftAudio = await loadProjectAudioSettings(ACTIVE_DRAFT_AUDIO_KEY);
+  const hasMeaningfulDraft =
+    Boolean(draftAudio.voiceBytes) ||
+    draftAudio.sfxEnabled ||
+    Boolean(draftAudio.voiceText?.trim());
+  if (!hasMeaningfulDraft) return;
+
+  await saveProjectAudioSettings({
+    ...draftAudio,
+    projectId: targetKey,
+  });
+  notifyProjectAudioChange(targetKey);
+}
+
+export async function clearDraftAudioSettings(): Promise<void> {
+  const db = await openAudioDb();
+  if (!db) {
+    notifyProjectAudioChange(ACTIVE_DRAFT_AUDIO_KEY);
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_PROJECT_AUDIO, 'readwrite');
+      tx.objectStore(STORE_PROJECT_AUDIO).delete(ACTIVE_DRAFT_AUDIO_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+  notifyProjectAudioChange(ACTIVE_DRAFT_AUDIO_KEY);
+}
+
+export async function loadTtsCacheEntry(cacheKey: string): Promise<TtsCacheEntry | null> {
+  const db = await openAudioDb();
+  if (!db) return null;
+  return new Promise<TtsCacheEntry | null>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_TTS_CACHE, 'readonly');
+      const req = tx.objectStore(STORE_TTS_CACHE).get(cacheKey);
+      req.onsuccess = () => resolve((req.result as TtsCacheEntry | undefined) ?? null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function saveTtsCacheEntry(entry: TtsCacheEntry): Promise<void> {
+  const db = await openAudioDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_TTS_CACHE, 'readwrite');
+      tx.objectStore(STORE_TTS_CACHE).put(entry);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}

@@ -119,6 +119,7 @@ export interface ProjectSceneData {
   generatedScene?: SceneDocument;
   generatedVideoCode?: GeneratedVideoCode;
   generatedModelUsed?: string;
+  generatedNarrations?: string[];
 }
 
 export interface ProjectRecord {
@@ -424,4 +425,5 @@ export interface NewProjectDraft {
   generatedScene: SceneDocument | null;
   generatedVideoCode: GeneratedVideoCode | null;
   generatedModelUsed: string | null;
+  generatedNarrations?: string[];
 }

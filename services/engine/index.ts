@@ -77,6 +77,7 @@ export interface VideoPlan {
   language: string;
   targetDuration: number;
   sceneCount: number;
+  describeNarrations?: string[];
 }
 
 export interface SkillGenerationSelection {

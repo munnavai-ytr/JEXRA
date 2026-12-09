@@ -27,6 +27,7 @@ import {
   Sparkles,
   Square,
   Upload,
+  Volume2,
   X,
 } from 'lucide-react';
 import {
@@ -93,6 +94,13 @@ import { PreviewPlayer } from '@/components/preview/PreviewPlayer';
 import { ExportModal } from '@/components/preview/ExportModal';
 import { SceneListEditor } from '@/components/preview/SceneListEditor';
 import { ProjectSettingsList, ProjectSettingRow } from './ProjectSettingsList';
+import { AudioControlsPanel } from '@/components/audio/AudioControlsPanel';
+import {
+  getAudioKeyForProject,
+  loadProjectAudioSettings,
+  migrateDraftAudioToProject,
+  subscribeProjectAudioChanges,
+} from '@/lib/audio/audioStore';
 
 const SkillSheet = dynamic(
   () => import('@/components/skills/SkillSheet').then((m) => m.SkillSheet),
@@ -202,6 +210,9 @@ export function NewProjectView() {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const submitLockRef = useRef(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [audioEditorOpen, setAudioEditorOpen] = useState(false);
+  const [audioModalOpen, setAudioModalOpen] = useState(false);
+  const [hasProjectAudio, setHasProjectAudio] = useState(false);
   const [aiEditPrompt, setAiEditPrompt] = useState('');
   const [isAiEditing, setIsAiEditing] = useState(false);
   const [aiEditScanY, setAiEditScanY] = useState(0);
@@ -212,6 +223,28 @@ export function NewProjectView() {
   const [replaceTargetSkill, setReplaceTargetSkill] = useState<SkillRecord | null>(null);
   const [skillDetailsOpen, setSkillDetailsOpen] = useState(false);
   const [generatingWithSkill, setGeneratingWithSkill] = useState(false);
+
+  const activeAudioKey = useMemo(() => getAudioKeyForProject(draft.id), [draft.id]);
+
+  useEffect(() => {
+    let active = true;
+    const syncAudioBadge = () => {
+      void loadProjectAudioSettings(activeAudioKey).then((cfg) => {
+        if (!active) return;
+        const hasV = Boolean(cfg.voiceBytes && cfg.voiceBytes.byteLength > 0);
+        const hasS = cfg.sfxEnabled && cfg.sfxStyle !== 'off';
+        setHasProjectAudio(hasV || hasS);
+      });
+    };
+    syncAudioBadge();
+    const unsub = subscribeProjectAudioChanges((k) => {
+      if (k === activeAudioKey) syncAudioBadge();
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [activeAudioKey]);
 
   useEffect(() => {
     if (genProgress.stage === 'idle' && (draft.generatedVideoCode || draft.generatedScene)) {
@@ -451,6 +484,7 @@ export function NewProjectView() {
         title: string;
         generatedScene: SceneDocument | null;
         generatedVideoCode: GeneratedVideoCode | null;
+        generatedNarrations: string[] | undefined;
         modelUsed: string | null;
         status: 'draft' | 'ready';
         skillId: string | null;
@@ -541,6 +575,10 @@ export function NewProjectView() {
         ...(resolvedPolishedInput ? { polishedInputText: resolvedPolishedInput } : {}),
         generatedScene: sceneDoc ?? undefined,
         generatedVideoCode: videoCode ?? undefined,
+        generatedNarrations:
+          overrides && 'generatedNarrations' in overrides
+            ? overrides.generatedNarrations
+            : latestDraft.generatedNarrations,
         generatedModelUsed:
           overrides?.modelUsed ?? latestDraft.generatedModelUsed ?? (activeModel || undefined),
       };
@@ -558,6 +596,9 @@ export function NewProjectView() {
         status,
       });
 
+      if (!latestDraft.id && result.record.id) {
+        void migrateDraftAudioToProject(result.record.id).catch(() => undefined);
+      }
       setDraft({ id: result.record.id, title: result.record.title });
 
       if (videoCode) {
@@ -961,7 +1002,7 @@ export function NewProjectView() {
     const reportBeforeRun = useAppStore.getState().lastGenerationReport;
 
     try {
-      const { videoCode, sceneDoc, modelUsed, polishMeta } = await generateVideoProject({
+      const { videoCode, sceneDoc, plan, modelUsed, polishMeta } = await generateVideoProject({
         title: latestDraft.title,
         mode: toProjectMode(activeMode),
         inputMode: activeMode,
@@ -1036,10 +1077,16 @@ export function NewProjectView() {
         sceneDoc?.meta.title ||
         'Untitled Video';
 
+      const generatedNarrations =
+        plan?.describeNarrations && plan.describeNarrations.length > 0
+          ? plan.describeNarrations
+          : undefined;
+
       setDraft({
         title: resolvedProjectTitle,
         generatedVideoCode: videoCode ?? null,
         generatedScene: sceneDoc ?? null,
+        generatedNarrations,
         generatedModelUsed: modelUsed,
         ...provenancePatch,
       });
@@ -1054,6 +1101,7 @@ export function NewProjectView() {
             title: resolvedProjectTitle,
             generatedVideoCode: videoCode ?? null,
             generatedScene: sceneDoc ?? null,
+            generatedNarrations,
             modelUsed,
             status: 'ready',
             ...provenancePatch,
@@ -2368,6 +2416,48 @@ Rules:
             {/* 5. Hairline Settings List */}
             <ProjectSettingsList rows={settingRows} />
 
+            {/* 5b. Collapsible Bengali Audio & Voice Controls */}
+            <div className="rounded-xl border border-[var(--jx-border)] bg-[var(--jx-surface)] overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setAudioEditorOpen((v) => !v)}
+                aria-expanded={audioEditorOpen}
+                className="w-full min-h-[44px] px-4 flex items-center justify-between gap-2 text-xs font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)]/60 transition-colors"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Volume2 className="w-4 h-4 text-[#F5C451]" />
+                  <span>অডিও ও ভয়েস</span>
+                  {hasProjectAudio && (
+                    <span className="w-2 h-2 rounded-full bg-[#F5C451]" aria-hidden="true" />
+                  )}
+                </span>
+                <ChevronDown
+                  className={`w-4 h-4 text-[var(--jx-text-3)] transition-transform ${
+                    audioEditorOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+              {audioEditorOpen && (
+                <div className="p-2 border-t border-[var(--jx-border)]">
+                  <AudioControlsPanel
+                    projectId={draft.id}
+                    defaultScriptText={isScriptMode ? draft.scriptText : ''}
+                    describeNarrations={
+                      draft.generatedNarrations ??
+                      draft.generatedScene?.scenes.map((s) => s.narration).filter(Boolean)
+                    }
+                    availableModels={models}
+                    totalVideoDuration={
+                      draft.generatedVideoCode?.meta.totalDuration ??
+                      draft.generatedScene?.meta.totalDuration ??
+                      0
+                    }
+                    compact
+                  />
+                </div>
+              )}
+            </div>
+
             {/* 6. Create Video CTA + Estimate */}
             <div className="space-y-2.5 pt-0.5">
               <button
@@ -2538,6 +2628,19 @@ Rules:
 
           <button
             type="button"
+            onClick={() => setAudioModalOpen(true)}
+            aria-label="অডিও ও ভয়েস সেটিংস"
+            className="min-h-[44px] px-3 rounded-xl bg-white/[0.06] border border-white/[0.08] flex items-center gap-1.5 hover:bg-white/[0.1] transition-colors text-xs font-medium text-zinc-200 relative"
+          >
+            <Volume2 className="w-4 h-4 text-[#F5C451]" />
+            <span>অডিও</span>
+            {hasProjectAudio && (
+              <span className="w-1.5 h-1.5 rounded-full bg-[#F5C451]" aria-hidden="true" />
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={() => setExportOpen(true)}
             aria-label="Export MP4"
             className="min-w-[44px] min-h-[44px] rounded-xl bg-white/[0.06] border border-white/[0.08] flex items-center justify-center hover:bg-white/[0.1] transition-colors"
@@ -2657,6 +2760,49 @@ Rules:
         onClose={() => setExportOpen(false)}
         onExportSaved={() => refreshProjectExports(draft.id)}
       />
+
+      {audioModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="অডিও ও ভয়েস"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+          onClick={() => setAudioModalOpen(false)}
+        >
+          <div
+            className="w-full sm:max-w-lg max-h-[88vh] overflow-y-auto rounded-t-2xl sm:rounded-2xl bg-[var(--jx-bg)] border border-[var(--jx-border)] p-4 sm:p-5 space-y-3 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-semibold text-[var(--jx-text)]">
+                ভিডিওর অডিও সেটিংস
+              </span>
+              <button
+                type="button"
+                onClick={() => setAudioModalOpen(false)}
+                aria-label="বন্ধ করুন"
+                className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <AudioControlsPanel
+              projectId={draft.id}
+              defaultScriptText={isScriptMode ? draft.scriptText : ''}
+              describeNarrations={
+                draft.generatedNarrations ??
+                draft.generatedScene?.scenes.map((s) => s.narration).filter(Boolean)
+              }
+              availableModels={models}
+              totalVideoDuration={
+                draft.generatedVideoCode?.meta.totalDuration ??
+                draft.generatedScene?.meta.totalDuration ??
+                0
+              }
+            />
+          </div>
+        </div>
+      )}
 
       {skillDetailsOpen && (
         <SkillProjectDetailsModal

@@ -12,6 +12,7 @@ import {
   Loader2,
   RotateCcw,
   Share2,
+  Volume2,
   X,
 } from 'lucide-react';
 import type { GeneratedVideoCode } from '@/lib/codeVideo/types';
@@ -94,11 +95,13 @@ export function ExportModal({
 
   const abortRef = useRef<AbortController | null>(null);
   const objectUrlRef = useRef<string | null>(null);
+  const wavUrlRef = useRef<string | null>(null);
 
   const [status, setStatus] = useState<'exporting' | 'done' | 'error'>('exporting');
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [result, setResult] = useState<ExportResult | null>(null);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
+  const [wavDownloadUrl, setWavDownloadUrl] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [attemptErrors, setAttemptErrors] = useState<ExportErrorInfo[]>([]);
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -109,7 +112,12 @@ export function ExportModal({
       URL.revokeObjectURL(objectUrlRef.current);
       objectUrlRef.current = null;
     }
+    if (wavUrlRef.current) {
+      URL.revokeObjectURL(wavUrlRef.current);
+      wavUrlRef.current = null;
+    }
     setDownloadUrl(null);
+    setWavDownloadUrl(null);
   }, []);
 
   const startExport = useCallback(async () => {
@@ -157,6 +165,11 @@ export function ExportModal({
       const url = URL.createObjectURL(res.blob);
       objectUrlRef.current = url;
       setDownloadUrl(url);
+      if (res.audioFallbackWavBlob) {
+        const wUrl = URL.createObjectURL(res.audioFallbackWavBlob);
+        wavUrlRef.current = wUrl;
+        setWavDownloadUrl(wUrl);
+      }
       setResult(res);
       setAttemptErrors(res.attemptErrors);
       setStatus('done');
@@ -254,6 +267,17 @@ export function ExportModal({
     a.remove();
   };
 
+  const handleDownloadWav = () => {
+    if (!wavDownloadUrl || !result) return;
+    const base = result.filename.replace(/\.[^.]+$/, '');
+    const a = document.createElement('a');
+    a.href = wavDownloadUrl;
+    a.download = `${base}-audio.wav`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
   const handleCopyDetails = async () => {
     const text = buildTechnicalDetailsText(
       attemptErrors,
@@ -338,7 +362,12 @@ export function ExportModal({
                 Export Video
               </h3>
               <p className="text-xs text-zinc-500 dark:text-zinc-400 font-mono truncate">
-                {effectiveResLabel} · {effectiveFpsLabel} · Silent
+                {effectiveResLabel} · {effectiveFpsLabel} ·{' '}
+                {result?.hasAudio || progress?.hasAudio
+                  ? 'অডিও সহ'
+                  : result?.audioFallbackWavBlob
+                    ? 'নীরব ভিডিও + WAV'
+                    : 'নীরব'}
               </p>
             </div>
           </div>
@@ -456,12 +485,31 @@ export function ExportModal({
               </div>
             </div>
 
+            {result.audioFallbackWavBlob && (
+              <div className="rounded-xl bg-amber-500/10 border border-amber-500/25 p-3.5 space-y-2.5 text-xs text-amber-800 dark:text-amber-200">
+                <p className="leading-relaxed">
+                  {result.audioFallbackNotice ||
+                    'এই ডিভাইসে MP4-এর ভেতরে অডিও এনকোড করা যায়নি, তাই আলাদা WAV অডিও দেওয়া হয়েছে।'}
+                </p>
+                {wavDownloadUrl && (
+                  <button
+                    type="button"
+                    onClick={handleDownloadWav}
+                    className="min-h-[40px] px-3.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-900 dark:text-amber-100 font-semibold inline-flex items-center gap-2 transition-colors"
+                  >
+                    <Volume2 className="w-4 h-4" />
+                    <span>WAV অডিও ডাউনলোড করুন</span>
+                  </button>
+                )}
+              </div>
+            )}
+
             {downloadUrl && (
               <video
                 src={downloadUrl}
                 controls
                 playsInline
-                muted
+                muted={!result.hasAudio}
                 className="w-full max-h-56 rounded-xl bg-black object-contain"
               />
             )}
