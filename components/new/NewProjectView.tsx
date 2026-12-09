@@ -98,8 +98,10 @@ import { ProjectSettingsList, ProjectSettingRow } from './ProjectSettingsList';
 import { AudioControlsPanel } from '@/components/audio/AudioControlsPanel';
 import {
   getAudioKeyForProject,
+  hasPlayableProjectVoice,
   loadProjectAudioSettings,
   migrateDraftAudioToProject,
+  resolveAiVoiceEnabled,
   subscribeProjectAudioChanges,
 } from '@/lib/audio/audioStore';
 import { runAutoVoiceForProject } from '@/lib/audio/autoVoice';
@@ -221,6 +223,9 @@ export function NewProjectView() {
   const [audioModalOpen, setAudioModalOpen] = useState(false);
   const [hasProjectAudio, setHasProjectAudio] = useState(false);
   const [hasVoiceAndSfx, setHasVoiceAndSfx] = useState(false);
+  const [projectAiVoiceEnabled, setProjectAiVoiceEnabled] = useState(
+    settings.autoVoiceOnCreate !== false
+  );
   const [aiEditPrompt, setAiEditPrompt] = useState('');
   const [isAiEditing, setIsAiEditing] = useState(false);
   const [aiEditScanY, setAiEditScanY] = useState(0);
@@ -240,7 +245,9 @@ export function NewProjectView() {
     const syncAudioBadge = () => {
       void loadProjectAudioSettings(activeAudioKey).then((cfg) => {
         if (!active) return;
-        const hasV = Boolean(cfg.voiceBytes && cfg.voiceBytes.byteLength > 0);
+        const globalAuto = useAppStore.getState().settings.autoVoiceOnCreate !== false;
+        setProjectAiVoiceEnabled(resolveAiVoiceEnabled(cfg, globalAuto));
+        const hasV = hasPlayableProjectVoice(cfg, globalAuto);
         const hasS = cfg.sfxEnabled && cfg.sfxStyle !== 'off';
         setHasProjectAudio(hasV || hasS);
         setHasVoiceAndSfx(hasV && hasS);
@@ -254,7 +261,7 @@ export function NewProjectView() {
       active = false;
       unsub();
     };
-  }, [activeAudioKey]);
+  }, [activeAudioKey, settings.autoVoiceOnCreate]);
 
   useEffect(() => {
     if (genProgress.stage === 'idle' && (draft.generatedVideoCode || draft.generatedScene)) {
@@ -971,6 +978,18 @@ export function NewProjectView() {
         ? '720p'
         : latestSettings.defaultResolution;
 
+    const initialAudioCfg = await loadProjectAudioSettings(
+      getAudioKeyForProject(latestDraft.id)
+    );
+    const initialAiVoiceOn = resolveAiVoiceEnabled(
+      initialAudioCfg,
+      latestSettings.autoVoiceOnCreate !== false
+    );
+    const hasInitialUploadVoice =
+      initialAudioCfg.voiceSource === 'upload' &&
+      Boolean(initialAudioCfg.voiceBytes && initialAudioCfg.voiceBytes.byteLength > 0);
+    const willAttemptAutoVoice = initialAiVoiceOn && !hasInitialUploadVoice;
+
     let candidateCheckpoint = activeCheckpointRef.current;
     if (!candidateCheckpoint) {
       try {
@@ -1117,7 +1136,7 @@ export function NewProjectView() {
           });
         },
         onProgress: (p) => {
-          const reserveVoicePct = latestSettings.autoVoiceOnCreate !== false ? 95 : 99;
+          const reserveVoicePct = willAttemptAutoVoice ? 95 : 99;
           setGenProgress((prev) => ({
             ...p,
             percent:
@@ -1200,7 +1219,17 @@ export function NewProjectView() {
         }
       }
 
-      const willRunAutoVoice = useAppStore.getState().settings.autoVoiceOnCreate !== false;
+      const finalProjectId = useAppStore.getState().draft.id;
+      const finalAudioCfg = await loadProjectAudioSettings(
+        getAudioKeyForProject(finalProjectId)
+      );
+      const finalAutoVoiceGlobal =
+        useAppStore.getState().settings.autoVoiceOnCreate !== false;
+      const hasFinalUploadVoice =
+        finalAudioCfg.voiceSource === 'upload' &&
+        Boolean(finalAudioCfg.voiceBytes && finalAudioCfg.voiceBytes.byteLength > 0);
+      const willRunAutoVoice =
+        resolveAiVoiceEnabled(finalAudioCfg, finalAutoVoiceGlobal) && !hasFinalUploadVoice;
       if (willRunAutoVoice) {
         setGenProgress({
           stage: 'voice',
@@ -1214,7 +1243,6 @@ export function NewProjectView() {
         const voiceNarrations =
           generatedNarrations ??
           sceneDoc?.scenes.map((s) => s.narration).filter(Boolean);
-        const finalProjectId = useAppStore.getState().draft.id;
 
         const voiceResult = await runAutoVoiceForProject({
           projectId: finalProjectId,
@@ -1222,7 +1250,7 @@ export function NewProjectView() {
           scriptText: latestDraft.scriptText,
           describeNarrations: voiceNarrations,
           availableModels: useAppStore.getState().models,
-          autoVoiceOnCreate: true,
+          autoVoiceOnCreate: finalAutoVoiceGlobal,
           signal: controller.signal,
           onStatus: (voiceMsg) => {
             setGenProgress({
@@ -1910,7 +1938,7 @@ Rules:
               </div>
             );
           })}
-          {(settings.autoVoiceOnCreate !== false || genProgress.stage === 'voice') && (
+          {(projectAiVoiceEnabled || genProgress.stage === 'voice') && (
             <div className="flex items-center gap-3 text-sm transition-colors duration-150 ease-out">
               <span className="w-5 h-5 flex items-center justify-center shrink-0">
                 {!isErrorStage && pct >= 100 ? (
@@ -2661,15 +2689,17 @@ Rules:
                 className="w-full min-h-[44px] px-4 flex items-center justify-between gap-2 text-xs font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)]/60 transition-colors"
               >
                 <span className="inline-flex items-center gap-2 min-w-0">
-                  <Volume2 className="w-4 h-4 text-[#F5C451] shrink-0" />
-                  <span>Audio & Voice</span>
+                  <Volume2 className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />
+                  <span>Audio &amp; Voice</span>
                   {hasVoiceAndSfx ? (
-                    <span className="text-[11px] font-medium text-emerald-400 truncate">
-                      Ready with voice + SFX
+                    <span className="text-[11px] font-medium text-emerald-500 truncate">
+                      Voice + SFX ready
                     </span>
                   ) : (
                     hasProjectAudio && (
-                      <span className="w-2 h-2 rounded-full bg-[#F5C451]" aria-hidden="true" />
+                      <span className="text-[11px] font-medium text-[var(--jx-text-3)] truncate">
+                        Configured
+                      </span>
                     )
                   )}
                 </span>
@@ -2680,7 +2710,7 @@ Rules:
                 />
               </button>
               {audioEditorOpen && (
-                <div className="p-2 border-t border-[var(--jx-border)]">
+                <div className="border-t border-[var(--jx-border)] p-3 sm:p-4">
                   <AudioControlsPanel
                     projectId={draft.id}
                     defaultScriptText={isScriptMode ? draft.scriptText : ''}
@@ -2695,6 +2725,7 @@ Rules:
                       0
                     }
                     compact
+                    embedded
                   />
                 </div>
               )}
@@ -3052,6 +3083,7 @@ Rules:
                 draft.generatedScene?.meta.totalDuration ??
                 0
               }
+              embedded
             />
           </div>
         </div>

@@ -1,5 +1,10 @@
 import type { GeminiModel } from '@/lib/types';
-import { loadTtsCacheEntry, saveTtsCacheEntry } from './audioStore';
+import {
+  loadTtsCacheEntry,
+  loadVoicePreviewCacheEntry,
+  saveTtsCacheEntry,
+  saveVoicePreviewCacheEntry,
+} from './audioStore';
 import { fnv1a32 } from './sfx';
 import { base64ToUint8Array, ensureWavAudioBytes } from './wav';
 
@@ -107,6 +112,20 @@ export function computeTtsCacheKey(params: {
   return `tts_${h1}_${h2}_${normalizedText.length}`;
 }
 
+export function getVoicePreviewPhrase(voiceName: string): string {
+  const cleanVoice = voiceName.trim() || 'Zephyr';
+  return `Hello, I am ${cleanVoice}. Here is a quick preview of my voice for your video.`;
+}
+
+export function computeVoicePreviewCacheKey(params: {
+  voiceName: string;
+  modelId: string;
+}): string {
+  const normalizedVoice = params.voiceName.trim();
+  const normalizedModel = params.modelId.replace(/^models\//, '').trim();
+  return `preview_v1::${normalizedModel}::${normalizedVoice}`;
+}
+
 export function parseRetryDelayMs(
   status: number,
   headers: Headers | null,
@@ -168,11 +187,11 @@ function concatUint8Arrays(chunks: Uint8Array[]): Uint8Array {
   return out;
 }
 
-export async function generateGeminiTtsAudio(params: {
-  text: string;
-  modelId: string;
+async function requestGeminiTtsWav(params: {
+  cleanText: string;
+  cleanModel: string;
   voiceName: string;
-  style?: string;
+  cleanStyle: string;
   apiKey: string;
   signal?: AbortSignal;
   onStatus?: (msg: string) => void;
@@ -182,34 +201,7 @@ export async function generateGeminiTtsAudio(params: {
 }): Promise<{
   bytes: ArrayBuffer;
   mimeType: string;
-  cached: boolean;
 }> {
-  const cleanText = params.text.trim();
-  if (!cleanText) {
-    throw new Error('Enter narration text to generate a voice-over.');
-  }
-  const cleanModel = params.modelId.replace(/^models\//, '').trim();
-  if (!cleanModel) {
-    throw new Error('No TTS model selected.');
-  }
-
-  const cleanStyle = (params.style || '').trim();
-  const cacheKey = computeTtsCacheKey({
-    text: cleanText,
-    voiceName: params.voiceName,
-    modelId: cleanModel,
-    style: cleanStyle,
-  });
-
-  const cachedEntry = await loadTtsCacheEntry(cacheKey);
-  if (cachedEntry && cachedEntry.wavBytes && cachedEntry.wavBytes.byteLength > 44) {
-    return {
-      bytes: cachedEntry.wavBytes.slice(0),
-      mimeType: cachedEntry.mimeType || 'audio/wav',
-      cached: true,
-    };
-  }
-
   const cleanKey = params.apiKey.trim();
   if (!cleanKey) {
     throw new Error('Add your Gemini API key in Settings.');
@@ -217,9 +209,9 @@ export async function generateGeminiTtsAudio(params: {
 
   const fetchImpl = params._fetch ?? fetch;
   const sleepImpl = params._sleep ?? abortableSleep;
-  const url = `${GEMINI_API_BASE}/models/${encodeURIComponent(cleanModel)}:generateContent`;
+  const url = `${GEMINI_API_BASE}/models/${encodeURIComponent(params.cleanModel)}:generateContent`;
 
-  let useSpeechMetadata = Boolean(cleanStyle);
+  let useSpeechMetadata = Boolean(params.cleanStyle);
   const maxQuotaRetries = Math.max(0, Math.round(params.maxQuotaRetries ?? 1));
   let quotaRetriesUsed = 0;
 
@@ -229,17 +221,17 @@ export async function generateGeminiTtsAudio(params: {
     }
 
     const partText =
-      !useSpeechMetadata && cleanStyle
-        ? `[Style: ${cleanStyle}]\n${cleanText}`
-        : cleanText;
+      !useSpeechMetadata && params.cleanStyle
+        ? `[Style: ${params.cleanStyle}]\n${params.cleanText}`
+        : params.cleanText;
 
     const requestBody = {
       contents: [
         {
           role: 'user',
           parts: [
-            useSpeechMetadata && cleanStyle
-              ? { text: partText, speechMetadata: { style: cleanStyle } }
+            useSpeechMetadata && params.cleanStyle
+              ? { text: partText, speechMetadata: { style: params.cleanStyle } }
               : { text: partText },
           ],
         },
@@ -348,25 +340,154 @@ export async function generateGeminiTtsAudio(params: {
     const exactBuf = new ArrayBuffer(wavReady.bytes.byteLength);
     new Uint8Array(exactBuf).set(wavReady.bytes);
 
-    await saveTtsCacheEntry({
-      cacheKey,
-      textHash: cacheKey,
-      voiceName: params.voiceName,
-      modelId: cleanModel,
-      style: cleanStyle,
-      mimeType: wavReady.mimeType,
-      wavBytes: exactBuf.slice(0),
-      createdAt: new Date().toISOString(),
-    });
-
     return {
       bytes: exactBuf,
       mimeType: wavReady.mimeType,
-      cached: false,
     };
   }
 
   throw new TtsQuotaError(
     'AI voice quota exceeded. Wait a moment and try again, or upload your own voice.'
   );
+}
+
+export async function generateGeminiTtsAudio(params: {
+  text: string;
+  modelId: string;
+  voiceName: string;
+  style?: string;
+  apiKey: string;
+  signal?: AbortSignal;
+  onStatus?: (msg: string) => void;
+  maxQuotaRetries?: number;
+  _fetch?: typeof fetch;
+  _sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}): Promise<{
+  bytes: ArrayBuffer;
+  mimeType: string;
+  cached: boolean;
+}> {
+  const cleanText = params.text.trim();
+  if (!cleanText) {
+    throw new Error('Enter narration text to generate a voice-over.');
+  }
+  const cleanModel = params.modelId.replace(/^models\//, '').trim();
+  if (!cleanModel) {
+    throw new Error('No TTS model selected.');
+  }
+
+  const cleanStyle = (params.style || '').trim();
+  const cacheKey = computeTtsCacheKey({
+    text: cleanText,
+    voiceName: params.voiceName,
+    modelId: cleanModel,
+    style: cleanStyle,
+  });
+
+  const cachedEntry = await loadTtsCacheEntry(cacheKey);
+  if (cachedEntry && cachedEntry.wavBytes && cachedEntry.wavBytes.byteLength > 44) {
+    return {
+      bytes: cachedEntry.wavBytes.slice(0),
+      mimeType: cachedEntry.mimeType || 'audio/wav',
+      cached: true,
+    };
+  }
+
+  const synth = await requestGeminiTtsWav({
+    cleanText,
+    cleanModel,
+    voiceName: params.voiceName,
+    cleanStyle,
+    apiKey: params.apiKey,
+    signal: params.signal,
+    onStatus: params.onStatus,
+    maxQuotaRetries: params.maxQuotaRetries,
+    _fetch: params._fetch,
+    _sleep: params._sleep,
+  });
+
+  await saveTtsCacheEntry({
+    cacheKey,
+    textHash: cacheKey,
+    voiceName: params.voiceName,
+    modelId: cleanModel,
+    style: cleanStyle,
+    mimeType: synth.mimeType,
+    wavBytes: synth.bytes.slice(0),
+    createdAt: new Date().toISOString(),
+  });
+
+  return {
+    bytes: synth.bytes,
+    mimeType: synth.mimeType,
+    cached: false,
+  };
+}
+
+/**
+ * Generates or retrieves a short deterministic preview sample for a Gemini voice character.
+ * Uses a separate IndexedDB cache namespace (`voice_preview_cache`) so project narration
+ * audio and narration cache are never overwritten.
+ */
+export async function generateGeminiVoicePreviewAudio(params: {
+  voiceName: string;
+  modelId: string;
+  apiKey?: string;
+  signal?: AbortSignal;
+  _fetch?: typeof fetch;
+  _sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}): Promise<{
+  bytes: ArrayBuffer;
+  mimeType: string;
+  cached: boolean;
+  cacheKey: string;
+}> {
+  const cleanVoice = params.voiceName.trim() || 'Zephyr';
+  const cleanModel = params.modelId.replace(/^models\//, '').trim();
+  if (!cleanModel) {
+    throw new Error('No TTS model selected.');
+  }
+
+  const cacheKey = computeVoicePreviewCacheKey({
+    voiceName: cleanVoice,
+    modelId: cleanModel,
+  });
+
+  const cachedEntry = await loadVoicePreviewCacheEntry(cacheKey);
+  if (cachedEntry && cachedEntry.wavBytes && cachedEntry.wavBytes.byteLength > 44) {
+    return {
+      bytes: cachedEntry.wavBytes.slice(0),
+      mimeType: cachedEntry.mimeType || 'audio/wav',
+      cached: true,
+      cacheKey,
+    };
+  }
+
+  const synth = await requestGeminiTtsWav({
+    cleanText: getVoicePreviewPhrase(cleanVoice),
+    cleanModel,
+    voiceName: cleanVoice,
+    cleanStyle: '',
+    apiKey: params.apiKey || '',
+    signal: params.signal,
+    maxQuotaRetries: 0,
+    _fetch: params._fetch,
+    _sleep: params._sleep,
+  });
+
+  await saveVoicePreviewCacheEntry({
+    cacheKey,
+    voiceName: cleanVoice,
+    modelId: cleanModel,
+    mimeType: synth.mimeType,
+    wavBytes: synth.bytes.slice(0),
+    createdAt: new Date().toISOString(),
+  });
+
+  return {
+    bytes: synth.bytes,
+    mimeType: synth.mimeType,
+    cached: false,
+    cacheKey,
+  };
 }

@@ -29,6 +29,7 @@ import { useAppStore } from '@/store/useAppStore';
 import {
   createDefaultProjectAudioSettings,
   getAudioKeyForProject,
+  hasPlayableProjectVoice,
   loadProjectAudioSettings,
   type ProjectAudioSettings,
   subscribeProjectAudioChanges,
@@ -427,7 +428,7 @@ export function PreviewPlayer({
     async (offsetSec: number) => {
       stopPreviewAudio();
       const cfg = audioSettingsRef.current;
-      const hasVoice = Boolean(cfg.voiceBytes && cfg.voiceBytes.byteLength > 0);
+      const hasVoice = hasPlayableProjectVoice(cfg);
       const hasSfx = cfg.sfxEnabled && cfg.sfxStyle !== 'off';
       if (!hasVoice && !hasSfx) return;
 
@@ -504,7 +505,7 @@ export function PreviewPlayer({
       void loadProjectAudioSettings(audioKey).then(async (loaded) => {
         if (!active) return;
         audioSettingsRef.current = loaded;
-        const hasV = Boolean(loaded.voiceBytes && loaded.voiceBytes.byteLength > 0);
+        const hasV = hasPlayableProjectVoice(loaded);
         const hasS = loaded.sfxEnabled && loaded.sfxStyle !== 'off';
         setHasVoiceAndSfx(hasV && hasS);
 
@@ -515,7 +516,7 @@ export function PreviewPlayer({
           sfxGainNodeRef.current.gain.value = Math.max(0, Math.min(1.5, loaded.sfxGain));
         }
 
-        if (!loaded.voiceBytes || loaded.voiceBytes.byteLength === 0) {
+        if (!hasV || !loaded.voiceBytes || loaded.voiceBytes.byteLength === 0) {
           voiceBufferRef.current = null;
           decodedBytesRef.current = null;
           setAudioDurationSec(0);

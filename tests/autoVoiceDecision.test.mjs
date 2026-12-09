@@ -4,16 +4,25 @@ import assert from 'node:assert/strict';
 import {
   hasValidVoiceForSettings,
   resolveProjectNarrationText,
+  runAutoVoiceForProject,
   selectPreferredTtsModel,
   shouldAutoGenerateVoice,
 } from '../lib/audio/autoVoice.ts';
 import {
   createDefaultProjectAudioSettings,
+  hasPlayableProjectVoice,
+  resolveAiVoiceEnabled,
 } from '../lib/audio/audioStore.ts';
 import {
+  computeTtsCacheKey,
+  computeVoicePreviewCacheKey,
   generateGeminiTtsAudio,
+  generateGeminiVoicePreviewAudio,
+  getVoicePreviewPhrase,
+  PREBUILT_GEMINI_VOICES,
   TtsQuotaError,
 } from '../lib/audio/tts.ts';
+import { hasRiffWaveHeader } from '../lib/audio/wav.ts';
 import {
   DEFAULT_APP_SETTINGS,
   migrateParsedSettings,
@@ -306,3 +315,155 @@ test('defaults enable autoVoiceOnCreate and subtle SFX out of the box', () => {
   const migratedOff = migrateParsedSettings({ autoVoiceOnCreate: false });
   assert.equal(migratedOff.settings.autoVoiceOnCreate, false);
 });
+
+test('resolveAiVoiceEnabled preserves legacy AI voice data while allowing per-project ON/OFF overrides', () => {
+  const blankDraft = createDefaultProjectAudioSettings('draft_new');
+  assert.equal(resolveAiVoiceEnabled(blankDraft, true), true);
+  assert.equal(resolveAiVoiceEnabled(blankDraft, false), false);
+
+  const legacyAiRow = {
+    ...blankDraft,
+    aiVoiceEnabled: undefined,
+    voiceSource: 'ai',
+    voiceBytes: new ArrayBuffer(64),
+  };
+  assert.equal(resolveAiVoiceEnabled(legacyAiRow, false), true);
+
+  const projectTurnedOff = {
+    ...legacyAiRow,
+    aiVoiceEnabled: false,
+  };
+  assert.equal(resolveAiVoiceEnabled(projectTurnedOff, true), false);
+
+  const projectTurnedOn = {
+    ...blankDraft,
+    aiVoiceEnabled: true,
+  };
+  assert.equal(resolveAiVoiceEnabled(projectTurnedOn, false), true);
+});
+
+test('hasPlayableProjectVoice gates AI voice playback/export without deleting bytes and keeps Upload Voice independent', () => {
+  const bytes = new ArrayBuffer(128);
+
+  // AI voice ON + AI bytes -> plays
+  assert.equal(
+    hasPlayableProjectVoice({ aiVoiceEnabled: true, voiceSource: 'ai', voiceBytes: bytes }, true),
+    true
+  );
+
+  // AI voice OFF + AI bytes preserved -> muted in preview & export
+  assert.equal(
+    hasPlayableProjectVoice({ aiVoiceEnabled: false, voiceSource: 'ai', voiceBytes: bytes }, true),
+    false
+  );
+
+  // AI voice OFF + Upload Voice bytes -> Upload Voice still plays independently
+  assert.equal(
+    hasPlayableProjectVoice({ aiVoiceEnabled: false, voiceSource: 'upload', voiceBytes: bytes }, true),
+    true
+  );
+
+  // Missing bytes -> false even when AI voice is ON
+  assert.equal(
+    hasPlayableProjectVoice({ aiVoiceEnabled: true, voiceSource: 'ai', voiceBytes: undefined }, true),
+    false
+  );
+});
+
+test('voice character preview uses isolated cache key namespace, short sample phrase, and single-attempt quota handling', async () => {
+  assert.equal(PREBUILT_GEMINI_VOICES.length, 30);
+  assert.equal(new Set(PREBUILT_GEMINI_VOICES).size, 30);
+
+  const previewPhrase = getVoicePreviewPhrase('Kore');
+  assert.ok(previewPhrase.includes('Kore'));
+
+  const previewKey = computeVoicePreviewCacheKey({
+    voiceName: 'Kore',
+    modelId: 'models/gemini-2.5-flash-tts',
+  });
+  const narrationKey = computeTtsCacheKey({
+    text: previewPhrase,
+    voiceName: 'Kore',
+    modelId: 'gemini-2.5-flash-tts',
+  });
+  assert.equal(previewKey, 'preview_v1::gemini-2.5-flash-tts::Kore');
+  assert.notEqual(previewKey, narrationKey);
+
+  const capturedBodies = [];
+  const fakePcmBase64 = Buffer.from(new Uint8Array([10, 0, 20, 0])).toString('base64');
+
+  const res = await generateGeminiVoicePreviewAudio({
+    voiceName: 'Kore',
+    modelId: 'gemini-2.5-flash-tts',
+    apiKey: 'AIzaFakePreviewKey',
+    _fetch: async (_url, init) => {
+      capturedBodies.push(JSON.parse(String(init?.body || '{}')));
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/L16;rate=24000',
+                      data: fakePcmBase64,
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    },
+  });
+
+  assert.equal(capturedBodies.length, 1);
+  assert.equal(
+    capturedBodies[0]?.generationConfig?.speechConfig?.voiceConfig?.prebuiltVoiceConfig?.voiceName,
+    'Kore'
+  );
+  assert.equal(res.cacheKey, previewKey);
+  assert.equal(res.cached, false);
+  assert.equal(hasRiffWaveHeader(new Uint8Array(res.bytes)), true);
+
+  // Quota error during preview makes strictly 1 attempt (maxQuotaRetries: 0)
+  let previewQuotaCalls = 0;
+  await assert.rejects(
+    () =>
+      generateGeminiVoicePreviewAudio({
+        voiceName: 'Zephyr',
+        modelId: 'gemini-2.5-flash-tts',
+        apiKey: 'AIzaFakePreviewKey',
+        _fetch: async () => {
+          previewQuotaCalls += 1;
+          return new Response(JSON.stringify({ retryDelay: '3s' }), { status: 429 });
+        },
+      }),
+    (err) => err instanceof TtsQuotaError && err.status === 429
+  );
+  assert.equal(previewQuotaCalls, 1);
+});
+
+test('runAutoVoiceForProject skips TTS generation cleanly when AI Voice is disabled', async () => {
+  const result = await runAutoVoiceForProject({
+    projectId: 'proj_disabled_test',
+    mode: 'script',
+    scriptText: 'Some narration script',
+    availableModels: [
+      {
+        id: 'gemini-2.5-flash-tts',
+        name: 'models/gemini-2.5-flash-tts',
+        displayName: 'Gemini 2.5 Flash TTS',
+        description: '',
+        supportedGenerationMethods: ['generateContent'],
+      },
+    ],
+    autoVoiceOnCreate: false,
+  });
+  assert.deepEqual(result, { status: 'skipped_disabled' });
+});
+

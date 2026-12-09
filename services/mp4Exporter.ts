@@ -16,7 +16,10 @@ import {
   renderFrame,
 } from '@/src/lib/renderer';
 import { saveExportedVideo } from '@/lib/cryptoVault';
-import { loadProjectAudioSettings } from '@/lib/audio/audioStore';
+import {
+  hasPlayableProjectVoice,
+  loadProjectAudioSettings,
+} from '@/lib/audio/audioStore';
 import { extractSceneStartTimes } from '@/lib/audio/sfx';
 import {
   createAudioFallbackWav,
@@ -1187,7 +1190,7 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
   let audioFallbackNotice: string | undefined;
 
   const audioSettings = await loadProjectAudioSettings(projectId);
-  const hasVoice = Boolean(audioSettings.voiceBytes && audioSettings.voiceBytes.byteLength > 0);
+  const hasVoice = hasPlayableProjectVoice(audioSettings);
   const hasSfx = audioSettings.sfxEnabled && audioSettings.sfxStyle !== 'off';
 
   if (hasVoice || hasSfx) {
@@ -1203,7 +1206,9 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
           }
         }
       }
-      const voiceDurationSec = voiceBuffer?.duration ?? audioSettings.voiceDurationSec ?? 0;
+      const voiceDurationSec = hasVoice
+        ? voiceBuffer?.duration ?? audioSettings.voiceDurationSec ?? 0
+        : 0;
       totalDuration = Math.max(baseVideoDuration, voiceDurationSec);
 
       const sceneStartTimes = extractSceneStartTimes({

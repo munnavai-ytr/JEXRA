@@ -5,6 +5,7 @@ import {
   loadTtsCacheEntry,
   notifyProjectAudioChange,
   type ProjectAudioSettings,
+  resolveAiVoiceEnabled,
   saveProjectAudioSettings,
 } from './audioStore';
 import { decodeAudioBlobDuration } from './mixer';
@@ -225,8 +226,12 @@ export async function runAutoVoiceForProject(params: {
     hasCached = Boolean(entry && entry.wavBytes && entry.wavBytes.byteLength > 44);
   }
 
+  const effectiveAutoVoice = params.isManualRetry
+    ? true
+    : resolveAiVoiceEnabled(audioSettings, params.autoVoiceOnCreate);
+
   const decision = shouldAutoGenerateVoice({
-    autoVoiceOnCreate: params.isManualRetry ? true : params.autoVoiceOnCreate,
+    autoVoiceOnCreate: effectiveAutoVoice,
     voiceSource: audioSettings.voiceSource,
     hasUploadedVoiceBytes: hasUploadedBytes,
     narrationText,
@@ -297,6 +302,7 @@ export async function runAutoVoiceForProject(params: {
     await saveProjectAudioSettings({
       ...audioSettings,
       projectId: audioKey,
+      aiVoiceEnabled: true,
       voiceSource: 'ai',
       voiceText: narrationText,
       voiceModel,

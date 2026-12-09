@@ -1,9 +1,10 @@
 import type { SfxStyle } from './sfx';
 
 const AUDIO_DB_NAME = 'jexra-audio-db';
-const AUDIO_DB_VERSION = 1;
+const AUDIO_DB_VERSION = 2;
 const STORE_PROJECT_AUDIO = 'project_audio';
 const STORE_TTS_CACHE = 'tts_cache';
+const STORE_VOICE_PREVIEW_CACHE = 'voice_preview_cache';
 
 export const ACTIVE_DRAFT_AUDIO_KEY = '__active_draft__';
 
@@ -12,6 +13,7 @@ export interface ProjectAudioSettings {
   sfxEnabled: boolean;
   sfxStyle: SfxStyle;
   sfxGain: number;
+  aiVoiceEnabled?: boolean;
   voiceSource: 'ai' | 'upload' | null;
   voiceGain: number;
   voiceText?: string;
@@ -35,6 +37,52 @@ export interface TtsCacheEntry {
   wavBytes: ArrayBuffer;
   durationSec?: number;
   createdAt: string;
+}
+
+export interface VoicePreviewCacheEntry {
+  cacheKey: string;
+  voiceName: string;
+  modelId: string;
+  mimeType: string;
+  wavBytes: ArrayBuffer;
+  createdAt: string;
+}
+
+/**
+ * Resolves effective project-level AI Voice state with backward compatibility:
+ * - Uses project-level `aiVoiceEnabled` when explicitly set.
+ * - Legacy project rows that already contain AI voice bytes default to enabled (`true`).
+ * - Brand-new projects without an explicit override inherit `globalAutoVoiceOnCreate`.
+ */
+export function resolveAiVoiceEnabled(
+  settings: Pick<ProjectAudioSettings, 'aiVoiceEnabled' | 'voiceSource' | 'voiceBytes'>,
+  globalAutoVoiceOnCreate = true
+): boolean {
+  if (typeof settings.aiVoiceEnabled === 'boolean') {
+    return settings.aiVoiceEnabled;
+  }
+  if (
+    settings.voiceSource === 'ai' &&
+    Boolean(settings.voiceBytes && settings.voiceBytes.byteLength > 0)
+  ) {
+    return true;
+  }
+  return globalAutoVoiceOnCreate !== false;
+}
+
+/**
+ * Returns true if the project has a voice track that should play in Preview and MP4 Export.
+ * - Uploaded voice (`voiceSource === 'upload'`) always plays independently of AI Voice ON/OFF.
+ * - AI voice (`voiceSource === 'ai'` or legacy) plays only when AI Voice is ON.
+ */
+export function hasPlayableProjectVoice(
+  settings: Pick<ProjectAudioSettings, 'aiVoiceEnabled' | 'voiceSource' | 'voiceBytes'>,
+  globalAutoVoiceOnCreate = true
+): boolean {
+  const hasBytes = Boolean(settings.voiceBytes && settings.voiceBytes.byteLength > 0);
+  if (!hasBytes) return false;
+  if (settings.voiceSource === 'upload') return true;
+  return resolveAiVoiceEnabled(settings, globalAutoVoiceOnCreate);
 }
 
 const audioChangeListeners = new Set<(projectId: string) => void>();
@@ -94,6 +142,9 @@ function openAudioDb(): Promise<IDBDatabase | null> {
         if (!db.objectStoreNames.contains(STORE_TTS_CACHE)) {
           db.createObjectStore(STORE_TTS_CACHE, { keyPath: 'cacheKey' });
         }
+        if (!db.objectStoreNames.contains(STORE_VOICE_PREVIEW_CACHE)) {
+          db.createObjectStore(STORE_VOICE_PREVIEW_CACHE, { keyPath: 'cacheKey' });
+        }
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => resolve(null);
@@ -126,6 +177,8 @@ export async function loadProjectAudioSettings(
           ...defaults,
           ...row,
           projectId: key,
+          aiVoiceEnabled:
+            typeof row.aiVoiceEnabled === 'boolean' ? row.aiVoiceEnabled : undefined,
           sfxStyle:
             row.sfxStyle === 'off' || row.sfxStyle === 'subtle' || row.sfxStyle === 'punchy'
               ? row.sfxStyle
@@ -262,6 +315,49 @@ export async function saveTtsCacheEntry(entry: TtsCacheEntry): Promise<void> {
     try {
       const tx = db.transaction(STORE_TTS_CACHE, 'readwrite');
       tx.objectStore(STORE_TTS_CACHE).put(entry);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function loadVoicePreviewCacheEntry(
+  cacheKey: string
+): Promise<VoicePreviewCacheEntry | null> {
+  const db = await openAudioDb();
+  if (!db) return null;
+  return new Promise<VoicePreviewCacheEntry | null>((resolve) => {
+    try {
+      if (!db.objectStoreNames.contains(STORE_VOICE_PREVIEW_CACHE)) {
+        resolve(null);
+        return;
+      }
+      const tx = db.transaction(STORE_VOICE_PREVIEW_CACHE, 'readonly');
+      const req = tx.objectStore(STORE_VOICE_PREVIEW_CACHE).get(cacheKey);
+      req.onsuccess = () =>
+        resolve((req.result as VoicePreviewCacheEntry | undefined) ?? null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function saveVoicePreviewCacheEntry(
+  entry: VoicePreviewCacheEntry
+): Promise<void> {
+  const db = await openAudioDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      if (!db.objectStoreNames.contains(STORE_VOICE_PREVIEW_CACHE)) {
+        resolve();
+        return;
+      }
+      const tx = db.transaction(STORE_VOICE_PREVIEW_CACHE, 'readwrite');
+      tx.objectStore(STORE_VOICE_PREVIEW_CACHE).put(entry);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     } catch {
