@@ -121,6 +121,49 @@ export interface SceneTypographySpec {
   numberTreatment?: string;
 }
 
+export type SceneBeatType =
+  | 'hook'
+  | 'setup'
+  | 'escalation'
+  | 'pivot'
+  | 'reveal'
+  | 'twist'
+  | 'payoff'
+  | 'explain'
+  | 'example'
+  | 'proof'
+  | 'cta';
+
+export type ShotSize = 'wide' | 'medium' | 'close' | 'extreme-close' | 'insert';
+
+export type ShotMove =
+  | 'push-in'
+  | 'pull-out'
+  | 'pan-left'
+  | 'pan-right'
+  | 'tilt-up'
+  | 'tilt-down'
+  | 'whip'
+  | 'handheld'
+  | 'creep'
+  | 'none';
+
+export type SceneMood = 'day' | 'night' | 'golden' | 'danger' | 'calm' | 'neutral';
+
+export interface SceneShotSpec {
+  size: ShotSize;
+  move: ShotMove;
+}
+
+export interface CastMember {
+  name: string;
+  skin: string;
+  hair: string;
+  top: string;
+  bottom: string;
+  trait?: string;
+}
+
 export interface StoryboardSceneLike {
   id: string;
   label: string;
@@ -150,6 +193,11 @@ export interface StoryboardSceneLike {
   continuityNote?: string;
   complexity?: ComplexityLevel;
   visual?: string;
+  beat?: SceneBeatType;
+  shot?: SceneShotSpec;
+  focus?: string;
+  mood?: SceneMood;
+  cast?: string[];
 }
 
 export interface StoryboardDiversityScore {
@@ -210,6 +258,55 @@ export const ALLOWED_TRANSITIONS = [
   'flash-cut',
   'dip-to-black',
 ] as const;
+
+export const ALLOWED_BEATS: readonly SceneBeatType[] = [
+  'hook',
+  'setup',
+  'escalation',
+  'pivot',
+  'reveal',
+  'twist',
+  'payoff',
+  'explain',
+  'example',
+  'proof',
+  'cta',
+] as const;
+
+export const ALLOWED_SHOT_SIZES: readonly ShotSize[] = [
+  'wide',
+  'medium',
+  'close',
+  'extreme-close',
+  'insert',
+] as const;
+
+export const ALLOWED_SHOT_MOVES: readonly ShotMove[] = [
+  'push-in',
+  'pull-out',
+  'pan-left',
+  'pan-right',
+  'tilt-up',
+  'tilt-down',
+  'whip',
+  'handheld',
+  'creep',
+  'none',
+] as const;
+
+export const ALLOWED_MOODS: readonly SceneMood[] = [
+  'day',
+  'night',
+  'golden',
+  'danger',
+  'calm',
+  'neutral',
+] as const;
+
+const VALID_BEATS = new Set<string>(ALLOWED_BEATS);
+const VALID_SHOT_SIZES = new Set<string>(ALLOWED_SHOT_SIZES);
+const VALID_SHOT_MOVES = new Set<string>(ALLOWED_SHOT_MOVES);
+const VALID_MOODS = new Set<string>(ALLOWED_MOODS);
 
 export const PORTRAIT_LAYOUTS = [
   'centered-hero',
@@ -338,10 +435,276 @@ export function normalizeCameraMove(raw: unknown): CameraMove | undefined {
   if (typeof raw !== 'string') return undefined;
   const clean = raw.trim().toLowerCase().replace(/\s+/g, '-');
   if (VALID_CAMERAS.has(clean as CameraMove)) return clean as CameraMove;
-  if (clean === 'zoom' || clean === 'zoom-in' || clean === 'pushin') return 'push-in';
-  if (clean === 'drift' || clean === 'slide') return 'pan';
+  if (clean === 'zoom' || clean === 'zoom-in' || clean === 'pushin' || clean === 'pull-out') return 'push-in';
+  if (
+    clean === 'drift' ||
+    clean === 'slide' ||
+    clean === 'pan-left' ||
+    clean === 'pan-right' ||
+    clean === 'tilt-up' ||
+    clean === 'tilt-down' ||
+    clean === 'whip'
+  ) {
+    return 'pan';
+  }
+  if (clean === 'creep' || clean === 'handheld') return 'parallax';
   if (clean === 'static' || clean === 'hold') return 'none';
   return undefined;
+}
+
+export function normalizeBeatToken(
+  raw: unknown,
+  fallback: SceneBeatType = 'explain'
+): SceneBeatType {
+  if (typeof raw !== 'string') return fallback;
+  const clean = raw.trim().toLowerCase().replace(/[\s_]+/g, '-');
+  if (VALID_BEATS.has(clean)) return clean as SceneBeatType;
+  if (clean === 'intro' || clean === 'open' || clean === 'opening') return 'hook';
+  if (clean === 'context' || clean === 'intro-setup') return 'setup';
+  if (clean === 'rise' || clean === 'build' || clean === 'escalate') return 'escalation';
+  if (clean === 'turn' || clean === 'shift') return 'pivot';
+  if (clean === 'climax' || clean === 'ending' || clean === 'conclusion' || clean === 'resolution') {
+    return 'payoff';
+  }
+  if (clean === 'outro' || clean === 'call-to-action') return 'cta';
+  return fallback;
+}
+
+export function normalizeShotSize(
+  raw: unknown,
+  fallback: ShotSize = 'medium'
+): ShotSize {
+  if (typeof raw !== 'string') return fallback;
+  const clean = raw.trim().toLowerCase().replace(/[\s_]+/g, '-');
+  if (VALID_SHOT_SIZES.has(clean)) return clean as ShotSize;
+  if (clean === 'ecu' || clean === 'macro' || clean === 'extreme-closeup') return 'extreme-close';
+  if (clean === 'cu' || clean === 'closeup' || clean === 'close-up') return 'close';
+  if (clean === 'med' || clean === 'mid' || clean === 'medium-shot') return 'medium';
+  if (clean === 'long' || clean === 'establishing' || clean === 'full' || clean === 'wide-shot') {
+    return 'wide';
+  }
+  if (clean === 'detail' || clean === 'cutaway') return 'insert';
+  return fallback;
+}
+
+export function mapCameraMoveToShotMove(camera?: CameraMove): ShotMove {
+  switch (camera) {
+    case 'push-in':
+      return 'push-in';
+    case 'pan':
+      return 'pan-right';
+    case 'parallax':
+      return 'creep';
+    case 'none':
+      return 'none';
+    default:
+      return 'creep';
+  }
+}
+
+export function mapShotMoveToCameraMove(move?: ShotMove): CameraMove {
+  switch (move) {
+    case 'push-in':
+    case 'pull-out':
+      return 'push-in';
+    case 'pan-left':
+    case 'pan-right':
+    case 'tilt-up':
+    case 'tilt-down':
+    case 'whip':
+      return 'pan';
+    case 'creep':
+    case 'handheld':
+      return 'parallax';
+    case 'none':
+      return 'none';
+    default:
+      return 'push-in';
+  }
+}
+
+export function normalizeShotMove(
+  raw: unknown,
+  fallback: ShotMove = 'creep'
+): ShotMove {
+  if (typeof raw !== 'string') return fallback;
+  const clean = raw.trim().toLowerCase().replace(/[\s_]+/g, '-');
+  if (VALID_SHOT_MOVES.has(clean)) return clean as ShotMove;
+  if (clean === 'pan') return 'pan-right';
+  if (clean === 'parallax' || clean === 'drift') return 'creep';
+  if (clean === 'zoom' || clean === 'zoom-in' || clean === 'pushin') return 'push-in';
+  if (clean === 'zoom-out' || clean === 'pullout') return 'pull-out';
+  if (clean === 'static' || clean === 'hold') return 'none';
+  if (clean === 'shake') return 'handheld';
+  return fallback;
+}
+
+const DEFAULT_SHOT_SIZE_CYCLE: readonly ShotSize[] = [
+  'wide',
+  'medium',
+  'close',
+  'medium',
+  'insert',
+];
+
+export function normalizeSceneShot(
+  rawShot: unknown,
+  rawCamera?: unknown,
+  index = 0
+): SceneShotSpec {
+  const defaultSize = DEFAULT_SHOT_SIZE_CYCLE[index % DEFAULT_SHOT_SIZE_CYCLE.length];
+  const camNorm = normalizeCameraMove(rawCamera);
+  const fallbackMove: ShotMove = camNorm ? mapCameraMoveToShotMove(camNorm) : 'creep';
+
+  if (!rawShot || typeof rawShot !== 'object' || Array.isArray(rawShot)) {
+    return {
+      size: defaultSize,
+      move: fallbackMove,
+    };
+  }
+  const obj = rawShot as Record<string, unknown>;
+  return {
+    size: normalizeShotSize(obj.size, defaultSize),
+    move: normalizeShotMove(obj.move, fallbackMove),
+  };
+}
+
+export function normalizeMood(
+  raw: unknown,
+  fallback: SceneMood = 'neutral'
+): SceneMood {
+  if (typeof raw !== 'string') return fallback;
+  const clean = raw.trim().toLowerCase().replace(/[\s_]+/g, '-');
+  if (VALID_MOODS.has(clean)) return clean as SceneMood;
+  if (clean === 'dark' || clean === 'midnight' || clean === 'moody') return 'night';
+  if (clean === 'warm' || clean === 'sunset' || clean === 'amber') return 'golden';
+  if (clean === 'alert' || clean === 'tense' || clean === 'red' || clean === 'warning') return 'danger';
+  if (clean === 'soft' || clean === 'peaceful' || clean === 'serene') return 'calm';
+  if (clean === 'bright' || clean === 'sunlight' || clean === 'morning') return 'day';
+  return fallback;
+}
+
+export function normalizeSceneFocus(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const words = raw.trim().split(/\s+/).filter(Boolean).slice(0, 8);
+  return words.length > 0 ? words.join(' ').slice(0, 90) : undefined;
+}
+
+export function normalizeSceneCast(
+  raw: unknown,
+  allowedNames?: string[]
+): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const canonMap = new Map<string, string>();
+  if (allowedNames) {
+    for (const n of allowedNames) {
+      const clean = n.trim();
+      if (clean) canonMap.set(clean.toLowerCase(), clean);
+    }
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().slice(0, 32);
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    const resolved = canonMap.size > 0 ? canonMap.get(lower) : clean;
+    if (!resolved) continue;
+    const key = resolved.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(resolved);
+    if (out.length >= 3) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+const DEFAULT_CAST_PALETTES: ReadonlyArray<{
+  skin: string;
+  hair: string;
+  top: string;
+  bottom: string;
+}> = [
+  { skin: '#E0AC69', hair: '#2D241E', top: '#3B82F6', bottom: '#1E293B' },
+  { skin: '#C68642', hair: '#18181B', top: '#EF4444', bottom: '#334155' },
+  { skin: '#F1C27D', hair: '#713F12', top: '#10B981', bottom: '#0F172A' },
+];
+
+function capWords(text: string, maxWords: number): string {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (words.length <= maxWords) return words.join(' ');
+  return words.slice(0, maxWords).join(' ');
+}
+
+function countWords(text: string): number {
+  const trimmed = text.trim();
+  return trimmed ? trimmed.split(/\s+/).filter(Boolean).length : 0;
+}
+
+export function normalizeConceptAndCast(
+  rawConcept: unknown,
+  rawCast: unknown
+): { concept?: string; cast?: CastMember[] } {
+  const rawConceptStr =
+    typeof rawConcept === 'string' && rawConcept.trim()
+      ? capWords(rawConcept.trim().replace(/\s+/g, ' '), 32).slice(0, 220)
+      : undefined;
+
+  const normalizedCast: CastMember[] = [];
+  if (Array.isArray(rawCast)) {
+    const seenNames = new Set<string>();
+    for (let i = 0; i < rawCast.length && normalizedCast.length < 3; i++) {
+      const entry = rawCast[i];
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const obj = entry as Record<string, unknown>;
+      const rawName = typeof obj.name === 'string' ? capWords(obj.name, 3).slice(0, 32) : '';
+      if (!rawName) continue;
+      const key = rawName.toLowerCase();
+      if (seenNames.has(key)) continue;
+      seenNames.add(key);
+      const defaults = DEFAULT_CAST_PALETTES[normalizedCast.length % DEFAULT_CAST_PALETTES.length];
+      const traitRaw =
+        typeof obj.trait === 'string' && obj.trait.trim()
+          ? capWords(obj.trait.trim(), 6).slice(0, 64)
+          : undefined;
+      normalizedCast.push({
+        name: rawName,
+        skin: isHexColor(obj.skin) ? obj.skin.trim() : defaults.skin,
+        hair: isHexColor(obj.hair) ? obj.hair.trim() : defaults.hair,
+        top: isHexColor(obj.top) ? obj.top.trim() : defaults.top,
+        bottom: isHexColor(obj.bottom) ? obj.bottom.trim() : defaults.bottom,
+        ...(traitRaw ? { trait: traitRaw } : {}),
+      });
+    }
+  }
+
+  // Enforce combined <= 60 words budget across concept + cast
+  let concept = rawConceptStr;
+  let castWords = normalizedCast.reduce(
+    (sum, c) => sum + countWords(c.name) + countWords(c.trait || ''),
+    0
+  );
+  if (castWords > 30) {
+    for (const c of normalizedCast) {
+      if (c.trait) {
+        c.trait = capWords(c.trait, 3);
+      }
+    }
+    castWords = normalizedCast.reduce(
+      (sum, c) => sum + countWords(c.name) + countWords(c.trait || ''),
+      0
+    );
+  }
+  if (concept) {
+    const maxConceptWords = Math.max(8, 60 - castWords);
+    concept = capWords(concept, maxConceptWords);
+  }
+
+  return {
+    ...(concept ? { concept } : {}),
+    ...(normalizedCast.length > 0 ? { cast: normalizedCast } : {}),
+  };
 }
 
 export function normalizeComplexity(raw: unknown): ComplexityLevel | undefined {
@@ -1467,5 +1830,327 @@ export function validateAndFixStoryboard<T extends StoryboardSceneLike>(params: 
     seriousRemainingIssues,
     diversityBefore,
     diversityAfter,
+  };
+}
+
+export interface DirectorGuardResult<T extends StoryboardSceneLike = StoryboardSceneLike> {
+  scenes: T[];
+  changes: string[];
+}
+
+const GUARD_SIZE_CYCLE: readonly ShotSize[] = [
+  'wide',
+  'medium',
+  'close',
+  'medium',
+  'insert',
+];
+
+const GUARD_MOVE_CYCLE: readonly ShotMove[] = [
+  'push-in',
+  'pan-right',
+  'creep',
+  'pull-out',
+  'pan-left',
+];
+
+const GUARD_BEAT_CYCLE: readonly SceneBeatType[] = [
+  'setup',
+  'escalation',
+  'explain',
+  'example',
+  'reveal',
+  'pivot',
+];
+
+function pickDifferentShot(
+  prevShot: SceneShotSpec | undefined,
+  nextShot: SceneShotSpec | undefined,
+  startIdx: number,
+  forcedSize?: ShotSize
+): SceneShotSpec {
+  const targetSize =
+    forcedSize ??
+    GUARD_SIZE_CYCLE.find(
+      (sz) =>
+        !(prevShot && prevShot.size === sz && prevShot.move === GUARD_MOVE_CYCLE[startIdx % GUARD_MOVE_CYCLE.length])
+    ) ??
+    'medium';
+
+  for (let sOff = 0; sOff < GUARD_SIZE_CYCLE.length; sOff++) {
+    const size = forcedSize ?? GUARD_SIZE_CYCLE[(startIdx + sOff) % GUARD_SIZE_CYCLE.length];
+    for (let mOff = 0; mOff < GUARD_MOVE_CYCLE.length; mOff++) {
+      const move = GUARD_MOVE_CYCLE[(startIdx + mOff) % GUARD_MOVE_CYCLE.length];
+      const samePrev = Boolean(prevShot && prevShot.size === size && prevShot.move === move);
+      const sameNext = Boolean(nextShot && nextShot.size === size && nextShot.move === move);
+      if (!samePrev && !sameNext) {
+        return { size, move };
+      }
+    }
+    if (forcedSize) break;
+  }
+
+  const fallbackMove =
+    GUARD_MOVE_CYCLE.find((m) => !prevShot || prevShot.move !== m || prevShot.size !== targetSize) ??
+    'creep';
+  return { size: targetSize, move: fallbackMove };
+}
+
+function clampAndRedistributeDurations(
+  durations: number[],
+  totalDuration: number,
+  minDur = 2.0,
+  maxDur = 8.0
+): { durations: number[]; changed: boolean } {
+  const n = durations.length;
+  if (n === 0) return { durations: [], changed: false };
+
+  const target = Number(totalDuration.toFixed(2));
+  if (n * minDur > target + 0.001 || n * maxDur < target - 0.001) {
+    // Mathematically impossible to satisfy both sum === target and every scene in [2.0, 8.0]
+    return { durations: [...durations], changed: false };
+  }
+
+  const hadOutlier = durations.some((d) => d < minDur - 0.001 || d > maxDur + 0.001);
+  if (!hadOutlier && Math.abs(durations.reduce((a, b) => a + b, 0) - target) <= 0.02) {
+    return { durations: [...durations], changed: false };
+  }
+
+  const cur = durations.map((d) => clamp(Number.isFinite(d) ? d : target / n, minDur, maxDur));
+
+  for (let iter = 0; iter < 16; iter++) {
+    const sum = cur.reduce((a, b) => a + b, 0);
+    const diff = target - sum;
+    if (Math.abs(diff) <= 0.0005) break;
+
+    if (diff > 0) {
+      const room = cur.map((d) => Math.max(0, maxDur - d));
+      const totalRoom = room.reduce((a, b) => a + b, 0);
+      if (totalRoom <= 0.0001) break;
+      for (let i = 0; i < n; i++) {
+        if (room[i] > 0) {
+          cur[i] = Math.min(maxDur, cur[i] + (diff * room[i]) / totalRoom);
+        }
+      }
+    } else {
+      const excess = cur.map((d) => Math.max(0, d - minDur));
+      const totalExcess = excess.reduce((a, b) => a + b, 0);
+      if (totalExcess <= 0.0001) break;
+      for (let i = 0; i < n; i++) {
+        if (excess[i] > 0) {
+          cur[i] = Math.max(minDur, cur[i] + (diff * excess[i]) / totalExcess);
+        }
+      }
+    }
+  }
+
+  // Round to 2 decimal places in cents so exact integer-cent sum matches target
+  const targetCents = Math.round(target * 100);
+  const minCents = Math.round(minDur * 100);
+  const maxCents = Math.round(maxDur * 100);
+  const cents = cur.map((d) => Math.max(minCents, Math.min(maxCents, Math.round(d * 100))));
+  let centDiff = targetCents - cents.reduce((a, b) => a + b, 0);
+
+  let guard = 0;
+  while (centDiff !== 0 && guard < 1000) {
+    guard += 1;
+    let progressed = false;
+    for (let i = 0; i < n && centDiff !== 0; i++) {
+      if (centDiff > 0 && cents[i] < maxCents) {
+        cents[i] += 1;
+        centDiff -= 1;
+        progressed = true;
+      } else if (centDiff < 0 && cents[i] > minCents) {
+        cents[i] -= 1;
+        centDiff += 1;
+        progressed = true;
+      }
+    }
+    if (!progressed) break;
+  }
+
+  return {
+    durations: cents.map((c) => Number((c / 100).toFixed(2))),
+    changed: true,
+  };
+}
+
+/**
+ * Deterministic 0-token Director Guard applied after plan parsing:
+ * 1) Fills missing shot, mood, and beat with safe defaults (preserving existing camera mapping).
+ * 2) Sets first scene beat to "hook" when unset.
+ * 3) Prevents consecutive identical (shot.size + shot.move) pairs.
+ * 4) Ensures >=1 "wide" and >=1 "close"/"extreme-close" shot when 6+ scenes exist.
+ * 5) Clamps short-form scene durations to [2.0, 8.0]s while preserving totalDuration.
+ * 6) Returns a concise deterministic list of changes for the Generation Inspector.
+ */
+export function applyDirectorGuard<T extends StoryboardSceneLike>(params: {
+  scenes: T[];
+  totalDuration?: number;
+  shortForm?: boolean;
+  preserveSceneTiming?: boolean;
+  fallbackMood?: SceneMood;
+}): DirectorGuardResult<T> {
+  const changes: string[] = [];
+  if (!Array.isArray(params.scenes) || params.scenes.length === 0) {
+    return { scenes: [], changes };
+  }
+
+  const working: T[] = params.scenes.map((sc) => ({
+    ...sc,
+    ...(sc.shot ? { shot: { ...sc.shot } } : {}),
+    ...(sc.cast ? { cast: [...sc.cast] } : {}),
+    ...(sc.composition ? { composition: { ...sc.composition } } : {}),
+    ...(sc.motion ? { motion: { ...sc.motion } } : {}),
+    ...(sc.typography ? { typography: { ...sc.typography } } : {}),
+  }));
+
+  // Infer a single cohesive default mood from any scene that already specified one
+  const existingMood = working.find((s) => s.mood && VALID_MOODS.has(s.mood))?.mood;
+  const defaultMood: SceneMood =
+    existingMood ?? params.fallbackMood ?? 'neutral';
+
+  let filledShotCount = 0;
+  let filledMoodCount = 0;
+  let filledBeatCount = 0;
+
+  // 1 & 4. Fill missing beat (first scene -> 'hook' if none is set), shot, and mood
+  for (let i = 0; i < working.length; i++) {
+    const sc = working[i];
+    if (!sc.beat || !VALID_BEATS.has(sc.beat)) {
+      const assignedBeat: SceneBeatType =
+        i === 0
+          ? 'hook'
+          : i === working.length - 1 && working.length >= 2
+            ? 'payoff'
+            : GUARD_BEAT_CYCLE[(i - 1) % GUARD_BEAT_CYCLE.length];
+      sc.beat = assignedBeat;
+      if (i === 0) {
+        changes.push(`Set first scene (${sc.id}) beat to "hook"`);
+      } else {
+        filledBeatCount += 1;
+      }
+    } else {
+      sc.beat = normalizeBeatToken(sc.beat);
+    }
+
+    if (!sc.shot || typeof sc.shot !== 'object') {
+      sc.shot = normalizeSceneShot(undefined, sc.camera, i);
+      filledShotCount += 1;
+    } else {
+      const normShot = normalizeSceneShot(sc.shot, sc.camera, i);
+      if (normShot.size !== sc.shot.size || normShot.move !== sc.shot.move) {
+        changes.push(
+          `Clamped invalid shot on ${sc.id} to ${normShot.size}/${normShot.move}`
+        );
+      }
+      sc.shot = normShot;
+    }
+    if (!sc.camera) {
+      sc.camera = mapShotMoveToCameraMove(sc.shot.move);
+    }
+
+    if (!sc.mood || !VALID_MOODS.has(sc.mood)) {
+      sc.mood = defaultMood;
+      filledMoodCount += 1;
+    } else {
+      sc.mood = normalizeMood(sc.mood, defaultMood);
+    }
+  }
+
+  if (filledShotCount > 0) {
+    changes.push(`Filled default shot framing on ${filledShotCount} scene(s)`);
+  }
+  if (filledMoodCount > 0) {
+    changes.push(`Filled cohesive mood "${defaultMood}" on ${filledMoodCount} scene(s)`);
+  }
+  if (filledBeatCount > 0) {
+    changes.push(`Assigned default story beat roles to ${filledBeatCount} scene(s)`);
+  }
+
+  // 3. When 6+ scenes exist, ensure at least one 'wide' and one 'close' or 'extreme-close'
+  if (working.length >= 6) {
+    const hasWide = working.some((s) => s.shot?.size === 'wide');
+    const hasClose = working.some(
+      (s) => s.shot?.size === 'close' || s.shot?.size === 'extreme-close'
+    );
+    let wideIdx = -1;
+    if (!hasWide) {
+      wideIdx = 0;
+      const oldShot = working[wideIdx].shot!;
+      const nextShot = pickDifferentShot(undefined, working[wideIdx + 1]?.shot, 0, 'wide');
+      working[wideIdx].shot = { size: 'wide', move: nextShot.move };
+      changes.push(
+        `Converted ${working[wideIdx].id} shot.size from "${oldShot.size}" to "wide" (6+ scene variety)`
+      );
+    }
+    if (!hasClose) {
+      let closeIdx = Math.min(working.length - 1, Math.max(1, Math.floor(working.length * 0.6)));
+      if (closeIdx === wideIdx) {
+        closeIdx = Math.min(working.length - 1, wideIdx + 1);
+      }
+      const oldShot = working[closeIdx].shot!;
+      const nextShot = pickDifferentShot(
+        working[closeIdx - 1]?.shot,
+        working[closeIdx + 1]?.shot,
+        closeIdx,
+        'close'
+      );
+      working[closeIdx].shot = { size: 'close', move: nextShot.move };
+      changes.push(
+        `Converted ${working[closeIdx].id} shot.size from "${oldShot.size}" to "close" (6+ scene variety)`
+      );
+    }
+  }
+
+  // 2. Deduplicate any consecutive scenes sharing BOTH shot.size AND shot.move
+  for (let i = 1; i < working.length; i++) {
+    const prev = working[i - 1].shot!;
+    const cur = working[i].shot!;
+    if (prev.size === cur.size && prev.move === cur.move) {
+      const replacement = pickDifferentShot(prev, working[i + 1]?.shot, i);
+      working[i].shot = replacement;
+      working[i].camera = mapShotMoveToCameraMove(replacement.move);
+      changes.push(
+        `Changed ${working[i].id} shot from ${cur.size}/${cur.move} to ${replacement.size}/${replacement.move} to prevent consecutive repeat`
+      );
+    }
+  }
+
+  // 5. Clamp scene durations to 2.0..8.0s for short-form unless marked otherwise, keeping totalDuration intact
+  const lastEnd = working[working.length - 1].end;
+  const totalDur = Number(
+    (typeof params.totalDuration === 'number' && Number.isFinite(params.totalDuration) && params.totalDuration > 0
+      ? params.totalDuration
+      : lastEnd
+    ).toFixed(2)
+  );
+  const isShortForm =
+    params.shortForm !== undefined ? params.shortForm : totalDur <= 90;
+
+  if (isShortForm && !params.preserveSceneTiming && working.length >= 1) {
+    const rawDurs = working.map((s) => Math.max(0.1, Number((s.end - s.start).toFixed(2))));
+    const clamped = clampAndRedistributeDurations(rawDurs, totalDur, 2.0, 8.0);
+    if (clamped.changed) {
+      let cursor = 0;
+      for (let i = 0; i < working.length; i++) {
+        const isLast = i === working.length - 1;
+        const start = Number(cursor.toFixed(2));
+        const end = isLast
+          ? Number(totalDur.toFixed(2))
+          : Number((cursor + clamped.durations[i]).toFixed(2));
+        working[i].start = start;
+        working[i].end = end;
+        cursor = end;
+      }
+      changes.push(
+        `Clamped scene durations to [2.0s, 8.0s] while preserving ${totalDur.toFixed(2)}s total`
+      );
+    }
+  }
+
+  return {
+    scenes: working,
+    changes,
   };
 }

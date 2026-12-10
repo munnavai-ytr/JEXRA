@@ -146,16 +146,18 @@ test('1. Planner and code-writer prompts contain NO catalog IDs, NO api.art, and
   assert.ok(writerText.includes(parsedPlan.scenes[0].visual), 'Writer prompt JSON must forward scene visual description');
 });
 
-test('2. Plan token budget stays strictly within prior limits after replacing art entries with optional visual', () => {
+test('2. Plan token budget stays compact while accommodating directed shot-list fields (+40 tokens/scene)', () => {
   const compactDesc = measurePlanOutputTokens({ compact: true, isScriptMode: false });
   const fullDesc = measurePlanOutputTokens({ compact: false, isScriptMode: false });
   const compactScript = measurePlanOutputTokens({ compact: true, isScriptMode: true });
   const fullScript = measurePlanOutputTokens({ compact: false, isScriptMode: true });
 
-  assert.ok(compactDesc.tokensPerScene <= 169, `compactDesc tokensPerScene=${compactDesc.tokensPerScene}`);
-  assert.ok(fullDesc.tokensPerScene <= 198, `fullDesc tokensPerScene=${fullDesc.tokensPerScene}`);
-  assert.ok(compactScript.tokensPerScene <= 155, `compactScript tokensPerScene=${compactScript.tokensPerScene}`);
-  assert.ok(fullScript.tokensPerScene <= 184, `fullScript tokensPerScene=${fullScript.tokensPerScene}`);
+  assert.ok(compactDesc.tokensPerScene <= 185, `compactDesc tokensPerScene=${compactDesc.tokensPerScene}`);
+  assert.ok(fullDesc.tokensPerScene <= 230, `fullDesc tokensPerScene=${fullDesc.tokensPerScene}`);
+  assert.ok(compactScript.tokensPerScene <= 172, `compactScript tokensPerScene=${compactScript.tokensPerScene}`);
+  assert.ok(fullScript.tokensPerScene <= 218, `fullScript tokensPerScene=${fullScript.tokensPerScene}`);
+  assert.ok(compactDesc.tokensPerScene < fullDesc.tokensPerScene);
+  assert.ok(compactScript.tokensPerScene < fullScript.tokensPerScene);
 });
 
 test('3. Sandbox HTML & runtime API contain no api.art, while SandboxVideoHost wiring stays intact', () => {

@@ -199,6 +199,7 @@ export class ReportAccumulator {
   };
   validatorFindings?: string[];
   localFixesApplied?: string[];
+  directorGuardChanges?: string[];
   targetedCorrectionUsed?: boolean;
   planPromptTokens = 0;
   planOutputTokens = 0;
@@ -645,6 +646,9 @@ export class ReportAccumulator {
         : {}),
       ...(this.localFixesApplied && this.localFixesApplied.length > 0
         ? { localFixesApplied: [...this.localFixesApplied] }
+        : {}),
+      ...(this.directorGuardChanges && this.directorGuardChanges.length > 0
+        ? { directorGuardChanges: [...this.directorGuardChanges] }
         : {}),
       ...(this.targetedCorrectionUsed !== undefined
         ? { targetedCorrectionUsed: this.targetedCorrectionUsed }

@@ -16,10 +16,14 @@ import {
 } from '@/lib/engine/analysis';
 import type {
   CameraMove,
+  CastMember,
   ComplexityLevel,
   CreativeDirection,
+  SceneBeatType,
   SceneComposition,
+  SceneMood,
   SceneMotionSpec,
+  SceneShotSpec,
   SceneTypographySpec,
   VisualMedium,
 } from '@/lib/engine/creativeDirection';
@@ -29,7 +33,7 @@ import { validateGeneratedVideoCode } from './codeValidator';
 import { GeneratedVideoCode, GeneratedVideoCodeSchema } from './types';
 
 export const CHECKPOINT_VERSION = 1 as const;
-export const CHECKPOINT_FINGERPRINT_VERSION = 3 as const;
+export const CHECKPOINT_FINGERPRINT_VERSION = 4 as const;
 export const ACTIVE_CHECKPOINT_REF_STORAGE_KEY = 'jexra_active_generation_checkpoint_v1';
 
 export const PIPELINE_STAGE_ORDER = [
@@ -95,6 +99,11 @@ export interface CheckpointPlannedScene {
   continuityNote?: string;
   complexity?: ComplexityLevel;
   visual?: string;
+  beat?: SceneBeatType;
+  shot?: SceneShotSpec;
+  focus?: string;
+  mood?: SceneMood;
+  cast?: string[];
 }
 
 export interface CheckpointCreativePlan {
@@ -104,6 +113,8 @@ export interface CheckpointCreativePlan {
   palette: string[];
   fontFamily: string;
   visualStyle: string;
+  concept?: string;
+  cast?: CastMember[];
   creativeDirection?: CreativeDirection;
   scenes: CheckpointPlannedScene[];
   continuityNotes?: ContinuityNotes;
@@ -286,6 +297,20 @@ const UnderstandOutputSchema = z.object({
   }),
 });
 
+const CastMemberSchema = z.object({
+  name: z.string().min(1),
+  skin: z.string().min(1),
+  hair: z.string().min(1),
+  top: z.string().min(1),
+  bottom: z.string().min(1),
+  trait: z.string().optional(),
+});
+
+const SceneShotSchema = z.object({
+  size: z.string().min(1),
+  move: z.string().min(1),
+});
+
 const PlanOutputSchema = z.object({
   creativePlan: z.object({
     title: z.string().min(1),
@@ -294,6 +319,8 @@ const PlanOutputSchema = z.object({
     palette: z.array(z.string()).min(1),
     fontFamily: z.string().min(1),
     visualStyle: z.string(),
+    concept: z.string().optional(),
+    cast: z.array(CastMemberSchema).optional(),
     continuityNotes: z.unknown().optional(),
     scriptMap: z.unknown().optional(),
     creativeDirection: z.unknown().optional(),
@@ -325,6 +352,11 @@ const PlanOutputSchema = z.object({
           continuityNote: z.string().optional(),
           complexity: z.string().optional(),
           visual: z.string().optional(),
+          beat: z.string().optional(),
+          shot: SceneShotSchema.optional(),
+          focus: z.string().optional(),
+          mood: z.string().optional(),
+          cast: z.array(z.string()).optional(),
         })
       )
       .min(1),

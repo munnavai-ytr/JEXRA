@@ -88,6 +88,7 @@ export interface StoredGenerationRecord {
   layoutMaxRepeatStreak?: number;
   opacityOnlyScenesCount?: number;
   apiHelpersCalled?: string[];
+  directorGuardChanges?: string[];
   sceneTelemetry?: SceneTelemetryEntry[];
   callTimeline: SanitizedCallTimelineItem[];
 }
@@ -476,6 +477,13 @@ export function sanitizeGenerationReportForStorage(
       ? { opacityOnlyScenesCount: report.opacityOnlyScenesCount }
       : {}),
     ...(report.apiHelpersCalled ? { apiHelpersCalled: [...report.apiHelpersCalled] } : {}),
+    ...(report.directorGuardChanges && report.directorGuardChanges.length > 0
+      ? {
+          directorGuardChanges: report.directorGuardChanges
+            .map((s) => redactSensitiveText(String(s), opts).slice(0, 140))
+            .slice(0, 20),
+        }
+      : {}),
     ...(report.sceneTelemetry && report.sceneTelemetry.length > 0
       ? {
           sceneTelemetry: report.sceneTelemetry.map((s) => ({
@@ -579,6 +587,11 @@ export function formatGenerationRecordReport(record: StoredGenerationRecord): st
         `  - ${sc.sceneId}: layout=${sc.layout} | cam=${sc.camera} | in=${sc.transitionIn} | out=${sc.transitionOut} | motion=${sc.motion}`
       );
     }
+  }
+  if (record.directorGuardChanges && record.directorGuardChanges.length > 0) {
+    lines.push(
+      `Director Guard changes (${record.directorGuardChanges.length}): ${record.directorGuardChanges.join('; ')}`
+    );
   }
   if (record.callTimeline.length > 0) {
     lines.push('', `Call Timeline (${record.callTimeline.length}):`);

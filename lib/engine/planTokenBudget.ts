@@ -157,6 +157,33 @@ function sampleLocalizedPhrase(lang: DetectedLanguage, index: number, kind: 'tit
   return `Hero visual ${index + 1} with live metric badge`;
 }
 
+const SAMPLE_BEATS = [
+  'hook',
+  'setup',
+  'escalation',
+  'pivot',
+  'reveal',
+  'payoff',
+] as const;
+
+const SAMPLE_SHOT_SIZES = [
+  'wide',
+  'medium',
+  'close',
+  'insert',
+  'extreme-close',
+] as const;
+
+const SAMPLE_SHOT_MOVES = [
+  'push-in',
+  'pan-right',
+  'creep',
+  'pull-out',
+  'pan-left',
+] as const;
+
+const SAMPLE_MOODS = ['night', 'day', 'golden', 'calm'] as const;
+
 /**
  * Generates a realistic CreativeCodePlan JSON payload matching `buildDirectorPlanPrompts`
  * so we can measure token requirements accurately before calling Gemini.
@@ -184,6 +211,12 @@ export function generateRealisticSamplePlanJson(opts: {
     const camera = SAMPLE_CAMERAS[i % SAMPLE_CAMERAS.length];
     const motion = SAMPLE_MOTIONS[i % SAMPLE_MOTIONS.length];
     const visual = `Animated ${subject} with glow`;
+    const beat = i === 0 ? 'hook' : i === sceneCount - 1 ? 'payoff' : SAMPLE_BEATS[i % SAMPLE_BEATS.length];
+    const shot = {
+      size: SAMPLE_SHOT_SIZES[i % SAMPLE_SHOT_SIZES.length],
+      move: SAMPLE_SHOT_MOVES[i % SAMPLE_SHOT_MOVES.length],
+    };
+    const mood = SAMPLE_MOODS[0];
 
     if (compact) {
       return {
@@ -194,6 +227,9 @@ export function generateRealisticSamplePlanJson(opts: {
         ...(opts.isScriptMode
           ? { beatIds: [`b${i + 1}`] }
           : { narration: sampleLocalizedPhrase(lang, i, 'secondary') }),
+        beat,
+        shot,
+        mood,
         visualConcept: sampleLocalizedPhrase(lang, i, 'concept'),
         primaryText: sampleLocalizedPhrase(lang, i, 'title'),
         secondaryText: sampleLocalizedPhrase(lang, i, 'secondary'),
@@ -218,6 +254,11 @@ export function generateRealisticSamplePlanJson(opts: {
       ...(opts.isScriptMode
         ? { beatIds: [`b${i + 1}`] }
         : { narration: sampleLocalizedPhrase(lang, i, 'secondary') }),
+      beat,
+      shot,
+      focus: `Bright glowing ${subject} center frame action`,
+      mood,
+      cast: ['Maya', 'Kai'],
       visualConcept: sampleLocalizedPhrase(lang, i, 'concept'),
       primaryText: sampleLocalizedPhrase(lang, i, 'title'),
       secondaryText: sampleLocalizedPhrase(lang, i, 'secondary'),
@@ -251,6 +292,38 @@ export function generateRealisticSamplePlanJson(opts: {
             ? 'Noto Naskh Arabic'
             : 'Inter',
     visualStyle: 'Editorial dark vector motion graphics',
+    ...(compact
+      ? {}
+      : {
+          concept:
+            'High-contrast dark studio workshop where calibrated energy gauges trace steady progress.',
+          cast: [
+            {
+              name: 'Maya',
+              skin: '#E0AC69',
+              hair: '#2D241E',
+              top: '#38BDF8',
+              bottom: '#1E293B',
+              trait: 'curious engineer in blue jacket',
+            },
+            {
+              name: 'Kai',
+              skin: '#C68642',
+              hair: '#18181B',
+              top: '#F59E0B',
+              bottom: '#0F172A',
+              trait: 'focused analyst holding tablet',
+            },
+            {
+              name: 'Nadia',
+              skin: '#F1C27D',
+              hair: '#451A03',
+              top: '#10B981',
+              bottom: '#334155',
+              trait: 'calm lead monitoring grid status',
+            },
+          ],
+        }),
     ...(opts.hasSharedDirection
       ? {}
       : {

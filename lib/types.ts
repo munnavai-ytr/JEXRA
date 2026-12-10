@@ -261,6 +261,7 @@ export interface EngineGenerationReport {
   };
   validatorFindings?: string[];
   localFixesApplied?: string[];
+  directorGuardChanges?: string[];
   targetedCorrectionUsed?: boolean;
   planPromptTokens?: number;
   planOutputTokens?: number;

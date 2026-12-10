@@ -11,25 +11,37 @@ import {
 } from '@/lib/engine/analysis';
 import { evaluateBeatCoverage } from '@/lib/engine/factCoverage';
 import {
+  applyDirectorGuard,
   buildDefaultCreativeDirection,
   type CameraMove,
+  type CastMember,
   type ComplexityLevel,
   computeDiversityScore,
   type CreativeDirection,
   mapMediumToVisualNeed,
+  mapShotMoveToCameraMove,
   mapVisualNeedToMedium,
+  normalizeBeatToken,
   normalizeCameraMove,
   normalizeComplexity,
+  normalizeConceptAndCast,
   normalizeCreativeDirection,
+  normalizeMood,
+  normalizeSceneCast,
   normalizeSceneComposition,
+  normalizeSceneFocus,
   normalizeSceneMotionSpec,
+  normalizeSceneShot,
   normalizeSceneTypographySpec,
   normalizeTransitionToken,
   normalizeVisualMedium,
   PORTRAIT_LAYOUTS,
   LANDSCAPE_LAYOUTS,
+  type SceneBeatType,
   type SceneComposition,
+  type SceneMood,
   type SceneMotionSpec,
+  type SceneShotSpec,
   type SceneTypographySpec,
   validateAndFixStoryboard,
   type VisualMedium,
@@ -342,6 +354,11 @@ interface PlannedCodeScene {
   continuityNote?: string;
   complexity?: ComplexityLevel;
   visual?: string;
+  beat?: SceneBeatType;
+  shot?: SceneShotSpec;
+  focus?: string;
+  mood?: SceneMood;
+  cast?: string[];
 }
 
 interface CreativeCodePlan {
@@ -351,6 +368,8 @@ interface CreativeCodePlan {
   palette: string[];
   fontFamily: string;
   visualStyle: string;
+  concept?: string;
+  cast?: CastMember[];
   creativeDirection?: CreativeDirection;
   scenes: PlannedCodeScene[];
   continuityNotes?: ContinuityNotes;
@@ -501,7 +520,8 @@ function normalizePlannedScenes(
   lang: DetectedLanguage,
   allowedBeatIds?: Set<string>,
   aspect: AspectRatio = '9:16',
-  hasUploadedImage = false
+  hasUploadedImage = false,
+  topCastNames?: string[]
 ): PlannedCodeScene[] {
   const safeTarget = Math.max(4, Math.min(300, targetDuration));
   const items = rawScenes
@@ -584,7 +604,23 @@ function normalizePlannedScenes(
       i,
       typeof raw.mainSubject === 'string' ? raw.mainSubject.trim() : undefined
     );
-    const camera = normalizeCameraMove(raw.camera);
+    const hasRawShot = Boolean(raw.shot && typeof raw.shot === 'object' && !Array.isArray(raw.shot));
+    const parsedCamera = normalizeCameraMove(raw.camera);
+    const shot =
+      hasRawShot || parsedCamera !== undefined
+        ? normalizeSceneShot(raw.shot, raw.camera, i)
+        : undefined;
+    const camera = parsedCamera ?? (shot ? mapShotMoveToCameraMove(shot.move) : undefined);
+    const beat =
+      raw.beat !== undefined && raw.beat !== null && String(raw.beat).trim() !== ''
+        ? normalizeBeatToken(raw.beat, i === 0 ? 'hook' : 'explain')
+        : undefined;
+    const focus = normalizeSceneFocus(raw.focus);
+    const mood =
+      raw.mood !== undefined && raw.mood !== null && String(raw.mood).trim() !== ''
+        ? normalizeMood(raw.mood, 'neutral')
+        : undefined;
+    const cast = normalizeSceneCast(raw.cast, topCastNames);
     const motion = normalizeSceneMotionSpec(raw.motion);
     const typography = normalizeSceneTypographySpec(raw.typography);
     const complexity = normalizeComplexity(raw.complexity);
@@ -647,6 +683,11 @@ function normalizePlannedScenes(
       ...(continuityNote ? { continuityNote } : {}),
       ...(complexity ? { complexity } : {}),
       ...(visual ? { visual } : {}),
+      ...(beat ? { beat } : {}),
+      ...(shot ? { shot } : {}),
+      ...(focus ? { focus } : {}),
+      ...(mood ? { mood } : {}),
+      ...(cast ? { cast } : {}),
     });
   }
 
@@ -769,20 +810,31 @@ export function parseCreativeCodePlan(
       ? totalDuration
       : targetDur;
 
+  const { concept, cast } = normalizeConceptAndCast(parsed.concept, parsed.cast);
+  const topCastNames = cast?.map((c) => c.name);
+
   const scenes = normalizePlannedScenes(
     rawScenes,
     finalDuration,
     analysis.language,
     opts?.allowedBeatIds,
     opts?.aspect ?? '9:16',
-    opts?.hasUploadedImage ?? false
+    opts?.hasUploadedImage ?? false,
+    topCastNames
   );
   const beatsMetaMap = parseBeatsMeta(parsed.beatsMeta);
 
   const missingOptionalSceneFields = rawScenes.some((s) => {
     if (!s || typeof s !== 'object') return false;
     const obj = s as Record<string, unknown>;
-    return !obj.visualMedium && !obj.composition && !obj.layout && !obj.camera && !obj.complexity;
+    return (
+      !obj.visualMedium &&
+      !obj.composition &&
+      !obj.layout &&
+      !obj.camera &&
+      !obj.shot &&
+      !obj.complexity
+    );
   });
 
   const paletteRaw = Array.isArray(parsed.palette)
@@ -872,6 +924,8 @@ export function parseCreativeCodePlan(
     palette,
     fontFamily,
     visualStyle,
+    ...(concept ? { concept } : {}),
+    ...(cast ? { cast } : {}),
     creativeDirection,
     scenes,
     continuityNotes,
@@ -938,6 +992,8 @@ export function tryStrictTruncatedPlanRepair(params: {
   const palette = extractTopLevelStringArrayField(cleaned, 'palette');
   const fontFamily = extractTopLevelStringField(cleaned, 'fontFamily');
   const visualStyle = extractTopLevelStringField(cleaned, 'visualStyle');
+  const concept = extractTopLevelStringField(cleaned, 'concept');
+  const cast = scanCompleteObjectsInArray(cleaned, 'cast');
   const creativeDirection = extractTopLevelObjectField(cleaned, 'creativeDirection');
   const continuityNotes = extractTopLevelObjectField(cleaned, 'continuityNotes');
   const beatsMeta = scanCompleteObjectsInArray(cleaned, 'beatsMeta');
@@ -949,6 +1005,8 @@ export function tryStrictTruncatedPlanRepair(params: {
     ...(palette && palette.length > 0 ? { palette } : {}),
     ...(fontFamily ? { fontFamily } : {}),
     ...(visualStyle ? { visualStyle } : {}),
+    ...(concept ? { concept } : {}),
+    ...(cast.length > 0 ? { cast } : {}),
     ...(creativeDirection ? { creativeDirection } : {}),
     ...(continuityNotes ? { continuityNotes } : {}),
     ...(beatsMeta.length > 0 ? { beatsMeta } : {}),
@@ -1063,7 +1121,14 @@ Creative Director & Quality Rules:
    - \`camera\`: "push-in"|"pan"|"parallax"|"none" (prefer active camera moves "push-in"|"pan"|"parallax" for continuous motion).
    - \`motion\`: short combo token "<entrance>+<idle>" where entrance in (fade-rise|pop|slide-left|slide-right) and idle in (float|pulse|sway|orbit), e.g. "fade-rise+float", "pop+pulse", "slide-left+sway".
    - Scale \`complexity\` ("low"|"medium"|"high") and never repeat \`motif\` consecutively.
-6. Safe Aspect Framing (${aspect}, ${width}x${height} px, ${targetDuration}s, ~${suggestedScenes} scenes): ${isPortrait ? 'Layouts vary vertical framing across scenes automatically inside safe margins.' : 'Compose balanced focal hierarchy inside >=8% safe margins.'}${
+6. Safe Aspect Framing (${aspect}, ${width}x${height} px, ${targetDuration}s, ~${suggestedScenes} scenes): ${isPortrait ? 'Layouts vary vertical framing across scenes automatically inside safe margins.' : 'Compose balanced focal hierarchy inside >=8% safe margins.'}
+DIRECTOR PLAYBOOK (Precedence: user script facts, language & completeness FIRST > Style Card > defaults below):
+- Beats: ONE job & ONE focus per scene; hook<=3s; frame 0 is already the hook image (no plain title/logo card unless topic needs it); escalate stakes/info; brief hold before pivot/twist; end short.
+- Shot sizes: wide=place/scale, medium=action/talk, close=emotion/key object, extreme-close=shock/detail, insert=objects/text; vary sizes, build tension wide->medium->close, pull-out for reveals.
+- Moves: push-in=tension/focus, pull-out=reveal/isolation, pan-left/pan-right/tilt-up/tilt-down=follow/discover, whip=quick switch, handheld=panic/impact, creep=gentle drift; never completely static.
+- Cuts & Pace: cut on sentence boundary or action; hard cut or crossfade default; flash-cut=shock/jump; dip-to-black=time passing/ending; slide-left/accent-wipe/wipe-up ONLY for lists/steps (don't switch decorative transitions every scene). Short vertical: 2.5-6s/scene (~4s avg), fast opening, fewer words.
+- Mood & Motion: keep one mood whole video, shift only on story beat; subject brighter/saturated than background; keep cast hex colors identical across scenes. Anticipation before big moves, ease-out arrivals, ease-in exits, subtle playful overshoot, secondary motion (cloth/dust/particles)—nothing still.
+- Screen text & Variety: <=7 words at once, never over faces, captions in lower third, emphasize 1 keyword; illustrate literally or via 1 concrete metaphor. Never repeat shot.size AND shot.move consecutively; with 6+ scenes include >=1 wide and >=1 close/extreme-close; vary compositions.${
     params.skillDirectionNotes
       ? '\n7. Skill Boundary Rule: Skill notes guide aesthetic mood, typography, colors, motion feel, and pacing ONLY. Style cards are covered too: a style may guide look, motion, pacing, camera, caption style, and audio feel ONLY, and may NEVER override target language, script facts/completeness, Canvas 2D safety contract, or readability/contrast floors (>=4.5:1).'
       : ''
@@ -1109,7 +1174,7 @@ Creative Director & Quality Rules:
   if (compactSchema) {
     promptParts.push(
       `COMPACT SCHEMA MODE (keep output concise so EVERY required scene & beat finishes inside the token limit):
-- Keep visualConcept <= 10 words, visual (optional, <= 12 words: main thing to draw in that scene), primaryText concise, secondaryText <= 14 words. Vary layout & transitionIn every scene.
+- Keep visualConcept <= 10 words, visual (optional, <= 12 words), primaryText concise, secondaryText <= 14 words. Omit concept, top-level cast, scene focus, and scene cast; keep ONLY beat, shot, and mood per scene.
 - Output ONLY these required fields (OMIT verbose descriptions):
 { "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, ${
         hasSharedDir
@@ -1117,7 +1182,7 @@ Creative Director & Quality Rules:
           : '"creativeDirection": { "contentKind": "education|tech|business|story|news|how-to|abstract", "artDirection": string, "paletteRoles": { "background": hex, "backgroundAlt": hex, "surface": hex, "accent": hex, "accent2": hex, "text": hex, "muted": hex }, "transitionVocabulary": string[] }, '
       }"scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
         analysis.inputMode === 'script' ? '"beatIds": string[], ' : '"narration": string, '
-      }"visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "layout": "${layoutListText}", "camera": "push-in|pan|parallax|none", "transition": string, "transitionIn": string, "transitionOut": string, "motion": "fade-rise+float|pop+pulse|slide-left+sway|slide-right+orbit", "mainSubject": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "visual"?: string }] }.`
+      }"beat"?: "hook|setup|escalation|pivot|reveal|twist|payoff|explain|example|proof|cta", "shot": { "size": "wide|medium|close|extreme-close|insert", "move": "push-in|pull-out|pan-left|pan-right|tilt-up|tilt-down|whip|handheld|creep|none" }, "mood"?: "day|night|golden|danger|calm|neutral", "visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "layout": "${layoutListText}", "camera": "push-in|pan|parallax|none", "transition": string, "transitionIn": string, "transitionOut": string, "motion": "fade-rise+float|pop+pulse|slide-left+sway|slide-right+orbit", "mainSubject": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "visual"?: string }] }.`
     );
   } else {
     const directionSchemaHint = hasSharedDir
@@ -1125,9 +1190,10 @@ Creative Director & Quality Rules:
       : '"creativeDirection": { "contentKind": "education|tech|business|story|news|how-to|abstract", "artDirection": string, "paletteRoles": { "background": hex, "backgroundAlt": hex, "surface": hex, "accent": hex, "accent2": hex, "text": hex, "muted": hex }, "typeSystem": { "fontFamily": string, "headlineWeight": 800, "bodyWeight": 500, "headlineFloorRatio": 0.07, "bodyFloorRatio": 0.04, "captionFloorRatio": 0.032, "numberTreatment": string, "keywordEmphasis": string }, "motionLanguage": { "feel": "calm|snappy|editorial|kinetic", "easingFamily": "easeOutCubic|easeInOutCubic|easeOutQuart|spring", "movementCadence": string }, "pacing": { "hookLengthSec": number, "avgSceneLengthSec": number, "density": "spacious|balanced|dense" }, "transitionVocabulary": string[], "complexityBudget": "low|medium|high" }, ';
 
     promptParts.push(
-      `Use SHORT choreography tokens (do NOT emit verbose prose inside layout/motion). Optionally set "visual" (max 12 words) to name the main thing to draw in that scene.\nReturn JSON with keys: { "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, ${directionSchemaHint}"continuityNotes": { "recurringSubjects": string[], "palette": string[], "naming": Record<string,string>, "visualStyle": string, "tone": string }, "scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
+      `Use SHORT tokens. Optional top-level "concept" (1 sentence: setting/mood/motif) + "cast" (<=3 chars: name, skin/hair/top/bottom hex, trait<=6w; concept+cast<=60w total). Optionally set "visual" (<=12w) & "focus" (<=8w).
+Return JSON with keys: { "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, "concept"?: string, "cast"?: [{ "name": string, "skin": hex, "hair": hex, "top": hex, "bottom": hex, "trait": string }], ${directionSchemaHint}"continuityNotes": { "recurringSubjects": string[], "palette": string[], "naming": Record<string,string>, "visualStyle": string, "tone": string }, "scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
         analysis.inputMode === 'script' ? '"beatIds": string[], ' : '"narration": string, '
-      }"visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "layout": "${layoutListText}", "camera": "push-in|pan|parallax|none", "transition": string, "transitionIn": string, "transitionOut": string, "motion": "fade-rise+float|pop+pulse|slide-left+sway|slide-right+orbit", "mainSubject": string, "emphasisTarget": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "visual"?: string, "complexity": "low|medium|high", "continuityNote"?: string }] }.`
+      }"beat"?: "hook|setup|escalation|pivot|reveal|twist|payoff|explain|example|proof|cta", "shot": { "size": "wide|medium|close|extreme-close|insert", "move": "push-in|pull-out|pan-left|pan-right|tilt-up|tilt-down|whip|handheld|creep|none" }, "focus"?: string, "mood"?: "day|night|golden|danger|calm|neutral", "cast"?: string[], "visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "layout": "${layoutListText}", "camera": "push-in|pan|parallax|none", "transition": string, "transitionIn": string, "transitionOut": string, "motion": "fade-rise+float|pop+pulse|slide-left+sway|slide-right+orbit", "mainSubject": string, "emphasisTarget": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "visual"?: string, "complexity": "low|medium|high", "continuityNote"?: string }] }.`
     );
   }
 
@@ -1295,6 +1361,11 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
     end: s.end,
     ...(s.beatIds ? { beatIds: s.beatIds } : {}),
     ...(s.narration ? { narration: s.narration } : {}),
+    ...(s.beat ? { beat: s.beat } : {}),
+    ...(s.shot ? { shot: s.shot } : {}),
+    ...(s.focus ? { focus: s.focus } : {}),
+    ...(s.mood ? { mood: s.mood } : {}),
+    ...(s.cast && s.cast.length > 0 ? { cast: s.cast } : {}),
     visualConcept: s.visualConcept,
     primaryText: s.primaryText,
     secondaryText: s.secondaryText,
@@ -1325,6 +1396,8 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
       palette: plan.palette,
       fontFamily: plan.fontFamily,
       visualStyle: plan.visualStyle,
+      ...(plan.concept ? { concept: plan.concept } : {}),
+      ...(plan.cast && plan.cast.length > 0 ? { cast: plan.cast } : {}),
       ...(compactDirection ? { creativeDirection: compactDirection } : {}),
       ...(plan.continuityNotes ? { continuityNotes: plan.continuityNotes } : {}),
       scenes: compactScenes,
@@ -1366,7 +1439,11 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
       ? `Skill Visual Direction:\n${params.skillDirectionNotes}`
       : '',
     directionContractBlock,
-    `Match each scene's \`visualMedium\`, \`visualNeed\`, and \`visual\`: "literal_illustration"/"metaphor" -> directed \`api.shot\` world with oversized backdrop, reusable Canvas 2D objects, \`api.actor\`, and \`api.light\`; "chart"/"diagram"/"comparison"/"ui_demo" -> use \`api.layout\` inside \`L.hero\`/\`L.stage\` with crisp animated data/nodes/UI; "kinetic_type"/"text_only" -> bold poster typography with \`api.motion.captionWords\`. Keep recurring actor colors, prop functions, and lighting mood consistent across scenes.`,
+    `Match each scene's \`beat\`, \`shot\`, \`focus\`, \`mood\`, \`cast\`, \`visualMedium\`, and \`visual\`:
+- Draw every scene with \`api.shot(ctx, state, info.localT, info.duration, sc.shot, ...)\` honoring \`sc.shot.size\` & \`sc.shot.move\`.
+- Call \`api.light.mood(sc.mood)\` for backdrop & ambient lighting; make \`sc.focus\` the largest, brightest element in the shot.
+- Pass identical \`api.actor\` \`colors\` matching the named top-level \`cast\` entry across scenes; place captions in screen space AFTER \`api.shot\`.
+- Use \`api.layout\` inside \`L.hero\`/\`L.stage\` for "chart"/"diagram"/"comparison"/"ui_demo", or \`api.motion.captionWords\` for "kinetic_type"/"text_only".`,
     beatIntelBlock,
     `Creative Plan JSON:\n${planJson}`,
     `Remember: Output ONLY valid strict-mode JavaScript defining top-level helpers/constants and \`function renderFrame(ctx, state, api)\`. Use \`api.transition\`, \`api.shot\`, \`api.actor\`, \`api.light\`, \`api.motion\`, \`api.drawCard\`, and \`api.drawTextInRect\` (and \`api.layout\` for text/chart scenes). Do NOT wrap in markdown backticks if possible, and do NOT emit import/export or forbidden browser globals.`,
@@ -1375,6 +1452,27 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
     .join('\n\n');
 
   return { systemInstruction, prompt };
+}
+
+function summarizePlanDirectingBrief(plan: CreativeCodePlan): string {
+  const parts: string[] = [];
+  if (plan.concept) parts.push(`Concept: ${plan.concept}`);
+  if (plan.cast && plan.cast.length > 0) {
+    parts.push(
+      `Cast colors: ${plan.cast
+        .map((c) => `${c.name}(skin=${c.skin},hair=${c.hair},top=${c.top},bottom=${c.bottom})`)
+        .join('; ')}`
+    );
+  }
+  const sceneLines = plan.scenes
+    .slice(0, 16)
+    .map(
+      (s) =>
+        `${s.id}[${s.beat || 'explain'}|${s.shot ? `${s.shot.size}/${s.shot.move}` : s.camera || 'push-in'}|mood=${s.mood || 'neutral'}${s.focus ? `|focus=${s.focus}` : ''}${s.cast?.length ? `|cast=${s.cast.join(',')}` : ''}]`
+    )
+    .join(' ');
+  if (sceneLines) parts.push(`Shot list: ${sceneLines}`);
+  return parts.join('\n');
 }
 
 export function buildRepairPrompt(params: {
@@ -1388,12 +1486,13 @@ export function buildRepairPrompt(params: {
   const directionNote = params.skillDirectionNotes
     ? `\n\nCreative Direction Notes (advisory style/look only — never override target language, script facts/completeness, or safety contract):\n${params.skillDirectionNotes}`
     : '';
+  const shotBrief = summarizePlanDirectingBrief(params.plan);
   return {
     systemInstruction: `You are repairing an HTML5 Canvas 2D \`renderFrame(ctx, state, api)\` JavaScript module.
-Fix ALL reported syntax/security/runtime/layout/clipping/padding/overlap issues while keeping all scenes, \`api.shot\`/\`api.actor\`/\`api.light\` world staging, and target language (${params.plan.language}) intact.
+Fix ALL reported syntax/security/runtime/layout/clipping/padding/overlap issues while keeping all scenes, \`api.shot\` (\`shot.size\`/\`shot.move\`), \`api.actor\` (\`cast\` colors), \`api.light.mood\` (\`mood\`), \`beat\`, \`focus\`, \`concept\`, and target language (${params.plan.language}) intact.
 When fixing text clipping, card padding, or overlap issues, render text inside \`api.getSafeRect(state)\` (or \`api.layout(sc.layout, state)\` for text/chart scenes) with \`const inner = api.drawCard(ctx, cardRect, ...)\` and \`api.drawTextInRect(ctx, text, inner, opts)\` with \`lineHeight >= 1.34\` for Bengali/Hindi/Arabic.
 Output ONLY the complete repaired JavaScript code (no markdown fences, no prose).`,
-    prompt: `Errors to fix:\n${params.errors.map((e, i) => `${i + 1}. ${e}`).join('\n')}\n\nTarget dimensions: ${params.width}x${params.height}, duration: ${params.plan.totalDuration}s.${directionNote}\n\nBroken Code:\n${params.brokenCode}`,
+    prompt: `Errors to fix:\n${params.errors.map((e, i) => `${i + 1}. ${e}`).join('\n')}\n\nTarget dimensions: ${params.width}x${params.height}, duration: ${params.plan.totalDuration}s.${shotBrief ? `\n${shotBrief}` : ''}${directionNote}\n\nBroken Code:\n${params.brokenCode}`,
   };
 }
 
@@ -1402,13 +1501,14 @@ function buildBestPolishPrompt(params: {
   plan: CreativeCodePlan;
   analysis: InputAnalysis;
 }): { systemInstruction: string; prompt: string } {
+  const shotBrief = summarizePlanDirectingBrief(params.plan);
   return {
     systemInstruction: `You are a Lead Motion Designer reviewing an executable Canvas 2D video program.
-Upgrade visual directing using \`api.shot\`, \`api.actor\`, \`api.light\`, \`api.transition\` (including \`cut\`, \`flash-cut\`, \`dip-to-black\`), \`api.motion\` (\`entrance\`, \`idle\`, \`emphasis\`, \`stagger\`, \`captionWords\`), and \`api.layout\` (for text/chart scenes) so scenes vary framing & movement, maintain consistent character colors & mood lighting, keep continuous living motion, and avoid text overlap while respecting \`api.getSafeRect(state)\` and \`api.drawCard\` padding.
+Upgrade visual directing using \`api.shot\`, \`api.actor\`, \`api.light\`, \`api.transition\` (including \`cut\`, \`flash-cut\`, \`dip-to-black\`), \`api.motion\` (\`entrance\`, \`idle\`, \`emphasis\`, \`stagger\`, \`captionWords\`), and \`api.layout\` (for text/chart scenes). Preserve planned \`concept\`, \`cast\` colors, \`beat\`, \`shot\` (\`size\`/\`move\`), \`focus\`, \`mood\`, and scene \`cast\`, keep \`sc.focus\` largest/brightest, keep captions in screen space after \`api.shot\`, and respect \`api.getSafeRect(state)\` and \`api.drawCard\` padding.
 Ensure all content matches language "${params.plan.language}" without English placeholders and preserves original script meaning.
 Keep \`function renderFrame(ctx, state, api)\` deterministic and strictly free of DOM/browser globals.
 Output ONLY the complete upgraded JavaScript code.`,
-    prompt: `Review & polish this ${params.plan.totalDuration}s Canvas 2D video program for "${params.plan.title}" (${params.analysis.inputMode} mode, language=${params.plan.language}):\n\n${params.code}`,
+    prompt: `Review & polish this ${params.plan.totalDuration}s Canvas 2D video program for "${params.plan.title}" (${params.analysis.inputMode} mode, language=${params.plan.language})${shotBrief ? `\n${shotBrief}` : ''}:\n\n${params.code}`,
   };
 }
 
@@ -2437,6 +2537,8 @@ export async function runCodeToVideoEngine(
           palette: string[];
           fontFamily: string;
           visualStyle: string;
+          concept?: string;
+          cast?: CastMember[];
           creativeDirection?: CreativeDirection;
           continuityNotes: ContinuityNotes;
         } | null = null;
@@ -2546,23 +2648,33 @@ export async function runCodeToVideoEngine(
               palette: parsedSeg.palette,
               fontFamily: parsedSeg.fontFamily,
               visualStyle: parsedSeg.visualStyle,
+              ...(parsedSeg.concept ? { concept: parsedSeg.concept } : {}),
+              ...(parsedSeg.cast ? { cast: parsedSeg.cast } : {}),
               creativeDirection: parsedSeg.creativeDirection,
               continuityNotes: parsedSeg.continuityNotes!,
             };
-          } else if (parsedSeg.continuityNotes) {
-            basePlanHeader.continuityNotes = {
-              ...basePlanHeader.continuityNotes,
-              recurringSubjects: Array.from(
-                new Set([
-                  ...basePlanHeader.continuityNotes.recurringSubjects,
-                  ...parsedSeg.continuityNotes.recurringSubjects,
-                ])
-              ).slice(0, 14),
-              naming: {
-                ...basePlanHeader.continuityNotes.naming,
-                ...parsedSeg.continuityNotes.naming,
-              },
-            };
+          } else {
+            if (!basePlanHeader.concept && parsedSeg.concept) {
+              basePlanHeader.concept = parsedSeg.concept;
+            }
+            if ((!basePlanHeader.cast || basePlanHeader.cast.length === 0) && parsedSeg.cast) {
+              basePlanHeader.cast = parsedSeg.cast;
+            }
+            if (parsedSeg.continuityNotes) {
+              basePlanHeader.continuityNotes = {
+                ...basePlanHeader.continuityNotes,
+                recurringSubjects: Array.from(
+                  new Set([
+                    ...basePlanHeader.continuityNotes.recurringSubjects,
+                    ...parsedSeg.continuityNotes.recurringSubjects,
+                  ])
+                ).slice(0, 14),
+                naming: {
+                  ...basePlanHeader.continuityNotes.naming,
+                  ...parsedSeg.continuityNotes.naming,
+                },
+              };
+            }
           }
 
           for (const [k, v] of parsedSeg.beatsMetaMap.entries()) {
@@ -2582,7 +2694,8 @@ export async function runCodeToVideoEngine(
           analysis.language,
           undefined,
           input.aspect,
-          hasUploadedImage
+          hasUploadedImage,
+          basePlanHeader?.cast?.map((c) => c.name)
         );
         const header = basePlanHeader!;
         workingScriptMap = enrichScriptMapWithPlan({
@@ -2599,6 +2712,8 @@ export async function runCodeToVideoEngine(
           palette: header.palette,
           fontFamily: header.fontFamily,
           visualStyle: header.visualStyle,
+          ...(header.concept ? { concept: header.concept } : {}),
+          ...(header.cast ? { cast: header.cast } : {}),
           ...(header.creativeDirection ? { creativeDirection: header.creativeDirection } : {}),
           scenes: normalizedStitched,
           continuityNotes: header.continuityNotes,
@@ -2833,7 +2948,8 @@ export async function runCodeToVideoEngine(
                 analysis.language,
                 undefined,
                 input.aspect,
-                hasUploadedImage
+                hasUploadedImage,
+                creativePlan.cast?.map((c) => c.name)
               );
 
               creativePlan.scenes = renormalized;
@@ -3082,11 +3198,21 @@ export async function runCodeToVideoEngine(
         }
       }
 
+      const guardResult = applyDirectorGuard({
+        scenes: validation.scenes,
+        totalDuration: creativePlan.totalDuration,
+        shortForm: creativePlan.totalDuration <= 90,
+      });
+
       creativePlan.creativeDirection = validation.direction;
-      creativePlan.scenes = validation.scenes;
+      creativePlan.scenes = guardResult.scenes;
       creativePlan.palette = validation.palette;
       creativePlan.fontFamily = validation.direction.typeSystem.fontFamily;
       creativePlan.visualStyle = validation.direction.artDirection;
+
+      for (const ch of guardResult.changes) {
+        if (!allLocalFixes.includes(ch)) allLocalFixes.push(ch);
+      }
 
       if (creativePlan.scriptMap) {
         const visualNeedsSummary: Record<string, number> = {};
@@ -3124,6 +3250,7 @@ export async function runCodeToVideoEngine(
       };
       if (allFindings.length > 0) report.validatorFindings = allFindings;
       if (allLocalFixes.length > 0) report.localFixesApplied = allLocalFixes;
+      if (guardResult.changes.length > 0) report.directorGuardChanges = guardResult.changes;
       report.targetedCorrectionUsed = targetedCorrectionUsed;
 
       checkpoint.modelUsed = modelUsed;
