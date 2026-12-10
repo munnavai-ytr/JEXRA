@@ -404,14 +404,14 @@ test('TEST D: Fail in Stage 4 (polish) -> Retry skips Stages 1-3 and runs ONLY p
             if (kind === 'plan') return mockResponse(PLAN_JSON);
             if (kind === 'write') return mockResponse(VALID_MOTION_CODE);
             if (kind === 'polish') {
-              throw new LlmTimeoutError('Polish pass timed out', { model: 'gemini-2.5-flash' });
+              throw new LlmAuthError('Invalid API key during polish', { model: 'gemini-2.5-flash' });
             }
             throw new Error(`Unexpected: ${kind}`);
           },
         },
         { qualityMode: 'best' }
       ),
-    /timed out/i
+    /Invalid API key/i
   );
 
   assert.deepEqual(run1Calls, ['plan', 'write', 'polish']);

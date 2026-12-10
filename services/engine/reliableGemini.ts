@@ -57,13 +57,19 @@ export class DeadlineExceededError extends Error {
   }
 }
 
+/**
+ * Base stage inference budgets (ms) for Code-to-Video generation.
+ * Scaled up ~40% from initial values to accommodate BYOK free-tier keys
+ * (low RPM, transient rate-limit waits, and multi-model backup switching)
+ * without prematurely cutting off later stages.
+ */
 export const CODE_VIDEO_STAGE_BUDGET_MS = {
-  skillDirector: 45_000,
-  plan: 50_000,
-  codeWriteShort: 100_000,
-  codeWriteLong: 120_000,
-  repairAllowance: 45_000,
-  polish: 80_000,
+  skillDirector: 63_000,
+  plan: 70_000,
+  codeWriteShort: 140_000,
+  codeWriteLong: 168_000,
+  repairAllowance: 63_000,
+  polish: 112_000,
 } as const;
 
 export function computeStageDeadlineBudgetMs(params: {
@@ -86,7 +92,7 @@ export class GlobalDeadline {
   readonly budgetMs: number;
   private _expiresAt: number;
   private _retryWaitExtensionMs = 0;
-  private readonly maxRetryWaitExtensionMs = 180_000;
+  private readonly maxRetryWaitExtensionMs = 300_000;
 
   constructor(budgetMs: number, startedAt = Date.now()) {
     this.startedAt = startedAt;
@@ -829,6 +835,30 @@ export async function executeStreamTextCall(params: {
   const remainingBudget = params.deadline ? params.deadline.remainingMs() : desiredCallBudgetMs;
   const effectiveTimeoutMs = Math.max(1200, Math.min(desiredCallBudgetMs, remainingBudget));
 
+  const stagePrefix = params.stage?.trim();
+  const wrappedOnStatus = params.onStatus
+    ? (ev: LlmStatusEvent) => {
+        const sanitized = String(ev.message || '')
+          .replace(/\(\s*HTTP\s*\d{3}\s*\)/gi, '')
+          .replace(/\bHTTP\s*\d{3}\b/gi, '')
+          .replace(/\b(?:429|503|502|500|504|404)\b/g, '')
+          .replace(/\b(?:RESOURCE_EXHAUSTED|UNAVAILABLE|DEADLINE_EXCEEDED)\b/g, '')
+          .replace(/\(\s*\)/g, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const message =
+          stagePrefix && !sanitized.toLowerCase().startsWith(stagePrefix.toLowerCase())
+            ? sanitized
+              ? `${stagePrefix}: ${sanitized}`
+              : `${stagePrefix}...`
+            : sanitized;
+        params.onStatus!({
+          ...ev,
+          message,
+        });
+      }
+    : undefined;
+
   const req: LlmRequest = {
     model: requestedModel,
     prompt: params.prompt,
@@ -845,7 +875,7 @@ export async function executeStreamTextCall(params: {
     ...(params.fallbackOrder !== undefined ? { fallbackOrder: params.fallbackOrder } : {}),
     signal: params.signal,
     onChunk: params.onChunk,
-    onStatus: params.onStatus,
+    onStatus: wrappedOnStatus,
     idleTimeoutMs: params.idleTimeoutMs ?? 25_000,
     firstTokenTimeoutMs: resolvedFirstTokenMs,
     timeoutMs: effectiveTimeoutMs,

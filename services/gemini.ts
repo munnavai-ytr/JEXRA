@@ -183,6 +183,7 @@ const TIMEOUT_COOLDOWN_MS = 3 * 60 * 1000;
 
 const modelHealthMap = new Map<string, ModelHealthEntry>();
 let modelHealthHydrated = false;
+let lastConfiguredModelChain: string[] = [];
 
 // 24h key-scoped unavailable (404) model cache: apiKeyFingerprint -> Map<modelId, hiddenUntilMs>
 const unavailableModelsMap = new Map<string, Map<string, number>>();
@@ -432,6 +433,7 @@ function persistModelHealth(): void {
 export function resetModelHealth(): void {
   modelHealthMap.clear();
   modelHealthHydrated = true;
+  lastConfiguredModelChain = [];
   resetUnavailableModelsCache();
   resetRejectedThinkingCache();
   try {
@@ -476,10 +478,56 @@ export function markModelSuccess(modelId: string): void {
   }
 }
 
-function nextUtcMidnightMs(nowMs: number): number {
-  const d = new Date(nowMs);
-  d.setUTCHours(24, 0, 0, 0);
-  return d.getTime();
+function getTimeZoneOffsetMs(utcMs: number, timeZone: string): number {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(new Date(utcMs));
+  const read = (type: Intl.DateTimeFormatPartTypes) =>
+    Number(parts.find((p) => p.type === type)?.value ?? 0);
+  const asUtc = Date.UTC(
+    read('year'),
+    read('month') - 1,
+    read('day'),
+    read('hour') % 24,
+    read('minute'),
+    read('second')
+  );
+  return asUtc - utcMs;
+}
+
+/**
+ * Google AI Studio / Gemini API free-tier daily quotas reset at midnight Pacific Time
+ * (America/Los_Angeles, handling PST/PDT transitions automatically via Intl).
+ */
+export function nextPacificMidnightMs(nowMs: number = Date.now()): number {
+  const laParts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date(nowMs));
+  const read = (type: Intl.DateTimeFormatPartTypes) =>
+    Number(laParts.find((p) => p.type === type)?.value ?? 0);
+  const targetLocalAsUtc = Date.UTC(
+    read('year'),
+    read('month') - 1,
+    read('day') + 1,
+    0,
+    0,
+    0,
+    0
+  );
+  let candidate =
+    targetLocalAsUtc - getTimeZoneOffsetMs(targetLocalAsUtc, 'America/Los_Angeles');
+  candidate = targetLocalAsUtc - getTimeZoneOffsetMs(candidate, 'America/Los_Angeles');
+  return candidate;
 }
 
 export function markModelFailure(
@@ -527,7 +575,7 @@ export function markModelFailure(
 
   if (info.isRateLimit) {
     const until = info.isDailyQuota
-      ? nextUtcMidnightMs(now)
+      ? nextPacificMidnightMs(now)
       : now + Math.max(1, info.retryAfterSec ?? 20) * 1000;
     modelHealthMap.set(id, {
       consecutiveOverloads: prev.consecutiveOverloads,
@@ -614,6 +662,7 @@ export function selectHealthyModelQueue(params: {
   const loadedIds = new Set(loadedPool.map((m) => normalizeModelId(m.id)));
 
   if (!params.backupEnabled) {
+    lastConfiguredModelChain = primary ? [primary] : [];
     return { queue: [primary], skippedUnhealthy: [], skippedUnavailable: [], selectedBackupsCount: 0 };
   }
 
@@ -628,6 +677,7 @@ export function selectHealthyModelQueue(params: {
   }
 
   const allCandidates = [primary, ...orderedBackups];
+  lastConfiguredModelChain = allCandidates.filter(Boolean);
   const skippedUnavailable: string[] = [];
   const availableCandidates: string[] = [];
   for (const id of allCandidates) {
@@ -703,6 +753,200 @@ export function isGenuineNetworkError(err: unknown): boolean {
   return /failed to fetch|networkerror|network request failed|err_internet_disconnected|econnrefused|enotfound|etimedout|econnreset|socket hang up/i.test(
     msg
   );
+}
+
+function formatHumanSwitchReason(reason?: string): string {
+  const r = (reason || '').trim();
+  const lower = r.toLowerCase();
+  if (!r) return 'previous model was unavailable';
+  if (lower.includes('daily')) return 'daily limit reached on previous model';
+  if (lower.includes('rate limit') || lower.includes('429')) {
+    return 'per-minute limit reached on previous model';
+  }
+  if (lower.includes('overload') || lower.includes('503') || lower.includes('busy')) {
+    return 'previous model is busy';
+  }
+  if (lower.includes('not found') || lower.includes('404')) {
+    return 'previous model is unavailable';
+  }
+  if (lower.includes('timed out') || lower.includes('timeout')) {
+    return 'previous model took too long';
+  }
+  if (lower.includes('stalled')) {
+    return 'previous model paused mid-response';
+  }
+  if (lower.includes('blocked')) {
+    return 'previous model could not finish';
+  }
+  if (lower.includes('empty')) {
+    return 'previous model returned an empty response';
+  }
+  if (lower.includes('network')) {
+    return 'connection interrupted on previous model';
+  }
+  const stripped = r
+    .replace(/\bhttp\s*\d{3}\b/gi, '')
+    .replace(/\b[45]\d{2}\b/g, '')
+    .replace(/resource_exhausted/gi, '')
+    .replace(/\(\s*\)/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return stripped || 'previous model was unavailable';
+}
+
+export interface FatalGenerationErrorClassification {
+  fatal: boolean;
+  userMessage: string;
+}
+
+/**
+ * Determines whether a generation error should stop and show an error screen to the user.
+ * Only genuinely unrecoverable conditions return fatal=true:
+ *  1) Daily quota exhausted across ALL configured models (primary + backups)
+ *  2) Auth / invalid or missing API key (401/403)
+ *  3) Genuine network / offline error
+ *  4) noBackupModelsSelected=true and the single configured model is currently unhealthy
+ */
+export function classifyFatalGenerationError(
+  err: unknown,
+  opts?: { configuredModels?: string[]; now?: number }
+): FatalGenerationErrorClassification {
+  const now = opts?.now ?? Date.now();
+  const errObj =
+    typeof err === 'object' && err !== null ? (err as Record<string, unknown>) : undefined;
+  const status =
+    typeof errObj?.status === 'number'
+      ? errObj.status
+      : typeof errObj?.httpStatus === 'number'
+        ? errObj.httpStatus
+        : undefined;
+  const errorClass =
+    typeof errObj?.errorClass === 'string'
+      ? errObj.errorClass
+      : err instanceof Error
+        ? err.name
+        : '';
+  const msg = err instanceof Error ? err.message : String(err || 'Generation error');
+  const lower = msg.toLowerCase();
+
+  // 1. Auth / API key failure
+  if (
+    errorClass === 'LlmAuthError' ||
+    status === 401 ||
+    status === 403 ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('no gemini api key configured') ||
+    lower.includes('invalid api key') ||
+    lower.includes('permission_denied') ||
+    lower.includes('permission denied')
+  ) {
+    return {
+      fatal: true,
+      userMessage: lower.includes('no gemini api key configured')
+        ? 'No Gemini API key is configured. Add your API key in Settings and try again.'
+        : 'Your Gemini API key was rejected or lacks permission. Check or update your key in Settings and try again.',
+    };
+  }
+
+  // 2. Offline / genuine transport failure
+  if (
+    (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+    errorClass === 'LlmNetworkError' ||
+    isGenuineNetworkError(err)
+  ) {
+    return {
+      fatal: true,
+      userMessage:
+        'Could not reach Gemini because your device appears offline or the network failed. Check your internet connection and try again.',
+    };
+  }
+
+  const errModel = typeof errObj?.model === 'string' ? normalizeModelId(errObj.model) : '';
+  const errChain = Array.isArray(errObj?.modelChain)
+    ? Array.from(
+        new Set(
+          errObj.modelChain
+            .map((m) => (typeof m === 'string' ? normalizeModelId(m) : ''))
+            .filter(Boolean)
+        )
+      )
+    : [];
+  const configured = Array.from(
+    new Set(
+      (opts?.configuredModels && opts.configuredModels.length > 0
+        ? opts.configuredModels
+        : lastConfiguredModelChain.length > 0
+          ? lastConfiguredModelChain
+          : errChain.length > 0
+            ? errChain
+            : errModel
+              ? [errModel]
+              : []
+      )
+        .map((m) => normalizeModelId(m))
+        .filter(Boolean)
+    )
+  );
+
+  const isDailyErr = Boolean(errObj?.isDailyQuota);
+  if (configured.length > 0) {
+    const states = configured.map((id) => ({ id, state: getModelHealthState(id, now) }));
+    const allMarkedDaily = states.every(
+      ({ state }) => !state.healthy && state.entry?.reason === 'rate_limit_daily'
+    );
+    const noneInHealthMap = states.every(({ state }) => !state.entry && state.healthy);
+    if (
+      allMarkedDaily ||
+      (isDailyErr &&
+        noneInHealthMap &&
+        (errChain.length === 0 || configured.every((id) => errChain.includes(id))))
+    ) {
+      const resetMs = nextPacificMidnightMs(now);
+      let resetPhrase = 'midnight Pacific Time';
+      try {
+        const localStr = new Intl.DateTimeFormat(undefined, {
+          hour: 'numeric',
+          minute: '2-digit',
+          timeZoneName: 'short',
+        }).format(new Date(resetMs));
+        resetPhrase = `midnight Pacific Time (${localStr} your local time)`;
+      } catch {
+        // Keep standard phrase
+      }
+      return {
+        fatal: true,
+        userMessage: `All of your configured Gemini models have reached today's free daily limit. Free quotas reset at ${resetPhrase}. Open Settings to add another model or try again after reset.`,
+      };
+    }
+  } else if (isDailyErr) {
+    const resetMs = nextPacificMidnightMs(now);
+    return {
+      fatal: true,
+      userMessage: `Today's free daily limit has been reached for your configured model. Quotas reset at midnight Pacific Time (${new Date(resetMs).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} your local time).`,
+    };
+  }
+
+  // 4. Single model configured with no backups selected, and that single model is currently exhausted/unhealthy
+  const noBackups = Boolean(errObj?.noBackupModelsSelected);
+  const singleModel = configured[0] || errModel;
+  if (
+    noBackups &&
+    configured.length <= 1 &&
+    singleModel &&
+    !getModelHealthState(singleModel, now).healthy
+  ) {
+    return {
+      fatal: true,
+      userMessage: `${singleModel} is temporarily unavailable and no backup models are selected. Open Settings -> Models to add backup models or switch your primary model.`,
+    };
+  }
+
+  return {
+    fatal: false,
+    userMessage:
+      'Gemini hit a temporary slowdown while building your video. Retrying or resuming from your saved progress should complete it.',
+  };
 }
 
 export function parseGoogleErrorDetails(
@@ -1050,13 +1294,13 @@ export async function callGemini(
     }
 
     if (modelIdx > 0 && backupEnabled) {
-      const reasonText = pendingSwitchReason || 'the previous model was unavailable';
+      const reasonText = formatHumanSwitchReason(pendingSwitchReason);
       options.onStatus?.({
         phase: 'model_switch',
         model: candidateQueue[modelIdx - 1],
         nextModel: currentModel,
         configuredWindowMs: perModelWindowMs,
-        message: `Switching to backup ${currentModel} (${reasonText})`,
+        message: `Switching to backup ${currentModel} (${reasonText})...`,
       });
       if (!options.suppressSwitchToast) {
         notify({
@@ -1217,7 +1461,7 @@ export async function callGemini(
           maxAttempts: maxOverloadAttempts,
           httpStatus: res.status,
           headersMs: attemptHeadersMs,
-          message: `Connected to ${currentModel} (HTTP ${res.status})...`,
+          message: `Connected to ${currentModel}, reading response...`,
         });
 
         if (!res.ok) {
@@ -1338,7 +1582,7 @@ export async function callGemini(
                 await sleepFn(delayMs, options.signal);
                 totalWaitedMs += delayMs;
                 modelRetryExtendMs += delayMs;
-                retryExtendedCapMs = Math.min(60_000, retryExtendedCapMs + delayMs);
+                retryExtendedCapMs = Math.min(90_000, retryExtendedCapMs + delayMs);
                 continue;
               }
             }
@@ -1349,12 +1593,14 @@ export async function callGemini(
 
           if (parsedErr.isRateLimit) {
             const waitSec = parsedErr.retryAfterSec ?? 20;
+            const canWaitRateLimit =
+              waitSec <= 10 || (!hasNextCandidate && waitSec <= 25);
             if (
               options.maxAttempts !== 1 &&
               !parsedErr.isDailyQuota &&
               !retried429Once &&
               parsedErr.retryAfterSec !== undefined &&
-              waitSec <= 10 &&
+              canWaitRateLimit &&
               (Boolean(options._sleep) || waitSec * 1000 <= remainingSliceMs - 1000)
             ) {
               retried429Once = true;
@@ -1363,12 +1609,12 @@ export async function callGemini(
                 phase: 'busy_wait',
                 model: currentModel,
                 waitSec,
-                message: `Rate limit reached on ${currentModel}, retrying in ${waitSec} s`,
+                message: `Free-tier breather on ${currentModel}, retrying in ${waitSec} s...`,
               });
               await sleepFn(delayMs, options.signal);
               totalWaitedMs += delayMs;
               modelRetryExtendMs += delayMs;
-              retryExtendedCapMs = Math.min(60_000, retryExtendedCapMs + delayMs);
+              retryExtendedCapMs = Math.min(90_000, retryExtendedCapMs + delayMs);
               continue;
             }
             markModelFailure(
@@ -1891,13 +2137,13 @@ export async function callGeminiStream(
     }
 
     if (modelIdx > 0 && backupEnabled) {
-      const reasonText = pendingSwitchReason || 'the previous model was unavailable';
+      const reasonText = formatHumanSwitchReason(pendingSwitchReason);
       options.onStatus?.({
         phase: 'model_switch',
         model: candidateQueue[modelIdx - 1],
         nextModel: currentModel,
         configuredWindowMs: firstTokenTimeoutMs,
-        message: `Switching to backup ${currentModel} (${reasonText})`,
+        message: `Switching to backup ${currentModel} (${reasonText})...`,
       });
       if (!options.suppressSwitchToast) {
         notify({
@@ -1958,7 +2204,7 @@ export async function callGeminiStream(
           `Model ${currentModel} exceeded available stage time budget (${Math.round(effectiveCapMs / 1000)}s).`,
           {
             status: 504,
-            isTransient: hasNextCandidate,
+            isTransient: true,
             isCallTimeout: true,
             timeoutPhase: 'per_call_cap',
             sawOverload,
@@ -2218,7 +2464,7 @@ export async function callGeminiStream(
                 });
                 await sleepFn(boundedDelay, options.signal);
                 totalWaitedMs += boundedDelay;
-                retryExtendedCapMs = Math.min(60_000, retryExtendedCapMs + boundedDelay);
+                retryExtendedCapMs = Math.min(90_000, retryExtendedCapMs + boundedDelay);
                 continue;
               }
             }
@@ -2229,29 +2475,33 @@ export async function callGeminiStream(
 
           if (parsedErr.isRateLimit) {
             const waitSec = parsedErr.retryAfterSec ?? 20;
+            const canWaitRateLimit =
+              waitSec <= 10 || (!hasNextCandidate && waitSec <= 25);
             if (
               options.maxAttempts !== 1 &&
               !parsedErr.isDailyQuota &&
               !retried429Once &&
               parsedErr.retryAfterSec !== undefined &&
-              waitSec <= 10
+              canWaitRateLimit
             ) {
               retried429Once = true;
               const rawDelayMs = waitSec * 1000;
+              const retryHeadroomMs = Math.max(0, 90_000 - retryExtendedCapMs);
+              const availableForSleepMs = remainingTotalCapMs + Math.min(rawDelayMs, retryHeadroomMs);
               const boundedDelay = options._sleep
                 ? rawDelayMs
-                : Math.min(Math.max(0, remainingTotalCapMs - 1500), rawDelayMs);
+                : Math.min(Math.max(0, availableForSleepMs - 1500), rawDelayMs);
               if (boundedDelay > 100 || options._sleep) {
                 options.onStatus?.({
                   phase: 'busy_wait',
                   model: currentModel,
                   waitSec,
                   configuredWindowMs: candidateTtftMs,
-                  message: `Rate limit reached on ${currentModel}, retrying in ${waitSec} s`,
+                  message: `Free-tier breather on ${currentModel}, retrying in ${waitSec} s...`,
                 });
                 await sleepFn(boundedDelay, options.signal);
                 totalWaitedMs += boundedDelay;
-                retryExtendedCapMs = Math.min(60_000, retryExtendedCapMs + boundedDelay);
+                retryExtendedCapMs = Math.min(90_000, retryExtendedCapMs + boundedDelay);
                 continue;
               }
             }
@@ -2517,7 +2767,7 @@ export async function callGeminiStream(
             `Model ${currentModel} exceeded time cap (${Math.round(effectiveCapMs / 1000)}s).`,
             {
               status: 504,
-              isTransient: hasNextCandidate,
+              isTransient: true,
               isCallTimeout: true,
               timeoutPhase: 'per_call_cap',
               sawOverload,

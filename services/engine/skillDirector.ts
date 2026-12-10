@@ -15,7 +15,7 @@ import {
 } from '@/lib/engine/planTokenBudget';
 import { scoreOutlineSectionsLocally } from '@/lib/skillChunker';
 import { loadSkillSections } from '@/lib/cryptoVault';
-import { LlmProvider, LlmStatusEvent } from '@/lib/llm/provider';
+import { LlmAuthError, LlmProvider, LlmStatusEvent } from '@/lib/llm/provider';
 import {
   GeminiModel,
   ProjectMode,
@@ -24,6 +24,7 @@ import {
   SkillSectionRecord,
 } from '@/lib/types';
 import {
+  CODE_VIDEO_STAGE_BUDGET_MS,
   executeStreamTextCall,
   GeminiStreamTransport,
   GlobalDeadline,
@@ -152,7 +153,7 @@ export async function runSkillDirector(params: {
             transport: params.transport,
             candidateCount: params.candidateCount,
             onStatus: params.onLlmStatus,
-            callTimeoutMs: 30_000,
+            callTimeoutMs: 42_000,
             firstTokenTimeoutMs: 20_000,
             idleTimeoutMs: 15_000,
           });
@@ -199,7 +200,7 @@ export async function runSkillDirector(params: {
               transport: params.transport,
               candidateCount: 1,
               onStatus: params.onLlmStatus,
-              callTimeoutMs: 25_000,
+              callTimeoutMs: 35_000,
               firstTokenTimeoutMs: 20_000,
               idleTimeoutMs: 15_000,
             });
@@ -300,7 +301,7 @@ export async function runSkillDirector(params: {
       transport: params.transport,
       candidateCount: params.candidateCount,
       onStatus: params.onLlmStatus,
-      callTimeoutMs: 45_000,
+      callTimeoutMs: CODE_VIDEO_STAGE_BUDGET_MS.skillDirector,
       firstTokenTimeoutMs: 30_000,
       idleTimeoutMs: 20_000,
     });
@@ -358,7 +359,7 @@ export async function runSkillDirector(params: {
         transport: params.transport,
         candidateCount: 1,
         onStatus: params.onLlmStatus,
-        callTimeoutMs: 45_000,
+        callTimeoutMs: CODE_VIDEO_STAGE_BUDGET_MS.skillDirector,
         firstTokenTimeoutMs: 30_000,
         idleTimeoutMs: 20_000,
       });
@@ -406,7 +407,9 @@ export async function runSkillDirector(params: {
       usedSelectionCall,
     };
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    if ((err instanceof DOMException && err.name === 'AbortError') || err instanceof LlmAuthError) {
+      throw err;
+    }
     const msg = err instanceof Error ? err.message : 'Skill step failed.';
     return {
       applied: false,

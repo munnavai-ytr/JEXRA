@@ -111,6 +111,7 @@ import {
   selectHealthyModelQueue,
 } from '@/services/gemini';
 import {
+  CODE_VIDEO_STAGE_BUDGET_MS,
   DeadlineExceededError,
   executeStreamTextCall,
   extractJsonObjectText,
@@ -1802,7 +1803,7 @@ async function executePlanCallWithRecovery(
     onStatus: (ev) => {
       forwardLlmStatus('plan', 'Planning video', progressBasePct, progressMaxPct, ev);
     },
-    callTimeoutMs: 50_000,
+    callTimeoutMs: CODE_VIDEO_STAGE_BUDGET_MS.plan,
     firstTokenTimeoutMs: 35_000,
     idleTimeoutMs: 25_000,
   });
@@ -1817,6 +1818,7 @@ async function executePlanCallWithRecovery(
   }
 
   let lastFailure = check1;
+  let lastRetryTransportErr: LlmError | undefined;
   let lastAttemptModel = call1.res.modelUsed || resolvedStartModel;
   const triedModels = new Set<string>([
     normalizeModelId(resolvedStartModel),
@@ -1874,7 +1876,7 @@ async function executePlanCallWithRecovery(
         onStatus: (ev) => {
           forwardLlmStatus('plan', 'Planning video', progressBasePct, progressMaxPct, ev);
         },
-        callTimeoutMs: 50_000,
+        callTimeoutMs: CODE_VIDEO_STAGE_BUDGET_MS.plan,
         firstTokenTimeoutMs: 35_000,
         idleTimeoutMs: 25_000,
       });
@@ -1894,20 +1896,31 @@ async function executePlanCallWithRecovery(
           modelUsed: lastAttemptModel,
         };
       }
+      lastRetryTransportErr = undefined;
       lastFailure = check2;
     } catch (err) {
       if ((err instanceof DOMException && err.name === 'AbortError') || err instanceof LlmAuthError) {
         throw err;
       }
-      if (err instanceof LlmError && err.finishReason) {
-        lastFailure = {
-          ...lastFailure,
-          errMsg: err.message,
-          finishReason: err.finishReason,
-          jsonPos: err.jsonErrorPosition ?? lastFailure.jsonPos,
-          kind: err.responseFailureKind ?? lastFailure.kind,
-          maxOutputTokens: err.maxOutputTokens ?? retryCap,
-        };
+      if (err instanceof LlmError) {
+        if (
+          err.errorClass === 'LlmRateLimitError' ||
+          err.errorClass === 'LlmOverloadedError' ||
+          err.errorClass === 'LlmTimeoutError' ||
+          err.errorClass === 'LlmNetworkError'
+        ) {
+          lastRetryTransportErr = err;
+        }
+        if (err.finishReason) {
+          lastFailure = {
+            ...lastFailure,
+            errMsg: err.message,
+            finishReason: err.finishReason,
+            jsonPos: err.jsonErrorPosition ?? lastFailure.jsonPos,
+            kind: err.responseFailureKind ?? lastFailure.kind,
+            maxOutputTokens: err.maxOutputTokens ?? retryCap,
+          };
+        }
       }
     }
   }
@@ -1974,7 +1987,7 @@ async function executePlanCallWithRecovery(
         onStatus: (ev) => {
           forwardLlmStatus('plan', 'Planning video', progressBasePct, progressMaxPct, ev);
         },
-        callTimeoutMs: 50_000,
+        callTimeoutMs: CODE_VIDEO_STAGE_BUDGET_MS.plan,
         firstTokenTimeoutMs: 35_000,
         idleTimeoutMs: 25_000,
       });
@@ -1994,23 +2007,41 @@ async function executePlanCallWithRecovery(
           modelUsed: lastAttemptModel,
         };
       }
+      lastRetryTransportErr = undefined;
       lastFailure = checkBackup;
     } catch (err) {
       if ((err instanceof DOMException && err.name === 'AbortError') || err instanceof LlmAuthError) {
         throw err;
       }
       lastAttemptModel = nextBackup;
-      if (err instanceof LlmError && err.finishReason) {
-        lastFailure = {
-          ...lastFailure,
-          errMsg: err.message,
-          finishReason: err.finishReason,
-          jsonPos: err.jsonErrorPosition ?? lastFailure.jsonPos,
-          kind: err.responseFailureKind ?? lastFailure.kind,
-          maxOutputTokens: err.maxOutputTokens ?? backupCap,
-        };
+      if (err instanceof LlmError) {
+        if (
+          err.errorClass === 'LlmRateLimitError' ||
+          err.errorClass === 'LlmOverloadedError' ||
+          err.errorClass === 'LlmTimeoutError' ||
+          err.errorClass === 'LlmNetworkError'
+        ) {
+          lastRetryTransportErr = err;
+        }
+        if (err.finishReason) {
+          lastFailure = {
+            ...lastFailure,
+            errMsg: err.message,
+            finishReason: err.finishReason,
+            jsonPos: err.jsonErrorPosition ?? lastFailure.jsonPos,
+            kind: err.responseFailureKind ?? lastFailure.kind,
+            maxOutputTokens: err.maxOutputTokens ?? backupCap,
+          };
+        }
       }
     }
+  }
+
+  if (lastRetryTransportErr) {
+    if (backupEnabled === false || backupCandidates.length === 0) {
+      lastRetryTransportErr.noBackupModelsSelected = true;
+    }
+    throw lastRetryTransportErr;
   }
 
   throw new LlmBadResponseError(lastFailure.errMsg, {
@@ -2104,10 +2135,23 @@ export async function runCodeToVideoEngine(
             ? 1
             : 0;
     const pct = Math.min(maxPct, basePct + stepOffset);
+    const cleaned = String(ev.message || '')
+      .replace(/\(\s*HTTP\s*\d{3}\s*\)/gi, '')
+      .replace(/\bHTTP\s*\d{3}\b/gi, '')
+      .replace(/\b(?:429|503|502|500|504|404)\b/g, '')
+      .replace(/\b(?:RESOURCE_EXHAUSTED|UNAVAILABLE|DEADLINE_EXCEEDED)\b/g, '')
+      .replace(/\(\s*\)/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const hasStagePrefix = /^[a-z][a-z\s]{2,28}:\s/i.test(cleaned);
+    const message =
+      stageLabel && !hasStagePrefix && !cleaned.toLowerCase().startsWith(stageLabel.toLowerCase())
+        ? `${stageLabel}: ${cleaned}`
+        : cleaned;
     emitProgress({
       stage,
       stageLabel,
-      message: ev.message,
+      message,
       percent: pct,
       ...(totalScenes !== undefined ? { totalScenes } : {}),
       modelUsed: ev.model || modelUsed || resolvedInitialModel,
@@ -2833,7 +2877,7 @@ export async function runCodeToVideoEngine(
               onStatus: (ev) => {
                 forwardLlmStatus('plan', 'Planning video', 22, 23, ev);
               },
-              callTimeoutMs: 35_000,
+              callTimeoutMs: 49_000,
               firstTokenTimeoutMs: 25_000,
               idleTimeoutMs: 20_000,
             });
@@ -2894,7 +2938,7 @@ export async function runCodeToVideoEngine(
                 onStatus: (ev) => {
                   forwardLlmStatus('plan', 'Planning video', 22, 23, ev);
                 },
-                callTimeoutMs: 35_000,
+                callTimeoutMs: 49_000,
                 firstTokenTimeoutMs: 25_000,
                 idleTimeoutMs: 20_000,
               });
@@ -3078,7 +3122,7 @@ export async function runCodeToVideoEngine(
             onStatus: (ev) => {
               forwardLlmStatus('plan', 'Planning video', 22, 23, ev);
             },
-            callTimeoutMs: 30_000,
+            callTimeoutMs: 42_000,
             firstTokenTimeoutMs: 22_000,
             idleTimeoutMs: 18_000,
           });
@@ -3136,7 +3180,7 @@ export async function runCodeToVideoEngine(
               onStatus: (ev) => {
                 forwardLlmStatus('plan', 'Planning video', 22, 23, ev);
               },
-              callTimeoutMs: 30_000,
+              callTimeoutMs: 42_000,
               firstTokenTimeoutMs: 22_000,
               idleTimeoutMs: 18_000,
             });
@@ -3350,7 +3394,10 @@ export async function runCodeToVideoEngine(
           skillDirectionNotes: skillDirectionNotes || undefined,
         });
 
-        const writeTimeoutMs = analysis.targetSeconds > 60 ? 120_000 : 100_000;
+        const writeTimeoutMs =
+          analysis.targetSeconds > 60
+            ? CODE_VIDEO_STAGE_BUDGET_MS.codeWriteLong
+            : CODE_VIDEO_STAGE_BUDGET_MS.codeWriteShort;
         const writeModel = modelUsed || input.model;
         const writeMaxOut = resolveCappedModelOutputTokenLimit(
           writeModel || resolvedInitialModel,
@@ -3494,7 +3541,9 @@ export async function runCodeToVideoEngine(
               modelUsed = compactCall.res.modelUsed || compactTargetModel;
             }
           } catch (err) {
-            if (err instanceof DOMException && err.name === 'AbortError') throw err;
+            if ((err instanceof DOMException && err.name === 'AbortError') || err instanceof LlmAuthError) {
+              throw err;
+            }
           }
         }
 
@@ -3629,7 +3678,7 @@ export async function runCodeToVideoEngine(
               creativePlan.scenes.length
             );
           },
-          callTimeoutMs: 65_000,
+          callTimeoutMs: Math.max(85_000, CODE_VIDEO_STAGE_BUDGET_MS.repairAllowance),
           firstTokenTimeoutMs: 40_000,
           idleTimeoutMs: 25_000,
         });
@@ -3678,7 +3727,7 @@ export async function runCodeToVideoEngine(
               provider,
               transport: input.transport,
               candidateCount: 1,
-              callTimeoutMs: 65_000,
+              callTimeoutMs: Math.max(85_000, CODE_VIDEO_STAGE_BUDGET_MS.repairAllowance),
               firstTokenTimeoutMs: 40_000,
               idleTimeoutMs: 25_000,
             });
@@ -3695,7 +3744,9 @@ export async function runCodeToVideoEngine(
               modelUsed = repairRetryCall.res.modelUsed || usedThisRepair;
             }
           } catch (err) {
-            if (err instanceof DOMException && err.name === 'AbortError') throw err;
+            if ((err instanceof DOMException && err.name === 'AbortError') || err instanceof LlmAuthError) {
+              throw err;
+            }
           }
         }
 
@@ -3807,108 +3858,120 @@ export async function runCodeToVideoEngine(
         8192
       );
       const tPol0 = performance.now();
-      const polishCall = await executeStreamTextCall({
-        label: 'code-video-polish',
-        stage: 'Polishing motion',
-        prompt: polishPrompts.prompt,
-        systemInstruction: polishPrompts.systemInstruction,
-        model: polishModel,
-        maxOutputTokens: polishMaxOut,
-        temperature: 0.25,
-        responseMimeType: 'text/plain',
-        signal: input.signal,
-        suppressSwitchToast: input.suppressSwitchToast,
-        backupEnabled: input.backupEnabled,
-        fallbackOrder: input.fallbackOrder,
-        deadline,
-        report,
-        provider,
-        transport: input.transport,
-        candidateCount,
-        onStatus: (ev) => {
-          forwardLlmStatus('scenes', 'Polishing motion', 92, 92, ev, creativePlan.scenes.length);
-        },
-        callTimeoutMs: 80_000,
-        firstTokenTimeoutMs: 45_000,
-        idleTimeoutMs: 25_000,
-      });
-      report.recordCall(
-        polishCall.res,
-        'code-video-polish',
-        polishCall.startAbsMs,
-        false,
-        'Polishing motion',
-        polishMaxOut
-      );
-      report.recordStageTime('polish', performance.now() - tPol0);
-      modelUsed = polishCall.res.modelUsed || modelUsed;
+      try {
+        const polishCall = await executeStreamTextCall({
+          label: 'code-video-polish',
+          stage: 'Polishing motion',
+          prompt: polishPrompts.prompt,
+          systemInstruction: polishPrompts.systemInstruction,
+          model: polishModel,
+          maxOutputTokens: polishMaxOut,
+          temperature: 0.25,
+          responseMimeType: 'text/plain',
+          signal: input.signal,
+          suppressSwitchToast: input.suppressSwitchToast,
+          backupEnabled: input.backupEnabled,
+          fallbackOrder: input.fallbackOrder,
+          deadline,
+          report,
+          provider,
+          transport: input.transport,
+          candidateCount,
+          onStatus: (ev) => {
+            forwardLlmStatus('scenes', 'Polishing motion', 92, 92, ev, creativePlan.scenes.length);
+          },
+          callTimeoutMs: CODE_VIDEO_STAGE_BUDGET_MS.polish,
+          firstTokenTimeoutMs: 45_000,
+          idleTimeoutMs: 25_000,
+        });
+        report.recordCall(
+          polishCall.res,
+          'code-video-polish',
+          polishCall.startAbsMs,
+          false,
+          'Polishing motion',
+          polishMaxOut
+        );
+        report.recordStageTime('polish', performance.now() - tPol0);
+        modelUsed = polishCall.res.modelUsed || modelUsed;
 
-      let polishRawText = polishCall.res.text;
-      if (polishCall.res.finishReason === 'MAX_TOKENS' && !deadline.isExpired(6000)) {
-        report.codeTruncationCount = (report.codeTruncationCount ?? 0) + 1;
-        const retryPolishCap = resolveCappedModelOutputTokenLimit(
-          modelUsed || resolvedInitialModel,
-          availModels,
-          8192
-        );
-        report.addWarning(
-          `Polish call on ${modelUsed} hit MAX_TOKENS; retrying once with cap=${retryPolishCap}.`
-        );
-        try {
-          const polishRetryCall = await executeStreamTextCall({
-            label: 'code-video-polish-retry',
-            stage: 'Polishing motion',
-            prompt: `${polishPrompts.prompt}\n\nIMPORTANT COMPACTNESS CONSTRAINT: Keep helper code concise so the complete renderFrame(ctx, state, api) program fits within ${retryPolishCap} tokens without truncation.`,
-            systemInstruction: polishPrompts.systemInstruction,
-            model: modelUsed,
-            maxOutputTokens: retryPolishCap,
-            temperature: 0.2,
-            responseMimeType: 'text/plain',
-            signal: input.signal,
-            suppressSwitchToast: input.suppressSwitchToast,
-            backupEnabled: false,
-            deadline,
-            report,
-            provider,
-            transport: input.transport,
-            candidateCount: 1,
-            callTimeoutMs: 80_000,
-            firstTokenTimeoutMs: 45_000,
-            idleTimeoutMs: 25_000,
-          });
-          report.recordCall(
-            polishRetryCall.res,
-            'code-video-polish-retry',
-            polishRetryCall.startAbsMs,
-            false,
-            'Polishing motion',
-            retryPolishCap
+        let polishRawText = polishCall.res.text;
+        if (polishCall.res.finishReason === 'MAX_TOKENS' && !deadline.isExpired(6000)) {
+          report.codeTruncationCount = (report.codeTruncationCount ?? 0) + 1;
+          const retryPolishCap = resolveCappedModelOutputTokenLimit(
+            modelUsed || resolvedInitialModel,
+            availModels,
+            8192
           );
-          if (polishRetryCall.res.text.trim()) {
-            polishRawText = polishRetryCall.res.text;
-            modelUsed = polishRetryCall.res.modelUsed || modelUsed;
+          report.addWarning(
+            `Polish call on ${modelUsed} hit MAX_TOKENS; retrying once with cap=${retryPolishCap}.`
+          );
+          try {
+            const polishRetryCall = await executeStreamTextCall({
+              label: 'code-video-polish-retry',
+              stage: 'Polishing motion',
+              prompt: `${polishPrompts.prompt}\n\nIMPORTANT COMPACTNESS CONSTRAINT: Keep helper code concise so the complete renderFrame(ctx, state, api) program fits within ${retryPolishCap} tokens without truncation.`,
+              systemInstruction: polishPrompts.systemInstruction,
+              model: modelUsed,
+              maxOutputTokens: retryPolishCap,
+              temperature: 0.2,
+              responseMimeType: 'text/plain',
+              signal: input.signal,
+              suppressSwitchToast: input.suppressSwitchToast,
+              backupEnabled: false,
+              deadline,
+              report,
+              provider,
+              transport: input.transport,
+              candidateCount: 1,
+              callTimeoutMs: CODE_VIDEO_STAGE_BUDGET_MS.polish,
+              firstTokenTimeoutMs: 45_000,
+              idleTimeoutMs: 25_000,
+            });
+            report.recordCall(
+              polishRetryCall.res,
+              'code-video-polish-retry',
+              polishRetryCall.startAbsMs,
+              false,
+              'Polishing motion',
+              retryPolishCap
+            );
+            if (polishRetryCall.res.text.trim()) {
+              polishRawText = polishRetryCall.res.text;
+              modelUsed = polishRetryCall.res.modelUsed || modelUsed;
+            }
+          } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') throw err;
           }
-        } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') throw err;
         }
-      }
 
-      const polishCheck = validateAndSmokeTest({
-        rawCode: polishRawText,
-        plan: creativePlan,
-        aspect: input.aspect,
-        width,
-        height,
-        fps,
-        lowEndMode: Boolean(input.lowEndMode),
-      });
-      if (polishCheck.ok) {
-        finalCode = polishCheck.code;
-        report.qualityFixes += 1;
-      } else {
+        const polishCheck = validateAndSmokeTest({
+          rawCode: polishRawText,
+          plan: creativePlan,
+          aspect: input.aspect,
+          width,
+          height,
+          fps,
+          lowEndMode: Boolean(input.lowEndMode),
+        });
+        if (polishCheck.ok) {
+          finalCode = polishCheck.code;
+          report.qualityFixes += 1;
+        } else {
+          polishSkippedReason =
+            polishCheck.errors[0] || 'Polish output failed verification; kept verified code.';
+          report.reviewSkippedReason = polishSkippedReason;
+        }
+      } catch (err) {
+        if ((err instanceof DOMException && err.name === 'AbortError') || err instanceof LlmAuthError) {
+          throw err;
+        }
+        report.recordStageTime('polish', performance.now() - tPol0);
         polishSkippedReason =
-          polishCheck.errors[0] || 'Polish output failed verification; kept verified code.';
+          'Optional AI polish pass skipped after temporary slowdown; kept verified video code.';
         report.reviewSkippedReason = polishSkippedReason;
+        report.addWarning(polishSkippedReason);
+        checkpoint.stages.polish.status = 'SKIPPED';
       }
     }
 

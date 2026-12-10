@@ -51,6 +51,7 @@ import {
   SceneDocument,
 } from '@/lib/sceneSchema';
 import {
+  classifyFatalGenerationError,
   clearUnavailableModelsForKey,
   fetchGeminiModels,
   filterAvailableModelsForKey,
@@ -1093,58 +1094,124 @@ export function NewProjectView() {
 
     const latestProjectId = useAppStore.getState().draft.id;
     const reportBeforeRun = useAppStore.getState().lastGenerationReport;
+    const configuredChain = Array.from(
+      new Set(
+        [
+          modelToUse,
+          ...(latestSettings.backupEnabled !== false ? latestSettings.fallbackOrder ?? [] : []),
+        ].filter(Boolean)
+      )
+    );
 
     try {
-      const { videoCode, sceneDoc, plan, modelUsed, polishMeta } = await generateVideoProject({
-        title: latestDraft.title,
-        mode: toProjectMode(activeMode),
-        inputMode: activeMode,
-        inputContent: activeContent,
-        promptText: activeMode === 'describe' ? activeContent : '',
-        scriptText: activeMode === 'script' ? activeContent : '',
-        uploadedFileName: latestDraft.uploadedFileName,
-        uploadedFileType: latestDraft.uploadedFileType,
-        uploadedImageId: latestDraft.uploadedImageId,
-        uploadedTextContent: '',
-        aspect: latestDraft.aspect,
-        duration: latestDraft.duration,
-        customDurationSeconds: latestDraft.customDurationSeconds,
-        resolution: latestSettings.defaultResolution,
-        model: modelToUse || undefined,
-        lowEndMode: latestSettings.lowEndMode,
-        skill: chosenSkill ? { skill: chosenSkill } : null,
-        styleCard: chosenStyle,
-        signal: controller.signal,
-        projectId: latestProjectId,
-        checkpointStore,
-        resumeCheckpoint: resumableCheckpoint,
-        forceRestart: !resumableCheckpoint,
-        modelSwitched: Boolean(opts?.overrideModel?.trim()),
-        onCheckpointUpdate: (cp) => {
-          activeCheckpointRef.current = cp;
-          setActiveCheckpoint(cp);
-          saveActiveCheckpointRef({
-            jobId: cp.jobId,
-            projectId: cp.projectId,
-            inputFingerprint: cp.inputFingerprint,
-            status: cp.status,
-            updatedAt: cp.updatedAt,
+      let generatedResult: Awaited<ReturnType<typeof generateVideoProject>> | undefined;
+      let autoRecoveryAttempts = 0;
+      const maxAutoRecoveries = 2;
+
+      while (true) {
+        try {
+          generatedResult = await generateVideoProject({
+            title: latestDraft.title,
+            mode: toProjectMode(activeMode),
+            inputMode: activeMode,
+            inputContent: activeContent,
+            promptText: activeMode === 'describe' ? activeContent : '',
+            scriptText: activeMode === 'script' ? activeContent : '',
+            uploadedFileName: latestDraft.uploadedFileName,
+            uploadedFileType: latestDraft.uploadedFileType,
+            uploadedImageId: latestDraft.uploadedImageId,
+            uploadedTextContent: '',
+            aspect: latestDraft.aspect,
+            duration: latestDraft.duration,
+            customDurationSeconds: latestDraft.customDurationSeconds,
+            resolution: latestSettings.defaultResolution,
+            model: modelToUse || undefined,
+            lowEndMode: latestSettings.lowEndMode,
+            skill: chosenSkill ? { skill: chosenSkill } : null,
+            styleCard: chosenStyle,
+            signal: controller.signal,
+            projectId: latestProjectId,
+            checkpointStore,
+            resumeCheckpoint: resumableCheckpoint,
+            forceRestart: !resumableCheckpoint,
+            modelSwitched: Boolean(opts?.overrideModel?.trim()),
+            onCheckpointUpdate: (cp) => {
+              activeCheckpointRef.current = cp;
+              setActiveCheckpoint(cp);
+              saveActiveCheckpointRef({
+                jobId: cp.jobId,
+                projectId: cp.projectId,
+                inputFingerprint: cp.inputFingerprint,
+                status: cp.status,
+                updatedAt: cp.updatedAt,
+              });
+            },
+            onProgress: (p) => {
+              const reserveVoicePct = willAttemptAutoVoice ? 95 : 99;
+              setGenProgress((prev) => ({
+                ...p,
+                percent:
+                  p.stage === 'error'
+                    ? Math.max(prev.percent ?? 0, activeCheckpointRef.current?.lastPercent ?? 0)
+                    : p.percent >= 100
+                      ? reserveVoicePct
+                      : Math.min(reserveVoicePct, Math.max(prev.percent ?? 0, p.percent)),
+              }));
+            },
+            onToast: addToast,
           });
-        },
-        onProgress: (p) => {
-          const reserveVoicePct = willAttemptAutoVoice ? 95 : 99;
+          break;
+        } catch (attemptErr) {
+          if (attemptErr instanceof DOMException && attemptErr.name === 'AbortError') {
+            throw attemptErr;
+          }
+          const fatalCheck = classifyFatalGenerationError(attemptErr, {
+            configuredModels: configuredChain,
+          });
+          if (
+            fatalCheck.fatal ||
+            autoRecoveryAttempts >= maxAutoRecoveries ||
+            controller.signal.aborted
+          ) {
+            throw attemptErr;
+          }
+          autoRecoveryAttempts += 1;
+          resumableCheckpoint = activeCheckpointRef.current ?? resumableCheckpoint;
+          const retryAfter =
+            typeof (attemptErr as { retryAfterSec?: unknown })?.retryAfterSec === 'number'
+              ? (attemptErr as { retryAfterSec: number }).retryAfterSec
+              : undefined;
+          const waitMs =
+            retryAfter !== undefined
+              ? Math.min(25_000, Math.max(3000, Math.round(retryAfter * 1000)))
+              : 4000;
           setGenProgress((prev) => ({
-            ...p,
-            percent:
-              p.stage === 'error'
-                ? Math.max(prev.percent ?? 0, activeCheckpointRef.current?.lastPercent ?? 0)
-                : p.percent >= 100
-                  ? reserveVoicePct
-                  : Math.min(reserveVoicePct, Math.max(prev.percent ?? 0, p.percent)),
+            ...prev,
+            stage: prev.stage === 'idle' || prev.stage === 'error' ? 'plan' : prev.stage,
+            checkpointStage: activeCheckpointRef.current?.currentStage ?? prev.checkpointStage,
+            stageLabel: 'Resuming...',
+            message: `AI took a brief pause — resuming automatically (attempt ${autoRecoveryAttempts} of ${maxAutoRecoveries})...`,
+            percent: Math.max(prev.percent ?? 0, activeCheckpointRef.current?.lastPercent ?? 0),
           }));
-        },
-        onToast: addToast,
-      });
+          await new Promise<void>((resolve, reject) => {
+            if (controller.signal.aborted) {
+              reject(new DOMException('Aborted', 'AbortError'));
+              return;
+            }
+            const timer = setTimeout(() => {
+              controller.signal.removeEventListener('abort', onAbort);
+              resolve();
+            }, waitMs);
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(new DOMException('Aborted', 'AbortError'));
+            };
+            controller.signal.addEventListener('abort', onAbort, { once: true });
+          });
+        }
+      }
+
+      const { videoCode, sceneDoc, plan, modelUsed, polishMeta } = generatedResult;
 
       const provenancePatch = polishMeta
         ? {
@@ -1333,12 +1400,17 @@ export function NewProjectView() {
         });
         latestReport = useAppStore.getState().lastGenerationReport;
       }
+      const fatalCheck = classifyFatalGenerationError(err, {
+        configuredModels: configuredChain,
+      });
       const info = describeGeneratorError(err, {
         currentModel: modelToUse,
         availableModels: models,
         lastReport: latestReport,
       });
-      const friendly = info.message || formatGeneratorError(err);
+      const friendly = fatalCheck.fatal
+        ? fatalCheck.userMessage
+        : info.message || formatGeneratorError(err);
       const savedCp = activeCheckpointRef.current;
       const preservedPct = Math.max(0, Math.min(99, savedCp?.lastPercent ?? 0));
       const completedStages = savedCp
@@ -1773,7 +1845,7 @@ Rules:
     const isKeyOrQuotaErr =
       isAuthErr ||
       Boolean(genErrorInfo?.isRateLimit) ||
-      /key|quota|429|403|permission|settings/i.test(errMsg);
+      /key|quota|limit|backup|429|403|permission|settings/i.test(errMsg);
 
     return (
       <div className="fixed inset-0 z-50 bg-[var(--jx-page)] text-[var(--jx-text)] flex flex-col items-center justify-center p-6 gap-7">
