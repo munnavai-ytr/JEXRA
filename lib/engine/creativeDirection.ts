@@ -206,6 +206,9 @@ export const ALLOWED_TRANSITIONS = [
   'scale-through',
   'wipe-up',
   'zoom-in',
+  'cut',
+  'flash-cut',
+  'dip-to-black',
 ] as const;
 
 export const PORTRAIT_LAYOUTS = [
@@ -357,6 +360,9 @@ export function normalizeTransitionToken(raw: unknown): string | undefined {
   if (clean === 'wipe' || clean === 'smooth-wipe') return 'accent-wipe';
   if (clean === 'slide' || clean === 'push') return 'slide-left';
   if (clean === 'zoom' || clean === 'scale') return 'scale-through';
+  if (clean === 'hard-cut') return 'cut';
+  if (clean === 'flash') return 'flash-cut';
+  if (clean === 'dip-black' || clean === 'dip') return 'dip-to-black';
   return clean;
 }
 

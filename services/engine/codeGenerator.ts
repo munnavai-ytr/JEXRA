@@ -1055,11 +1055,11 @@ Creative Director & Quality Rules:
       ? 'SCRIPT MODE — cover EVERY beatId faithfully in exact chronological order without omitting, translating, or rewriting the user script meaning. Map every beatId to >=1 scene via scenes[i].beatIds.'
       : 'DESCRIBE MODE — turn the user idea into a compelling spoken-narration storyboard first (concise narration per scene in target language) with a crisp hook, clear middle progression, and strong ending payoff.'
   }
-3. Art & Contrast Rules: Pick a cohesive visual mood (reuse looks guidance below), enforce WCAG contrast >= 4.5:1 for text/muted on background/surface, enforce type-size floors (headlineFloorRatio >= 0.07, bodyFloorRatio >= 0.04, captionFloorRatio >= 0.032 relative to min(w,h)), and lock 2-4 transitions from ["crossfade","accent-wipe","slide-left","scale-through","wipe-up","zoom-in"].
+3. Art & Contrast Rules: Pick a cohesive visual mood (reuse looks guidance below), enforce WCAG contrast >= 4.5:1 for text/muted on background/surface, enforce type-size floors (headlineFloorRatio >= 0.07, bodyFloorRatio >= 0.04, captionFloorRatio >= 0.032 relative to min(w,h)), and lock 2-4 transitions from ["crossfade","accent-wipe","slide-left","scale-through","wipe-up","zoom-in","cut","flash-cut","dip-to-black"].
 4. Storyboard Craft & Medium Justification: Choose each scene's \`visualMedium\` ("literal_illustration"|"diagram"|"chart"|"ui_demo"|"kinetic_type"|"geometric_motion"|"metaphor"|"uploaded_image"|"mixed") and matching \`visualNeed\` based on clarity — NEVER repeat \`text_only\` / \`kinetic_type\` beyond <= 30% of scenes.
 5. Runtime Choreography Vocabulary (emit SHORT token names ONLY — runtime handles geometry & animation curves automatically):
    - \`layout\`: choose from [${layoutListText}] — NEVER repeat the same \`layout\` in consecutive scenes!
-   - \`transitionIn\` / \`transitionOut\`: choose from ["crossfade","accent-wipe","slide-left","scale-through","wipe-up","zoom-in"] — NEVER repeat the same \`transitionIn\` in consecutive scenes!
+   - \`transitionIn\` / \`transitionOut\`: choose from ["crossfade","accent-wipe","slide-left","scale-through","wipe-up","zoom-in","cut","flash-cut","dip-to-black"] — NEVER repeat the same \`transitionIn\` in consecutive scenes!
    - \`camera\`: "push-in"|"pan"|"parallax"|"none" (prefer active camera moves "push-in"|"pan"|"parallax" for continuous motion).
    - \`motion\`: short combo token "<entrance>+<idle>" where entrance in (fade-rise|pop|slide-left|slide-right) and idle in (float|pulse|sway|orbit), e.g. "fade-rise+float", "pop+pulse", "slide-left+sway".
    - Scale \`complexity\` ("low"|"medium"|"high") and never repeat \`motif\` consecutively.
@@ -1243,53 +1243,37 @@ RUNTIME ARGUMENTS AVAILABLE:
    title: string,
    images: { uploaded?: ImageBitmap }
 }
-3) api: Deterministic motion graphics toolkit:
-   - Math & Easing: clamp(v, min, max), lerp(a, b, t), invLerp(a, b, v), remap(v, in0, in1, out0, out1), smoothstep(e0, e1, x), easeIn(t), easeOut(t), easeInOut(t), easeOutCubic(t), easeInOutCubic(t), easeOutQuart(t), easeOutExpo(t), easeOutBack(t), easeOutElastic(t), spring(t, damping, stiffness)
-   - Deterministic Random/Noise: rand(seed), createRng(seed), noise1D(x), noise2D(x, y)
-   - Color: rgba(hex, alpha), mixColor(colorA, colorB, t)
-   - Choreography Helpers (STRONGLY PREFERRED — eliminates boilerplate & creates varied dynamic motion):
-     * api.layout(name, state, opts?) -> { name, isPortrait, align, safe, badge, title, hero, caption, stage, accentBar }
-       Responsive non-overlapping rects strictly inside \`safe\` (portrait: \`centered-hero\`, \`stacked-zones\`, \`split-vertical\`, \`data-stage\`, \`rule-of-thirds\`, \`poster\` with \`hero.w\` 41-59% of frame width; landscape: \`split-left\`, \`centered-hero\`, \`split-right\`, \`data-stage\`, \`rule-of-thirds\`, \`poster\`). Every rect has \`.size\` for sizing visuals cleanly inside \`L.hero\`.
-     * api.transition(ctx, state, t, start, end, transIn, transOut, (info) => { ... }, opts?) -> info { active, visible, localT, duration, progress, enter, exit, opacity }
-       Runs smooth 0.4-0.6s scene transitions ("crossfade"|"accent-wipe"|"slide-left"|"scale-through"|"wipe-up"|"zoom-in") and invokes drawFn ONLY when visible. Pass \`{ accentColor }\` in opts for accent wipes!
-     * api.cam(ctx, state, localT, dur, mode, (camState) => { ... }, opts?) & api.cam.layer(ctx, state, localT, dur, depth, drawFn)
-       Applies continuous camera motion ("push-in"|"pan"|"parallax"|"none" gentle breathe) so NO scene ever looks frozen still.
-     * api.motion:
-       - entrance(localT, preset, opts?) -> { alpha, dx, dy, scale } ("fade-rise"|"pop"|"slide-left"|"slide-right")
-       - idle(localT, preset, opts?) -> { dx, dy, scale, rot, pulse } ("float"|"pulse"|"sway"|"orbit") — keeps hero visuals & accents alive throughout the scene!
-       - emphasis(localT, dur, preset, opts?) -> { active, intensity, scale, underlineProgress, glowAlpha }
-       - exit(localT, dur, preset, opts?) -> { progress, alpha, dx, dy, scale }
-       - stagger(index, localT, opts?) -> { alpha, dx, dy, scale } (sequential card/badge/bar stagger)
-       - captionWords(ctx, text, rect, opts?) -> word-by-word highlight + emphasized word tint (auto-handles Bengali/Hindi/Arabic safely!)
-   - Containers & Text (keep text strictly inside bounds):
-     * getSafeRect(state, opts?) -> { x, y, w, h, right, bottom, cx, cy, width, height, S, pad }
-     * drawCard(ctx, rect, { radius, fill, stroke, lineWidth, alpha, accentColor, accentSide, accentWidth, shadowColor, shadowBlur, padX, padY }) -> innerRect
-     * drawTextInRect(ctx, text, rect, opts?) -> { fontSize, lines, totalHeight, overflowed }
-     * drawTextBox(ctx, text, opts), measureTextBox(ctx, text, opts)
-     * roundRect, drawPolygon, drawArrow, drawProgressRing, drawGridBackground, drawGlowOrb, drawCoverImage, fontStack, sceneTiming
+3) api: Deterministic motion & directing toolkit:
+   - Math/RNG/Color: clamp, lerp, invLerp, remap, smoothstep, easeIn, easeOut, easeInOut, easeOutCubic, easeInOutCubic, easeOutQuart, easeOutExpo, easeOutBack, easeOutElastic, spring; rand(seed), createRng(seed), noise1D(x), noise2D(x,y); rgba(hex,alpha), mixColor(a,b,t)
+   - Directing & World Helpers (SCENE = SHOT):
+     * api.shot(ctx, state, localT, dur, shot, drawWorld) -> frames a directed world camera. shot={ size:"wide"|"medium"|"close"|"extreme-close"|"insert", focus:{x,y}, move:"push-in"|"pull-out"|"pan-left"|"pan-right"|"tilt-up"|"tilt-down"|"whip"|"handheld"|"creep", roll?, shake? }. Draw world backgrounds oversized (-0.6W..1.6W, -0.6H..1.6H) so camera moves never reveal edges.
+     * api.actor.draw(ctx, o) -> {x,y,w,h}: o={ x, y, h, pose, toPose?, blend?, expression, facing, colors:{skin,hair,top,bottom,outline}, lookAt?, t, silhouette? }. Poses: idle|talk|walk|run|point|shock|cheer|think|scared|sleep. Expressions: neutral|happy|sad|angry|surprised|scared|smirk|sly. api.actor.castShadow(ctx, o, wall, color?, alpha?) casts flattened ground/wall shadow.
+     * api.light: mood(name)->{bgTop,bgBottom,ambient,accent,shadow} (day|night|golden|danger|calm|neutral), vignette(ctx,state,str,col?), spot(ctx,x,y,r,{color,intensity}), cone(ctx,x,y,ang,spread,len,{color,intensity}), darkness(ctx,state,lvl,holes?), grain(ctx,state,amt), flash(ctx,state,alpha,col?).
+     * api.transition(ctx, state, t, start, end, transIn, transOut, drawFn, opts?) -> info {active,visible,localT,duration,progress,enter,exit,opacity}. Presets: crossfade|accent-wipe|slide-left|scale-through|wipe-up|zoom-in|cut|flash-cut|dip-to-black. Pass {accentColor} in opts.
+     * api.cam(ctx, state, localT, dur, mode, fn, opts?) & api.cam.layer(ctx, state, localT, dur, depth, fn) remain available.
+     * api.motion: entrance(localT,preset,opts?), idle(localT,preset,opts?), emphasis(localT,dur,preset,opts?), exit(localT,dur,preset,opts?), stagger(idx,localT,opts?), captionWords(ctx,text,rect,opts?).
+     * api.layout(name, state, opts?) -> {name,isPortrait,align,safe,badge,title,hero,caption,stage,accentBar} (use ONLY for text/chart/infographic scenes; portrait: centered-hero|stacked-zones|split-vertical|data-stage|rule-of-thirds|poster; landscape: split-left|centered-hero|split-right|data-stage|rule-of-thirds|poster).
+   - Containers & Text: getSafeRect(state,opts?), drawCard(ctx,rect,opts)->inner, drawTextInRect(ctx,text,rect,opts), drawTextBox, measureTextBox, roundRect, drawPolygon, drawArrow, drawProgressRing, drawGridBackground, drawGlowOrb, drawCoverImage, fontStack, sceneTiming.
 
-PREFERRED IDIOMATIC SCENE LOOP:
+SCENE = SHOT LOOP (world & actors inside api.shot; captions & titles in screen space after):
   for (const sc of SCENES) {
     api.transition(ctx, state, state.t, sc.start, sc.end, sc.transitionIn, sc.transitionOut, function(info) {
-      const L = api.layout(sc.layout, state);
-      api.cam(ctx, state, info.localT, info.duration, sc.camera, function() {
-        const ent = api.motion.entrance(info.localT, sc.entrance);
-        const idl = api.motion.idle(info.localT, sc.idle, { S: L.safe.S });
-        const emp = api.motion.emphasis(info.localT, info.duration, sc.emphasis);
-        // Render L.badge (with stagger(0)), L.title, custom Canvas 2D illustration/chart/diagram inside L.hero (scaled/shifted by idl), and L.caption (drawCard + motion.captionWords or drawTextInRect)!
+      api.shot(ctx, state, info.localT, info.duration, sc.shot, function() {
+        // Draw oversized sky/room (-0.6W..1.6W) using api.light.mood(...), reusable props, api.actor.castShadow + api.actor.draw, and api.light.spot/cone/darkness
       });
+      // Screen-space captions/titles AFTER api.shot using api.getSafeRect, api.drawCard + api.motion.captionWords / api.drawTextInRect (use api.layout ONLY for text/chart/infographic scenes)
     }, { accentColor: PAL.accent });
   }
 
 NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
 1. NEVER use window, document, globalThis, self, fetch, XMLHttpRequest, WebSocket, localStorage, indexedDB, eval, Function, import, export, setTimeout, setInterval, requestAnimationFrame, navigator, location, __proto__, constructor, prototype, or HTML tags.
 2. MUST BE 100% DETERMINISTIC from state.t: Precompute static particle/node arrays ONCE at top level using api.createRng(12345). Inside renderFrame(ctx, state, api), NEVER mutate shared global scene arrays or depend on previous frames.
-3. SAFE LAYOUT & NO COLLISIONS: ALWAYS use \`api.layout(sc.layout, state)\` to position \`L.badge\`, \`L.title\`, \`L.hero\`, and \`L.caption\` rather than repeating one fixed Y coordinate across scenes! Keep entrance slide travel gentle (\`<= L.safe.S * 0.05\`).
+3. DIRECTED SHOT VARIETY & SAFE SCREEN OVERLAYS: Vary \`shot.size\` and \`shot.move\` via \`api.shot\` (never repeat the same \`size\` AND \`move\` twice in a row; for 6+ scenes include at least one \`wide\` and one \`close\` or \`extreme-close\`). Draw captions/HUD after \`api.shot\` inside \`api.getSafeRect(state)\`; use \`api.layout(sc.layout, state)\` ONLY on text/chart/infographic scenes. Keep entrance travel <= safe.S * 0.05.
 4. CARDS & INTERNAL PADDING: Whenever drawing a card, call \`const inner = api.drawCard(ctx, cardRect, ...)\` and render text inside \`inner\` using \`api.drawTextInRect\` or \`api.motion.captionWords\`. Never place text at \`card.x\` with \`align: 'center'\`.
-5. CONTINUOUS INNER-SCENE MOTION: Use \`api.cam\` + \`api.motion.idle\` + \`api.motion.stagger\` so every scene has continuous living motion (drifting particles/grid, floating/pulsing hero visuals, animated progress gauges/bars, word highlights) — NEVER leave any scene visually static for >1s.
-6. ZERO BLANK FRAMES & REAL TRANSITIONS: Paint a full opaque multi-stop background gradient + subtle drifting \`drawGridBackground\` / \`drawGlowOrb\` across [0, duration] BEFORE drawing scenes. Execute each scene's planned \`transitionIn\` / \`transitionOut\` through \`api.transition(...)\` (not raw opacity fade alone!).
-7. BESPOKE CANVAS 2D PRIMITIVES: Match each scene's \`visualMedium\`, \`motif\`, and optional \`visual\` inside \`L.hero\`/\`L.stage\`. Every object is drawn in code from Canvas 2D primitives (paths, arcs, gradients, shadows); define each recurring object once as a function and reuse it so it looks the same across scenes.
-8. TYPOGRAPHY & LANGUAGE SAFETY: Use \`api.drawTextInRect\`, \`api.motion.captionWords\`, or \`api.drawTextBox\` with \`fontFamily: "${plan.fontFamily}"\`, \`language: "${plan.language}"\`, ${isComplexIndicOrArabic ? 'lineHeight >= 1.34' : 'lineHeight >= 1.24'}, readable mobile font sizes (titles >= \`L.safe.S * 0.052\`, body >= \`L.safe.S * 0.032\`), and NEVER emit raw \`ctx.fillText\` or English placeholder text inside non-English scenes.`;
+5. CONTINUOUS MOTION, WORLD CONSISTENCY & HOOK: Keep every scene alive with \`api.shot\` (never frozen >1s), consistent \`api.actor\` \`colors\` for recurring characters, consistent \`api.light.mood\` (shift only on story beats), and an immediate hook visible on frame 0 (\`t = 0\`, e.g. \`cut\` entry or lit opening).
+6. ZERO BLANK FRAMES & REAL TRANSITIONS: Paint a full opaque multi-stop background gradient across [0, duration] BEFORE drawing scenes. Execute each scene's planned \`transitionIn\` / \`transitionOut\` through \`api.transition(...)\` (not raw opacity fade alone!).
+7. BESPOKE CANVAS 2D PRIMITIVES: Match each scene's \`visualMedium\`, \`motif\`, and optional \`visual\`. Every object is drawn in code from Canvas 2D primitives (paths, arcs, gradients, shadows); define each recurring object once as a function and reuse it so it looks the same across scenes.
+8. TYPOGRAPHY & LANGUAGE SAFETY: Use \`api.drawTextInRect\`, \`api.motion.captionWords\`, or \`api.drawTextBox\` with \`fontFamily: "${plan.fontFamily}"\`, \`language: "${plan.language}"\`, ${isComplexIndicOrArabic ? 'lineHeight >= 1.34' : 'lineHeight >= 1.24'}, readable mobile font sizes (titles >= \`safe.S * 0.052\`, body >= \`safe.S * 0.032\`), and NEVER emit raw \`ctx.fillText\` or English placeholder text inside non-English scenes.`;
 
   const compactDirection = plan.creativeDirection
     ? {
@@ -1370,22 +1354,22 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
 - Mood & Art Direction: ${compactDirection.artDirection} (${compactDirection.contentKind}, motion=${compactDirection.motionLanguage.feel}/${compactDirection.motionLanguage.easingFamily})
 - Palette Roles: bg=${compactDirection.paletteRoles.background}, bgAlt=${compactDirection.paletteRoles.backgroundAlt}, surface=${compactDirection.paletteRoles.surface}, accent=${compactDirection.paletteRoles.accent}, accent2=${compactDirection.paletteRoles.accent2}, text=${compactDirection.paletteRoles.text}, muted=${compactDirection.paletteRoles.muted} (keep contrast >= 4.5:1)
 - Type Floors: headline >= Math.round(safe.S * ${compactDirection.typeSystem.headlineFloorRatio}), body >= Math.round(safe.S * ${compactDirection.typeSystem.bodyFloorRatio}), numbers=${compactDirection.typeSystem.numberTreatment}, emphasis=${compactDirection.typeSystem.keywordEmphasis}
-- Execute EVERY scene's \`layout\` via \`api.layout\`, \`camera\` via \`api.cam\`, \`transitionIn\`/\`transitionOut\` via \`api.transition\`, and \`motion\` via \`api.motion\`.`
+- Execute EVERY scene's \`transitionIn\`/\`transitionOut\` via \`api.transition\`, camera framing via \`api.shot\` (plus \`api.layout\` on text/chart/infographic scenes), and \`motion\` via \`api.motion\`.`
     : '';
 
   const prompt = [
     `Write the complete executable JavaScript Canvas 2D video program for this planned video.`,
     params.hasUploadedImage
-      ? 'Include `if (state.images && state.images.uploaded)` in at least one featured scene using `api.drawCoverImage(ctx, state.images.uploaded, ...)` inside L.hero.'
+      ? 'Include `if (state.images && state.images.uploaded)` in at least one featured scene using `api.drawCoverImage(ctx, state.images.uploaded, ...)`.'
       : '',
     params.skillDirectionNotes
       ? `Skill Visual Direction:\n${params.skillDirectionNotes}`
       : '',
     directionContractBlock,
-    `Match each scene's \`visualMedium\`, \`visualNeed\`, and \`visual\` inside \`L.hero\`/\`L.stage\`: "chart" -> crisp animated data bars/line/gauge using beat numbers; "diagram"/"comparison" -> split contrast panels or node flow; "ui_demo"/"ui" -> localized interface card; "literal_illustration" -> crisp custom Canvas 2D illustration drawn from primitives inside \`L.hero\` sized cleanly to \`L.hero.size * 0.88\` animated with \`api.motion.idle\`; "metaphor" -> animated vector/shape metaphor; "kinetic_type"/"text_only" -> bold poster typography with \`api.motion.captionWords\` or staggered reveal. Maintain palette & visualStyle continuity.`,
+    `Match each scene's \`visualMedium\`, \`visualNeed\`, and \`visual\`: "literal_illustration"/"metaphor" -> directed \`api.shot\` world with oversized backdrop, reusable Canvas 2D objects, \`api.actor\`, and \`api.light\`; "chart"/"diagram"/"comparison"/"ui_demo" -> use \`api.layout\` inside \`L.hero\`/\`L.stage\` with crisp animated data/nodes/UI; "kinetic_type"/"text_only" -> bold poster typography with \`api.motion.captionWords\`. Keep recurring actor colors, prop functions, and lighting mood consistent across scenes.`,
     beatIntelBlock,
     `Creative Plan JSON:\n${planJson}`,
-    `Remember: Output ONLY valid strict-mode JavaScript defining top-level helpers/constants and \`function renderFrame(ctx, state, api)\`. Use \`api.transition\`, \`api.layout\`, \`api.cam\`, \`api.motion\`, \`api.drawCard\`, and \`api.drawTextInRect\`. Do NOT wrap in markdown backticks if possible, and do NOT emit import/export or forbidden browser globals.`,
+    `Remember: Output ONLY valid strict-mode JavaScript defining top-level helpers/constants and \`function renderFrame(ctx, state, api)\`. Use \`api.transition\`, \`api.shot\`, \`api.actor\`, \`api.light\`, \`api.motion\`, \`api.drawCard\`, and \`api.drawTextInRect\` (and \`api.layout\` for text/chart scenes). Do NOT wrap in markdown backticks if possible, and do NOT emit import/export or forbidden browser globals.`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -1406,8 +1390,8 @@ export function buildRepairPrompt(params: {
     : '';
   return {
     systemInstruction: `You are repairing an HTML5 Canvas 2D \`renderFrame(ctx, state, api)\` JavaScript module.
-Fix ALL reported syntax/security/runtime/layout/clipping/padding/overlap issues while keeping all scenes, visual richness, and target language (${params.plan.language}) intact.
-When fixing text clipping, card padding, or overlap issues, use \`const L = api.layout(sc.layout, state)\`, \`const inner = api.drawCard(ctx, cardRect, ...)\`, and \`api.drawTextInRect(ctx, text, rect, opts)\` with \`lineHeight >= 1.34\` for Bengali/Hindi/Arabic.
+Fix ALL reported syntax/security/runtime/layout/clipping/padding/overlap issues while keeping all scenes, \`api.shot\`/\`api.actor\`/\`api.light\` world staging, and target language (${params.plan.language}) intact.
+When fixing text clipping, card padding, or overlap issues, render text inside \`api.getSafeRect(state)\` (or \`api.layout(sc.layout, state)\` for text/chart scenes) with \`const inner = api.drawCard(ctx, cardRect, ...)\` and \`api.drawTextInRect(ctx, text, inner, opts)\` with \`lineHeight >= 1.34\` for Bengali/Hindi/Arabic.
 Output ONLY the complete repaired JavaScript code (no markdown fences, no prose).`,
     prompt: `Errors to fix:\n${params.errors.map((e, i) => `${i + 1}. ${e}`).join('\n')}\n\nTarget dimensions: ${params.width}x${params.height}, duration: ${params.plan.totalDuration}s.${directionNote}\n\nBroken Code:\n${params.brokenCode}`,
   };
@@ -1420,7 +1404,7 @@ function buildBestPolishPrompt(params: {
 }): { systemInstruction: string; prompt: string } {
   return {
     systemInstruction: `You are a Lead Motion Designer reviewing an executable Canvas 2D video program.
-Upgrade visual choreography using \`api.layout\`, \`api.transition\`, \`api.cam\`, and \`api.motion\` (\`entrance\`, \`idle\`, \`emphasis\`, \`stagger\`, \`captionWords\`) so each scene uses varied non-repeating layouts, real 0.4-0.6s transitions, continuous inner-scene motion, balanced framing, and zero text overlap, while respecting \`api.getSafeRect(state)\` and \`api.drawCard\` inner padding via \`api.drawTextInRect\`.
+Upgrade visual directing using \`api.shot\`, \`api.actor\`, \`api.light\`, \`api.transition\` (including \`cut\`, \`flash-cut\`, \`dip-to-black\`), \`api.motion\` (\`entrance\`, \`idle\`, \`emphasis\`, \`stagger\`, \`captionWords\`), and \`api.layout\` (for text/chart scenes) so scenes vary framing & movement, maintain consistent character colors & mood lighting, keep continuous living motion, and avoid text overlap while respecting \`api.getSafeRect(state)\` and \`api.drawCard\` padding.
 Ensure all content matches language "${params.plan.language}" without English placeholders and preserves original script meaning.
 Keep \`function renderFrame(ctx, state, api)\` deterministic and strictly free of DOM/browser globals.
 Output ONLY the complete upgraded JavaScript code.`,

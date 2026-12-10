@@ -29,7 +29,7 @@ import { validateGeneratedVideoCode } from './codeValidator';
 import { GeneratedVideoCode, GeneratedVideoCodeSchema } from './types';
 
 export const CHECKPOINT_VERSION = 1 as const;
-export const CHECKPOINT_FINGERPRINT_VERSION = 2 as const;
+export const CHECKPOINT_FINGERPRINT_VERSION = 3 as const;
 export const ACTIVE_CHECKPOINT_REF_STORAGE_KEY = 'jexra_active_generation_checkpoint_v1';
 
 export const PIPELINE_STAGE_ORDER = [

@@ -164,6 +164,12 @@ function createTrackingMockContext(width: number, height: number) {
     fillStyle: unknown;
     strokeStyle: unknown;
     lineWidth: number;
+    lineCap: string;
+    lineJoin: string;
+    shadowColor: string;
+    shadowBlur: number;
+    shadowOffsetX: number;
+    shadowOffsetY: number;
   }
   const stack: SavedState[] = [];
 
@@ -285,6 +291,12 @@ function createTrackingMockContext(width: number, height: number) {
         fillStyle: ctx.fillStyle,
         strokeStyle: ctx.strokeStyle,
         lineWidth: typeof ctx.lineWidth === 'number' ? ctx.lineWidth : 1,
+        lineCap: String(ctx.lineCap || 'butt'),
+        lineJoin: String(ctx.lineJoin || 'miter'),
+        shadowColor: String(ctx.shadowColor || 'transparent'),
+        shadowBlur: typeof ctx.shadowBlur === 'number' ? ctx.shadowBlur : 0,
+        shadowOffsetX: typeof ctx.shadowOffsetX === 'number' ? ctx.shadowOffsetX : 0,
+        shadowOffsetY: typeof ctx.shadowOffsetY === 'number' ? ctx.shadowOffsetY : 0,
       });
     },
     restore: () => {
@@ -298,6 +310,12 @@ function createTrackingMockContext(width: number, height: number) {
         ctx.fillStyle = prev.fillStyle;
         ctx.strokeStyle = prev.strokeStyle;
         ctx.lineWidth = prev.lineWidth;
+        ctx.lineCap = prev.lineCap;
+        ctx.lineJoin = prev.lineJoin;
+        ctx.shadowColor = prev.shadowColor;
+        ctx.shadowBlur = prev.shadowBlur;
+        ctx.shadowOffsetX = prev.shadowOffsetX;
+        ctx.shadowOffsetY = prev.shadowOffsetY;
       }
     },
     translate: (tx: number, ty: number) => {

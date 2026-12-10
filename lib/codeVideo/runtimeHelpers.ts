@@ -1378,6 +1378,10 @@ function createVideoRuntimeApi() {
   camHelper.run = runWithCamera;
   camHelper.layer = runParallaxLayer;
 
+  function finiteOr(v, fallback) {
+    return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+  }
+
   function normalizeTransName(raw) {
     var s = String(raw || 'crossfade').trim().toLowerCase().replace(/[\s_]+/g, '-');
     if (s === 'accent-wipe' || s === 'wipe' || s === 'smooth-wipe') return 'accent-wipe';
@@ -1385,24 +1389,47 @@ function createVideoRuntimeApi() {
     if (s === 'scale-through' || s === 'scale' || s === 'zoom') return 'scale-through';
     if (s === 'wipe-up' || s === 'wipeup') return 'wipe-up';
     if (s === 'zoom-in' || s === 'zoomin') return 'zoom-in';
+    if (s === 'cut' || s === 'hard-cut') return 'cut';
+    if (s === 'flash-cut' || s === 'flash') return 'flash-cut';
+    if (s === 'dip-to-black' || s === 'dip-black' || s === 'dip') return 'dip-to-black';
     return 'crossfade';
   }
 
   function runSceneTransition(ctx, state, t, start, end, transIn, transOut, drawFn, opts) {
     var o = opts || {};
-    var w = (state && state.width) || 720;
-    var h = (state && state.height) || 1280;
+    var w = Math.max(1, finiteOr(state && state.width, 720));
+    var h = Math.max(1, finiteOr(state && state.height, 1280));
+    var fps = Math.max(12, finiteOr(state && state.fps, 30));
+    var totalDur = finiteOr(state && state.duration, end);
     var dur = Math.max(0.1, end - start);
-    var reqIn = typeof o.inSec === 'number' ? o.inSec : 0.48;
-    var reqOut = typeof o.outSec === 'number' ? o.outSec : 0.46;
-    var ti = dur >= 1.0 ? clamp(reqIn, 0.4, 0.6) : Math.min(0.45, dur * 0.45);
-    var to = dur >= 1.0 ? clamp(reqOut, 0.4, 0.6) : Math.min(0.45, dur * 0.45);
-    var localT = t - start;
-    var active = t >= start - 0.001 && t <= end + 0.001;
-    var enterP = clamp(localT / Math.max(0.05, ti), 0, 1);
-    var exitP = clamp((end - t) / Math.max(0.05, to), 0, 1);
     var nameIn = normalizeTransName(transIn);
     var nameOut = normalizeTransName(transOut || nameIn);
+    var flashDur = clamp(6 / fps, 0.14, 0.28);
+
+    var reqIn = typeof o.inSec === 'number' ? o.inSec : 0.48;
+    var reqOut = typeof o.outSec === 'number' ? o.outSec : 0.46;
+    var ti = nameIn === 'cut'
+      ? 0
+      : nameIn === 'flash-cut'
+        ? Math.min(flashDur, dur * 0.45)
+        : (dur >= 1.0 ? clamp(reqIn, 0.4, 0.6) : Math.min(0.45, dur * 0.45));
+    var to = nameOut === 'cut'
+      ? 0
+      : nameOut === 'flash-cut'
+        ? Math.min(flashDur * 0.5, dur * 0.35)
+        : (dur >= 1.0 ? clamp(reqOut, 0.4, 0.6) : Math.min(0.45, dur * 0.45));
+
+    var localT = t - start;
+    var active = t >= start - 0.001 && t <= end + 0.001;
+    var atFinalEnd = Math.abs(end - totalDur) < 0.01 && Math.abs(t - end) <= 0.001;
+    var enterP = nameIn === 'cut'
+      ? (t >= start - 0.0005 ? 1 : 0)
+      : (nameIn === 'flash-cut' && start <= 0.001 && localT >= 0)
+        ? clamp(Math.max(0.05, localT / Math.max(0.05, ti)), 0, 1)
+        : clamp(localT / Math.max(0.05, ti), 0, 1);
+    var exitP = nameOut === 'cut'
+      ? ((t < end - 0.0005 || atFinalEnd) ? 1 : 0)
+      : clamp((end - t) / Math.max(0.05, to), 0, 1);
 
     var info = {
       active: active,
@@ -1423,9 +1450,25 @@ function createVideoRuntimeApi() {
       return info;
     }
 
-    // Alpha envelope guarantees clean 0 at start/end boundaries across all transition types
-    var alphaIn = nameIn === 'crossfade' ? easeOutCubic(enterP) : smoothstep(0, 0.25, enterP);
-    var alphaOut = nameOut === 'crossfade' ? easeInOutCubic(exitP) : smoothstep(0, 0.28, exitP);
+    // Alpha envelope guarantees clean transitions across all types
+    var alphaIn = nameIn === 'cut'
+      ? 1
+      : nameIn === 'flash-cut'
+        ? (enterP > 0.001 ? 1 : 0)
+        : nameIn === 'dip-to-black'
+          ? smoothstep(0, 0.2, enterP)
+          : nameIn === 'crossfade'
+            ? easeOutCubic(enterP)
+            : smoothstep(0, 0.25, enterP);
+    var alphaOut = nameOut === 'cut'
+      ? 1
+      : nameOut === 'flash-cut'
+        ? (exitP > 0.001 ? 1 : 0)
+        : nameOut === 'dip-to-black'
+          ? smoothstep(0, 0.2, exitP)
+          : nameOut === 'crossfade'
+            ? easeInOutCubic(exitP)
+            : smoothstep(0, 0.28, exitP);
     var alpha = clamp(Math.min(alphaIn, alphaOut), 0, 1);
     info.opacity = alpha;
     info.visible = alpha > 0.004;
@@ -1516,6 +1559,46 @@ function createVideoRuntimeApi() {
         var wy = h - h * easeOutCubic(enterP);
         ctx.fillStyle = rgba(accentColor, 0.85 * (1 - enterP * 0.6));
         ctx.fillRect(0, Math.max(0, wy), w, wipeBarW);
+      } else if (inPhase && nameIn === 'flash-cut') {
+        var fInA = (1 - smoothstep(0, 1, enterP)) * 0.88;
+        if (fInA > 0.01) {
+          ctx.save();
+          ctx.globalAlpha = fInA;
+          ctx.fillStyle = o.flashColor || '#FFFFFF';
+          ctx.fillRect(0, 0, w, h);
+          ctx.restore();
+        }
+      } else if (inPhase && nameIn === 'dip-to-black') {
+        var dInA = 1 - easeOutCubic(enterP);
+        if (dInA > 0.01) {
+          ctx.save();
+          ctx.globalAlpha = dInA;
+          ctx.fillStyle = o.dipColor || '#000000';
+          ctx.fillRect(0, 0, w, h);
+          ctx.restore();
+        }
+      }
+
+      if (outPhase && !inPhase) {
+        if (nameOut === 'flash-cut') {
+          var fOutA = smoothstep(0, 1, 1 - exitP) * 0.88;
+          if (fOutA > 0.01) {
+            ctx.save();
+            ctx.globalAlpha = fOutA;
+            ctx.fillStyle = o.flashColor || '#FFFFFF';
+            ctx.fillRect(0, 0, w, h);
+            ctx.restore();
+          }
+        } else if (nameOut === 'dip-to-black') {
+          var dOutA = 1 - easeInOutCubic(exitP);
+          if (dOutA > 0.01) {
+            ctx.save();
+            ctx.globalAlpha = dOutA;
+            ctx.fillStyle = o.dipColor || '#000000';
+            ctx.fillRect(0, 0, w, h);
+            ctx.restore();
+          }
+        }
       }
     } finally {
       ctx.restore();
@@ -1528,7 +1611,17 @@ function createVideoRuntimeApi() {
   }
   transitionHelper.scene = runSceneTransition;
   transitionHelper.run = runSceneTransition;
-  transitionHelper.names = ['crossfade', 'accent-wipe', 'slide-left', 'scale-through', 'wipe-up', 'zoom-in'];
+  transitionHelper.names = [
+    'crossfade',
+    'accent-wipe',
+    'slide-left',
+    'scale-through',
+    'wipe-up',
+    'zoom-in',
+    'cut',
+    'flash-cut',
+    'dip-to-black'
+  ];
 
   function motionEntrance(localT, preset, opts) {
     var o = opts || {};
@@ -1844,6 +1937,714 @@ function createVideoRuntimeApi() {
     captionWords: motionCaptionWords
   };
 
+  // =========================================================================
+  // 1) api.shot — directed world camera
+  // =========================================================================
+  var SHOT_SIZE_ZOOM = {
+    'wide': 1.0,
+    'medium': 1.25,
+    'close': 1.7,
+    'insert': 2.0,
+    'extreme-close': 2.4
+  };
+
+  function computeShotTransform(state, localT, dur, shot) {
+    var s = shot || {};
+    var w = Math.max(1, finiteOr(state && state.width, 720));
+    var h = Math.max(1, finiteOr(state && state.height, 1280));
+    var S = Math.min(w, h);
+    var d = Math.max(0.05, finiteOr(dur, 4));
+    var t = clamp(finiteOr(localT, 0), 0, d);
+    var p = clamp(t / d, 0, 1);
+    var ep = easeInOutCubic(p);
+
+    var sizeKey = String(s.size || 'wide').trim().toLowerCase().replace(/[\s_]+/g, '-');
+    var baseZoom = SHOT_SIZE_ZOOM[sizeKey] || 1.0;
+
+    var foc = s.focus || {};
+    var fx = clamp(finiteOr(foc.x, 0.5), 0, 1);
+    var fy = clamp(finiteOr(foc.y, 0.5), 0, 1);
+
+    var move = String(s.move || 'creep').trim().toLowerCase().replace(/[\s_]+/g, '-');
+    var zoom = baseZoom;
+    var panX = 0;
+    var panY = 0;
+    var moveRoll = 0;
+
+    if (move === 'push-in' || move === 'pushin' || move === 'zoom-in') {
+      zoom = baseZoom * lerp(1.0, 1.16, easeOutCubic(p));
+    } else if (move === 'pull-out' || move === 'pullout' || move === 'zoom-out') {
+      zoom = baseZoom * lerp(1.0, 0.85, ep);
+    } else if (move === 'pan-left') {
+      panX = lerp(0.045, -0.055, ep) * w;
+      zoom = baseZoom * lerp(1.0, 1.03, ep);
+    } else if (move === 'pan-right' || move === 'pan') {
+      panX = lerp(-0.045, 0.055, ep) * w;
+      zoom = baseZoom * lerp(1.0, 1.03, ep);
+    } else if (move === 'tilt-up') {
+      panY = lerp(0.045, -0.055, ep) * h;
+      zoom = baseZoom * lerp(1.0, 1.03, ep);
+    } else if (move === 'tilt-down') {
+      panY = lerp(-0.045, 0.055, ep) * h;
+      zoom = baseZoom * lerp(1.0, 1.03, ep);
+    } else if (move === 'whip') {
+      var whipP = clamp(t / Math.min(0.45, d * 0.4), 0, 1);
+      var whipSettle = 1 - easeOutCubic(whipP);
+      panX = whipSettle * 0.14 * w;
+      zoom = baseZoom * (1 + 0.08 * whipSettle + 0.03 * p);
+      moveRoll = whipSettle * 2.5;
+    } else if (move === 'handheld') {
+      panX = (Math.sin(t * 1.9) * 0.011 + Math.cos(t * 3.1) * 0.005) * w;
+      panY = (Math.cos(t * 1.6) * 0.011 + Math.sin(t * 2.7) * 0.005) * h;
+      zoom = baseZoom * (1 + 0.025 * p + 0.008 * Math.sin(t * 1.3));
+      moveRoll = Math.sin(t * 1.45) * 0.9;
+    } else if (move === 'parallax') {
+      panX = lerp(-0.035, 0.035, ep) * w;
+      panY = Math.sin(t * 0.9) * 0.008 * h;
+      zoom = baseZoom * lerp(1.0, 1.055, p);
+    } else {
+      // 'creep' / 'none' / fallback: slow 3-6% drift so no hold is ever frozen
+      zoom = baseZoom * lerp(1.0, 1.045, ep);
+      panX = Math.sin(p * Math.PI) * 0.007 * w;
+      panY = lerp(0.006, -0.006, ep) * h;
+    }
+
+    var reqRoll = clamp(finiteOr(s.roll, 0), -6, 6);
+    var rollDeg = clamp(reqRoll + moveRoll, -6, 6);
+    var rollRad = rollDeg * (Math.PI / 180);
+
+    var shakeAmt = clamp(finiteOr(s.shake, 0), 0, 1);
+    var shakePx = shakeAmt * S * 0.016;
+    var sx = shakeAmt > 0
+      ? (Math.sin(t * 47.3) * 0.6 + (noise1D(t * 29.7) * 2 - 1) * 0.4) * shakePx
+      : 0;
+    var sy = shakeAmt > 0
+      ? (Math.cos(t * 53.1) * 0.6 + (noise1D(t * 31.3 + 7.1) * 2 - 1) * 0.4) * shakePx
+      : 0;
+
+    return {
+      size: SHOT_SIZE_ZOOM[sizeKey] ? sizeKey : 'wide',
+      baseZoom: baseZoom,
+      zoom: zoom,
+      focusX: fx,
+      focusY: fy,
+      move: move,
+      rollDeg: rollDeg,
+      rollRad: rollRad,
+      tx: panX + sx,
+      ty: panY + sy,
+      progress: p
+    };
+  }
+
+  function shotHelper(ctx, state, localT, dur, shot, drawWorld) {
+    var w = Math.max(1, finiteOr(state && state.width, 720));
+    var h = Math.max(1, finiteOr(state && state.height, 1280));
+    var info = computeShotTransform(state, localT, dur, shot);
+    ctx.save();
+    try {
+      ctx.translate(w * 0.5 + info.tx, h * 0.5 + info.ty);
+      if (Math.abs(info.rollRad) > 1e-6) ctx.rotate(info.rollRad);
+      ctx.scale(info.zoom, info.zoom);
+      ctx.translate(-w * info.focusX, -h * info.focusY);
+      if (typeof drawWorld === 'function') drawWorld(info);
+    } finally {
+      ctx.restore();
+    }
+    return info;
+  }
+  shotHelper.compute = computeShotTransform;
+  shotHelper.sizes = ['wide', 'medium', 'close', 'extreme-close', 'insert'];
+  shotHelper.moves = [
+    'push-in',
+    'pull-out',
+    'pan-left',
+    'pan-right',
+    'tilt-up',
+    'tilt-down',
+    'whip',
+    'handheld',
+    'creep',
+    'none',
+    'pan',
+    'parallax'
+  ];
+
+  // =========================================================================
+  // 2) api.actor — parametric cartoon character rig
+  // =========================================================================
+  var ACTOR_POSES = {
+    idle:   { lean: 0.0,  hipY: 0.0,   headTilt: 0.0,  aLA: -12, aLF: 14,  aRA: 12,  aRF: 16,  lLA: -6,  lLK: 4,   lRA: 6,   lRK: 4,   mouth: 0.05, eyeY: 1.0 },
+    talk:   { lean: 0.04, hipY: 0.0,   headTilt: -0.05,aLA: -18, aLF: 35,  aRA: 55,  aRF: 52,  lLA: -7,  lLK: 5,   lRA: 8,   lRK: 6,   mouth: 0.65, eyeY: 1.0 },
+    walk:   { lean: 0.08, hipY: -0.01, headTilt: 0.03, aLA: -30, aLF: 25,  aRA: 32,  aRF: 22,  lLA: 28,  lLK: -18, lRA: -26, lRK: -22, mouth: 0.1,  eyeY: 1.0 },
+    run:    { lean: 0.22, hipY: 0.02,  headTilt: -0.06,aLA: -52, aLF: 78,  aRA: 60,  aRF: 72,  lLA: 48,  lLK: -45, lRA: -42, lRK: -55, mouth: 0.35, eyeY: 1.0 },
+    point:  { lean: 0.06, hipY: 0.0,   headTilt: -0.04,aLA: -14, aLF: 18,  aRA: 95,  aRF: 8,   lLA: -10, lLK: 5,   lRA: 12,  lRK: 6,   mouth: 0.2,  eyeY: 1.0 },
+    shock:  { lean: -0.14,hipY: 0.03,  headTilt: -0.1, aLA: 132, aLF: 45,  aRA: 138, aRF: -40, lLA: -14, lLK: -12, lRA: 16,  lRK: -14, mouth: 0.95, eyeY: 1.3 },
+    cheer:  { lean: -0.06,hipY: -0.04, headTilt: -0.08,aLA: 152, aLF: -25, aRA: 158, aRF: 22,  lLA: -12, lLK: 8,   lRA: 14,  lRK: 8,   mouth: 0.85, eyeY: 1.1 },
+    think:  { lean: 0.03, hipY: 0.01,  headTilt: 0.12, aLA: -15, aLF: 65,  aRA: 45,  aRF: 112, lLA: -5,  lLK: 4,   lRA: 8,   lRK: 6,   mouth: 0.05, eyeY: 0.85 },
+    scared: { lean: -0.12,hipY: 0.06,  headTilt: -0.05,aLA: 55,  aLF: 88,  aRA: 62,  aRF: 92,  lLA: -16, lLK: -26, lRA: 18,  lRK: -28, mouth: 0.78, eyeY: 1.28 },
+    sleep:  { lean: 0.16, hipY: 0.04,  headTilt: 0.28, aLA: -8,  aLF: 16,  aRA: 8,   aRF: 18,  lLA: -4,  lLK: 6,   lRA: 5,   lRK: 6,   mouth: 0.25, eyeY: 0.12 }
+  };
+
+  function evalActorPose(poseName, t) {
+    var key = String(poseName || 'idle').trim().toLowerCase();
+    var p = ACTOR_POSES[key] || ACTOR_POSES.idle;
+    var breathe = Math.sin(t * 2.4) * 0.008;
+    var r = {
+      lean: p.lean + Math.sin(t * 1.8) * 0.012,
+      hipY: p.hipY + breathe,
+      headTilt: p.headTilt + Math.sin(t * 1.4) * 0.015,
+      aLA: p.aLA,
+      aLF: p.aLF,
+      aRA: p.aRA,
+      aRF: p.aRF,
+      lLA: p.lLA,
+      lLK: p.lLK,
+      lRA: p.lRA,
+      lRK: p.lRK,
+      mouth: p.mouth,
+      eyeY: p.eyeY
+    };
+    if (key === 'walk') {
+      var ws = Math.sin(t * 5.2);
+      r.lLA = ws * 32;
+      r.lRA = -ws * 32;
+      r.lLK = ws > 0 ? -ws * 16 : -26;
+      r.lRK = ws < 0 ? ws * 16 : -26;
+      r.aLA = -ws * 34;
+      r.aRA = ws * 34;
+      r.hipY += Math.abs(ws) * -0.018;
+    } else if (key === 'run') {
+      var rs = Math.sin(t * 8.6);
+      r.lLA = rs * 50;
+      r.lRA = -rs * 50;
+      r.lLK = rs > 0 ? -25 : -68;
+      r.lRK = rs < 0 ? -25 : -68;
+      r.aLA = -rs * 58;
+      r.aRA = rs * 58;
+      r.hipY += Math.abs(rs) * -0.032;
+    } else if (key === 'talk') {
+      r.aRA += Math.sin(t * 6.0) * 14;
+      r.aRF += Math.cos(t * 6.0) * 12;
+      r.mouth = 0.35 + 0.55 * (0.5 + 0.5 * Math.sin(t * 11.5));
+    } else if (key === 'cheer') {
+      r.hipY += -Math.abs(Math.sin(t * 5.5)) * 0.035;
+      r.aLA += Math.sin(t * 7.0) * 10;
+      r.aRA += Math.cos(t * 7.0) * 10;
+    } else if (key === 'scared') {
+      r.lean += Math.sin(t * 24) * 0.025;
+      r.headTilt += Math.cos(t * 22) * 0.025;
+    }
+    return r;
+  }
+
+  function actorDraw(ctx, o) {
+    var opt = o || {};
+    var ax = finiteOr(opt.x, 0);
+    var ay = finiteOr(opt.y, 0);
+    var H = Math.max(8, finiteOr(opt.h, 160));
+    var facing = opt.facing === -1 ? -1 : 1;
+    var t = finiteOr(opt.t, 0);
+    var blend = clamp(finiteOr(opt.blend, 0), 0, 1);
+    var silColor = typeof opt.silhouette === 'string' && opt.silhouette.trim() ? opt.silhouette.trim() : null;
+
+    var cols = opt.colors || {};
+    var cSkin = silColor || cols.skin || '#F4C7A1';
+    var cHair = silColor || cols.hair || '#262129';
+    var cTop = silColor || cols.top || '#3B82F6';
+    var cBottom = silColor || cols.bottom || '#1E293B';
+    var cOutline = silColor || cols.outline || '#0F172A';
+
+    var pA = evalActorPose(opt.pose, t);
+    var pB = evalActorPose(opt.toPose || opt.pose, t);
+    var pose = {
+      lean: lerp(pA.lean, pB.lean, blend),
+      hipY: lerp(pA.hipY, pB.hipY, blend),
+      headTilt: lerp(pA.headTilt, pB.headTilt, blend),
+      aLA: lerp(pA.aLA, pB.aLA, blend),
+      aLF: lerp(pA.aLF, pB.aLF, blend),
+      aRA: lerp(pA.aRA, pB.aRA, blend),
+      aRF: lerp(pA.aRF, pB.aRF, blend),
+      lLA: lerp(pA.lLA, pB.lLA, blend),
+      lLK: lerp(pA.lLK, pB.lLK, blend),
+      lRA: lerp(pA.lRA, pB.lRA, blend),
+      lRK: lerp(pA.lRK, pB.lRK, blend),
+      mouth: lerp(pA.mouth, pB.mouth, blend),
+      eyeY: lerp(pA.eyeY, pB.eyeY, blend)
+    };
+
+    var lw = clamp(H * 0.015, 1.0, 5.0);
+    var headR = H * 0.13;
+    var torsoH = H * 0.30;
+    var legLen1 = H * 0.18;
+    var legLen2 = H * 0.17;
+    var armLen1 = H * 0.14;
+    var armLen2 = H * 0.13;
+    var limbW = H * 0.056;
+    var legW = H * 0.068;
+
+    var hipPosY = ay - H * 0.38 + pose.hipY * H;
+    var hipPosX = ax;
+    var shoulderX = hipPosX + Math.sin(pose.lean) * torsoH * facing;
+    var shoulderY = hipPosY - Math.cos(pose.lean) * torsoH;
+    var neckH = H * 0.03;
+    var headX = shoulderX + Math.sin(pose.lean + pose.headTilt) * (neckH + headR) * facing;
+    var headY = shoulderY - Math.cos(pose.lean + pose.headTilt) * (neckH + headR);
+
+    var deg2rad = Math.PI / 180;
+    function limbPts(sx, sy, deg1, deg2, len1, len2) {
+      var a1 = deg1 * deg2rad;
+      var a2 = (deg1 + deg2) * deg2rad;
+      var jx = sx + Math.sin(a1) * len1 * facing;
+      var jy = sy + Math.cos(a1) * len1;
+      var ex = jx + Math.sin(a2) * len2 * facing;
+      var ey = jy + Math.cos(a2) * len2;
+      return { jx: jx, jy: jy, ex: ex, ey: ey };
+    }
+
+    function strokeLimb(sx, sy, jx, jy, ex, ey, thickness, fillCol) {
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(jx, jy);
+      ctx.lineTo(ex, ey);
+      ctx.lineWidth = thickness + lw * 2;
+      ctx.strokeStyle = cOutline;
+      ctx.stroke();
+      if (!silColor) {
+        ctx.lineWidth = thickness;
+        ctx.strokeStyle = fillCol;
+        ctx.stroke();
+      }
+    }
+
+    var armBack = limbPts(shoulderX - facing * H * 0.04, shoulderY + H * 0.04, pose.aLA, pose.aLF, armLen1, armLen2);
+    var armFront = limbPts(shoulderX + facing * H * 0.04, shoulderY + H * 0.04, pose.aRA, pose.aRF, armLen1, armLen2);
+    var legBack = limbPts(hipPosX - facing * H * 0.045, hipPosY, pose.lLA, pose.lLK, legLen1, legLen2);
+    var legFront = limbPts(hipPosX + facing * H * 0.045, hipPosY, pose.lRA, pose.lRK, legLen1, legLen2);
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = lw;
+
+    // 1. Back arm + hand
+    strokeLimb(shoulderX - facing * H * 0.04, shoulderY + H * 0.04, armBack.jx, armBack.jy, armBack.ex, armBack.ey, limbW, cTop);
+    ctx.beginPath();
+    ctx.arc(armBack.ex, armBack.ey, limbW * 0.56, 0, Math.PI * 2);
+    ctx.fillStyle = cSkin;
+    ctx.fill();
+    if (!silColor) {
+      ctx.strokeStyle = cOutline;
+      ctx.lineWidth = lw * 0.85;
+      ctx.stroke();
+    }
+
+    // 2. Back leg + shoe
+    strokeLimb(hipPosX - facing * H * 0.045, hipPosY, legBack.jx, legBack.jy, legBack.ex, legBack.ey, legW, cBottom);
+    ctx.beginPath();
+    ctx.ellipse(legBack.ex + facing * H * 0.025, legBack.ey + H * 0.014, H * 0.052, H * 0.025, 0, 0, Math.PI * 2);
+    ctx.fillStyle = cOutline;
+    ctx.fill();
+
+    // 3. Front leg + shoe
+    strokeLimb(hipPosX + facing * H * 0.045, hipPosY, legFront.jx, legFront.jy, legFront.ex, legFront.ey, legW, cBottom);
+    ctx.beginPath();
+    ctx.ellipse(legFront.ex + facing * H * 0.025, legFront.ey + H * 0.014, H * 0.052, H * 0.025, 0, 0, Math.PI * 2);
+    ctx.fillStyle = cOutline;
+    ctx.fill();
+
+    // 4. Torso
+    ctx.save();
+    ctx.translate(hipPosX, hipPosY);
+    ctx.rotate(pose.lean * facing);
+    ctx.beginPath();
+    var twTop = H * 0.20;
+    var twBot = H * 0.16;
+    ctx.moveTo(-twTop * 0.5, -torsoH);
+    ctx.lineTo(twTop * 0.5, -torsoH);
+    ctx.quadraticCurveTo(twTop * 0.56, -torsoH * 0.4, twBot * 0.5, 0);
+    ctx.lineTo(-twBot * 0.5, 0);
+    ctx.quadraticCurveTo(-twTop * 0.56, -torsoH * 0.4, -twTop * 0.5, -torsoH);
+    ctx.closePath();
+    ctx.fillStyle = cTop;
+    ctx.fill();
+    if (!silColor) {
+      ctx.lineWidth = lw;
+      ctx.strokeStyle = cOutline;
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 5. Head & Hair
+    ctx.beginPath();
+    ctx.arc(headX, headY, headR, 0, Math.PI * 2);
+    ctx.fillStyle = cSkin;
+    ctx.fill();
+    if (!silColor) {
+      ctx.lineWidth = lw;
+      ctx.strokeStyle = cOutline;
+      ctx.stroke();
+    }
+
+    ctx.beginPath();
+    ctx.arc(headX - facing * headR * 0.06, headY - headR * 0.18, headR * 1.04, Math.PI * 0.92, Math.PI * 2.08);
+    ctx.quadraticCurveTo(headX + facing * headR * 0.3, headY - headR * 0.45, headX - facing * headR * 0.85, headY - headR * 0.08);
+    ctx.closePath();
+    ctx.fillStyle = cHair;
+    ctx.fill();
+    if (!silColor) {
+      ctx.lineWidth = lw * 0.9;
+      ctx.strokeStyle = cOutline;
+      ctx.stroke();
+    }
+
+    // 6. Face (expression + lookAt + blink)
+    if (!silColor) {
+      var expr = String(opt.expression || 'neutral').trim().toLowerCase();
+      var look = opt.lookAt;
+      var gazeX = facing * 0.25;
+      var gazeY = 0;
+      if (look && typeof look.x === 'number' && typeof look.y === 'number' && Number.isFinite(look.x) && Number.isFinite(look.y)) {
+        var dxL = look.x - headX;
+        var dyL = look.y - headY;
+        var lenL = Math.hypot(dxL, dyL) || 1;
+        gazeX = clamp(dxL / lenL, -1, 1);
+        gazeY = clamp(dyL / lenL, -1, 1);
+      }
+
+      var blinkCycle = ((t % 3.6) + 3.6) % 3.6;
+      var blinkMult = blinkCycle > 3.45 ? 0.14 : 1.0;
+      var eyeScaleY = clamp(pose.eyeY * blinkMult, 0.1, 1.35);
+      var browLift = 0;
+      var browTilt = 0;
+      if (expr === 'angry') { browLift = headR * 0.08; browTilt = 0.42; eyeScaleY *= 0.85; }
+      else if (expr === 'sad') { browLift = -headR * 0.06; browTilt = -0.35; }
+      else if (expr === 'surprised') { browLift = -headR * 0.22; browTilt = -0.1; eyeScaleY *= 1.3; }
+      else if (expr === 'scared') { browLift = -headR * 0.2; browTilt = -0.32; eyeScaleY *= 1.25; }
+      else if (expr === 'happy') { browLift = -headR * 0.12; browTilt = 0.05; }
+      else if (expr === 'smirk') { browLift = -headR * 0.05; browTilt = 0.15; eyeScaleY *= 0.88; }
+      else if (expr === 'sly') { browLift = headR * 0.04; browTilt = 0.25; eyeScaleY *= 0.62; }
+
+      var faceCenterX = headX + facing * headR * 0.22;
+      var eyeY = headY - headR * 0.04;
+      var eyeSep = headR * 0.32;
+      var eyeR = Math.max(1.2, headR * 0.17);
+      var eyesX = [faceCenterX - eyeSep * 0.55, faceCenterX + eyeSep * 0.55];
+
+      for (var ei = 0; ei < 2; ei++) {
+        var ex = eyesX[ei];
+        if (eyeScaleY <= 0.2) {
+          ctx.beginPath();
+          ctx.moveTo(ex - eyeR, eyeY);
+          ctx.lineTo(ex + eyeR, eyeY);
+          ctx.lineWidth = Math.max(1, lw * 0.8);
+          ctx.strokeStyle = cOutline;
+          ctx.stroke();
+        } else {
+          ctx.beginPath();
+          ctx.ellipse(ex, eyeY, eyeR, eyeR * eyeScaleY, 0, 0, Math.PI * 2);
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(ex + gazeX * eyeR * 0.34, eyeY + gazeY * eyeR * 0.28, eyeR * 0.52, 0, Math.PI * 2);
+          ctx.fillStyle = cOutline;
+          ctx.fill();
+        }
+        // Brow
+        var bDir = ei === 0 ? 1 : -1;
+        ctx.beginPath();
+        ctx.moveTo(ex - eyeR * 1.1, eyeY - eyeR * 1.45 + browLift - browTilt * bDir * eyeR * 0.6);
+        ctx.lineTo(ex + eyeR * 1.1, eyeY - eyeR * 1.45 + browLift + browTilt * bDir * eyeR * 0.6);
+        ctx.lineWidth = Math.max(1, lw * 0.85);
+        ctx.strokeStyle = cOutline;
+        ctx.stroke();
+      }
+
+      // Mouth
+      var mouthY = headY + headR * 0.38;
+      var mouthW = headR * 0.34;
+      ctx.strokeStyle = cOutline;
+      ctx.fillStyle = cOutline;
+      ctx.lineWidth = Math.max(1, lw * 0.85);
+      ctx.beginPath();
+      if (expr === 'surprised' || expr === 'scared' || pose.mouth > 0.55) {
+        var mh = Math.max(2, headR * 0.2 * clamp(pose.mouth + (expr === 'surprised' ? 0.5 : 0.2), 0.3, 1.1));
+        ctx.ellipse(faceCenterX, mouthY, mouthW * 0.65, mh, 0, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (expr === 'happy') {
+        ctx.arc(faceCenterX, mouthY - mouthW * 0.2, mouthW * 0.9, 0.15 * Math.PI, 0.85 * Math.PI);
+        ctx.stroke();
+      } else if (expr === 'sad' || expr === 'angry') {
+        ctx.arc(faceCenterX, mouthY + mouthW * 0.55, mouthW * 0.85, 1.15 * Math.PI, 1.85 * Math.PI);
+        ctx.stroke();
+      } else if (expr === 'smirk' || expr === 'sly') {
+        ctx.moveTo(faceCenterX - mouthW * 0.7, mouthY);
+        ctx.quadraticCurveTo(faceCenterX + facing * mouthW * 0.2, mouthY + headR * 0.08, faceCenterX + facing * mouthW * 0.8, mouthY - headR * 0.12);
+        ctx.stroke();
+      } else {
+        ctx.moveTo(faceCenterX - mouthW * 0.65, mouthY);
+        ctx.quadraticCurveTo(faceCenterX, mouthY + headR * 0.06, faceCenterX + mouthW * 0.65, mouthY);
+        ctx.stroke();
+      }
+    }
+
+    // 7. Front arm + hand
+    strokeLimb(shoulderX + facing * H * 0.04, shoulderY + H * 0.04, armFront.jx, armFront.jy, armFront.ex, armFront.ey, limbW, cTop);
+    ctx.beginPath();
+    ctx.arc(armFront.ex, armFront.ey, limbW * 0.56, 0, Math.PI * 2);
+    ctx.fillStyle = cSkin;
+    ctx.fill();
+    if (!silColor) {
+      ctx.strokeStyle = cOutline;
+      ctx.lineWidth = lw * 0.85;
+      ctx.stroke();
+    }
+
+    ctx.restore();
+    var boxW = H * 0.56;
+    return {
+      x: ax - boxW * 0.5,
+      y: ay - H,
+      w: boxW,
+      h: H
+    };
+  }
+
+  function actorCastShadow(ctx, o, wall, color, alpha) {
+    var opt = o || {};
+    var wSpec = wall || {};
+    var ax = finiteOr(wSpec.x, finiteOr(opt.x, 0));
+    var ay = finiteOr(wSpec.y, finiteOr(opt.y, 0));
+    var skewX = clamp(finiteOr(wSpec.skewX, 0.45), -2, 2);
+    var scaleY = clamp(finiteOr(wSpec.scaleY, 0.3), -2, 2);
+    var shAlpha = clamp(finiteOr(alpha, 0.32), 0, 1);
+    var shCol = (typeof color === 'string' && color.trim()) ? color.trim() : '#000000';
+    var H = Math.max(8, finiteOr(opt.h, 160));
+
+    ctx.save();
+    try {
+      ctx.globalAlpha *= shAlpha;
+      ctx.translate(ax, ay);
+      ctx.transform(1, 0, skewX, scaleY, 0, 0);
+      var localBox = actorDraw(ctx, {
+        x: 0,
+        y: 0,
+        h: H,
+        pose: opt.pose,
+        toPose: opt.toPose,
+        blend: opt.blend,
+        expression: opt.expression,
+        facing: opt.facing,
+        lookAt: opt.lookAt,
+        t: opt.t,
+        colors: opt.colors,
+        silhouette: shCol
+      });
+      return {
+        x: ax + localBox.x,
+        y: ay + localBox.y * scaleY,
+        w: localBox.w + Math.abs(skewX) * H * 0.5,
+        h: Math.abs(localBox.h * scaleY)
+      };
+    } finally {
+      ctx.restore();
+    }
+  }
+
+  var actorHelper = {
+    draw: actorDraw,
+    castShadow: actorCastShadow,
+    poses: ['idle', 'talk', 'walk', 'run', 'point', 'shock', 'cheer', 'think', 'scared', 'sleep'],
+    expressions: ['neutral', 'happy', 'sad', 'angry', 'surprised', 'scared', 'smirk', 'sly']
+  };
+
+  // =========================================================================
+  // 3) api.light — atmospheric lighting
+  // =========================================================================
+  var LIGHT_MOODS = {
+    day:     { bgTop: '#E8F3FF', bgBottom: '#BFD9F5', ambient: '#FFF8E6', accent: '#F59E0B', shadow: '#264366' },
+    night:   { bgTop: '#070B19', bgBottom: '#131D3A', ambient: '#60A5FA', accent: '#38BDF8', shadow: '#02040B' },
+    golden:  { bgTop: '#2D1A2E', bgBottom: '#8C4327', ambient: '#FDBA74', accent: '#FBBF24', shadow: '#1B0E1E' },
+    danger:  { bgTop: '#1A080C', bgBottom: '#3F1119', ambient: '#FB7185', accent: '#EF4444', shadow: '#0C0305' },
+    calm:    { bgTop: '#0F1C26', bgBottom: '#1D3746', ambient: '#7DD3FC', accent: '#34D399', shadow: '#081018' },
+    neutral: { bgTop: '#111622', bgBottom: '#1F293D', ambient: '#CBD5E1', accent: '#60A5FA', shadow: '#070A11' }
+  };
+
+  function lightVignette(ctx, state, strength, color) {
+    var w = Math.max(1, finiteOr(state && state.width, 720));
+    var h = Math.max(1, finiteOr(state && state.height, 1280));
+    var str = clamp(finiteOr(strength, 0.45), 0, 1);
+    if (str <= 0.002) return;
+    var col = (typeof color === 'string' && color.trim()) ? color.trim() : '#000000';
+    var innerR = Math.max(1, Math.min(w, h) * 0.28);
+    var outerR = Math.max(innerR + 2, Math.hypot(w, h) * 0.56);
+    ctx.save();
+    var grad = ctx.createRadialGradient(w * 0.5, h * 0.5, innerR, w * 0.5, h * 0.5, outerR);
+    grad.addColorStop(0, rgba(col, 0));
+    grad.addColorStop(0.55, rgba(col, str * 0.35));
+    grad.addColorStop(1, rgba(col, str));
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+    ctx.restore();
+  }
+
+  function lightSpot(ctx, x, y, radius, opts) {
+    var o = opts || {};
+    var sx = finiteOr(x, 0);
+    var sy = finiteOr(y, 0);
+    var r = Math.max(1, finiteOr(radius, 120));
+    var intensity = clamp(finiteOr(o.intensity, 0.45), 0, 1);
+    if (intensity <= 0.002) return;
+    var col = (typeof o.color === 'string' && o.color.trim()) ? o.color.trim() : '#FFF7D6';
+    ctx.save();
+    var grad = ctx.createRadialGradient(sx, sy, 0, sx, sy, r);
+    grad.addColorStop(0, rgba(col, intensity));
+    grad.addColorStop(0.45, rgba(col, intensity * 0.42));
+    grad.addColorStop(1, rgba(col, 0));
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(sx, sy, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function lightCone(ctx, x, y, angleRad, spreadRad, length, opts) {
+    var o = opts || {};
+    var ox = finiteOr(x, 0);
+    var oy = finiteOr(y, 0);
+    var ang = finiteOr(angleRad, Math.PI * 0.5);
+    var spread = clamp(finiteOr(spreadRad, 0.45), 0.02, Math.PI * 0.9);
+    var len = Math.max(2, finiteOr(length, 320));
+    var intensity = clamp(finiteOr(o.intensity, 0.4), 0, 1);
+    if (intensity <= 0.002) return;
+    var col = (typeof o.color === 'string' && o.color.trim()) ? o.color.trim() : '#FFF4CC';
+
+    var ex = ox + Math.cos(ang) * len;
+    var ey = oy + Math.sin(ang) * len;
+    ctx.save();
+    var grad = ctx.createLinearGradient(ox, oy, ex, ey);
+    grad.addColorStop(0, rgba(col, intensity));
+    grad.addColorStop(0.55, rgba(col, intensity * 0.35));
+    grad.addColorStop(1, rgba(col, 0));
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(ox, oy);
+    ctx.arc(ox, oy, len, ang - spread * 0.5, ang + spread * 0.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function lightDarkness(ctx, state, level, holes) {
+    var w = Math.max(1, finiteOr(state && state.width, 720));
+    var h = Math.max(1, finiteOr(state && state.height, 1280));
+    var lvl = clamp(finiteOr(level, 0.6), 0, 0.98);
+    if (lvl <= 0.002) return;
+    var darkCol = '#04060E';
+    var validHoles = [];
+    if (Array.isArray(holes)) {
+      for (var i = 0; i < holes.length; i++) {
+        var ho = holes[i];
+        if (ho && typeof ho.x === 'number' && typeof ho.y === 'number') {
+          var hx = finiteOr(ho.x, w * 0.5);
+          var hy = finiteOr(ho.y, h * 0.5);
+          var hr = Math.max(8, finiteOr(ho.r, 120));
+          validHoles.push({ x: hx, y: hy, r: hr });
+        }
+      }
+    }
+
+    ctx.save();
+    if (validHoles.length === 0) {
+      ctx.fillStyle = rgba(darkCol, lvl);
+      ctx.fillRect(0, 0, w, h);
+    } else if (validHoles.length === 1) {
+      var h0 = validHoles[0];
+      var outer = Math.max(h0.r * 1.45, h0.r + 24);
+      var grad = ctx.createRadialGradient(h0.x, h0.y, h0.r * 0.35, h0.x, h0.y, outer);
+      grad.addColorStop(0, rgba(darkCol, 0));
+      grad.addColorStop(0.65, rgba(darkCol, lvl * 0.45));
+      grad.addColorStop(1, rgba(darkCol, lvl));
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+    } else {
+      ctx.beginPath();
+      ctx.rect(0, 0, w, h);
+      for (var hi = 0; hi < validHoles.length; hi++) {
+        var hh = validHoles[hi];
+        ctx.moveTo(hh.x + hh.r, hh.y);
+        ctx.arc(hh.x, hh.y, hh.r, 0, Math.PI * 2, true);
+      }
+      ctx.fillStyle = rgba(darkCol, lvl);
+      ctx.fill('evenodd');
+      for (var fi = 0; fi < validHoles.length; fi++) {
+        var fh = validHoles[fi];
+        var fg = ctx.createRadialGradient(fh.x, fh.y, fh.r * 0.3, fh.x, fh.y, fh.r);
+        fg.addColorStop(0, rgba(darkCol, 0));
+        fg.addColorStop(1, rgba(darkCol, lvl));
+        ctx.fillStyle = fg;
+        ctx.beginPath();
+        ctx.arc(fh.x, fh.y, fh.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  function lightGrain(ctx, state, amount) {
+    var w = Math.max(1, finiteOr(state && state.width, 720));
+    var h = Math.max(1, finiteOr(state && state.height, 1280));
+    var amt = clamp(finiteOr(amount, 0.08), 0, 1);
+    if (amt <= 0.002) return;
+    var fps = Math.max(12, finiteOr(state && state.fps, 30));
+    var frameIdx = Math.floor(finiteOr(state && state.frame, finiteOr(state && state.t, 0) * fps));
+    var rng = createRng(hashSeed('grain_' + frameIdx));
+    var count = Math.round(clamp(amt * 48, 8, 48));
+    ctx.save();
+    for (var i = 0; i < count; i++) {
+      var gx = rng() * w;
+      var gy = rng() * h;
+      var sz = 1 + Math.floor(rng() * 2);
+      ctx.fillStyle = rng() > 0.5 ? rgba('#FFFFFF', amt * 0.22) : rgba('#000000', amt * 0.28);
+      ctx.fillRect(gx, gy, sz, sz);
+    }
+    ctx.restore();
+  }
+
+  function lightFlash(ctx, state, alpha, color) {
+    var w = Math.max(1, finiteOr(state && state.width, 720));
+    var h = Math.max(1, finiteOr(state && state.height, 1280));
+    var a = clamp(finiteOr(alpha, 0), 0, 1);
+    if (a <= 0.002) return;
+    ctx.save();
+    ctx.globalAlpha *= a;
+    ctx.fillStyle = (typeof color === 'string' && color.trim()) ? color.trim() : '#FFFFFF';
+    ctx.fillRect(0, 0, w, h);
+    ctx.restore();
+  }
+
+  function lightMood(name) {
+    var key = String(name || 'neutral').trim().toLowerCase();
+    var m = LIGHT_MOODS[key] || LIGHT_MOODS.neutral;
+    return {
+      bgTop: m.bgTop,
+      bgBottom: m.bgBottom,
+      ambient: m.ambient,
+      accent: m.accent,
+      shadow: m.shadow
+    };
+  }
+
+  var lightHelper = {
+    vignette: lightVignette,
+    spot: lightSpot,
+    cone: lightCone,
+    darkness: lightDarkness,
+    grain: lightGrain,
+    flash: lightFlash,
+    mood: lightMood
+  };
+
   return {
     clamp: clamp,
     lerp: lerp,
@@ -1885,7 +2686,10 @@ function createVideoRuntimeApi() {
     layout: layoutHelper,
     cam: camHelper,
     transition: transitionHelper,
-    motion: motionHelper
+    motion: motionHelper,
+    shot: shotHelper,
+    actor: actorHelper,
+    light: lightHelper
   };
 }
 `;
