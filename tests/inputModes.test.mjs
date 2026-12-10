@@ -13,19 +13,102 @@ import { runSkillDirector } from '../services/engine/skillDirector.ts';
 import {
   generateBasicFallbackProject,
   normalizeAndIsolateVideoInput,
-  runStudioEngine,
+  runCodeToVideoStudioEngine,
 } from '../services/engine/index.ts';
 
-const MOCK_BLUEPRINT_JSON = JSON.stringify({
-  t: 'Mode Test Video',
-  lang: 'en',
-  look: 'fresh',
-  shots: [
-    { k: 'hook', say: 'Opening beat for test.', h: 'Opening **Beat**' },
-    { k: 'statement', say: 'Second beat explains why.', h: 'Core **Message**', sub: 'Focused detail' },
-    { k: 'cta', say: 'Take the next step today.', h: 'Next **Step**', sub: 'Learn more' },
+const MOCK_CREATIVE_PLAN_JSON = JSON.stringify({
+  title: 'Battery Progress',
+  language: 'en',
+  totalDuration: 30,
+  aspect: '16:9',
+  palette: ['#0b1020', '#38bdf8', '#22c55e', '#f8fafc'],
+  creativeDirection: {
+    visualThesis: 'Clean energy comparison with sharp statistics and crisp transitions.',
+    paletteRoles: {
+      background: '#0b1020',
+      backgroundAlt: '#171f36',
+      surface: '#1e293b',
+      accent: '#38bdf8',
+      accent2: '#22c55e',
+      text: '#f8fafc',
+      muted: '#94a3b8',
+    },
+    typeSystem: {
+      headlineFloorRatio: 0.072,
+      bodyFloorRatio: 0.042,
+      captionFloorRatio: 0.034,
+      numberTreatment: 'tabular-bold',
+      keywordEmphasis: 'accent-highlight',
+    },
+    motionLanguage: {
+      feel: 'crisp-editorial',
+      easingFamily: 'ease-out',
+      staggerSec: 0.08,
+    },
+    transitionVocabulary: ['crossfade', 'accent-wipe', 'slide-left'],
+  },
+  scenes: [
+    {
+      id: 'scene_1',
+      label: 'Hook',
+      start: 0,
+      end: 10,
+      narration: 'Solar stations cut outage minutes by 60% across 12 towns.',
+      visualConcept: 'Solar station powering a town grid',
+      primaryText: '60% Outage Drop',
+      secondaryText: 'Solar stations in 12 towns',
+      transition: 'crossfade',
+      composition: { layout: 'hero-center' },
+    },
+    {
+      id: 'scene_2',
+      label: 'Towns',
+      start: 10,
+      end: 20,
+      narration: 'Across 12 towns, Solar reliability surged by 60%.',
+      visualConcept: 'Comparison bars showing 12 towns online',
+      primaryText: '12 Towns Connected',
+      secondaryText: '60% fewer outage minutes',
+      transition: 'accent-wipe',
+      composition: { layout: 'split-left' },
+    },
+    {
+      id: 'scene_3',
+      label: 'Future',
+      start: 20,
+      end: 30,
+      narration: 'Solar storage keeps every town running.',
+      visualConcept: 'Bright battery storage array at sunrise',
+      primaryText: 'Clean Solar Future',
+      secondaryText: '12 towns powered daily',
+      transition: 'slide-left',
+      composition: { layout: 'top-bottom' },
+    },
   ],
 });
+
+const MOCK_RENDER_CODE = `
+function renderFrame(ctx, state, api) {
+  const w = state.width;
+  const h = state.height;
+  const S = Math.min(w, h);
+  ctx.fillStyle = '#0b1020';
+  ctx.fillRect(0, 0, w, h);
+  api.drawGlowOrb(ctx, w * 0.5, h * 0.35, S * 0.34, '#38bdf8', 0.25);
+  api.drawTextBox(ctx, 'Solar 60% 12 towns', {
+    x: w * 0.08,
+    y: h * 0.45,
+    maxWidth: w * 0.84,
+    maxHeight: h * 0.25,
+    fontSize: Math.round(S * 0.068),
+    fontWeight: 700,
+    color: '#f8fafc',
+    align: 'center',
+    language: state.language,
+    fontFamily: 'Inter',
+  });
+}
+`;
 
 test('mode mapping helpers keep backward compatibility with legacy upload projects', () => {
   assert.equal(toContentInputMode('idea'), 'describe');
@@ -188,11 +271,11 @@ test('Script mode Skill Director preserves original script verbatim while applyi
   assert.equal(directorRes.skillBrief?.direction.lookHint, 'fresh');
 });
 
-test('runStudioEngine validates active mode strictly and isolates inactive mode content across Describe, Script, and fallback', async () => {
+test('runCodeToVideoStudioEngine validates active mode strictly and isolates inactive mode content across Describe, Script, and fallback', async () => {
   // 1. Describe mode active with empty promptText MUST fail even when scriptText is filled
   await assert.rejects(
     () =>
-      runStudioEngine({
+      runCodeToVideoStudioEngine({
         title: '',
         mode: 'idea',
         inputMode: 'describe',
@@ -208,7 +291,7 @@ test('runStudioEngine validates active mode strictly and isolates inactive mode 
   // 2. Script mode active with empty scriptText MUST fail even when promptText is filled
   await assert.rejects(
     () =>
-      runStudioEngine({
+      runCodeToVideoStudioEngine({
         title: '',
         mode: 'script',
         inputMode: 'script',
@@ -240,7 +323,7 @@ test('runStudioEngine validates active mode strictly and isolates inactive mode 
   };
 
   const promptsSeen = [];
-  const resScript = await runStudioEngine({
+  const resScript = await runCodeToVideoStudioEngine({
     title: 'Battery Progress',
     mode: 'script',
     inputMode: 'script',
@@ -249,12 +332,14 @@ test('runStudioEngine validates active mode strictly and isolates inactive mode 
     aspect: '16:9',
     duration: '30s',
     resolution: '1080p',
+    backupEnabled: false,
+    forceRestart: true,
     skill: {
       skill: skillObj,
       loadSections: async () => parsed.sections,
     },
-    transport: async (prompt) => {
-      promptsSeen.push(prompt);
+    transport: async (prompt, opts) => {
+      promptsSeen.push(`${opts?.systemInstruction || ''}\n${prompt}`);
       if (prompt.includes('Return ONLY the validated Skill Brief JSON')) {
         return {
           text: JSON.stringify({
@@ -279,8 +364,11 @@ test('runStudioEngine validates active mode strictly and isolates inactive mode 
           raw: null,
         };
       }
+      const text = opts?.responseMimeType === 'application/json'
+        ? MOCK_CREATIVE_PLAN_JSON
+        : MOCK_RENDER_CODE;
       return {
-        text: MOCK_BLUEPRINT_JSON,
+        text,
         modelUsed: 'mock-flash-lite',
         usedFallback: false,
         attempts: 1,
@@ -294,9 +382,9 @@ test('runStudioEngine validates active mode strictly and isolates inactive mode 
   assert.equal(promptsSeen.some((p) => p.includes('INACTIVE_DESCRIBE_TEXT_MUST_NOT_APPEAR')), false);
   assert.ok(promptsSeen.some((p) => p.includes('SCRIPT MODE')));
   assert.ok(promptsSeen.some((p) => p.includes('<SKILL_DIRECTION>')));
-  assert.equal(resScript.sceneDoc.meta.aspect, '16:9');
-  assert.equal(resScript.sceneDoc.meta.width, 1920);
-  assert.equal(resScript.sceneDoc.meta.height, 1080);
+  assert.equal(resScript.videoCode.meta.aspect, '16:9');
+  assert.equal(resScript.videoCode.meta.width, 1920);
+  assert.equal(resScript.videoCode.meta.height, 1080);
 
   // 4. Describe mode fallback also isolates inactive Script text
   const fallbackRes = await generateBasicFallbackProject({

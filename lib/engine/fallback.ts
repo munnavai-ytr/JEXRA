@@ -18,11 +18,6 @@ import { FlatShotSlots, slotsToTree } from './slots';
 import { px, TOKENS } from './tokens';
 import { BlueprintShot, SceneKind } from './types';
 
-export interface BeatInput {
-  k?: string;
-  idea?: string;
-}
-
 /**
  * Splits text cleanly at sentence boundaries first, and at natural clause boundaries
  * (comma, semicolon, colon, em-dash) only when a sentence is long.
@@ -225,39 +220,6 @@ function detectBeatKindAndSlots(
       ...(icon ? { icon } : {}),
     },
   };
-}
-
-/**
- * Generates clean non-repeating fallback BlueprintShots ONLY for specific failed beats.
- */
-export function buildSmartFallbackShotsForBeats(params: {
-  beats: BeatInput[];
-  lookId?: string;
-  lang: string;
-}): BlueprintShot[] {
-  const L = getLabels(params.lang);
-  const look = resolveLook(params.lookId);
-  const total = params.beats.length;
-  const recentIcons: string[] = [];
-  return params.beats.map((beat, idx) => {
-    const text = (beat.idea || '').trim() || `${L.keyPoint} ${idx + 1}`;
-    const detected = detectBeatKindAndSlots(
-      text,
-      idx,
-      total,
-      look,
-      params.lang,
-      beat.k,
-      recentIcons
-    );
-    const tree = slotsToTree(detected.k, detected.slots, look, params.lang, text, recentIcons);
-    return {
-      k: detected.k,
-      say: text,
-      tree,
-      slots: detected.slots as Record<string, unknown>,
-    };
-  });
 }
 
 function buildGroupedSegmentsForShortOrFullFallback(

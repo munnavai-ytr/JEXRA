@@ -12,7 +12,7 @@ import {
 } from './motionUtils';
 import { adaptShotKind, isCardFreeFamily, normalizeSceneKind } from './sceneKinds';
 import { px, TOKENS } from './tokens';
-import { ArtElement, BlueprintShot, LAYOUT_FAMILIES, LayoutFamily } from './types';
+import { BlueprintShot, LAYOUT_FAMILIES, LayoutFamily } from './types';
 
 export interface MeasuredTextBox {
   layerId: string;
@@ -758,7 +758,6 @@ export async function runQualityPass(params: {
   height: number;
   language: string;
   targetSeconds?: number;
-  artMap?: Map<string, ArtElement[]>;
   usedComponents: Record<string, number>;
 }): Promise<{ scenes: SceneItem[]; qualityFixes: number; staticFixes: number; fixLogs: string[] }> {
   const outScenes: SceneItem[] = [];
@@ -817,7 +816,6 @@ export async function runQualityPass(params: {
           addExtraMotif: check.inkCoverage < 0.16,
           layoutFamily: activeFamily,
           layoutVariant: activeVariant,
-          artMap: params.artMap,
           usedComponents: params.usedComponents,
         });
         scene = ensureSceneMotionLanguage(recompiled.scene, kind, i, scene.transitionOut);
@@ -850,7 +848,6 @@ export async function runQualityPass(params: {
             addBackdrop: !cardFree && check.inkCoverage < 0.16,
             layoutFamily: activeFamily,
             layoutVariant: activeVariant,
-            artMap: params.artMap,
             usedComponents: params.usedComponents,
           });
           scene = ensureSceneMotionLanguage(recompiled.scene, kind, i, scene.transitionOut);
@@ -875,7 +872,6 @@ export async function runQualityPass(params: {
           addExtraMotif: check.inkCoverage < 0.16,
           layoutFamily: activeFamily,
           layoutVariant: activeVariant,
-          artMap: params.artMap,
           usedComponents: params.usedComponents,
         });
         scene = ensureSceneMotionLanguage(recompiled.scene, kind, i, scene.transitionOut);
@@ -921,7 +917,6 @@ export async function runQualityPass(params: {
           duration: scene.duration,
           layoutFamily: activeFamily,
           layoutVariant: activeVariant,
-          artMap: params.artMap,
           usedComponents: params.usedComponents,
         });
         scene = ensureSceneMotionLanguage(restaged.scene, kind, i, scene.transitionOut);

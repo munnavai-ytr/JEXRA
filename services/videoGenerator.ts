@@ -9,7 +9,7 @@ import {
   type LlmResponseFailureKind,
   type LlmTimeoutPhase,
 } from '@/lib/llm/provider';
-import { SceneDocument, SceneItem } from '@/lib/sceneSchema';
+import { SceneDocument } from '@/lib/sceneSchema';
 import type { GeneratedVideoCode } from '@/lib/codeVideo/types';
 import { extractJsonErrorPosition } from '@/lib/engine/planTokenBudget';
 import {
@@ -24,7 +24,6 @@ import {
   GenerateVideoInput,
   GenerationProgress,
   GenerationStage,
-  regenerateSingleStudioScene,
   runCodeToVideoStudioEngine,
   SkillGenerationSelection,
   SkillPolishMeta,
@@ -848,14 +847,4 @@ export async function generateBasicFallbackProject(
   input: GenerateVideoInput
 ): Promise<{ sceneDoc: SceneDocument; plan: VideoPlan; modelUsed: string }> {
   return generateBasicFallbackStudioProject(input);
-}
-
-export async function regenerateSingleScene(params: {
-  sceneDoc: SceneDocument;
-  sceneIndex: number;
-  uploadedImageId?: string;
-  model?: string;
-  signal?: AbortSignal;
-}): Promise<{ scene: SceneItem; modelUsed: string }> {
-  return regenerateSingleStudioScene(params);
 }

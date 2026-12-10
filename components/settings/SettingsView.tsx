@@ -663,7 +663,7 @@ export function SettingsView() {
                     Developer
                   </p>
                   <p className="text-xs text-[var(--jx-text-3)] leading-[1.4] truncate">
-                    Sync, diagnostics, self-test, and benchmark
+                    Sync, diagnostics, and generation inspector
                   </p>
                 </div>
               </div>

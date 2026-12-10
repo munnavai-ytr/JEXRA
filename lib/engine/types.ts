@@ -1,6 +1,6 @@
 import { SceneLayer } from '@/lib/sceneSchema';
 import { AspectRatio } from '@/lib/types';
-import { EngineLook, LookId } from './looks';
+import { EngineLook } from './looks';
 import type { DesignTokenContext } from './tokens';
 
 export const SCENE_KINDS = [
@@ -63,20 +63,6 @@ export interface ShotFxItem {
   kind?: 'ring' | 'underline' | 'spotlight' | 'pulse' | 'shake';
 }
 
-export interface NeedsArtItem {
-  id: string;
-  brief: string;
-}
-
-export interface BlueprintBrief {
-  topic: string;
-  audience: string;
-  claim: string;
-  facts: string[];
-  subjects: string[];
-  arc: string;
-}
-
 export interface BlueprintShot {
   k: SceneKind;
   say: string;
@@ -87,16 +73,6 @@ export interface BlueprintShot {
   layoutVariant?: number;
   slots?: Record<string, unknown>;
   fx?: ShotFxItem[];
-  needsArt?: NeedsArtItem[];
-}
-
-export interface BlueprintDocument {
-  t: string;
-  lang: string;
-  look: LookId;
-  accent?: string;
-  brief?: BlueprintBrief;
-  shots: BlueprintShot[];
 }
 
 export interface Box {
@@ -104,31 +80,6 @@ export interface Box {
   y: number;
   w: number;
   h: number;
-}
-
-export interface ArtElement {
-  type: 'path' | 'rect' | 'circle' | 'ellipse' | 'line' | 'polygon';
-  d?: string;
-  x?: number;
-  y?: number;
-  w?: number;
-  h?: number;
-  cx?: number;
-  cy?: number;
-  r?: number;
-  rx?: number;
-  ry?: number;
-  x1?: number;
-  y1?: number;
-  x2?: number;
-  y2?: number;
-  points?: string;
-  fill?: string;
-  stroke?: string;
-  strokeWidth?: number;
-  opacity?: number;
-  order?: number;
-  anim?: 'float' | 'pulse' | 'draw';
 }
 
 export interface ComponentCompileContext {
@@ -148,7 +99,6 @@ export interface ComponentCompileContext {
   layoutFamily?: LayoutFamily;
   layoutVariant?: number;
   surfaceBg?: string;
-  artMap?: Map<string, ArtElement[]>;
   nodeBoxes: Map<string, Box>;
   usedComponents: Record<string, number>;
   layerCounter: { count: number };

@@ -49,7 +49,6 @@ import { renderCodeVideoThumbnailDataUrl } from '@/lib/codeVideo/sandboxHost';
 import {
   getDimensionsForAspect,
   SceneDocument,
-  SceneItem,
 } from '@/lib/sceneSchema';
 import {
   clearUnavailableModelsForKey,
@@ -64,7 +63,6 @@ import {
   generateVideoProject,
   GenerationProgress,
   GeneratorErrorActionInfo,
-  regenerateSingleScene,
 } from '@/services/videoGenerator';
 import {
   deleteExportedVideo,
@@ -93,7 +91,6 @@ import { renderSceneThumbnailDataUrl } from '@/src/lib/renderer';
 import { useAppStore } from '@/store/useAppStore';
 import { PreviewPlayer } from '@/components/preview/PreviewPlayer';
 import { ExportModal } from '@/components/preview/ExportModal';
-import { SceneListEditor } from '@/components/preview/SceneListEditor';
 import { ProjectSettingsList, ProjectSettingRow } from './ProjectSettingsList';
 import { AudioControlsPanel } from '@/components/audio/AudioControlsPanel';
 import {
@@ -190,7 +187,6 @@ export function NewProjectView() {
     !draft.generatedVideoCode && !draft.generatedScene
   );
   const [currentTime, setCurrentTime] = useState(0);
-  const [regeneratingIndex, setRegeneratingIndex] = useState<number | null>(null);
   const [projectExports, setProjectExports] = useState<ExportedVideoRecord[]>([]);
   const [activeCheckpoint, setActiveCheckpoint] = useState<GenerationCheckpoint | null>(null);
 
@@ -1613,67 +1609,6 @@ Rules:
     };
     setDraft({ generatedScene: updated });
     scheduleAutosave({ sceneDoc: updated, videoCode: null });
-  };
-
-  const handleUpdateScene = (index: number, updatedScene: SceneItem) => {
-    if (!draft.generatedScene) return;
-    const nextScenes = draft.generatedScene.scenes.map((s, i) =>
-      i === index ? updatedScene : s
-    );
-    updateSceneDocAndAutosave({ ...draft.generatedScene, scenes: nextScenes });
-  };
-
-  const handleMoveScene = (index: number, direction: -1 | 1) => {
-    if (!draft.generatedScene) return;
-    const target = index + direction;
-    if (target < 0 || target >= draft.generatedScene.scenes.length) return;
-    const nextScenes = [...draft.generatedScene.scenes];
-    const [moved] = nextScenes.splice(index, 1);
-    nextScenes.splice(target, 0, moved);
-    updateSceneDocAndAutosave({ ...draft.generatedScene, scenes: nextScenes });
-  };
-
-  const handleDeleteScene = (index: number) => {
-    if (!draft.generatedScene || draft.generatedScene.scenes.length <= 1) return;
-    const nextScenes = draft.generatedScene.scenes.filter((_, i) => i !== index);
-    setCurrentTime(0);
-    updateSceneDocAndAutosave({ ...draft.generatedScene, scenes: nextScenes });
-  };
-
-  const handleRegenerateScene = async (index: number) => {
-    if (!draft.generatedScene) return;
-    setRegeneratingIndex(index);
-    try {
-      const { scene, modelUsed } = await regenerateSingleScene({
-        sceneDoc: draft.generatedScene,
-        sceneIndex: index,
-        uploadedImageId: draft.uploadedImageId || undefined,
-        model: activeModel || undefined,
-      });
-      const nextScenes = draft.generatedScene.scenes.map((s, i) =>
-        i === index ? scene : s
-      );
-      const nextDoc: SceneDocument = {
-        ...draft.generatedScene,
-        scenes: nextScenes,
-        meta: {
-          ...draft.generatedScene.meta,
-          totalDuration: Number(
-            nextScenes.reduce((acc, s) => acc + s.duration, 0).toFixed(2)
-          ),
-        },
-      };
-      setDraft({ generatedScene: nextDoc, generatedModelUsed: modelUsed });
-      scheduleAutosave({ sceneDoc: nextDoc, videoCode: null });
-    } catch (err) {
-      addToast({
-        type: 'error',
-        title: 'Scene regeneration failed',
-        message: formatGeneratorError(err),
-      });
-    } finally {
-      setRegeneratingIndex(null);
-    }
   };
 
   const handleAspectChange = (aspect: AspectRatio) => {

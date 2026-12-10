@@ -16,7 +16,6 @@ import {
 } from './sceneKinds';
 import { buildDesignTokens, sizeFor, spaceY, TOKENS } from './tokens';
 import {
-  ArtElement,
   BlueprintShot,
   Box,
   ComponentCompileContext,
@@ -91,7 +90,7 @@ export function heroBox(
 function isHeroAnchorNode(node: SceneTreeNode | undefined): boolean {
   if (!node) return false;
   const name = (node.n || '').trim().toLowerCase();
-  return name === 'icon' || name === 'art' || name === 'blob' || name === 'shape' || name === 'donut';
+  return name === 'icon' || name === 'blob' || name === 'shape' || name === 'donut';
 }
 
 function asProps(p: unknown): Record<string, unknown> {
@@ -166,7 +165,6 @@ function estimateNodeWeight(node: SceneTreeNode, isPortrait: boolean): number {
     case 'chat':
     case 'form':
     case 'settings-panel':
-    case 'art':
       return 0.54;
     case 'stack': {
       const kids = Array.isArray(node.c) ? node.c : [];
@@ -740,7 +738,6 @@ export function compileShotToScene(
     addExtraMotif?: boolean;
     layoutFamily?: LayoutFamily;
     layoutVariant?: number;
-    artMap?: Map<string, ArtElement[]>;
     usedComponents?: Record<string, number>;
   }
 ): CompiledShotResult {
@@ -787,7 +784,6 @@ export function compileShotToScene(
     shotIndex: index,
     layoutFamily,
     layoutVariant,
-    artMap: options.artMap,
     nodeBoxes: new Map<string, Box>(),
     usedComponents: options.usedComponents ?? {},
     layerCounter: { count: 0 },
@@ -825,11 +821,9 @@ export function compileShotToScene(
   }
 
   // Card-free layout families compile cleanly without enclosing rounded-card wrappers;
-  // explicit `art` shots or `'card'` family (ui-demo / chart / flow / table) use tree compilation.
-  const hasExplicitArt =
-    Boolean(shot.needsArt?.length) && Boolean(options.artMap && options.artMap.size > 0);
+  // `'card'` family (ui-demo / chart / flow / table) uses tree compilation.
   const compiled =
-    layoutFamily !== 'card' && !hasExplicitArt
+    layoutFamily !== 'card'
       ? compileCardFreeFamily(layoutFamily, layoutVariant, shot, ctx)
       : layoutAndCompileNode(rootTree, SAFE_BOX, ctx, 0);
 

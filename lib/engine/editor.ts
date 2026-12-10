@@ -24,7 +24,7 @@ import {
   normalizeSceneKind,
   pickLayoutVariant,
 } from './sceneKinds';
-import { ArtElement, BlueprintShot, LayoutFamily, SceneKind, SceneTreeNode } from './types';
+import { BlueprintShot, LayoutFamily, SceneKind, SceneTreeNode } from './types';
 import {
   computeShotWordBudget,
   countPrimaryWords,
@@ -497,7 +497,6 @@ export function editBlueprintShots(params: {
   width: number;
   height: number;
   language: string;
-  artMap?: Map<string, ArtElement[]>;
   usedComponents: Record<string, number>;
 }): {
   shots: BlueprintShot[];
@@ -580,7 +579,6 @@ export function editBlueprintShots(params: {
         language: params.language,
         layoutFamily: shot.layoutFamily,
         layoutVariant: shot.layoutVariant,
-        artMap: params.artMap,
         usedComponents: {},
       })
     );
@@ -740,7 +738,6 @@ export function editBlueprintShots(params: {
       duration: durations[idx],
       layoutFamily: shot.layoutFamily,
       layoutVariant: shot.layoutVariant,
-      artMap: params.artMap,
       usedComponents: params.usedComponents,
     })
   );
@@ -781,7 +778,6 @@ export function editBlueprintShots(params: {
         addExtraMotif: true,
         layoutFamily: workingShots[idx].layoutFamily,
         layoutVariant: workingShots[idx].layoutVariant,
-        artMap: params.artMap,
         usedComponents: {},
       });
       workingScene = ensureSceneMotionLanguage(

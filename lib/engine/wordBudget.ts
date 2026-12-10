@@ -55,7 +55,6 @@ const UI_MOCK_NODES = new Set([
 
 const DECORATIVE_NODES = new Set([
   'icon',
-  'art',
   'shape',
   'blob',
   'divider',

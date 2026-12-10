@@ -29,7 +29,7 @@ import {
   validatePolishedTextContent,
 } from '../lib/engine/skillDirectorGuards.ts';
 import { runSkillDirector } from '../services/engine/skillDirector.ts';
-import { runStudioEngine } from '../services/engine/index.ts';
+import { runCodeToVideoStudioEngine } from '../services/engine/index.ts';
 
 function hasLoneSurrogate(str) {
   for (let i = 0; i < str.length; i++) {
@@ -323,28 +323,99 @@ test('validateAndSanitizeSkillBrief rejects bad polishedText/language switch/fak
 // 5. Skill Director two-call selection fallback + Engine Prompt Isolation
 // ---------------------------------------------------------------------------
 
-const MOCK_BLUEPRINT_JSON = JSON.stringify({
-  t: 'SolarGrid Story',
-  lang: 'en',
-  look: 'fresh',
-  shots: [
-    { k: 'hook', say: 'SolarGrid grew 42% in Dhaka.', h: 'SolarGrid **42%**' },
+const MOCK_CREATIVE_PLAN_JSON = JSON.stringify({
+  title: 'SolarGrid Story',
+  language: 'en',
+  totalDuration: 15,
+  aspect: '9:16',
+  palette: ['#0b1020', '#38bdf8', '#f59e0b', '#f8fafc'],
+  creativeDirection: {
+    visualThesis: 'Clean geometric solar narrative with high-contrast data anchors.',
+    paletteRoles: {
+      background: '#0b1020',
+      backgroundAlt: '#171f36',
+      surface: '#1e293b',
+      accent: '#38bdf8',
+      accent2: '#f59e0b',
+      text: '#f8fafc',
+      muted: '#94a3b8',
+    },
+    typeSystem: {
+      headlineFloorRatio: 0.072,
+      bodyFloorRatio: 0.042,
+      captionFloorRatio: 0.034,
+      numberTreatment: 'tabular-bold',
+      keywordEmphasis: 'accent-highlight',
+    },
+    motionLanguage: {
+      feel: 'crisp-editorial',
+      easingFamily: 'ease-out',
+      staggerSec: 0.08,
+    },
+    transitionVocabulary: ['crossfade', 'accent-wipe', 'slide-left'],
+  },
+  scenes: [
     {
-      k: 'stat',
-      say: 'Team reached 120 engineers in 2025.',
-      v: 42,
-      suf: '%',
-      label: '2025 Growth',
-      h: '120 Engineers',
+      id: 'scene_1',
+      label: 'Hook',
+      start: 0,
+      end: 5,
+      narration: 'In 2025, SolarGrid grew 42% in Dhaka.',
+      visualConcept: 'Solar panel array emitting bright energy arcs',
+      primaryText: 'SolarGrid 42% Growth',
+      secondaryText: 'Dhaka 2025 clean energy boom',
+      transition: 'crossfade',
+      composition: { layout: 'hero-center' },
     },
     {
-      k: 'cta',
-      say: 'Watch how Dhaka builds clean power.',
-      h: 'Clean **Power**',
-      sub: 'Subscribe for more',
+      id: 'scene_2',
+      label: 'Growth',
+      start: 5,
+      end: 10,
+      narration: 'By 2025 Dhaka reached 42% solar capacity.',
+      visualConcept: 'Upward bar meter reaching 42 percent milestone',
+      primaryText: '2025 Milestone: 42%',
+      secondaryText: 'Dhaka microgrid expansion',
+      transition: 'accent-wipe',
+      composition: { layout: 'split-left' },
+    },
+    {
+      id: 'scene_3',
+      label: 'Future',
+      start: 10,
+      end: 15,
+      narration: 'Watch how SolarGrid powers Dhaka cleanly.',
+      visualConcept: 'City skyline powered by rooftop solar panels',
+      primaryText: 'Dhaka Clean Power',
+      secondaryText: 'SolarGrid 2025',
+      transition: 'slide-left',
+      composition: { layout: 'top-bottom' },
     },
   ],
 });
+
+const MOCK_RENDER_CODE = `
+function renderFrame(ctx, state, api) {
+  const w = state.width;
+  const h = state.height;
+  const S = Math.min(w, h);
+  ctx.fillStyle = '#0b1020';
+  ctx.fillRect(0, 0, w, h);
+  api.drawGlowOrb(ctx, w * 0.5, h * 0.35, S * 0.34, '#38bdf8', 0.25);
+  api.drawTextBox(ctx, 'SolarGrid 42% Dhaka 2025', {
+    x: w * 0.08,
+    y: h * 0.45,
+    maxWidth: w * 0.84,
+    maxHeight: h * 0.25,
+    fontSize: Math.round(S * 0.068),
+    fontWeight: 700,
+    color: '#f8fafc',
+    align: 'center',
+    language: state.language,
+    fontFamily: 'Inter',
+  });
+}
+`;
 
 test('runSkillDirector falls back to local keyword selection when AI Select returns bad IDs and loads only needed sections', async () => {
   const hugeOutlineParsed = parseSkillTextSync('large-skill', [
@@ -427,8 +498,8 @@ test('runSkillDirector falls back to local keyword selection when AI Select retu
   assert.ok(loadedSectionCalls[0].length <= 8);
 });
 
-test('runStudioEngine isolates raw Skill text from blueprint calls and falls back cleanly on rejection', async () => {
-  const SECRET_DIRECTIVE = 'SECRET_RAW_SKILL_CLAUSE_MUST_NEVER_REACH_BLUEPRINT';
+test('runCodeToVideoStudioEngine isolates raw Skill text from plan/code calls and falls back cleanly on rejection', async () => {
+  const SECRET_DIRECTIVE = 'SECRET_RAW_SKILL_CLAUSE_MUST_NEVER_REACH_ENGINE';
   const parsed = parseSkillTextSync('sk-iso', [
     {
       name: 'voice.md',
@@ -450,9 +521,9 @@ test('runStudioEngine isolates raw Skill text from blueprint calls and falls bac
     updatedAt: new Date().toISOString(),
   };
 
-  // 1. No Skill -> 1 call only
+  // 1. No Skill -> Plan + Code Write calls only
   const noSkillCalls = [];
-  const resNoSkill = await runStudioEngine({
+  const resNoSkill = await runCodeToVideoStudioEngine({
     title: 'SolarGrid',
     mode: 'idea',
     promptText: 'SolarGrid in Dhaka grew 42% in 2025.',
@@ -461,10 +532,15 @@ test('runStudioEngine isolates raw Skill text from blueprint calls and falls bac
     duration: '15s',
     resolution: '720p',
     skill: null,
-    transport: async (prompt) => {
+    backupEnabled: false,
+    forceRestart: true,
+    transport: async (prompt, opts) => {
       noSkillCalls.push(prompt);
+      const text = opts?.responseMimeType === 'application/json'
+        ? MOCK_CREATIVE_PLAN_JSON
+        : MOCK_RENDER_CODE;
       return {
-        text: MOCK_BLUEPRINT_JSON,
+        text,
         modelUsed: 'mock-flash-lite',
         usedFallback: false,
         attempts: 1,
@@ -474,13 +550,13 @@ test('runStudioEngine isolates raw Skill text from blueprint calls and falls bac
       };
     },
   });
-  assert.equal(noSkillCalls.length, 1);
+  assert.equal(noSkillCalls.length, 2);
   assert.equal(resNoSkill.polishMeta, undefined);
 
-  // 2. With Skill -> Skill Director runs first, blueprint sees ONLY sanitized Skill Direction + polishedText
+  // 2. With Skill -> Skill Director runs first, downstream prompts see ONLY sanitized Skill Direction + polishedText
   const progressMessages = [];
-  const blueprintPrompts = [];
-  const resWithSkill = await runStudioEngine({
+  const downstreamPrompts = [];
+  const resWithSkill = await runCodeToVideoStudioEngine({
     title: 'SolarGrid',
     mode: 'idea',
     promptText: 'SolarGrid in Dhaka grew 42% in 2025.',
@@ -488,12 +564,14 @@ test('runStudioEngine isolates raw Skill text from blueprint calls and falls bac
     aspect: '9:16',
     duration: '15s',
     resolution: '720p',
+    backupEnabled: false,
+    forceRestart: true,
     skill: {
       skill: skillObj,
       loadSections: async () => parsed.sections,
     },
     onProgress: (p) => progressMessages.push(p.message),
-    transport: async (prompt) => {
+    transport: async (prompt, opts) => {
       if (prompt.includes('Return ONLY the validated Skill Brief JSON')) {
         return {
           text: JSON.stringify({
@@ -518,9 +596,12 @@ test('runStudioEngine isolates raw Skill text from blueprint calls and falls bac
           raw: null,
         };
       }
-      blueprintPrompts.push(prompt);
+      downstreamPrompts.push(`${opts?.systemInstruction || ''}\n${prompt}`);
+      const text = opts?.responseMimeType === 'application/json'
+        ? MOCK_CREATIVE_PLAN_JSON
+        : MOCK_RENDER_CODE;
       return {
-        text: MOCK_BLUEPRINT_JSON,
+        text,
         modelUsed: 'mock-flash-lite',
         usedFallback: false,
         attempts: 1,
@@ -536,18 +617,18 @@ test('runStudioEngine isolates raw Skill text from blueprint calls and falls bac
   assert.equal(resWithSkill.polishMeta?.applied, true);
   assert.equal(resWithSkill.polishMeta?.skillContentHash, parsed.contentHash);
   assert.equal(resWithSkill.polishMeta?.skillBrief?.fit, 'high');
-  assert.ok(blueprintPrompts.some((p) => p.includes('stunned everyone')));
-  assert.ok(blueprintPrompts.some((p) => p.includes('<SKILL_DIRECTION>')));
+  assert.ok(downstreamPrompts.some((p) => p.includes('stunned everyone')));
+  assert.ok(downstreamPrompts.some((p) => p.includes('<SKILL_DIRECTION>')));
   assert.equal(
-    blueprintPrompts.some((p) => p.includes(SECRET_DIRECTIVE)),
+    downstreamPrompts.some((p) => p.includes(SECRET_DIRECTIVE)),
     false,
-    'Raw Skill text leaked into blueprint prompt!'
+    'Raw Skill text leaked into downstream prompt!'
   );
 
   // 3. Guard failure inside Skill Director -> warning toast & non-blocking fallback to original text
   const toasts = [];
-  const fallbackBlueprintPrompts = [];
-  const resFallback = await runStudioEngine({
+  const fallbackDownstreamPrompts = [];
+  const resFallback = await runCodeToVideoStudioEngine({
     title: 'SolarGrid',
     mode: 'idea',
     promptText: 'SolarGrid in Dhaka grew 42% in 2025.',
@@ -555,12 +636,14 @@ test('runStudioEngine isolates raw Skill text from blueprint calls and falls bac
     aspect: '9:16',
     duration: '15s',
     resolution: '720p',
+    backupEnabled: false,
+    forceRestart: true,
     skill: {
       skill: skillObj,
       loadSections: async () => parsed.sections,
     },
     onToast: (t) => toasts.push(t),
-    transport: async (prompt) => {
+    transport: async (prompt, opts) => {
       if (prompt.includes('Return ONLY the validated Skill Brief JSON')) {
         return {
           text: JSON.stringify({
@@ -579,9 +662,12 @@ test('runStudioEngine isolates raw Skill text from blueprint calls and falls bac
           raw: null,
         };
       }
-      fallbackBlueprintPrompts.push(prompt);
+      fallbackDownstreamPrompts.push(`${opts?.systemInstruction || ''}\n${prompt}`);
+      const text = opts?.responseMimeType === 'application/json'
+        ? MOCK_CREATIVE_PLAN_JSON
+        : MOCK_RENDER_CODE;
       return {
-        text: MOCK_BLUEPRINT_JSON,
+        text,
         modelUsed: 'mock-flash-lite',
         usedFallback: false,
         attempts: 1,
@@ -595,6 +681,6 @@ test('runStudioEngine isolates raw Skill text from blueprint calls and falls bac
   assert.equal(resFallback.polishMeta?.applied, false);
   assert.equal(resFallback.polishMeta?.polishedInputText, 'SolarGrid in Dhaka grew 42% in 2025.');
   assert.ok(toasts.some((t) => t.type === 'warning'));
-  assert.ok(fallbackBlueprintPrompts.some((p) => p.includes('SolarGrid in Dhaka grew 42% in 2025.')));
-  assert.ok(resFallback.sceneDoc.scenes.length >= 3);
+  assert.ok(fallbackDownstreamPrompts.some((p) => p.includes('SolarGrid in Dhaka grew 42% in 2025.')));
+  assert.ok(resFallback.videoCode.scenesSummary.length >= 3);
 });

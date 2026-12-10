@@ -4,8 +4,6 @@ import { useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
-  Loader2,
-  RefreshCw,
   Trash2,
 } from 'lucide-react';
 import { SceneDocument, SceneItem } from '@/lib/sceneSchema';
@@ -14,23 +12,21 @@ import { getSceneStartTimes } from '@/src/lib/renderer';
 interface SceneListEditorProps {
   sceneDoc: SceneDocument;
   currentTime: number;
-  regeneratingIndex: number | null;
+  hasVideoCode?: boolean;
   onJumpToTime: (timeSec: number) => void;
   onUpdateScene: (index: number, updated: SceneItem) => void;
   onMoveScene: (index: number, direction: -1 | 1) => void;
   onDeleteScene: (index: number) => void;
-  onRegenerateScene: (index: number) => void;
 }
 
 export function SceneListEditor({
   sceneDoc,
   currentTime,
-  regeneratingIndex,
+  hasVideoCode = false,
   onJumpToTime,
   onUpdateScene,
   onMoveScene,
   onDeleteScene,
-  onRegenerateScene,
 }: SceneListEditorProps) {
   const [expandedIdx, setExpandedIdx] = useState<number | null>(0);
   const [visibleLimit, setVisibleLimit] = useState(20);
@@ -101,7 +97,6 @@ export function SceneListEditor({
         {visibleScenes.map(({ scene, idx }) => {
           const isCurrent = idx === activeSceneIdx;
           const isExpanded = expandedIdx === idx;
-          const isRegenerating = regeneratingIndex === idx;
           const textLayers = scene.layers.filter((l) => l.type === 'text');
           const primaryText =
             textLayers[0]?.text || scene.narration || `Scene ${idx + 1}`;
@@ -145,36 +140,38 @@ export function SceneListEditor({
                   </div>
                 </button>
 
-                {/* Reorder & Delete Controls */}
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    disabled={idx === 0}
-                    onClick={() => onMoveScene(idx, -1)}
-                    aria-label={`Move scene ${idx + 1} up`}
-                    className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:hover:text-white disabled:opacity-30"
-                  >
-                    <ArrowUp className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={idx === sceneDoc.scenes.length - 1}
-                    onClick={() => onMoveScene(idx, 1)}
-                    aria-label={`Move scene ${idx + 1} down`}
-                    className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:hover:text-white disabled:opacity-30"
-                  >
-                    <ArrowDown className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={sceneDoc.scenes.length <= 1}
-                    onClick={() => onDeleteScene(idx)}
-                    aria-label={`Delete scene ${idx + 1}`}
-                    className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-zinc-400 hover:text-rose-500 disabled:opacity-30"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
+                {/* Reorder & Delete Controls (hidden when rendered by generatedVideoCode) */}
+                {!hasVideoCode && (
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      onClick={() => onMoveScene(idx, -1)}
+                      aria-label={`Move scene ${idx + 1} up`}
+                      className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:hover:text-white disabled:opacity-30"
+                    >
+                      <ArrowUp className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === sceneDoc.scenes.length - 1}
+                      onClick={() => onMoveScene(idx, 1)}
+                      aria-label={`Move scene ${idx + 1} down`}
+                      className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:hover:text-white disabled:opacity-30"
+                    >
+                      <ArrowDown className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={sceneDoc.scenes.length <= 1}
+                      onClick={() => onDeleteScene(idx)}
+                      aria-label={`Delete scene ${idx + 1}`}
+                      className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-zinc-400 hover:text-rose-500 disabled:opacity-30"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Inline Editor Body */}
@@ -226,25 +223,6 @@ export function SceneListEditor({
                         className="w-full min-h-[44px] rounded-xl bg-white dark:bg-[#09090b] border border-zinc-200 dark:border-white/[0.1] px-3 text-sm font-mono tabular-nums text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-[#F5C451]/60"
                       />
                     </div>
-                  </div>
-
-                  {/* Regenerate This Scene */}
-                  <div className="pt-1 flex justify-end">
-                    <button
-                      type="button"
-                      disabled={isRegenerating}
-                      onClick={() => onRegenerateScene(idx)}
-                      className="min-h-[44px] px-4 py-2 rounded-xl bg-zinc-200/70 dark:bg-white/[0.08] hover:bg-zinc-200 dark:hover:bg-white/[0.14] text-xs font-semibold text-zinc-900 dark:text-zinc-100 inline-flex items-center gap-2 transition-colors disabled:opacity-60"
-                    >
-                      {isRegenerating ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <RefreshCw className="w-3.5 h-3.5 text-[#F5C451]" />
-                      )}
-                      <span>
-                        {isRegenerating ? 'Regenerating...' : 'Regenerate this scene'}
-                      </span>
-                    </button>
                   </div>
                 </div>
               )}
