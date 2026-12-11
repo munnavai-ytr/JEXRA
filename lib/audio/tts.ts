@@ -211,7 +211,6 @@ async function requestGeminiTtsWav(params: {
   const sleepImpl = params._sleep ?? abortableSleep;
   const url = `${GEMINI_API_BASE}/models/${encodeURIComponent(params.cleanModel)}:generateContent`;
 
-  let useSpeechMetadata = Boolean(params.cleanStyle);
   const maxQuotaRetries = Math.max(0, Math.round(params.maxQuotaRetries ?? 1));
   let quotaRetriesUsed = 0;
 
@@ -220,20 +219,15 @@ async function requestGeminiTtsWav(params: {
       throw new DOMException('Aborted', 'AbortError');
     }
 
-    const partText =
-      !useSpeechMetadata && params.cleanStyle
-        ? `[Style: ${params.cleanStyle}]\n${params.cleanText}`
-        : params.cleanText;
+    const partText = params.cleanStyle
+      ? `[Style: ${params.cleanStyle}]\n${params.cleanText}`
+      : params.cleanText;
 
     const requestBody = {
       contents: [
         {
           role: 'user',
-          parts: [
-            useSpeechMetadata && params.cleanStyle
-              ? { text: partText, speechMetadata: { style: params.cleanStyle } }
-              : { text: partText },
-          ],
+          parts: [{ text: partText }],
         },
       ],
       generationConfig: {
@@ -261,15 +255,6 @@ async function requestGeminiTtsWav(params: {
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
       const lowerErr = errText.toLowerCase();
-
-      if (
-        res.status === 400 &&
-        useSpeechMetadata &&
-        (lowerErr.includes('speechmetadata') || lowerErr.includes('speech_metadata'))
-      ) {
-        useSpeechMetadata = false;
-        continue;
-      }
 
       const isQuota =
         res.status === 429 ||

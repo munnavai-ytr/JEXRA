@@ -118,7 +118,7 @@ export function createDefaultProjectAudioSettings(
     projectId: getAudioKeyForProject(projectId),
     sfxEnabled: true,
     sfxStyle: 'subtle',
-    sfxGain: 0.7,
+    sfxGain: 0.6,
     voiceSource: null,
     voiceGain: 1.0,
     voiceName: 'Zephyr',

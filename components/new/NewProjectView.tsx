@@ -3,22 +3,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
+import { motion, MotionConfig, useReducedMotion } from 'motion/react';
 import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
+  Captions,
   Check,
   ChevronDown,
   ChevronRight,
   Download,
   FileText,
-  Image as ImageIcon,
   KeyRound,
   Lightbulb,
   Loader2,
+  Mic,
   Monitor,
   Palette,
-  Paperclip,
   RectangleVertical,
   RefreshCw,
   RotateCcw,
@@ -28,7 +29,6 @@ import {
   Sparkles,
   Square,
   Upload,
-  Volume2,
   X,
 } from 'lucide-react';
 import {
@@ -66,19 +66,6 @@ import {
   GeneratorErrorActionInfo,
 } from '@/services/videoGenerator';
 import {
-  deleteExportedVideo,
-  loadEncryptedApiKey,
-  loadExportedVideoBlob,
-  loadExportsForProject,
-  loadGenerationCheckpoint,
-  loadLatestGenerationCheckpoint,
-  loadUploadedImageBlob,
-  saveGenerationCheckpoint,
-  saveProjectThumbnail,
-  saveUploadedImageBlob,
-  createIndexedDbCheckpointStore,
-} from '@/lib/cryptoVault';
-import {
   clearActiveCheckpointRef,
   type GenerationCheckpoint,
   type GenerationStageId,
@@ -87,21 +74,35 @@ import {
   saveActiveCheckpointRef,
   validateCheckpointCompatibility,
 } from '@/lib/codeVideo/checkpoint';
+import {
+  createIndexedDbCheckpointStore,
+  loadEncryptedApiKey,
+  loadExportsForProject,
+  loadGenerationCheckpoint,
+  loadLatestGenerationCheckpoint,
+  saveGenerationCheckpoint,
+  saveProjectThumbnail,
+} from '@/lib/cryptoVault';
 import { saveProjectWithLocalMirror } from '@/services/supabase';
 import { renderSceneThumbnailDataUrl } from '@/src/lib/renderer';
 import { useAppStore } from '@/store/useAppStore';
 import { PreviewPlayer } from '@/components/preview/PreviewPlayer';
 import { ExportModal } from '@/components/preview/ExportModal';
-import { ProjectSettingsList, ProjectSettingRow } from './ProjectSettingsList';
-import { AudioControlsPanel } from '@/components/audio/AudioControlsPanel';
+import { BottomSheet } from './BottomSheet';
+import { formatVoiceDuration, VoiceSettingsCard } from './VoiceSettingsCard';
+import { SoundEffectsCard } from './SoundEffectsCard';
 import {
+  createDefaultProjectAudioSettings,
   getAudioKeyForProject,
-  hasPlayableProjectVoice,
   loadProjectAudioSettings,
   migrateDraftAudioToProject,
+  type ProjectAudioSettings,
   resolveAiVoiceEnabled,
+  saveProjectAudioSettings,
   subscribeProjectAudioChanges,
 } from '@/lib/audio/audioStore';
+import { decodeAudioBlobDuration } from '@/lib/audio/mixer';
+import { MAX_VOICE_UPLOAD_BYTES } from '@/lib/audio/tts';
 import { runAutoVoiceForProject } from '@/lib/audio/autoVoice';
 
 const SkillSheet = dynamic(
@@ -127,26 +128,24 @@ const SkillProjectDetailsModal = dynamic(
 const ASPECT_OPTIONS: {
   value: AspectRatio;
   label: string;
+  subtitle: string;
   Icon: typeof Smartphone;
 }[] = [
-  { value: '9:16', label: '9:16', Icon: Smartphone },
-  { value: '16:9', label: '16:9', Icon: Monitor },
-  { value: '1:1', label: '1:1', Icon: Square },
-  { value: '4:5', label: '4:5', Icon: RectangleVertical },
+  { value: '9:16', label: '9:16', subtitle: 'Vertical for Reels & Shorts', Icon: Smartphone },
+  { value: '16:9', label: '16:9', subtitle: 'Widescreen for YouTube', Icon: Monitor },
+  { value: '1:1', label: '1:1', subtitle: 'Square feed format', Icon: Square },
+  { value: '4:5', label: '4:5', subtitle: 'Portrait social post', Icon: RectangleVertical },
 ];
 
 type LengthOptionKey = 'auto' | '30s' | '1m' | '2m' | 'custom';
 
-const LENGTH_OPTIONS: { key: LengthOptionKey; label: string }[] = [
-  { key: 'auto', label: 'Auto' },
-  { key: '30s', label: '30s' },
-  { key: '1m', label: '1 min' },
-  { key: '2m', label: '2 min' },
-  { key: 'custom', label: 'Custom' },
+const LENGTH_OPTIONS: { key: LengthOptionKey; label: string; shortLabel: string; subtitle: string }[] = [
+  { key: 'auto', label: 'Auto', shortLabel: 'Auto', subtitle: 'Matches script or idea pacing' },
+  { key: '30s', label: '30 seconds', shortLabel: '30s', subtitle: 'Short and punchy' },
+  { key: '1m', label: '1 minute', shortLabel: '60s', subtitle: 'Standard explainer length' },
+  { key: '2m', label: '2 minutes', shortLabel: '2m', subtitle: 'Deep-dive story' },
+  { key: 'custom', label: 'Custom', shortLabel: 'Custom', subtitle: 'Choose 10 to 180 seconds' },
 ];
-
-const MAX_TEXT_BYTES = 200 * 1024; // 200 KB
-const MAX_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MB
 
 const GENERATION_CHECKLIST_STEPS = [
   { id: 'understand', label: 'Understanding your idea' },
@@ -175,7 +174,8 @@ export function NewProjectView() {
   const setLastSaveError = useAppStore((s) => s.setLastSaveError);
   const addToast = useAppStore((s) => s.addToast);
 
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const prefersReducedMotion = useReducedMotion();
+  const voiceFileInputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const checkpointStore = useMemo(() => createIndexedDbCheckpointStore(), []);
@@ -201,28 +201,40 @@ export function NewProjectView() {
   const [techDetailsOpen, setTechDetailsOpen] = useState(false);
   const [changeModelOpen, setChangeModelOpen] = useState(false);
   const [testingKeyInline, setTestingKeyInline] = useState(false);
-  const [indexedDbPreviewUrl, setIndexedDbPreviewUrl] = useState('');
 
   // UI-only disclosure & screen state
   const [generating, setGenerating] = useState(false);
   const [makingBasicVersion, setMakingBasicVersion] = useState(false);
-  const [uploadOpen, setUploadOpen] = useState(false);
   const [inputError, setInputError] = useState('');
-  const [customLengthOpen, setCustomLengthOpen] = useState(
-    draft.duration === '15s' ||
-      (draft.duration === 'custom' && draft.customDurationSeconds !== 120)
+  const [activeSheet, setActiveSheet] = useState<'length' | 'format' | 'quality' | null>(null);
+  const [customSecondsDraft, setCustomSecondsDraft] = useState(
+    draft.duration === '15s' ? 15 : draft.customDurationSeconds || 45
   );
   const [genElapsedSec, setGenElapsedSec] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const submitLockRef = useRef(false);
   const [exportOpen, setExportOpen] = useState(false);
-  const [audioEditorOpen, setAudioEditorOpen] = useState(false);
-  const [audioModalOpen, setAudioModalOpen] = useState(false);
-  const [hasProjectAudio, setHasProjectAudio] = useState(false);
-  const [hasVoiceAndSfx, setHasVoiceAndSfx] = useState(false);
-  const [projectAiVoiceEnabled, setProjectAiVoiceEnabled] = useState(
-    settings.autoVoiceOnCreate !== false
+
+  const activeAudioKey = useMemo(() => getAudioKeyForProject(draft.id), [draft.id]);
+  const [audioState, setAudioState] = useState<ProjectAudioSettings>(() =>
+    createDefaultProjectAudioSettings(activeAudioKey)
   );
+  const audioStateRef = useRef<ProjectAudioSettings>(audioState);
+  const [voiceMode, setVoiceMode] = useState<'ai' | 'upload'>('ai');
+  const voiceModeRef = useRef<'ai' | 'upload'>('ai');
+  const [uploadingVoice, setUploadingVoice] = useState(false);
+  const [voiceUploadError, setVoiceUploadError] = useState('');
+  const [voiceWarning, setVoiceWarning] = useState<{
+    message: string;
+    retryParams: {
+      projectId?: string;
+      mode: ContentInputMode;
+      scriptText: string;
+      describeNarrations?: string[];
+    };
+  } | null>(null);
+  const [retryingVoiceBanner, setRetryingVoiceBanner] = useState(false);
+
   const [aiEditPrompt, setAiEditPrompt] = useState('');
   const [isAiEditing, setIsAiEditing] = useState(false);
   const [aiEditScanY, setAiEditScanY] = useState(0);
@@ -235,30 +247,146 @@ export function NewProjectView() {
   const [skillDetailsOpen, setSkillDetailsOpen] = useState(false);
   const [generatingWithSkill, setGeneratingWithSkill] = useState(false);
 
-  const activeAudioKey = useMemo(() => getAudioKeyForProject(draft.id), [draft.id]);
+  const updateVoiceMode = useCallback((nextMode: 'ai' | 'upload') => {
+    voiceModeRef.current = nextMode;
+    setVoiceMode(nextMode);
+  }, []);
+
+  const prevAudioKeyRef = useRef<string>(activeAudioKey);
 
   useEffect(() => {
     let active = true;
-    const syncAudioBadge = () => {
+    const keyChanged = prevAudioKeyRef.current !== activeAudioKey;
+    prevAudioKeyRef.current = activeAudioKey;
+
+    const syncAudioState = (isInitialOrKeyChange: boolean) => {
       void loadProjectAudioSettings(activeAudioKey).then((cfg) => {
         if (!active) return;
-        const globalAuto = useAppStore.getState().settings.autoVoiceOnCreate !== false;
-        setProjectAiVoiceEnabled(resolveAiVoiceEnabled(cfg, globalAuto));
-        const hasV = hasPlayableProjectVoice(cfg, globalAuto);
-        const hasS = cfg.sfxEnabled && cfg.sfxStyle !== 'off';
-        setHasProjectAudio(hasV || hasS);
-        setHasVoiceAndSfx(hasV && hasS);
+        audioStateRef.current = cfg;
+        setAudioState(cfg);
+        const hasUpload = Boolean(
+          cfg.voiceSource === 'upload' && cfg.voiceBytes && cfg.voiceBytes.byteLength > 0
+        );
+        if (hasUpload) {
+          updateVoiceMode('upload');
+        } else if (isInitialOrKeyChange) {
+          updateVoiceMode('ai');
+        }
       });
     };
-    syncAudioBadge();
+    syncAudioState(keyChanged);
     const unsub = subscribeProjectAudioChanges((k) => {
-      if (k === activeAudioKey) syncAudioBadge();
+      if (k === activeAudioKey) syncAudioState(false);
     });
     return () => {
       active = false;
       unsub();
     };
-  }, [activeAudioKey, settings.autoVoiceOnCreate]);
+  }, [activeAudioKey, settings.autoVoiceOnCreate, updateVoiceMode]);
+
+  const hasUploadedVoice = Boolean(
+    audioState.voiceSource === 'upload' &&
+      audioState.voiceBytes &&
+      audioState.voiceBytes.byteLength > 0
+  );
+  const voiceEnabled =
+    hasUploadedVoice || resolveAiVoiceEnabled(audioState, settings.autoVoiceOnCreate !== false);
+  const projectAiVoiceEnabled = voiceEnabled && voiceMode === 'ai' && !hasUploadedVoice;
+
+  const patchAudioSettings = useCallback(
+    async (patch: Partial<ProjectAudioSettings>) => {
+      const next: ProjectAudioSettings = {
+        ...audioStateRef.current,
+        ...patch,
+        projectId: activeAudioKey,
+        updatedAt: new Date().toISOString(),
+      };
+      audioStateRef.current = next;
+      setAudioState(next);
+      await saveProjectAudioSettings(next);
+    },
+    [activeAudioKey]
+  );
+
+  const handleToggleVoice = useCallback(() => {
+    setVoiceUploadError('');
+    if (voiceEnabled) {
+      if (hasUploadedVoice) {
+        updateVoiceMode('ai');
+        void patchAudioSettings({
+          aiVoiceEnabled: false,
+          voiceSource: null,
+          voiceBytes: undefined,
+          voiceDurationSec: undefined,
+          voiceFileName: undefined,
+          voiceMimeType: undefined,
+        });
+      } else {
+        void patchAudioSettings({ aiVoiceEnabled: false });
+      }
+      return;
+    }
+    void patchAudioSettings({ aiVoiceEnabled: true });
+  }, [voiceEnabled, hasUploadedVoice, patchAudioSettings, updateVoiceMode]);
+
+  const handleSelectVoiceMode = useCallback(
+    (nextMode: 'ai' | 'upload') => {
+      setVoiceUploadError('');
+      updateVoiceMode(nextMode);
+      if (nextMode === 'ai' && !resolveAiVoiceEnabled(audioStateRef.current, settings.autoVoiceOnCreate !== false)) {
+        void patchAudioSettings({ aiVoiceEnabled: true });
+      }
+    },
+    [patchAudioSettings, settings.autoVoiceOnCreate, updateVoiceMode]
+  );
+
+  const handleUploadMyVoiceFile = useCallback(
+    async (file: File) => {
+      setVoiceUploadError('');
+      if (file.size > MAX_VOICE_UPLOAD_BYTES) {
+        const msg = 'Audio file must be 25 MB or smaller.';
+        setVoiceUploadError(msg);
+        addToast({ type: 'error', title: 'File too large', message: msg });
+        return;
+      }
+
+      setUploadingVoice(true);
+      try {
+        const decoded = await decodeAudioBlobDuration(file);
+        updateVoiceMode('upload');
+        await patchAudioSettings({
+          aiVoiceEnabled: true,
+          voiceSource: 'upload',
+          voiceFileName: file.name,
+          voiceMimeType: file.type || 'audio/mpeg',
+          voiceDurationSec: decoded.durationSec,
+          voiceBytes: decoded.bytes,
+        });
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Could not read this audio file. Choose an MP3, WAV, M4A, OGG, or WebM file.';
+        setVoiceUploadError(msg);
+        addToast({ type: 'error', title: 'Unsupported audio file', message: msg });
+      } finally {
+        setUploadingVoice(false);
+      }
+    },
+    [addToast, patchAudioSettings, updateVoiceMode]
+  );
+
+  const handleRemoveUploadedVoice = useCallback(() => {
+    setVoiceUploadError('');
+    updateVoiceMode('ai');
+    void patchAudioSettings({
+      voiceSource: null,
+      voiceBytes: undefined,
+      voiceDurationSec: undefined,
+      voiceFileName: undefined,
+      voiceMimeType: undefined,
+    });
+  }, [patchAudioSettings, updateVoiceMode]);
 
   useEffect(() => {
     if (genProgress.stage === 'idle' && (draft.generatedVideoCode || draft.generatedScene)) {
@@ -448,24 +576,6 @@ export function NewProjectView() {
       active = false;
     };
   }, [draft.id]);
-
-  // Load image blob preview from IndexedDB when reopening a project with uploadedImageId
-  useEffect(() => {
-    if (!draft.uploadedImageId || draft.uploadedImageDataUrl) return;
-    let active = true;
-    let objUrl = '';
-
-    loadUploadedImageBlob(draft.uploadedImageId).then((res) => {
-      if (!active || !res?.blob) return;
-      objUrl = URL.createObjectURL(res.blob);
-      setIndexedDbPreviewUrl(objUrl);
-    });
-
-    return () => {
-      active = false;
-      if (objUrl) URL.revokeObjectURL(objUrl);
-    };
-  }, [draft.uploadedImageId, draft.uploadedImageDataUrl]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -750,83 +860,13 @@ export function NewProjectView() {
     }
   };
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleVoiceFooterFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    if (voiceFileInputRef.current) {
+      voiceFileInputRef.current.value = '';
+    }
     if (!file) return;
-
-    const currentMode = toContentInputMode(useAppStore.getState().draft.mode);
-    const isImage = file.type.startsWith('image/');
-    const isText =
-      file.type.startsWith('text/') || /\.(txt|md|srt|vtt)$/i.test(file.name);
-
-    if (!isImage && !isText) {
-      addToast({
-        type: 'error',
-        title: 'Unsupported file type',
-        message: 'Upload a .txt, .md, .srt file or a PNG/JPG/WebP image.',
-      });
-      return;
-    }
-
-    if (isText) {
-      if (file.size > MAX_TEXT_BYTES) {
-        addToast({
-          type: 'error',
-          title: 'Text file too large',
-          message: 'Please keep text files under 200 KB.',
-        });
-        return;
-      }
-      const content = (await file.text()).slice(0, 12000);
-      setInputError('');
-      setDraft({
-        mode: toProjectMode(currentMode),
-        ...(currentMode === 'script' ? { scriptText: content } : { promptText: content }),
-        uploadedFileName: file.name,
-        uploadedFileType: 'text',
-        uploadedImageId: '',
-        uploadedTextContent: '',
-        uploadedImageDataUrl: '',
-        title: draft.title || file.name.replace(/\.[^.]+$/, ''),
-      });
-      addToast({
-        type: 'success',
-        title: `Loaded ${file.name}`,
-        message: `Added text to ${currentMode === 'script' ? 'Script' : 'Describe'} mode.`,
-      });
-    } else {
-      if (file.size > MAX_IMAGE_BYTES) {
-        addToast({
-          type: 'error',
-          title: 'Image too large',
-          message: 'Please keep reference images under 4 MB.',
-        });
-        return;
-      }
-      const imageId = `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      await saveUploadedImageBlob(imageId, file, file.name);
-      const previewUrl = URL.createObjectURL(file);
-      setIndexedDbPreviewUrl(previewUrl);
-      setDraft({
-        mode: toProjectMode(currentMode),
-        uploadedFileName: file.name,
-        uploadedFileType: 'image',
-        uploadedImageId: imageId,
-        uploadedImageDataUrl: '',
-        uploadedTextContent: '',
-        title: draft.title || file.name.replace(/\.[^.]+$/, ''),
-      });
-      setUploadOpen(true);
-      addToast({
-        type: 'success',
-        title: `Saved ${file.name} locally`,
-        message: `Attached as reference in ${currentMode === 'script' ? 'Script' : 'Describe'} mode.`,
-      });
-    }
-
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
-    }
+    void handleUploadMyVoiceFile(file);
   };
 
   const handleSaveDraft = async () => {
@@ -869,8 +909,9 @@ export function NewProjectView() {
       mode: ContentInputMode;
       scriptText: string;
       describeNarrations?: string[];
-    }) => {
-      async function executeRetry(): Promise<void> {
+    }): Promise<boolean> => {
+      setRetryingVoiceBanner(true);
+      try {
         const currentModels = useAppStore.getState().models;
         const targetPid = retryParams.projectId ?? useAppStore.getState().draft.id;
         const res = await runAutoVoiceForProject({
@@ -883,7 +924,8 @@ export function NewProjectView() {
           isManualRetry: true,
         });
 
-        if (res.status === 'generated' || res.status === 'reused_cache') {
+        if (res.status === 'generated' || res.status === 'reused_cache' || res.status === 'already_ready' || res.status === 'skipped_upload') {
+          setVoiceWarning(null);
           addToast({
             type: 'success',
             title: 'Voice added',
@@ -892,23 +934,19 @@ export function NewProjectView() {
                 ? 'Voice loaded from cache.'
                 : 'AI voice attached to video.',
           });
-        } else if (res.status === 'error') {
-          addToast({
-            type: 'warning',
-            durationMs: 9000,
-            title: res.isQuotaError
-              ? 'Could not generate voice (Quota limit)'
-              : 'Could not generate voice',
-            message: res.errorMessage,
-            actionLabel: 'Retry voice',
-            onAction: () => {
-              void executeRetry();
-            },
-          });
+          return true;
         }
+        if (res.status === 'error') {
+          setVoiceWarning({
+            message: res.errorMessage,
+            retryParams,
+          });
+          return false;
+        }
+        return false;
+      } finally {
+        setRetryingVoiceBanner(false);
       }
-
-      await executeRetry();
     },
     [addToast]
   );
@@ -985,7 +1023,8 @@ export function NewProjectView() {
     const hasInitialUploadVoice =
       initialAudioCfg.voiceSource === 'upload' &&
       Boolean(initialAudioCfg.voiceBytes && initialAudioCfg.voiceBytes.byteLength > 0);
-    const willAttemptAutoVoice = initialAiVoiceOn && !hasInitialUploadVoice;
+    const willAttemptAutoVoice =
+      initialAiVoiceOn && !hasInitialUploadVoice && voiceModeRef.current === 'ai';
 
     let candidateCheckpoint = activeCheckpointRef.current;
     if (!candidateCheckpoint) {
@@ -1039,6 +1078,7 @@ export function NewProjectView() {
     setGenerating(true);
     setGenError('');
     setGenErrorInfo(null);
+    setVoiceWarning(null);
     setTechDetailsOpen(false);
     setChangeModelOpen(false);
     abortRef.current?.abort();
@@ -1282,6 +1322,7 @@ export function NewProjectView() {
         }
       }
 
+      setVoiceWarning(null);
       const finalProjectId = useAppStore.getState().draft.id;
       const finalAudioCfg = await loadProjectAudioSettings(
         getAudioKeyForProject(finalProjectId)
@@ -1292,7 +1333,10 @@ export function NewProjectView() {
         finalAudioCfg.voiceSource === 'upload' &&
         Boolean(finalAudioCfg.voiceBytes && finalAudioCfg.voiceBytes.byteLength > 0);
       const willRunAutoVoice =
-        resolveAiVoiceEnabled(finalAudioCfg, finalAutoVoiceGlobal) && !hasFinalUploadVoice;
+        resolveAiVoiceEnabled(finalAudioCfg, finalAutoVoiceGlobal) &&
+        !hasFinalUploadVoice &&
+        voiceModeRef.current === 'ai';
+
       if (willRunAutoVoice) {
         setGenProgress({
           stage: 'voice',
@@ -1306,6 +1350,13 @@ export function NewProjectView() {
         const voiceNarrations =
           generatedNarrations ??
           sceneDoc?.scenes.map((s) => s.narration).filter(Boolean);
+
+        const voiceRetryParams = {
+          projectId: finalProjectId,
+          mode: activeMode,
+          scriptText: latestDraft.scriptText,
+          describeNarrations: voiceNarrations,
+        };
 
         const voiceResult = await runAutoVoiceForProject({
           projectId: finalProjectId,
@@ -1333,29 +1384,19 @@ export function NewProjectView() {
             title: 'No narration text for voice',
             message: 'Narration text is empty, so video was created without voice.',
           });
-        } else if (voiceResult.status === 'error' || voiceResult.status === 'cancelled') {
-          addToast({
-            type: 'warning',
-            durationMs: 9000,
-            title:
-              voiceResult.status === 'cancelled'
-                ? 'Voice generation cancelled'
-                : voiceResult.isQuotaError
-                  ? 'Could not generate voice (Quota limit)'
-                  : 'Could not generate voice',
+        } else if (
+          voiceResult.status === 'error' ||
+          voiceResult.status === 'cancelled' ||
+          voiceResult.status === 'skipped_no_tts_model'
+        ) {
+          setVoiceWarning({
             message:
-              voiceResult.status === 'cancelled'
-                ? 'Video is ready; you can generate the voice again from Preview.'
-                : voiceResult.errorMessage,
-            actionLabel: 'Retry voice',
-            onAction: () => {
-              void handleRetryVoice({
-                projectId: finalProjectId,
-                mode: activeMode,
-                scriptText: latestDraft.scriptText,
-                describeNarrations: voiceNarrations,
-              });
-            },
+              voiceResult.status === 'error'
+                ? voiceResult.errorMessage
+                : voiceResult.status === 'skipped_no_tts_model'
+                  ? 'No Gemini TTS model found. Refresh models or retry later.'
+                  : 'Voice generation was interrupted.',
+            retryParams: voiceRetryParams,
           });
         }
       }
@@ -1552,6 +1593,7 @@ export function NewProjectView() {
         generatedModelUsed: modelUsed,
       });
       setCurrentTime(0);
+      setVoiceWarning(null);
       setShowEditorPane(false);
       setGenError('');
       setGenProgress({ stage: 'idle', message: '', percent: 100, modelUsed });
@@ -1710,8 +1752,6 @@ Rules:
     genProgress.stage === 'preview' ||
     genProgress.stage === 'voice';
 
-  const imagePreviewSrc = draft.uploadedImageDataUrl || indexedDbPreviewUrl;
-
   const activeChecklistStep = useMemo(() => {
     if (genProgress.checkpointStage) {
       const idx = PIPELINE_STAGE_ORDER.indexOf(genProgress.checkpointStage);
@@ -1762,33 +1802,41 @@ Rules:
   };
 
   const activeLengthKey: LengthOptionKey = useMemo(() => {
-    if (customLengthOpen) return 'custom';
     if (draft.duration === 'auto') return 'auto';
     if (draft.duration === '30s') return '30s';
     if (draft.duration === '60s') return '1m';
     if (draft.duration === 'custom' && draft.customDurationSeconds === 120) return '2m';
     return 'custom';
-  }, [customLengthOpen, draft.duration, draft.customDurationSeconds]);
+  }, [draft.duration, draft.customDurationSeconds]);
+
+  const lengthShortValue = useMemo(() => {
+    if (draft.duration === 'auto') return 'Auto';
+    if (draft.duration === '15s') return '15s';
+    if (draft.duration === '30s') return '30s';
+    if (draft.duration === '60s') return '60s';
+    if (draft.duration === 'custom' && draft.customDurationSeconds === 120) return '2m';
+    return `${Math.min(180, Math.max(10, draft.customDurationSeconds || 45))}s`;
+  }, [draft.duration, draft.customDurationSeconds]);
 
   const selectLengthOption = (key: LengthOptionKey) => {
     if (key === 'auto') {
-      setCustomLengthOpen(false);
       setDraft({ duration: 'auto' });
+      setActiveSheet(null);
     } else if (key === '30s') {
-      setCustomLengthOpen(false);
       setDraft({ duration: '30s' });
+      setActiveSheet(null);
     } else if (key === '1m') {
-      setCustomLengthOpen(false);
       setDraft({ duration: '60s' });
+      setActiveSheet(null);
     } else if (key === '2m') {
-      setCustomLengthOpen(false);
       setDraft({ duration: 'custom', customDurationSeconds: 120 });
+      setActiveSheet(null);
     } else {
-      setCustomLengthOpen(true);
       const nextVal =
         draft.duration === '15s'
           ? 15
           : Math.min(180, Math.max(10, draft.customDurationSeconds || 45));
+      setCustomSecondsDraft(nextVal);
       setDraft({ duration: 'custom', customDurationSeconds: nextVal });
     }
   };
@@ -2125,737 +2173,753 @@ Rules:
   }
 
   if ((!draft.generatedVideoCode && !draft.generatedScene) || showEditorPane) {
-    const settingRows: ProjectSettingRow[] = [
-      {
-        id: 'length',
-        label: 'Length',
-        control: (
-          <div className="inline-flex flex-wrap items-center gap-1">
-            {LENGTH_OPTIONS.map((opt) => {
-              const active = activeLengthKey === opt.key;
-              return (
-                <button
-                  key={opt.key}
-                  type="button"
-                  onClick={() => selectLengthOption(opt.key)}
-                  className={`min-h-[36px] px-2.5 rounded-lg text-xs transition-colors duration-150 ease-out ${
-                    active
-                      ? 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] font-medium'
-                      : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
-        ),
-        extra:
-          activeLengthKey === 'custom' ? (
-            <div className="flex items-center justify-end gap-2 pt-0.5">
-              <input
-                type="number"
-                min={10}
-                max={180}
-                aria-label="Custom length in seconds"
-                value={draft.duration === '15s' ? 15 : draft.customDurationSeconds}
-                onChange={(e) => {
-                  const raw = Number(e.target.value);
-                  setDraft({
-                    duration: 'custom',
-                    customDurationSeconds: Number.isFinite(raw) ? raw : 45,
-                  });
-                }}
-                onBlur={() => {
-                  const cur =
-                    draft.duration === '15s' ? 15 : draft.customDurationSeconds;
-                  const clamped = Math.min(180, Math.max(10, Math.round(cur || 45)));
-                  if (clamped !== draft.customDurationSeconds || draft.duration === '15s') {
-                    setDraft({ duration: 'custom', customDurationSeconds: clamped });
-                  }
-                }}
-                className="w-20 min-h-[38px] px-2.5 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-mono text-[var(--jx-text)] focus:outline-none"
-              />
-              <span className="text-xs text-[var(--jx-text-3)]">sec (10–180)</span>
-            </div>
-          ) : undefined,
-      },
-      {
-        id: 'format',
-        label: 'Format',
-        control: (
-          <div className="inline-flex flex-wrap items-center gap-1">
-            {ASPECT_OPTIONS.map((opt) => {
-              const active = draft.aspect === opt.value;
-              const Icon = opt.Icon;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => handleAspectChange(opt.value)}
-                  className={`min-h-[36px] px-2.5 rounded-lg text-xs inline-flex items-center gap-1.5 transition-colors duration-150 ease-out ${
-                    active
-                      ? 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] font-medium'
-                      : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5 shrink-0" />
-                  <span>{opt.label}</span>
-                </button>
-              );
-            })}
-          </div>
-        ),
-      },
-      {
-        id: 'quality',
-        label: 'Quality',
-        control: (
-          <div
-            className="inline-flex items-center gap-1"
-            role="radiogroup"
-            aria-label="Generation quality"
-          >
-            {(['fast', 'best'] as const).map((q) => {
-              const currentQuality =
-                settings.quality ?? (settings.reviewWithAi ? 'best' : 'fast');
-              const active = currentQuality === q;
-              return (
-                <button
-                  key={q}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  onClick={() => updateSettings({ quality: q })}
-                  className={`min-h-[36px] px-3 rounded-lg text-xs transition-colors duration-150 ease-out ${
-                    active
-                      ? 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] font-medium'
-                      : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
-                  }`}
-                >
-                  {q === 'fast' ? 'Fast' : 'Best'}
-                </button>
-              );
-            })}
-          </div>
-        ),
-        extra: (
-          <p className="text-[11px] text-[var(--jx-text-3)] text-right">
-            Best checks its own work and uses more tokens
-          </p>
-        ),
-      },
-      {
-        id: 'resolution',
-        label: 'Export output',
-        control: (
-          <div className="inline-flex items-center gap-2.5 text-xs">
-            <span className="font-mono text-[var(--jx-text)]">
-              {settings.defaultResolution} · {settings.defaultFps} fps
-            </span>
-            <Link
-              href="/settings"
-              className="min-h-[36px] inline-flex items-center text-[var(--jx-accent)] font-medium hover:underline"
-            >
-              Settings
-            </Link>
-          </div>
-        ),
-      },
-    ];
+    const currentQuality = settings.quality ?? (settings.reviewWithAi ? 'best' : 'fast');
+    const qualityLabel = currentQuality === 'best' ? 'Best' : 'Fast';
+    const resolutionLabel =
+      settings.defaultResolution === '1080p'
+        ? '1080p'
+        : settings.defaultResolution === '480p'
+          ? '480p'
+          : 'HD';
+    const sfxOn = audioState.sfxEnabled && audioState.sfxStyle !== 'off';
+    const voiceSummary = !voiceEnabled
+      ? 'Voice off'
+      : hasUploadedVoice || voiceMode === 'upload'
+        ? 'My voice'
+        : 'AI voice';
+    const summaryLine = `${lengthShortValue} - ${draft.aspect} - ${resolutionLabel} - ${voiceSummary} - ${sfxOn ? 'Effects on' : 'Effects off'}`;
 
     const otherModeSavedText = isScriptMode
       ? draft.promptText.trim().length > 0
       : draft.scriptText.trim().length > 0;
 
     return (
-      <div className="max-w-5xl mx-auto flex flex-col gap-5 pb-12">
-        {/* Flat Model Bar */}
-        <section
-          aria-label="Model Select Bar"
-          className="rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3.5 py-2 flex items-center justify-between gap-2.5"
-        >
-          <span className="text-xs font-medium text-[var(--jx-text-2)] shrink-0">
-            Model
-          </span>
+      <MotionConfig reducedMotion="user">
+        <div className="max-w-5xl mx-auto flex flex-col gap-4 pb-6">
+          {/* 1. Header: New project + Style chip */}
+          <header className="flex items-center justify-between gap-3 pt-0.5">
+            <h1 className="text-[20px] sm:text-[22px] font-semibold text-[var(--jx-text)] tracking-tight truncate">
+              New project
+            </h1>
 
-          <div className="flex items-center gap-1.5 min-w-0">
-            {eligibleModels.length > 0 ? (
-              <div className="relative min-w-0 max-w-[190px] sm:max-w-[260px]">
-                <select
-                  aria-label="Select Gemini Model"
-                  value={activeModel}
-                  onChange={(e) => updateSettings({ selectedModel: e.target.value })}
-                  className="w-full min-h-[38px] appearance-none rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] pl-3 pr-7 font-mono text-xs text-[var(--jx-text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-                >
-                  {eligibleModels.map((model) => (
-                    <option key={model.id} value={model.id}>
-                      {model.id}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown className="w-3.5 h-3.5 text-[var(--jx-text-3)] absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" />
-              </div>
-            ) : (
-              <Link
-                href="/settings"
-                className="min-h-[38px] px-3 rounded-lg bg-[var(--jx-surface-2)] text-xs font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 whitespace-nowrap"
-              >
-                <KeyRound className="w-3.5 h-3.5 text-[var(--jx-text-2)]" />
-                <span>{hasApiKey ? 'Load models' : 'Add API key'}</span>
-              </Link>
-            )}
-
-            {hasApiKey && (
-              <button
+            <div className="inline-flex items-center gap-1 shrink-0 rounded-full bg-[var(--jx-surface)] border border-[var(--jx-border)] p-1">
+              <motion.button
                 type="button"
-                onClick={handleRefreshModels}
-                disabled={modelsLoading}
-                aria-label="Refresh available Gemini models"
-                className="min-h-[38px] min-w-[38px] rounded-lg bg-[var(--jx-surface-2)] flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] shrink-0 disabled:opacity-50 transition-colors duration-150 ease-out"
+                whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
+                onClick={() => setStyleSheetOpen(true)}
+                className="min-h-[38px] px-3 rounded-full inline-flex items-center gap-2 text-[13px] font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${modelsLoading ? 'animate-spin' : ''}`} />
-              </button>
-            )}
-          </div>
-        </section>
+                <Palette
+                  className={`w-4 h-4 shrink-0 ${
+                    selectedStyle ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-3)]'
+                  }`}
+                />
+                <span className="max-w-[130px] truncate">
+                  {selectedStyle ? selectedStyle.name : 'Style'}
+                </span>
+              </motion.button>
+              {selectedStyle && (
+                <motion.button
+                  type="button"
+                  whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
+                  onClick={() => setDraft({ selectedStyleId: null })}
+                  aria-label="Clear selected Style"
+                  className="min-h-[36px] min-w-[36px] rounded-full flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </motion.button>
+              )}
+            </div>
+          </header>
 
-        {hiddenUnavailableCount > 0 && (
-          <p className="-mt-3 px-1 text-[11px] text-[var(--jx-text-3)]">
-            {hiddenUnavailableCount} model{hiddenUnavailableCount === 1 ? '' : 's'} hidden (not available for your key)
-          </p>
-        )}
-
-        {/* 1. New Project Header */}
-        <header className="space-y-1 pt-0.5">
-          <p className="text-xs font-medium text-[var(--jx-text-3)]">New project</p>
-          <h1 className="text-xl sm:text-2xl font-semibold text-[var(--jx-text)] tracking-tight">
-            Create your motion video
-          </h1>
-        </header>
-
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Left / Primary Creation Flow */}
-          <div className="lg:col-span-7 flex flex-col gap-4 min-w-0">
-            {/* 2. Skill & Style Selection Chips */}
-            <section aria-label="Skill and Style Selection" className="space-y-2">
-              <div className="grid grid-cols-2 gap-2.5">
-                {/* Skill Chip */}
-                <div
-                  className={`rounded-[16px] bg-[var(--jx-surface)] border transition-colors duration-150 ease-out flex items-center gap-1 pr-1 min-w-0 ${
-                    selectedSkill
-                      ? 'border-[var(--jx-accent)]/45'
-                      : 'border-[var(--jx-border)] hover:border-[var(--jx-text-3)]/50'
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            {/* Left column on desktop / Top flow on mobile */}
+            <div className="lg:col-span-7 flex flex-col gap-4 min-w-0">
+              {/* 2. Segmented control: Describe | Script */}
+              <div
+                role="tablist"
+                aria-label="Video content input mode"
+                className="relative grid grid-cols-2 gap-1 p-1 rounded-[16px] bg-[var(--jx-surface)] border border-[var(--jx-border)]"
+              >
+                <motion.button
+                  type="button"
+                  role="tab"
+                  id="tab-describe"
+                  aria-selected={!isScriptMode}
+                  aria-controls="panel-content-input"
+                  whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
+                  onClick={() => handleSelectInputMode('describe')}
+                  className={`relative min-h-[44px] px-3 rounded-[12px] text-[14px] font-medium inline-flex items-center justify-center gap-2 transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                    !isScriptMode ? 'text-[var(--jx-text)] font-semibold' : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
                   }`}
                 >
+                  {!isScriptMode && (
+                    <motion.span
+                      layoutId="input-mode-pill"
+                      transition={
+                        prefersReducedMotion
+                          ? { duration: 0 }
+                          : { type: 'spring', stiffness: 460, damping: 34 }
+                      }
+                      className="absolute inset-0 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-accent)]/40 shadow-xs"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <Lightbulb
+                    className={`relative z-10 w-4 h-4 shrink-0 ${
+                      !isScriptMode ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-3)]'
+                    }`}
+                  />
+                  <span className="relative z-10">Describe</span>
+                </motion.button>
+
+                <motion.button
+                  type="button"
+                  role="tab"
+                  id="tab-script"
+                  aria-selected={isScriptMode}
+                  aria-controls="panel-content-input"
+                  whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
+                  onClick={() => handleSelectInputMode('script')}
+                  className={`relative min-h-[44px] px-3 rounded-[12px] text-[14px] font-medium inline-flex items-center justify-center gap-2 transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                    isScriptMode ? 'text-[var(--jx-text)] font-semibold' : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
+                  }`}
+                >
+                  {isScriptMode && (
+                    <motion.span
+                      layoutId="input-mode-pill"
+                      transition={
+                        prefersReducedMotion
+                          ? { duration: 0 }
+                          : { type: 'spring', stiffness: 460, damping: 34 }
+                      }
+                      className="absolute inset-0 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-accent)]/40 shadow-xs"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <ScrollText
+                    className={`relative z-10 w-4 h-4 shrink-0 ${
+                      isScriptMode ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-3)]'
+                    }`}
+                  />
+                  <span className="relative z-10">Script</span>
+                </motion.button>
+              </div>
+
+              {/* 3. Input Card */}
+              <section
+                id="panel-content-input"
+                role="tabpanel"
+                aria-labelledby={isScriptMode ? 'tab-script' : 'tab-describe'}
+                className={`rounded-[18px] bg-[var(--jx-surface)] border p-4 space-y-3 transition-colors duration-200 ${
+                  inputError ? 'border-rose-500/70' : 'border-[var(--jx-border)]'
+                }`}
+              >
+                <input
+                  ref={voiceFileInputRef}
+                  type="file"
+                  accept=".mp3,.wav,.m4a,.ogg,.webm,audio/*"
+                  onChange={handleVoiceFooterFileChange}
+                  className="hidden"
+                />
+
+                <div className="flex items-start justify-between gap-3">
+                  <p className="text-[12px] leading-relaxed text-[var(--jx-text-3)]">
+                    {isScriptMode
+                      ? 'Paste your narration or script. Each line becomes timed scenes.'
+                      : 'Describe your idea or topic. AI writes the narrative and directs the shots.'}
+                  </p>
+                  {otherModeSavedText && (
+                    <span className="text-[12px] text-[var(--jx-text-3)] shrink-0 whitespace-nowrap">
+                      {isScriptMode ? 'Describe saved' : 'Script saved'}
+                    </span>
+                  )}
+                </div>
+
+                <input
+                  id="proj-title"
+                  type="text"
+                  placeholder="Title (optional)"
+                  value={draft.title}
+                  onChange={(e) => setDraft({ title: e.target.value })}
+                  className="w-full min-h-[40px] bg-transparent border-b border-[var(--jx-border)] pb-2 text-[14px] text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] focus:outline-none"
+                />
+
+                <textarea
+                  ref={textareaRef}
+                  id={isScriptMode ? 'proj-input-script' : 'proj-input-describe'}
+                  aria-label={isScriptMode ? 'Video script input' : 'Video idea description input'}
+                  aria-invalid={Boolean(inputError)}
+                  rows={isScriptMode ? 7 : 5}
+                  maxLength={12000}
+                  placeholder={
+                    isScriptMode
+                      ? 'Paste your complete video script or narration here...'
+                      : 'Describe your video idea, topic, or story...'
+                  }
+                  value={activeInputText}
+                  onChange={(e) => handleCreativeTextChange(e.target.value)}
+                  className={`w-full ${
+                    isScriptMode ? 'min-h-[176px]' : 'min-h-[144px]'
+                  } max-h-[360px] bg-transparent text-[14px] sm:text-[15px] text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] leading-relaxed resize-y focus:outline-none`}
+                />
+
+                {inputError && (
+                  <div
+                    role="alert"
+                    className="flex items-center gap-2 text-[12px] text-rose-500 font-medium pt-0.5"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{inputError}</span>
+                  </div>
+                )}
+
+                {voiceUploadError && (
+                  <div
+                    role="alert"
+                    className="flex items-center gap-2 text-[12px] text-rose-400 font-medium pt-0.5"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{voiceUploadError}</span>
+                  </div>
+                )}
+
+                {/* Card footer: Add my voice chip (left) + counters (right) */}
+                <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-[var(--jx-border)]">
+                  {hasUploadedVoice ? (
+                    <div className="inline-flex items-center gap-1.5 min-w-0 max-w-[70%] rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] pl-3 pr-1 py-1">
+                      <Mic className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />
+                      <span className="text-[12px] font-medium text-[var(--jx-text)] truncate">
+                        {audioState.voiceFileName || 'My voice'}
+                      </span>
+                      <span className="text-[12px] font-mono tabular-nums text-[var(--jx-text-3)] shrink-0">
+                        {formatVoiceDuration(audioState.voiceDurationSec)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleRemoveUploadedVoice}
+                        aria-label="Remove uploaded voice"
+                        className="min-w-[30px] min-h-[30px] rounded-full flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface)] shrink-0 transition-colors"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <motion.button
+                      type="button"
+                      whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
+                      disabled={uploadingVoice}
+                      onClick={() => voiceFileInputRef.current?.click()}
+                      className="min-h-[38px] px-3 rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] hover:border-[var(--jx-accent)]/50 text-[12px] font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                    >
+                      {uploadingVoice ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--jx-accent)]" />
+                      ) : (
+                        <Upload className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+                      )}
+                      <span>{uploadingVoice ? 'Reading...' : 'Add my voice'}</span>
+                    </motion.button>
+                  )}
+
+                  <span className="font-mono tabular-nums text-[12px] text-[var(--jx-text-3)] shrink-0">
+                    {isScriptMode ? `${activeWordCount} words · ` : ''}
+                    {activeInputText.length} / 12000
+                  </span>
+                </div>
+              </section>
+
+              {/* 4. Video Row: Length, Format, Quality pills */}
+              <section aria-label="Video options" className="grid grid-cols-3 gap-2">
+                <motion.button
+                  type="button"
+                  whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
+                  onClick={() => {
+                    setCustomSecondsDraft(
+                      draft.duration === '15s' ? 15 : Math.min(180, Math.max(10, draft.customDurationSeconds || 45))
+                    );
+                    setActiveSheet('length');
+                  }}
+                  className="min-h-[44px] px-3 py-2 rounded-full bg-[var(--jx-surface)] border border-[var(--jx-border)] hover:border-[var(--jx-accent)]/40 flex items-center justify-between gap-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                >
+                  <span className="min-w-0 truncate text-[12px] text-[var(--jx-text-3)]">
+                    Length{' '}
+                    <span className="font-semibold text-[var(--jx-text)] tabular-nums">
+                      {lengthShortValue}
+                    </span>
+                  </span>
+                  <ChevronDown className="w-3.5 h-3.5 text-[var(--jx-text-3)] shrink-0" />
+                </motion.button>
+
+                <motion.button
+                  type="button"
+                  whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
+                  onClick={() => setActiveSheet('format')}
+                  className="min-h-[44px] px-3 py-2 rounded-full bg-[var(--jx-surface)] border border-[var(--jx-border)] hover:border-[var(--jx-accent)]/40 flex items-center justify-between gap-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                >
+                  <span className="min-w-0 truncate text-[12px] text-[var(--jx-text-3)]">
+                    Format{' '}
+                    <span className="font-semibold text-[var(--jx-text)] tabular-nums">
+                      {draft.aspect}
+                    </span>
+                  </span>
+                  <ChevronDown className="w-3.5 h-3.5 text-[var(--jx-text-3)] shrink-0" />
+                </motion.button>
+
+                <motion.button
+                  type="button"
+                  whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
+                  onClick={() => setActiveSheet('quality')}
+                  className="min-h-[44px] px-3 py-2 rounded-full bg-[var(--jx-surface)] border border-[var(--jx-border)] hover:border-[var(--jx-accent)]/40 flex items-center justify-between gap-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                >
+                  <span className="min-w-0 truncate text-[12px] text-[var(--jx-text-3)]">
+                    Quality{' '}
+                    <span className="font-semibold text-[var(--jx-text)]">
+                      {qualityLabel}
+                    </span>
+                  </span>
+                  <ChevronDown className="w-3.5 h-3.5 text-[var(--jx-text-3)] shrink-0" />
+                </motion.button>
+              </section>
+            </div>
+
+            {/* Right column on desktop / Lower flow on mobile */}
+            <div className="lg:col-span-5 flex flex-col gap-4 min-w-0">
+              {/* 5. Voice Card */}
+              <VoiceSettingsCard
+                audioState={audioState}
+                voiceEnabled={voiceEnabled}
+                voiceMode={voiceMode}
+                availableModels={models}
+                uploadingVoice={uploadingVoice}
+                voiceUploadError={voiceUploadError}
+                onToggleVoice={handleToggleVoice}
+                onSelectVoiceMode={handleSelectVoiceMode}
+                onPatchAudio={patchAudioSettings}
+                onUploadVoiceFile={handleUploadMyVoiceFile}
+                onRemoveVoiceFile={handleRemoveUploadedVoice}
+              />
+
+              {/* 6. Sound Effects Card */}
+              <SoundEffectsCard
+                audioState={audioState}
+                onPatchAudio={patchAudioSettings}
+              />
+
+              {/* 7. Captions Row (disabled placeholder for Task N2) */}
+              <button
+                type="button"
+                disabled
+                aria-disabled="true"
+                className="w-full min-h-[56px] px-4 py-3 rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] flex items-center justify-between gap-3 opacity-60 cursor-not-allowed text-left"
+              >
+                <span className="inline-flex items-center gap-3 min-w-0">
+                  <span className="w-9 h-9 rounded-xl bg-[var(--jx-surface-2)] flex items-center justify-center shrink-0 text-[var(--jx-text-3)]">
+                    <Captions className="w-4 h-4" />
+                  </span>
+                  <span className="text-[13px] font-semibold text-[var(--jx-text)]">
+                    Captions
+                  </span>
+                </span>
+                <span className="text-[13px] text-[var(--jx-text-3)] shrink-0">Off</span>
+              </button>
+
+              {/* Compact Skill + Model + Export Output card */}
+              <section
+                aria-label="Project tools and model"
+                className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] divide-y divide-[var(--jx-border)]"
+              >
+                {/* Skill Row */}
+                <div className="px-4 py-3 flex items-center justify-between gap-2.5">
                   <button
                     type="button"
                     onClick={() => setSkillSheetOpen(true)}
-                    className="flex-1 min-w-0 min-h-[58px] px-3 py-2.5 rounded-[16px] flex items-center gap-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                    className="flex-1 min-w-0 min-h-[38px] flex items-center gap-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-lg"
                   >
-                    <span
-                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 transition-colors duration-150 ${
-                        selectedSkill
-                          ? 'bg-[var(--jx-accent)]/15 text-[var(--jx-accent)]'
-                          : 'bg-[var(--jx-surface-2)] text-[var(--jx-text-3)]'
+                    <Sparkles
+                      className={`w-4 h-4 shrink-0 ${
+                        selectedSkill ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-3)]'
                       }`}
-                    >
-                      <Sparkles className="w-4 h-4" />
+                    />
+                    <span className="text-[13px] font-semibold text-[var(--jx-text)]">
+                      Skill
                     </span>
-
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--jx-text-3)]">
-                          Skill
-                        </span>
-                        {selectedSkill && (
-                          <span className="text-[10px] text-[var(--jx-accent)] font-medium">
-                            Active
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-sm font-semibold text-[var(--jx-text)] truncate">
-                        {selectedSkill ? selectedSkill.name : 'No Skill'}
-                      </p>
-                    </div>
-
+                    <span className="text-[13px] text-[var(--jx-text-2)] truncate ml-auto">
+                      {selectedSkill ? selectedSkill.name : 'None'}
+                    </span>
                     {!selectedSkill && (
                       <ChevronRight className="w-4 h-4 text-[var(--jx-text-3)] shrink-0" />
                     )}
                   </button>
-
                   {selectedSkill && (
                     <button
                       type="button"
                       onClick={() => setDraft({ selectedSkillId: null })}
                       aria-label="Clear selected Skill"
-                      title="Clear Skill"
-                      className="min-w-[36px] min-h-[44px] rounded-xl flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] transition-colors duration-150 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                      className="min-w-[36px] min-h-[36px] rounded-lg flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)]"
                     >
-                      <X className="w-4 h-4" />
+                      <X className="w-3.5 h-3.5" />
                     </button>
                   )}
                 </div>
 
-                {/* Style Chip */}
-                <div
-                  className={`rounded-[16px] bg-[var(--jx-surface)] border transition-colors duration-150 ease-out flex items-center gap-1 pr-1 min-w-0 ${
-                    selectedStyle
-                      ? 'border-[var(--jx-accent)]/45'
-                      : 'border-[var(--jx-border)] hover:border-[var(--jx-text-3)]/50'
-                  }`}
-                >
+                {/* Model Row */}
+                <div className="px-4 py-3 flex items-center justify-between gap-2.5">
+                  <span className="text-[13px] font-semibold text-[var(--jx-text)] shrink-0">
+                    Model
+                  </span>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    {eligibleModels.length > 0 ? (
+                      <div className="relative min-w-0 max-w-[180px] sm:max-w-[220px]">
+                        <select
+                          aria-label="Select Gemini Model"
+                          value={activeModel}
+                          onChange={(e) => updateSettings({ selectedModel: e.target.value })}
+                          className="w-full min-h-[38px] appearance-none rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] pl-3 pr-7 font-mono text-[12px] text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                        >
+                          {eligibleModels.map((model) => (
+                            <option key={model.id} value={model.id}>
+                              {model.id}
+                            </option>
+                          ))}
+                        </select>
+                        <ChevronDown className="w-3.5 h-3.5 text-[var(--jx-text-3)] absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      </div>
+                    ) : (
+                      <Link
+                        href="/settings"
+                        className="min-h-[38px] px-3 rounded-xl bg-[var(--jx-surface-2)] text-[12px] font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <KeyRound className="w-3.5 h-3.5 text-[var(--jx-text-2)]" />
+                        <span>{hasApiKey ? 'Load models' : 'Add API key'}</span>
+                      </Link>
+                    )}
+                    {hasApiKey && (
+                      <button
+                        type="button"
+                        onClick={handleRefreshModels}
+                        disabled={modelsLoading}
+                        aria-label="Refresh available Gemini models"
+                        className="min-h-[38px] min-w-[38px] rounded-xl bg-[var(--jx-surface-2)] flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] shrink-0 disabled:opacity-50 transition-colors"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${modelsLoading ? 'animate-spin' : ''}`} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Export output & Save draft */}
+                <div className="px-4 py-3 flex items-center justify-between gap-2 text-[12px]">
+                  <div className="inline-flex items-center gap-2 text-[var(--jx-text-3)]">
+                    <span className="font-mono tabular-nums text-[var(--jx-text-2)]">
+                      {settings.defaultResolution} · {settings.defaultFps} fps
+                    </span>
+                    <Link
+                      href="/settings"
+                      className="text-[var(--jx-accent)] font-medium hover:underline"
+                    >
+                      Settings
+                    </Link>
+                  </div>
+
                   <button
                     type="button"
-                    onClick={() => setStyleSheetOpen(true)}
-                    className="flex-1 min-w-0 min-h-[58px] px-3 py-2.5 rounded-[16px] flex items-center gap-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                    onClick={handleSaveDraft}
+                    disabled={savingDraft || autosaving}
+                    className="min-h-[32px] px-2 rounded-lg text-[12px] font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-50"
                   >
-                    <span
-                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 transition-colors duration-150 ${
-                        selectedStyle
-                          ? 'bg-[var(--jx-accent)]/15 text-[var(--jx-accent)]'
-                          : 'bg-[var(--jx-surface-2)] text-[var(--jx-text-3)]'
-                      }`}
-                    >
-                      <Palette className="w-4 h-4" />
+                    <Save className="w-3.5 h-3.5" />
+                    <span>
+                      {autosaving ? 'Saving...' : savingDraft ? 'Saving...' : 'Save draft'}
                     </span>
-
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--jx-text-3)]">
-                          Style
-                        </span>
-                        {selectedStyle && (
-                          <span className="text-[10px] text-[var(--jx-accent)] font-medium">
-                            Active
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-sm font-semibold text-[var(--jx-text)] truncate">
-                        {selectedStyle ? selectedStyle.name : 'Auto'}
-                      </p>
-                    </div>
-
-                    {!selectedStyle && (
-                      <ChevronRight className="w-4 h-4 text-[var(--jx-text-3)] shrink-0" />
-                    )}
                   </button>
-
-                  {selectedStyle && (
-                    <button
-                      type="button"
-                      onClick={() => setDraft({ selectedStyleId: null })}
-                      aria-label="Clear selected Style"
-                      title="Auto (No Style)"
-                      className="min-w-[36px] min-h-[44px] rounded-xl flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] transition-colors duration-150 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  )}
                 </div>
-              </div>
+              </section>
 
               {(draft.polishedInputText || draft.skillNameSnapshot || draft.skillBrief) && (
                 <div className="flex justify-end">
                   <button
                     type="button"
                     onClick={() => setSkillDetailsOpen(true)}
-                    className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                    className="min-h-[40px] px-3.5 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5"
                   >
                     <FileText className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
                     <span>View Skill details</span>
                   </button>
                 </div>
               )}
-            </section>
 
-            {/* 3. Input Mode Selector: [ Describe ] | [ Script ] */}
-            <div
-              role="tablist"
-              aria-label="Video content input mode"
-              className="grid grid-cols-2 gap-1.5 p-1.5 rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)]"
-            >
-              <button
-                type="button"
-                role="tab"
-                id="tab-describe"
-                aria-selected={!isScriptMode}
-                aria-controls="panel-content-input"
-                onClick={() => handleSelectInputMode('describe')}
-                className={`min-h-[44px] px-3 rounded-xl text-sm font-medium inline-flex items-center justify-center gap-2 transition-all duration-150 ease-out motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
-                  !isScriptMode
-                    ? 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] border border-[var(--jx-accent)]/50 shadow-sm'
-                    : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)] border border-transparent'
-                }`}
-              >
-                <Lightbulb
-                  className={`w-4 h-4 shrink-0 ${
-                    !isScriptMode ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-3)]'
-                  }`}
-                />
-                <span>Describe</span>
-              </button>
-
-              <button
-                type="button"
-                role="tab"
-                id="tab-script"
-                aria-selected={isScriptMode}
-                aria-controls="panel-content-input"
-                onClick={() => handleSelectInputMode('script')}
-                className={`min-h-[44px] px-3 rounded-xl text-sm font-medium inline-flex items-center justify-center gap-2 transition-all duration-150 ease-out motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
-                  isScriptMode
-                    ? 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] border border-[var(--jx-accent)]/50 shadow-sm'
-                    : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)] border border-transparent'
-                }`}
-              >
-                <ScrollText
-                  className={`w-4 h-4 shrink-0 ${
-                    isScriptMode ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-3)]'
-                  }`}
-                />
-                <span>Script</span>
-              </button>
-            </div>
-
-            {/* 4. Active Mode Input Card */}
-            <section
-              id="panel-content-input"
-              role="tabpanel"
-              aria-labelledby={isScriptMode ? 'tab-script' : 'tab-describe'}
-              className={`rounded-[16px] bg-[var(--jx-surface)] border p-4 space-y-3 transition-colors duration-150 ${
-                inputError
-                  ? 'border-rose-500/70'
-                  : 'border-[var(--jx-border)]'
-              }`}
-            >
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".txt,.md,.srt,.vtt,image/png,image/jpeg,image/webp"
-                onChange={handleFileUpload}
-                className="hidden"
-              />
-
-              {/* Mode Helper Explanation */}
-              <div className="flex items-start justify-between gap-3">
-                <p className="text-xs leading-relaxed text-[var(--jx-text-2)]">
-                  {isScriptMode
-                    ? 'Paste your full narration or script. AI preserves your exact meaning and turns every sentence into visual motion graphics.'
-                    : 'Share your topic, idea, or story. AI writes the narrative and builds a complete motion graphics video using your selected Skill.'}
+              {hiddenUnavailableCount > 0 && (
+                <p className="px-1 text-[12px] text-[var(--jx-text-3)]">
+                  {hiddenUnavailableCount} model{hiddenUnavailableCount === 1 ? '' : 's'} hidden (not available for your key)
                 </p>
-                {otherModeSavedText && (
-                  <span className="text-[11px] text-[var(--jx-text-3)] shrink-0 whitespace-nowrap">
-                    {isScriptMode ? 'Describe saved' : 'Script saved'}
+              )}
+            </div>
+          </div>
+
+          {/* 8. Sticky Bottom CTA Bar */}
+          <div className="sticky bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-4 z-20 pt-1">
+            <div className="rounded-[18px] bg-[var(--jx-surface)]/95 backdrop-blur-md border border-[var(--jx-border)] px-3.5 py-3 shadow-xl space-y-2">
+              <div className="text-center text-[12px] text-[var(--jx-text-2)] truncate tabular-nums">
+                {!hasApiKey ? (
+                  <Link href="/settings" className="hover:underline text-[var(--jx-accent)] font-medium">
+                    Add your Gemini API key in Settings to create a video
+                  </Link>
+                ) : (
+                  <span>
+                    {summaryLine} · {estimatedGenerationLabel}
                   </span>
                 )}
               </div>
 
-              <input
-                id="proj-title"
-                type="text"
-                placeholder="Title (optional)"
-                value={draft.title}
-                onChange={(e) => setDraft({ title: e.target.value })}
-                className="w-full min-h-[40px] bg-transparent border-b border-[var(--jx-border)] pb-2 text-sm text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] focus:outline-none"
-              />
-
-              <textarea
-                ref={textareaRef}
-                id={isScriptMode ? 'proj-input-script' : 'proj-input-describe'}
-                aria-label={isScriptMode ? 'Video script input' : 'Video idea description input'}
-                aria-invalid={Boolean(inputError)}
-                rows={isScriptMode ? 7 : 5}
-                maxLength={12000}
-                placeholder={
-                  isScriptMode
-                    ? 'Paste your complete video script or narration here...'
-                    : 'Describe your video idea, topic, message, or the story you want to create...'
-                }
-                value={activeInputText}
-                onChange={(e) => handleCreativeTextChange(e.target.value)}
-                className={`w-full ${
-                  isScriptMode ? 'min-h-[176px]' : 'min-h-[144px]'
-                } max-h-[360px] bg-transparent text-sm text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] leading-relaxed resize-y focus:outline-none`}
-              />
-
-              {inputError && (
-                <div
-                  role="alert"
-                  className="flex items-center gap-2 text-xs text-rose-500 font-medium pt-0.5"
-                >
-                  <AlertCircle className="w-4 h-4 shrink-0" />
-                  <span>{inputError}</span>
-                </div>
-              )}
-
-              {/* Attached reference preview if present or upload drawer opened */}
-              {(draft.uploadedFileName || uploadOpen) && (
-                <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3 space-y-2.5">
-                  {!draft.uploadedFileName ? (
-                    <button
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      className="w-full min-h-[84px] rounded-lg border border-dashed border-[var(--jx-border)] flex flex-col items-center justify-center text-center gap-1 p-3 hover:border-[var(--jx-text-3)] transition-colors duration-150 ease-out"
-                    >
-                      <Upload className="w-4 h-4 text-[var(--jx-text-2)]" />
-                      <span className="text-xs font-medium text-[var(--jx-text)]">
-                        Choose script (.txt, .md, .srt) or reference image
-                      </span>
-                    </button>
-                  ) : (
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          {draft.uploadedFileType === 'image' ? (
-                            <ImageIcon className="w-4 h-4 text-[var(--jx-text-2)] shrink-0" />
-                          ) : (
-                            <FileText className="w-4 h-4 text-[var(--jx-text-2)] shrink-0" />
-                          )}
-                          <span className="text-xs font-medium text-[var(--jx-text)] truncate">
-                            {draft.uploadedFileName}
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIndexedDbPreviewUrl('');
-                            setUploadOpen(false);
-                            setDraft({
-                              mode: toProjectMode(activeInputMode),
-                              uploadedFileName: '',
-                              uploadedFileType: null,
-                              uploadedImageId: '',
-                              uploadedTextContent: '',
-                              uploadedImageDataUrl: '',
-                            });
-                          }}
-                          aria-label="Remove uploaded file"
-                          className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-[var(--jx-text-3)] hover:text-[var(--jx-text)]"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-
-                      {draft.uploadedFileType === 'image' && imagePreviewSrc && (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
-                          src={imagePreviewSrc}
-                          alt={draft.uploadedFileName}
-                          referrerPolicy="no-referrer"
-                          className="w-full max-h-40 object-contain rounded-lg bg-black/20"
-                        />
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Card footer: Add file (left) + counters (right) */}
-              <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--jx-border)]">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (draft.uploadedFileName) {
-                      setUploadOpen((v) => !v);
-                    } else {
-                      fileInputRef.current?.click();
-                    }
-                  }}
-                  className="min-h-[40px] px-2 -ml-2 rounded-lg text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5 transition-colors duration-150 ease-out"
-                >
-                  <Paperclip className="w-3.5 h-3.5" />
-                  <span>
-                    {draft.uploadedFileName
-                      ? 'Attached file'
-                      : isScriptMode
-                        ? 'Import script file'
-                        : 'Add file'}
-                  </span>
-                </button>
-
-                <span className="font-mono text-[11px] text-[var(--jx-text-3)]">
-                  {isScriptMode ? `${activeWordCount} words · ` : ''}
-                  {activeInputText.length} / 12000
-                </span>
-              </div>
-            </section>
-          </div>
-
-          {/* Right / Settings & Create CTA */}
-          <div className="lg:col-span-5 flex flex-col gap-4 min-w-0">
-            {/* 5. Hairline Settings List */}
-            <ProjectSettingsList rows={settingRows} />
-
-            {/* 5b. Collapsible Bengali Audio & Voice Controls */}
-            <div className="rounded-xl border border-[var(--jx-border)] bg-[var(--jx-surface)] overflow-hidden">
-              <button
+              <motion.button
                 type="button"
-                onClick={() => setAudioEditorOpen((v) => !v)}
-                aria-expanded={audioEditorOpen}
-                className="w-full min-h-[44px] px-4 flex items-center justify-between gap-2 text-xs font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)]/60 transition-colors"
-              >
-                <span className="inline-flex items-center gap-2 min-w-0">
-                  <Volume2 className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />
-                  <span>Audio &amp; Voice</span>
-                  {hasVoiceAndSfx ? (
-                    <span className="text-[11px] font-medium text-emerald-500 truncate">
-                      Voice + SFX ready
-                    </span>
-                  ) : (
-                    hasProjectAudio && (
-                      <span className="text-[11px] font-medium text-[var(--jx-text-3)] truncate">
-                        Configured
-                      </span>
-                    )
-                  )}
-                </span>
-                <ChevronDown
-                  className={`w-4 h-4 text-[var(--jx-text-3)] transition-transform ${
-                    audioEditorOpen ? 'rotate-180' : ''
-                  }`}
-                />
-              </button>
-              {audioEditorOpen && (
-                <div className="border-t border-[var(--jx-border)] p-3 sm:p-4">
-                  <AudioControlsPanel
-                    projectId={draft.id}
-                    defaultScriptText={isScriptMode ? draft.scriptText : ''}
-                    describeNarrations={
-                      draft.generatedNarrations ??
-                      draft.generatedScene?.scenes.map((s) => s.narration).filter(Boolean)
-                    }
-                    availableModels={models}
-                    totalVideoDuration={
-                      draft.generatedVideoCode?.meta.totalDuration ??
-                      draft.generatedScene?.meta.totalDuration ??
-                      0
-                    }
-                    compact
-                    embedded
-                  />
-                </div>
-              )}
-            </div>
-
-            {/* 6. Create Video CTA + Estimate */}
-            <div className="space-y-2.5 pt-0.5">
-              <button
-                type="button"
+                whileTap={prefersReducedMotion || isGenerating || !hasApiKey ? undefined : { scale: 0.97 }}
                 disabled={isGenerating || !hasApiKey}
                 onClick={() => {
                   void handleGenerate();
                 }}
-                className={`w-full min-h-[48px] rounded-xl jexra-gradient font-semibold text-sm flex items-center justify-center transition-opacity duration-150 ease-out disabled:opacity-50 disabled:cursor-not-allowed ${
+                className={`w-full min-h-[48px] rounded-[14px] jexra-gradient font-semibold text-[14px] flex items-center justify-center gap-2 transition-opacity duration-200 disabled:opacity-50 disabled:cursor-not-allowed ${
                   !hasCreativeInput && hasApiKey && !isGenerating ? 'opacity-90' : ''
                 }`}
               >
                 {isGenerating ? (
                   <>
-                    <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                    <Loader2 className="w-4 h-4 animate-spin" />
                     <span>Creating video...</span>
                   </>
                 ) : (
-                  <span>
-                    {isScriptMode ? 'Create video from script' : 'Create video'}
-                  </span>
+                  <span>Create video</span>
                 )}
-              </button>
-
-              <p className="text-center text-xs text-[var(--jx-text-3)]">
-                {!hasApiKey ? (
-                  <Link href="/settings" className="hover:underline text-[var(--jx-text-2)]">
-                    Add your Gemini API key in Settings to create a video
-                  </Link>
-                ) : (
-                  estimatedGenerationLabel
-                )}
-              </p>
-
-              <div className="flex justify-center">
-                <button
-                  type="button"
-                  onClick={handleSaveDraft}
-                  disabled={savingDraft || autosaving}
-                  className="min-h-[40px] px-3 rounded-lg text-xs font-medium text-[var(--jx-text-3)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-50 transition-colors duration-150 ease-out"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  <span>
-                    {autosaving
-                      ? 'Autosaving...'
-                      : savingDraft
-                        ? 'Saving...'
-                        : 'Save draft'}
-                  </span>
-                </button>
-              </div>
+              </motion.button>
             </div>
           </div>
+
+          {/* Video Option Bottom Sheets */}
+          <BottomSheet
+            open={activeSheet === 'length'}
+            title="Video length"
+            subtitle="Target runtime for your video"
+            onClose={() => setActiveSheet(null)}
+          >
+            <div className="space-y-2">
+              {LENGTH_OPTIONS.map((opt) => {
+                const selected = activeLengthKey === opt.key;
+                return (
+                  <motion.button
+                    key={opt.key}
+                    type="button"
+                    whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
+                    onClick={() => selectLengthOption(opt.key)}
+                    className={`w-full min-h-[52px] px-3.5 py-2.5 rounded-2xl border flex items-center justify-between gap-3 text-left transition-colors ${
+                      selected
+                        ? 'bg-[var(--jx-surface-2)] border-[var(--jx-accent)]/60'
+                        : 'bg-transparent border-[var(--jx-border)] hover:bg-[var(--jx-surface-2)]/60'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <p className="text-[14px] font-medium text-[var(--jx-text)]">{opt.label}</p>
+                      <p className="text-[12px] text-[var(--jx-text-3)]">{opt.subtitle}</p>
+                    </div>
+                    {selected && <Check className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />}
+                  </motion.button>
+                );
+              })}
+
+              {activeLengthKey === 'custom' && (
+                <div className="pt-2 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={10}
+                      max={180}
+                      aria-label="Custom length in seconds"
+                      value={customSecondsDraft}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        setCustomSecondsDraft(Number.isFinite(raw) ? raw : 45);
+                      }}
+                      onBlur={() => {
+                        const clamped = Math.min(180, Math.max(10, Math.round(customSecondsDraft || 45)));
+                        setCustomSecondsDraft(clamped);
+                        setDraft({ duration: 'custom', customDurationSeconds: clamped });
+                      }}
+                      className="w-24 min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[14px] font-mono tabular-nums text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                    />
+                    <span className="text-[13px] text-[var(--jx-text-3)]">sec (10-180)</span>
+                  </div>
+                  <motion.button
+                    type="button"
+                    whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
+                    onClick={() => {
+                      const clamped = Math.min(180, Math.max(10, Math.round(customSecondsDraft || 45)));
+                      setCustomSecondsDraft(clamped);
+                      setDraft({ duration: 'custom', customDurationSeconds: clamped });
+                      setActiveSheet(null);
+                    }}
+                    className="min-h-[44px] px-4 rounded-xl jexra-gradient text-[13px] font-semibold"
+                  >
+                    Done
+                  </motion.button>
+                </div>
+              )}
+            </div>
+          </BottomSheet>
+
+          <BottomSheet
+            open={activeSheet === 'format'}
+            title="Video format"
+            subtitle="Aspect ratio for your canvas"
+            onClose={() => setActiveSheet(null)}
+          >
+            <div className="space-y-2">
+              {ASPECT_OPTIONS.map((opt) => {
+                const selected = draft.aspect === opt.value;
+                const Icon = opt.Icon;
+                return (
+                  <motion.button
+                    key={opt.value}
+                    type="button"
+                    whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
+                    onClick={() => {
+                      handleAspectChange(opt.value);
+                      setActiveSheet(null);
+                    }}
+                    className={`w-full min-h-[54px] px-3.5 py-2.5 rounded-2xl border flex items-center justify-between gap-3 text-left transition-colors ${
+                      selected
+                        ? 'bg-[var(--jx-surface-2)] border-[var(--jx-accent)]/60'
+                        : 'bg-transparent border-[var(--jx-border)] hover:bg-[var(--jx-surface-2)]/60'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="w-9 h-9 rounded-xl bg-[var(--jx-surface-2)] flex items-center justify-center shrink-0 text-[var(--jx-accent)]">
+                        <Icon className="w-4 h-4" />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-[14px] font-semibold text-[var(--jx-text)] tabular-nums">
+                          {opt.label}
+                        </p>
+                        <p className="text-[12px] text-[var(--jx-text-3)]">{opt.subtitle}</p>
+                      </div>
+                    </div>
+                    {selected && <Check className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />}
+                  </motion.button>
+                );
+              })}
+            </div>
+          </BottomSheet>
+
+          <BottomSheet
+            open={activeSheet === 'quality'}
+            title="Generation quality"
+            subtitle="Speed versus AI self-review"
+            onClose={() => setActiveSheet(null)}
+          >
+            <div className="space-y-2">
+              {(
+                [
+                  {
+                    value: 'fast',
+                    title: 'Fast',
+                    desc: 'Faster generation with lower token usage',
+                  },
+                  {
+                    value: 'best',
+                    title: 'Best',
+                    desc: 'Checks its own work and uses more tokens',
+                  },
+                ] as const
+              ).map((opt) => {
+                const selected = currentQuality === opt.value;
+                return (
+                  <motion.button
+                    key={opt.value}
+                    type="button"
+                    whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
+                    onClick={() => {
+                      updateSettings({ quality: opt.value });
+                      setActiveSheet(null);
+                    }}
+                    className={`w-full min-h-[56px] px-3.5 py-2.5 rounded-2xl border flex items-center justify-between gap-3 text-left transition-colors ${
+                      selected
+                        ? 'bg-[var(--jx-surface-2)] border-[var(--jx-accent)]/60'
+                        : 'bg-transparent border-[var(--jx-border)] hover:bg-[var(--jx-surface-2)]/60'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <p className="text-[14px] font-semibold text-[var(--jx-text)]">{opt.title}</p>
+                      <p className="text-[12px] text-[var(--jx-text-3)]">{opt.desc}</p>
+                    </div>
+                    {selected && <Check className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />}
+                  </motion.button>
+                );
+              })}
+            </div>
+          </BottomSheet>
+
+          {/* Lazy-loaded Skill & Style Sheets */}
+          {skillSheetOpen && (
+            <SkillSheet
+              open={skillSheetOpen}
+              selectedSkillId={draft.selectedSkillId ?? null}
+              onSelectSkill={(id) => {
+                setDraft({ selectedSkillId: id });
+              }}
+              onUploadSkill={() => {
+                setSkillSheetOpen(false);
+                setReplaceTargetSkill(null);
+                setSkillUploadOpen(true);
+              }}
+              onReplaceSkillFile={(skill) => {
+                setSkillSheetOpen(false);
+                setReplaceTargetSkill(skill);
+                setSkillUploadOpen(true);
+              }}
+              onClose={() => setSkillSheetOpen(false)}
+            />
+          )}
+
+          {styleSheetOpen && (
+            <StyleSheet
+              open={styleSheetOpen}
+              selectedStyleId={selectedStyle ? selectedStyle.id : null}
+              onSelectStyle={(id) => {
+                setDraft({ selectedStyleId: id });
+              }}
+              onClose={() => setStyleSheetOpen(false)}
+            />
+          )}
+
+          {skillUploadOpen && (
+            <SkillUploadSheet
+              key={replaceTargetSkill?.id ?? 'new'}
+              open={skillUploadOpen}
+              replaceSkill={replaceTargetSkill}
+              onSaved={(saved) => {
+                setDraft({ selectedSkillId: saved.id });
+              }}
+              onClose={() => {
+                setSkillUploadOpen(false);
+                setReplaceTargetSkill(null);
+              }}
+            />
+          )}
+
+          {skillDetailsOpen && (
+            <SkillProjectDetailsModal
+              open={skillDetailsOpen}
+              projectTitle={draft.title || 'Current Project'}
+              skillNameSnapshot={draft.skillNameSnapshot}
+              skillContentHash={draft.skillContentHash}
+              skillBrief={draft.skillBrief}
+              skillPromptSnapshot={draft.skillPromptSnapshot}
+              originalInputText={draft.originalInputText}
+              polishedInputText={draft.polishedInputText}
+              onGenerateWithoutSkill={handleGenerateWithoutSkill}
+              onClose={() => setSkillDetailsOpen(false)}
+            />
+          )}
         </div>
-
-        {/* Lazy-loaded Skill Sheets */}
-        {skillSheetOpen && (
-          <SkillSheet
-            open={skillSheetOpen}
-            selectedSkillId={draft.selectedSkillId ?? null}
-            onSelectSkill={(id) => {
-              setDraft({ selectedSkillId: id });
-            }}
-            onUploadSkill={() => {
-              setSkillSheetOpen(false);
-              setReplaceTargetSkill(null);
-              setSkillUploadOpen(true);
-            }}
-            onReplaceSkillFile={(skill) => {
-              setSkillSheetOpen(false);
-              setReplaceTargetSkill(skill);
-              setSkillUploadOpen(true);
-            }}
-            onClose={() => setSkillSheetOpen(false)}
-          />
-        )}
-
-        {styleSheetOpen && (
-          <StyleSheet
-            open={styleSheetOpen}
-            selectedStyleId={selectedStyle ? selectedStyle.id : null}
-            onSelectStyle={(id) => {
-              setDraft({ selectedStyleId: id });
-            }}
-            onClose={() => setStyleSheetOpen(false)}
-          />
-        )}
-
-        {skillUploadOpen && (
-          <SkillUploadSheet
-            key={replaceTargetSkill?.id ?? 'new'}
-            open={skillUploadOpen}
-            replaceSkill={replaceTargetSkill}
-            onSaved={(saved) => {
-              setDraft({ selectedSkillId: saved.id });
-            }}
-            onClose={() => {
-              setSkillUploadOpen(false);
-              setReplaceTargetSkill(null);
-            }}
-          />
-        )}
-
-        {skillDetailsOpen && (
-          <SkillProjectDetailsModal
-            open={skillDetailsOpen}
-            projectTitle={draft.title || 'Current Project'}
-            skillNameSnapshot={draft.skillNameSnapshot}
-            skillContentHash={draft.skillContentHash}
-            skillBrief={draft.skillBrief}
-            skillPromptSnapshot={draft.skillPromptSnapshot}
-            originalInputText={draft.originalInputText}
-            polishedInputText={draft.polishedInputText}
-            onGenerateWithoutSkill={handleGenerateWithoutSkill}
-            onClose={() => setSkillDetailsOpen(false)}
-          />
-        )}
-      </div>
+      </MotionConfig>
     );
   }
 
@@ -2919,19 +2983,6 @@ Rules:
 
           <button
             type="button"
-            onClick={() => setAudioModalOpen(true)}
-            aria-label="Audio & Voice settings"
-            className="min-h-[44px] px-3 rounded-xl bg-white/[0.06] border border-white/[0.08] flex items-center gap-1.5 hover:bg-white/[0.1] transition-colors text-xs font-medium text-zinc-200 relative"
-          >
-            <Volume2 className="w-4 h-4 text-[#F5C451]" />
-            <span>Audio</span>
-            {hasProjectAudio && (
-              <span className="w-1.5 h-1.5 rounded-full bg-[#F5C451]" aria-hidden="true" />
-            )}
-          </button>
-
-          <button
-            type="button"
             onClick={() => setExportOpen(true)}
             aria-label="Export MP4"
             className="min-w-[44px] min-h-[44px] rounded-xl bg-white/[0.06] border border-white/[0.08] flex items-center justify-center hover:bg-white/[0.1] transition-colors"
@@ -2946,6 +2997,41 @@ Rules:
           )}
         </div>
       </div>
+
+      {/* Non-blocking voice fallback banner */}
+      {voiceWarning && (
+        <div
+          role="status"
+          className="shrink-0 bg-amber-500/10 border-b border-amber-500/20 px-4 py-2 flex items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+            <p className="text-[12px] text-zinc-200 truncate">
+              Voice could not be generated
+              {voiceWarning.message ? ` — ${voiceWarning.message}` : ''}
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={retryingVoiceBanner}
+              onClick={() => void handleRetryVoice(voiceWarning.retryParams)}
+              className="min-h-[34px] px-3 rounded-lg bg-[#E3A63F] text-[#1A1203] text-[12px] font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
+            >
+              {retryingVoiceBanner && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>{retryingVoiceBanner ? 'Retrying...' : 'Retry voice'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setVoiceWarning(null)}
+              aria-label="Dismiss voice notice"
+              className="min-h-[34px] min-w-[34px] rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-200"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* [2] VIDEO AREA */}
       <div className="flex-1 flex items-center justify-center relative overflow-hidden bg-black min-h-0">
@@ -3051,50 +3137,6 @@ Rules:
         onClose={() => setExportOpen(false)}
         onExportSaved={() => refreshProjectExports(draft.id)}
       />
-
-      {audioModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Audio & Voice"
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
-          onClick={() => setAudioModalOpen(false)}
-        >
-          <div
-            className="w-full sm:max-w-lg max-h-[88vh] overflow-y-auto rounded-t-2xl sm:rounded-2xl bg-[var(--jx-bg)] border border-[var(--jx-border)] p-4 sm:p-5 space-y-3 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-semibold text-[var(--jx-text)]">
-                Video Audio Settings
-              </span>
-              <button
-                type="button"
-                onClick={() => setAudioModalOpen(false)}
-                aria-label="Close"
-                className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)]"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <AudioControlsPanel
-              projectId={draft.id}
-              defaultScriptText={isScriptMode ? draft.scriptText : ''}
-              describeNarrations={
-                draft.generatedNarrations ??
-                draft.generatedScene?.scenes.map((s) => s.narration).filter(Boolean)
-              }
-              availableModels={models}
-              totalVideoDuration={
-                draft.generatedVideoCode?.meta.totalDuration ??
-                draft.generatedScene?.meta.totalDuration ??
-                0
-              }
-              embedded
-            />
-          </div>
-        </div>
-      )}
 
       {skillDetailsOpen && (
         <SkillProjectDetailsModal

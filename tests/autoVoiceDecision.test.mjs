@@ -302,18 +302,63 @@ test('generateGeminiTtsAudio makes strictly ONE request on 429 when maxQuotaRetr
   assert.equal(fetchCalls, 1);
 });
 
-test('defaults enable autoVoiceOnCreate and subtle SFX out of the box', () => {
+test('defaults enable autoVoiceOnCreate and subtle SFX at 60% gain out of the box', () => {
   assert.equal(DEFAULT_APP_SETTINGS.autoVoiceOnCreate, true);
 
   const audioDefaults = createDefaultProjectAudioSettings('draft_1');
   assert.equal(audioDefaults.sfxEnabled, true);
   assert.equal(audioDefaults.sfxStyle, 'subtle');
+  assert.equal(audioDefaults.sfxGain, 0.6);
 
   const migratedLegacy = migrateParsedSettings({ selectedModel: 'gemini-2.5-flash' });
   assert.equal(migratedLegacy.settings.autoVoiceOnCreate, true);
 
   const migratedOff = migrateParsedSettings({ autoVoiceOnCreate: false });
   assert.equal(migratedOff.settings.autoVoiceOnCreate, false);
+});
+
+test('generateGeminiTtsAudio sends Direction style prompt inline without speechMetadata fallback', async () => {
+  const capturedBodies = [];
+  const fakePcmBase64 = Buffer.from(new Uint8Array([1, 0, 2, 0])).toString('base64');
+
+  const res = await generateGeminiTtsAudio({
+    text: 'Calm evening reflection.',
+    style: 'warm, slow, unhurried',
+    modelId: 'gemini-2.5-flash-tts',
+    voiceName: 'Zephyr',
+    apiKey: 'AIzaFakeKey',
+    _fetch: async (_url, init) => {
+      capturedBodies.push(JSON.parse(String(init?.body || '{}')));
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/L16;rate=24000',
+                      data: fakePcmBase64,
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    },
+  });
+
+  assert.equal(capturedBodies.length, 1);
+  assert.equal(
+    capturedBodies[0]?.contents?.[0]?.parts?.[0]?.text,
+    '[Style: warm, slow, unhurried]\nCalm evening reflection.'
+  );
+  assert.equal(capturedBodies[0]?.generationConfig?.speechMetadata, undefined);
+  assert.equal(hasRiffWaveHeader(new Uint8Array(res.bytes)), true);
 });
 
 test('resolveAiVoiceEnabled preserves legacy AI voice data while allowing per-project ON/OFF overrides', () => {
