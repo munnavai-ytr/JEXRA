@@ -2733,15 +2733,17 @@ function createVideoRuntimeApi(initialTimeline) {
 
     function at(t) {
       if (frozenSentences.length === 0) return null;
-      var tt = typeof t === 'number' && Number.isFinite(t) ? t : 0;
-      if (tt < 0) tt = 0;
+      if (typeof t !== 'number' || !Number.isFinite(t)) return null;
+      if (totalDur <= 0 || t < 0 || t >= totalDur) return null;
       var lastIdx = frozenSentences.length - 1;
       for (var k = 0; k < frozenSentences.length; k++) {
         var cur = frozenSentences[k];
         var isLast = k === lastIdx;
-        if ((tt >= cur.start - 1e-6 && tt < cur.end - 1e-6) || (isLast && tt >= cur.start - 1e-6)) {
+        var inStart = k === 0 && cur.start <= 1e-6 ? t >= 0 : t >= cur.start;
+        var inEnd = isLast && cur.end >= totalDur - 1e-6 ? t < totalDur : t < cur.end;
+        if (inStart && inEnd) {
           var span = Math.max(1e-4, cur.end - cur.start);
-          var prog = clamp((tt - cur.start) / span, 0, 1);
+          var prog = clamp((t - cur.start) / span, 0, 1);
           return Object.freeze({
             index: cur.index,
             text: cur.text,
@@ -2751,24 +2753,7 @@ function createVideoRuntimeApi(initialTimeline) {
           });
         }
       }
-      var first = frozenSentences[0];
-      if (tt < first.start) {
-        return Object.freeze({
-          index: first.index,
-          text: first.text,
-          progress: 0,
-          start: first.start,
-          end: first.end
-        });
-      }
-      var last = frozenSentences[lastIdx];
-      return Object.freeze({
-        index: last.index,
-        text: last.text,
-        progress: 1,
-        start: last.start,
-        end: last.end
-      });
+      return null;
     }
 
     function nextCut(t) {

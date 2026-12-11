@@ -8,7 +8,6 @@ import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
-  Captions,
   Check,
   ChevronDown,
   ChevronRight,
@@ -109,7 +108,18 @@ import {
   buildTimelineFromAudioBuffer,
   buildTimelineFromAudioBytes,
 } from '@/lib/sync/projectTimeline';
-import { computeTimelineHash, type VoiceTimeline } from '@/lib/sync/voiceTimeline';
+import { computeTimelineHash, runSyncCheck, type VoiceTimeline } from '@/lib/sync/voiceTimeline';
+import { discoverTtsModels } from '@/lib/audio/tts';
+import type { TerminalLogEntry, TerminalSceneSpan } from '@/lib/terminal/commandRegistry';
+import { appendTerminalLog } from '@/lib/terminal/progressLog';
+import { ToolTerminalPanel } from './ToolTerminalPanel';
+import { CaptionsCard } from './CaptionsCard';
+import { resolveCaptionTimeline } from '@/lib/captions/captionOverlay';
+import {
+  type CaptionSettings,
+  DEFAULT_CAPTION_SETTINGS,
+  normalizeCaptionSettings,
+} from '@/lib/captions/types';
 
 const SkillSheet = dynamic(
   () => import('@/components/skills/SkillSheet').then((m) => m.SkillSheet),
@@ -217,9 +227,30 @@ export function NewProjectView() {
     draft.duration === '15s' ? 15 : draft.customDurationSeconds || 45
   );
   const [genElapsedSec, setGenElapsedSec] = useState(0);
+  const [terminalLogs, setTerminalLogs] = useState<TerminalLogEntry[]>([]);
+  const [liveTimeline, setLiveTimeline] = useState<VoiceTimeline | null>(null);
+  const genStartMsRef = useRef<number>(0);
+  const loggedCompletedStagesRef = useRef<Set<string>>(new Set());
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const submitLockRef = useRef(false);
   const [exportOpen, setExportOpen] = useState(false);
+
+  const pushTerminalLog = useCallback(
+    (
+      level: TerminalLogEntry['level'],
+      source: string,
+      message: string
+    ) => {
+      const elapsedSec =
+        genStartMsRef.current > 0
+          ? Math.max(0, Math.floor((Date.now() - genStartMsRef.current) / 1000))
+          : undefined;
+      setTerminalLogs((prev) =>
+        appendTerminalLog(prev, { level, source, message, elapsedSec })
+      );
+    },
+    []
+  );
 
   const activeAudioKey = useMemo(() => getAudioKeyForProject(draft.id), [draft.id]);
   const [audioState, setAudioState] = useState<ProjectAudioSettings>(() =>
@@ -792,6 +823,7 @@ export function NewProjectView() {
             : latestDraft.generatedNarrations,
         timeline:
           overrides && 'timeline' in overrides ? overrides.timeline : latestDraft.timeline,
+        captions: normalizeCaptionSettings(latestDraft.captions),
         generatedModelUsed:
           overrides?.modelUsed ?? latestDraft.generatedModelUsed ?? (activeModel || undefined),
       };
@@ -1208,6 +1240,42 @@ export function NewProjectView() {
     setVoiceWarning(null);
     setTechDetailsOpen(false);
     setChangeModelOpen(false);
+    genStartMsRef.current = Date.now();
+    loggedCompletedStagesRef.current = new Set(
+      resumableCheckpoint
+        ? PIPELINE_STAGE_ORDER.filter(
+            (id) => resumableCheckpoint!.stages[id].status === 'COMPLETED'
+          )
+        : []
+    );
+    setLiveTimeline(preVoiceTimeline ?? null);
+    setTerminalLogs(() => {
+      let seed: TerminalLogEntry[] = [];
+      seed = appendTerminalLog(seed, {
+        level: 'tool',
+        source: 'start',
+        message: `Starting generation (${activeMode}, ${latestDraft.aspect}, ${qualityMode}, model=${modelToUse})`,
+        elapsedSec: 0,
+      });
+      if (preVoiceTimeline) {
+        seed = appendTerminalLog(seed, {
+          level: 'success',
+          source: 'sync',
+          message: `Pre-analyzed uploaded voice timeline (${preVoiceTimeline.duration.toFixed(2)}s, ${preVoiceTimeline.sentences.length} sentences)`,
+          elapsedSec: 0,
+        });
+      }
+      if (resumableCheckpoint) {
+        const doneList = Array.from(loggedCompletedStagesRef.current);
+        seed = appendTerminalLog(seed, {
+          level: 'info',
+          source: 'checkpoint',
+          message: `Resuming saved checkpoint (${doneList.length > 0 ? `done: ${doneList.join(', ')}` : 'fresh start'})`,
+          elapsedSec: 0,
+        });
+      }
+      return seed;
+    });
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -1313,9 +1381,51 @@ export function NewProjectView() {
                 status: cp.status,
                 updatedAt: cp.updatedAt,
               });
+              const cpTl =
+                cp.stages.plan.output?.creativePlan?.timeline ??
+                cp.stages.understand.output?.timeline;
+              if (cpTl) {
+                setLiveTimeline(cpTl);
+              }
+              for (const stageId of PIPELINE_STAGE_ORDER) {
+                if (
+                  cp.stages[stageId].status === 'COMPLETED' &&
+                  !loggedCompletedStagesRef.current.has(stageId)
+                ) {
+                  loggedCompletedStagesRef.current.add(stageId);
+                  pushTerminalLog('success', 'checkpoint', `Stage "${stageId}" completed`);
+                  if (stageId === 'plan') {
+                    const planned = cp.stages.plan.output?.creativePlan;
+                    if (planned && planned.scenes.length > 0 && cpTl) {
+                      const syncRes = runSyncCheck({
+                        timeline: cpTl,
+                        scenes: planned.scenes,
+                      });
+                      pushTerminalLog(
+                        syncRes.pass ? 'success' : 'warn',
+                        'sync-check',
+                        syncRes.summary
+                      );
+                    }
+                  }
+                }
+              }
             },
             onProgress: (p) => {
               const reserveVoicePct = willAttemptAutoVoice ? 95 : 99;
+              if (p.message) {
+                const lvl =
+                  p.stage === 'error'
+                    ? 'error'
+                    : /switch|backup/i.test(p.message)
+                      ? 'warn'
+                      : 'info';
+                pushTerminalLog(
+                  lvl,
+                  p.stage || 'engine',
+                  `${p.message}${p.modelUsed ? ` (${p.modelUsed})` : ''}`
+                );
+              }
               setGenProgress((prev) => ({
                 ...p,
                 percent:
@@ -1353,12 +1463,14 @@ export function NewProjectView() {
             retryAfter !== undefined
               ? Math.min(25_000, Math.max(3000, Math.round(retryAfter * 1000)))
               : 4000;
+          const pauseMsg = `AI took a brief pause — resuming automatically (attempt ${autoRecoveryAttempts} of ${maxAutoRecoveries})...`;
+          pushTerminalLog('warn', 'retry', pauseMsg);
           setGenProgress((prev) => ({
             ...prev,
             stage: prev.stage === 'idle' || prev.stage === 'error' ? 'plan' : prev.stage,
             checkpointStage: activeCheckpointRef.current?.currentStage ?? prev.checkpointStage,
             stageLabel: 'Resuming...',
-            message: `AI took a brief pause — resuming automatically (attempt ${autoRecoveryAttempts} of ${maxAutoRecoveries})...`,
+            message: pauseMsg,
             percent: Math.max(prev.percent ?? 0, activeCheckpointRef.current?.lastPercent ?? 0),
           }));
           await new Promise<void>((resolve, reject) => {
@@ -1413,6 +1525,9 @@ export function NewProjectView() {
           : undefined;
       const generatedTimeline =
         plan?.timeline ?? videoCode?.meta.timeline ?? preVoiceTimeline;
+      if (generatedTimeline) {
+        setLiveTimeline(generatedTimeline);
+      }
 
       setDraft({
         title: resolvedProjectTitle,
@@ -1423,6 +1538,7 @@ export function NewProjectView() {
         generatedModelUsed: modelUsed,
         ...provenancePatch,
       });
+      pushTerminalLog('success', 'build', `Video ready via ${modelUsed}`);
 
       // Update project row to status "ready" BEFORE voice attachment so finalProjectId & draft migration are settled
       if (user) {
@@ -1449,7 +1565,7 @@ export function NewProjectView() {
           addToast({
             type: 'error',
             title: 'Could not sync ready project',
-            message: err instanceof Error ? err.message : 'Supabase save error',
+            message: err instanceof Error ? err.message : 'Supabase error',
           });
         }
       }
@@ -1470,6 +1586,7 @@ export function NewProjectView() {
         voiceModeRef.current === 'ai';
 
       if (willRunAutoVoice) {
+        pushTerminalLog('tool', 'voice', 'Generating AI voiceover...');
         setGenProgress({
           stage: 'voice',
           stageLabel: 'Generating voice',
@@ -1499,6 +1616,7 @@ export function NewProjectView() {
           autoVoiceOnCreate: finalAutoVoiceGlobal,
           signal: controller.signal,
           onStatus: (voiceMsg) => {
+            pushTerminalLog('info', 'voice', voiceMsg);
             setGenProgress({
               stage: 'voice',
               stageLabel: 'Generating voice',
@@ -1522,6 +1640,12 @@ export function NewProjectView() {
                 sentences: voiceNarrations,
               });
               if (ttsTimeline) {
+                setLiveTimeline(ttsTimeline);
+                pushTerminalLog(
+                  'success',
+                  'sync',
+                  `Aligned voice timeline (${ttsTimeline.duration.toFixed(2)}s, ${ttsTimeline.sentences.length} sentences)`
+                );
                 const updatedVideoCode = videoCode
                   ? {
                       ...videoCode,
@@ -1558,6 +1682,13 @@ export function NewProjectView() {
           voiceResult.status === 'cancelled' ||
           voiceResult.status === 'skipped_no_tts_model'
         ) {
+          pushTerminalLog(
+            'warn',
+            'voice',
+            voiceResult.status === 'error'
+              ? voiceResult.errorMessage
+              : 'Voice generation skipped or interrupted'
+          );
           setVoiceWarning({
             message:
               voiceResult.status === 'error'
@@ -1627,6 +1758,7 @@ export function NewProjectView() {
         ? PIPELINE_STAGE_ORDER.filter((id) => savedCp.stages[id].status === 'COMPLETED')
         : [];
       addToast({ type: 'error', title: 'Generation failed', message: friendly });
+      pushTerminalLog('error', 'error', friendly);
       setGenError(friendly);
       setGenErrorInfo(info);
       setGenProgress({
@@ -2042,6 +2174,45 @@ Rules:
 
   const hasCreativeInput = Boolean(activeInputText.trim());
 
+  const resolvedPreviewTimeline = useMemo(
+    () =>
+      resolveCaptionTimeline({
+        timeline: draft.timeline,
+        videoCode: draft.generatedVideoCode,
+        sceneDoc: draft.generatedScene,
+        scriptText: draft.scriptText,
+        promptText: draft.promptText,
+        narrations: draft.generatedNarrations,
+        durationSec:
+          draft.generatedVideoCode?.meta.totalDuration ??
+          (draft.generatedScene
+            ? draft.generatedScene.scenes.reduce((sum, s) => sum + s.duration, 0)
+            : undefined),
+      }),
+    [
+      draft.timeline,
+      draft.generatedVideoCode,
+      draft.generatedScene,
+      draft.scriptText,
+      draft.promptText,
+      draft.generatedNarrations,
+    ]
+  );
+
+  const handleCaptionsChange = useCallback(
+    (next: CaptionSettings) => {
+      const normalized = normalizeCaptionSettings(next);
+      setDraft({ captions: normalized });
+      if ((draft.generatedVideoCode || draft.generatedScene) && user) {
+        scheduleAutosave({
+          sceneDoc: draft.generatedScene,
+          videoCode: draft.generatedVideoCode,
+        });
+      }
+    },
+    [setDraft, draft.generatedVideoCode, draft.generatedScene, user, scheduleAutosave]
+  );
+
   if (generating) {
     const isErrorStage = genProgress.stage === 'error';
     const pct = Math.max(0, Math.min(100, genProgress.percent ?? 0));
@@ -2064,87 +2235,132 @@ Rules:
       Boolean(genErrorInfo?.isRateLimit) ||
       /key|quota|limit|backup|429|403|permission|settings/i.test(errMsg);
 
+    const terminalScenes: TerminalSceneSpan[] = (() => {
+      const cpScenes = activeCheckpoint?.stages?.plan?.output?.creativePlan?.scenes;
+      if (Array.isArray(cpScenes) && cpScenes.length > 0) {
+        return cpScenes.map((s) => ({ id: s.id, label: s.label, start: s.start, end: s.end }));
+      }
+      if (draft.generatedVideoCode?.scenesSummary?.length) {
+        return draft.generatedVideoCode.scenesSummary.map((s) => ({
+          id: s.id,
+          label: s.label,
+          start: s.start,
+          end: s.end,
+        }));
+      }
+      return [];
+    })();
+    const terminalBackupModels =
+      settings.backupEnabled !== false
+        ? (settings.fallbackOrder ?? []).filter((id) => id && id !== activeModel)
+        : [];
+    const terminalTtsCount = discoverTtsModels(models).length;
+
     return (
-      <div className="fixed inset-0 z-50 bg-[var(--jx-page)] text-[var(--jx-text)] flex flex-col items-center justify-center p-6 gap-7">
-        {/* Top bar */}
-        <div className="absolute top-0 left-0 right-0 flex items-center justify-between px-6 py-5 max-w-2xl mx-auto">
-          <span className="text-xs font-mono text-[var(--jx-text-3)] tracking-wider">
-            JEXRA
-          </span>
-          <button
-            type="button"
-            onClick={() => {
-              handleCancelGeneration();
-              if (genProgress.stage === 'voice' && (draft.generatedVideoCode || draft.generatedScene)) {
-                setShowEditorPane(false);
-                setGenProgress({ stage: 'idle', message: '', percent: 100 });
-              }
-              setGenerating(false);
-            }}
-            className="text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] px-3 py-2 transition-colors duration-150 ease-out"
+      <div className="fixed inset-0 z-50 bg-[var(--jx-page)] text-[var(--jx-text)] overflow-y-auto">
+        <div className="min-h-full flex flex-col items-center justify-center p-6 pt-16 pb-10 gap-6 relative">
+          {/* Top bar */}
+          <div className="absolute top-0 left-0 right-0 flex items-center justify-between px-6 py-5 max-w-2xl mx-auto">
+            <span className="text-xs font-mono text-[var(--jx-text-3)] tracking-wider">
+              JEXRA
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                handleCancelGeneration();
+                if (genProgress.stage === 'voice' && (draft.generatedVideoCode || draft.generatedScene)) {
+                  setShowEditorPane(false);
+                  setGenProgress({ stage: 'idle', message: '', percent: 100 });
+                }
+                setGenerating(false);
+              }}
+              className="text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] px-3 py-2 transition-colors duration-150 ease-out"
+            >
+              Cancel
+            </button>
+          </div>
+
+          {/* Aspect-matched calm skeleton frame */}
+          <div
+            className={`${frameSizeClass} rounded-[16px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden relative shrink-0`}
           >
-            Cancel
-          </button>
-        </div>
-
-        {/* Aspect-matched calm skeleton frame */}
-        <div
-          className={`${frameSizeClass} rounded-[16px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden relative shrink-0`}
-        >
-          <div className="absolute inset-0 bg-[var(--jx-surface-2)] animate-pulse" />
-          <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2">
-            <span className="text-[11px] font-medium text-[var(--jx-text-2)] truncate">
-              {draft.title || 'New video'}
-            </span>
-            <span className="text-[11px] font-mono text-[var(--jx-text)] shrink-0">
-              {pct}%
-            </span>
-          </div>
-          <div className="absolute bottom-0 left-0 right-0 h-1 bg-[var(--jx-border)]">
-            <div
-              className="h-1 jexra-gradient transition-all duration-300 ease-out"
-              style={{ width: `${pct}%` }}
-            />
-          </div>
-        </div>
-
-        {/* Vertical checklist */}
-        <div className="w-full max-w-xs space-y-2.5" aria-label="Generation progress">
-          {GENERATION_CHECKLIST_STEPS.map((step, idx) => {
-            const savedStatus = activeCheckpoint?.stages[step.id]?.status;
-            const completedInProgress = Boolean(
-              genProgress.completedStages?.includes(step.id)
-            );
-            const done =
-              genProgress.stage === 'voice' ||
-              savedStatus === 'COMPLETED' ||
-              completedInProgress ||
-              (!isErrorStage && (pct >= 100 || activeChecklistStep > idx));
-            const active =
-              genProgress.stage !== 'voice' &&
-              !isErrorStage &&
-              !done &&
-              pct < 100 &&
-              activeChecklistStep === idx;
-            const label =
-              idx === 0 && generatingWithSkill
-                ? done
-                  ? 'Applied Skill & understanding brief'
-                  : pct < 3
-                    ? 'Reading your Skill'
-                    : pct < 4
-                      ? 'Applying your Skill'
-                      : 'Applied Skill & understanding brief'
-                : step.label;
-            return (
+            <div className="absolute inset-0 bg-[var(--jx-surface-2)] animate-pulse" />
+            <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-[var(--jx-text-2)] truncate">
+                {draft.title || 'New video'}
+              </span>
+              <span className="text-[11px] font-mono text-[var(--jx-text)] shrink-0">
+                {pct}%
+              </span>
+            </div>
+            <div className="absolute bottom-0 left-0 right-0 h-1 bg-[var(--jx-border)]">
               <div
-                key={step.id}
-                className="flex items-center gap-3 text-sm transition-colors duration-150 ease-out"
-              >
+                className="h-1 jexra-gradient transition-all duration-300 ease-out"
+                style={{ width: `${pct}%` }}
+              />
+            </div>
+          </div>
+
+          {/* Vertical checklist */}
+          <div className="w-full max-w-xs space-y-2.5" aria-label="Generation progress">
+            {GENERATION_CHECKLIST_STEPS.map((step, idx) => {
+              const savedStatus = activeCheckpoint?.stages[step.id]?.status;
+              const completedInProgress = Boolean(
+                genProgress.completedStages?.includes(step.id)
+              );
+              const done =
+                genProgress.stage === 'voice' ||
+                savedStatus === 'COMPLETED' ||
+                completedInProgress ||
+                (!isErrorStage && (pct >= 100 || activeChecklistStep > idx));
+              const active =
+                genProgress.stage !== 'voice' &&
+                !isErrorStage &&
+                !done &&
+                pct < 100 &&
+                activeChecklistStep === idx;
+              const label =
+                idx === 0 && generatingWithSkill
+                  ? done
+                    ? 'Applied Skill & understanding brief'
+                    : pct < 3
+                      ? 'Reading your Skill'
+                      : pct < 4
+                        ? 'Applying your Skill'
+                        : 'Applied Skill & understanding brief'
+                  : step.label;
+              return (
+                <div
+                  key={step.id}
+                  className="flex items-center gap-3 text-sm transition-colors duration-150 ease-out"
+                >
+                  <span className="w-5 h-5 flex items-center justify-center shrink-0">
+                    {done ? (
+                      <Check className="w-4 h-4 text-[var(--jx-accent)]" />
+                    ) : active ? (
+                      <span className="w-2.5 h-2.5 rounded-full bg-[var(--jx-accent)] animate-pulse" />
+                    ) : (
+                      <span className="w-2 h-2 rounded-full bg-[var(--jx-border)]" />
+                    )}
+                  </span>
+                  <span
+                    className={
+                      done || active
+                        ? 'font-medium text-[var(--jx-text)]'
+                        : 'text-[var(--jx-text-3)]'
+                    }
+                  >
+                    {label}
+                  </span>
+                </div>
+              );
+            })}
+            {(projectAiVoiceEnabled || genProgress.stage === 'voice') && (
+              <div className="flex items-center gap-3 text-sm transition-colors duration-150 ease-out">
                 <span className="w-5 h-5 flex items-center justify-center shrink-0">
-                  {done ? (
+                  {!isErrorStage && pct >= 100 ? (
                     <Check className="w-4 h-4 text-[var(--jx-accent)]" />
-                  ) : active ? (
+                  ) : !isErrorStage && genProgress.stage === 'voice' ? (
                     <span className="w-2.5 h-2.5 rounded-full bg-[var(--jx-accent)] animate-pulse" />
                   ) : (
                     <span className="w-2 h-2 rounded-full bg-[var(--jx-border)]" />
@@ -2152,191 +2368,195 @@ Rules:
                 </span>
                 <span
                   className={
-                    done || active
+                    genProgress.stage === 'voice' || (!isErrorStage && pct >= 100)
                       ? 'font-medium text-[var(--jx-text)]'
                       : 'text-[var(--jx-text-3)]'
                   }
                 >
-                  {label}
+                  Generating voice
                 </span>
               </div>
-            );
-          })}
-          {(projectAiVoiceEnabled || genProgress.stage === 'voice') && (
-            <div className="flex items-center gap-3 text-sm transition-colors duration-150 ease-out">
-              <span className="w-5 h-5 flex items-center justify-center shrink-0">
-                {!isErrorStage && pct >= 100 ? (
-                  <Check className="w-4 h-4 text-[var(--jx-accent)]" />
-                ) : !isErrorStage && genProgress.stage === 'voice' ? (
-                  <span className="w-2.5 h-2.5 rounded-full bg-[var(--jx-accent)] animate-pulse" />
-                ) : (
-                  <span className="w-2 h-2 rounded-full bg-[var(--jx-border)]" />
-                )}
-              </span>
-              <span
-                className={
-                  genProgress.stage === 'voice' || (!isErrorStage && pct >= 100)
-                    ? 'font-medium text-[var(--jx-text)]'
-                    : 'text-[var(--jx-text-3)]'
-                }
-              >
-                Generating voice
-              </span>
+            )}
+          </div>
+
+          {/* Percent + remaining time + model name */}
+          {!isErrorStage && (
+            <div className="text-center space-y-1">
+              {genProgress.stageLabel && (
+                <p className="text-[11px] font-mono uppercase tracking-wider text-[var(--jx-accent)]">
+                  {genProgress.stageLabel}
+                </p>
+              )}
+              {genProgress.message && (
+                <p className="text-xs font-medium text-[var(--jx-text)]">
+                  {genProgress.message}
+                </p>
+              )}
+              <p className="text-xs text-[var(--jx-text-2)]">
+                {pct}% complete{genElapsedSec > 0 ? ` · ${genElapsedSec}s elapsed` : ''}
+              </p>
+              <p className="font-mono text-[11px] text-[var(--jx-text-3)]">
+                {genProgress.modelUsed || activeModel || 'Gemini'}
+              </p>
             </div>
           )}
-        </div>
 
-        {/* Percent + remaining time + model name */}
-        {!isErrorStage && (
-          <div className="text-center space-y-1">
-            {genProgress.stageLabel && (
-              <p className="text-[11px] font-mono uppercase tracking-wider text-[var(--jx-accent)]">
-                {genProgress.stageLabel}
-              </p>
-            )}
-            {genProgress.message && (
-              <p className="text-xs font-medium text-[var(--jx-text)]">
-                {genProgress.message}
-              </p>
-            )}
-            <p className="text-xs text-[var(--jx-text-2)]">
-              {pct}% complete{genElapsedSec > 0 ? ` · ${genElapsedSec}s elapsed` : ''}
-            </p>
-            <p className="font-mono text-[11px] text-[var(--jx-text-3)]">
-              {genProgress.modelUsed || activeModel || 'Gemini'}
-            </p>
-          </div>
-        )}
-
-        {/* Calm error card */}
-        {isErrorStage && (
-          <div
-            role="alert"
-            className="w-full max-w-md rounded-[16px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3 text-center"
-          >
-            <div className="flex items-start justify-center gap-2 text-[var(--jx-text)]">
-              <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
-              <p className="text-xs sm:text-sm text-[var(--jx-text-2)] text-left">
-                {errMsg}
-              </p>
-            </div>
-            {genErrorInfo?.technicalDetails && genErrorInfo.technicalDetails.length > 0 && (
-              <div className="text-left border-t border-[var(--jx-border)] pt-2">
-                <button
-                  type="button"
-                  onClick={() => setTechDetailsOpen((v) => !v)}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--jx-text-3)] hover:text-[var(--jx-text-2)] py-1"
-                >
-                  {techDetailsOpen ? (
-                    <ChevronDown className="w-3.5 h-3.5" />
-                  ) : (
-                    <ChevronRight className="w-3.5 h-3.5" />
-                  )}
-                  <span>Technical details</span>
-                </button>
-                {techDetailsOpen && (
-                  <div className="mt-1.5 rounded-lg bg-[var(--jx-surface-2)] px-2.5 py-2 space-y-0.5 font-mono text-[11px] text-[var(--jx-text-3)] break-words">
-                    {genErrorInfo.technicalDetails.map((line, idx) => (
-                      <p key={idx}>{line}</p>
-                    ))}
-                  </div>
-                )}
+          {/* Calm error card */}
+          {isErrorStage && (
+            <div
+              role="alert"
+              className="w-full max-w-md rounded-[16px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3 text-center"
+            >
+              <div className="flex items-start justify-center gap-2 text-[var(--jx-text)]">
+                <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+                <p className="text-xs sm:text-sm text-[var(--jx-text-2)] text-left">
+                  {errMsg}
+                </p>
               </div>
-            )}
-            <div className="flex flex-wrap items-center justify-center gap-2">
-              {isAuthErr && (
-                <button
-                  type="button"
-                  onClick={() => void handleQuickTestKey()}
-                  disabled={testingKeyInline}
-                  className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-accent)] inline-flex items-center gap-1.5 disabled:opacity-60"
-                >
-                  {testingKeyInline && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  <KeyRound className="w-3.5 h-3.5" />
-                  <span>{testingKeyInline ? 'Testing key...' : 'Test key'}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => void handleGenerate({ resume: true })}
-                className="min-h-[44px] px-4 rounded-xl jexra-gradient text-xs font-semibold inline-flex items-center gap-1.5"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Try again</span>
-              </button>
-              {eligibleModels.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setChangeModelOpen((v) => !v)}
-                  className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>Change model</span>
-                </button>
-              )}
-              {genErrorInfo?.suggestedLiteModel &&
-                (genErrorInfo.isOverloaded || genErrorInfo.isRateLimit || genErrorInfo.isTimeout) && (
+              {genErrorInfo?.technicalDetails && genErrorInfo.technicalDetails.length > 0 && (
+                <div className="text-left border-t border-[var(--jx-border)] pt-2">
                   <button
                     type="button"
-                    onClick={() =>
-                      void handleGenerate({
-                        overrideModel: genErrorInfo.suggestedLiteModel,
-                        resume: true,
-                      })
-                    }
-                    className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-accent)] inline-flex items-center gap-1.5"
+                    onClick={() => setTechDetailsOpen((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--jx-text-3)] hover:text-[var(--jx-text-2)] py-1"
                   >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>Use {genErrorInfo.suggestedLiteModel}</span>
+                    {techDetailsOpen ? (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    )}
+                    <span>Technical details</span>
+                  </button>
+                  {techDetailsOpen && (
+                    <div className="mt-1.5 rounded-lg bg-[var(--jx-surface-2)] px-2.5 py-2 space-y-0.5 font-mono text-[11px] text-[var(--jx-text-3)] break-words">
+                      {genErrorInfo.technicalDetails.map((line, idx) => (
+                        <p key={idx}>{line}</p>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {isAuthErr && (
+                  <button
+                    type="button"
+                    onClick={() => void handleQuickTestKey()}
+                    disabled={testingKeyInline}
+                    className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-accent)] inline-flex items-center gap-1.5 disabled:opacity-60"
+                  >
+                    {testingKeyInline && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>{testingKeyInline ? 'Testing key...' : 'Test key'}</span>
                   </button>
                 )}
-              <button
-                type="button"
-                onClick={() => void handleMakeBasicVersion()}
-                disabled={makingBasicVersion}
-                className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-60"
-              >
-                {makingBasicVersion && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>{makingBasicVersion ? 'Building...' : 'Basic layout (no AI)'}</span>
-              </button>
-              <Link
-                href={isAuthErr ? '/settings?testKey=1' : '/settings'}
-                className={`min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] text-xs font-medium inline-flex items-center ${
-                  isKeyOrQuotaErr ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-2)]'
-                }`}
-              >
-                Open Settings
-              </Link>
-            </div>
-            {changeModelOpen && eligibleModels.length > 0 && (
-              <div className="pt-2 border-t border-[var(--jx-border)] text-left space-y-1.5">
-                <p className="text-[11px] font-medium text-[var(--jx-text-3)]">
-                  Pick a model and resume from saved stage:
-                </p>
-                <div className="max-h-40 overflow-y-auto rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] divide-y divide-[var(--jx-border)]">
-                  {eligibleModels.map((m) => (
+                <button
+                  type="button"
+                  onClick={() => void handleGenerate({ resume: true })}
+                  className="min-h-[44px] px-4 rounded-xl jexra-gradient text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Try again</span>
+                </button>
+                {eligibleModels.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setChangeModelOpen((v) => !v)}
+                    className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Change model</span>
+                  </button>
+                )}
+                {genErrorInfo?.suggestedLiteModel &&
+                  (genErrorInfo.isOverloaded || genErrorInfo.isRateLimit || genErrorInfo.isTimeout) && (
                     <button
-                      key={m.id}
                       type="button"
                       onClick={() =>
                         void handleGenerate({
-                          overrideModel: m.id,
+                          overrideModel: genErrorInfo.suggestedLiteModel,
                           resume: true,
                         })
                       }
-                      className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 text-xs font-mono hover:bg-[var(--jx-surface)] ${
-                        m.id === activeModel ? 'text-[var(--jx-accent)] font-semibold' : 'text-[var(--jx-text)]'
-                      }`}
+                      className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-accent)] inline-flex items-center gap-1.5"
                     >
-                      <span className="truncate">{m.id}</span>
-                      {m.id === activeModel && <span className="text-[10px] shrink-0">Current</span>}
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Use {genErrorInfo.suggestedLiteModel}</span>
                     </button>
-                  ))}
-                </div>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => void handleMakeBasicVersion()}
+                  disabled={makingBasicVersion}
+                  className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  {makingBasicVersion && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{makingBasicVersion ? 'Building...' : 'Basic layout (no AI)'}</span>
+                </button>
+                <Link
+                  href={isAuthErr ? '/settings?testKey=1' : '/settings'}
+                  className={`min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] text-xs font-medium inline-flex items-center ${
+                    isKeyOrQuotaErr ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-2)]'
+                  }`}
+                >
+                  Open Settings
+                </Link>
               </div>
-            )}
-          </div>
-        )}
+              {changeModelOpen && eligibleModels.length > 0 && (
+                <div className="pt-2 border-t border-[var(--jx-border)] text-left space-y-1.5">
+                  <p className="text-[11px] font-medium text-[var(--jx-text-3)]">
+                    Pick a model and resume from saved stage:
+                  </p>
+                  <div className="max-h-40 overflow-y-auto rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] divide-y divide-[var(--jx-border)]">
+                    {eligibleModels.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() =>
+                          void handleGenerate({
+                            overrideModel: m.id,
+                            resume: true,
+                          })
+                        }
+                        className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 text-xs font-mono hover:bg-[var(--jx-surface)] ${
+                          m.id === activeModel ? 'text-[var(--jx-accent)] font-semibold' : 'text-[var(--jx-text)]'
+                        }`}
+                      >
+                        <span className="truncate">{m.id}</span>
+                        {m.id === activeModel && <span className="text-[10px] shrink-0">Current</span>}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Collapsible Tool Terminal with Live Progress */}
+          <ToolTerminalPanel
+            logs={terminalLogs}
+            onClearLogs={() => setTerminalLogs([])}
+            context={{
+              timeline: liveTimeline ?? draft.timeline ?? null,
+              scenes: terminalScenes,
+              checkpoint: activeCheckpoint,
+              voiceDurationSec: audioState.voiceDurationSec,
+              progress: {
+                stage: genProgress.stage,
+                stageLabel: genProgress.stageLabel,
+                message: genProgress.message,
+                percent: pct,
+                modelUsed: genProgress.modelUsed || activeModel,
+                elapsedSec: genElapsedSec,
+              },
+              models: {
+                activeModel: activeModel || genProgress.modelUsed,
+                backupModels: terminalBackupModels,
+                availableCount: models.length,
+                ttsModelCount: terminalTtsCount,
+              },
+            }}
+          />
+        </div>
       </div>
     );
   }
@@ -2356,7 +2576,14 @@ Rules:
       : hasUploadedVoice || voiceMode === 'upload'
         ? 'My voice'
         : 'AI voice';
-    const summaryLine = `${lengthShortValue} - ${draft.aspect} - ${resolutionLabel} - ${voiceSummary} - ${sfxOn ? 'Effects on' : 'Effects off'}`;
+    const captionMode = normalizeCaptionSettings(draft.captions).mode;
+    const captionSummary =
+      captionMode === 'smart'
+        ? ' · Smart Caption'
+        : captionMode === 'subtitle'
+          ? ' · Subtitle'
+          : '';
+    const summaryLine = `${lengthShortValue} - ${draft.aspect} - ${resolutionLabel} - ${voiceSummary} - ${sfxOn ? 'Effects on' : 'Effects off'}${captionSummary}`;
 
     const otherModeSavedText = isScriptMode
       ? draft.promptText.trim().length > 0
@@ -2674,23 +2901,11 @@ Rules:
                 onPatchAudio={patchAudioSettings}
               />
 
-              {/* 7. Captions Row (disabled placeholder for Task N2) */}
-              <button
-                type="button"
-                disabled
-                aria-disabled="true"
-                className="w-full min-h-[56px] px-4 py-3 rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] flex items-center justify-between gap-3 opacity-60 cursor-not-allowed text-left"
-              >
-                <span className="inline-flex items-center gap-3 min-w-0">
-                  <span className="w-9 h-9 rounded-xl bg-[var(--jx-surface-2)] flex items-center justify-center shrink-0 text-[var(--jx-text-3)]">
-                    <Captions className="w-4 h-4" />
-                  </span>
-                  <span className="text-[13px] font-semibold text-[var(--jx-text)]">
-                    Captions
-                  </span>
-                </span>
-                <span className="text-[13px] text-[var(--jx-text-3)] shrink-0">Off</span>
-              </button>
+              {/* 7. Captions Card */}
+              <CaptionsCard
+                captions={draft.captions ?? DEFAULT_CAPTION_SETTINGS}
+                onChange={handleCaptionsChange}
+              />
 
               {/* Compact Skill + Model + Export Output card */}
               <section
@@ -3212,6 +3427,8 @@ Rules:
             projectId={draft.id}
             sceneDoc={draft.generatedScene}
             videoCode={draft.generatedVideoCode}
+            captionSettings={draft.captions}
+            timeline={resolvedPreviewTimeline}
             currentTime={currentTime}
             onTimeChange={setCurrentTime}
             onExportSaved={() => refreshProjectExports(draft.id)}
@@ -3303,6 +3520,8 @@ Rules:
         projectId={draft.id}
         sceneDoc={draft.generatedScene}
         videoCode={draft.generatedVideoCode}
+        captionSettings={draft.captions}
+        timeline={resolvedPreviewTimeline}
         onClose={() => setExportOpen(false)}
         onExportSaved={() => refreshProjectExports(draft.id)}
       />

@@ -44,11 +44,22 @@ import {
   extractSceneStartTimes,
 } from '@/lib/audio/sfx';
 import { ExportModal } from './ExportModal';
+import type { VoiceTimeline } from '@/lib/sync/voiceTimeline';
+import {
+  drawCaptionOverlay,
+  resolveCaptionTimeline,
+} from '@/lib/captions/captionOverlay';
+import {
+  type CaptionSettings,
+  normalizeCaptionSettings,
+} from '@/lib/captions/types';
 
 interface PreviewPlayerProps {
   projectId?: string;
   sceneDoc?: SceneDocument | null;
   videoCode?: GeneratedVideoCode | null;
+  captionSettings?: Partial<CaptionSettings> | null;
+  timeline?: VoiceTimeline | null;
   currentTime: number;
   onTimeChange: (timeSec: number) => void;
   onExportSaved?: () => void;
@@ -66,11 +77,15 @@ export function PreviewPlayer({
   projectId,
   sceneDoc,
   videoCode,
+  captionSettings,
+  timeline,
   currentTime,
   onTimeChange,
   onExportSaved,
 }: PreviewPlayerProps) {
   const lowEndMode = useAppStore((s) => s.settings.lowEndMode);
+  const storeDraftId = useAppStore((s) => s.draft.id);
+  const storeDraftCaptions = useAppStore((s) => s.draft.captions);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const cacheRef = useRef(createRendererCache());
@@ -158,6 +173,25 @@ export function PreviewPlayer({
   const totalDuration = useMemo(
     () => Math.max(baseVideoDuration, audioDurationSec),
     [baseVideoDuration, audioDurationSec]
+  );
+
+  const effectiveCaptions = useMemo(
+    () =>
+      normalizeCaptionSettings(
+        captionSettings ?? (projectId && projectId === storeDraftId ? storeDraftCaptions : undefined)
+      ),
+    [captionSettings, projectId, storeDraftId, storeDraftCaptions]
+  );
+
+  const effectiveTimeline = useMemo(
+    () =>
+      resolveCaptionTimeline({
+        timeline,
+        videoCode,
+        sceneDoc,
+        durationSec: totalDuration,
+      }),
+    [timeline, videoCode, sceneDoc, totalDuration]
   );
 
   // Load Google fonts & assets OR initialize isolated Code-to-Video sandbox
@@ -340,6 +374,20 @@ export function PreviewPlayer({
               ctx.fillStyle = '#09090b';
               ctx.fillRect(0, 0, targetW, targetH);
               ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+              const captionDuration = Math.max(
+                baseVideoDuration,
+                totalDuration,
+                effectiveTimeline?.duration ?? 0
+              );
+              const captionT =
+                targetT >= captionDuration ? Math.max(0, captionDuration - 0.001) : targetT;
+              drawCaptionOverlay(ctx, {
+                width: targetW,
+                height: targetH,
+                t: captionT,
+                timeline: effectiveTimeline,
+                captions: effectiveCaptions,
+              });
             }
           } finally {
             try {
@@ -360,7 +408,16 @@ export function PreviewPlayer({
         renderInFlightRef.current = false;
       }
     },
-    [videoCode, computeSurfaceSize, lowEndMode, activeMeta.fps, baseVideoDuration]
+    [
+      videoCode,
+      computeSurfaceSize,
+      lowEndMode,
+      activeMeta.fps,
+      baseVideoDuration,
+      totalDuration,
+      effectiveTimeline,
+      effectiveCaptions,
+    ]
   );
 
   const drawAtTime = useCallback(
@@ -368,14 +425,14 @@ export function PreviewPlayer({
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         return;
       }
-      const safeT =
-        t >= baseVideoDuration ? Math.max(0, baseVideoDuration - 0.001) : t;
       if (videoCode) {
-        void drawSandboxTime(safeT);
+        void drawSandboxTime(t);
         return;
       }
       if (!sceneDoc) return;
 
+      const safeT =
+        t >= baseVideoDuration ? Math.max(0, baseVideoDuration - 0.001) : t;
       const canvas = canvasRef.current;
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
@@ -392,8 +449,32 @@ export function PreviewPlayer({
         cache: cacheRef.current,
         lowEndMode,
       });
+
+      const captionDuration = Math.max(
+        baseVideoDuration,
+        totalDuration,
+        effectiveTimeline?.duration ?? 0
+      );
+      const captionT = t >= captionDuration ? Math.max(0, captionDuration - 0.001) : t;
+      drawCaptionOverlay(ctx, {
+        width: targetW,
+        height: targetH,
+        t: captionT,
+        timeline: effectiveTimeline,
+        captions: effectiveCaptions,
+      });
     },
-    [videoCode, sceneDoc, computeSurfaceSize, lowEndMode, drawSandboxTime, baseVideoDuration]
+    [
+      videoCode,
+      sceneDoc,
+      computeSurfaceSize,
+      lowEndMode,
+      drawSandboxTime,
+      baseVideoDuration,
+      totalDuration,
+      effectiveTimeline,
+      effectiveCaptions,
+    ]
   );
 
   const stopPreviewAudio = useCallback(() => {
@@ -866,6 +947,8 @@ export function PreviewPlayer({
         projectId={projectId}
         sceneDoc={sceneDoc}
         videoCode={videoCode}
+        captionSettings={effectiveCaptions}
+        timeline={effectiveTimeline}
         onClose={() => setExportOpen(false)}
         onExportSaved={() => onExportSaved?.()}
       />

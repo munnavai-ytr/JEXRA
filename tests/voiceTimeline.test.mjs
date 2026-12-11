@@ -268,14 +268,31 @@ test('5. api.timeline is frozen read-only in sandbox runtime and works in headle
     api.timeline.sentences = [];
   }, TypeError);
 
+  assert.equal(api.timeline.at(-0.01), null);
+  assert.equal(api.timeline.at(-5), null);
+  assert.equal(api.timeline.at(NaN), null);
+  assert.equal(api.timeline.at(Infinity), null);
+
+  const sStart = api.timeline.at(0);
+  assert.equal(sStart.index, 0);
+  assert.equal(sStart.progress, 0);
+
   const s0 = api.timeline.at(1.5);
   assert.equal(s0.index, 0);
   assert.equal(s0.text, 'First sentence.');
   assert.ok(Math.abs(s0.progress - 0.5) < 1e-4);
 
+  const sBoundary = api.timeline.at(3.0);
+  assert.equal(sBoundary.index, 1);
+  assert.equal(sBoundary.text, 'Second sentence.');
+
   const s1 = api.timeline.at(6.0);
   assert.equal(s1.index, 1);
   assert.ok(Math.abs(s1.progress - 0.5) < 1e-4);
+
+  assert.notEqual(api.timeline.at(8.999), null);
+  assert.equal(api.timeline.at(9.0), null);
+  assert.equal(api.timeline.at(9.5), null);
 
   assert.equal(api.timeline.nextCut(0.5), 3.0);
   assert.equal(api.timeline.nextCut(3.5), 9.0);

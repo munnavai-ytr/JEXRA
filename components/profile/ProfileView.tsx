@@ -25,6 +25,14 @@ import {
 } from '@/lib/types';
 import { SceneDocument, SceneDocumentSchema } from '@/lib/sceneSchema';
 import {
+  type CaptionSettings,
+  CaptionSettingsSchema,
+} from '@/lib/captions/types';
+import {
+  type VoiceTimeline,
+  VoiceTimelineSchema,
+} from '@/lib/sync/voiceTimeline';
+import {
   deleteUserProject,
   duplicateUserProject,
   fetchAndMergeUserProjects,
@@ -132,6 +140,22 @@ function extractVideoCode(project: ProjectRecord): GeneratedVideoCode | null {
   return parsed.success ? parsed.data : null;
 }
 
+function extractCaptionSettings(project: ProjectRecord): CaptionSettings | undefined {
+  const sceneObj = parseSceneRecord(project);
+  if (!sceneObj?.captions) return undefined;
+  const parsed = CaptionSettingsSchema.safeParse(sceneObj.captions);
+  return parsed.success ? parsed.data : undefined;
+}
+
+function extractVoiceTimeline(project: ProjectRecord): VoiceTimeline | undefined {
+  const sceneObj = parseSceneRecord(project);
+  const rawTimeline =
+    sceneObj?.timeline ?? extractVideoCode(project)?.meta?.timeline;
+  if (!rawTimeline) return undefined;
+  const parsed = VoiceTimelineSchema.safeParse(rawTimeline);
+  return parsed.success ? parsed.data : undefined;
+}
+
 const PROFILE_TAB_SESSION_KEY = 'jexra_profile_tab_v1';
 const VIRTUAL_BATCH_SIZE = 20;
 
@@ -229,6 +253,8 @@ export function ProfileView() {
     projectId: string;
     sceneDoc?: SceneDocument | null;
     videoCode?: GeneratedVideoCode | null;
+    captionSettings?: CaptionSettings;
+    timeline?: VoiceTimeline;
   } | null>(null);
   const [skillDetailsProject, setSkillDetailsProject] = useState<ProjectRecord | null>(null);
 
@@ -593,7 +619,15 @@ export function ProfileView() {
         handleOpenProject(project);
         return;
       }
-      setExportTarget({ projectId: project.id, sceneDoc, videoCode });
+      const captionSettings = extractCaptionSettings(project);
+      const timeline = extractVoiceTimeline(project);
+      setExportTarget({
+        projectId: project.id,
+        sceneDoc,
+        videoCode,
+        captionSettings,
+        timeline,
+      });
     },
     [addToast, handleOpenProject]
   );
@@ -929,6 +963,8 @@ export function ProfileView() {
           projectId={exportTarget.projectId}
           sceneDoc={exportTarget.sceneDoc}
           videoCode={exportTarget.videoCode}
+          captionSettings={exportTarget.captionSettings}
+          timeline={exportTarget.timeline}
           onClose={() => setExportTarget(null)}
           onExportSaved={() => void refreshLocalMetadata()}
         />

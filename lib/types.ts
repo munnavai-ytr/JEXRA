@@ -1,6 +1,7 @@
 import type { GeneratedVideoCode } from './codeVideo/types';
 import type { SceneDocument } from './sceneSchema';
 import type { VoiceTimeline } from './sync/voiceTimeline';
+import type { CaptionSettings } from './captions/types';
 
 export type AspectRatio = '9:16' | '16:9' | '1:1' | '4:5';
 export type DurationPreset = 'auto' | '15s' | '30s' | '60s' | 'custom';
@@ -123,6 +124,7 @@ export interface ProjectSceneData {
   generatedModelUsed?: string;
   generatedNarrations?: string[];
   timeline?: VoiceTimeline;
+  captions?: CaptionSettings;
 }
 
 export interface ProjectRecord {
@@ -426,4 +428,5 @@ export interface NewProjectDraft {
   generatedModelUsed: string | null;
   generatedNarrations?: string[];
   timeline?: VoiceTimeline;
+  captions?: CaptionSettings;
 }

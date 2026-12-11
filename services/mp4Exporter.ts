@@ -33,6 +33,15 @@ import type {
   WorkerOutboundMessage,
   WorkerStartMessage,
 } from '@/workers/mp4Export.worker';
+import {
+  type CaptionSettings,
+  normalizeCaptionSettings,
+} from '@/lib/captions/types';
+import {
+  drawCaptionOverlay,
+  resolveCaptionTimeline,
+} from '@/lib/captions/captionOverlay';
+import type { VoiceTimeline } from '@/lib/sync/voiceTimeline';
 
 export type ExportEngineKind = 'webcodecs' | 'mediarecorder';
 
@@ -77,6 +86,8 @@ export interface ExportOptions {
   projectId?: string;
   sceneDoc?: SceneDocument | null;
   videoCode?: GeneratedVideoCode | null;
+  captionSettings?: Partial<CaptionSettings> | null;
+  timeline?: VoiceTimeline | null;
   resolution: VideoResolution;
   fps: VideoFps;
   lowEndMode: boolean;
@@ -310,6 +321,8 @@ async function encodeViaWorker(params: {
   videoDuration: number;
   totalDuration: number;
   preEncodedAudio?: PreEncodedMp4Audio;
+  captionSettings?: CaptionSettings;
+  timeline?: VoiceTimeline | null;
   width: number;
   height: number;
   fps: number;
@@ -325,6 +338,8 @@ async function encodeViaWorker(params: {
     videoDuration,
     totalDuration,
     preEncodedAudio,
+    captionSettings,
+    timeline,
     width,
     height,
     fps,
@@ -500,6 +515,8 @@ async function encodeViaWorker(params: {
       ...(renderPortForWorker ? { renderPort: renderPortForWorker, codeVideoMeta: { totalDuration } } : {}),
       videoDuration,
       ...(preEncodedAudio ? { preEncodedAudio } : {}),
+      ...(captionSettings ? { captionSettings } : {}),
+      ...(timeline ? { timeline } : {}),
       width,
       height,
       fps,
@@ -533,6 +550,8 @@ async function encodeViaMainThreadWebCodecs(params: {
   videoDuration: number;
   totalDuration: number;
   preEncodedAudio?: PreEncodedMp4Audio;
+  captionSettings?: CaptionSettings;
+  timeline?: VoiceTimeline | null;
   width: number;
   height: number;
   fps: number;
@@ -548,6 +567,8 @@ async function encodeViaMainThreadWebCodecs(params: {
     videoDuration,
     totalDuration,
     preEncodedAudio,
+    captionSettings,
+    timeline,
     width,
     height,
     fps,
@@ -709,6 +730,21 @@ async function encodeViaMainThreadWebCodecs(params: {
       } else if (sceneDoc) {
         renderFrame(ctx, sceneDoc, t, width, height, { images, cache, lowEndMode });
       }
+
+      const captionDuration = Math.max(
+        videoDuration,
+        totalDuration,
+        timeline?.duration ?? 0
+      );
+      const captionT =
+        rawT >= captionDuration ? Math.max(0, captionDuration - 0.001) : rawT;
+      drawCaptionOverlay(ctx, {
+        width,
+        height,
+        t: captionT,
+        timeline,
+        captions: captionSettings,
+      });
 
       const timestampUs = Math.trunc((i * 1_000_000) / fps);
       const frame = new VideoFrame(canvas, {
@@ -880,6 +916,8 @@ async function encodeViaMediaRecorderFallback(params: {
   sandboxHost?: SandboxVideoHost | null;
   videoDuration: number;
   totalDuration: number;
+  captionSettings?: CaptionSettings;
+  timeline?: VoiceTimeline | null;
   width: number;
   height: number;
   fps: number;
@@ -894,6 +932,8 @@ async function encodeViaMediaRecorderFallback(params: {
     sandboxHost,
     videoDuration,
     totalDuration,
+    captionSettings,
+    timeline,
     width,
     height,
     fps,
@@ -984,6 +1024,21 @@ async function encodeViaMediaRecorderFallback(params: {
     } else if (sceneDoc) {
       renderFrame(ctx, sceneDoc, safeT, width, height, { images, cache, lowEndMode });
     }
+
+    const captionDuration = Math.max(
+      videoDuration,
+      totalDuration,
+      timeline?.duration ?? 0
+    );
+    const captionT =
+      timeSec >= captionDuration ? Math.max(0, captionDuration - 0.001) : timeSec;
+    drawCaptionOverlay(ctx, {
+      width,
+      height,
+      t: captionT,
+      timeline,
+      captions: captionSettings,
+    });
   };
 
   await drawExportCanvasAtTime(0, 0);
@@ -1244,6 +1299,13 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
   }
 
   const hasEncodedAudio = Boolean(preEncodedAudio);
+  const effectiveCaptions = normalizeCaptionSettings(options.captionSettings);
+  const effectiveTimeline = resolveCaptionTimeline({
+    timeline: options.timeline,
+    videoCode,
+    sceneDoc,
+    durationSec: totalDuration,
+  });
   const totalFrames = Math.max(1, Math.ceil(totalDuration * effectiveFps));
   const totalAttempts = 4;
 
@@ -1375,6 +1437,8 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
           videoDuration: baseVideoDuration,
           totalDuration,
           preEncodedAudio,
+          captionSettings: effectiveCaptions,
+          timeline: effectiveTimeline,
           width,
           height,
           fps: effectiveFps,
@@ -1464,6 +1528,8 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
             videoDuration: baseVideoDuration,
             totalDuration,
             preEncodedAudio,
+            captionSettings: effectiveCaptions,
+            timeline: effectiveTimeline,
             width,
             height,
             fps: effectiveFps,
@@ -1543,6 +1609,8 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
             videoDuration: baseVideoDuration,
             totalDuration,
             preEncodedAudio,
+            captionSettings: effectiveCaptions,
+            timeline: effectiveTimeline,
             width,
             height,
             fps: effectiveFps,
@@ -1598,6 +1666,8 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
           sandboxHost,
           videoDuration: baseVideoDuration,
           totalDuration,
+          captionSettings: effectiveCaptions,
+          timeline: effectiveTimeline,
           width,
           height,
           fps: effectiveFps,

@@ -19,6 +19,8 @@ import type { GeneratedVideoCode } from '@/lib/codeVideo/types';
 import type { SceneDocument } from '@/lib/sceneSchema';
 import type { ExportErrorInfo } from '@/lib/types';
 import type { ExportProgress, ExportResult } from '@/services/mp4Exporter';
+import type { CaptionSettings } from '@/lib/captions/types';
+import type { VoiceTimeline } from '@/lib/sync/voiceTimeline';
 import { useAppStore } from '@/store/useAppStore';
 
 interface ExportModalProps {
@@ -26,6 +28,8 @@ interface ExportModalProps {
   projectId?: string;
   sceneDoc?: SceneDocument | null;
   videoCode?: GeneratedVideoCode | null;
+  captionSettings?: Partial<CaptionSettings> | null;
+  timeline?: VoiceTimeline | null;
   onClose: () => void;
   onExportSaved?: (result: ExportResult) => void;
 }
@@ -86,6 +90,8 @@ export function ExportModal({
   projectId,
   sceneDoc,
   videoCode,
+  captionSettings,
+  timeline,
   onClose,
   onExportSaved,
 }: ExportModalProps) {
@@ -142,6 +148,8 @@ export function ExportModal({
         projectId,
         sceneDoc,
         videoCode,
+        captionSettings,
+        timeline,
         resolution: settings.defaultResolution,
         fps: settings.defaultFps,
         lowEndMode: settings.lowEndMode,
@@ -228,6 +236,8 @@ export function ExportModal({
     projectId,
     sceneDoc,
     videoCode,
+    captionSettings,
+    timeline,
     settings.defaultResolution,
     settings.defaultFps,
     settings.lowEndMode,

@@ -20,6 +20,12 @@ import { GeneratedVideoCodeSchema } from '@/lib/codeVideo/types';
 import { SceneDocumentSchema } from '@/lib/sceneSchema';
 import { VoiceTimelineSchema } from '@/lib/sync/voiceTimeline';
 import {
+  type CaptionSettings,
+  CaptionSettingsSchema,
+  DEFAULT_CAPTION_SETTINGS,
+  normalizeCaptionSettings,
+} from '@/lib/captions/types';
+import {
   deleteSkillAndSections,
   loadCachedValue,
   loadEncryptedApiKey,
@@ -77,6 +83,7 @@ interface PersistedDraftFields {
   selectedSkillId?: string | null;
   selectedStyleId?: string | null;
   templateId?: string;
+  captions?: CaptionSettings;
 }
 
 function schedulePersistDraft(draft: NewProjectDraft) {
@@ -99,6 +106,7 @@ function schedulePersistDraft(draft: NewProjectDraft) {
         selectedSkillId: draft.selectedSkillId ?? null,
         selectedStyleId: draft.selectedStyleId ?? null,
         templateId: draft.templateId,
+        captions: normalizeCaptionSettings(draft.captions),
       };
       window.localStorage.setItem(NEW_PROJECT_DRAFT_KEY, JSON.stringify(payload));
     } catch {
@@ -150,6 +158,7 @@ const DEFAULT_DRAFT: NewProjectDraft = {
   generatedModelUsed: null,
   generatedNarrations: undefined,
   timeline: undefined,
+  captions: { ...DEFAULT_CAPTION_SETTINGS },
 };
 
 interface AppState {
@@ -379,6 +388,9 @@ export const useAppStore = create<AppState>((set, get) => ({
                 ? parsedDraft.selectedStyleId
                 : null,
             templateId: typeof parsedDraft.templateId === 'string' ? parsedDraft.templateId : undefined,
+            captions: parsedDraft.captions
+              ? normalizeCaptionSettings(parsedDraft.captions)
+              : { ...DEFAULT_CAPTION_SETTINGS },
           };
         }
       }
@@ -815,6 +827,9 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     const rawTimeline = sceneObj.timeline ?? (parsedVideoCode?.success ? parsedVideoCode.data.meta.timeline : undefined);
     const parsedTimeline = rawTimeline ? VoiceTimelineSchema.safeParse(rawTimeline) : null;
+    const parsedCaptions = sceneObj.captions
+      ? CaptionSettingsSchema.safeParse(sceneObj.captions)
+      : null;
 
     const restoredSkillId =
       typeof sceneObj.skillId === 'string' && sceneObj.skillId ? sceneObj.skillId : null;
@@ -894,6 +909,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? sceneObj.generatedNarrations.filter((v): v is string => typeof v === 'string')
           : undefined,
         timeline: parsedTimeline?.success ? parsedTimeline.data : undefined,
+        captions: parsedCaptions?.success ? parsedCaptions.data : { ...DEFAULT_CAPTION_SETTINGS },
       },
     });
   },

@@ -10,6 +10,12 @@ import {
 } from '@/src/lib/renderer';
 
 import type { PreEncodedMp4Audio } from '@/lib/audio/mixer';
+import type { CaptionSettings } from '@/lib/captions/types';
+import {
+  drawCaptionOverlay,
+  resolveCaptionTimeline,
+} from '@/lib/captions/captionOverlay';
+import type { VoiceTimeline } from '@/lib/sync/voiceTimeline';
 
 export interface WorkerStartMessage {
   type: 'start';
@@ -20,6 +26,8 @@ export interface WorkerStartMessage {
   };
   videoDuration?: number;
   preEncodedAudio?: PreEncodedMp4Audio;
+  captionSettings?: CaptionSettings;
+  timeline?: VoiceTimeline;
   width: number;
   height: number;
   fps: number;
@@ -163,6 +171,8 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
     codeVideoMeta,
     videoDuration,
     preEncodedAudio,
+    captionSettings,
+    timeline,
     width,
     height,
     fps,
@@ -279,6 +289,11 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
       renderPort ? codeVideoMeta?.totalDuration || baseVideoDuration : baseVideoDuration,
       preEncodedAudio?.durationSec ?? 0
     );
+    const effectiveTimeline = resolveCaptionTimeline({
+      timeline,
+      sceneDoc,
+      durationSec: totalDuration,
+    });
     const totalFrames = Math.max(1, Math.ceil(totalDuration * fps));
     const frameDurationUs = Math.max(1, Math.round(1_000_000 / fps));
     const keyframeInterval = Math.max(1, Math.round(fps * 2));
@@ -460,6 +475,21 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
           lowEndMode,
         });
       }
+
+      const captionDuration = Math.max(
+        baseVideoDuration,
+        totalDuration,
+        effectiveTimeline?.duration ?? 0
+      );
+      const captionTimeSec =
+        rawTimeSec >= captionDuration ? Math.max(0, captionDuration - 0.001) : rawTimeSec;
+      drawCaptionOverlay(ctx, {
+        width,
+        height,
+        t: captionTimeSec,
+        timeline: effectiveTimeline,
+        captions: captionSettings,
+      });
 
       const timestampUs = Math.trunc((i * 1_000_000) / fps);
       const isKeyFrame = i % keyframeInterval === 0;
