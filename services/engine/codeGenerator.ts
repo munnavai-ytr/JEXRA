@@ -59,6 +59,7 @@ import {
   resolveLook,
 } from '@/lib/engine/looks';
 import { getDimensionsForAspect } from '@/lib/sceneSchema';
+import { logAppError } from '@/lib/logging/errorLogger';
 import {
   LlmAuthError,
   LlmBadResponseError,
@@ -1978,6 +1979,18 @@ async function executePlanCallWithRecovery(
       report.switchReasons.push(switchReason);
     }
     report.addWarning(`Plan retry failed on ${lastAttemptModel}; switching to backup ${nextBackup}.`);
+    void logAppError({
+      level: 'info',
+      source: 'model_health',
+      message: `Plan switched from ${lastAttemptModel} to ${nextBackup}`,
+      detail: {
+        event: 'model_switch',
+        stage: 'plan',
+        fromModel: lastAttemptModel,
+        toModel: nextBackup,
+        reason: switchReason,
+      },
+    });
     if (!suppressSwitchToast) {
       onToast?.({
         type: 'warning',
@@ -2179,6 +2192,21 @@ export async function runCodeToVideoEngine(
       stageLabel && !hasStagePrefix && !cleaned.toLowerCase().startsWith(stageLabel.toLowerCase())
         ? `${stageLabel}: ${cleaned}`
         : cleaned;
+    if (ev.phase === 'model_switch') {
+      void logAppError({
+        level: 'info',
+        source: 'model_health',
+        message: message || `Switched from ${ev.model || 'primary'} to ${ev.nextModel || 'backup'}`,
+        detail: {
+          event: 'model_switch',
+          stage,
+          stageLabel,
+          fromModel: ev.model || null,
+          toModel: ev.nextModel || null,
+          switchReasons: [...report.switchReasons],
+        },
+      });
+    }
     emitProgress({
       stage,
       stageLabel,
@@ -3592,6 +3620,18 @@ export async function runCodeToVideoEngine(
             report.switchReasons.push(
               `${modelUsed}: truncated output (${truncationInfo.reason})`
             );
+            void logAppError({
+              level: 'info',
+              source: 'model_health',
+              message: `Code writer switched from ${modelUsed} to ${compactTargetModel} (truncated output)`,
+              detail: {
+                event: 'model_switch',
+                stage: 'scenes',
+                fromModel: modelUsed,
+                toModel: compactTargetModel,
+                reason: truncationInfo.reason,
+              },
+            });
             if (!input.suppressSwitchToast) {
               input.onToast?.({
                 type: 'warning',
@@ -3722,6 +3762,18 @@ export async function runCodeToVideoEngine(
               `Repair pass 1 on ${prevModel} failed verification; switching pass 2 to ${altRepairModel}.`
             );
             report.switchReasons.push(`${prevModel}: invalid video code (${failReason})`);
+            void logAppError({
+              level: 'info',
+              source: 'model_health',
+              message: `Code repair switched from ${prevModel} to ${altRepairModel}`,
+              detail: {
+                event: 'model_switch',
+                stage: 'repair',
+                fromModel: prevModel,
+                toModel: altRepairModel,
+                reason: failReason,
+              },
+            });
             if (!input.suppressSwitchToast) {
               input.onToast?.({
                 type: 'warning',

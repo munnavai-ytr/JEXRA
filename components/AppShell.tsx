@@ -1,9 +1,9 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { Home, Plus, User as UserIcon } from 'lucide-react';
+import { Home, Plus, RotateCcw, User as UserIcon, WifiOff } from 'lucide-react';
 import { useAppStore } from '@/store/useAppStore';
 import {
   fetchUserProfile,
@@ -13,7 +13,6 @@ import {
 } from '@/services/supabase';
 import { hasStoredApiKey } from '@/lib/cryptoVault';
 import { SetupScreen } from './SetupScreen';
-import { AuthView } from './auth/AuthView';
 import { BrandMark } from './BrandMark';
 import { PWAInstallButton } from './PWAInstallButton';
 import { OfflineIndicator } from './OfflineIndicator';
@@ -39,6 +38,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const addToast = useAppStore((s) => s.addToast);
 
   const [envReady, setEnvReady] = useState<boolean | null>(null);
+  const [anonError, setAnonError] = useState<string | null>(null);
+  const [retryingAnon, setRetryingAnon] = useState(false);
+
+  const isAdminAccessRoute =
+    pathname === '/admin-access' || pathname?.startsWith('/admin-access/');
+  const pathnameRef = useRef(pathname);
+  useEffect(() => {
+    pathnameRef.current = pathname;
+  }, [pathname]);
 
   // 1. Register service worker, notify on updates, & hydrate settings/cache from device
   useEffect(() => {
@@ -167,7 +175,58 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     }
   }, [hydrated, settings.theme, settings.lowEndMode]);
 
-  // 3. Sync Supabase Auth session & listen to changes
+  const ensureAnonymousSession = useCallback(async () => {
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
+
+    setRetryingAnon(true);
+    try {
+      const {
+        data: { session },
+        error: sessionErr,
+      } = await supabase.auth.getSession();
+
+      if (sessionErr) {
+        setAnonError(sessionErr.message || 'Unable to verify workspace session.');
+        setAuthSession(null, null);
+        return;
+      }
+
+      if (session?.user) {
+        const prof = await fetchUserProfile(
+          session.user.id,
+          session.user.email ?? undefined
+        ).catch(() => null);
+        setAnonError(null);
+        setAuthSession(session.user, prof);
+        return;
+      }
+
+      const { data: anonData, error: anonErr } = await supabase.auth.signInAnonymously();
+      if (anonErr || !anonData?.user) {
+        setAnonError(
+          anonErr?.message || 'Could not start an anonymous studio session. Please retry.'
+        );
+        setAuthSession(null, null);
+        return;
+      }
+
+      const prof = await fetchUserProfile(anonData.user.id).catch(() => null);
+      setAnonError(null);
+      setAuthSession(anonData.user, prof);
+    } catch (err) {
+      setAnonError(
+        err instanceof Error
+          ? err.message
+          : 'Could not connect to workspace. Check your connection and try again.'
+      );
+      setAuthSession(null, null);
+    } finally {
+      setRetryingAnon(false);
+    }
+  }, [setAuthSession]);
+
+  // 3. Sync Supabase Auth session & automatically sign in anonymously for regular users
   useEffect(() => {
     if (!envReady) return;
     const supabase = getSupabaseClient();
@@ -188,16 +247,47 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             session.user.id,
             session.user.email ?? undefined
           ).catch(() => null);
-          if (active) setAuthSession(session.user, prof);
-        } else {
+          if (active) {
+            setAnonError(null);
+            setAuthSession(session.user, prof);
+          }
+          return;
+        }
+
+        // Leave /admin-access free to manage its own 3-step sign-in without auto-anonymous sign-in racing Step 1
+        if (pathnameRef.current === '/admin-access' || pathnameRef.current?.startsWith('/admin-access/')) {
+          if (active) setAuthSession(null, null);
+          return;
+        }
+
+        const { data: anonData, error: anonErr } = await supabase.auth.signInAnonymously();
+        if (!active) return;
+        if (anonErr || !anonData?.user) {
+          setAnonError(
+            anonErr?.message || 'Could not start an anonymous studio session. Please retry.'
+          );
+          setAuthSession(null, null);
+          return;
+        }
+
+        const prof = await fetchUserProfile(anonData.user.id).catch(() => null);
+        if (active) {
+          setAnonError(null);
+          setAuthSession(anonData.user, prof);
+        }
+      } catch (err) {
+        if (active) {
+          setAnonError(
+            err instanceof Error
+              ? err.message
+              : 'Could not connect to workspace. Check your connection and try again.'
+          );
           setAuthSession(null, null);
         }
-      } catch {
-        if (active) setAuthSession(null, null);
       }
     };
 
-    syncSession();
+    void syncSession();
 
     const {
       data: { subscription },
@@ -208,9 +298,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           session.user.id,
           session.user.email ?? undefined
         ).catch(() => null);
-        if (active) setAuthSession(session.user, prof);
+        if (active) {
+          setAnonError(null);
+          setAuthSession(session.user, prof);
+        }
       } else {
-        setAuthSession(null, null);
+        if (active) setAuthSession(null, null);
       }
     });
 
@@ -220,7 +313,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     };
   }, [envReady, setAuthSession]);
 
-  // Redirect authenticated user away from /auth
+  // Redirect regular users away from legacy /auth route
   useEffect(() => {
     if (authChecked && user && pathname === '/auth') {
       router.replace('/');
@@ -247,6 +340,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     );
   }
 
+  // Dedicated standalone shell for /admin-access (unlinked 3-step login gate)
+  if (isAdminAccessRoute) {
+    return (
+      <ErrorBoundary>
+        <ToastContainer />
+        <OfflineIndicator />
+        <div className="min-h-screen bg-[#f6f7f9] dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100">
+          {children}
+        </div>
+      </ErrorBoundary>
+    );
+  }
+
   if (!authChecked) {
     return (
       <div className="min-h-screen bg-[#f6f7f9] dark:bg-[#09090b] flex items-center justify-center p-6">
@@ -258,17 +364,38 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     );
   }
 
-  if (!user) {
-    const prefillEmail =
-      typeof window !== 'undefined' && pathname === '/auth'
-        ? new URLSearchParams(window.location.search).get('email') ?? ''
-        : '';
-
+  if (!user || anonError) {
     return (
       <ErrorBoundary>
         <ToastContainer />
         <OfflineIndicator />
-        <AuthView key={prefillEmail} initialEmail={prefillEmail} />
+        <div className="min-h-screen bg-[#f6f7f9] dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 flex items-center justify-center p-6">
+          <div className="w-full max-w-sm rounded-[20px] bg-white dark:bg-[#14151a] border border-zinc-200 dark:border-white/[0.08] p-6 space-y-5 shadow-xl text-center">
+            <div className="flex justify-center">
+              <BrandMark size="md" />
+            </div>
+            <div className="w-12 h-12 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-500 flex items-center justify-center mx-auto">
+              <WifiOff className="w-5 h-5" />
+            </div>
+            <div className="space-y-1.5">
+              <h1 className="text-lg font-display font-semibold text-zinc-900 dark:text-zinc-50">
+                Could not connect studio
+              </h1>
+              <p className="text-sm text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                {anonError || 'Unable to start an anonymous session right now. Check your connection and try again.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void ensureAnonymousSession()}
+              disabled={retryingAnon}
+              className="w-full min-h-[44px] px-4 py-2.5 rounded-xl jexra-gradient text-zinc-950 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-opacity duration-150 hover:opacity-95 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]"
+            >
+              <RotateCcw className={`w-4 h-4 ${retryingAnon ? 'animate-spin' : ''}`} />
+              <span>{retryingAnon ? 'Connecting...' : 'Retry'}</span>
+            </button>
+          </div>
+        </div>
       </ErrorBoundary>
     );
   }
@@ -348,7 +475,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   {displayName}
                 </p>
                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                  {user.email}
+                  {user.email || 'Guest workspace'}
                 </p>
               </div>
             </Link>

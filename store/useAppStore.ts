@@ -168,6 +168,7 @@ interface AppState {
   user: User | null;
   profile: Profile | null;
   recentAccounts: RecentAccount[];
+  isAdminSessionActive: boolean;
 
   // BYOK & Models
   hasApiKey: boolean;
@@ -204,6 +205,7 @@ interface AppState {
   // Actions
   hydrateFromDevice: () => Promise<void>;
   setAuthSession: (user: User | null, profile: Profile | null) => void;
+  setAdminSessionActive: (active: boolean) => void;
   setProfile: (profile: Profile | null) => void;
   setHasApiKey: (exists: boolean, updatedAt?: string | null) => void;
   setModels: (models: GeminiModel[]) => Promise<void>;
@@ -266,6 +268,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   user: null,
   profile: null,
   recentAccounts: [],
+  isAdminSessionActive: false,
 
   hasApiKey: false,
   apiKeyUpdatedAt: null,
@@ -452,9 +455,12 @@ export const useAppStore = create<AppState>((set, get) => ({
         profile,
         authChecked: true,
         recentAccounts: updatedRecent,
+        isAdminSessionActive: user ? state.isAdminSessionActive : false,
       };
     });
   },
+
+  setAdminSessionActive: (active) => set({ isAdminSessionActive: active }),
 
   setProfile: (profile) => {
     set((state) => {

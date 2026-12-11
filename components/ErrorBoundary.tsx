@@ -2,6 +2,7 @@
 
 import React from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
+import { logAppError } from '@/lib/logging/errorLogger';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -26,6 +27,16 @@ export class ErrorBoundary extends React.Component<
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
     console.error('JEXRA ErrorBoundary caught:', error, info.componentStack);
+    void logAppError({
+      level: 'error',
+      source: 'react_boundary',
+      message: error.message || 'Unexpected interface error',
+      detail: {
+        name: error.name,
+        stack: error.stack ? error.stack.slice(0, 2000) : undefined,
+        componentStack: info.componentStack ? info.componentStack.slice(0, 2000) : undefined,
+      },
+    });
   }
 
   handleReset = () => {

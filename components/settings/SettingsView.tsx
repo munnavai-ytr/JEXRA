@@ -19,11 +19,11 @@ import {
   Loader2,
   LogOut,
   Palette,
+  Shield,
   ShieldCheck,
   Smartphone,
   Sparkles,
   Trash2,
-  UserPlus,
   Wand2,
   Zap,
 } from 'lucide-react';
@@ -42,6 +42,7 @@ import {
   reconcileFallbackOrder,
 } from '@/services/gemini';
 import {
+  fetchUserProfile,
   getSupabaseClient,
   updateUserProfile,
 } from '@/services/supabase';
@@ -122,7 +123,7 @@ export function SettingsView() {
   const removedStaleBackupModels = useAppStore((s) => s.removedStaleBackupModels);
   const settings = useAppStore((s) => s.settings);
   const skills = useAppStore((s) => s.skills);
-  const recentAccounts = useAppStore((s) => s.recentAccounts);
+  const isAdminSessionActive = useAppStore((s) => s.isAdminSessionActive);
 
   const setHasApiKey = useAppStore((s) => s.setHasApiKey);
   const setModels = useAppStore((s) => s.setModels);
@@ -131,6 +132,7 @@ export function SettingsView() {
   const dismissStaleBackupNotice = useAppStore((s) => s.dismissStaleBackupNotice);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const setAuthSession = useAppStore((s) => s.setAuthSession);
+  const setAdminSessionActive = useAppStore((s) => s.setAdminSessionActive);
   const setProfile = useAppStore((s) => s.setProfile);
   const clearLocalCaches = useAppStore((s) => s.clearLocalCaches);
   const addToast = useAppStore((s) => s.addToast);
@@ -445,18 +447,23 @@ export function SettingsView() {
     }
   };
 
-  const handleLogout = async (switchToEmail?: string) => {
+  const handleAdminLogout = async () => {
+    setAdminSessionActive(false);
     const supabase = getSupabaseClient();
     if (supabase) {
-      await supabase.auth.signOut();
-    }
-    setAuthSession(null, null);
-    addToast({ type: 'info', title: switchToEmail ? 'Switch account' : 'Signed out' });
-    if (switchToEmail) {
-      router.push(`/auth?email=${encodeURIComponent(switchToEmail)}`);
+      await supabase.auth.signOut().catch(() => undefined);
+      const { data: anonData } = await supabase.auth.signInAnonymously();
+      if (anonData?.user) {
+        const prof = await fetchUserProfile(anonData.user.id).catch(() => null);
+        setAuthSession(anonData.user, prof);
+      } else {
+        setAuthSession(null, null);
+      }
     } else {
-      router.push('/auth');
+      setAuthSession(null, null);
     }
+    addToast({ type: 'info', title: 'Exited admin session' });
+    router.replace('/');
   };
 
   const handleClearCacheConfirmed = async () => {
@@ -573,7 +580,7 @@ export function SettingsView() {
               </div>
             }
             title={accountName}
-            subtitle={user?.email || 'Manage profile & accounts'}
+            subtitle={user?.email || 'Guest workspace · Edit display name'}
           />
         </SettingsGroup>
 
@@ -642,70 +649,82 @@ export function SettingsView() {
           />
         </SettingsGroup>
 
-        {/* Collapsed-by-default Developer Section (quiet, lazy-loaded) */}
-        <section className="space-y-2">
-          <h2 className="px-2 text-[11px] font-semibold tracking-wider uppercase text-[var(--jx-text-3)]">
-            Advanced
-          </h2>
-          <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden">
-            <button
-              type="button"
-              onClick={() => setDeveloperOpen((v) => !v)}
-              aria-expanded={developerOpen}
-              className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--jx-surface-2)]/60 active:scale-[0.985] transition-transform duration-100 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)]"
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-8 h-8 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0">
-                  <Bug className="w-4 h-4 text-[var(--jx-text-3)]" />
-                </div>
-                <div className="min-w-0">
-                  <p className="text-sm font-medium text-[var(--jx-text-2)] leading-[1.45]">
-                    Developer
-                  </p>
-                  <p className="text-xs text-[var(--jx-text-3)] leading-[1.4] truncate">
-                    Sync, diagnostics, and generation inspector
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2 shrink-0">
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    sessionStatus === 'Active session' ? 'bg-emerald-500' : 'bg-amber-500'
-                  }`}
-                />
-                {developerOpen ? (
-                  <ChevronUp className="w-4 h-4 text-[var(--jx-text-3)]" />
-                ) : (
-                  <ChevronDown className="w-4 h-4 text-[var(--jx-text-3)]" />
-                )}
-              </div>
-            </button>
-
-            <SmoothAccordion open={developerOpen}>
-              <SettingsDeveloperSection
-                displayedUserId={displayedUserId}
-                sessionStatus={sessionStatus}
-                unsyncedLocalCount={unsyncedLocalCount}
-                apiKeyInput={apiKeyInput}
-                onAuthUserIdChange={setAuthUserId}
-                onSessionStatusChange={setSessionStatus}
+        {/* Admin-only controls: completely absent from render tree unless admin session is active */}
+        {isAdminSessionActive && (
+          <>
+            <SettingsGroup label="Administration">
+              <SettingsRow
+                onClick={() => router.push('/admin')}
+                icon={<Shield className="w-4 h-4 text-[var(--jx-accent)]" />}
+                title="Admin Panel"
+                subtitle="Logs, user metrics, and model health"
               />
-            </SmoothAccordion>
-          </div>
-        </section>
+            </SettingsGroup>
 
-        {/* Bottom Log Out Button */}
-        <div className="pt-2 pb-safe">
-          <button
-            type="button"
-            onClick={() => void handleLogout()}
-            className="w-full min-h-[48px] px-4 rounded-[18px] bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/15 active:scale-[0.985] text-rose-500 dark:text-rose-400 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-transform duration-100 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-          >
-            <LogOut className="w-4 h-4" />
-            <span>Sign out</span>
-          </button>
-        </div>
+            <section className="space-y-2">
+              <h2 className="px-2 text-[11px] font-semibold tracking-wider uppercase text-[var(--jx-text-3)]">
+                Advanced
+              </h2>
+              <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setDeveloperOpen((v) => !v)}
+                  aria-expanded={developerOpen}
+                  className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--jx-surface-2)]/60 active:scale-[0.985] transition-transform duration-100 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)]"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-8 h-8 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0">
+                      <Bug className="w-4 h-4 text-[var(--jx-text-3)]" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-[var(--jx-text-2)] leading-[1.45]">
+                        Developer
+                      </p>
+                      <p className="text-xs text-[var(--jx-text-3)] leading-[1.4] truncate">
+                        Sync, diagnostics, and generation inspector
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        sessionStatus === 'Active session' ? 'bg-emerald-500' : 'bg-amber-500'
+                      }`}
+                    />
+                    {developerOpen ? (
+                      <ChevronUp className="w-4 h-4 text-[var(--jx-text-3)]" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4 text-[var(--jx-text-3)]" />
+                    )}
+                  </div>
+                </button>
+
+                <SmoothAccordion open={developerOpen}>
+                  <SettingsDeveloperSection
+                    displayedUserId={displayedUserId}
+                    sessionStatus={sessionStatus}
+                    unsyncedLocalCount={unsyncedLocalCount}
+                    apiKeyInput={apiKeyInput}
+                    onAuthUserIdChange={setAuthUserId}
+                    onSessionStatusChange={setSessionStatus}
+                  />
+                </SmoothAccordion>
+              </div>
+            </section>
+
+            <div className="pt-2 pb-safe">
+              <button
+                type="button"
+                onClick={() => void handleAdminLogout()}
+                className="w-full min-h-[48px] px-4 rounded-[18px] bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/15 active:scale-[0.985] text-rose-500 dark:text-rose-400 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-transform duration-100 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Log out of Admin</span>
+              </button>
+            </div>
+          </>
+        )}
       </div>
 
       {/* SLIDING SUB-SCREENS */}
@@ -739,7 +758,7 @@ export function SettingsView() {
                     {accountName}
                   </p>
                   <p className="text-xs sm:text-sm text-[var(--jx-text-2)] truncate">
-                    {user?.email}
+                    {user?.email || 'Guest workspace'}
                   </p>
                 </div>
               </div>
@@ -793,59 +812,16 @@ export function SettingsView() {
               )}
             </div>
 
-            {/* Switch Account */}
-            <SettingsGroup label="Switch Account">
-              {recentAccounts.map((acc) => {
-                const isCurrent = acc.email.toLowerCase() === (user?.email || '').toLowerCase();
-                return (
-                  <div
-                    key={acc.email}
-                    role="listitem"
-                    className="px-4 py-3 flex items-center justify-between gap-3"
-                  >
-                    <div className="flex items-center gap-3 min-w-0 flex-1">
-                      <div className="w-9 h-9 rounded-full bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-xs font-bold flex items-center justify-center shrink-0">
-                        {acc.name.slice(0, 1).toUpperCase()}
-                      </div>
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium text-[var(--jx-text)] leading-[1.4] truncate">
-                          {acc.name}
-                        </p>
-                        <p className="text-xs text-[var(--jx-text-2)] truncate">{acc.email}</p>
-                      </div>
-                    </div>
-                    {isCurrent ? (
-                      <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-[11px] font-medium text-emerald-500 shrink-0">
-                        Active
-                      </span>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => void handleLogout(acc.email)}
-                        className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] shrink-0"
-                      >
-                        Switch
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-
-              <SettingsRow
-                onClick={() => void handleLogout('')}
-                icon={<UserPlus className="w-4 h-4 text-[#60A5FA]" />}
-                title="Add another account"
-              />
-            </SettingsGroup>
-
-            <button
-              type="button"
-              onClick={() => void handleLogout()}
-              className="w-full min-h-[48px] px-4 rounded-[18px] bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/15 text-rose-500 dark:text-rose-400 text-sm font-semibold inline-flex items-center justify-center gap-2"
-            >
-              <LogOut className="w-4 h-4" />
-              <span>Sign out</span>
-            </button>
+            {isAdminSessionActive && (
+              <button
+                type="button"
+                onClick={() => void handleAdminLogout()}
+                className="w-full min-h-[48px] px-4 rounded-[18px] bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/15 text-rose-500 dark:text-rose-400 text-sm font-semibold inline-flex items-center justify-center gap-2"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Log out of Admin</span>
+              </button>
+            )}
           </div>
         )}
 

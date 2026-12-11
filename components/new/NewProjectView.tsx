@@ -85,6 +85,7 @@ import {
 import { saveProjectWithLocalMirror } from '@/services/supabase';
 import { renderSceneThumbnailDataUrl } from '@/src/lib/renderer';
 import { useAppStore } from '@/store/useAppStore';
+import { logAppError } from '@/lib/logging/errorLogger';
 import { PreviewPlayer } from '@/components/preview/PreviewPlayer';
 import { ExportModal } from '@/components/preview/ExportModal';
 import { BottomSheet } from './BottomSheet';
@@ -912,6 +913,15 @@ export function NewProjectView() {
         } catch (err) {
           console.error('[JEXRA Autosave Error]', err);
           const msg = err instanceof Error ? err.message : 'Autosave failed.';
+          void logAppError({
+            level: 'warn',
+            source: 'autosave',
+            message: msg,
+            detail: {
+              projectId: useAppStore.getState().draft.id ?? null,
+              errorName: err instanceof Error ? err.name : 'Error',
+            },
+          });
           setLastSaveError({
             code: 'AUTOSAVE_ERR',
             message: msg,
@@ -1338,6 +1348,8 @@ export function NewProjectView() {
       )
     );
 
+    let lastObservedStage = 'start';
+
     try {
       let generatedResult: Awaited<ReturnType<typeof generateVideoProject>> | undefined;
       let autoRecoveryAttempts = 0;
@@ -1412,6 +1424,9 @@ export function NewProjectView() {
               }
             },
             onProgress: (p) => {
+              if (p.stage) {
+                lastObservedStage = p.stage;
+              }
               const reserveVoicePct = willAttemptAutoVoice ? 95 : 99;
               if (p.message) {
                 const lvl =
@@ -1757,6 +1772,23 @@ export function NewProjectView() {
       const completedStages = savedCp
         ? PIPELINE_STAGE_ORDER.filter((id) => savedCp.stages[id].status === 'COMPLETED')
         : [];
+      void logAppError({
+        level: 'error',
+        source: 'generation_pipeline',
+        message: friendly,
+        detail: {
+          stage: savedCp?.currentStage ?? lastObservedStage,
+          modelChain: latestReport?.modelChain?.length
+            ? latestReport.modelChain
+            : configuredChain,
+          modelUsed: savedCp?.modelUsed || modelToUse || 'unknown',
+          errorType: fatalCheck.fatal
+            ? 'fatal'
+            : (err as { errorClass?: string })?.errorClass ||
+              (err instanceof Error ? err.name : 'Error'),
+          rawMessage: err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500),
+        },
+      });
       addToast({ type: 'error', title: 'Generation failed', message: friendly });
       pushTerminalLog('error', 'error', friendly);
       setGenError(friendly);
