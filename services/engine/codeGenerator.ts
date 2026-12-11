@@ -139,6 +139,14 @@ import {
   type SkillPolishMeta,
   type VideoPlan,
 } from './index';
+import {
+  buildScriptOnlyTimeline,
+  computeTimelineHash,
+  runSyncCheck,
+  snapPlanScenesToTimeline,
+  SYNC_TOLERANCE_SEC,
+  type VoiceTimeline,
+} from '@/lib/sync/voiceTimeline';
 
 export {
   measurePlanOutputTokens,
@@ -375,6 +383,7 @@ interface CreativeCodePlan {
   scenes: PlannedCodeScene[];
   continuityNotes?: ContinuityNotes;
   scriptMap?: ScriptMap;
+  timeline?: VoiceTimeline;
 }
 
 function normalizeSceneVisual(raw: unknown): string | undefined {
@@ -1070,6 +1079,7 @@ export function buildDirectorPlanPrompts(params: {
   skillDirectionNotes?: string;
   skillLookHint?: LookId;
   compactSchema?: boolean;
+  timeline?: VoiceTimeline;
   segmentContext?: {
     segment: ScriptSegment;
     beats: ScriptBeat[];
@@ -1169,6 +1179,19 @@ DIRECTOR PLAYBOOK (Precedence: user script facts, language & completeness FIRST 
   } else {
     promptParts.push(
       `User ${analysis.inputMode === 'script' ? 'Script' : 'Brief'}:\n"""\n${analysis.sourceText}\n"""`
+    );
+  }
+
+  // Sync Contract (docs/SYNC_CONTRACT.md): supply deterministic sentence boundaries so the planner never guesses timing.
+  if (params.timeline && params.timeline.sentences.length > 0 && !segmentContext) {
+    const tlLines = params.timeline.sentences
+      .slice(0, 48)
+      .map((s) => `[${s.index}] ${s.start.toFixed(2)}-${s.end.toFixed(2)}: ${s.text}`)
+      .join('\n');
+    promptParts.push(
+      `VOICE/SCRIPT TIMELINE (source=${params.timeline.source}, duration=${params.timeline.duration}s; contract: docs/SYNC_CONTRACT.md):
+- Set totalDuration = ${params.timeline.duration}. Scene start/end MUST snap to timeline sentence boundaries (<= ${SYNC_TOLERANCE_SEC}s drift, zero gaps/overlaps).
+${tlLines}`
     );
   }
 
@@ -1320,6 +1343,7 @@ RUNTIME ARGUMENTS AVAILABLE:
      * api.cam(ctx, state, localT, dur, mode, fn, opts?) & api.cam.layer(ctx, state, localT, dur, depth, fn) remain available.
      * api.motion: entrance(localT,preset,opts?), idle(localT,preset,opts?), emphasis(localT,dur,preset,opts?), exit(localT,dur,preset,opts?), stagger(idx,localT,opts?), captionWords(ctx,text,rect,opts?).
      * api.layout(name, state, opts?) -> {name,isPortrait,align,safe,badge,title,hero,caption,stage,accentBar} (use ONLY for text/chart/infographic scenes; portrait: centered-hero|stacked-zones|split-vertical|data-stage|rule-of-thirds|poster; landscape: split-left|centered-hero|split-right|data-stage|rule-of-thirds|poster).
+     * api.timeline (read-only; contract docs/SYNC_CONTRACT.md): .sentences ([{index,text,start,end,words}]), .at(t)->{index,text,progress,start,end}|null, .nextCut(t)->number|null, .isPause(t)->boolean. Scene boundaries MUST snap to api.timeline sentence boundaries. Never hardcode timings that contradict the timeline.
    - Containers & Text: getSafeRect(state,opts?), drawCard(ctx,rect,opts)->inner, drawTextInRect(ctx,text,rect,opts), drawTextBox, measureTextBox, roundRect, drawPolygon, drawArrow, drawProgressRing, drawGridBackground, drawGlowOrb, drawCoverImage, fontStack, sceneTiming.
 
 SCENE = SHOT LOOP (world & actors inside api.shot; captions & titles in screen space after):
@@ -1446,8 +1470,14 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
 - Pass identical \`api.actor\` \`colors\` matching the named top-level \`cast\` entry across scenes; place captions in screen space AFTER \`api.shot\`.
 - Use \`api.layout\` inside \`L.hero\`/\`L.stage\` for "chart"/"diagram"/"comparison"/"ui_demo", or \`api.motion.captionWords\` for "kinetic_type"/"text_only".`,
     beatIntelBlock,
+    plan.timeline && plan.timeline.sentences.length > 0
+      ? `Voice/Script Timeline Contract (docs/SYNC_CONTRACT.md — read at runtime via api.timeline; total=${plan.timeline.duration}s):\n${plan.timeline.sentences
+          .slice(0, 48)
+          .map((s) => `[${s.index}] ${s.start.toFixed(2)}-${s.end.toFixed(2)}: ${s.text}`)
+          .join('\n')}`
+      : '',
     `Creative Plan JSON:\n${planJson}`,
-    `Remember: Output ONLY valid strict-mode JavaScript defining top-level helpers/constants and \`function renderFrame(ctx, state, api)\`. Use \`api.transition\`, \`api.shot\`, \`api.actor\`, \`api.light\`, \`api.motion\`, \`api.drawCard\`, and \`api.drawTextInRect\` (and \`api.layout\` for text/chart scenes). Do NOT wrap in markdown backticks if possible, and do NOT emit import/export or forbidden browser globals.`,
+    `Remember: Output ONLY valid strict-mode JavaScript defining top-level helpers/constants and \`function renderFrame(ctx, state, api)\`. Use \`api.transition\`, \`api.shot\`, \`api.actor\`, \`api.light\`, \`api.motion\`, \`api.timeline\`, \`api.drawCard\`, and \`api.drawTextInRect\` (and \`api.layout\` for text/chart scenes). Scene boundaries MUST snap to api.timeline sentence boundaries. Do NOT wrap in markdown backticks if possible, and do NOT emit import/export or forbidden browser globals.`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -1579,6 +1609,7 @@ function validateAndSmokeTest(params: {
       language: params.plan.language,
       palette: params.plan.palette,
       lowEndMode: params.lowEndMode,
+      ...(params.plan.timeline ? { timeline: params.plan.timeline } : {}),
     },
     sceneMidpoints,
     transitionSamples,
@@ -2176,6 +2207,7 @@ export async function runCodeToVideoEngine(
   const hasUploadedImage = Boolean(input.uploadedImageId);
 
   const checkpointStore: CheckpointPersistenceAdapter | undefined = input.checkpointStore;
+  const inputTimelineHash = computeTimelineHash(input.timeline);
   const fingerprintInput = {
     title: input.title,
     inputMode: isolated.resolvedInputMode,
@@ -2190,6 +2222,7 @@ export async function runCodeToVideoEngine(
     skillContentHash: input.skill?.skill?.contentHash ?? null,
     styleId: input.styleCard?.id ?? 'auto',
     uploadedImageId: input.uploadedImageId || null,
+    ...(inputTimelineHash ? { timelineHash: inputTimelineHash } : {}),
   };
 
   let checkpoint: GenerationCheckpoint;
@@ -2441,6 +2474,31 @@ export async function runCodeToVideoEngine(
       report.recordStageTime('analysis', performance.now() - tAnalysis0);
       report.requestedDurationSec = analysis.targetSeconds;
 
+      const stage1DurationEst =
+        input.timeline && input.timeline.source === 'voice'
+          ? Math.max(4, Math.min(300, Number(input.timeline.duration.toFixed(2))))
+          : input.duration === 'auto' &&
+              analysis.inputMode === 'script' &&
+              (analysis.scriptMap?.segments.length ?? 1) > 1 &&
+              analysis.scriptMap
+            ? Math.min(
+                300,
+                Math.max(
+                  analysis.targetSeconds,
+                  Math.round(analysis.scriptMap.beats.reduce((s, b) => s + b.estimatedSeconds, 0))
+                )
+              )
+            : analysis.targetSeconds;
+
+      const stage1Timeline: VoiceTimeline =
+        input.timeline ??
+        buildScriptOnlyTimeline({
+          text: workingScript || workingPrompt || workingUpload || analysis.sourceText,
+          sentences: analysis.scriptMap?.beats.map((b) => b.cleanText),
+          language: analysis.language,
+          targetDuration: stage1DurationEst,
+        });
+
       checkpoint.stages.understand = {
         ...checkpoint.stages.understand,
         status: 'COMPLETED',
@@ -2454,26 +2512,39 @@ export async function runCodeToVideoEngine(
           ...(skillLookHint ? { skillLookHint } : {}),
           ...(polishMeta ? { polishMeta } : {}),
           analysis,
+          timeline: stage1Timeline,
         },
       };
       checkpoint.lastPercent = computeMonotonicPercent(checkpoint.lastPercent, 8);
       await persistCheckpoint();
     }
 
+    const activeTimeline: VoiceTimeline =
+      input.timeline ??
+      checkpoint.stages.understand.output?.timeline ??
+      buildScriptOnlyTimeline({
+        text: workingScript || workingPrompt || workingUpload || analysis.sourceText,
+        sentences: analysis.scriptMap?.beats.map((b) => b.cleanText),
+        language: analysis.language,
+        targetDuration: analysis.targetSeconds,
+      });
+
     const segmentCount = analysis.scriptMap?.segments.length ?? 1;
     const effectiveLongDuration =
-      input.duration === 'auto' &&
-      analysis.inputMode === 'script' &&
-      segmentCount > 1 &&
-      analysis.scriptMap
-        ? Math.min(
-            300,
-            Math.max(
-              analysis.targetSeconds,
-              Math.round(analysis.scriptMap.beats.reduce((s, b) => s + b.estimatedSeconds, 0))
+      activeTimeline.source === 'voice'
+        ? Math.max(4, Math.min(300, Number(activeTimeline.duration.toFixed(2))))
+        : input.duration === 'auto' &&
+            analysis.inputMode === 'script' &&
+            segmentCount > 1 &&
+            analysis.scriptMap
+          ? Math.min(
+              300,
+              Math.max(
+                analysis.targetSeconds,
+                Math.round(analysis.scriptMap.beats.reduce((s, b) => s + b.estimatedSeconds, 0))
+              )
             )
-          )
-        : analysis.targetSeconds;
+          : analysis.targetSeconds;
 
     if (!input.deadlineOverrideMs && (analysis.targetSeconds > 60 || segmentCount > 1)) {
       const upgraded = GlobalDeadline.forCodeVideoStages({
@@ -2779,6 +2850,9 @@ export async function runCodeToVideoEngine(
           fallbackTitle: input.title,
           skillLookHint,
           parseOpts: {
+            ...(activeTimeline.source === 'voice'
+              ? { overrideTargetDuration: activeTimeline.duration }
+              : {}),
             aspect: input.aspect,
             hasUploadedImage,
             skillApplied: Boolean(polishMeta?.applied),
@@ -2795,6 +2869,7 @@ export async function runCodeToVideoEngine(
             hasUploadedImage,
             skillDirectionNotes: skillDirectionNotes || undefined,
             skillLookHint,
+            timeline: activeTimeline,
           },
           signal: input.signal,
           suppressSwitchToast: input.suppressSwitchToast,
@@ -3242,17 +3317,48 @@ export async function runCodeToVideoEngine(
         }
       }
 
+      const hasSyncTimeline =
+        activeTimeline.sentences.length > 0 || activeTimeline.source === 'voice';
       const guardResult = applyDirectorGuard({
         scenes: validation.scenes,
-        totalDuration: creativePlan.totalDuration,
+        totalDuration: hasSyncTimeline ? activeTimeline.duration : creativePlan.totalDuration,
         shortForm: creativePlan.totalDuration <= 90,
+        preserveSceneTiming: hasSyncTimeline,
       });
 
+      let guardedScenes = guardResult.scenes;
+      if (hasSyncTimeline) {
+        const snapRes = snapPlanScenesToTimeline({
+          scenes: guardedScenes,
+          timeline: activeTimeline,
+          toleranceSec: SYNC_TOLERANCE_SEC,
+        });
+        guardedScenes = snapRes.scenes;
+        creativePlan.totalDuration = Number(activeTimeline.duration.toFixed(2));
+        for (const scChange of snapRes.changes) {
+          guardResult.changes.push(scChange);
+        }
+        if (snapRes.rejectedBoundaries > 0) {
+          report.addWarning(
+            `Snapped ${snapRes.rejectedBoundaries} scene boundary(ies) onto VoiceTimeline cuts (<= ${Math.round(SYNC_TOLERANCE_SEC * 1000)}ms contract).`
+          );
+        }
+        const postCheck = runSyncCheck({
+          timeline: activeTimeline,
+          scenes: guardedScenes,
+          toleranceSec: SYNC_TOLERANCE_SEC,
+        });
+        if (!postCheck.pass) {
+          report.addWarning(postCheck.summary);
+        }
+      }
+
       creativePlan.creativeDirection = validation.direction;
-      creativePlan.scenes = guardResult.scenes;
+      creativePlan.scenes = guardedScenes;
       creativePlan.palette = validation.palette;
       creativePlan.fontFamily = validation.direction.typeSystem.fontFamily;
       creativePlan.visualStyle = validation.direction.artDirection;
+      creativePlan.timeline = activeTimeline;
 
       for (const ch of guardResult.changes) {
         if (!allLocalFixes.includes(ch)) allLocalFixes.push(ch);
@@ -4007,6 +4113,7 @@ export async function runCodeToVideoEngine(
         ...(input.uploadedImageId ? { uploadedImageId: input.uploadedImageId } : {}),
         ...(skillLookHint ? { look: skillLookHint } : {}),
         lowEndMode: Boolean(input.lowEndMode),
+        ...(creativePlan.timeline ? { timeline: creativePlan.timeline } : {}),
       },
       scenesSummary,
       visualPlan: creativePlan.visualStyle,
@@ -4109,6 +4216,7 @@ export async function runCodeToVideoEngine(
         targetDuration: videoCode.meta.totalDuration,
         sceneCount: scenesSummary.length,
         ...(describeNarrations.length > 0 ? { describeNarrations } : {}),
+        ...(creativePlan.timeline ? { timeline: creativePlan.timeline } : {}),
       },
       modelUsed,
       ...(polishMeta ? { polishMeta } : {}),
@@ -4266,6 +4374,7 @@ ${params.videoCode.code}`;
     palette: params.videoCode.meta.palette,
     fontFamily: params.videoCode.meta.fontFamily,
     visualStyle: params.videoCode.visualPlan || '',
+    ...(params.videoCode.meta.timeline ? { timeline: params.videoCode.meta.timeline } : {}),
     scenes: params.videoCode.scenesSummary.map((s) => ({
       id: s.id,
       label: s.label,

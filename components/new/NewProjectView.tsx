@@ -104,6 +104,12 @@ import {
 import { decodeAudioBlobDuration } from '@/lib/audio/mixer';
 import { MAX_VOICE_UPLOAD_BYTES } from '@/lib/audio/tts';
 import { runAutoVoiceForProject } from '@/lib/audio/autoVoice';
+import {
+  buildScriptFallbackTimeline,
+  buildTimelineFromAudioBuffer,
+  buildTimelineFromAudioBytes,
+} from '@/lib/sync/projectTimeline';
+import { computeTimelineHash, type VoiceTimeline } from '@/lib/sync/voiceTimeline';
 
 const SkillSheet = dynamic(
   () => import('@/components/skills/SkillSheet').then((m) => m.SkillSheet),
@@ -362,6 +368,33 @@ export function NewProjectView() {
           voiceDurationSec: decoded.durationSec,
           voiceBytes: decoded.bytes,
         });
+
+        const cur = useAppStore.getState().draft;
+        const curMode = toContentInputMode(cur.mode);
+        const scriptForAlign =
+          curMode === 'script'
+            ? cur.scriptText
+            : cur.generatedNarrations?.length
+              ? undefined
+              : cur.promptText;
+        const uploadedTimeline = buildTimelineFromAudioBuffer({
+          buffer: decoded.buffer,
+          scriptText: scriptForAlign,
+          sentences: cur.generatedNarrations,
+        });
+        const updatedVideoCode = cur.generatedVideoCode
+          ? {
+              ...cur.generatedVideoCode,
+              meta: {
+                ...cur.generatedVideoCode.meta,
+                timeline: uploadedTimeline,
+              },
+            }
+          : cur.generatedVideoCode;
+        setDraft({
+          timeline: uploadedTimeline,
+          ...(updatedVideoCode ? { generatedVideoCode: updatedVideoCode } : {}),
+        });
       } catch (err) {
         const msg =
           err instanceof Error
@@ -373,7 +406,7 @@ export function NewProjectView() {
         setUploadingVoice(false);
       }
     },
-    [addToast, patchAudioSettings, updateVoiceMode]
+    [addToast, patchAudioSettings, setDraft, updateVoiceMode]
   );
 
   const handleRemoveUploadedVoice = useCallback(() => {
@@ -386,7 +419,31 @@ export function NewProjectView() {
       voiceFileName: undefined,
       voiceMimeType: undefined,
     });
-  }, [patchAudioSettings, updateVoiceMode]);
+    const cur = useAppStore.getState().draft;
+    const curMode = toContentInputMode(cur.mode);
+    const activeTxt = curMode === 'script' ? cur.scriptText : cur.promptText;
+    const fallbackTimeline =
+      activeTxt.trim() || (cur.generatedNarrations && cur.generatedNarrations.length > 0)
+        ? buildScriptFallbackTimeline({
+            scriptText: activeTxt,
+            sentences: cur.generatedNarrations,
+            targetDuration: cur.generatedVideoCode?.meta.totalDuration,
+          })
+        : undefined;
+    const updatedVideoCode = cur.generatedVideoCode
+      ? {
+          ...cur.generatedVideoCode,
+          meta: {
+            ...cur.generatedVideoCode.meta,
+            timeline: fallbackTimeline,
+          },
+        }
+      : cur.generatedVideoCode;
+    setDraft({
+      timeline: fallbackTimeline,
+      ...(updatedVideoCode ? { generatedVideoCode: updatedVideoCode } : {}),
+    });
+  }, [patchAudioSettings, setDraft, updateVoiceMode]);
 
   useEffect(() => {
     if (genProgress.stage === 'idle' && (draft.generatedVideoCode || draft.generatedScene)) {
@@ -436,6 +493,21 @@ export function NewProjectView() {
             ? '720p'
             : curSettings.defaultResolution;
 
+        let recoveryTimelineHash: string | undefined;
+        try {
+          const recAudio = await loadProjectAudioSettings(getAudioKeyForProject(curDraft.id));
+          if (recAudio.voiceSource === 'upload' && recAudio.voiceBytes && recAudio.voiceBytes.byteLength > 0) {
+            const recTimeline = await buildTimelineFromAudioBytes({
+              bytes: recAudio.voiceBytes,
+              scriptText: activeContent,
+              sentences: curDraft.generatedNarrations,
+            });
+            recoveryTimelineHash = computeTimelineHash(recTimeline);
+          }
+        } catch {
+          recoveryTimelineHash = undefined;
+        }
+
         const fpInput = {
           title: curDraft.title,
           inputMode: activeMode,
@@ -451,6 +523,7 @@ export function NewProjectView() {
           styleId: chosenStyle?.id ?? null,
           uploadedImageId: curDraft.uploadedImageId || null,
           projectId: curDraft.id,
+          ...(recoveryTimelineHash ? { timelineHash: recoveryTimelineHash } : {}),
         };
 
         if (cp.status === 'COMPLETED' && cp.resultVideoCode) {
@@ -621,6 +694,7 @@ export function NewProjectView() {
         generatedScene: SceneDocument | null;
         generatedVideoCode: GeneratedVideoCode | null;
         generatedNarrations: string[] | undefined;
+        timeline: VoiceTimeline | undefined;
         modelUsed: string | null;
         status: 'draft' | 'ready';
         skillId: string | null;
@@ -716,6 +790,8 @@ export function NewProjectView() {
           overrides && 'generatedNarrations' in overrides
             ? overrides.generatedNarrations
             : latestDraft.generatedNarrations,
+        timeline:
+          overrides && 'timeline' in overrides ? overrides.timeline : latestDraft.timeline,
         generatedModelUsed:
           overrides?.modelUsed ?? latestDraft.generatedModelUsed ?? (activeModel || undefined),
       };
@@ -926,6 +1002,41 @@ export function NewProjectView() {
 
         if (res.status === 'generated' || res.status === 'reused_cache' || res.status === 'already_ready' || res.status === 'skipped_upload') {
           setVoiceWarning(null);
+          try {
+            const refreshedAudio = await loadProjectAudioSettings(getAudioKeyForProject(targetPid));
+            if (refreshedAudio.voiceBytes && refreshedAudio.voiceBytes.byteLength > 0) {
+              const cur = useAppStore.getState().draft;
+              const voiceTimeline = await buildTimelineFromAudioBytes({
+                bytes: refreshedAudio.voiceBytes,
+                scriptText: retryParams.mode === 'script' ? retryParams.scriptText : undefined,
+                sentences: retryParams.describeNarrations ?? cur.generatedNarrations,
+              });
+              if (voiceTimeline) {
+                const updatedVideoCode = cur.generatedVideoCode
+                  ? {
+                      ...cur.generatedVideoCode,
+                      meta: {
+                        ...cur.generatedVideoCode.meta,
+                        timeline: voiceTimeline,
+                      },
+                    }
+                  : cur.generatedVideoCode;
+                setDraft({
+                  timeline: voiceTimeline,
+                  ...(updatedVideoCode ? { generatedVideoCode: updatedVideoCode } : {}),
+                });
+                if (user) {
+                  await persistProjectToSupabase({
+                    timeline: voiceTimeline,
+                    ...(updatedVideoCode ? { generatedVideoCode: updatedVideoCode } : {}),
+                    status: 'ready',
+                  });
+                }
+              }
+            }
+          } catch {
+            // Keep existing timeline if post-voice rebuild fails
+          }
           addToast({
             type: 'success',
             title: 'Voice added',
@@ -948,7 +1059,7 @@ export function NewProjectView() {
         setRetryingVoiceBanner(false);
       }
     },
-    [addToast]
+    [addToast, persistProjectToSupabase, setDraft, user]
   );
 
   const handleGenerate = async (opts?: {
@@ -1026,6 +1137,21 @@ export function NewProjectView() {
     const willAttemptAutoVoice =
       initialAiVoiceOn && !hasInitialUploadVoice && voiceModeRef.current === 'ai';
 
+    let preVoiceTimeline: VoiceTimeline | undefined;
+    if (hasInitialUploadVoice && initialAudioCfg.voiceBytes) {
+      try {
+        preVoiceTimeline =
+          (await buildTimelineFromAudioBytes({
+            bytes: initialAudioCfg.voiceBytes,
+            scriptText: activeContent,
+            sentences: latestDraft.generatedNarrations,
+          })) ?? undefined;
+      } catch {
+        preVoiceTimeline = undefined;
+      }
+    }
+    const preVoiceTimelineHash = computeTimelineHash(preVoiceTimeline);
+
     let candidateCheckpoint = activeCheckpointRef.current;
     if (!candidateCheckpoint) {
       try {
@@ -1060,6 +1186,7 @@ export function NewProjectView() {
           styleId: chosenStyle?.id ?? null,
           uploadedImageId: latestDraft.uploadedImageId || null,
           projectId: latestDraft.id,
+          ...(preVoiceTimelineHash ? { timelineHash: preVoiceTimelineHash } : {}),
         },
         { allowCompleted: false, allowCancelled: false }
       );
@@ -1175,6 +1302,7 @@ export function NewProjectView() {
             resumeCheckpoint: resumableCheckpoint,
             forceRestart: !resumableCheckpoint,
             modelSwitched: Boolean(opts?.overrideModel?.trim()),
+            ...(preVoiceTimeline ? { timeline: preVoiceTimeline } : {}),
             onCheckpointUpdate: (cp) => {
               activeCheckpointRef.current = cp;
               setActiveCheckpoint(cp);
@@ -1283,12 +1411,15 @@ export function NewProjectView() {
         plan?.describeNarrations && plan.describeNarrations.length > 0
           ? plan.describeNarrations
           : undefined;
+      const generatedTimeline =
+        plan?.timeline ?? videoCode?.meta.timeline ?? preVoiceTimeline;
 
       setDraft({
         title: resolvedProjectTitle,
         generatedVideoCode: videoCode ?? null,
         generatedScene: sceneDoc ?? null,
         generatedNarrations,
+        timeline: generatedTimeline,
         generatedModelUsed: modelUsed,
         ...provenancePatch,
       });
@@ -1301,6 +1432,7 @@ export function NewProjectView() {
             generatedVideoCode: videoCode ?? null,
             generatedScene: sceneDoc ?? null,
             generatedNarrations,
+            timeline: generatedTimeline,
             modelUsed,
             status: 'ready',
             ...provenancePatch,
@@ -1378,7 +1510,44 @@ export function NewProjectView() {
           },
         });
 
-        if (voiceResult.status === 'skipped_empty') {
+        if (voiceResult.status === 'generated' || voiceResult.status === 'reused_cache') {
+          try {
+            const postAudioCfg = await loadProjectAudioSettings(
+              getAudioKeyForProject(finalProjectId)
+            );
+            if (postAudioCfg.voiceBytes && postAudioCfg.voiceBytes.byteLength > 0) {
+              const ttsTimeline = await buildTimelineFromAudioBytes({
+                bytes: postAudioCfg.voiceBytes,
+                scriptText: activeMode === 'script' ? latestDraft.scriptText : undefined,
+                sentences: voiceNarrations,
+              });
+              if (ttsTimeline) {
+                const updatedVideoCode = videoCode
+                  ? {
+                      ...videoCode,
+                      meta: {
+                        ...videoCode.meta,
+                        timeline: ttsTimeline,
+                      },
+                    }
+                  : null;
+                setDraft({
+                  timeline: ttsTimeline,
+                  ...(updatedVideoCode ? { generatedVideoCode: updatedVideoCode } : {}),
+                });
+                if (user) {
+                  await persistProjectToSupabase({
+                    timeline: ttsTimeline,
+                    ...(updatedVideoCode ? { generatedVideoCode: updatedVideoCode } : {}),
+                    status: 'ready',
+                  });
+                }
+              }
+            }
+          } catch {
+            // Keep existing script timeline if post-TTS audio decode fails
+          }
+        } else if (voiceResult.status === 'skipped_empty') {
           addToast({
             type: 'info',
             title: 'No narration text for voice',

@@ -18,6 +18,7 @@ import {
 } from '@/lib/types';
 import { GeneratedVideoCodeSchema } from '@/lib/codeVideo/types';
 import { SceneDocumentSchema } from '@/lib/sceneSchema';
+import { VoiceTimelineSchema } from '@/lib/sync/voiceTimeline';
 import {
   deleteSkillAndSections,
   loadCachedValue,
@@ -148,6 +149,7 @@ const DEFAULT_DRAFT: NewProjectDraft = {
   generatedVideoCode: null,
   generatedModelUsed: null,
   generatedNarrations: undefined,
+  timeline: undefined,
 };
 
 interface AppState {
@@ -811,6 +813,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       ? GeneratedVideoCodeSchema.safeParse(sceneObj.generatedVideoCode)
       : null;
 
+    const rawTimeline = sceneObj.timeline ?? (parsedVideoCode?.success ? parsedVideoCode.data.meta.timeline : undefined);
+    const parsedTimeline = rawTimeline ? VoiceTimelineSchema.safeParse(rawTimeline) : null;
+
     const restoredSkillId =
       typeof sceneObj.skillId === 'string' && sceneObj.skillId ? sceneObj.skillId : null;
 
@@ -888,6 +893,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         generatedNarrations: Array.isArray(sceneObj.generatedNarrations)
           ? sceneObj.generatedNarrations.filter((v): v is string => typeof v === 'string')
           : undefined,
+        timeline: parsedTimeline?.success ? parsedTimeline.data : undefined,
       },
     });
   },

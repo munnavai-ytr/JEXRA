@@ -29,6 +29,7 @@ import type {
   GenerationCheckpoint,
   GenerationStageId,
 } from '@/lib/codeVideo/checkpoint';
+import type { VoiceTimeline } from '@/lib/sync/voiceTimeline';
 
 export type GenerationStage = 'idle' | 'plan' | 'scenes' | 'preview' | 'voice' | 'error';
 
@@ -52,6 +53,7 @@ export interface VideoPlan {
   targetDuration: number;
   sceneCount: number;
   describeNarrations?: string[];
+  timeline?: VoiceTimeline;
 }
 
 export interface SkillGenerationSelection {
@@ -107,6 +109,7 @@ export interface GenerateVideoInput {
   modelSwitched?: boolean;
   onCheckpointUpdate?: (checkpoint: GenerationCheckpoint) => void;
   onCheckpointInvalidated?: (reason: string) => void;
+  timeline?: VoiceTimeline;
 }
 
 export function appendStyleDirectionNotes(

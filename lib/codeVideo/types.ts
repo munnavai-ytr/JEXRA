@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { getDimensionsForAspect } from '@/lib/sceneSchema';
 import { AspectRatio, VideoFps, VideoResolution } from '@/lib/types';
+import { VoiceTimelineSchema } from '@/lib/sync/voiceTimeline';
 
 export const GeneratedVideoCodeSceneSummarySchema = z.object({
   id: z.string().min(1),
@@ -27,6 +28,7 @@ export const GeneratedVideoCodeMetaSchema = z.object({
   uploadedImageId: z.string().optional(),
   look: z.string().optional(),
   lowEndMode: z.boolean().optional(),
+  timeline: VoiceTimelineSchema.optional(),
 });
 
 export type GeneratedVideoCodeMeta = z.infer<typeof GeneratedVideoCodeMetaSchema>;

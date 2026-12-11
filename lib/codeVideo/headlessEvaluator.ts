@@ -598,7 +598,7 @@ export function runHeadlessCodeSmokeTest(params: {
   code: string;
   meta: Pick<
     GeneratedVideoCode['meta'],
-    'title' | 'aspect' | 'width' | 'height' | 'fps' | 'totalDuration' | 'language'
+    'title' | 'aspect' | 'width' | 'height' | 'fps' | 'totalDuration' | 'language' | 'timeline'
   > & {
     palette?: string[];
     lowEndMode?: boolean;
@@ -620,6 +620,7 @@ export function runHeadlessCodeSmokeTest(params: {
   try {
     factory = new Function(
       '__createApiSource',
+      '__timeline',
       '__math',
       '__date',
       'window',
@@ -675,7 +676,7 @@ export function runHeadlessCodeSmokeTest(params: {
       'Math',
       'Date',
       SANDBOX_RUNTIME_API_SOURCE +
-        '\nvar api = createVideoRuntimeApi();\n' +
+        '\nvar api = createVideoRuntimeApi(__timeline);\n' +
         'return (function() {\n' +
         '  "use strict";\n' +
         validation.sanitizedCode +
@@ -730,6 +731,7 @@ export function runHeadlessCodeSmokeTest(params: {
   try {
     compiled = factory(
       SANDBOX_RUNTIME_API_SOURCE,
+      params.meta.timeline ?? null,
       mockMath,
       MockDate,
       undefined,

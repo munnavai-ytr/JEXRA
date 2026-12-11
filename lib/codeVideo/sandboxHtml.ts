@@ -255,11 +255,13 @@ export function buildSandboxIframeHtml(): string {
               height: 1280,
               fps: 30,
               totalDuration: 30,
-              language: 'en'
+              language: 'en',
+              timeline: null
             },
             msg.meta
           );
         }
+        api = createVideoRuntimeApi(videoMeta && videoMeta.timeline ? videoMeta.timeline : null);
         if (Array.isArray(msg.imageEntries)) {
           for (var i = 0; i < msg.imageEntries.length; i++) {
             var item = msg.imageEntries[i];

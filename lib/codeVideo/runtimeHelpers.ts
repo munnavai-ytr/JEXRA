@@ -7,7 +7,7 @@
  * and guarantees identical deterministic math, text wrapping, color, and drawing helpers.
  */
 export const SANDBOX_RUNTIME_API_SOURCE = String.raw`
-function createVideoRuntimeApi() {
+function createVideoRuntimeApi(initialTimeline) {
   function clamp(v, min, max) {
     if (!Number.isFinite(v)) return min;
     return v < min ? min : v > max ? max : v;
@@ -2645,6 +2645,165 @@ function createVideoRuntimeApi() {
     mood: lightMood
   };
 
+  function freezeDeepShallowList(list) {
+    if (!Array.isArray(list)) return Object.freeze([]);
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i];
+      if (item && typeof item === 'object') {
+        out.push(Object.freeze(item));
+      }
+    }
+    return Object.freeze(out);
+  }
+
+  function buildTimelineHelper(rawTl) {
+    var rawSentences = rawTl && Array.isArray(rawTl.sentences) ? rawTl.sentences : [];
+    var rawPauses = rawTl && Array.isArray(rawTl.pauses) ? rawTl.pauses : [];
+    var cleanSentences = [];
+    var totalDur = rawTl && typeof rawTl.duration === 'number' && Number.isFinite(rawTl.duration) && rawTl.duration > 0
+      ? rawTl.duration
+      : 0;
+
+    for (var i = 0; i < rawSentences.length; i++) {
+      var s = rawSentences[i];
+      if (!s || typeof s !== 'object') continue;
+      var sStart = typeof s.start === 'number' && Number.isFinite(s.start) ? Math.max(0, s.start) : 0;
+      var sEnd = typeof s.end === 'number' && Number.isFinite(s.end) ? Math.max(sStart, s.end) : sStart;
+      if (sEnd > totalDur) totalDur = sEnd;
+      var frozenWords = Array.isArray(s.words)
+        ? freezeDeepShallowList(s.words.map(function(w) {
+            if (!w || typeof w !== 'object') return null;
+            return {
+              text: String(w.text == null ? '' : w.text),
+              start: typeof w.start === 'number' && Number.isFinite(w.start) ? Math.max(0, w.start) : sStart,
+              end: typeof w.end === 'number' && Number.isFinite(w.end) ? Math.max(0, w.end) : sEnd,
+              approximate: true
+            };
+          }).filter(Boolean))
+        : undefined;
+      var entry = {
+        index: typeof s.index === 'number' && Number.isFinite(s.index) ? s.index : cleanSentences.length,
+        text: String(s.text == null ? '' : s.text),
+        start: sStart,
+        end: sEnd,
+        confidence: s.confidence === 'high' || s.confidence === 'low' ? s.confidence : 'medium'
+      };
+      if (frozenWords) entry.words = frozenWords;
+      cleanSentences.push(Object.freeze(entry));
+    }
+
+    cleanSentences.sort(function(a, b) {
+      return a.start - b.start;
+    });
+    var frozenSentences = Object.freeze(cleanSentences);
+
+    var cleanPauses = [];
+    for (var pi = 0; pi < rawPauses.length; pi++) {
+      var p = rawPauses[pi];
+      if (!p || typeof p !== 'object') continue;
+      var pStart = typeof p.start === 'number' && Number.isFinite(p.start) ? Math.max(0, p.start) : 0;
+      var pEnd = typeof p.end === 'number' && Number.isFinite(p.end) ? Math.max(pStart, p.end) : pStart;
+      if (pEnd > pStart) {
+        cleanPauses.push(Object.freeze({ start: pStart, end: pEnd }));
+      }
+    }
+    cleanPauses.sort(function(a, b) {
+      return a.start - b.start;
+    });
+
+    var boundarySet = {};
+    var boundaries = [];
+    for (var bi = 0; bi < frozenSentences.length; bi++) {
+      var bs = frozenSentences[bi];
+      var sKey = String(Math.round(bs.start * 1000));
+      var eKey = String(Math.round(bs.end * 1000));
+      if (!boundarySet[sKey]) {
+        boundarySet[sKey] = true;
+        boundaries.push(bs.start);
+      }
+      if (!boundarySet[eKey]) {
+        boundarySet[eKey] = true;
+        boundaries.push(bs.end);
+      }
+    }
+    boundaries.sort(function(a, b) {
+      return a - b;
+    });
+
+    function at(t) {
+      if (frozenSentences.length === 0) return null;
+      var tt = typeof t === 'number' && Number.isFinite(t) ? t : 0;
+      if (tt < 0) tt = 0;
+      var lastIdx = frozenSentences.length - 1;
+      for (var k = 0; k < frozenSentences.length; k++) {
+        var cur = frozenSentences[k];
+        var isLast = k === lastIdx;
+        if ((tt >= cur.start - 1e-6 && tt < cur.end - 1e-6) || (isLast && tt >= cur.start - 1e-6)) {
+          var span = Math.max(1e-4, cur.end - cur.start);
+          var prog = clamp((tt - cur.start) / span, 0, 1);
+          return Object.freeze({
+            index: cur.index,
+            text: cur.text,
+            progress: prog,
+            start: cur.start,
+            end: cur.end
+          });
+        }
+      }
+      var first = frozenSentences[0];
+      if (tt < first.start) {
+        return Object.freeze({
+          index: first.index,
+          text: first.text,
+          progress: 0,
+          start: first.start,
+          end: first.end
+        });
+      }
+      var last = frozenSentences[lastIdx];
+      return Object.freeze({
+        index: last.index,
+        text: last.text,
+        progress: 1,
+        start: last.start,
+        end: last.end
+      });
+    }
+
+    function nextCut(t) {
+      if (boundaries.length === 0) return null;
+      var tt = typeof t === 'number' && Number.isFinite(t) ? t : 0;
+      for (var k = 0; k < boundaries.length; k++) {
+        if (boundaries[k] > tt + 1e-4) {
+          return boundaries[k];
+        }
+      }
+      return null;
+    }
+
+    function isPause(t) {
+      if (cleanPauses.length === 0) return false;
+      var tt = typeof t === 'number' && Number.isFinite(t) ? t : 0;
+      for (var k = 0; k < cleanPauses.length; k++) {
+        var p = cleanPauses[k];
+        if (tt >= p.start - 1e-6 && tt <= p.end + 1e-6) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    return Object.freeze({
+      sentences: frozenSentences,
+      at: at,
+      nextCut: nextCut,
+      isPause: isPause
+    });
+  }
+
+  var timelineHelper = buildTimelineHelper(initialTimeline);
+
   return {
     clamp: clamp,
     lerp: lerp,
@@ -2689,7 +2848,8 @@ function createVideoRuntimeApi() {
     motion: motionHelper,
     shot: shotHelper,
     actor: actorHelper,
-    light: lightHelper
+    light: lightHelper,
+    timeline: timelineHelper
   };
 }
 `;
