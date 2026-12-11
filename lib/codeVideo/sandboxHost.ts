@@ -1,4 +1,4 @@
-import { validateGeneratedVideoCode } from './codeValidator';
+import { isThreeVideoCode, validateGeneratedVideoCode } from './codeValidator';
 import { buildSandboxIframeHtml } from './sandboxHtml';
 import type { GeneratedVideoCode } from './types';
 
@@ -10,13 +10,13 @@ interface PendingRequest {
 
 /**
  * Manages an isolated `<iframe sandbox="allow-scripts">` (opaque null origin)
- * for executing AI-generated Canvas 2D video code.
+ * for executing AI-generated Canvas 2D or Three.js video code.
  *
  * Supports two consumption modes:
  * 1) Preview mode (`renderFrameBitmap`): host communicates with sandbox via MessageChannel
  *    and returns a zero-copy transferred `ImageBitmap`.
- * 2) Worker Export mode (`createWorkerRenderBridge`): parent binds a second MessageChannel
- *    or relays frame requests/bitmaps cleanly between `mp4Export.worker.ts` and the sandbox.
+ * 2) Worker Export mode (`handoffRenderPort`): parent binds a dedicated MessageChannel
+ *    so `mp4Export.worker.ts` requests frames directly from the sandbox.
  */
 export class SandboxVideoHost {
   private iframe: HTMLIFrameElement | null = null;
@@ -25,16 +25,20 @@ export class SandboxVideoHost {
   private disposed = false;
   private reqSeq = 0;
   private pending = new Map<number, PendingRequest>();
+  private enable3D = false;
+  private lastFrameRenderMs: number | null = null;
 
   private cleanupBootListener: (() => void) | null = null;
 
-  private constructor() {}
+  private constructor(enable3D = false) {
+    this.enable3D = enable3D;
+  }
 
-  static async create(): Promise<SandboxVideoHost> {
+  static async create(opts?: { enable3D?: boolean }): Promise<SandboxVideoHost> {
     if (typeof document === 'undefined') {
       throw new Error('SandboxVideoHost requires a browser DOM environment.');
     }
-    const host = new SandboxVideoHost();
+    const host = new SandboxVideoHost(Boolean(opts?.enable3D));
     try {
       await host.mountIframe();
       return host;
@@ -44,8 +48,18 @@ export class SandboxVideoHost {
     }
   }
 
+  getLastFrameRenderMs(): number | null {
+    return this.lastFrameRenderMs;
+  }
+
   private async mountIframe(): Promise<void> {
     if (this.readyPromise) return this.readyPromise;
+
+    let threeBundleJs: string | undefined;
+    if (this.enable3D) {
+      const mod = await import('@/lib/three/threeSandboxBundle');
+      threeBundleJs = mod.THREE_SANDBOX_BUNDLE_JS;
+    }
 
     this.readyPromise = new Promise<void>((resolve, reject) => {
       const iframe = document.createElement('iframe');
@@ -96,6 +110,10 @@ export class SandboxVideoHost {
           return;
         }
         if (msg.type === 'frame' && msg.bitmap) {
+          this.lastFrameRenderMs =
+            typeof msg.renderMs === 'number' && Number.isFinite(msg.renderMs)
+              ? msg.renderMs
+              : null;
           entry.resolve(msg.bitmap as ImageBitmap);
           return;
         }
@@ -212,7 +230,9 @@ export class SandboxVideoHost {
         }
       };
 
-      iframe.srcdoc = buildSandboxIframeHtml();
+      iframe.srcdoc = buildSandboxIframeHtml(
+        threeBundleJs ? { threeBundleJs } : undefined
+      );
       this.iframe = iframe;
       document.body.appendChild(iframe);
     });
@@ -237,6 +257,30 @@ export class SandboxVideoHost {
     const validation = validateGeneratedVideoCode(videoCode.code);
     if (!validation.ok) {
       throw new Error(validation.errors[0] || 'Generated video code failed security validation.');
+    }
+
+    if (validation.mode === '3d' && !this.enable3D) {
+      this.enable3D = true;
+      this.cleanupBootListener?.();
+      this.cleanupBootListener = null;
+      if (this.port) {
+        try {
+          this.port.postMessage({ type: 'dispose' });
+          this.port.close();
+        } catch {
+          // Ignore
+        }
+        this.port = null;
+      }
+      if (this.iframe) {
+        try {
+          this.iframe.remove();
+        } catch {
+          // Ignore
+        }
+        this.iframe = null;
+      }
+      this.readyPromise = null;
     }
 
     await this.mountIframe();
@@ -394,6 +438,10 @@ export class SandboxVideoHost {
           return;
         }
         if (msg.type === 'frame' && msg.bitmap) {
+          this.lastFrameRenderMs =
+            typeof msg.renderMs === 'number' && Number.isFinite(msg.renderMs)
+              ? msg.renderMs
+              : null;
           entry.resolve(msg.bitmap as ImageBitmap);
           return;
         }
@@ -502,7 +550,9 @@ export async function renderCodeVideoThumbnailDataUrl(
     const imageEntries = await loadApprovedCodeVideoImageBitmaps(
       videoCode.meta.uploadedImageId
     );
-    host = await SandboxVideoHost.create();
+    host = await SandboxVideoHost.create({
+      enable3D: isThreeVideoCode(videoCode.code),
+    });
     await host.init(videoCode, { width: w, height: h, imageEntries });
 
     const sampleTime = Math.min(

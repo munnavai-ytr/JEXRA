@@ -5,6 +5,7 @@ import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import {
   ArrowLeft,
+  Box,
   Bug,
   Check,
   CheckCircle2,
@@ -86,6 +87,19 @@ const SettingsDeveloperSection = dynamic(
   }
 );
 
+const ThreeTestPanel = dynamic(
+  () => import('./ThreeTestPanel').then((mod) => mod.ThreeTestPanel),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="space-y-4">
+        <Skeleton className="h-32 w-full rounded-[18px]" />
+        <Skeleton className="h-64 w-full rounded-[18px]" />
+      </div>
+    ),
+  }
+);
+
 type SubScreenId =
   | 'account'
   | 'api-key'
@@ -93,7 +107,8 @@ type SubScreenId =
   | 'quality'
   | 'video'
   | 'appearance'
-  | 'storage';
+  | 'storage'
+  | 'three-test';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -109,6 +124,7 @@ const SUB_SCREEN_META: Record<SubScreenId, { title: string; subtitle?: string }>
   video: { title: 'Video defaults', subtitle: 'Resolution, frame rate, and device mode' },
   appearance: { title: 'Appearance', subtitle: 'Theme on this device' },
   storage: { title: 'Data & Storage', subtitle: 'Local cache, sync, and app install' },
+  'three-test': { title: '3D test', subtitle: 'Sandboxed WebGL feasibility and MP4 export' },
 };
 
 export function SettingsView() {
@@ -649,81 +665,96 @@ export function SettingsView() {
           />
         </SettingsGroup>
 
-        {/* Admin-only controls: completely absent from render tree unless admin session is active */}
+        {/* Admin-only Administration group */}
         {isAdminSessionActive && (
-          <>
-            <SettingsGroup label="Administration">
-              <SettingsRow
-                onClick={() => router.push('/admin')}
-                icon={<Shield className="w-4 h-4 text-[var(--jx-accent)]" />}
-                title="Admin Panel"
-                subtitle="Logs, user metrics, and model health"
-              />
-            </SettingsGroup>
+          <SettingsGroup label="Administration">
+            <SettingsRow
+              onClick={() => router.push('/admin')}
+              icon={<Shield className="w-4 h-4 text-[var(--jx-accent)]" />}
+              title="Admin Panel"
+              subtitle="Logs, user metrics, and model health"
+            />
+          </SettingsGroup>
+        )}
 
-            <section className="space-y-2">
-              <h2 className="px-2 text-[11px] font-semibold tracking-wider uppercase text-[var(--jx-text-3)]">
-                Advanced
-              </h2>
-              <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => setDeveloperOpen((v) => !v)}
-                  aria-expanded={developerOpen}
-                  className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--jx-surface-2)]/60 active:scale-[0.985] transition-transform duration-100 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)]"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-8 h-8 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0">
-                      <Bug className="w-4 h-4 text-[var(--jx-text-3)]" />
-                    </div>
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-[var(--jx-text-2)] leading-[1.45]">
-                        Developer
-                      </p>
-                      <p className="text-xs text-[var(--jx-text-3)] leading-[1.4] truncate">
-                        Sync, diagnostics, and generation inspector
-                      </p>
-                    </div>
-                  </div>
+        {/* Advanced section */}
+        <section className="space-y-2">
+          <h2 className="px-2 text-[11px] font-semibold tracking-wider uppercase text-[var(--jx-text-3)]">
+            Advanced
+          </h2>
 
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span
-                      className={`h-2 w-2 rounded-full ${
-                        sessionStatus === 'Active session' ? 'bg-emerald-500' : 'bg-amber-500'
-                      }`}
-                    />
-                    {developerOpen ? (
-                      <ChevronUp className="w-4 h-4 text-[var(--jx-text-3)]" />
-                    ) : (
-                      <ChevronDown className="w-4 h-4 text-[var(--jx-text-3)]" />
-                    )}
-                  </div>
-                </button>
-
-                <SmoothAccordion open={developerOpen}>
-                  <SettingsDeveloperSection
-                    displayedUserId={displayedUserId}
-                    sessionStatus={sessionStatus}
-                    unsyncedLocalCount={unsyncedLocalCount}
-                    apiKeyInput={apiKeyInput}
-                    onAuthUserIdChange={setAuthUserId}
-                    onSessionStatusChange={setSessionStatus}
-                  />
-                </SmoothAccordion>
-              </div>
-            </section>
-
-            <div className="pt-2 pb-safe">
+          {isAdminSessionActive && (
+            <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden">
               <button
                 type="button"
-                onClick={() => void handleAdminLogout()}
-                className="w-full min-h-[48px] px-4 rounded-[18px] bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/15 active:scale-[0.985] text-rose-500 dark:text-rose-400 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-transform duration-100 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                onClick={() => setDeveloperOpen((v) => !v)}
+                aria-expanded={developerOpen}
+                className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--jx-surface-2)]/60 active:scale-[0.985] transition-transform duration-100 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)]"
               >
-                <LogOut className="w-4 h-4" />
-                <span>Log out of Admin</span>
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0">
+                    <Bug className="w-4 h-4 text-[var(--jx-text-3)]" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-[var(--jx-text-2)] leading-[1.45]">
+                      Developer
+                    </p>
+                    <p className="text-xs text-[var(--jx-text-3)] leading-[1.4] truncate">
+                      Sync, diagnostics, and generation inspector
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      sessionStatus === 'Active session' ? 'bg-emerald-500' : 'bg-amber-500'
+                    }`}
+                  />
+                  {developerOpen ? (
+                    <ChevronUp className="w-4 h-4 text-[var(--jx-text-3)]" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-[var(--jx-text-3)]" />
+                  )}
+                </div>
               </button>
+
+              <SmoothAccordion open={developerOpen}>
+                <SettingsDeveloperSection
+                  displayedUserId={displayedUserId}
+                  sessionStatus={sessionStatus}
+                  unsyncedLocalCount={unsyncedLocalCount}
+                  apiKeyInput={apiKeyInput}
+                  onAuthUserIdChange={setAuthUserId}
+                  onSessionStatusChange={setSessionStatus}
+                />
+              </SmoothAccordion>
             </div>
-          </>
+          )}
+
+          <div className="px-2 pt-0.5">
+            <button
+              type="button"
+              onClick={() => openSubScreen('three-test')}
+              className="px-2.5 py-1.5 rounded-lg border border-[var(--jx-border)] bg-[var(--jx-surface)]/70 hover:bg-[var(--jx-surface-2)] text-[11px] font-medium text-[var(--jx-text-3)] hover:text-[var(--jx-text-2)] inline-flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            >
+              <Box className="w-3.5 h-3.5" />
+              <span>3D test</span>
+            </button>
+          </div>
+        </section>
+
+        {isAdminSessionActive && (
+          <div className="pt-2 pb-safe">
+            <button
+              type="button"
+              onClick={() => void handleAdminLogout()}
+              className="w-full min-h-[48px] px-4 rounded-[18px] bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/15 active:scale-[0.985] text-rose-500 dark:text-rose-400 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-transform duration-100 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            >
+              <LogOut className="w-4 h-4" />
+              <span>Log out of Admin</span>
+            </button>
+          </div>
         )}
       </div>
 
@@ -1203,6 +1234,8 @@ export function SettingsView() {
             </div>
           </div>
         )}
+
+        {renderedSubScreen === 'three-test' && <ThreeTestPanel />}
       </SubScreenShell>
 
       {/* Smooth Draggable Confirm Bottom Sheets */}

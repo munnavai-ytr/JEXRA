@@ -616,6 +616,49 @@ export function runHeadlessCodeSmokeTest(params: {
     };
   }
 
+  if (validation.mode === '3d') {
+    try {
+      const check3D = new Function(
+        '__createApiSource',
+        '__timeline',
+        'window', 'document', 'globalThis', 'self', 'top', 'parent', 'frames', 'opener',
+        'fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource', 'navigator', 'location',
+        'history', 'localStorage', 'sessionStorage', 'indexedDB', 'caches', 'cookieStore',
+        'importScripts', 'Function', 'eval', 'setTimeout', 'setInterval', 'setImmediate',
+        'requestAnimationFrame', 'cancelAnimationFrame', 'queueMicrotask',
+        'postMessage', 'MessageChannel', 'MessagePort', 'Worker', 'SharedWorker', 'ServiceWorker', 'BroadcastChannel',
+        'Reflect', 'Proxy', 'WeakRef', 'FinalizationRegistry',
+        'alert', 'confirm', 'prompt', 'open', 'close', 'print', 'crypto', 'Atomics', 'SharedArrayBuffer', 'WebAssembly',
+        'WebGLRenderingContext', 'WebGL2RenderingContext', 'HTMLCanvasElement', 'OffscreenCanvas',
+        SANDBOX_RUNTIME_API_SOURCE +
+          '\nvar api = createVideoRuntimeApi(__timeline);\n' +
+          'var __setupCount = 0;\n' +
+          'Object.defineProperty(api, "three", { value: Object.freeze({ THREE: Object.freeze({}), scene: {}, camera: {}, setup: function(fn) { if (typeof fn === "function") __setupCount += 1; }, useRoomEnvironment: function() { return null; } }), writable: false, enumerable: true, configurable: false });\n' +
+          'return (function() {\n' +
+          '  "use strict";\n' +
+          validation.sanitizedCode +
+          '\n  var hasPair = (typeof setup3D === "function" && typeof update3D === "function") || (__setupCount > 0 && (typeof update === "function" || typeof update3D === "function"));\n' +
+          '  if (!hasPair) {\n' +
+          '    throw new Error("3D code must define setup3D/update3D or api.three.setup with update.");\n' +
+          '  }\n' +
+          '  return true;\n' +
+          '})();'
+      );
+      check3D(SANDBOX_RUNTIME_API_SOURCE, params.meta.timeline ?? null);
+    } catch (err) {
+      if (err instanceof Error && err.name === 'EvalError') {
+        return { ok: true, errors: [], framesTested: 0, drawCallsObserved: 0 };
+      }
+      return {
+        ok: false,
+        errors: [err instanceof Error ? `3D compile error: ${err.message}` : String(err)],
+        framesTested: 0,
+        drawCallsObserved: 0,
+      };
+    }
+    return { ok: true, errors: [], framesTested: 0, drawCallsObserved: 0 };
+  }
+
   let factory: ((...args: unknown[]) => unknown) | null = null;
   try {
     factory = new Function(

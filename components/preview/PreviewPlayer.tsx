@@ -12,6 +12,7 @@ import {
   RotateCcw,
   Volume2,
 } from 'lucide-react';
+import { isThreeVideoCode } from '@/lib/codeVideo/codeValidator';
 import type { GeneratedVideoCode } from '@/lib/codeVideo/types';
 import {
   loadApprovedCodeVideoImageBitmaps,
@@ -63,6 +64,8 @@ interface PreviewPlayerProps {
   currentTime: number;
   onTimeChange: (timeSec: number) => void;
   onExportSaved?: () => void;
+  onRenderTiming?: (renderMs: number) => void;
+  onThreeFallback?: (reason: string) => void;
 }
 
 function formatTime(sec: number): string {
@@ -82,6 +85,8 @@ export function PreviewPlayer({
   currentTime,
   onTimeChange,
   onExportSaved,
+  onRenderTiming,
+  onThreeFallback,
 }: PreviewPlayerProps) {
   const lowEndMode = useAppStore((s) => s.settings.lowEndMode);
   const storeDraftId = useAppStore((s) => s.draft.id);
@@ -101,6 +106,10 @@ export function PreviewPlayer({
   const [assetsReady, setAssetsReady] = useState(false);
   const [sandboxError, setSandboxError] = useState('');
   const [sandboxRetryNonce, setSandboxRetryNonce] = useState(0);
+  const [fallbackKey, setFallbackKey] = useState<{
+    videoCode: GeneratedVideoCode;
+    retryNonce: number;
+  } | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
 
   const timeRef = useRef(currentTime);
@@ -194,6 +203,15 @@ export function PreviewPlayer({
     [timeline, videoCode, sceneDoc, totalDuration]
   );
 
+  const fallbackTo2DScene = Boolean(
+    videoCode &&
+      fallbackKey &&
+      fallbackKey.videoCode === videoCode &&
+      fallbackKey.retryNonce === sandboxRetryNonce
+  );
+
+  const effectiveVideoCode = fallbackTo2DScene ? null : videoCode;
+
   // Load Google fonts & assets OR initialize isolated Code-to-Video sandbox
   useEffect(() => {
     let active = true;
@@ -201,9 +219,10 @@ export function PreviewPlayer({
     renderInFlightRef.current = false;
     queuedTimeRef.current = null;
 
-    if (videoCode) {
+    if (effectiveVideoCode) {
       let createdHost: SandboxVideoHost | null = null;
       let loadedBitmaps: { id: string; bitmap: ImageBitmap }[] = [];
+      const enable3D = isThreeVideoCode(effectiveVideoCode.code);
 
       const boot = async () => {
         try {
@@ -213,7 +232,7 @@ export function PreviewPlayer({
           setSandboxError('');
 
           const [bitmaps] = await Promise.all([
-            loadApprovedCodeVideoImageBitmaps(videoCode.meta.uploadedImageId),
+            loadApprovedCodeVideoImageBitmaps(effectiveVideoCode.meta.uploadedImageId),
             ensureRendererFontsLoaded(),
           ]);
           loadedBitmaps = bitmaps;
@@ -228,7 +247,7 @@ export function PreviewPlayer({
             return;
           }
 
-          createdHost = await SandboxVideoHost.create();
+          createdHost = await SandboxVideoHost.create({ enable3D });
           if (!active) {
             createdHost.dispose();
             for (const item of bitmaps) {
@@ -241,10 +260,10 @@ export function PreviewPlayer({
             return;
           }
 
-          await createdHost.init(videoCode, {
-            width: videoCode.meta.width,
-            height: videoCode.meta.height,
-            fps: lowEndMode ? 24 : videoCode.meta.fps,
+          await createdHost.init(effectiveVideoCode, {
+            width: effectiveVideoCode.meta.width,
+            height: effectiveVideoCode.meta.height,
+            fps: lowEndMode ? 24 : effectiveVideoCode.meta.fps,
             imageEntries: bitmaps,
           });
           // Bitmaps were transferred into sandbox
@@ -268,9 +287,19 @@ export function PreviewPlayer({
             }
           }
           if (active && renderGenerationRef.current === myGen) {
-            setSandboxError(
-              err instanceof Error ? err.message : 'Failed to initialize video runtime.'
-            );
+            const msg =
+              err instanceof Error ? err.message : 'Failed to initialize video runtime.';
+            if (enable3D && /3D is not supported/i.test(msg)) {
+              onThreeFallback?.(msg);
+              if (sceneDoc && effectiveVideoCode) {
+                setFallbackKey({
+                  videoCode: effectiveVideoCode,
+                  retryNonce: sandboxRetryNonce,
+                });
+                return;
+              }
+            }
+            setSandboxError(msg);
           }
         }
       };
@@ -304,7 +333,7 @@ export function PreviewPlayer({
     return () => {
       active = false;
     };
-  }, [videoCode, sceneDoc, lowEndMode, sandboxRetryNonce]);
+  }, [effectiveVideoCode, sceneDoc, lowEndMode, sandboxRetryNonce, onThreeFallback]);
 
   const computeSurfaceSize = useCallback(() => {
     const dprCap =
@@ -320,7 +349,7 @@ export function PreviewPlayer({
   const drawSandboxTime = useCallback(
     async (t: number) => {
       const host = sandboxHostRef.current;
-      if (!host || !videoCode) return;
+      if (!host || !effectiveVideoCode) return;
 
       if (renderInFlightRef.current) {
         queuedTimeRef.current = t;
@@ -360,6 +389,7 @@ export function PreviewPlayer({
               ? Math.max(0, baseVideoDuration - 0.001)
               : targetT;
           const effectiveFps = lowEndMode ? 24 : activeMeta.fps;
+          const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
           const bitmap = await sandboxHostRef.current.renderFrameBitmap({
             timeSec: clampedTargetT,
             width: targetW,
@@ -368,6 +398,12 @@ export function PreviewPlayer({
             fps: effectiveFps,
             frameIndex: Math.floor(clampedTargetT * effectiveFps),
           });
+          const hostRenderMs = sandboxHostRef.current.getLastFrameRenderMs();
+          if (hostRenderMs !== null) {
+            onRenderTiming?.(hostRenderMs);
+          } else if (t0 > 0 && typeof performance !== 'undefined') {
+            onRenderTiming?.(performance.now() - t0);
+          }
 
           try {
             if (renderGenerationRef.current === activeGen) {
@@ -401,7 +437,18 @@ export function PreviewPlayer({
         }
       } catch (err) {
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
-          setSandboxError(err instanceof Error ? err.message : 'Frame render error.');
+          const msg = err instanceof Error ? err.message : 'Frame render error.';
+          if (/3D is not supported/i.test(msg)) {
+            onThreeFallback?.(msg);
+            if (sceneDoc && effectiveVideoCode) {
+              setFallbackKey({
+                videoCode: effectiveVideoCode,
+                retryNonce: sandboxRetryNonce,
+              });
+              return;
+            }
+          }
+          setSandboxError(msg);
           setIsPlaying(false);
         }
       } finally {
@@ -409,7 +456,7 @@ export function PreviewPlayer({
       }
     },
     [
-      videoCode,
+      effectiveVideoCode,
       computeSurfaceSize,
       lowEndMode,
       activeMeta.fps,
@@ -417,6 +464,10 @@ export function PreviewPlayer({
       totalDuration,
       effectiveTimeline,
       effectiveCaptions,
+      onRenderTiming,
+      onThreeFallback,
+      sceneDoc,
+      sandboxRetryNonce,
     ]
   );
 
@@ -425,7 +476,7 @@ export function PreviewPlayer({
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         return;
       }
-      if (videoCode) {
+      if (effectiveVideoCode) {
         void drawSandboxTime(t);
         return;
       }
@@ -465,7 +516,7 @@ export function PreviewPlayer({
       });
     },
     [
-      videoCode,
+      effectiveVideoCode,
       sceneDoc,
       computeSurfaceSize,
       lowEndMode,
@@ -946,7 +997,7 @@ export function PreviewPlayer({
         open={exportOpen}
         projectId={projectId}
         sceneDoc={sceneDoc}
-        videoCode={videoCode}
+        videoCode={effectiveVideoCode}
         captionSettings={effectiveCaptions}
         timeline={effectiveTimeline}
         onClose={() => setExportOpen(false)}

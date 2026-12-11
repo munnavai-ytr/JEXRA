@@ -1,6 +1,7 @@
 'use client';
 
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
+import { isThreeVideoCode } from '@/lib/codeVideo/codeValidator';
 import type { GeneratedVideoCode } from '@/lib/codeVideo/types';
 import {
   loadApprovedCodeVideoImageBitmaps,
@@ -1355,9 +1356,10 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
 
   let sandboxHost: SandboxVideoHost | null = null;
   if (videoCode) {
+    const enable3D = isThreeVideoCode(videoCode.code);
     const bitmaps = await loadApprovedCodeVideoImageBitmaps(videoCode.meta.uploadedImageId);
     try {
-      sandboxHost = await SandboxVideoHost.create();
+      sandboxHost = await SandboxVideoHost.create({ enable3D });
       await sandboxHost.init(videoCode, {
         width,
         height,
@@ -1374,8 +1376,13 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
           // Ignore
         }
       }
-      recordFailure(1, 'Attempt 1 — Initializing rendering sandbox', undefined, err);
-      throw toPhaseError('configure', -1, err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (enable3D && sceneDoc && /3D is not supported/i.test(errMsg)) {
+        recordFailure(1, 'Attempt 1 — 3D unavailable; falling back to 2D renderer', undefined, err);
+      } else {
+        recordFailure(1, 'Attempt 1 — Initializing rendering sandbox', undefined, err);
+        throw toPhaseError('configure', -1, err);
+      }
     }
   }
 
@@ -1457,6 +1464,15 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
         engine = 'webcodecs';
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (sandboxHost && /3D is not supported/i.test(msg)) {
+          sandboxHost.dispose();
+          sandboxHost = null;
+          if (!sceneDoc) {
+            recordFailure(1, attempt1Label, h264Config.codec, err);
+            throw toPhaseError('encode', -1, err);
+          }
+        }
         recordFailure(1, attempt1Label, h264Config.codec, err);
       }
     }
@@ -1549,6 +1565,15 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
           engine = 'webcodecs';
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (sandboxHost && /3D is not supported/i.test(msg)) {
+            sandboxHost.dispose();
+            sandboxHost = null;
+            if (!sceneDoc) {
+              recordFailure(2, attempt2Label, safeSoftwareConfig.codec, err);
+              throw toPhaseError('encode', -1, err);
+            }
+          }
           recordFailure(2, attempt2Label, safeSoftwareConfig.codec, err);
         }
       }
@@ -1630,6 +1655,15 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
           engine = 'webcodecs';
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (sandboxHost && /3D is not supported/i.test(msg)) {
+            sandboxHost.dispose();
+            sandboxHost = null;
+            if (!sceneDoc) {
+              recordFailure(3, attempt3Label, safeSoftwareConfig.codec, err);
+              throw toPhaseError('encode', -1, err);
+            }
+          }
           recordFailure(3, attempt3Label, safeSoftwareConfig.codec, err);
         }
       }

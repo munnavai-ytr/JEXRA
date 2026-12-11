@@ -1,5 +1,8 @@
+export type VideoCodeRenderMode = '2d' | '3d';
+
 export interface CodeValidationResult {
   ok: boolean;
+  mode: VideoCodeRenderMode;
   sanitizedCode: string;
   errors: string[];
   warnings: string[];
@@ -63,6 +66,10 @@ const FORBIDDEN_IDENTIFIERS = new Set<string>([
   'Atomics',
   'SharedArrayBuffer',
   'WebAssembly',
+  'WebGLRenderingContext',
+  'WebGL2RenderingContext',
+  'HTMLCanvasElement',
+  'OffscreenCanvas',
   '__proto__',
   '__defineGetter__',
   '__defineSetter__',
@@ -260,6 +267,24 @@ function scanJsCode(code: string): {
   return { executableOnly: out, noComments, stringLiterals, unterminatedString };
 }
 
+export function detectVideoCodeMode(rawCode: string): VideoCodeRenderMode {
+  const sanitized = stripCodeMarkdownFences(rawCode);
+  if (!sanitized) return '2d';
+  const { executableOnly } = scanJsCode(sanitized);
+  const hasSetup3D =
+    /\bfunction\s+setup3D\b/.test(executableOnly) ||
+    /\b(?:const|let|var)\s+setup3D\s*=/.test(executableOnly);
+  const hasUpdate3D =
+    /\bfunction\s+update3D\b/.test(executableOnly) ||
+    /\b(?:const|let|var)\s+update3D\s*=/.test(executableOnly);
+  const hasFacadeSetup = /\bapi\s*\.\s*three\s*\.\s*setup\s*\(/.test(executableOnly);
+  return hasSetup3D || hasUpdate3D || hasFacadeSetup ? '3d' : '2d';
+}
+
+export function isThreeVideoCode(rawCode: string): boolean {
+  return detectVideoCodeMode(rawCode) === '3d';
+}
+
 export function validateGeneratedVideoCode(
   rawCode: string
 ): CodeValidationResult {
@@ -268,7 +293,13 @@ export function validateGeneratedVideoCode(
   const sanitizedCode = stripCodeMarkdownFences(rawCode);
 
   if (!sanitizedCode) {
-    return { ok: false, sanitizedCode: '', errors: ['Generated video code is empty.'], warnings };
+    return {
+      ok: false,
+      mode: '2d',
+      sanitizedCode: '',
+      errors: ['Generated video code is empty.'],
+      warnings,
+    };
   }
 
   if (sanitizedCode.length < MIN_GENERATED_CODE_CHARS) {
@@ -355,12 +386,51 @@ export function validateGeneratedVideoCode(
     );
   }
 
-  // Require renderFrame definition
+  // Require either renderFrame (2D) OR 3D setup + update (`setup3D`+`update3D` or `api.three.setup`+`update`)
   const hasRenderFrameDef =
     /\bfunction\s+renderFrame\b/.test(executableOnly) ||
     /\b(?:const|let|var)\s+renderFrame\s*=/.test(executableOnly);
-  if (!hasRenderFrameDef) {
-    errors.push('Generated code must define a `renderFrame(ctx, state, api)` function.');
+  const hasSetup3DDef =
+    /\bfunction\s+setup3D\b/.test(executableOnly) ||
+    /\b(?:const|let|var)\s+setup3D\s*=/.test(executableOnly);
+  const hasUpdate3DDef =
+    /\bfunction\s+update3D\b/.test(executableOnly) ||
+    /\b(?:const|let|var)\s+update3D\s*=/.test(executableOnly);
+  const hasFacadeSetupDef = /\bapi\s*\.\s*three\s*\.\s*setup\s*\(/.test(executableOnly);
+  const hasUpdateDef =
+    /\bfunction\s+update\b/.test(executableOnly) ||
+    /\b(?:const|let|var)\s+update\s*=/.test(executableOnly);
+
+  const detectedMode: VideoCodeRenderMode =
+    hasSetup3DDef || hasUpdate3DDef || hasFacadeSetupDef ? '3d' : '2d';
+
+  if (detectedMode === '3d') {
+    const hasValidPair =
+      (hasSetup3DDef && hasUpdate3DDef) ||
+      (hasFacadeSetupDef && (hasUpdateDef || hasUpdate3DDef));
+    if (!hasValidPair) {
+      if (hasFacadeSetupDef && !hasUpdateDef && !hasUpdate3DDef) {
+        errors.push(
+          'Generated 3D code calls `api.three.setup(...)` but is missing `update(t, state, api)` (or `update3D(t, state, api)`).'
+        );
+      } else if (!hasSetup3DDef && hasUpdate3DDef) {
+        errors.push(
+          'Generated 3D code defines `update3D(t, state, api)` but is missing `setup3D(scene, camera, THREE, api)`.'
+        );
+      } else if (hasSetup3DDef && !hasUpdate3DDef) {
+        errors.push(
+          'Generated 3D code defines `setup3D(scene, camera, THREE, api)` but is missing `update3D(t, state, api)`.'
+        );
+      } else {
+        errors.push(
+          'Generated 3D code must define both `setup3D(scene, camera, THREE, api)` and `update3D(t, state, api)`.'
+        );
+      }
+    }
+  } else if (!hasRenderFrameDef) {
+    errors.push(
+      'Generated code must define a `renderFrame(ctx, state, api)` function (or `setup3D` and `update3D` for 3D mode).'
+    );
   }
 
   // Non-blocking warnings for literal unknown layout/transition tokens
@@ -438,7 +508,9 @@ export function validateGeneratedVideoCode(
         'ctx',
         'state',
         'api',
-        '"use strict";\n' + sanitizedCode + '\n;return typeof renderFrame;'
+        '"use strict";\n' +
+          sanitizedCode +
+          '\n;return { renderFrame: typeof renderFrame, setup3D: typeof setup3D, update3D: typeof update3D, update: typeof update };'
       );
     } catch (err) {
       if (err instanceof SyntaxError) {
@@ -451,6 +523,7 @@ export function validateGeneratedVideoCode(
 
   return {
     ok: errors.length === 0,
+    mode: detectedMode,
     sanitizedCode,
     errors,
     warnings,

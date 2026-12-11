@@ -3,7 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "predev": "node scripts/build-three-sandbox.mjs",
     "dev": "next dev",
+    "prebuild": "node scripts/build-three-sandbox.mjs",
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
@@ -13,6 +15,7 @@
     "@google/genai": "^2.4.0",
     "@hookform/resolvers": "^5.2.1",
     "@supabase/supabase-js": "^2.119.2",
+    "@types/three": "0.187.0",
     "autoprefixer": "^10.4.21",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -24,6 +27,7 @@
     "react": "^19.2.1",
     "react-dom": "^19.2.1",
     "tailwind-merge": "^3.3.1",
+    "three": "0.187.0",
     "zod": "^4.6.7",
     "zustand": "^5.1.0"
   },

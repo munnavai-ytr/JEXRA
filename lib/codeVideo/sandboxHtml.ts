@@ -15,7 +15,16 @@ import { SANDBOX_RUNTIME_API_SOURCE } from './runtimeHelpers';
  * - Accepts a dedicated `MessagePort` once during bootstrap so preview OR worker MP4 export
  *   can request deterministic `ImageBitmap` frames directly.
  */
-export function buildSandboxIframeHtml(): string {
+export interface BuildSandboxHtmlOptions {
+  threeBundleJs?: string;
+}
+
+export function buildSandboxIframeHtml(options?: BuildSandboxHtmlOptions): string {
+  const threeScriptTag =
+    options?.threeBundleJs && options.threeBundleJs.trim().length > 0
+      ? `<script>\n${options.threeBundleJs}\n</script>\n`
+      : '';
+
   const csp = [
     "default-src 'none'",
     "script-src 'unsafe-inline' 'unsafe-eval'",
@@ -37,7 +46,7 @@ export function buildSandboxIframeHtml(): string {
 <style>html,body{margin:0;padding:0;overflow:hidden;background:#09090b;}</style>
 </head>
 <body>
-<script>
+${threeScriptTag}<script>
 (function() {
   'use strict';
 
@@ -71,7 +80,7 @@ export function buildSandboxIframeHtml(): string {
   ${SANDBOX_RUNTIME_API_SOURCE}
 
   var api = createVideoRuntimeApi();
-  var compiledRender = null;
+  var compiledProgram = null;
   var videoMeta = {
     title: 'JEXRA Video',
     aspect: '9:16',
@@ -84,6 +93,17 @@ export function buildSandboxIframeHtml(): string {
   var imageAssets = {};
   var renderCanvas = null;
   var renderCtx = null;
+  var webglCanvas = null;
+  var threeRenderer = null;
+  var webglContextLost = false;
+  var activeThreeScene = null;
+  var activeThreeCamera = null;
+  var activeEnvRenderTarget = null;
+  var activeSetupCallbacks = [];
+  var threeSetupExecuted = false;
+  var lastThreeW = 0;
+  var lastThreeH = 0;
+  var frozenPublicThree = null;
   var activePort = null;
   var fontsReadyPromise = null;
   var fontLinkInjected = false;
@@ -178,9 +198,281 @@ export function buildSandboxIframeHtml(): string {
     return fontsReadyPromise;
   }
 
+  function getInternalThree() {
+    if (typeof globalThis !== 'undefined' && globalThis.__JEXRA_THREE__) {
+      return globalThis.__JEXRA_THREE__;
+    }
+    if (typeof window !== 'undefined' && window.__JEXRA_THREE__) {
+      return window.__JEXRA_THREE__;
+    }
+    return null;
+  }
+
+  function getPublicThreeNamespace() {
+    if (frozenPublicThree) return frozenPublicThree;
+    var InternalThree = getInternalThree();
+    if (!InternalThree) return null;
+    var pub = {};
+    var keys = Object.keys(InternalThree);
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      if (
+        key === 'WebGLRenderer' ||
+        key === 'WebGL1Renderer' ||
+        key === 'Clock' ||
+        key === 'Timer'
+      ) {
+        continue;
+      }
+      pub[key] = InternalThree[key];
+    }
+    frozenPublicThree = Object.freeze(pub);
+    return frozenPublicThree;
+  }
+
+  function disposeThreeMaterial(mat) {
+    if (!mat) return;
+    if (Array.isArray(mat)) {
+      for (var i = 0; i < mat.length; i++) {
+        disposeThreeMaterial(mat[i]);
+      }
+      return;
+    }
+    var keys = Object.keys(mat);
+    for (var k = 0; k < keys.length; k++) {
+      var val = mat[keys[k]];
+      if (val && typeof val === 'object' && val.isTexture && typeof val.dispose === 'function') {
+        try { val.dispose(); } catch (_e) {}
+      }
+    }
+    if (typeof mat.dispose === 'function') {
+      try { mat.dispose(); } catch (_e) {}
+    }
+  }
+
+  function disposeThreeSceneResources() {
+    if (activeEnvRenderTarget && typeof activeEnvRenderTarget.dispose === 'function') {
+      try { activeEnvRenderTarget.dispose(); } catch (_e) {}
+    }
+    activeEnvRenderTarget = null;
+    activeSetupCallbacks = [];
+    threeSetupExecuted = false;
+
+    if (!activeThreeScene) return;
+    try {
+      if (typeof activeThreeScene.traverse === 'function') {
+        activeThreeScene.traverse(function(obj) {
+          if (obj && obj.geometry && typeof obj.geometry.dispose === 'function') {
+            try { obj.geometry.dispose(); } catch (_e) {}
+          }
+          if (obj && obj.material) {
+            disposeThreeMaterial(obj.material);
+          }
+        });
+      }
+      if (activeThreeScene.background && activeThreeScene.background.isTexture && typeof activeThreeScene.background.dispose === 'function') {
+        try { activeThreeScene.background.dispose(); } catch (_e) {}
+      }
+      if (activeThreeScene.environment && activeThreeScene.environment.isTexture && typeof activeThreeScene.environment.dispose === 'function') {
+        try { activeThreeScene.environment.dispose(); } catch (_e) {}
+      }
+      if (typeof activeThreeScene.clear === 'function') {
+        activeThreeScene.clear();
+      }
+    } catch (_e) {}
+    activeThreeScene = null;
+    activeThreeCamera = null;
+    lastThreeW = 0;
+    lastThreeH = 0;
+  }
+
+  function disposeThreeRenderer() {
+    disposeThreeSceneResources();
+    if (threeRenderer) {
+      try {
+        if (typeof threeRenderer.dispose === 'function') {
+          threeRenderer.dispose();
+        }
+      } catch (_e) {}
+      threeRenderer = null;
+    }
+    if (webglCanvas) {
+      try {
+        webglCanvas.width = 0;
+        webglCanvas.height = 0;
+      } catch (_e) {}
+    }
+    webglCanvas = null;
+    webglContextLost = false;
+  }
+
+  function ensureThreeRenderer(width, height) {
+    var InternalThree = getInternalThree();
+    if (!InternalThree || typeof InternalThree.WebGLRenderer !== 'function') {
+      throw new Error('3D is not supported on this device');
+    }
+    if (webglContextLost) {
+      throw new Error('3D is not supported on this device');
+    }
+
+    var w = NativeMath.max(2, NativeMath.round(width || 720));
+    var h = NativeMath.max(2, NativeMath.round(height || 1280));
+
+    if (!webglCanvas) {
+      webglCanvas = document.createElement('canvas');
+      if (typeof webglCanvas.addEventListener === 'function') {
+        webglCanvas.addEventListener('webglcontextlost', function(ev) {
+          if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+          webglContextLost = true;
+        }, false);
+        webglCanvas.addEventListener('webglcontextrestored', function() {
+          webglContextLost = false;
+        }, false);
+      }
+    }
+
+    if (!threeRenderer) {
+      var probeCtx = null;
+      try {
+        probeCtx =
+          webglCanvas.getContext('webgl2', { antialias: true, preserveDrawingBuffer: true, alpha: false }) ||
+          webglCanvas.getContext('webgl', { antialias: true, preserveDrawingBuffer: true, alpha: false }) ||
+          webglCanvas.getContext('experimental-webgl', { antialias: true, preserveDrawingBuffer: true, alpha: false });
+      } catch (_e) {
+        probeCtx = null;
+      }
+      if (!probeCtx) {
+        throw new Error('3D is not supported on this device');
+      }
+
+      try {
+        threeRenderer = new InternalThree.WebGLRenderer({
+          canvas: webglCanvas,
+          context: probeCtx,
+          antialias: true,
+          preserveDrawingBuffer: true,
+          alpha: false,
+          powerPreference: 'high-performance'
+        });
+      } catch (_e) {
+        threeRenderer = null;
+        throw new Error('3D is not supported on this device');
+      }
+
+      if (!threeRenderer || typeof threeRenderer.getContext !== 'function') {
+        threeRenderer = null;
+        throw new Error('3D is not supported on this device');
+      }
+      var gl = threeRenderer.getContext();
+      if (!gl || (typeof gl.isContextLost === 'function' && gl.isContextLost())) {
+        threeRenderer = null;
+        throw new Error('3D is not supported on this device');
+      }
+
+      threeRenderer.setPixelRatio(1);
+      if (InternalThree.SRGBColorSpace) {
+        threeRenderer.outputColorSpace = InternalThree.SRGBColorSpace;
+      }
+      if (InternalThree.ACESFilmicToneMapping !== undefined) {
+        threeRenderer.toneMapping = InternalThree.ACESFilmicToneMapping;
+      }
+      threeRenderer.toneMappingExposure = 1.0;
+      if (threeRenderer.shadowMap) {
+        threeRenderer.shadowMap.enabled = true;
+        if (InternalThree.PCFSoftShadowMap !== undefined) {
+          threeRenderer.shadowMap.type = InternalThree.PCFSoftShadowMap;
+        }
+      }
+    }
+
+    var activeGl = typeof threeRenderer.getContext === 'function' ? threeRenderer.getContext() : null;
+    if (!activeGl || (typeof activeGl.isContextLost === 'function' && activeGl.isContextLost()) || webglContextLost) {
+      throw new Error('3D is not supported on this device');
+    }
+
+    if (lastThreeW !== w || lastThreeH !== h || webglCanvas.width !== w || webglCanvas.height !== h) {
+      threeRenderer.setSize(w, h, false);
+      lastThreeW = w;
+      lastThreeH = h;
+    }
+
+    if (activeThreeCamera && typeof activeThreeCamera.updateProjectionMatrix === 'function') {
+      var aspect = w / h;
+      if (activeThreeCamera.aspect !== aspect) {
+        activeThreeCamera.aspect = aspect;
+        activeThreeCamera.updateProjectionMatrix();
+      }
+    }
+
+    return { renderer: threeRenderer, canvas: webglCanvas, w: w, h: h, InternalThree: InternalThree };
+  }
+
+  function attachThreeFacade(targetApi, width, height) {
+    var surface = ensureThreeRenderer(width, height);
+    var InternalThree = surface.InternalThree;
+    var publicThree = getPublicThreeNamespace();
+    if (!InternalThree || !publicThree) {
+      throw new Error('3D is not supported on this device');
+    }
+
+    var scene = new InternalThree.Scene();
+    var camera = new InternalThree.PerspectiveCamera(
+      45,
+      surface.w / surface.h,
+      0.1,
+      100
+    );
+    activeThreeScene = scene;
+    activeThreeCamera = camera;
+    activeSetupCallbacks = [];
+
+    var facade = Object.freeze({
+      THREE: publicThree,
+      scene: scene,
+      camera: camera,
+      setup: function(fn) {
+        if (!threeSetupExecuted && typeof fn === 'function') {
+          activeSetupCallbacks.push(fn);
+        }
+      },
+      useRoomEnvironment: function(sigma) {
+        if (!threeRenderer || !InternalThree.PMREMGenerator || !InternalThree.RoomEnvironment) {
+          return null;
+        }
+        var pmrem = new InternalThree.PMREMGenerator(threeRenderer);
+        var roomEnv = new InternalThree.RoomEnvironment();
+        try {
+          var blurSigma = typeof sigma === 'number' && Number.isFinite(sigma) ? sigma : 0.04;
+          var envRT = pmrem.fromScene(roomEnv, blurSigma);
+          if (activeEnvRenderTarget && typeof activeEnvRenderTarget.dispose === 'function') {
+            try { activeEnvRenderTarget.dispose(); } catch (_e) {}
+          }
+          activeEnvRenderTarget = envRT;
+          scene.environment = envRT.texture;
+          return envRT.texture;
+        } finally {
+          if (typeof roomEnv.dispose === 'function') {
+            roomEnv.dispose();
+          }
+          pmrem.dispose();
+        }
+      }
+    });
+
+    Object.defineProperty(targetApi, 'three', {
+      value: facade,
+      writable: false,
+      enumerable: true,
+      configurable: false
+    });
+
+    return { facade: facade, scene: scene, camera: camera, publicThree: publicThree };
+  }
+
   function compileUserCode(code) {
     var outerFactory = new Function(
       '__api',
+      '__hasSetupCallbacks',
       '__math',
       '__date',
       'window', 'document', 'globalThis', 'self', 'top', 'parent', 'frames', 'opener',
@@ -191,20 +483,35 @@ export function buildSandboxIframeHtml(): string {
       'postMessage', 'MessageChannel', 'MessagePort', 'Worker', 'SharedWorker', 'ServiceWorker', 'BroadcastChannel',
       'Reflect', 'Proxy', 'WeakRef', 'FinalizationRegistry',
       'alert', 'confirm', 'prompt', 'open', 'close', 'print', 'crypto', 'Atomics', 'SharedArrayBuffer', 'WebAssembly',
+      'WebGLRenderingContext', 'WebGL2RenderingContext', 'HTMLCanvasElement', 'OffscreenCanvas',
       'Math', 'Date',
       'return (function() {\n' +
       '  "use strict";\n' +
       '  var api = __api;\n' +
       code +
-      '\n  if (typeof renderFrame !== "function") {\n' +
-      '    throw new Error("Generated code did not define renderFrame(ctx, state, api)");\n' +
+      '\n  var hasSetup3D = (typeof setup3D === "function");\n' +
+      '  var hasUpdate3D = (typeof update3D === "function");\n' +
+      '  var hasAltUpdate = (typeof update === "function");\n' +
+      '  var hasFacadeSetup = Boolean(__api && __api.three && __hasSetupCallbacks());\n' +
+      '  if (hasSetup3D && hasUpdate3D) {\n' +
+      '    return { mode: "3d", setup3D: setup3D, update3D: update3D };\n' +
       '  }\n' +
-      '  return renderFrame;\n' +
+      '  if (hasFacadeSetup && (hasAltUpdate || hasUpdate3D)) {\n' +
+      '    return { mode: "3d", setup3D: hasSetup3D ? setup3D : null, update3D: hasUpdate3D ? update3D : update };\n' +
+      '  }\n' +
+      '  if (hasSetup3D || hasUpdate3D || hasFacadeSetup) {\n' +
+      '    throw new Error("Generated 3D code must define setup3D/update3D or api.three.setup with update(t, state, api)");\n' +
+      '  }\n' +
+      '  if (typeof renderFrame !== "function") {\n' +
+      '    throw new Error("Generated code did not define renderFrame(ctx, state, api) or setup3D/update3D");\n' +
+      '  }\n' +
+      '  return { mode: "2d", renderFrame: renderFrame };\n' +
       '})();'
     );
 
-    var fn = outerFactory(
+    var compiled = outerFactory(
       api,
+      function() { return activeSetupCallbacks.length > 0; },
       sandboxedMathWrap.mathObj,
       SandboxedDate,
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
@@ -215,14 +522,15 @@ export function buildSandboxIframeHtml(): string {
       undefined, undefined, undefined, undefined, undefined, undefined, undefined,
       undefined, undefined, undefined, undefined,
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined,
       sandboxedMathWrap.mathObj,
       SandboxedDate
     );
 
-    if (typeof fn !== 'function') {
-      throw new Error('Compiled module did not return a renderFrame function.');
+    if (!compiled || (compiled.mode !== '2d' && compiled.mode !== '3d')) {
+      throw new Error('Compiled module did not return a valid renderer entrypoint.');
     }
-    return fn;
+    return compiled;
   }
 
   function disposeImages() {
@@ -244,7 +552,8 @@ export function buildSandboxIframeHtml(): string {
 
     if (msg.type === 'init') {
       try {
-        compiledRender = null;
+        compiledProgram = null;
+        disposeThreeSceneResources();
         disposeImages();
         if (msg.meta && typeof msg.meta === 'object') {
           videoMeta = Object.assign(
@@ -274,9 +583,55 @@ export function buildSandboxIframeHtml(): string {
           }
         }
         await ensureFontsWarm();
-        compiledRender = compileUserCode(String(msg.code || ''));
-        port.postMessage({ type: 'init-ok', reqId: reqId });
+
+        var rawCode = String(msg.code || '');
+        var looksLike3D =
+          /\b(?:function\s+setup3D|(?:const|let|var)\s+setup3D\s*=)\b/.test(rawCode) ||
+          /\b(?:function\s+update3D|(?:const|let|var)\s+update3D\s*=)\b/.test(rawCode) ||
+          /\bapi\s*\.\s*three\s*\.\s*setup\b/.test(rawCode);
+        var threeCtx = null;
+        if (looksLike3D) {
+          threeCtx = attachThreeFacade(
+            api,
+            videoMeta.width || 720,
+            videoMeta.height || 1280
+          );
+        }
+
+        compiledProgram = compileUserCode(rawCode);
+        if (compiledProgram.mode === '3d') {
+          if (!threeCtx) {
+            threeCtx = attachThreeFacade(
+              api,
+              videoMeta.width || 720,
+              videoMeta.height || 1280
+            );
+          }
+          currentTimeSec = 0;
+          currentFrameIdx = 0;
+          sandboxedMathWrap.resetSeed();
+          if (typeof compiledProgram.setup3D === 'function') {
+            compiledProgram.setup3D(
+              threeCtx.scene,
+              threeCtx.camera,
+              threeCtx.publicThree,
+              api
+            );
+          }
+          for (var cbIdx = 0; cbIdx < activeSetupCallbacks.length; cbIdx++) {
+            activeSetupCallbacks[cbIdx](
+              threeCtx.scene,
+              threeCtx.camera,
+              threeCtx.publicThree,
+              api
+            );
+          }
+          threeSetupExecuted = true;
+        }
+        port.postMessage({ type: 'init-ok', reqId: reqId, mode: compiledProgram.mode });
       } catch (err) {
+        disposeThreeSceneResources();
+        compiledProgram = null;
         port.postMessage({
           type: 'error',
           reqId: reqId,
@@ -289,17 +644,14 @@ export function buildSandboxIframeHtml(): string {
 
     if (msg.type === 'render') {
       try {
-        if (!compiledRender) {
+        if (!compiledProgram) {
           throw new Error('Sandbox renderer is not initialized.');
         }
+        var frameStartMs = (typeof performance !== 'undefined' && typeof performance.now === 'function')
+          ? performance.now()
+          : 0;
         var targetW = msg.width || videoMeta.width || 720;
         var targetH = msg.height || videoMeta.height || 1280;
-        var surface = ensureCanvas(targetW, targetH);
-        var ctx = surface.ctx;
-        if (!ctx) {
-          throw new Error('Could not create 2D canvas context in sandbox.');
-        }
-
         var duration = NativeMath.max(0.5, Number(msg.duration || videoMeta.totalDuration || 30));
         var fps = Number(msg.fps || videoMeta.fps || 30) || 30;
         var t = api.clamp(Number(msg.timeSec || 0), 0, duration);
@@ -307,19 +659,12 @@ export function buildSandboxIframeHtml(): string {
         currentFrameIdx = NativeMath.max(0, NativeMath.floor(t * fps));
         sandboxedMathWrap.resetSeed();
 
-        ctx.save();
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.globalAlpha = 1;
-        ctx.globalCompositeOperation = 'source-over';
-        ctx.fillStyle = '#09090b';
-        ctx.fillRect(0, 0, surface.w, surface.h);
-
         var state = {
           t: t,
           duration: duration,
           progress: api.clamp(t / duration, 0, 1),
-          width: surface.w,
-          height: surface.h,
+          width: NativeMath.max(2, NativeMath.round(targetW)),
+          height: NativeMath.max(2, NativeMath.round(targetH)),
           fps: fps,
           frame: currentFrameIdx,
           aspect: videoMeta.aspect || '9:16',
@@ -328,12 +673,48 @@ export function buildSandboxIframeHtml(): string {
           images: Object.freeze(Object.assign({}, imageAssets))
         };
 
-        compiledRender(ctx, state, api);
-        ctx.restore();
+        var bitmap = null;
+        if (compiledProgram.mode === '3d') {
+          if (!activeThreeScene || !activeThreeCamera) {
+            throw new Error('3D scene is not initialized.');
+          }
+          var surface3D = ensureThreeRenderer(targetW, targetH);
+          compiledProgram.update3D(t, state, api);
+          surface3D.renderer.render(activeThreeScene, activeThreeCamera);
+          var glAfter = typeof surface3D.renderer.getContext === 'function'
+            ? surface3D.renderer.getContext()
+            : null;
+          if (!glAfter || (typeof glAfter.isContextLost === 'function' && glAfter.isContextLost()) || webglContextLost) {
+            throw new Error('3D is not supported on this device');
+          }
+          bitmap = await createImageBitmap(surface3D.canvas);
+        } else {
+          var surface = ensureCanvas(targetW, targetH);
+          var ctx = surface.ctx;
+          if (!ctx) {
+            throw new Error('Could not create 2D canvas context in sandbox.');
+          }
 
-        var bitmap = await createImageBitmap(surface.canvas);
+          ctx.save();
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.globalAlpha = 1;
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.fillStyle = '#09090b';
+          ctx.fillRect(0, 0, surface.w, surface.h);
+
+          compiledProgram.renderFrame(ctx, state, api);
+          ctx.restore();
+
+          bitmap = await createImageBitmap(surface.canvas);
+        }
+
+        var frameEndMs = (typeof performance !== 'undefined' && typeof performance.now === 'function')
+          ? performance.now()
+          : 0;
+        var renderMs = frameEndMs >= frameStartMs ? Number((frameEndMs - frameStartMs).toFixed(2)) : undefined;
+
         port.postMessage(
-          { type: 'frame', reqId: reqId, frameIndex: msg.frameIndex, bitmap: bitmap },
+          { type: 'frame', reqId: reqId, frameIndex: msg.frameIndex, bitmap: bitmap, renderMs: renderMs },
           [bitmap]
         );
       } catch (err) {
@@ -349,7 +730,8 @@ export function buildSandboxIframeHtml(): string {
     }
 
     if (msg.type === 'dispose') {
-      compiledRender = null;
+      compiledProgram = null;
+      disposeThreeRenderer();
       disposeImages();
       try { port.close(); } catch (_e) {}
     }
