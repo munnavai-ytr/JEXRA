@@ -85,8 +85,8 @@ export interface CheckpointPlannedScene {
   start: number;
   end: number;
   visualConcept: string;
-  primaryText: string;
-  secondaryText: string;
+  primaryText?: string;
+  secondaryText?: string;
   motif: string;
   transition: string;
   beatIds?: string[];
@@ -124,6 +124,7 @@ export interface CheckpointCreativePlan {
   subject?: CreativeBriefSubjectSpec | null;
   intentCoverage?: Record<string, string[]>;
   creativeDirection?: CreativeDirection;
+  screenTextPolicy?: 'none' | 'titles';
   scenes: CheckpointPlannedScene[];
   continuityNotes?: ContinuityNotes;
   scriptMap?: ScriptMap;
@@ -334,7 +335,7 @@ const SceneShotSchema = z.object({
   move: z.string().min(1),
 });
 
-const PlanOutputSchema = z.object({
+export const PlanOutputSchema = z.object({
   creativePlan: z.object({
     title: z.string().min(1),
     language: z.enum(['bn', 'hi', 'ar', 'en']),
@@ -349,6 +350,7 @@ const PlanOutputSchema = z.object({
     continuityNotes: z.unknown().optional(),
     scriptMap: z.unknown().optional(),
     creativeDirection: z.unknown().optional(),
+    screenTextPolicy: z.enum(['none', 'titles']).optional(),
     scenes: z
       .array(
         z.object({
@@ -357,8 +359,8 @@ const PlanOutputSchema = z.object({
           start: z.number().min(0),
           end: z.number().positive(),
           visualConcept: z.string(),
-          primaryText: z.string(),
-          secondaryText: z.string(),
+          primaryText: z.string().optional().default(''),
+          secondaryText: z.string().optional().default(''),
           motif: z.string(),
           transition: z.string(),
           beatIds: z.array(z.string()).optional(),

@@ -1,3 +1,4 @@
+import { SANDBOX_THREE_TOOLKIT_SOURCE } from '@/lib/three/toolkitSource';
 import { SANDBOX_RUNTIME_API_SOURCE } from './runtimeHelpers';
 
 /**
@@ -20,10 +21,15 @@ export interface BuildSandboxHtmlOptions {
 }
 
 export function buildSandboxIframeHtml(options?: BuildSandboxHtmlOptions): string {
-  const threeScriptTag =
+  const threeEnabled = Boolean(
     options?.threeBundleJs && options.threeBundleJs.trim().length > 0
-      ? `<script>\n${options.threeBundleJs}\n</script>\n`
-      : '';
+  );
+  const threeScriptTag = threeEnabled
+    ? `<script>\n${options!.threeBundleJs}\n</script>\n`
+    : '';
+  const threeToolkitBlock = threeEnabled
+    ? `\n  ${SANDBOX_THREE_TOOLKIT_SOURCE}\n`
+    : '';
 
   const csp = [
     "default-src 'none'",
@@ -78,7 +84,7 @@ ${threeScriptTag}<script>
   });
 
   ${SANDBOX_RUNTIME_API_SOURCE}
-
+${threeToolkitBlock}
   var api = createVideoRuntimeApi();
   var compiledProgram = null;
   var videoMeta = {
@@ -88,7 +94,8 @@ ${threeScriptTag}<script>
     height: 1280,
     fps: 30,
     totalDuration: 30,
-    language: 'en'
+    language: 'en',
+    screenTextPolicy: 'titles'
   };
   var imageAssets = {};
   var renderCanvas = null;
@@ -99,6 +106,9 @@ ${threeScriptTag}<script>
   var activeThreeScene = null;
   var activeThreeCamera = null;
   var activeEnvRenderTarget = null;
+  var activeThreeToolkit = null;
+  var activeOverlayCtx = null;
+  var activeOverlayState = null;
   var activeSetupCallbacks = [];
   var threeSetupExecuted = false;
   var lastThreeW = 0;
@@ -251,6 +261,12 @@ ${threeScriptTag}<script>
   }
 
   function disposeThreeSceneResources() {
+    if (activeThreeToolkit && typeof activeThreeToolkit.dispose === 'function') {
+      try { activeThreeToolkit.dispose(); } catch (_e) {}
+    }
+    activeThreeToolkit = null;
+    activeOverlayCtx = null;
+    activeOverlayState = null;
     if (activeEnvRenderTarget && typeof activeEnvRenderTarget.dispose === 'function') {
       try { activeEnvRenderTarget.dispose(); } catch (_e) {}
     }
@@ -426,38 +442,63 @@ ${threeScriptTag}<script>
     activeThreeCamera = camera;
     activeSetupCallbacks = [];
 
-    var facade = Object.freeze({
-      THREE: publicThree,
-      scene: scene,
-      camera: camera,
-      setup: function(fn) {
-        if (!threeSetupExecuted && typeof fn === 'function') {
-          activeSetupCallbacks.push(fn);
-        }
-      },
-      useRoomEnvironment: function(sigma) {
-        if (!threeRenderer || !InternalThree.PMREMGenerator || !InternalThree.RoomEnvironment) {
-          return null;
-        }
-        var pmrem = new InternalThree.PMREMGenerator(threeRenderer);
-        var roomEnv = new InternalThree.RoomEnvironment();
-        try {
-          var blurSigma = typeof sigma === 'number' && Number.isFinite(sigma) ? sigma : 0.04;
-          var envRT = pmrem.fromScene(roomEnv, blurSigma);
-          if (activeEnvRenderTarget && typeof activeEnvRenderTarget.dispose === 'function') {
-            try { activeEnvRenderTarget.dispose(); } catch (_e) {}
-          }
-          activeEnvRenderTarget = envRT;
-          scene.environment = envRT.texture;
-          return envRT.texture;
-        } finally {
-          if (typeof roomEnv.dispose === 'function') {
-            roomEnv.dispose();
-          }
-          pmrem.dispose();
-        }
+    var registerSetupFn = function(fn) {
+      if (!threeSetupExecuted && typeof fn === 'function') {
+        activeSetupCallbacks.push(fn);
       }
-    });
+    };
+    var useRoomEnvFn = function(sigma) {
+      if (!threeRenderer || !InternalThree.PMREMGenerator || !InternalThree.RoomEnvironment) {
+        return null;
+      }
+      var pmrem = new InternalThree.PMREMGenerator(threeRenderer);
+      var roomEnv = new InternalThree.RoomEnvironment();
+      try {
+        var blurSigma = typeof sigma === 'number' && Number.isFinite(sigma) ? sigma : 0.04;
+        var envRT = pmrem.fromScene(roomEnv, blurSigma);
+        if (activeEnvRenderTarget && typeof activeEnvRenderTarget.dispose === 'function') {
+          try { activeEnvRenderTarget.dispose(); } catch (_e) {}
+        }
+        activeEnvRenderTarget = envRT;
+        scene.environment = envRT.texture;
+        return envRT.texture;
+      } finally {
+        if (typeof roomEnv.dispose === 'function') {
+          roomEnv.dispose();
+        }
+        pmrem.dispose();
+      }
+    };
+
+    var facade = null;
+    if (typeof createThreeToolkit === 'function') {
+      var toolkitInstance = createThreeToolkit(InternalThree, publicThree, targetApi, {
+        scene: scene,
+        camera: camera,
+        registerSetup: registerSetupFn,
+        useRoomEnvironment: useRoomEnvFn,
+        getRendererInfo: function() {
+          return threeRenderer && threeRenderer.info && threeRenderer.info.render
+            ? threeRenderer.info.render
+            : null;
+        },
+        getActiveOverlay: function() {
+          return activeOverlayCtx
+            ? { ctx: activeOverlayCtx, state: activeOverlayState }
+            : null;
+        }
+      });
+      activeThreeToolkit = toolkitInstance;
+      facade = toolkitInstance.facade;
+    } else {
+      facade = Object.freeze({
+        THREE: publicThree,
+        scene: scene,
+        camera: camera,
+        setup: registerSetupFn,
+        useRoomEnvironment: useRoomEnvFn
+      });
+    }
 
     Object.defineProperty(targetApi, 'three', {
       value: facade,
@@ -492,12 +533,13 @@ ${threeScriptTag}<script>
       '\n  var hasSetup3D = (typeof setup3D === "function");\n' +
       '  var hasUpdate3D = (typeof update3D === "function");\n' +
       '  var hasAltUpdate = (typeof update === "function");\n' +
+      '  var hasOverlay = (typeof overlay === "function");\n' +
       '  var hasFacadeSetup = Boolean(__api && __api.three && __hasSetupCallbacks());\n' +
       '  if (hasSetup3D && hasUpdate3D) {\n' +
-      '    return { mode: "3d", setup3D: setup3D, update3D: update3D };\n' +
+      '    return { mode: "3d", setup3D: setup3D, update3D: update3D, overlay: hasOverlay ? overlay : null };\n' +
       '  }\n' +
       '  if (hasFacadeSetup && (hasAltUpdate || hasUpdate3D)) {\n' +
-      '    return { mode: "3d", setup3D: hasSetup3D ? setup3D : null, update3D: hasUpdate3D ? update3D : update };\n' +
+      '    return { mode: "3d", setup3D: hasSetup3D ? setup3D : null, update3D: hasUpdate3D ? update3D : update, overlay: hasOverlay ? overlay : null };\n' +
       '  }\n' +
       '  if (hasSetup3D || hasUpdate3D || hasFacadeSetup) {\n' +
       '    throw new Error("Generated 3D code must define setup3D/update3D or api.three.setup with update(t, state, api)");\n' +
@@ -570,7 +612,13 @@ ${threeScriptTag}<script>
             msg.meta
           );
         }
-        api = createVideoRuntimeApi(videoMeta && videoMeta.timeline ? videoMeta.timeline : null);
+        api = createVideoRuntimeApi(
+          videoMeta && videoMeta.timeline ? videoMeta.timeline : null,
+          {
+            screenTextPolicy:
+              videoMeta && videoMeta.screenTextPolicy === 'none' ? 'none' : 'titles'
+          }
+        );
         if (Array.isArray(msg.imageEntries)) {
           for (var i = 0; i < msg.imageEntries.length; i++) {
             var item = msg.imageEntries[i];
@@ -687,7 +735,31 @@ ${threeScriptTag}<script>
           if (!glAfter || (typeof glAfter.isContextLost === 'function' && glAfter.isContextLost()) || webglContextLost) {
             throw new Error('3D is not supported on this device');
           }
-          bitmap = await createImageBitmap(surface3D.canvas);
+          if (typeof compiledProgram.overlay === 'function') {
+            var overlaySurface = ensureCanvas(surface3D.w, surface3D.h);
+            var overlayCtx = overlaySurface.ctx;
+            if (!overlayCtx) {
+              throw new Error('Could not create 2D overlay canvas context in sandbox.');
+            }
+            overlayCtx.save();
+            overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
+            overlayCtx.globalAlpha = 1;
+            overlayCtx.globalCompositeOperation = 'source-over';
+            overlayCtx.clearRect(0, 0, overlaySurface.w, overlaySurface.h);
+            overlayCtx.drawImage(surface3D.canvas, 0, 0, overlaySurface.w, overlaySurface.h);
+            activeOverlayCtx = overlayCtx;
+            activeOverlayState = state;
+            try {
+              compiledProgram.overlay(overlayCtx, state, api);
+            } finally {
+              activeOverlayCtx = null;
+              activeOverlayState = null;
+              overlayCtx.restore();
+            }
+            bitmap = await createImageBitmap(overlaySurface.canvas);
+          } else {
+            bitmap = await createImageBitmap(surface3D.canvas);
+          }
         } else {
           var surface = ensureCanvas(targetW, targetH);
           var ctx = surface.ctx;

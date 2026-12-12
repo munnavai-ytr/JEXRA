@@ -877,12 +877,16 @@ export function runHeadlessCodeSmokeTest(params: {
   > & {
     palette?: string[];
     lowEndMode?: boolean;
+    screenTextPolicy?: 'none' | 'titles';
   };
   sceneMidpoints?: number[];
   transitionSamples?: number[];
   scenes?: SmokeSceneSpan[];
 }): HeadlessSmokeTestResult {
-  const validation = validateGeneratedVideoCode(params.code);
+  const validation = validateGeneratedVideoCode(
+    params.code,
+    params.meta.screenTextPolicy ? { screenTextPolicy: params.meta.screenTextPolicy } : undefined
+  );
   if (!validation.ok) {
     return {
       ok: false,
@@ -892,11 +896,16 @@ export function runHeadlessCodeSmokeTest(params: {
     };
   }
 
+  const runtimeOpts = {
+    screenTextPolicy: params.meta.screenTextPolicy === 'none' ? 'none' : 'titles',
+  };
+
   if (validation.mode === '3d') {
     try {
       const check3D = new Function(
         '__createApiSource',
         '__timeline',
+        '__runtimeOpts',
         'window', 'document', 'globalThis', 'self', 'top', 'parent', 'frames', 'opener',
         'fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource', 'navigator', 'location',
         'history', 'localStorage', 'sessionStorage', 'indexedDB', 'caches', 'cookieStore',
@@ -907,9 +916,12 @@ export function runHeadlessCodeSmokeTest(params: {
         'alert', 'confirm', 'prompt', 'open', 'close', 'print', 'crypto', 'Atomics', 'SharedArrayBuffer', 'WebAssembly',
         'WebGLRenderingContext', 'WebGL2RenderingContext', 'HTMLCanvasElement', 'OffscreenCanvas',
         SANDBOX_RUNTIME_API_SOURCE +
-          '\nvar api = createVideoRuntimeApi(__timeline);\n' +
+          '\nvar api = createVideoRuntimeApi(__timeline, __runtimeOpts);\n' +
           'var __setupCount = 0;\n' +
-          'Object.defineProperty(api, "three", { value: Object.freeze({ THREE: Object.freeze({}), scene: {}, camera: {}, setup: function(fn) { if (typeof fn === "function") __setupCount += 1; }, useRoomEnvironment: function() { return null; } }), writable: false, enumerable: true, configurable: false });\n' +
+          'var __noop = function() { return null; };\n' +
+          'var __stubMat = function() { return {}; };\n' +
+          'var __stubGeo = function() { return {}; };\n' +
+          'Object.defineProperty(api, "three", { value: Object.freeze({ THREE: Object.freeze({}), scene: {}, camera: {}, setup: function(fn) { if (typeof fn === "function") __setupCount += 1; }, useRoomEnvironment: __noop, studio: function() { return {}; }, cameraShot: __noop, shotSequence: __noop, materials: Object.freeze({ glossPaint: __stubMat, brushedMetal: __stubMat, chrome: __stubMat, glass: __stubMat, rubber: __stubMat, matte: __stubMat, plastic: __stubMat, emissive: __stubMat, wireframeHologram: __stubMat }), build: Object.freeze({ roundedBox: __stubGeo, lathe: __stubGeo, extrudeShape: __stubGeo, cylinderAxis: __stubGeo, wheel: __stubGeo, disc: __stubGeo, ring: __stubGeo, tubePath: __stubGeo, scatter: __noop, gridFloor: __stubGeo }), parts: Object.freeze({ register: function(n, o) { return o; }, explode: __noop, highlight: __noop, get: __noop, list: function() { return []; }, reset: __noop }), budget: function() { return { triangles: 0, drawCalls: 0, lights: 0, shadowLights: 0 }; }, stats: function() { return { triangles: 0, drawCalls: 0, lights: 0, shadowLights: 0 }; }, finish: function() { return false; } }), writable: false, enumerable: true, configurable: false });\n' +
           'return (function() {\n' +
           '  "use strict";\n' +
           validation.sanitizedCode +
@@ -920,7 +932,7 @@ export function runHeadlessCodeSmokeTest(params: {
           '  return true;\n' +
           '})();'
       );
-      check3D(SANDBOX_RUNTIME_API_SOURCE, params.meta.timeline ?? null);
+      check3D(SANDBOX_RUNTIME_API_SOURCE, params.meta.timeline ?? null, runtimeOpts);
     } catch (err) {
       if (err instanceof Error && err.name === 'EvalError') {
         return { ok: true, errors: [], framesTested: 0, drawCallsObserved: 0 };
@@ -940,6 +952,7 @@ export function runHeadlessCodeSmokeTest(params: {
     factory = new Function(
       '__createApiSource',
       '__timeline',
+      '__runtimeOpts',
       '__math',
       '__date',
       'window',
@@ -995,7 +1008,7 @@ export function runHeadlessCodeSmokeTest(params: {
       'Math',
       'Date',
       SANDBOX_RUNTIME_API_SOURCE +
-        '\nvar api = createVideoRuntimeApi(__timeline);\n' +
+        '\nvar api = createVideoRuntimeApi(__timeline, __runtimeOpts);\n' +
         'return (function() {\n' +
         '  "use strict";\n' +
         validation.sanitizedCode +
@@ -1051,6 +1064,7 @@ export function runHeadlessCodeSmokeTest(params: {
     compiled = factory(
       SANDBOX_RUNTIME_API_SOURCE,
       params.meta.timeline ?? null,
+      runtimeOpts,
       mockMath,
       MockDate,
       undefined,

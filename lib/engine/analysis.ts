@@ -604,7 +604,7 @@ export function buildScriptMapFromNarrationBeats(params: {
   scenes: Array<{
     id: string;
     narration?: string;
-    primaryText: string;
+    primaryText?: string;
     secondaryText?: string;
     start: number;
     end: number;

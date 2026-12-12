@@ -7,7 +7,9 @@
  * and guarantees identical deterministic math, text wrapping, color, and drawing helpers.
  */
 export const SANDBOX_RUNTIME_API_SOURCE = String.raw`
-function createVideoRuntimeApi(initialTimeline) {
+function createVideoRuntimeApi(initialTimeline, runtimeOptions) {
+  var screenTextPolicy =
+    runtimeOptions && runtimeOptions.screenTextPolicy === 'none' ? 'none' : 'titles';
   function clamp(v, min, max) {
     if (!Number.isFinite(v)) return min;
     return v < min ? min : v > max ? max : v;
@@ -963,7 +965,7 @@ function createVideoRuntimeApi(initialTimeline) {
     return isPortrait ? 'centered-hero' : 'split-left';
   }
 
-  function computeLayoutRects(name, state, opts) {
+  function computeRawLayoutRects(name, state, opts) {
     var o = opts || {};
     var safe = getSafeRect(state, o);
     var frameW = safe.width;
@@ -1254,6 +1256,14 @@ function createVideoRuntimeApi(initialTimeline) {
       stage: hSL,
       accentBar: makeRectBox(rXSL, tSL.bottom + 4, Math.round(rWSL * 0.35), 4)
     };
+  }
+
+  function computeLayoutRects(name, state, opts) {
+    var rects = computeRawLayoutRects(name, state, opts);
+    if (screenTextPolicy === 'none' && rects && rects.safe) {
+      rects.caption = makeRectBox(rects.safe.x, rects.safe.bottom, 0, 0, 0);
+    }
+    return rects;
   }
 
   function layoutHelper(name, state, opts) {
@@ -1778,6 +1788,9 @@ function createVideoRuntimeApi(initialTimeline) {
 
   function motionCaptionWords(ctx, text, rect, opts) {
     var o = opts || {};
+    if (screenTextPolicy === 'none') {
+      return { fontSize: o.fontSize || 24, lines: [], totalHeight: 0, activeWordIndex: -1 };
+    }
     var str = String(text == null ? '' : text).trim();
     if (!str) return { fontSize: o.fontSize || 24, lines: [], totalHeight: 0, activeWordIndex: -1 };
 

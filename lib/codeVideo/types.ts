@@ -28,6 +28,7 @@ export const GeneratedVideoCodeMetaSchema = z.object({
   uploadedImageId: z.string().optional(),
   look: z.string().optional(),
   lowEndMode: z.boolean().optional(),
+  screenTextPolicy: z.enum(['none', 'titles']).optional(),
   timeline: VoiceTimelineSchema.optional(),
 });
 

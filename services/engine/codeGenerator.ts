@@ -154,6 +154,11 @@ import {
   getVideoKindPlaybook,
 } from './creativeBrief';
 import {
+  clearSceneScreenText,
+  computeScreenTextPolicy,
+  type ScreenTextPolicy,
+} from '@/lib/engine/screenTextPolicy';
+import {
   buildScriptOnlyTimeline,
   computeTimelineHash,
   runSyncCheck,
@@ -170,6 +175,7 @@ export {
   extractJsonErrorPosition,
   buildFallbackCreativeBrief,
   generateCreativeBrief,
+  computeScreenTextPolicy,
 };
 
 async function resolveAvailableModelsPool(explicit?: GeminiModel[]): Promise<GeminiModel[]> {
@@ -356,8 +362,8 @@ interface PlannedCodeScene {
   start: number;
   end: number;
   visualConcept: string;
-  primaryText: string;
-  secondaryText: string;
+  primaryText?: string;
+  secondaryText?: string;
   motif: string;
   transition: string;
   beatIds?: string[];
@@ -398,6 +404,7 @@ interface CreativeCodePlan {
   subject?: CreativeBriefSubjectSpec | null;
   intentCoverage?: Record<string, string[]>;
   creativeDirection?: CreativeDirection;
+  screenTextPolicy?: ScreenTextPolicy;
   scenes: PlannedCodeScene[];
   continuityNotes?: ContinuityNotes;
   scriptMap?: ScriptMap;
@@ -588,11 +595,7 @@ function normalizePlannedScenes(
     const primaryText =
       typeof raw.primaryText === 'string' && raw.primaryText.trim()
         ? raw.primaryText.trim()
-        : typeof raw.label === 'string' && raw.label.trim()
-          ? raw.label.trim()
-          : lang === 'bn'
-            ? 'মূল বার্তা'
-            : 'Key Message';
+        : '';
 
     const rawBeatIds = Array.isArray(raw.beatIds)
       ? raw.beatIds
@@ -658,18 +661,22 @@ function normalizePlannedScenes(
         : undefined;
     const visual = normalizeSceneVisual(raw.visual);
 
+    const visualConcept =
+      typeof raw.visualConcept === 'string' && raw.visualConcept.trim()
+        ? raw.visualConcept.trim()
+        : 'Dynamic geometric motion graphics with smooth reveal';
+
     normalized.push({
       id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `scene_${i + 1}`,
       label:
         typeof raw.label === 'string' && raw.label.trim()
           ? raw.label.trim().slice(0, 80)
-          : primaryText.slice(0, 60),
+          : primaryText
+            ? primaryText.slice(0, 60)
+            : visualConcept.slice(0, 48) || `Scene ${i + 1}`,
       start,
       end,
-      visualConcept:
-        typeof raw.visualConcept === 'string' && raw.visualConcept.trim()
-          ? raw.visualConcept.trim()
-          : 'Dynamic geometric motion graphics with smooth reveal',
+      visualConcept,
       primaryText,
       secondaryText:
         typeof raw.secondaryText === 'string' ? raw.secondaryText.trim() : '',
@@ -745,7 +752,11 @@ function enrichScriptMapWithPlan(params: {
     const visualNeed = meta?.visualNeed ?? sc?.visualNeed ?? b.visualNeed;
     const visualNeedReason =
       meta?.visualNeedReason ?? sc?.visualNeedReason ?? b.visualNeedReason;
-    const mainMessage = meta?.mainMessage ?? sc?.mainMessage ?? sc?.primaryText ?? b.mainMessage;
+    const mainMessage =
+      meta?.mainMessage ??
+      sc?.mainMessage ??
+      (sc?.primaryText && sc.primaryText.trim() ? sc.primaryText : undefined) ??
+      b.mainMessage;
     const mainSubject = meta?.mainSubject ?? sc?.mainSubject ?? b.mainSubject;
     const action = meta?.action ?? sc?.action ?? b.action;
     const whatViewerMustUnderstand =
@@ -1234,6 +1245,12 @@ export function buildDirectorPlanPrompts(params: {
     ? `VIDEO KIND PLAYBOOK (${creativeBrief.videoKind}): ${getVideoKindPlaybook(creativeBrief.videoKind)}. Respect the chosen total duration of ${targetDuration}s.`
     : '';
 
+  const policyHint = computeScreenTextPolicy({
+    creativeBrief,
+    userText: analysis.sourceText,
+    analysis,
+  });
+
   const systemInstruction = `You are a Senior Motion Graphics Creative Director planning a bespoke HTML5 Canvas 2D animation program.
 Return ONLY valid JSON matching the requested schema. No markdown fences or extra commentary.
 
@@ -1259,7 +1276,7 @@ DIRECTOR PLAYBOOK (Precedence: user script facts, language & completeness FIRST 
 - Moves: push-in=tension/focus, pull-out=reveal/isolation, pan-left/pan-right/tilt-up/tilt-down=follow/discover, whip=quick switch, handheld=panic/impact, creep=gentle drift; never completely static.
 - Cuts & Pace: cut on sentence boundary or action; hard cut or crossfade default; flash-cut=shock/jump; dip-to-black=time passing/ending; slide-left/accent-wipe/wipe-up ONLY for lists/steps (don't switch decorative transitions every scene). Short vertical: 2.5-6s/scene (~4s avg), fast opening, fewer words.
 - Mood & Motion: keep one mood whole video, shift only on story beat; subject brighter/saturated than background; keep cast hex colors identical across scenes. Anticipation before big moves, ease-out arrivals, ease-in exits, subtle playful overshoot, secondary motion (cloth/dust/particles)—nothing still.
-- Screen text & Variety: <=7 words at once, never over faces or the subject, emphasize 1 keyword; illustrate literally or via 1 concrete metaphor (avoid lower-third caption/narration cards). Never repeat shot.size AND shot.move consecutively; with 6+ scenes include >=1 wide and >=1 close/extreme-close; vary compositions.${
+- Screen text & Variety: Screen Text Policy="${policyHint}". Leave primaryText and secondaryText empty unless the scene needs on-screen text under the policy. <=7 words at once when allowed, never over faces or the subject, emphasize 1 keyword; illustrate literally or via 1 concrete metaphor (avoid lower-third caption/narration cards). Never repeat shot.size AND shot.move consecutively; with 6+ scenes include >=1 wide and >=1 close/extreme-close; vary compositions.${
     params.skillDirectionNotes || briefContractBlock
       ? '\n7. Skill Boundary Rule: Skill notes guide aesthetic mood, typography, colors, motion feel, and pacing ONLY. Style cards are covered too (along with creative briefs): they may guide look, structure, motion, pacing, camera, and audio feel ONLY, and may NEVER override target language, script facts/completeness, Canvas 2D safety contract, or readability/contrast floors (>=4.5:1).'
       : ''
@@ -1324,7 +1341,7 @@ ${tlLines}`
   if (compactSchema) {
     promptParts.push(
       `COMPACT SCHEMA MODE (keep output concise so EVERY required scene & beat finishes inside the token limit):
-- Keep visualConcept <= 10 words, visual (optional, <= 12 words), primaryText concise, secondaryText <= 14 words. Omit concept, top-level cast, scene focus, and scene cast; keep ONLY beat, shot, and mood per scene.
+- Keep visualConcept <= 10 words, visual (optional, <= 12 words), Leave primaryText and secondaryText empty ("") unless the scene needs on-screen text under Screen Text Policy="${policyHint}" (primaryText concise, secondaryText <= 14 words when needed). Omit concept, top-level cast, scene focus, and scene cast; keep ONLY beat, shot, and mood per scene.
 - Output ONLY these required fields (OMIT verbose descriptions):
 { "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, ${briefSchemaHint}${
         hasSharedDir
@@ -1332,7 +1349,7 @@ ${tlLines}`
           : '"creativeDirection": { "contentKind": "education|tech|business|story|news|how-to|abstract", "artDirection": string, "paletteRoles": { "background": hex, "backgroundAlt": hex, "surface": hex, "accent": hex, "accent2": hex, "text": hex, "muted": hex }, "transitionVocabulary": string[] }, '
       }"scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
         analysis.inputMode === 'script' ? '"beatIds": string[], ' : '"narration": string, '
-      }"beat"?: "hook|setup|escalation|pivot|reveal|twist|payoff|explain|example|proof|cta", "shot": { "size": "wide|medium|close|extreme-close|insert", "move": "push-in|pull-out|pan-left|pan-right|tilt-up|tilt-down|whip|handheld|creep|none" }, "mood"?: "day|night|golden|danger|calm|neutral", "visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "layout": "${layoutListText}", "camera": "push-in|pan|parallax|none", "transition": string, "transitionIn": string, "transitionOut": string, "motion": "fade-rise+float|pop+pulse|slide-left+sway|slide-right+orbit", "mainSubject": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "visual"?: string }] }.`
+      }"beat"?: "hook|setup|escalation|pivot|reveal|twist|payoff|explain|example|proof|cta", "shot": { "size": "wide|medium|close|extreme-close|insert", "move": "push-in|pull-out|pan-left|pan-right|tilt-up|tilt-down|whip|handheld|creep|none" }, "mood"?: "day|night|golden|danger|calm|neutral", "visualConcept": string, "primaryText"?: string, "secondaryText"?: string, "motif": string, "layout": "${layoutListText}", "camera": "push-in|pan|parallax|none", "transition": string, "transitionIn": string, "transitionOut": string, "motion": "fade-rise+float|pop+pulse|slide-left+sway|slide-right+orbit", "mainSubject": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "visual"?: string }] }.`
     );
   } else {
     const directionSchemaHint = hasSharedDir
@@ -1340,10 +1357,10 @@ ${tlLines}`
       : '"creativeDirection": { "contentKind": "education|tech|business|story|news|how-to|abstract", "artDirection": string, "paletteRoles": { "background": hex, "backgroundAlt": hex, "surface": hex, "accent": hex, "accent2": hex, "text": hex, "muted": hex }, "typeSystem": { "fontFamily": string, "headlineWeight": 800, "bodyWeight": 500, "headlineFloorRatio": 0.07, "bodyFloorRatio": 0.04, "captionFloorRatio": 0.032, "numberTreatment": string, "keywordEmphasis": string }, "motionLanguage": { "feel": "calm|snappy|editorial|kinetic", "easingFamily": "easeOutCubic|easeInOutCubic|easeOutQuart|spring", "movementCadence": string }, "pacing": { "hookLengthSec": number, "avgSceneLengthSec": number, "density": "spacious|balanced|dense" }, "transitionVocabulary": string[], "complexityBudget": "low|medium|high" }, ';
 
     promptParts.push(
-      `Use SHORT tokens. Optional top-level "concept" (1 sentence: setting/mood/motif) + "cast" (<=3 chars: name, skin/hair/top/bottom hex, trait<=6w; concept+cast<=60w total). Optionally set "visual" (<=12w) & "focus" (<=8w).${creativeBrief && creativeBrief.mustShow.length > 0 ? ' Map EVERY mustShow item to at least one scene id in "intentCoverage".' : ''}
+      `Use SHORT tokens. Optional top-level "concept" (1 sentence: setting/mood/motif) + "cast" (<=3 chars: name, skin/hair/top/bottom hex, trait<=6w; concept+cast<=60w total). Optionally set "visual" (<=12w) & "focus" (<=8w). Leave primaryText and secondaryText empty unless the scene needs on-screen text under Screen Text Policy="${policyHint}".${creativeBrief && creativeBrief.mustShow.length > 0 ? ' Map EVERY mustShow item to at least one scene id in "intentCoverage".' : ''}
 Return JSON with keys: { "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, "concept"?: string, "cast"?: [{ "name": string, "skin": hex, "hair": hex, "top": hex, "bottom": hex, "trait": string }], ${briefSchemaHint}${directionSchemaHint}"continuityNotes": { "recurringSubjects": string[], "palette": string[], "naming": Record<string,string>, "visualStyle": string, "tone": string }, "scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
         analysis.inputMode === 'script' ? '"beatIds": string[], ' : '"narration": string, '
-      }"beat"?: "hook|setup|escalation|pivot|reveal|twist|payoff|explain|example|proof|cta", "shot": { "size": "wide|medium|close|extreme-close|insert", "move": "push-in|pull-out|pan-left|pan-right|tilt-up|tilt-down|whip|handheld|creep|none" }, "focus"?: string, "mood"?: "day|night|golden|danger|calm|neutral", "cast"?: string[], "visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "layout": "${layoutListText}", "camera": "push-in|pan|parallax|none", "transition": string, "transitionIn": string, "transitionOut": string, "motion": "fade-rise+float|pop+pulse|slide-left+sway|slide-right+orbit", "mainSubject": string, "emphasisTarget": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "visual"?: string, "complexity": "low|medium|high", "continuityNote"?: string }] }.`
+      }"beat"?: "hook|setup|escalation|pivot|reveal|twist|payoff|explain|example|proof|cta", "shot": { "size": "wide|medium|close|extreme-close|insert", "move": "push-in|pull-out|pan-left|pan-right|tilt-up|tilt-down|whip|handheld|creep|none" }, "focus"?: string, "mood"?: "day|night|golden|danger|calm|neutral", "cast"?: string[], "visualConcept": string, "primaryText"?: string, "secondaryText"?: string, "motif": string, "layout": "${layoutListText}", "camera": "push-in|pan|parallax|none", "transition": string, "transitionIn": string, "transitionOut": string, "motion": "fade-rise+float|pop+pulse|slide-left+sway|slide-right+orbit", "mainSubject": string, "emphasisTarget": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "visual"?: string, "complexity": "low|medium|high", "continuityNote"?: string }] }.`
     );
   }
 
@@ -1414,7 +1431,7 @@ Do NOT regenerate already-covered scenes. Output ONLY JSON with scenes covering 
         ? `Continuity Notes:\n${JSON.stringify(continuityNotes)}`
         : '',
       `Already planned scenes (keep these intact; return ONLY new/repaired scenes for uncovered beatIds):\n${JSON.stringify(compactExisting)}`,
-      `Return JSON with keys: { "beatsMeta": [{ "beatId": string, "mainMessage": string, "mainSubject": string, "action": string, "whatViewerMustUnderstand": string, "emphasisTarget": string, "visualNeed": "literal_subject"|"chart"|"comparison"|"ui"|"metaphor"|"text_only", "visualNeedReason": string }], "scenes": [{ "id": string, "label": string, "start": number, "end": number, "beatIds": string[], "visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "transition": string, "mainSubject": string, "emphasisTarget": string, "visualNeed": "literal_subject"|"chart"|"comparison"|"ui"|"metaphor"|"text_only", "visualNeedReason": string }] }.`,
+      `Return JSON with keys: { "beatsMeta": [{ "beatId": string, "mainMessage": string, "mainSubject": string, "action": string, "whatViewerMustUnderstand": string, "emphasisTarget": string, "visualNeed": "literal_subject"|"chart"|"comparison"|"ui"|"metaphor"|"text_only", "visualNeedReason": string }], "scenes": [{ "id": string, "label": string, "start": number, "end": number, "beatIds": string[], "visualConcept": string, "primaryText"?: string, "secondaryText"?: string, "motif": string, "transition": string, "mainSubject": string, "emphasisTarget": string, "visualNeed": "literal_subject"|"chart"|"comparison"|"ui"|"metaphor"|"text_only", "visualNeedReason": string }] }.`,
     ]
       .filter(Boolean)
       .join('\n\n'),
@@ -1535,6 +1552,14 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
       }
     : undefined;
 
+  const screenTextPolicy: ScreenTextPolicy =
+    plan.screenTextPolicy ??
+    computeScreenTextPolicy({
+      creativeBrief,
+      userText: analysis.sourceText,
+      analysis,
+      scenes: plan.scenes,
+    });
   const compactScenes = plan.scenes.map((s) => ({
     id: s.id,
     label: s.label,
@@ -1548,8 +1573,8 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
     ...(s.mood ? { mood: s.mood } : {}),
     ...(s.cast && s.cast.length > 0 ? { cast: s.cast } : {}),
     visualConcept: s.visualConcept,
-    primaryText: s.primaryText,
-    secondaryText: s.secondaryText,
+    primaryText: screenTextPolicy === 'none' ? '' : s.primaryText || '',
+    secondaryText: screenTextPolicy === 'none' ? '' : s.secondaryText || '',
     motif: s.motif,
     layout: s.composition?.layout || (isPortrait ? 'centered-hero' : 'split-left'),
     camera: s.camera || 'push-in',
@@ -1626,9 +1651,10 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
       : '',
     directionContractBlock,
     `Match each scene's \`beat\`, \`shot\`, \`focus\`, \`mood\`, \`cast\`, \`visualMedium\`, and \`visual\`:
+- SCREEN TEXT POLICY = "${screenTextPolicy}". ${screenTextPolicy === 'none' ? 'Do NOT draw scene primaryText/secondaryText titles, subtitles, caption slots, or lower-third bars. Charts/diagrams/kinetic_type may keep their own labels via api.drawTextInRect.' : 'Render brief-requested product/feature/CTA text ONLY inside api.getSafeRect(state) without covering the subject or overlapping accent bars; NEVER draw captions, subtitles, narration text, or lower-third cards.'}
 - Draw every scene with \`api.shot(ctx, state, info.localT, info.duration, sc.shot, ...)\` honoring \`sc.shot.size\` & \`sc.shot.move\` while keeping the subject inside \`api.getSafeRect(state)\`.
 - Call \`api.light.mood(sc.mood)\` for backdrop & ambient lighting; make \`sc.focus\` the largest, brightest element in the shot.
-- Pass identical \`api.actor\` \`colors\` matching the named top-level \`cast\` entry across scenes. Do NOT draw captions, subtitles, narration text, or lower-third cards; render brief-requested product/feature/CTA text ONLY inside \`api.getSafeRect(state)\` without covering the subject or overlapping accent bars.
+- Pass identical \`api.actor\` \`colors\` matching the named top-level \`cast\` entry across scenes.
 - Use \`api.layout\` inside \`L.hero\`/\`L.stage\` for "chart"/"diagram"/"comparison"/"ui_demo", and keep kinetic display headlines clean inside \`api.getSafeRect(state)\` for "kinetic_type"/"text_only".`,
     beatIntelBlock,
     plan.timeline && plan.timeline.sentences.length > 0
@@ -1638,7 +1664,7 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
           .join('\n')}`
       : '',
     `Creative Plan JSON:\n${planJson}`,
-    `Remember: Output ONLY valid strict-mode JavaScript defining top-level helpers/constants and \`function renderFrame(ctx, state, api)\`. Use \`api.transition\`, \`api.shot\`, \`api.actor\`, \`api.light\`, \`api.motion\`, \`api.timeline\`, \`api.drawCard\`, and \`api.drawTextInRect\` (and \`api.layout\` for text/chart scenes). Do NOT draw captions/subtitles/lower-third cards. Scene boundaries MUST snap to api.timeline sentence boundaries. Do NOT wrap in markdown backticks if possible, and do NOT emit import/export or forbidden browser globals.`,
+    `Remember: Output ONLY valid strict-mode JavaScript defining top-level helpers/constants and \`function renderFrame(ctx, state, api)\`. Use \`api.transition\`, \`api.shot\`, \`api.actor\`, \`api.light\`, \`api.motion\`, \`api.timeline\`, \`api.drawCard\`, and \`api.drawTextInRect\` (and \`api.layout\` for text/chart scenes). Do NOT draw captions, subtitles, narration text, or lower-third cards. Scene boundaries MUST snap to api.timeline sentence boundaries. Do NOT wrap in markdown backticks if possible, and do NOT emit import/export or forbidden browser globals.`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -1686,10 +1712,16 @@ export function buildRepairPrompt(params: {
     ? `\n\n${formatCreativeBriefContract(params.creativeBrief)}`
     : '';
   const shotBrief = summarizePlanDirectingBrief(params.plan);
+  const effectivePolicy: ScreenTextPolicy =
+    params.plan.screenTextPolicy ??
+    computeScreenTextPolicy({
+      creativeBrief: params.creativeBrief,
+      scenes: params.plan.scenes,
+    });
   return {
     systemInstruction: `You are repairing an HTML5 Canvas 2D \`renderFrame(ctx, state, api)\` JavaScript module.
 Fix ALL reported syntax/security/runtime/layout/clipping/padding/overlap issues while keeping all scenes, \`api.shot\` (\`shot.size\`/\`shot.move\`), \`api.actor\` (\`cast\` colors), \`api.light.mood\` (\`mood\`), \`beat\`, \`focus\`, \`concept\`, and target language (${params.plan.language}) intact.
-Do NOT draw captions, subtitles, narration text, or lower-third cards. Screen text is allowed ONLY when the brief asks for it (product name, a 1-3 word feature title, price, call to action), must never cover the subject, and must stay inside api.getSafeRect. Screen text must never overlap any accent line.
+SCREEN TEXT POLICY = "${effectivePolicy}". Do NOT draw captions, subtitles, narration text, or lower-third cards.${effectivePolicy === 'none' ? ' Remove all caption/subtitle drawing calls and all reads of layout caption slots (keep chart/diagram labels via api.drawTextInRect if needed).' : ' Screen text is allowed ONLY when the brief asks for it (product name, a 1-3 word feature title, price, call to action), must never cover the subject, and must stay inside api.getSafeRect. Screen text must never overlap any accent line.'}
 When fixing text clipping, card padding, or overlap issues, render text inside \`api.getSafeRect(state)\` (or \`api.layout(sc.layout, state)\` for text/chart scenes) with \`const inner = api.drawCard(ctx, cardRect, ...)\` and \`api.drawTextInRect(ctx, text, inner, opts)\` with \`lineHeight >= 1.34\` for Bengali/Hindi/Arabic.
 Output ONLY the complete repaired JavaScript code (no markdown fences, no prose).`,
     prompt: `Errors to fix:\n${params.errors.map((e, i) => `${i + 1}. ${e}`).join('\n')}\n\nTarget dimensions: ${params.width}x${params.height}, duration: ${params.plan.totalDuration}s.${shotBrief ? `\n${shotBrief}` : ''}${directionNote}${briefNote}\n\nBroken Code:\n${params.brokenCode}`,
@@ -1730,13 +1762,31 @@ function validateAndSmokeTest(params: {
   height: number;
   fps: VideoFps;
   lowEndMode?: boolean;
-}): { ok: boolean; code: string; errors: string[]; qualityFlags: FrameQualityFlag[] } {
-  const validation = validateGeneratedVideoCode(params.rawCode);
+  ignorePolicyErrors?: boolean;
+}): {
+  ok: boolean;
+  code: string;
+  errors: string[];
+  policyErrors: string[];
+  nonPolicyErrors: string[];
+  qualityFlags: FrameQualityFlag[];
+} {
+  const screenTextPolicy: ScreenTextPolicy = params.plan.screenTextPolicy ?? 'titles';
+  const validation = validateGeneratedVideoCode(
+    params.rawCode,
+    params.ignorePolicyErrors ? undefined : { screenTextPolicy }
+  );
+  const policyErrors = validation.policyErrors ?? [];
+  const policySet = new Set(policyErrors);
+  const nonPolicyValidationErrors = validation.errors.filter((e) => !policySet.has(e));
+
   if (!validation.ok) {
     return {
       ok: false,
       code: validation.sanitizedCode,
       errors: validation.errors,
+      policyErrors,
+      nonPolicyErrors: nonPolicyValidationErrors,
       qualityFlags: [],
     };
   }
@@ -1750,6 +1800,8 @@ function validateAndSmokeTest(params: {
       ok: false,
       code: validation.sanitizedCode,
       errors: contentIssues,
+      policyErrors: [],
+      nonPolicyErrors: contentIssues,
       qualityFlags: [],
     };
   }
@@ -1780,6 +1832,7 @@ function validateAndSmokeTest(params: {
       language: params.plan.language,
       palette: params.plan.palette,
       lowEndMode: params.lowEndMode,
+      screenTextPolicy,
       ...(params.plan.timeline ? { timeline: params.plan.timeline } : {}),
     },
     sceneMidpoints,
@@ -1798,6 +1851,8 @@ function validateAndSmokeTest(params: {
     ok: smoke.ok,
     code: validation.sanitizedCode,
     errors: smoke.errors,
+    policyErrors: [],
+    nonPolicyErrors: smoke.errors,
     qualityFlags: smoke.qualityFlags ?? [],
   };
 }
@@ -3541,6 +3596,13 @@ export async function runCodeToVideoEngine(
           directionFallbackUsed: true,
         });
 
+      const initialScreenTextPolicy = computeScreenTextPolicy({
+        creativeBrief,
+        userText: analysis.sourceText,
+        analysis,
+        scenes: creativePlan.scenes,
+      });
+
       let validation = validateAndFixStoryboard({
         direction: baseDirection,
         scenes: creativePlan.scenes,
@@ -3548,6 +3610,7 @@ export async function runCodeToVideoEngine(
         hasUploadedImage,
         uncoveredBeatIds: creativePlan.scriptMap?.coverage?.uncoveredBeatIds,
         recurringSubjects: creativePlan.continuityNotes?.recurringSubjects,
+        screenTextPolicy: initialScreenTextPolicy,
       });
 
       const diversityScoreBefore = validation.diversityBefore.score;
@@ -3719,6 +3782,7 @@ export async function runCodeToVideoEngine(
               hasUploadedImage,
               uncoveredBeatIds: creativePlan.scriptMap?.coverage?.uncoveredBeatIds,
               recurringSubjects: creativePlan.continuityNotes?.recurringSubjects,
+              screenTextPolicy: initialScreenTextPolicy,
             });
             targetedCorrectionUsed = true;
             for (const f of validation.localFixesApplied) {
@@ -3769,8 +3833,15 @@ export async function runCodeToVideoEngine(
         }
       }
 
+      const finalScreenTextPolicy = computeScreenTextPolicy({
+        creativeBrief,
+        userText: analysis.sourceText,
+        analysis,
+        scenes: guardedScenes,
+      });
       creativePlan.creativeDirection = validation.direction;
-      creativePlan.scenes = guardedScenes;
+      creativePlan.screenTextPolicy = finalScreenTextPolicy;
+      creativePlan.scenes = clearSceneScreenText(guardedScenes, finalScreenTextPolicy);
       creativePlan.palette = validation.palette;
       creativePlan.fontFamily = validation.direction.typeSystem.fontFamily;
       creativePlan.visualStyle = validation.direction.artDirection;
@@ -4309,6 +4380,20 @@ export async function runCodeToVideoEngine(
         });
 
         if (!currentCheck.ok) {
+          if (currentCheck.nonPolicyErrors.length === 0 && currentCheck.policyErrors.length > 0) {
+            const policyWarn = `Accepted video code after 1 repair pass with Screen Text Policy warning: ${currentCheck.policyErrors.join(' | ')}`;
+            console.warn(policyWarn);
+            report.addWarning(policyWarn);
+            currentCheck = { ...currentCheck, ok: true };
+            checkpoint.stages.build.output = {
+              workingRawCode,
+              repairAttemptsDone: repairAttempt,
+              failedRepairModels: [...failedRepairModels],
+              modelUsed,
+            };
+            await persistCheckpoint();
+            break;
+          }
           failedRepairModels.push(usedThisRepair);
         }
 
@@ -4649,6 +4734,14 @@ export async function runCodeToVideoEngine(
         ...(input.uploadedImageId ? { uploadedImageId: input.uploadedImageId } : {}),
         ...(skillLookHint ? { look: skillLookHint } : {}),
         lowEndMode: Boolean(input.lowEndMode),
+        screenTextPolicy:
+          creativePlan.screenTextPolicy ??
+          computeScreenTextPolicy({
+            creativeBrief,
+            userText: analysis.sourceText,
+            analysis,
+            scenes: creativePlan.scenes,
+          }),
         ...(creativePlan.timeline ? { timeline: creativePlan.timeline } : {}),
       },
       scenesSummary,
@@ -4911,6 +5004,9 @@ ${params.videoCode.code}`;
     palette: params.videoCode.meta.palette,
     fontFamily: params.videoCode.meta.fontFamily,
     visualStyle: params.videoCode.visualPlan || '',
+    ...(params.videoCode.meta.screenTextPolicy
+      ? { screenTextPolicy: params.videoCode.meta.screenTextPolicy }
+      : {}),
     ...(params.videoCode.meta.timeline ? { timeline: params.videoCode.meta.timeline } : {}),
     scenes: params.videoCode.scenesSummary.map((s) => ({
       id: s.id,
@@ -4918,7 +5014,7 @@ ${params.videoCode.code}`;
       start: s.start,
       end: s.end,
       visualConcept: s.label,
-      primaryText: s.label,
+      primaryText: '',
       secondaryText: '',
       motif: 'custom',
       transition: 'fade',
@@ -4933,6 +5029,7 @@ ${params.videoCode.code}`;
     height: params.videoCode.meta.height,
     fps: params.videoCode.meta.fps,
     lowEndMode: params.videoCode.meta.lowEndMode,
+    ignorePolicyErrors: true,
   });
 
   if (!check.ok && !deadline.isExpired(4000)) {

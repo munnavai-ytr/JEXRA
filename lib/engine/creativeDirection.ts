@@ -170,8 +170,8 @@ export interface StoryboardSceneLike {
   start: number;
   end: number;
   visualConcept: string;
-  primaryText: string;
-  secondaryText: string;
+  primaryText?: string;
+  secondaryText?: string;
   motif: string;
   transition: string;
   beatIds?: string[];
@@ -1414,7 +1414,7 @@ export function computeDiversityScore(
 }
 
 function isQuoteOrStatement(scene: StoryboardSceneLike): boolean {
-  const txt = `${scene.primaryText} ${scene.secondaryText} ${scene.visualConcept}`.toLowerCase();
+  const txt = `${scene.primaryText ?? ''} ${scene.secondaryText ?? ''} ${scene.visualConcept}`.toLowerCase();
   if (/["“”'‘’]|quote|statement|phrase|উক্তি/.test(txt)) return true;
   if (scene.visualNeed === 'text_only' && /statement|quote|phrase/.test(scene.visualNeedReason || '')) {
     return true;
@@ -1449,6 +1449,7 @@ export function validateAndFixStoryboard<T extends StoryboardSceneLike>(params: 
   hasUploadedImage?: boolean;
   uncoveredBeatIds?: string[];
   recurringSubjects?: string[];
+  screenTextPolicy?: 'none' | 'titles';
 }): StoryboardValidationResult<T> {
   const { aspect } = params;
   const layoutPool =
@@ -1665,7 +1666,7 @@ export function validateAndFixStoryboard<T extends StoryboardSceneLike>(params: 
       if (sc.visualMedium !== 'kinetic_type' && sc.visualNeed !== 'text_only') continue;
       if (isQuoteOrStatement(sc)) continue;
 
-      const body = `${sc.primaryText} ${sc.secondaryText} ${sc.visualConcept}`;
+      const body = `${sc.primaryText ?? ''} ${sc.secondaryText ?? ''} ${sc.visualConcept}`;
       if (/\d|%|\$|৳|₹/.test(body)) {
         sc.visualMedium = 'chart';
         sc.visualNeed = 'chart';
@@ -1734,9 +1735,10 @@ export function validateAndFixStoryboard<T extends StoryboardSceneLike>(params: 
       localFixesApplied.push(`Strengthened hook scene ${first.id} complexity & push-in focus`);
     }
 
+    const firstPrimary = (first.primaryText ?? '').trim();
     if (
-      !first.primaryText.trim() ||
-      /^(?:intro|introduction|scene 1|untitled)$/i.test(first.primaryText.trim())
+      (params.screenTextPolicy !== 'none' && !firstPrimary) ||
+      (firstPrimary && /^(?:intro|introduction|scene 1|untitled)$/i.test(firstPrimary))
     ) {
       findings.push(`Missing strong hook headline in ${first.id}`);
       addSerious(first.id, 'Missing punchy hook headline/visual concept');
@@ -1748,21 +1750,22 @@ export function validateAndFixStoryboard<T extends StoryboardSceneLike>(params: 
       localFixesApplied.push(`Elevated closing scene ${last.id} complexity for clear ending`);
     }
 
+    const lastPrimary = (last.primaryText ?? '').trim();
     if (
-      !last.primaryText.trim() ||
-      /^(?:end|ending|outro|conclusion|scene \d+)$/i.test(last.primaryText.trim())
+      (params.screenTextPolicy !== 'none' && !lastPrimary) ||
+      (lastPrimary && /^(?:end|ending|outro|conclusion|scene \d+)$/i.test(lastPrimary))
     ) {
       findings.push(`Generic or missing ending payoff in ${last.id}`);
       addSerious(last.id, 'Missing meaningful ending/payoff');
     }
-  } else if (working.length >= 1) {
+  } else if (working.length >= 1 && params.screenTextPolicy !== 'none') {
     // Even in 1-2 scene videos, check explicit missing hook/ending phrasing if empty
     const first = working[0];
     const last = working[working.length - 1];
-    if (!first.primaryText.trim()) {
+    if (!(first.primaryText ?? '').trim()) {
       findings.push(`Missing hook headline in ${first.id}`);
     }
-    if (!last.primaryText.trim()) {
+    if (!(last.primaryText ?? '').trim()) {
       findings.push(`Missing ending headline in ${last.id}`);
     }
   }

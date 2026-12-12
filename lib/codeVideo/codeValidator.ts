@@ -5,7 +5,12 @@ export interface CodeValidationResult {
   mode: VideoCodeRenderMode;
   sanitizedCode: string;
   errors: string[];
+  policyErrors?: string[];
   warnings: string[];
+}
+
+export interface ValidateCodeOptions {
+  screenTextPolicy?: 'none' | 'titles';
 }
 
 export const MAX_GENERATED_CODE_BYTES = 140_000;
@@ -286,9 +291,11 @@ export function isThreeVideoCode(rawCode: string): boolean {
 }
 
 export function validateGeneratedVideoCode(
-  rawCode: string
+  rawCode: string,
+  options?: ValidateCodeOptions
 ): CodeValidationResult {
   const errors: string[] = [];
+  const policyErrors: string[] = [];
   const warnings: string[] = [];
   const sanitizedCode = stripCodeMarkdownFences(rawCode);
 
@@ -500,6 +507,32 @@ export function validateGeneratedVideoCode(
     }
   }
 
+  if (options?.screenTextPolicy === 'none') {
+    const usesCaptionWords =
+      /\bapi\s*\.\s*motion\s*\.\s*captionWords\b/.test(executableOnly) ||
+      /\bmotion\s*\.\s*captionWords\b/.test(executableOnly) ||
+      /\.\s*captionWords\b/.test(executableOnly) ||
+      /\bcaptionWords\s*\(/.test(executableOnly);
+    if (usesCaptionWords) {
+      const msg =
+        'Screen text policy is "none": do not call api.motion.captionWords when titles/captions are disabled.';
+      policyErrors.push(msg);
+      errors.push(msg);
+    }
+
+    const readsLayoutCaption =
+      /\.\s*caption\b/.test(executableOnly) ||
+      /\{\s*[^}]*\bcaption\b[^}]*\}\s*=\s*[^;\n]*(?:\bapi\s*\.\s*layout\b|\blayout\b)/.test(
+        executableOnly
+      );
+    if (readsLayoutCaption) {
+      const msg =
+        'Screen text policy is "none": do not read layout.caption when titles/captions are disabled.';
+      policyErrors.push(msg);
+      errors.push(msg);
+    }
+  }
+
   // Check syntax validity when Function constructor is allowed in this JS environment
   if (errors.length === 0) {
     try {
@@ -510,7 +543,7 @@ export function validateGeneratedVideoCode(
         'api',
         '"use strict";\n' +
           sanitizedCode +
-          '\n;return { renderFrame: typeof renderFrame, setup3D: typeof setup3D, update3D: typeof update3D, update: typeof update };'
+          '\n;return { renderFrame: typeof renderFrame, setup3D: typeof setup3D, update3D: typeof update3D, update: typeof update, overlay: typeof overlay };'
       );
     } catch (err) {
       if (err instanceof SyntaxError) {
@@ -526,6 +559,7 @@ export function validateGeneratedVideoCode(
     mode: detectedMode,
     sanitizedCode,
     errors,
+    ...(policyErrors.length > 0 ? { policyErrors } : {}),
     warnings,
   };
 }

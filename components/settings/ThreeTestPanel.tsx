@@ -37,6 +37,7 @@ export function ThreeTestPanel() {
   const [avgFrameMs, setAvgFrameMs] = useState<number | null>(null);
   const timingSamplesRef = useRef<number[]>([]);
 
+  const [quality, setQuality] = useState<'720p' | '1080p'>('720p');
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
@@ -50,11 +51,11 @@ export function ThreeTestPanel() {
   const testVideoCode = useMemo(
     () =>
       createThreeTestVideoCode({
-        width: 720,
-        height: 1280,
+        width: quality === '1080p' ? 1080 : 720,
+        height: quality === '1080p' ? 1920 : 1280,
         fps: settings.lowEndMode ? 24 : 30,
       }),
-    [settings.lowEndMode]
+    [quality, settings.lowEndMode]
   );
 
   const revokeDownload = useCallback(() => {
@@ -162,7 +163,7 @@ export function ThreeTestPanel() {
       const { exportSceneToVideo } = await import('@/services/mp4Exporter');
       const res = await exportSceneToVideo({
         videoCode: testVideoCode,
-        resolution: '720p',
+        resolution: quality,
         fps: settings.lowEndMode ? 24 : 30,
         lowEndMode: settings.lowEndMode,
         signal: controller.signal,
@@ -204,7 +205,7 @@ export function ThreeTestPanel() {
                 3D Capability Check
               </p>
               <p className="text-[11px] text-[var(--jx-text-3)] truncate">
-                4s 9:16 feasibility scene (sandboxed WebGL + RoomEnvironment)
+                8s 9:16 studio scene (3D toolkit + overlay compositing)
               </p>
             </div>
           </div>
@@ -304,7 +305,7 @@ export function ThreeTestPanel() {
               Test MP4 Export
             </p>
             <p className="text-[11px] text-[var(--jx-text-3)]">
-              Exports the 4-second 9:16 3D scene through the standard MP4 exporter
+              Exports the 8-second 9:16 3D studio scene through the standard MP4 exporter
             </p>
           </div>
 
@@ -321,6 +322,42 @@ export function ThreeTestPanel() {
             )}
             <span>{exporting ? 'Exporting test MP4...' : 'Export test MP4'}</span>
           </button>
+        </div>
+
+        <div className="flex items-center justify-between gap-3 pt-1">
+          <span className="text-[11px] font-medium text-[var(--jx-text-2)]">
+            Quality
+          </span>
+          <div
+            role="group"
+            aria-label="3D Test Quality"
+            className="inline-flex rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-0.5"
+          >
+            <button
+              type="button"
+              disabled={exporting}
+              onClick={() => setQuality('720p')}
+              className={`px-3 py-1 rounded-[10px] text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                quality === '720p'
+                  ? 'bg-[var(--jx-surface)] text-[var(--jx-text)] shadow-sm'
+                  : 'text-[var(--jx-text-3)] hover:text-[var(--jx-text-2)]'
+              }`}
+            >
+              Standard 720p
+            </button>
+            <button
+              type="button"
+              disabled={exporting}
+              onClick={() => setQuality('1080p')}
+              className={`px-3 py-1 rounded-[10px] text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                quality === '1080p'
+                  ? 'bg-[var(--jx-surface)] text-[var(--jx-text)] shadow-sm'
+                  : 'text-[var(--jx-text-3)] hover:text-[var(--jx-text-2)]'
+              }`}
+            >
+              High 1080p
+            </button>
+          </div>
         </div>
 
         {exportProgress && exporting && (
