@@ -21,6 +21,12 @@ import type { ExportErrorInfo } from '@/lib/types';
 import type { ExportProgress, ExportResult } from '@/services/mp4Exporter';
 import type { CaptionSettings } from '@/lib/captions/types';
 import type { VoiceTimeline } from '@/lib/sync/voiceTimeline';
+import {
+  getAudioKeyForProject,
+  hasPlayableProjectVoice,
+  loadProjectAudioSettings,
+  resolveAiVoiceEnabled,
+} from '@/lib/audio/audioStore';
 import { useAppStore } from '@/store/useAppStore';
 
 interface ExportModalProps {
@@ -30,6 +36,8 @@ interface ExportModalProps {
   videoCode?: GeneratedVideoCode | null;
   captionSettings?: Partial<CaptionSettings> | null;
   timeline?: VoiceTimeline | null;
+  voiceExpectedOn?: boolean;
+  onRetryVoice?: () => void;
   onClose: () => void;
   onExportSaved?: (result: ExportResult) => void;
 }
@@ -92,6 +100,8 @@ export function ExportModal({
   videoCode,
   captionSettings,
   timeline,
+  voiceExpectedOn,
+  onRetryVoice,
   onClose,
   onExportSaved,
 }: ExportModalProps) {
@@ -102,8 +112,11 @@ export function ExportModal({
   const abortRef = useRef<AbortController | null>(null);
   const objectUrlRef = useRef<string | null>(null);
   const wavUrlRef = useRef<string | null>(null);
+  const confirmedNoVoiceRef = useRef(false);
 
-  const [status, setStatus] = useState<'exporting' | 'done' | 'error'>('exporting');
+  const [status, setStatus] = useState<
+    'confirm_no_voice' | 'exporting' | 'done' | 'error'
+  >('exporting');
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [result, setResult] = useState<ExportResult | null>(null);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
@@ -248,17 +261,51 @@ export function ExportModal({
   ]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      confirmedNoVoiceRef.current = false;
+      return;
+    }
+    let cancelled = false;
     const timer = setTimeout(() => {
-      void startExport();
+      void (async () => {
+        if (!confirmedNoVoiceRef.current) {
+          try {
+            const audio = await loadProjectAudioSettings(
+              getAudioKeyForProject(projectId)
+            );
+            if (cancelled) return;
+            const globalVoice = settings.autoVoiceOnCreate !== false;
+            const expected =
+              voiceExpectedOn ?? resolveAiVoiceEnabled(audio, globalVoice);
+            const hasVoice = hasPlayableProjectVoice(audio, globalVoice);
+            if (expected && !hasVoice) {
+              setStatus('confirm_no_voice');
+              return;
+            }
+          } catch {
+            // Proceed directly to export if local audio lookup fails
+          }
+        }
+        if (!cancelled) {
+          void startExport();
+        }
+      })();
     }, 0);
 
     return () => {
+      cancelled = true;
       clearTimeout(timer);
       abortRef.current?.abort();
       revokeUrl();
     };
-  }, [open, startExport, revokeUrl]);
+  }, [
+    open,
+    projectId,
+    voiceExpectedOn,
+    settings.autoVoiceOnCreate,
+    startExport,
+    revokeUrl,
+  ]);
 
   const handleCancel = () => {
     abortRef.current?.abort();
@@ -391,6 +438,57 @@ export function ExportModal({
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {/* Pre-export missing voice confirmation */}
+        {status === 'confirm_no_voice' && (
+          <div className="space-y-4">
+            <div className="rounded-xl bg-amber-500/10 border border-amber-500/25 p-3.5 flex items-start gap-2.5 text-xs text-amber-800 dark:text-amber-200">
+              <AlertCircle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-semibold">
+                  Voice is not attached. Export without voice?
+                </p>
+                <p className="text-amber-700 dark:text-amber-300/80 leading-relaxed">
+                  Voice was expected for this project, so exporting now will produce a video without voice audio.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2.5">
+              {onRetryVoice ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onRetryVoice();
+                  }}
+                  className="flex-1 min-h-[44px] px-4 rounded-xl jexra-gradient text-zinc-950 text-sm font-semibold inline-flex items-center justify-center gap-1.5"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  <span>Retry voice</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="flex-1 min-h-[44px] px-4 rounded-xl bg-zinc-100 dark:bg-white/[0.08] text-sm font-medium text-zinc-800 dark:text-zinc-200"
+                >
+                  Cancel
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  confirmedNoVoiceRef.current = true;
+                  void startExport();
+                }}
+                className="flex-1 min-h-[44px] px-4 rounded-xl bg-zinc-100 dark:bg-white/[0.08] hover:bg-zinc-200 dark:hover:bg-white/[0.14] text-sm font-medium text-zinc-900 dark:text-zinc-100"
+              >
+                Export anyway
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Exporting State */}
         {status === 'exporting' && (

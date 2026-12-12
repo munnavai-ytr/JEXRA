@@ -8,6 +8,28 @@ const STORE_VOICE_PREVIEW_CACHE = 'voice_preview_cache';
 
 export const ACTIVE_DRAFT_AUDIO_KEY = '__active_draft__';
 
+export type VoiceFailureReason =
+  | 'missing_key'
+  | 'no_tts_model'
+  | 'quota'
+  | 'network'
+  | 'unknown';
+
+export interface PreviewVoiceChipState {
+  status: 'ready' | 'off' | 'failed';
+  label: string;
+  reason?: VoiceFailureReason;
+  errorMessage?: string;
+}
+
+const VALID_VOICE_FAILURE_REASONS = new Set<VoiceFailureReason>([
+  'missing_key',
+  'no_tts_model',
+  'quota',
+  'network',
+  'unknown',
+]);
+
 export interface ProjectAudioSettings {
   projectId: string;
   sfxEnabled: boolean;
@@ -24,6 +46,8 @@ export interface ProjectAudioSettings {
   voiceMimeType?: string;
   voiceDurationSec?: number;
   voiceBytes?: ArrayBuffer;
+  lastVoiceError?: string;
+  lastVoiceErrorReason?: VoiceFailureReason;
   updatedAt: string;
 }
 
@@ -83,6 +107,51 @@ export function hasPlayableProjectVoice(
   if (!hasBytes) return false;
   if (settings.voiceSource === 'upload') return true;
   return resolveAiVoiceEnabled(settings, globalAutoVoiceOnCreate);
+}
+
+/**
+ * Derives a clear, honest Preview voice chip state from stored ProjectAudioSettings
+ * and whether AI voice was expected ON.
+ */
+export function derivePreviewVoiceChipState(
+  settings: Pick<
+    ProjectAudioSettings,
+    | 'aiVoiceEnabled'
+    | 'voiceSource'
+    | 'voiceBytes'
+    | 'lastVoiceError'
+    | 'lastVoiceErrorReason'
+  >,
+  globalAutoVoiceOnCreate = true
+): PreviewVoiceChipState {
+  if (hasPlayableProjectVoice(settings, globalAutoVoiceOnCreate)) {
+    return {
+      status: 'ready',
+      label: 'Voice ready',
+    };
+  }
+  const aiEnabled = resolveAiVoiceEnabled(settings, globalAutoVoiceOnCreate);
+  if (!aiEnabled && settings.voiceSource !== 'upload') {
+    return {
+      status: 'off',
+      label: 'Voice off',
+    };
+  }
+  if (
+    (typeof settings.lastVoiceError === 'string' && settings.lastVoiceError.trim().length > 0) ||
+    settings.lastVoiceErrorReason
+  ) {
+    return {
+      status: 'failed',
+      label: 'Voice failed - Retry',
+      reason: settings.lastVoiceErrorReason ?? 'unknown',
+      errorMessage: settings.lastVoiceError,
+    };
+  }
+  return {
+    status: 'off',
+    label: 'Voice off',
+  };
 }
 
 const audioChangeListeners = new Set<(projectId: string) => void>();
@@ -191,6 +260,14 @@ export async function loadProjectAudioSettings(
             typeof row.voiceGain === 'number' && Number.isFinite(row.voiceGain)
               ? Math.max(0, Math.min(1.5, row.voiceGain))
               : defaults.voiceGain,
+          lastVoiceError:
+            typeof row.lastVoiceError === 'string' && row.lastVoiceError.trim().length > 0
+              ? row.lastVoiceError
+              : undefined,
+          lastVoiceErrorReason:
+            row.lastVoiceErrorReason && VALID_VOICE_FAILURE_REASONS.has(row.lastVoiceErrorReason)
+              ? row.lastVoiceErrorReason
+              : undefined,
         });
       };
       req.onerror = () => resolve(defaults);

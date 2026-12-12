@@ -103,7 +103,10 @@ import {
 } from '@/lib/audio/audioStore';
 import { decodeAudioBlobDuration } from '@/lib/audio/mixer';
 import { MAX_VOICE_UPLOAD_BYTES } from '@/lib/audio/tts';
-import { runAutoVoiceForProject } from '@/lib/audio/autoVoice';
+import {
+  formatVoiceFailureReasonLabel,
+  runAutoVoiceForProject,
+} from '@/lib/audio/autoVoice';
 import {
   buildScriptFallbackTimeline,
   buildTimelineFromAudioBuffer,
@@ -232,6 +235,7 @@ export function NewProjectView() {
   const [liveTimeline, setLiveTimeline] = useState<VoiceTimeline | null>(null);
   const genStartMsRef = useRef<number>(0);
   const loggedCompletedStagesRef = useRef<Set<string>>(new Set());
+  const loggedBriefJobIdsRef = useRef<Set<string>>(new Set());
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const submitLockRef = useRef(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -358,13 +362,23 @@ export function NewProjectView() {
           voiceDurationSec: undefined,
           voiceFileName: undefined,
           voiceMimeType: undefined,
+          lastVoiceError: undefined,
+          lastVoiceErrorReason: undefined,
         });
       } else {
-        void patchAudioSettings({ aiVoiceEnabled: false });
+        void patchAudioSettings({
+          aiVoiceEnabled: false,
+          lastVoiceError: undefined,
+          lastVoiceErrorReason: undefined,
+        });
       }
       return;
     }
-    void patchAudioSettings({ aiVoiceEnabled: true });
+    void patchAudioSettings({
+      aiVoiceEnabled: true,
+      lastVoiceError: undefined,
+      lastVoiceErrorReason: undefined,
+    });
   }, [voiceEnabled, hasUploadedVoice, patchAudioSettings, updateVoiceMode]);
 
   const handleSelectVoiceMode = useCallback(
@@ -372,7 +386,11 @@ export function NewProjectView() {
       setVoiceUploadError('');
       updateVoiceMode(nextMode);
       if (nextMode === 'ai' && !resolveAiVoiceEnabled(audioStateRef.current, settings.autoVoiceOnCreate !== false)) {
-        void patchAudioSettings({ aiVoiceEnabled: true });
+        void patchAudioSettings({
+          aiVoiceEnabled: true,
+          lastVoiceError: undefined,
+          lastVoiceErrorReason: undefined,
+        });
       }
     },
     [patchAudioSettings, settings.autoVoiceOnCreate, updateVoiceMode]
@@ -399,6 +417,8 @@ export function NewProjectView() {
           voiceMimeType: file.type || 'audio/mpeg',
           voiceDurationSec: decoded.durationSec,
           voiceBytes: decoded.bytes,
+          lastVoiceError: undefined,
+          lastVoiceErrorReason: undefined,
         });
 
         const cur = useAppStore.getState().draft;
@@ -450,6 +470,8 @@ export function NewProjectView() {
       voiceDurationSec: undefined,
       voiceFileName: undefined,
       voiceMimeType: undefined,
+      lastVoiceError: undefined,
+      lastVoiceErrorReason: undefined,
     });
     const cur = useAppStore.getState().draft;
     const curMode = toContentInputMode(cur.mode);
@@ -1090,8 +1112,11 @@ export function NewProjectView() {
           return true;
         }
         if (res.status === 'error') {
+          const formattedErr = res.reason
+            ? `${formatVoiceFailureReasonLabel(res.reason)}: ${res.errorMessage}`
+            : res.errorMessage;
           setVoiceWarning({
-            message: res.errorMessage,
+            message: formattedErr,
             retryParams,
           });
           return false;
@@ -1103,6 +1128,16 @@ export function NewProjectView() {
     },
     [addToast, persistProjectToSupabase, setDraft, user]
   );
+
+  const handlePreviewRetryVoice = useCallback(() => {
+    const cur = useAppStore.getState().draft;
+    void handleRetryVoice({
+      projectId: cur.id,
+      mode: toContentInputMode(cur.mode),
+      scriptText: cur.scriptText,
+      describeNarrations: cur.generatedNarrations,
+    });
+  }, [handleRetryVoice]);
 
   const handleGenerate = async (opts?: {
     overrideModel?: string;
@@ -1382,6 +1417,7 @@ export function NewProjectView() {
             resumeCheckpoint: resumableCheckpoint,
             forceRestart: !resumableCheckpoint,
             modelSwitched: Boolean(opts?.overrideModel?.trim()),
+            voiceEnabled: hasInitialUploadVoice || initialAiVoiceOn,
             ...(preVoiceTimeline ? { timeline: preVoiceTimeline } : {}),
             onCheckpointUpdate: (cp) => {
               activeCheckpointRef.current = cp;
@@ -1398,6 +1434,19 @@ export function NewProjectView() {
                 cp.stages.understand.output?.timeline;
               if (cpTl) {
                 setLiveTimeline(cpTl);
+              }
+              const cpBrief = cp.stages.understand.output?.creativeBrief;
+              if (cpBrief && !loggedBriefJobIdsRef.current.has(cp.jobId)) {
+                loggedBriefJobIdsRef.current.add(cp.jobId);
+                const mustText =
+                  cpBrief.mustShow.length > 0
+                    ? ` | mustShow: ${cpBrief.mustShow.join(', ')}`
+                    : '';
+                pushTerminalLog(
+                  'info',
+                  'brief',
+                  `Brief: ${cpBrief.videoKind} — ${cpBrief.subject}${mustText}`
+                );
               }
               for (const stageId of PIPELINE_STAGE_ORDER) {
                 if (
@@ -1697,20 +1746,15 @@ export function NewProjectView() {
           voiceResult.status === 'cancelled' ||
           voiceResult.status === 'skipped_no_tts_model'
         ) {
-          pushTerminalLog(
-            'warn',
-            'voice',
+          const voiceFailureText =
             voiceResult.status === 'error'
-              ? voiceResult.errorMessage
-              : 'Voice generation skipped or interrupted'
-          );
+              ? `Voice failed (${formatVoiceFailureReasonLabel(voiceResult.reason)}): ${voiceResult.errorMessage}`
+              : voiceResult.status === 'skipped_no_tts_model'
+                ? `Voice failed (${formatVoiceFailureReasonLabel('no_tts_model')}): No Gemini TTS model found. Refresh models or retry later.`
+                : 'Voice generation was interrupted.';
+          pushTerminalLog('warn', 'voice', voiceFailureText);
           setVoiceWarning({
-            message:
-              voiceResult.status === 'error'
-                ? voiceResult.errorMessage
-                : voiceResult.status === 'skipped_no_tts_model'
-                  ? 'No Gemini TTS model found. Refresh models or retry later.'
-                  : 'Voice generation was interrupted.',
+            message: voiceFailureText,
             retryParams: voiceRetryParams,
           });
         }
@@ -3463,6 +3507,8 @@ Rules:
             timeline={resolvedPreviewTimeline}
             currentTime={currentTime}
             onTimeChange={setCurrentTime}
+            voiceExpectedOn={voiceEnabled}
+            onRetryVoice={handlePreviewRetryVoice}
             onExportSaved={() => refreshProjectExports(draft.id)}
           />
 
@@ -3554,6 +3600,8 @@ Rules:
         videoCode={draft.generatedVideoCode}
         captionSettings={draft.captions}
         timeline={resolvedPreviewTimeline}
+        voiceExpectedOn={voiceEnabled}
+        onRetryVoice={handlePreviewRetryVoice}
         onClose={() => setExportOpen(false)}
         onExportSaved={() => refreshProjectExports(draft.id)}
       />

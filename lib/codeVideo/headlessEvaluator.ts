@@ -2,10 +2,39 @@ import { validateGeneratedVideoCode } from './codeValidator';
 import { SANDBOX_RUNTIME_API_SOURCE } from './runtimeHelpers';
 import type { GeneratedVideoCode } from './types';
 
+export type FrameQualityFlagCode =
+  | 'missing_subject'
+  | 'brightness_jump'
+  | 'subject_clipped';
+
+export interface SmokeSceneSpan {
+  id: string;
+  start: number;
+  end: number;
+  visualNeed?: string;
+  transitionIn?: string;
+  transitionOut?: string;
+}
+
+export interface FrameQualityFlag {
+  code: FrameQualityFlagCode;
+  sceneId: string;
+  t: number;
+  message: string;
+}
+
+export interface SampledFrameMetrics {
+  t: number;
+  backdropLuminance: number | null;
+  subjectShapeCount: number;
+  subjectRect: { left: number; top: number; right: number; bottom: number } | null;
+}
+
 export interface HeadlessSmokeTestResult {
   ok: boolean;
   errors: string[];
   warnings?: string[];
+  qualityFlags?: FrameQualityFlag[];
   framesTested: number;
   drawCallsObserved: number;
 }
@@ -137,6 +166,50 @@ function estimateTextMetrics(txt: string, fontSize: number, textAlign: string) {
   };
 }
 
+function srgbChannelLuminance(c255: number): number {
+  const c = Math.max(0, Math.min(255, c255)) / 255;
+  return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+export function estimateColorLuminance(style: unknown): number | null {
+  if (style && typeof style === 'object' && '__avgLum' in style) {
+    const avg = (style as { __avgLum?: unknown }).__avgLum;
+    return typeof avg === 'number' && Number.isFinite(avg) ? avg : null;
+  }
+  if (typeof style !== 'string') return null;
+  const s = style.trim();
+  const hexMatch = s.match(/^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i);
+  if (hexMatch) {
+    const hex = hexMatch[1];
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    if (hex.length === 3) {
+      r = parseInt(hex[0] + hex[0], 16);
+      g = parseInt(hex[1] + hex[1], 16);
+      b = parseInt(hex[2] + hex[2], 16);
+    } else {
+      r = parseInt(hex.slice(0, 2), 16);
+      g = parseInt(hex.slice(2, 4), 16);
+      b = parseInt(hex.slice(4, 6), 16);
+    }
+    return (
+      0.2126 * srgbChannelLuminance(r) +
+      0.7152 * srgbChannelLuminance(g) +
+      0.0722 * srgbChannelLuminance(b)
+    );
+  }
+  const rgbMatch = s.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i);
+  if (rgbMatch) {
+    return (
+      0.2126 * srgbChannelLuminance(Number(rgbMatch[1])) +
+      0.7152 * srgbChannelLuminance(Number(rgbMatch[2])) +
+      0.0722 * srgbChannelLuminance(Number(rgbMatch[3]))
+    );
+  }
+  return null;
+}
+
 function createTrackingMockContext(width: number, height: number) {
   let drawCalls = 0;
   let matrix: Matrix2D = [1, 0, 0, 1, 0, 0];
@@ -154,6 +227,12 @@ function createTrackingMockContext(width: number, height: number) {
     minY: Infinity,
     maxY: -Infinity,
   };
+  let backdropLuminance: number | null = null;
+  let subjectShapeCount = 0;
+  let subjLeft = Infinity;
+  let subjTop = Infinity;
+  let subjRight = -Infinity;
+  let subjBottom = -Infinity;
 
   interface SavedState {
     matrix: Matrix2D;
@@ -174,7 +253,21 @@ function createTrackingMockContext(width: number, height: number) {
   const stack: SavedState[] = [];
 
   const noop = () => {};
-  const fakeGradient = { addColorStop: noop };
+  const createTrackedGradient = () => {
+    const stops: number[] = [];
+    return {
+      addColorStop: (_offset: number, color: unknown) => {
+        const lum = estimateColorLuminance(color);
+        if (lum !== null) {
+          stops.push(lum);
+        }
+      },
+      get __avgLum(): number | null {
+        if (stops.length === 0) return null;
+        return stops.reduce((sum, v) => sum + v, 0) / stops.length;
+      },
+    };
+  };
 
   const noteWorldY = (top: number, bottom: number, isBg: boolean) => {
     if (isBg) return;
@@ -182,6 +275,21 @@ function createTrackingMockContext(width: number, height: number) {
       if (top < boundsTracker.minY) boundsTracker.minY = top;
       if (bottom > boundsTracker.maxY) boundsTracker.maxY = bottom;
     }
+  };
+
+  const expandSubjectBounds = (tr: { left: number; top: number; right: number; bottom: number }) => {
+    if (
+      ![tr.left, tr.top, tr.right, tr.bottom].every(Number.isFinite) ||
+      tr.right - tr.left <= 0 ||
+      tr.bottom - tr.top <= 0
+    ) {
+      return;
+    }
+    subjectShapeCount += 1;
+    if (tr.left < subjLeft) subjLeft = tr.left;
+    if (tr.top < subjTop) subjTop = tr.top;
+    if (tr.right > subjRight) subjRight = tr.right;
+    if (tr.bottom > subjBottom) subjBottom = tr.bottom;
   };
 
   const resetPathTracker = () => {
@@ -202,7 +310,7 @@ function createTrackingMockContext(width: number, height: number) {
     hasPathPoints = true;
   };
 
-  const recordShapeBounds = (x: number, y: number, w: number, h: number) => {
+  const recordShapeBounds = (x: number, y: number, w: number, h: number, isFill: boolean) => {
     if (![x, y, w, h].every(Number.isFinite)) {
       nonFiniteError = 'Non-finite canvas shape coordinates detected.';
       return;
@@ -212,8 +320,16 @@ function createTrackingMockContext(width: number, height: number) {
     const rw = tr.right - tr.left;
     const rh = tr.bottom - tr.top;
     const isFullScreenBg =
-      tr.left <= 4 && tr.top <= 4 && rw >= width - 8 && rh >= height - 8;
+      tr.left <= 8 && tr.top <= 8 && rw >= width * 0.85 && rh >= height * 0.85;
     noteWorldY(tr.top, tr.bottom, isFullScreenBg);
+    if (isFullScreenBg && isFill && alpha >= 0.45) {
+      const lum = estimateColorLuminance(ctx.fillStyle);
+      if (lum !== null) {
+        backdropLuminance = lum;
+      }
+    } else if (!isFullScreenBg && alpha >= 0.12) {
+      expandSubjectBounds(tr);
+    }
     if (!isFullScreenBg && alpha >= 0.15 && rw >= 60 && rh >= 40 && rw < width * 0.95 && rh < height * 0.95) {
       cards.push({ x: tr.left, y: tr.top, w: rw, h: rh, alpha });
     }
@@ -402,28 +518,47 @@ function createTrackingMockContext(width: number, height: number) {
     fill: () => {
       drawCalls += 1;
       if (currentPathRect) {
-        recordShapeBounds(currentPathRect.x, currentPathRect.y, currentPathRect.w, currentPathRect.h);
+        recordShapeBounds(currentPathRect.x, currentPathRect.y, currentPathRect.w, currentPathRect.h, true);
       } else if (hasPathPoints) {
         const tr = transformRectBounds(matrix, minPathX, minPathY, maxPathX - minPathX, maxPathY - minPathY);
-        noteWorldY(tr.top, tr.bottom, false);
+        const rw = tr.right - tr.left;
+        const rh = tr.bottom - tr.top;
+        const isFullScreenBg =
+          tr.left <= 8 && tr.top <= 8 && rw >= width * 0.85 && rh >= height * 0.85;
+        noteWorldY(tr.top, tr.bottom, isFullScreenBg);
+        const alpha = typeof ctx.globalAlpha === 'number' ? ctx.globalAlpha : 1;
+        if (isFullScreenBg && alpha >= 0.45) {
+          const lum = estimateColorLuminance(ctx.fillStyle);
+          if (lum !== null) backdropLuminance = lum;
+        } else if (!isFullScreenBg && alpha >= 0.12) {
+          expandSubjectBounds(tr);
+        }
       }
     },
     stroke: () => {
       drawCalls += 1;
       if (currentPathRect) {
-        recordShapeBounds(currentPathRect.x, currentPathRect.y, currentPathRect.w, currentPathRect.h);
+        recordShapeBounds(currentPathRect.x, currentPathRect.y, currentPathRect.w, currentPathRect.h, false);
       } else if (hasPathPoints) {
         const tr = transformRectBounds(matrix, minPathX, minPathY, maxPathX - minPathX, maxPathY - minPathY);
-        noteWorldY(tr.top, tr.bottom, false);
+        const rw = tr.right - tr.left;
+        const rh = tr.bottom - tr.top;
+        const isFullScreenBg =
+          tr.left <= 8 && tr.top <= 8 && rw >= width * 0.85 && rh >= height * 0.85;
+        noteWorldY(tr.top, tr.bottom, isFullScreenBg);
+        const alpha = typeof ctx.globalAlpha === 'number' ? ctx.globalAlpha : 1;
+        if (!isFullScreenBg && alpha >= 0.12) {
+          expandSubjectBounds(tr);
+        }
       }
     },
     fillRect: (x: number, y: number, w: number, h: number) => {
       drawCalls += 1;
-      recordShapeBounds(x, y, w, h);
+      recordShapeBounds(x, y, w, h, true);
     },
     strokeRect: (x: number, y: number, w: number, h: number) => {
       drawCalls += 1;
-      recordShapeBounds(x, y, w, h);
+      recordShapeBounds(x, y, w, h, false);
     },
     clearRect: noop,
     fillText: recordTextCall,
@@ -438,14 +573,15 @@ function createTrackingMockContext(width: number, height: number) {
         if ([dx, dy, dw, dh].every(Number.isFinite)) {
           const tr = transformRectBounds(matrix, dx, dy, dw, dh);
           noteWorldY(tr.top, tr.bottom, false);
+          expandSubjectBounds(tr);
         }
       }
     },
     setLineDash: noop,
     getLineDash: () => [],
-    createLinearGradient: () => fakeGradient,
-    createRadialGradient: () => fakeGradient,
-    createConicGradient: () => fakeGradient,
+    createLinearGradient: () => createTrackedGradient(),
+    createRadialGradient: () => createTrackedGradient(),
+    createConicGradient: () => createTrackedGradient(),
     createPattern: () => ({}),
     measureText: (txt: string) =>
       estimateTextMetrics(
@@ -462,6 +598,12 @@ function createTrackingMockContext(width: number, height: number) {
       texts: [...texts],
       cards: [...cards],
       nonFiniteError,
+      backdropLuminance,
+      subjectShapeCount,
+      subjectRect:
+        subjRight > subjLeft && subjBottom > subjTop
+          ? { left: subjLeft, top: subjTop, right: subjRight, bottom: subjBottom }
+          : null,
       contentSpanY:
         boundsTracker.maxY > boundsTracker.minY
           ? (boundsTracker.maxY - boundsTracker.minY) / Math.max(1, height)
@@ -474,6 +616,12 @@ function createTrackingMockContext(width: number, height: number) {
       texts.length = 0;
       cards.length = 0;
       nonFiniteError = null;
+      backdropLuminance = null;
+      subjectShapeCount = 0;
+      subjLeft = Infinity;
+      subjTop = Infinity;
+      subjRight = -Infinity;
+      subjBottom = -Infinity;
       boundsTracker.minY = Infinity;
       boundsTracker.maxY = -Infinity;
       resetPathTracker();
@@ -588,6 +736,133 @@ function inspectFrameLayout(params: {
   return { errors, warnings };
 }
 
+function computeSafeRectDefaults(width: number, height: number) {
+  const x = Math.round(width * 0.06);
+  const y = Math.round(height * 0.07);
+  const w = Math.round(width * 0.88);
+  const h = Math.round(height * 0.86);
+  return { x, y, w, h, right: x + w, bottom: y + h };
+}
+
+function findSceneForTimestamp(scenes: SmokeSceneSpan[], t: number): SmokeSceneSpan | undefined {
+  for (let i = 0; i < scenes.length; i += 1) {
+    const sc = scenes[i];
+    const isLast = i === scenes.length - 1;
+    if (t >= sc.start - 0.01 && (t < sc.end - 0.01 || (isLast && t <= sc.end + 0.01))) {
+      return sc;
+    }
+  }
+  return scenes[0];
+}
+
+export function evaluateFrameQualityGuards(params: {
+  frames: SampledFrameMetrics[];
+  scenes: SmokeSceneSpan[];
+  width: number;
+  height: number;
+}): FrameQualityFlag[] {
+  const { frames, scenes, width, height } = params;
+  if (frames.length === 0 || scenes.length === 0) return [];
+
+  const flags: FrameQualityFlag[] = [];
+  const safe = computeSafeRectDefaults(width, height);
+  const sortedFrames = [...frames].sort((a, b) => a.t - b.t);
+
+  for (let i = 0; i < scenes.length; i += 1) {
+    const sc = scenes[i];
+    const isLast = i === scenes.length - 1;
+    const sceneFrames = sortedFrames.filter(
+      (f) => f.t >= sc.start - 0.01 && (f.t < sc.end - 0.01 || (isLast && f.t <= sc.end + 0.01))
+    );
+    if (sceneFrames.length === 0) continue;
+
+    if (sc.visualNeed !== 'text_only') {
+      const hasAnySubject = sceneFrames.some((f) => f.subjectShapeCount > 0);
+      if (!hasAnySubject) {
+        flags.push({
+          code: 'missing_subject',
+          sceneId: sc.id,
+          t: sceneFrames[0].t,
+          message: `Scene ${sc.id} rendered only background elements with no concrete subject shapes.`,
+        });
+      }
+
+      const subjectFrames = sceneFrames.filter(
+        (f): f is SampledFrameMetrics & { subjectRect: NonNullable<SampledFrameMetrics['subjectRect']> } =>
+          Boolean(f.subjectRect) &&
+          (f.subjectRect!.right - f.subjectRect!.left) * (f.subjectRect!.bottom - f.subjectRect!.top) > 0
+      );
+      if (subjectFrames.length > 0) {
+        const allClipped = subjectFrames.every((f) => {
+          const r = f.subjectRect;
+          const totalArea = (r.right - r.left) * (r.bottom - r.top);
+          if (totalArea <= 0) return false;
+          const ix = Math.max(0, Math.min(r.right, safe.right) - Math.max(r.left, safe.x));
+          const iy = Math.max(0, Math.min(r.bottom, safe.bottom) - Math.max(r.top, safe.y));
+          return (ix * iy) / totalArea < 0.45;
+        });
+        if (allClipped) {
+          flags.push({
+            code: 'subject_clipped',
+            sceneId: sc.id,
+            t: subjectFrames[0].t,
+            message: `Scene ${sc.id} subject is mostly cropped outside the safe rectangle (<45% visible area).`,
+          });
+        }
+      }
+    }
+  }
+
+  // Detect unprompted white/grey flash jumps (> 0.25s or without planned flash-cut)
+  let prevLowLum: number | null = null;
+  let idx = 0;
+  while (idx < sortedFrames.length) {
+    const f = sortedFrames[idx];
+    const lum = f.backdropLuminance;
+    if (lum === null) {
+      idx += 1;
+      continue;
+    }
+    if (lum < 0.5) {
+      prevLowLum = lum;
+      idx += 1;
+      continue;
+    }
+    if (prevLowLum !== null && lum >= 0.78 && lum - prevLowLum >= 0.35) {
+      const startT = f.t;
+      let endIdx = idx;
+      while (
+        endIdx + 1 < sortedFrames.length &&
+        sortedFrames[endIdx + 1].backdropLuminance !== null &&
+        (sortedFrames[endIdx + 1].backdropLuminance ?? 0) >= 0.78
+      ) {
+        endIdx += 1;
+      }
+      const spanDuration = sortedFrames[endIdx].t - startT;
+      const nearFlashTransition = scenes.some(
+        (sc) =>
+          (sc.transitionIn === 'flash-cut' && Math.abs(sc.start - startT) <= 0.35) ||
+          (sc.transitionOut === 'flash-cut' && Math.abs(sc.end - startT) <= 0.35)
+      );
+      if (!nearFlashTransition || spanDuration > 0.25) {
+        const targetScene = findSceneForTimestamp(scenes, startT);
+        flags.push({
+          code: 'brightness_jump',
+          sceneId: targetScene?.id || scenes[0].id,
+          t: startT,
+          message: `Scene ${targetScene?.id || scenes[0].id} shows an unexpected bright/white backdrop jump at t=${startT.toFixed(2)}s.`,
+        });
+      }
+      prevLowLum = null;
+      idx = endIdx + 1;
+      continue;
+    }
+    idx += 1;
+  }
+
+  return flags;
+}
+
 /**
  * Validates and dry-run executes generated video code across multiple timestamps
  * (fixed progression samples plus any planned scene midpoints) using the exact shared runtime API.
@@ -605,6 +880,7 @@ export function runHeadlessCodeSmokeTest(params: {
   };
   sceneMidpoints?: number[];
   transitionSamples?: number[];
+  scenes?: SmokeSceneSpan[];
 }): HeadlessSmokeTestResult {
   const validation = validateGeneratedVideoCode(params.code);
   if (!validation.ok) {
@@ -843,6 +1119,16 @@ export function runHeadlessCodeSmokeTest(params: {
   const dur = Math.max(1, params.meta.totalDuration || 30);
   const fps = params.meta.fps || 30;
   const baseTimes = [0, dur * 0.25, dur * 0.5, dur * 0.8, Math.max(0, dur - 0.05)];
+  const sceneSamples: number[] = [];
+  if (params.scenes && params.scenes.length > 0) {
+    for (const sc of params.scenes) {
+      const span = Math.max(0.2, sc.end - sc.start);
+      sceneSamples.push(sc.start + span * 0.35, sc.start + span * 0.72);
+      if (span >= 0.8) {
+        sceneSamples.push(sc.start + 0.08, Math.min(sc.end - 0.05, sc.start + 0.4));
+      }
+    }
+  }
   const extraTimes = (params.sceneMidpoints ?? [])
     .filter((t) => Number.isFinite(t) && t >= 0 && t <= dur)
     .slice(0, 8);
@@ -850,16 +1136,20 @@ export function runHeadlessCodeSmokeTest(params: {
     .filter((t) => Number.isFinite(t) && t >= 0 && t <= dur)
     .slice(0, 4);
   const sampleSet = new Set<number>();
-  for (const t of [...baseTimes, ...extraTimes, ...transTimes]) {
-    sampleSet.add(Number(t.toFixed(2)));
+  for (const t of [...baseTimes, ...sceneSamples, ...extraTimes, ...transTimes]) {
+    if (Number.isFinite(t) && t >= 0 && t <= dur) {
+      sampleSet.add(Number(t.toFixed(2)));
+    }
   }
-  const sampleTimes = Array.from(sampleSet).sort((a, b) => a - b).slice(0, 16);
+  const sampleCap = params.scenes && params.scenes.length > 0 ? Math.max(24, params.scenes.length * 4) : 16;
+  const sampleTimes = Array.from(sampleSet).sort((a, b) => a - b).slice(0, sampleCap);
 
   const mockSurface = createTrackingMockContext(params.meta.width, params.meta.height);
   let totalDraws = 0;
   let tested = 0;
   const layoutErrors: string[] = [];
   const layoutWarnings: string[] = [];
+  const sampledFrames: SampledFrameMetrics[] = [];
   const isPortrait = params.meta.width < params.meta.height;
 
   for (const t of sampleTimes) {
@@ -900,6 +1190,13 @@ export function runHeadlessCodeSmokeTest(params: {
         layoutErrors.push(`At t=${t.toFixed(2)}s: ${audit.nonFiniteError}`);
         break;
       }
+
+      sampledFrames.push({
+        t,
+        backdropLuminance: audit.backdropLuminance,
+        subjectShapeCount: audit.subjectShapeCount,
+        subjectRect: audit.subjectRect,
+      });
 
       const inspection = inspectFrameLayout({
         t,
@@ -948,10 +1245,21 @@ export function runHeadlessCodeSmokeTest(params: {
     };
   }
 
+  const qualityFlags =
+    params.scenes && params.scenes.length > 0
+      ? evaluateFrameQualityGuards({
+          frames: sampledFrames,
+          scenes: params.scenes,
+          width: params.meta.width,
+          height: params.meta.height,
+        })
+      : [];
+
   return {
     ok: true,
     errors: [],
     warnings: Array.from(new Set(layoutWarnings)).slice(0, 6),
+    qualityFlags,
     framesTested: tested,
     drawCallsObserved: totalDraws,
   };

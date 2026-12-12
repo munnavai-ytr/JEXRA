@@ -106,7 +106,10 @@ import {
   stripCodeMarkdownFences,
   validateGeneratedVideoCode,
 } from '@/lib/codeVideo/codeValidator';
-import { runHeadlessCodeSmokeTest } from '@/lib/codeVideo/headlessEvaluator';
+import {
+  type FrameQualityFlag,
+  runHeadlessCodeSmokeTest,
+} from '@/lib/codeVideo/headlessEvaluator';
 import {
   normalizeModelId,
   selectHealthyModelQueue,
@@ -125,6 +128,7 @@ import { runSkillDirector } from './skillDirector';
 import {
   type CheckpointPersistenceAdapter,
   classifyRetryableError,
+  computeInputFingerprint,
   computeMonotonicPercent,
   createInitialCheckpoint,
   findFirstIncompleteStage,
@@ -141,6 +145,15 @@ import {
   type VideoPlan,
 } from './index';
 import {
+  buildFallbackCreativeBrief,
+  computeCreativeBriefHash,
+  type CreativeBrief,
+  type CreativeBriefSubjectSpec,
+  formatCreativeBriefContract,
+  generateCreativeBrief,
+  getVideoKindPlaybook,
+} from './creativeBrief';
+import {
   buildScriptOnlyTimeline,
   computeTimelineHash,
   runSyncCheck,
@@ -155,6 +168,8 @@ export {
   resolveCappedModelOutputTokenLimit,
   resolveModelOutputTokenLimit,
   extractJsonErrorPosition,
+  buildFallbackCreativeBrief,
+  generateCreativeBrief,
 };
 
 async function resolveAvailableModelsPool(explicit?: GeminiModel[]): Promise<GeminiModel[]> {
@@ -380,6 +395,8 @@ interface CreativeCodePlan {
   visualStyle: string;
   concept?: string;
   cast?: CastMember[];
+  subject?: CreativeBriefSubjectSpec | null;
+  intentCoverage?: Record<string, string[]>;
   creativeDirection?: CreativeDirection;
   scenes: PlannedCodeScene[];
   continuityNotes?: ContinuityNotes;
@@ -757,6 +774,90 @@ function enrichScriptMapWithPlan(params: {
   };
 }
 
+function normalizePlanSubjectSpec(
+  raw: unknown,
+  fallback?: CreativeBriefSubjectSpec | null
+): CreativeBriefSubjectSpec | null | undefined {
+  if (raw === null) return fallback ?? null;
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    const name = typeof obj.name === 'string' ? obj.name.trim().slice(0, 80) : '';
+    const parts = Array.isArray(obj.parts)
+      ? obj.parts
+          .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+          .map((p) => p.trim().slice(0, 80))
+          .slice(0, 12)
+      : [];
+    const proportions =
+      typeof obj.proportions === 'string' && obj.proportions.trim()
+        ? obj.proportions.trim().slice(0, 140)
+        : fallback?.proportions || 'Consistent recognizable proportions';
+    if (name && parts.length > 0) {
+      return { name, parts, proportions };
+    }
+  }
+  return fallback ?? undefined;
+}
+
+function normalizeIntentCoverageMap(
+  raw: unknown,
+  validSceneIds: Set<string>
+): Record<string, string[]> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, string[]> = {};
+  let hasEntry = false;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim();
+    if (!key) continue;
+    const ids = Array.isArray(v)
+      ? v
+          .filter((id): id is string => typeof id === 'string' && validSceneIds.has(id.trim()))
+          .map((id) => id.trim())
+      : [];
+    out[key] = Array.from(new Set(ids));
+    hasEntry = true;
+  }
+  return hasEntry ? out : undefined;
+}
+
+export function evaluateIntentCoverage(params: {
+  mustShow: string[];
+  scenes: Array<Pick<PlannedCodeScene, 'id' | 'label' | 'visualConcept' | 'primaryText' | 'secondaryText' | 'visual' | 'mainSubject' | 'narration'>>;
+  intentCoverage?: Record<string, string[]>;
+}): { missingItems: string[]; mappedCount: number; totalCount: number } {
+  const { mustShow, scenes, intentCoverage } = params;
+  if (!Array.isArray(mustShow) || mustShow.length === 0) {
+    return { missingItems: [], mappedCount: 0, totalCount: 0 };
+  }
+  const validSceneIds = new Set(scenes.map((s) => s.id));
+  const coverageEntries = Object.entries(intentCoverage ?? {}).map(([k, ids]) => [
+    k.toLowerCase().trim(),
+    ids.filter((id) => validSceneIds.has(id)),
+  ] as const);
+
+  const missingItems: string[] = [];
+  for (const item of mustShow) {
+    const itemLower = item.toLowerCase().trim();
+    const direct = intentCoverage?.[item]?.filter((id) => validSceneIds.has(id));
+    if (direct && direct.length > 0) continue;
+
+    const fuzzy = coverageEntries.find(
+      ([k, ids]) =>
+        ids.length > 0 &&
+        (k === itemLower || k.includes(itemLower) || itemLower.includes(k))
+    );
+    if (fuzzy) continue;
+
+    missingItems.push(item);
+  }
+
+  return {
+    missingItems,
+    mappedCount: mustShow.length - missingItems.length,
+    totalCount: mustShow.length,
+  };
+}
+
 export function parseCreativeCodePlan(
   rawText: string,
   analysis: InputAnalysis,
@@ -769,6 +870,7 @@ export function parseCreativeCodePlan(
     aspect?: AspectRatio;
     hasUploadedImage?: boolean;
     sharedCreativeDirection?: CreativeDirection;
+    subjectSpec?: CreativeBriefSubjectSpec | null;
     skillApplied?: boolean;
     skillDirection?: SkillPolishMeta['skillBrief'] extends infer B
       ? B extends { direction: infer D }
@@ -928,6 +1030,12 @@ export function parseCreativeCodePlan(
     });
   }
 
+  const subject = normalizePlanSubjectSpec(parsed.subject, opts?.subjectSpec);
+  const intentCoverage = normalizeIntentCoverageMap(
+    parsed.intentCoverage,
+    new Set(scenes.map((s) => s.id))
+  );
+
   return {
     title,
     language: analysis.language,
@@ -937,6 +1045,8 @@ export function parseCreativeCodePlan(
     visualStyle,
     ...(concept ? { concept } : {}),
     ...(cast ? { cast } : {}),
+    ...(subject !== undefined ? { subject } : {}),
+    ...(intentCoverage ? { intentCoverage } : {}),
     creativeDirection,
     scenes,
     continuityNotes,
@@ -1005,6 +1115,8 @@ export function tryStrictTruncatedPlanRepair(params: {
   const visualStyle = extractTopLevelStringField(cleaned, 'visualStyle');
   const concept = extractTopLevelStringField(cleaned, 'concept');
   const cast = scanCompleteObjectsInArray(cleaned, 'cast');
+  const subject = extractTopLevelObjectField(cleaned, 'subject');
+  const intentCoverage = extractTopLevelObjectField(cleaned, 'intentCoverage');
   const creativeDirection = extractTopLevelObjectField(cleaned, 'creativeDirection');
   const continuityNotes = extractTopLevelObjectField(cleaned, 'continuityNotes');
   const beatsMeta = scanCompleteObjectsInArray(cleaned, 'beatsMeta');
@@ -1018,6 +1130,8 @@ export function tryStrictTruncatedPlanRepair(params: {
     ...(visualStyle ? { visualStyle } : {}),
     ...(concept ? { concept } : {}),
     ...(cast.length > 0 ? { cast } : {}),
+    ...(subject ? { subject } : {}),
+    ...(intentCoverage ? { intentCoverage } : {}),
     ...(creativeDirection ? { creativeDirection } : {}),
     ...(continuityNotes ? { continuityNotes } : {}),
     ...(beatsMeta.length > 0 ? { beatsMeta } : {}),
@@ -1079,6 +1193,7 @@ export function buildDirectorPlanPrompts(params: {
   hasUploadedImage: boolean;
   skillDirectionNotes?: string;
   skillLookHint?: LookId;
+  creativeBrief?: CreativeBrief;
   compactSchema?: boolean;
   timeline?: VoiceTimeline;
   segmentContext?: {
@@ -1092,7 +1207,7 @@ export function buildDirectorPlanPrompts(params: {
     suggestedSegmentSceneCount: number;
   };
 }): { systemInstruction: string; prompt: string } {
-  const { analysis, aspect, width, height, segmentContext } = params;
+  const { analysis, aspect, width, height, segmentContext, creativeBrief } = params;
   const compactSchema = Boolean(params.compactSchema);
   const langName =
     analysis.language === 'bn'
@@ -1114,6 +1229,10 @@ export function buildDirectorPlanPrompts(params: {
 
   const layoutVocab = isPortrait ? PORTRAIT_LAYOUTS : LANDSCAPE_LAYOUTS;
   const layoutListText = layoutVocab.join(' | ');
+  const briefContractBlock = creativeBrief ? formatCreativeBriefContract(creativeBrief) : '';
+  const briefPlaybookBlock = creativeBrief
+    ? `VIDEO KIND PLAYBOOK (${creativeBrief.videoKind}): ${getVideoKindPlaybook(creativeBrief.videoKind)}. Respect the chosen total duration of ${targetDuration}s.`
+    : '';
 
   const systemInstruction = `You are a Senior Motion Graphics Creative Director planning a bespoke HTML5 Canvas 2D animation program.
 Return ONLY valid JSON matching the requested schema. No markdown fences or extra commentary.
@@ -1140,9 +1259,9 @@ DIRECTOR PLAYBOOK (Precedence: user script facts, language & completeness FIRST 
 - Moves: push-in=tension/focus, pull-out=reveal/isolation, pan-left/pan-right/tilt-up/tilt-down=follow/discover, whip=quick switch, handheld=panic/impact, creep=gentle drift; never completely static.
 - Cuts & Pace: cut on sentence boundary or action; hard cut or crossfade default; flash-cut=shock/jump; dip-to-black=time passing/ending; slide-left/accent-wipe/wipe-up ONLY for lists/steps (don't switch decorative transitions every scene). Short vertical: 2.5-6s/scene (~4s avg), fast opening, fewer words.
 - Mood & Motion: keep one mood whole video, shift only on story beat; subject brighter/saturated than background; keep cast hex colors identical across scenes. Anticipation before big moves, ease-out arrivals, ease-in exits, subtle playful overshoot, secondary motion (cloth/dust/particles)—nothing still.
-- Screen text & Variety: <=7 words at once, never over faces, captions in lower third, emphasize 1 keyword; illustrate literally or via 1 concrete metaphor. Never repeat shot.size AND shot.move consecutively; with 6+ scenes include >=1 wide and >=1 close/extreme-close; vary compositions.${
-    params.skillDirectionNotes
-      ? '\n7. Skill Boundary Rule: Skill notes guide aesthetic mood, typography, colors, motion feel, and pacing ONLY. Style cards are covered too: a style may guide look, motion, pacing, camera, caption style, and audio feel ONLY, and may NEVER override target language, script facts/completeness, Canvas 2D safety contract, or readability/contrast floors (>=4.5:1).'
+- Screen text & Variety: <=7 words at once, never over faces or the subject, emphasize 1 keyword; illustrate literally or via 1 concrete metaphor (avoid lower-third caption/narration cards). Never repeat shot.size AND shot.move consecutively; with 6+ scenes include >=1 wide and >=1 close/extreme-close; vary compositions.${
+    params.skillDirectionNotes || briefContractBlock
+      ? '\n7. Skill Boundary Rule: Skill notes guide aesthetic mood, typography, colors, motion feel, and pacing ONLY. Style cards are covered too (along with creative briefs): they may guide look, structure, motion, pacing, camera, and audio feel ONLY, and may NEVER override target language, script facts/completeness, Canvas 2D safety contract, or readability/contrast floors (>=4.5:1).'
       : ''
   }`;
 
@@ -1164,6 +1283,8 @@ DIRECTOR PLAYBOOK (Precedence: user script facts, language & completeness FIRST 
     params.skillDirectionNotes
       ? `Creative Skill Direction Notes (advisory style/pacing only):\n${params.skillDirectionNotes}`
       : '',
+    briefContractBlock,
+    briefPlaybookBlock,
     params.skillLookHint ? `Preferred visual mood hint: ${params.skillLookHint}` : '',
     segmentContext?.sharedCreativeDirection
       ? `Shared CreativeDirection (MUST preserve artDirection, paletteRoles, typeSystem, motionLanguage, transitionVocabulary unchanged):\n${JSON.stringify(segmentContext.sharedCreativeDirection)}`
@@ -1196,12 +1317,16 @@ ${tlLines}`
     );
   }
 
+  const briefSchemaHint = creativeBrief
+    ? `${creativeBrief.subjectSpec ? '"subject": { "name": string, "parts": string[], "proportions": string }, ' : ''}"intentCoverage": { "<mustShow item>": ["scene_id"] }, `
+    : '';
+
   if (compactSchema) {
     promptParts.push(
       `COMPACT SCHEMA MODE (keep output concise so EVERY required scene & beat finishes inside the token limit):
 - Keep visualConcept <= 10 words, visual (optional, <= 12 words), primaryText concise, secondaryText <= 14 words. Omit concept, top-level cast, scene focus, and scene cast; keep ONLY beat, shot, and mood per scene.
 - Output ONLY these required fields (OMIT verbose descriptions):
-{ "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, ${
+{ "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, ${briefSchemaHint}${
         hasSharedDir
           ? ''
           : '"creativeDirection": { "contentKind": "education|tech|business|story|news|how-to|abstract", "artDirection": string, "paletteRoles": { "background": hex, "backgroundAlt": hex, "surface": hex, "accent": hex, "accent2": hex, "text": hex, "muted": hex }, "transitionVocabulary": string[] }, '
@@ -1215,8 +1340,8 @@ ${tlLines}`
       : '"creativeDirection": { "contentKind": "education|tech|business|story|news|how-to|abstract", "artDirection": string, "paletteRoles": { "background": hex, "backgroundAlt": hex, "surface": hex, "accent": hex, "accent2": hex, "text": hex, "muted": hex }, "typeSystem": { "fontFamily": string, "headlineWeight": 800, "bodyWeight": 500, "headlineFloorRatio": 0.07, "bodyFloorRatio": 0.04, "captionFloorRatio": 0.032, "numberTreatment": string, "keywordEmphasis": string }, "motionLanguage": { "feel": "calm|snappy|editorial|kinetic", "easingFamily": "easeOutCubic|easeInOutCubic|easeOutQuart|spring", "movementCadence": string }, "pacing": { "hookLengthSec": number, "avgSceneLengthSec": number, "density": "spacious|balanced|dense" }, "transitionVocabulary": string[], "complexityBudget": "low|medium|high" }, ';
 
     promptParts.push(
-      `Use SHORT tokens. Optional top-level "concept" (1 sentence: setting/mood/motif) + "cast" (<=3 chars: name, skin/hair/top/bottom hex, trait<=6w; concept+cast<=60w total). Optionally set "visual" (<=12w) & "focus" (<=8w).
-Return JSON with keys: { "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, "concept"?: string, "cast"?: [{ "name": string, "skin": hex, "hair": hex, "top": hex, "bottom": hex, "trait": string }], ${directionSchemaHint}"continuityNotes": { "recurringSubjects": string[], "palette": string[], "naming": Record<string,string>, "visualStyle": string, "tone": string }, "scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
+      `Use SHORT tokens. Optional top-level "concept" (1 sentence: setting/mood/motif) + "cast" (<=3 chars: name, skin/hair/top/bottom hex, trait<=6w; concept+cast<=60w total). Optionally set "visual" (<=12w) & "focus" (<=8w).${creativeBrief && creativeBrief.mustShow.length > 0 ? ' Map EVERY mustShow item to at least one scene id in "intentCoverage".' : ''}
+Return JSON with keys: { "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, "concept"?: string, "cast"?: [{ "name": string, "skin": hex, "hair": hex, "top": hex, "bottom": hex, "trait": string }], ${briefSchemaHint}${directionSchemaHint}"continuityNotes": { "recurringSubjects": string[], "palette": string[], "naming": Record<string,string>, "visualStyle": string, "tone": string }, "scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
         analysis.inputMode === 'script' ? '"beatIds": string[], ' : '"narration": string, '
       }"beat"?: "hook|setup|escalation|pivot|reveal|twist|payoff|explain|example|proof|cta", "shot": { "size": "wide|medium|close|extreme-close|insert", "move": "push-in|pull-out|pan-left|pan-right|tilt-up|tilt-down|whip|handheld|creep|none" }, "focus"?: string, "mood"?: "day|night|golden|danger|calm|neutral", "cast"?: string[], "visualConcept": string, "primaryText": string, "secondaryText": string, "motif": string, "layout": "${layoutListText}", "camera": "push-in|pan|parallax|none", "transition": string, "transitionIn": string, "transitionOut": string, "motion": "fade-rise+float|pop+pulse|slide-left+sway|slide-right+orbit", "mainSubject": string, "emphasisTarget": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "visual"?: string, "complexity": "low|medium|high", "continuityNote"?: string }] }.`
     );
@@ -1296,6 +1421,30 @@ Do NOT regenerate already-covered scenes. Output ONLY JSON with scenes covering 
   };
 }
 
+function buildIntentCoverageRepairPrompts(params: {
+  missingItems: string[];
+  scenes: PlannedCodeScene[];
+  language: DetectedLanguage;
+  brief: CreativeBrief;
+}): { systemInstruction: string; prompt: string } {
+  const compactScenes = params.scenes.map((s) => ({
+    id: s.id,
+    label: s.label,
+    beat: s.beat,
+    visualConcept: s.visualConcept,
+    visual: s.visual,
+    primaryText: s.primaryText,
+  }));
+  return {
+    systemInstruction: `You are repairing plan intentCoverage so every explicit user brief requirement is mapped to >=1 scene in language "${params.language}". Return STRICT JSON only: { "intentCoverage": { "<mustShow item>": ["scene_id", ...] }, "sceneUpdates"?: [{ "id": "scene_id", "visualConcept"?: string, "visual"?: string, "primaryText"?: string }] }.`,
+    prompt: [
+      `Missing mustShow items:\n${params.missingItems.map((m, i) => `${i + 1}. "${m}"`).join('\n')}`,
+      `Brief Subject: ${params.brief.subject}`,
+      `Planned scenes:\n${JSON.stringify(compactScenes)}`,
+    ].join('\n\n'),
+  };
+}
+
 export function buildCodeWriterPrompts(params: {
   plan: CreativeCodePlan;
   analysis: InputAnalysis;
@@ -1305,11 +1454,17 @@ export function buildCodeWriterPrompts(params: {
   fps: VideoFps;
   hasUploadedImage: boolean;
   skillDirectionNotes?: string;
+  creativeBrief?: CreativeBrief;
 }): { systemInstruction: string; prompt: string } {
-  const { plan, aspect, width, height, fps, analysis } = params;
+  const { plan, aspect, width, height, fps, analysis, creativeBrief } = params;
   const isPortrait = aspect === '9:16' || aspect === '4:5';
   const isComplexIndicOrArabic =
     plan.language === 'bn' || plan.language === 'hi' || plan.language === 'ar';
+  const effectiveSubjectSpec = plan.subject ?? creativeBrief?.subjectSpec ?? null;
+  const briefContractBlock = creativeBrief ? formatCreativeBriefContract(creativeBrief) : '';
+  const subjectConsistencyRule = effectiveSubjectSpec
+    ? `9. SHARED SUBJECT CONSISTENCY ("${effectiveSubjectSpec.name}"): Define ONE shared top-level drawing function \`function drawSubject(ctx, api, pose, explode, light)\` (or equivalent reusable module) that draws "${effectiveSubjectSpec.name}" (${effectiveSubjectSpec.proportions}) with at least ${Math.max(6, effectiveSubjectSpec.parts.length)} distinct named parts [${effectiveSubjectSpec.parts.join(', ')}]. Accept an \`explode\` parameter (0 .. 1) that smoothly separates, rotates, and reassembles those named parts on exploded/feature beats, and reuse that exact function across every scene so the subject looks identical throughout the video.`
+    : '';
 
   const systemInstruction = `You are a Principal Motion Graphics & Canvas 2D Graphics Engineer.
 Your job is to write COMPLETE, EXECUTABLE, DETERMINISTIC JavaScript Canvas 2D rendering code for a motion graphics video.
@@ -1342,30 +1497,30 @@ RUNTIME ARGUMENTS AVAILABLE:
      * api.light: mood(name)->{bgTop,bgBottom,ambient,accent,shadow} (day|night|golden|danger|calm|neutral), vignette(ctx,state,str,col?), spot(ctx,x,y,r,{color,intensity}), cone(ctx,x,y,ang,spread,len,{color,intensity}), darkness(ctx,state,lvl,holes?), grain(ctx,state,amt), flash(ctx,state,alpha,col?).
      * api.transition(ctx, state, t, start, end, transIn, transOut, drawFn, opts?) -> info {active,visible,localT,duration,progress,enter,exit,opacity}. Presets: crossfade|accent-wipe|slide-left|scale-through|wipe-up|zoom-in|cut|flash-cut|dip-to-black. Pass {accentColor} in opts.
      * api.cam(ctx, state, localT, dur, mode, fn, opts?) & api.cam.layer(ctx, state, localT, dur, depth, fn) remain available.
-     * api.motion: entrance(localT,preset,opts?), idle(localT,preset,opts?), emphasis(localT,dur,preset,opts?), exit(localT,dur,preset,opts?), stagger(idx,localT,opts?), captionWords(ctx,text,rect,opts?).
+     * api.motion: entrance(localT,preset,opts?), idle(localT,preset,opts?), emphasis(localT,dur,preset,opts?), exit(localT,dur,preset,opts?), stagger(idx,localT,opts?).
      * api.layout(name, state, opts?) -> {name,isPortrait,align,safe,badge,title,hero,caption,stage,accentBar} (use ONLY for text/chart/infographic scenes; portrait: centered-hero|stacked-zones|split-vertical|data-stage|rule-of-thirds|poster; landscape: split-left|centered-hero|split-right|data-stage|rule-of-thirds|poster).
      * api.timeline (read-only; contract docs/SYNC_CONTRACT.md): .sentences ([{index,text,start,end,words}]), .at(t)->{index,text,progress,start,end}|null, .nextCut(t)->number|null, .isPause(t)->boolean. Scene boundaries MUST snap to api.timeline sentence boundaries. Never hardcode timings that contradict the timeline.
    - Containers & Text: getSafeRect(state,opts?), drawCard(ctx,rect,opts)->inner, drawTextInRect(ctx,text,rect,opts), drawTextBox, measureTextBox, roundRect, drawPolygon, drawArrow, drawProgressRing, drawGridBackground, drawGlowOrb, drawCoverImage, fontStack, sceneTiming.
 
-SCENE = SHOT LOOP (world & actors inside api.shot; captions & titles in screen space after):
+SCENE = SHOT LOOP (world & actors inside api.shot; brief-requested screen titles after):
   for (const sc of SCENES) {
     api.transition(ctx, state, state.t, sc.start, sc.end, sc.transitionIn, sc.transitionOut, function(info) {
       api.shot(ctx, state, info.localT, info.duration, sc.shot, function() {
-        // Draw oversized sky/room (-0.6W..1.6W) using api.light.mood(...), reusable props, api.actor.castShadow + api.actor.draw, and api.light.spot/cone/darkness
+        // Draw oversized sky/room (-0.6W..1.6W) using api.light.mood(...), reusable props, drawSubject(...), api.actor.castShadow + api.actor.draw, and api.light.spot/cone/darkness
       });
-      // Screen-space captions/titles AFTER api.shot using api.getSafeRect, api.drawCard + api.motion.captionWords / api.drawTextInRect (use api.layout ONLY for text/chart/infographic scenes)
+      // Screen-space titles ONLY when the brief asks for them, AFTER api.shot using api.getSafeRect, api.drawCard + api.drawTextInRect (use api.layout ONLY for text/chart/infographic scenes)
     }, { accentColor: PAL.accent });
   }
 
 NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
 1. NEVER use window, document, globalThis, self, fetch, XMLHttpRequest, WebSocket, localStorage, indexedDB, eval, Function, import, export, setTimeout, setInterval, requestAnimationFrame, navigator, location, __proto__, constructor, prototype, or HTML tags.
 2. MUST BE 100% DETERMINISTIC from state.t: Precompute static particle/node arrays ONCE at top level using api.createRng(12345). Inside renderFrame(ctx, state, api), NEVER mutate shared global scene arrays or depend on previous frames.
-3. DIRECTED SHOT VARIETY & SAFE SCREEN OVERLAYS: Vary \`shot.size\` and \`shot.move\` via \`api.shot\` (never repeat the same \`size\` AND \`move\` twice in a row; for 6+ scenes include at least one \`wide\` and one \`close\` or \`extreme-close\`). Draw captions/HUD after \`api.shot\` inside \`api.getSafeRect(state)\`; use \`api.layout(sc.layout, state)\` ONLY on text/chart/infographic scenes. Keep entrance travel <= safe.S * 0.05.
-4. CARDS & INTERNAL PADDING: Whenever drawing a card, call \`const inner = api.drawCard(ctx, cardRect, ...)\` and render text inside \`inner\` using \`api.drawTextInRect\` or \`api.motion.captionWords\`. Never place text at \`card.x\` with \`align: 'center'\`.
+3. DIRECTED SHOT VARIETY & SAFE SCREEN OVERLAYS: Vary \`shot.size\` and \`shot.move\` via \`api.shot\` (never repeat the same \`size\` AND \`move\` twice in a row; for 6+ scenes include at least one \`wide\` and one \`close\` or \`extreme-close\`). Do NOT draw captions, subtitles, narration text, or lower-third cards. Screen text is allowed ONLY when the brief asks for it (product name, a 1-3 word feature title, price, call to action), must never cover the subject, and must stay inside api.getSafeRect. Use \`api.layout(sc.layout, state)\` ONLY on text/chart/infographic scenes. Keep entrance travel <= safe.S * 0.05.
+4. CARDS, ACCENTS & INTERNAL PADDING: Whenever drawing a card, call \`const inner = api.drawCard(ctx, cardRect, ...)\` and render text inside \`inner\` using \`api.drawTextInRect\`. Never place text at \`card.x\` with \`align: 'center'\`, and NEVER let an accent bar or decoration overlap the first glyphs of a title (leave a clear gap after any accent line).
 5. CONTINUOUS MOTION, WORLD CONSISTENCY & HOOK: Keep every scene alive with \`api.shot\` (never frozen >1s), consistent \`api.actor\` \`colors\` for recurring characters, consistent \`api.light.mood\` (shift only on story beats), and an immediate hook visible on frame 0 (\`t = 0\`, e.g. \`cut\` entry or lit opening).
-6. ZERO BLANK FRAMES & REAL TRANSITIONS: Paint a full opaque multi-stop background gradient across [0, duration] BEFORE drawing scenes. Execute each scene's planned \`transitionIn\` / \`transitionOut\` through \`api.transition(...)\` (not raw opacity fade alone!).
+6. ZERO BLANK FRAMES & REAL TRANSITIONS: Paint a full opaque multi-stop background gradient across [0, duration] BEFORE drawing scenes, and never let the whole screen flash white/grey unless \`flash-cut\` is planned. Execute each scene's planned \`transitionIn\` / \`transitionOut\` through \`api.transition(...)\`.
 7. BESPOKE CANVAS 2D PRIMITIVES: Match each scene's \`visualMedium\`, \`motif\`, and optional \`visual\`. Every object is drawn in code from Canvas 2D primitives (paths, arcs, gradients, shadows); define each recurring object once as a function and reuse it so it looks the same across scenes.
-8. TYPOGRAPHY & LANGUAGE SAFETY: Use \`api.drawTextInRect\`, \`api.motion.captionWords\`, or \`api.drawTextBox\` with \`fontFamily: "${plan.fontFamily}"\`, \`language: "${plan.language}"\`, ${isComplexIndicOrArabic ? 'lineHeight >= 1.34' : 'lineHeight >= 1.24'}, readable mobile font sizes (titles >= \`safe.S * 0.052\`, body >= \`safe.S * 0.032\`), and NEVER emit raw \`ctx.fillText\` or English placeholder text inside non-English scenes.`;
+8. TYPOGRAPHY & LANGUAGE SAFETY: Use \`api.drawTextInRect\` or \`api.drawTextBox\` with \`fontFamily: "${plan.fontFamily}"\`, \`language: "${plan.language}"\`, ${isComplexIndicOrArabic ? 'lineHeight >= 1.34' : 'lineHeight >= 1.24'}, readable mobile font sizes (titles >= \`safe.S * 0.052\`, body >= \`safe.S * 0.032\`), and NEVER emit raw \`ctx.fillText\` or English placeholder text inside non-English scenes.${subjectConsistencyRule ? `\n${subjectConsistencyRule}` : ''}`;
 
   const compactDirection = plan.creativeDirection
     ? {
@@ -1424,6 +1579,7 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
       visualStyle: plan.visualStyle,
       ...(plan.concept ? { concept: plan.concept } : {}),
       ...(plan.cast && plan.cast.length > 0 ? { cast: plan.cast } : {}),
+      ...(effectiveSubjectSpec ? { subject: effectiveSubjectSpec } : {}),
       ...(compactDirection ? { creativeDirection: compactDirection } : {}),
       ...(plan.continuityNotes ? { continuityNotes: plan.continuityNotes } : {}),
       scenes: compactScenes,
@@ -1464,12 +1620,16 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
     params.skillDirectionNotes
       ? `Skill Visual Direction:\n${params.skillDirectionNotes}`
       : '',
+    briefContractBlock,
+    effectiveSubjectSpec
+      ? `SUBJECT FUNCTION CONTRACT:\nImplement a shared \`function drawSubject(ctx, api, pose, explode, light)\` drawing "${effectiveSubjectSpec.name}" (${effectiveSubjectSpec.proportions}) with its ${Math.max(6, effectiveSubjectSpec.parts.length)} distinct parts (${effectiveSubjectSpec.parts.join(', ')}), where \`explode\` in [0..1] visibly separates, rotates, and reassembles parts cleanly inside api.getSafeRect. Call \`drawSubject\` in every scene showing "${effectiveSubjectSpec.name}".`
+      : '',
     directionContractBlock,
     `Match each scene's \`beat\`, \`shot\`, \`focus\`, \`mood\`, \`cast\`, \`visualMedium\`, and \`visual\`:
-- Draw every scene with \`api.shot(ctx, state, info.localT, info.duration, sc.shot, ...)\` honoring \`sc.shot.size\` & \`sc.shot.move\`.
+- Draw every scene with \`api.shot(ctx, state, info.localT, info.duration, sc.shot, ...)\` honoring \`sc.shot.size\` & \`sc.shot.move\` while keeping the subject inside \`api.getSafeRect(state)\`.
 - Call \`api.light.mood(sc.mood)\` for backdrop & ambient lighting; make \`sc.focus\` the largest, brightest element in the shot.
-- Pass identical \`api.actor\` \`colors\` matching the named top-level \`cast\` entry across scenes; place captions in screen space AFTER \`api.shot\`.
-- Use \`api.layout\` inside \`L.hero\`/\`L.stage\` for "chart"/"diagram"/"comparison"/"ui_demo", or \`api.motion.captionWords\` for "kinetic_type"/"text_only".`,
+- Pass identical \`api.actor\` \`colors\` matching the named top-level \`cast\` entry across scenes. Do NOT draw captions, subtitles, narration text, or lower-third cards; render brief-requested product/feature/CTA text ONLY inside \`api.getSafeRect(state)\` without covering the subject or overlapping accent bars.
+- Use \`api.layout\` inside \`L.hero\`/\`L.stage\` for "chart"/"diagram"/"comparison"/"ui_demo", and keep kinetic display headlines clean inside \`api.getSafeRect(state)\` for "kinetic_type"/"text_only".`,
     beatIntelBlock,
     plan.timeline && plan.timeline.sentences.length > 0
       ? `Voice/Script Timeline Contract (docs/SYNC_CONTRACT.md — read at runtime via api.timeline; total=${plan.timeline.duration}s):\n${plan.timeline.sentences
@@ -1478,7 +1638,7 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
           .join('\n')}`
       : '',
     `Creative Plan JSON:\n${planJson}`,
-    `Remember: Output ONLY valid strict-mode JavaScript defining top-level helpers/constants and \`function renderFrame(ctx, state, api)\`. Use \`api.transition\`, \`api.shot\`, \`api.actor\`, \`api.light\`, \`api.motion\`, \`api.timeline\`, \`api.drawCard\`, and \`api.drawTextInRect\` (and \`api.layout\` for text/chart scenes). Scene boundaries MUST snap to api.timeline sentence boundaries. Do NOT wrap in markdown backticks if possible, and do NOT emit import/export or forbidden browser globals.`,
+    `Remember: Output ONLY valid strict-mode JavaScript defining top-level helpers/constants and \`function renderFrame(ctx, state, api)\`. Use \`api.transition\`, \`api.shot\`, \`api.actor\`, \`api.light\`, \`api.motion\`, \`api.timeline\`, \`api.drawCard\`, and \`api.drawTextInRect\` (and \`api.layout\` for text/chart scenes). Do NOT draw captions/subtitles/lower-third cards. Scene boundaries MUST snap to api.timeline sentence boundaries. Do NOT wrap in markdown backticks if possible, and do NOT emit import/export or forbidden browser globals.`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -1489,6 +1649,9 @@ NON-NEGOTIABLE ENGINEERING & SECURITY CONSTRAINTS:
 function summarizePlanDirectingBrief(plan: CreativeCodePlan): string {
   const parts: string[] = [];
   if (plan.concept) parts.push(`Concept: ${plan.concept}`);
+  if (plan.subject) {
+    parts.push(`Shared subject: ${plan.subject.name} (${plan.subject.parts.length} parts)`);
+  }
   if (plan.cast && plan.cast.length > 0) {
     parts.push(
       `Cast colors: ${plan.cast
@@ -1514,21 +1677,26 @@ export function buildRepairPrompt(params: {
   width: number;
   height: number;
   skillDirectionNotes?: string;
+  creativeBrief?: CreativeBrief;
 }): { systemInstruction: string; prompt: string } {
   const directionNote = params.skillDirectionNotes
     ? `\n\nCreative Direction Notes (advisory style/look only — never override target language, script facts/completeness, or safety contract):\n${params.skillDirectionNotes}`
+    : '';
+  const briefNote = params.creativeBrief
+    ? `\n\n${formatCreativeBriefContract(params.creativeBrief)}`
     : '';
   const shotBrief = summarizePlanDirectingBrief(params.plan);
   return {
     systemInstruction: `You are repairing an HTML5 Canvas 2D \`renderFrame(ctx, state, api)\` JavaScript module.
 Fix ALL reported syntax/security/runtime/layout/clipping/padding/overlap issues while keeping all scenes, \`api.shot\` (\`shot.size\`/\`shot.move\`), \`api.actor\` (\`cast\` colors), \`api.light.mood\` (\`mood\`), \`beat\`, \`focus\`, \`concept\`, and target language (${params.plan.language}) intact.
+Do NOT draw captions, subtitles, narration text, or lower-third cards. Screen text is allowed ONLY when the brief asks for it (product name, a 1-3 word feature title, price, call to action), must never cover the subject, and must stay inside api.getSafeRect. Screen text must never overlap any accent line.
 When fixing text clipping, card padding, or overlap issues, render text inside \`api.getSafeRect(state)\` (or \`api.layout(sc.layout, state)\` for text/chart scenes) with \`const inner = api.drawCard(ctx, cardRect, ...)\` and \`api.drawTextInRect(ctx, text, inner, opts)\` with \`lineHeight >= 1.34\` for Bengali/Hindi/Arabic.
 Output ONLY the complete repaired JavaScript code (no markdown fences, no prose).`,
-    prompt: `Errors to fix:\n${params.errors.map((e, i) => `${i + 1}. ${e}`).join('\n')}\n\nTarget dimensions: ${params.width}x${params.height}, duration: ${params.plan.totalDuration}s.${shotBrief ? `\n${shotBrief}` : ''}${directionNote}\n\nBroken Code:\n${params.brokenCode}`,
+    prompt: `Errors to fix:\n${params.errors.map((e, i) => `${i + 1}. ${e}`).join('\n')}\n\nTarget dimensions: ${params.width}x${params.height}, duration: ${params.plan.totalDuration}s.${shotBrief ? `\n${shotBrief}` : ''}${directionNote}${briefNote}\n\nBroken Code:\n${params.brokenCode}`,
   };
 }
 
-function buildBestPolishPrompt(params: {
+export function buildBestPolishPrompt(params: {
   code: string;
   plan: CreativeCodePlan;
   analysis: InputAnalysis;
@@ -1536,7 +1704,7 @@ function buildBestPolishPrompt(params: {
   const shotBrief = summarizePlanDirectingBrief(params.plan);
   return {
     systemInstruction: `You are a Lead Motion Designer reviewing an executable Canvas 2D video program.
-Upgrade visual directing using \`api.shot\`, \`api.actor\`, \`api.light\`, \`api.transition\` (including \`cut\`, \`flash-cut\`, \`dip-to-black\`), \`api.motion\` (\`entrance\`, \`idle\`, \`emphasis\`, \`stagger\`, \`captionWords\`), and \`api.layout\` (for text/chart scenes). Preserve planned \`concept\`, \`cast\` colors, \`beat\`, \`shot\` (\`size\`/\`move\`), \`focus\`, \`mood\`, and scene \`cast\`, keep \`sc.focus\` largest/brightest, keep captions in screen space after \`api.shot\`, and respect \`api.getSafeRect(state)\` and \`api.drawCard\` padding.
+Upgrade visual directing using \`api.shot\`, \`api.actor\`, \`api.light\`, \`api.transition\` (including \`cut\`, \`flash-cut\`, \`dip-to-black\`), \`api.motion\` (\`entrance\`, \`idle\`, \`emphasis\`, \`stagger\`), and \`api.layout\` (for text/chart scenes). Preserve planned \`concept\`, \`cast\` colors, \`beat\`, \`shot\` (\`size\`/\`move\`), \`focus\`, \`mood\`, and scene \`cast\`, keep \`sc.focus\` largest/brightest, keep screen-space titles out of captions/lower-thirds (no captions/subtitles/lower-third cards; only brief-requested titles inside \`api.getSafeRect(state)\` not covering the subject or accent bars), and respect \`api.drawCard\` padding.
 Ensure all content matches language "${params.plan.language}" without English placeholders and preserves original script meaning.
 Keep \`function renderFrame(ctx, state, api)\` deterministic and strictly free of DOM/browser globals.
 Output ONLY the complete upgraded JavaScript code.`,
@@ -1562,13 +1730,14 @@ function validateAndSmokeTest(params: {
   height: number;
   fps: VideoFps;
   lowEndMode?: boolean;
-}): { ok: boolean; code: string; errors: string[] } {
+}): { ok: boolean; code: string; errors: string[]; qualityFlags: FrameQualityFlag[] } {
   const validation = validateGeneratedVideoCode(params.rawCode);
   if (!validation.ok) {
     return {
       ok: false,
       code: validation.sanitizedCode,
       errors: validation.errors,
+      qualityFlags: [],
     };
   }
 
@@ -1581,6 +1750,7 @@ function validateAndSmokeTest(params: {
       ok: false,
       code: validation.sanitizedCode,
       errors: contentIssues,
+      qualityFlags: [],
     };
   }
 
@@ -1614,12 +1784,21 @@ function validateAndSmokeTest(params: {
     },
     sceneMidpoints,
     transitionSamples,
+    scenes: params.plan.scenes.map((s) => ({
+      id: s.id,
+      start: s.start,
+      end: s.end,
+      visualNeed: s.visualNeed,
+      transitionIn: s.transitionIn,
+      transitionOut: s.transitionOut,
+    })),
   });
 
   return {
     ok: smoke.ok,
     code: validation.sanitizedCode,
     errors: smoke.errors,
+    qualityFlags: smoke.qualityFlags ?? [],
   };
 }
 
@@ -2236,6 +2415,25 @@ export async function runCodeToVideoEngine(
 
   const checkpointStore: CheckpointPersistenceAdapter | undefined = input.checkpointStore;
   const inputTimelineHash = computeTimelineHash(input.timeline);
+  const briefMode =
+    input.creativeBriefMode === 'off' ||
+    input.creativeBriefMode === 'ai' ||
+    input.creativeBriefMode === 'fallback_only'
+      ? input.creativeBriefMode
+      : !input.transport && !input.provider
+        ? 'ai'
+        : 'off';
+
+  let candidateCheckpoint: GenerationCheckpoint | null = input.resumeCheckpoint ?? null;
+  if (!candidateCheckpoint && !input.forceRestart && checkpointStore) {
+    try {
+      candidateCheckpoint = await checkpointStore.loadLatest();
+    } catch {
+      candidateCheckpoint = null;
+    }
+  }
+
+  const candidateBriefHash = candidateCheckpoint?.inputSnapshot?.creativeBriefHash ?? undefined;
   const fingerprintInput = {
     title: input.title,
     inputMode: isolated.resolvedInputMode,
@@ -2251,19 +2449,11 @@ export async function runCodeToVideoEngine(
     styleId: input.styleCard?.id ?? 'auto',
     uploadedImageId: input.uploadedImageId || null,
     ...(inputTimelineHash ? { timelineHash: inputTimelineHash } : {}),
+    ...(candidateBriefHash ? { creativeBriefHash: candidateBriefHash } : {}),
   };
 
   let checkpoint: GenerationCheckpoint;
   let resumedFromStage: GenerationStageId | null = null;
-
-  let candidateCheckpoint: GenerationCheckpoint | null = input.resumeCheckpoint ?? null;
-  if (!candidateCheckpoint && !input.forceRestart && checkpointStore) {
-    try {
-      candidateCheckpoint = await checkpointStore.loadLatest();
-    } catch {
-      candidateCheckpoint = null;
-    }
-  }
 
   if (candidateCheckpoint && !input.forceRestart) {
     const compat = validateCheckpointCompatibility(
@@ -2354,6 +2544,7 @@ export async function runCodeToVideoEngine(
   let polishMeta: SkillPolishMeta | undefined;
   let skillDirectionNotes = '';
   let skillLookHint: LookId | undefined;
+  let creativeBrief: CreativeBrief | undefined;
   let analysis!: InputAnalysis;
   let creativePlan!: CreativeCodePlan;
   let modelUsed = resolvedInitialModel;
@@ -2374,6 +2565,7 @@ export async function runCodeToVideoEngine(
       skillDirectionNotes = saved.skillDirectionNotes;
       skillLookHint = saved.skillLookHint;
       polishMeta = saved.polishMeta as SkillPolishMeta | undefined;
+      creativeBrief = saved.creativeBrief;
       analysis = saved.analysis;
       report.requestedDurationSec = analysis.targetSeconds;
 
@@ -2527,6 +2719,74 @@ export async function runCodeToVideoEngine(
           targetDuration: stage1DurationEst,
         });
 
+      if (briefMode !== 'off' && analysis.sourceText.trim()) {
+        emitProgress({
+          stage: 'plan',
+          stageLabel: 'Understanding your idea',
+          message: 'Understanding your idea...',
+          percent: 7,
+          modelUsed: resolvedInitialModel,
+        });
+
+        try {
+          if (briefMode === 'fallback_only') {
+            creativeBrief = buildFallbackCreativeBrief({
+              userText: analysis.sourceText,
+              mode: resolvedMode,
+              language: analysis.language,
+              voiceEnabled: input.voiceEnabled !== false,
+              styleName: input.styleCard?.name,
+            });
+          } else {
+            const briefRes = await generateCreativeBrief({
+              userText: analysis.sourceText,
+              mode: resolvedMode,
+              language: analysis.language,
+              targetSeconds: stage1DurationEst,
+              aspect: input.aspect,
+              voiceEnabled: input.voiceEnabled !== false,
+              styleName: input.styleCard?.name,
+              primaryModel: input.model,
+              availableModels: availModels,
+              backupEnabled: Boolean(input.backupEnabled),
+              fallbackOrder: input.fallbackOrder ?? [],
+              provider,
+              transport: input.transport,
+              report,
+              signal: input.signal,
+              deadline,
+              suppressSwitchToast: input.suppressSwitchToast,
+            });
+            creativeBrief = briefRes.brief;
+            if (briefRes.warning) {
+              report.addWarning(briefRes.warning);
+            }
+          }
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            throw err;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          report.addWarning(`Creative brief step skipped after error: ${msg}`);
+          creativeBrief = buildFallbackCreativeBrief({
+            userText: analysis.sourceText,
+            mode: resolvedMode,
+            language: analysis.language,
+            voiceEnabled: input.voiceEnabled !== false,
+            styleName: input.styleCard?.name,
+          });
+        }
+      }
+
+      const briefHash = computeCreativeBriefHash(creativeBrief);
+      if (briefHash) {
+        checkpoint.inputSnapshot.creativeBriefHash = briefHash;
+        checkpoint.inputFingerprint = computeInputFingerprint({
+          ...fingerprintInput,
+          creativeBriefHash: briefHash,
+        });
+      }
+
       checkpoint.stages.understand = {
         ...checkpoint.stages.understand,
         status: 'COMPLETED',
@@ -2539,6 +2799,7 @@ export async function runCodeToVideoEngine(
           skillDirectionNotes,
           ...(skillLookHint ? { skillLookHint } : {}),
           ...(polishMeta ? { polishMeta } : {}),
+          ...(creativeBrief ? { creativeBrief } : {}),
           analysis,
           timeline: stage1Timeline,
         },
@@ -2739,6 +3000,7 @@ export async function runCodeToVideoEngine(
               aspect: input.aspect,
               hasUploadedImage,
               sharedCreativeDirection: basePlanHeader?.creativeDirection,
+              subjectSpec: creativeBrief?.subjectSpec,
               skillApplied: Boolean(polishMeta?.applied),
               skillDirection: polishMeta?.skillBrief?.direction,
               skillDirectionNotes: skillDirectionNotes || undefined,
@@ -2753,6 +3015,7 @@ export async function runCodeToVideoEngine(
               hasUploadedImage,
               skillDirectionNotes: skillDirectionNotes || undefined,
               skillLookHint,
+              creativeBrief,
               segmentContext: {
                 segment,
                 beats: segBeats,
@@ -2857,6 +3120,7 @@ export async function runCodeToVideoEngine(
           visualStyle: header.visualStyle,
           ...(header.concept ? { concept: header.concept } : {}),
           ...(header.cast ? { cast: header.cast } : {}),
+          ...(creativeBrief?.subjectSpec ? { subject: creativeBrief.subjectSpec } : {}),
           ...(header.creativeDirection ? { creativeDirection: header.creativeDirection } : {}),
           scenes: normalizedStitched,
           continuityNotes: header.continuityNotes,
@@ -2883,6 +3147,7 @@ export async function runCodeToVideoEngine(
               : {}),
             aspect: input.aspect,
             hasUploadedImage,
+            subjectSpec: creativeBrief?.subjectSpec,
             skillApplied: Boolean(polishMeta?.applied),
             skillDirection: polishMeta?.skillBrief?.direction,
             skillDirectionNotes: skillDirectionNotes || undefined,
@@ -2897,6 +3162,7 @@ export async function runCodeToVideoEngine(
             hasUploadedImage,
             skillDirectionNotes: skillDirectionNotes || undefined,
             skillLookHint,
+            creativeBrief,
             timeline: activeTimeline,
           },
           signal: input.signal,
@@ -2918,6 +3184,128 @@ export async function runCodeToVideoEngine(
         if (parsedSingle.directionFallbackUsed) anyDirectionFallbackUsed = true;
         if (parsedSingle.missingOptionalSceneFields) anyMissingOptionalSceneFields = true;
         creativePlan = parsedSingle;
+      }
+
+      // Brief mustShow intentCoverage verification (+ ONE targeted repair pass if unmapped)
+      if (creativeBrief && creativeBrief.mustShow.length > 0) {
+        let intentEval = evaluateIntentCoverage({
+          mustShow: creativeBrief.mustShow,
+          scenes: creativePlan.scenes,
+          intentCoverage: creativePlan.intentCoverage,
+        });
+
+        if (
+          intentEval.missingItems.length > 0 &&
+          !deadline.isExpired(6000) &&
+          briefMode !== 'off'
+        ) {
+          emitProgress({
+            stage: 'plan',
+            stageLabel: 'Planning video',
+            message: `Aligning ${intentEval.missingItems.length} brief requirement(s)...`,
+            percent: 21,
+            modelUsed,
+          });
+          try {
+            const intentPrompts = buildIntentCoverageRepairPrompts({
+              missingItems: intentEval.missingItems,
+              scenes: creativePlan.scenes,
+              language: analysis.language,
+              brief: creativeBrief,
+            });
+            const repairCap = resolveCappedModelOutputTokenLimit(
+              modelUsed || input.model || resolvedInitialModel,
+              availModels,
+              1800
+            );
+            const intentCall = await executeStreamTextCall({
+              label: 'code-video-plan-intent-repair',
+              stage: 'Planning video',
+              prompt: intentPrompts.prompt,
+              systemInstruction: intentPrompts.systemInstruction,
+              model: modelUsed || input.model,
+              maxOutputTokens: repairCap,
+              temperature: 0.25,
+              responseMimeType: 'application/json',
+              signal: input.signal,
+              suppressSwitchToast: input.suppressSwitchToast,
+              backupEnabled: input.backupEnabled,
+              fallbackOrder: input.fallbackOrder,
+              deadline,
+              report,
+              provider,
+              transport: input.transport,
+              candidateCount: 1,
+              callTimeoutMs: 32_000,
+              firstTokenTimeoutMs: 18_000,
+              idleTimeoutMs: 16_000,
+            });
+            report.recordCall(
+              intentCall.res,
+              'code-video-plan-intent-repair',
+              intentCall.startAbsMs,
+              false,
+              'Planning video',
+              repairCap
+            );
+
+            const intentJson = JSON.parse(extractJsonObjectText(intentCall.res.text)) as Record<
+              string,
+              unknown
+            >;
+            const validSceneIds = new Set(creativePlan.scenes.map((s) => s.id));
+            const repairedMap = normalizeIntentCoverageMap(
+              intentJson.intentCoverage,
+              validSceneIds
+            );
+            if (repairedMap) {
+              creativePlan.intentCoverage = {
+                ...(creativePlan.intentCoverage ?? {}),
+                ...repairedMap,
+              };
+            }
+            if (Array.isArray(intentJson.sceneUpdates)) {
+              const updatesById = new Map<string, Record<string, unknown>>();
+              for (const u of intentJson.sceneUpdates) {
+                if (u && typeof u === 'object' && typeof (u as Record<string, unknown>).id === 'string') {
+                  updatesById.set(String((u as Record<string, unknown>).id), u as Record<string, unknown>);
+                }
+              }
+              creativePlan.scenes = creativePlan.scenes.map((sc) => {
+                const up = updatesById.get(sc.id);
+                if (!up) return sc;
+                return {
+                  ...sc,
+                  ...(typeof up.visualConcept === 'string' && up.visualConcept.trim()
+                    ? { visualConcept: up.visualConcept.trim() }
+                    : {}),
+                  ...(typeof up.visual === 'string' && up.visual.trim()
+                    ? { visual: up.visual.trim().slice(0, 120) }
+                    : {}),
+                  ...(typeof up.primaryText === 'string' && up.primaryText.trim()
+                    ? { primaryText: up.primaryText.trim() }
+                    : {}),
+                };
+              });
+            }
+            intentEval = evaluateIntentCoverage({
+              mustShow: creativeBrief.mustShow,
+              scenes: creativePlan.scenes,
+              intentCoverage: creativePlan.intentCoverage,
+            });
+          } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') throw err;
+            report.addWarning(
+              `Intent coverage plan repair skipped: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        }
+
+        if (intentEval.missingItems.length > 0) {
+          report.addWarning(
+            `Brief items not mapped in intentCoverage after plan step: ${intentEval.missingItems.join('; ')}`
+          );
+        }
       }
 
       // Beat & fact coverage verification (Script mode) + ONE targeted repair if beats were dropped
@@ -3526,6 +3914,7 @@ export async function runCodeToVideoEngine(
           fps,
           hasUploadedImage,
           skillDirectionNotes: skillDirectionNotes || undefined,
+          creativeBrief,
         });
 
         const writeTimeoutMs =
@@ -3801,6 +4190,7 @@ export async function runCodeToVideoEngine(
           width,
           height,
           skillDirectionNotes: skillDirectionNotes || undefined,
+          creativeBrief,
         });
 
         const repairMaxOut = resolveCappedModelOutputTokenLimit(
@@ -3943,6 +4333,100 @@ export async function runCodeToVideoEngine(
             modelChain: [...report.modelChain],
             switchReasons: [...report.switchReasons],
           }
+        );
+      }
+
+      if (currentCheck.qualityFlags.length > 0 && !deadline.isExpired(6000)) {
+        emitProgress({
+          stage: 'scenes',
+          stageLabel: 'Improving visual quality',
+          message: `Fixing ${currentCheck.qualityFlags.length} frame quality issue(s)...`,
+          percent: 88,
+          totalScenes: creativePlan.scenes.length,
+          modelUsed,
+        });
+
+        try {
+          const qualityTargetModel = modelUsed || input.model || resolvedInitialModel;
+          const qualityPrompts = buildRepairPrompt({
+            brokenCode: currentCheck.code,
+            errors: currentCheck.qualityFlags.map((f) => `[${f.code}] ${f.message}`),
+            plan: creativePlan,
+            width,
+            height,
+            skillDirectionNotes: skillDirectionNotes || undefined,
+            creativeBrief,
+          });
+          const qualityMaxOut = resolveCappedModelOutputTokenLimit(
+            qualityTargetModel,
+            availModels,
+            8192
+          );
+          const qualityCall = await executeStreamTextCall({
+            label: 'code-video-quality-repair',
+            stage: 'Improving visual quality',
+            prompt: qualityPrompts.prompt,
+            systemInstruction: qualityPrompts.systemInstruction,
+            model: qualityTargetModel,
+            maxOutputTokens: qualityMaxOut,
+            temperature: 0.2,
+            responseMimeType: 'text/plain',
+            signal: input.signal,
+            suppressSwitchToast: input.suppressSwitchToast,
+            backupEnabled: input.backupEnabled,
+            fallbackOrder: input.fallbackOrder,
+            deadline,
+            report,
+            provider,
+            transport: input.transport,
+            candidateCount,
+            callTimeoutMs: Math.max(70_000, CODE_VIDEO_STAGE_BUDGET_MS.repairAllowance),
+            firstTokenTimeoutMs: 35_000,
+            idleTimeoutMs: 22_000,
+          });
+          report.recordCall(
+            qualityCall.res,
+            'code-video-quality-repair',
+            qualityCall.startAbsMs,
+            false,
+            'Improving visual quality',
+            qualityMaxOut
+          );
+          report.qualityFixes += 1;
+
+          const qCheck = validateAndSmokeTest({
+            rawCode: qualityCall.res.text,
+            plan: creativePlan,
+            aspect: input.aspect,
+            width,
+            height,
+            fps,
+            lowEndMode: Boolean(input.lowEndMode),
+          });
+          if (qCheck.ok) {
+            currentCheck = qCheck;
+            modelUsed = qualityCall.res.modelUsed || qualityTargetModel;
+            if (qCheck.qualityFlags.length > 0) {
+              report.addWarning(
+                `Frame quality flags remaining after repair: ${qCheck.qualityFlags.map((f) => f.message).join(' | ')}`
+              );
+            }
+          } else {
+            report.addWarning(
+              `Optional frame quality repair output failed verification (${qCheck.errors[0] || 'invalid'}); kept previous verified code.`
+            );
+          }
+        } catch (err) {
+          if ((err instanceof DOMException && err.name === 'AbortError') || err instanceof LlmAuthError) {
+            throw err;
+          }
+          report.addWarning(
+            `Optional frame quality repair skipped (${err instanceof Error ? err.message : String(err)}); kept previous verified code.`
+          );
+        }
+      } else if (currentCheck.qualityFlags.length > 0) {
+        report.addWarning(
+          `Frame quality flags noted: ${currentCheck.qualityFlags.map((f) => f.message).join(' | ')}`
         );
       }
 
@@ -4269,6 +4753,7 @@ export async function runCodeToVideoEngine(
         sceneCount: scenesSummary.length,
         ...(describeNarrations.length > 0 ? { describeNarrations } : {}),
         ...(creativePlan.timeline ? { timeline: creativePlan.timeline } : {}),
+        ...(creativeBrief ? { creativeBrief } : {}),
       },
       modelUsed,
       ...(polishMeta ? { polishMeta } : {}),

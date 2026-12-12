@@ -32,6 +32,11 @@ import { LlmAuthError, LlmBadResponseError, LlmError, LlmNetworkError, LlmOverlo
 import { validateGeneratedVideoCode } from './codeValidator';
 import { GeneratedVideoCode, GeneratedVideoCodeSchema } from './types';
 import { type VoiceTimeline, VoiceTimelineSchema } from '@/lib/sync/voiceTimeline';
+import {
+  type CreativeBrief,
+  type CreativeBriefSubjectSpec,
+  CreativeBriefSchema,
+} from '@/lib/engine/creativeBriefSchema';
 
 export const CHECKPOINT_VERSION = 1 as const;
 export const CHECKPOINT_FINGERPRINT_VERSION = 4 as const;
@@ -116,6 +121,8 @@ export interface CheckpointCreativePlan {
   visualStyle: string;
   concept?: string;
   cast?: CastMember[];
+  subject?: CreativeBriefSubjectSpec | null;
+  intentCoverage?: Record<string, string[]>;
   creativeDirection?: CreativeDirection;
   scenes: CheckpointPlannedScene[];
   continuityNotes?: ContinuityNotes;
@@ -141,6 +148,7 @@ export interface UnderstandStageOutput {
   skillDirectionNotes: string;
   skillLookHint?: LookId;
   polishMeta?: CheckpointSkillPolishMeta;
+  creativeBrief?: CreativeBrief;
   analysis: InputAnalysis;
   timeline?: VoiceTimeline;
 }
@@ -189,6 +197,7 @@ export interface CheckpointInputSnapshot {
   styleId?: string | null;
   uploadedImageId?: string | null;
   timelineHash?: string | null;
+  creativeBriefHash?: string | null;
 }
 
 export interface GenerationCheckpoint {
@@ -247,6 +256,7 @@ export interface FingerprintInputParams {
   styleId?: string | null;
   uploadedImageId?: string | null;
   timelineHash?: string | null;
+  creativeBriefHash?: string | null;
 }
 
 const StageExecutionStatusSchema = z.enum([
@@ -286,6 +296,7 @@ const UnderstandOutputSchema = z.object({
   skillDirectionNotes: z.string(),
   skillLookHint: z.string().optional(),
   polishMeta: z.record(z.string(), z.unknown()).optional(),
+  creativeBrief: CreativeBriefSchema.optional(),
   analysis: z.object({
     language: z.enum(['bn', 'hi', 'ar', 'en']),
     sourceText: z.string(),
@@ -312,6 +323,12 @@ const CastMemberSchema = z.object({
   trait: z.string().optional(),
 });
 
+const SubjectSpecPlanSchema = z.object({
+  name: z.string().min(1),
+  parts: z.array(z.string()).catch([]),
+  proportions: z.string().catch(''),
+});
+
 const SceneShotSchema = z.object({
   size: z.string().min(1),
   move: z.string().min(1),
@@ -327,6 +344,8 @@ const PlanOutputSchema = z.object({
     visualStyle: z.string(),
     concept: z.string().optional(),
     cast: z.array(CastMemberSchema).optional(),
+    subject: SubjectSpecPlanSchema.nullable().optional(),
+    intentCoverage: z.record(z.string(), z.array(z.string())).optional(),
     continuityNotes: z.unknown().optional(),
     scriptMap: z.unknown().optional(),
     creativeDirection: z.unknown().optional(),
@@ -418,6 +437,7 @@ export const GenerationCheckpointSchema = z.object({
     styleId: z.string().nullable().optional(),
     uploadedImageId: z.string().nullable().optional(),
     timelineHash: z.string().nullable().optional(),
+    creativeBriefHash: z.string().nullable().optional(),
   }),
   status: JobExecutionStatusSchema,
   currentStage: z.enum(['understand', 'plan', 'build', 'polish']).nullable(),
@@ -478,6 +498,7 @@ export function buildInputSnapshot(params: FingerprintInputParams): CheckpointIn
         : 'auto',
     uploadedImageId: params.uploadedImageId || null,
     ...(params.timelineHash ? { timelineHash: params.timelineHash } : {}),
+    ...(params.creativeBriefHash ? { creativeBriefHash: params.creativeBriefHash } : {}),
   };
 }
 
@@ -723,6 +744,16 @@ export function validateCheckpointCompatibility(
     return {
       compatible: false,
       reason: 'Voice timing changed since the last attempt — starting fresh.',
+    };
+  }
+  if (
+    curSnap.creativeBriefHash &&
+    prevSnap.creativeBriefHash &&
+    prevSnap.creativeBriefHash !== curSnap.creativeBriefHash
+  ) {
+    return {
+      compatible: false,
+      reason: 'Extracted creative brief changed since the last attempt — starting fresh.',
     };
   }
 

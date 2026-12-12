@@ -511,8 +511,9 @@ function createVideoRuntimeApi(initialTimeline) {
     ctx.fill();
     ctx.shadowBlur = 0;
 
+    var barW = 0;
     if (o.accentColor) {
-      var barW = typeof o.accentWidth === 'number' ? clamp(o.accentWidth, 3, 14) : Math.max(4, Math.round(minSide * 0.02));
+      barW = typeof o.accentWidth === 'number' ? clamp(o.accentWidth, 3, 14) : Math.max(4, Math.round(minSide * 0.02));
       ctx.save();
       roundRect(ctx, x, y, w, h, radius);
       ctx.clip();
@@ -533,8 +534,8 @@ function createVideoRuntimeApi(initialTimeline) {
     }
     ctx.restore();
 
-    var extraLeft = o.accentColor && o.accentSide !== 'top' ? Math.max(6, Math.round(minSide * 0.025)) : 0;
-    var extraTop = o.accentColor && o.accentSide === 'top' ? Math.max(6, Math.round(minSide * 0.025)) : 0;
+    var extraLeft = o.accentColor && o.accentSide !== 'top' ? Math.max(barW + 8, Math.round(minSide * 0.025)) : 0;
+    var extraTop = o.accentColor && o.accentSide === 'top' ? Math.max(barW + 8, Math.round(minSide * 0.025)) : 0;
     var ix = x + padX + extraLeft;
     var iy = y + padY + extraTop;
     var iw = Math.max(32, w - padX * 2 - extraLeft);
@@ -922,9 +923,10 @@ function createVideoRuntimeApi(initialTimeline) {
     };
   }
 
-  function makeRectBox(x, y, w, h) {
-    var rw = Math.max(20, Math.round(w));
-    var rh = Math.max(20, Math.round(h));
+  function makeRectBox(x, y, w, h, minDim) {
+    var minFloor = typeof minDim === 'number' ? minDim : 20;
+    var rw = Math.max(minFloor, Math.round(w));
+    var rh = Math.max(minFloor, Math.round(h));
     var rx = Math.round(x);
     var ry = Math.round(y);
     return {
@@ -984,7 +986,9 @@ function createVideoRuntimeApi(initialTimeline) {
       if (layoutName === 'stacked-zones') {
         var badge = makeRectBox(safe.x, safe.y, Math.round(safe.w * 0.48), badgeH);
         var tY = badge.bottom + smallGap;
-        var title = makeRectBox(safe.x, tY, safe.w, Math.round(safe.h * 0.17));
+        var abW = 6;
+        var abGap = 12;
+        var title = makeRectBox(safe.x + abW + abGap, tY, Math.max(80, safe.w - abW - abGap), Math.round(safe.h * 0.17));
         var hY = title.bottom + gap;
         var hH = Math.round(safe.h * 0.34);
         var hero = makeRectBox(Math.round(safe.cx - heroW / 2), hY, heroW, hH);
@@ -1000,7 +1004,7 @@ function createVideoRuntimeApi(initialTimeline) {
           hero: hero,
           caption: caption,
           stage: makeRectBox(safe.x, hY, safe.w, hH),
-          accentBar: makeRectBox(safe.x, title.y, 6, title.h)
+          accentBar: makeRectBox(safe.x, title.y, abW, title.h, 2)
         };
       }
 
@@ -1023,7 +1027,7 @@ function createVideoRuntimeApi(initialTimeline) {
           hero: hero2,
           caption: caption2,
           stage: stage2,
-          accentBar: makeRectBox(safe.cx - Math.round(safe.w * 0.22), stage2.bottom + 2, Math.round(safe.w * 0.44), 4)
+          accentBar: makeRectBox(safe.cx - Math.round(safe.w * 0.22), stage2.bottom + 2, Math.round(safe.w * 0.44), 4, 2)
         };
       }
 
@@ -1044,8 +1048,8 @@ function createVideoRuntimeApi(initialTimeline) {
           title: title3,
           hero: hero3,
           caption: caption3,
-          stage: makeRectBox(safe.x, hY3, safe.w, hH3),
-          accentBar: makeRectBox(safe.x, hY3, 5, hH3)
+          stage: makeRectBox(safe.x + 14, hY3, Math.max(120, safe.w - 14), hH3),
+          accentBar: makeRectBox(safe.x, hY3, 5, hH3, 2)
         };
       }
 

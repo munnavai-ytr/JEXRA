@@ -7,6 +7,7 @@ import {
   type ProjectAudioSettings,
   resolveAiVoiceEnabled,
   saveProjectAudioSettings,
+  type VoiceFailureReason,
 } from './audioStore';
 import { decodeAudioBlobDuration } from './mixer';
 import {
@@ -50,7 +51,82 @@ export type AutoVoiceResult =
   | { status: 'skipped_empty' }
   | { status: 'skipped_no_tts_model' }
   | { status: 'cancelled' }
-  | { status: 'error'; errorMessage: string; isQuotaError: boolean };
+  | {
+      status: 'error';
+      errorMessage: string;
+      isQuotaError: boolean;
+      reason?: VoiceFailureReason;
+    };
+
+export function classifyVoiceFailureReason(
+  errOrMessage: unknown,
+  isQuotaError = false
+): VoiceFailureReason {
+  if (isQuotaError) return 'quota';
+  const msg = (
+    errOrMessage instanceof Error
+      ? errOrMessage.message
+      : typeof errOrMessage === 'string'
+        ? errOrMessage
+        : String(errOrMessage ?? '')
+  ).toLowerCase();
+
+  if (
+    msg.includes('quota') ||
+    msg.includes('rate limit') ||
+    msg.includes('429') ||
+    msg.includes('resource_exhausted')
+  ) {
+    return 'quota';
+  }
+  if (
+    msg.includes('no gemini tts model') ||
+    msg.includes('no tts model') ||
+    msg.includes('tts model') ||
+    msg.includes('loaded models')
+  ) {
+    return 'no_tts_model';
+  }
+  if (
+    msg.includes('api key') ||
+    msg.includes('missing key') ||
+    msg.includes('unauthorized') ||
+    msg.includes('401') ||
+    msg.includes('403')
+  ) {
+    return 'missing_key';
+  }
+  if (
+    msg.includes('network') ||
+    msg.includes('fetch') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('offline') ||
+    msg.includes('unavailable') ||
+    msg.includes('503') ||
+    msg.includes('502') ||
+    msg.includes('504') ||
+    msg.includes('500')
+  ) {
+    return 'network';
+  }
+  return 'unknown';
+}
+
+export function formatVoiceFailureReasonLabel(reason?: VoiceFailureReason): string {
+  switch (reason) {
+    case 'missing_key':
+      return 'Missing API key';
+    case 'no_tts_model':
+      return 'No TTS model';
+    case 'quota':
+      return 'Quota or rate limit';
+    case 'network':
+      return 'Network error';
+    default:
+      return 'Voice generation failed';
+  }
+}
 
 /**
  * Resolves narration text consistently across Create auto-voice and AudioControlsPanel:
@@ -240,27 +316,60 @@ export async function runAutoVoiceForProject(params: {
     hasCachedTtsAudio: hasCached,
   });
 
+  const clearStaleVoiceError = async (): Promise<void> => {
+    if (!audioSettings.lastVoiceError && !audioSettings.lastVoiceErrorReason) {
+      return;
+    }
+    await saveProjectAudioSettings({
+      ...audioSettings,
+      projectId: audioKey,
+      lastVoiceError: undefined,
+      lastVoiceErrorReason: undefined,
+      updatedAt: new Date().toISOString(),
+    });
+  };
+
+  const persistVoiceError = async (
+    errorMessage: string,
+    reason: VoiceFailureReason
+  ): Promise<void> => {
+    await saveProjectAudioSettings({
+      ...audioSettings,
+      projectId: audioKey,
+      lastVoiceError: errorMessage,
+      lastVoiceErrorReason: reason,
+      updatedAt: new Date().toISOString(),
+    });
+  };
+
   if (!decision.shouldAttachVoice) {
     switch (decision.reason) {
       case 'auto_disabled':
+        await clearStaleVoiceError();
         return { status: 'skipped_disabled' };
       case 'upload_source':
+        await clearStaleVoiceError();
         return { status: 'skipped_upload' };
       case 'empty_narration':
         return { status: 'skipped_empty' };
       case 'already_has_voice':
+        await clearStaleVoiceError();
         notifyProjectAudioChange(audioKey);
         return { status: 'already_ready' };
-      case 'no_tts_model':
+      case 'no_tts_model': {
+        const noTtsMsg =
+          'No Gemini TTS model found in loaded models. Refresh models in Settings or upload your own voice.';
+        await persistVoiceError(noTtsMsg, 'no_tts_model');
         if (audioSettings.voiceSource === 'ai' || params.isManualRetry) {
           return {
             status: 'error',
-            errorMessage:
-              'No Gemini TTS model found in loaded models. Refresh models in Settings or upload your own voice.',
+            errorMessage: noTtsMsg,
             isQuotaError: false,
+            reason: 'no_tts_model',
           };
         }
         return { status: 'skipped_no_tts_model' };
+      }
     }
   }
 
@@ -270,10 +379,13 @@ export async function runAutoVoiceForProject(params: {
       const { loadEncryptedApiKey } = await import('@/lib/cryptoVault');
       apiKey = (await loadEncryptedApiKey()) || '';
       if (!apiKey) {
+        const missingKeyMsg = 'Save your Gemini API key in Settings first.';
+        await persistVoiceError(missingKeyMsg, 'missing_key');
         return {
           status: 'error',
-          errorMessage: 'Save your Gemini API key in Settings first.',
+          errorMessage: missingKeyMsg,
           isQuotaError: false,
+          reason: 'missing_key',
         };
       }
     }
@@ -312,6 +424,8 @@ export async function runAutoVoiceForProject(params: {
       voiceFileName: undefined,
       voiceDurationSec: decoded.durationSec,
       voiceBytes: ttsRes.bytes,
+      lastVoiceError: undefined,
+      lastVoiceErrorReason: undefined,
       updatedAt: new Date().toISOString(),
     });
     notifyProjectAudioChange(audioKey);
@@ -324,13 +438,18 @@ export async function runAutoVoiceForProject(params: {
     if (err instanceof DOMException && err.name === 'AbortError') {
       return { status: 'cancelled' };
     }
+    const isQuotaError = err instanceof TtsQuotaError;
+    const errorMessage =
+      err instanceof Error
+        ? err.message
+        : 'Could not generate AI voice. Please try again.';
+    const reason = classifyVoiceFailureReason(err, isQuotaError);
+    await persistVoiceError(errorMessage, reason);
     return {
       status: 'error',
-      errorMessage:
-        err instanceof Error
-          ? err.message
-          : 'Could not generate AI voice. Please try again.',
-      isQuotaError: err instanceof TtsQuotaError,
+      errorMessage,
+      isQuotaError,
+      reason,
     };
   }
 }

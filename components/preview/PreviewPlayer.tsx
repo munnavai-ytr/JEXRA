@@ -11,6 +11,7 @@ import {
   Repeat,
   RotateCcw,
   Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { isThreeVideoCode } from '@/lib/codeVideo/codeValidator';
 import type { GeneratedVideoCode } from '@/lib/codeVideo/types';
@@ -29,9 +30,11 @@ import {
 import { useAppStore } from '@/store/useAppStore';
 import {
   createDefaultProjectAudioSettings,
+  derivePreviewVoiceChipState,
   getAudioKeyForProject,
   hasPlayableProjectVoice,
   loadProjectAudioSettings,
+  type PreviewVoiceChipState,
   type ProjectAudioSettings,
   subscribeProjectAudioChanges,
 } from '@/lib/audio/audioStore';
@@ -66,6 +69,8 @@ interface PreviewPlayerProps {
   onExportSaved?: () => void;
   onRenderTiming?: (renderMs: number) => void;
   onThreeFallback?: (reason: string) => void;
+  voiceExpectedOn?: boolean;
+  onRetryVoice?: () => void;
 }
 
 function formatTime(sec: number): string {
@@ -87,8 +92,12 @@ export function PreviewPlayer({
   onExportSaved,
   onRenderTiming,
   onThreeFallback,
+  voiceExpectedOn,
+  onRetryVoice,
 }: PreviewPlayerProps) {
   const lowEndMode = useAppStore((s) => s.settings.lowEndMode);
+  const globalAutoVoiceOnCreate = useAppStore((s) => s.settings.autoVoiceOnCreate !== false);
+  const effectiveVoiceExpectedOn = voiceExpectedOn ?? globalAutoVoiceOnCreate;
   const storeDraftId = useAppStore((s) => s.draft.id);
   const storeDraftCaptions = useAppStore((s) => s.draft.captions);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -149,7 +158,12 @@ export function PreviewPlayer({
   }, [videoCode, sceneDoc]);
 
   const [audioDurationSec, setAudioDurationSec] = useState(0);
-  const [hasVoiceAndSfx, setHasVoiceAndSfx] = useState(false);
+  const [voiceChipState, setVoiceChipState] = useState<PreviewVoiceChipState>(() =>
+    derivePreviewVoiceChipState(
+      createDefaultProjectAudioSettings(projectId),
+      effectiveVoiceExpectedOn
+    )
+  );
 
   const audioKey = useMemo(() => getAudioKeyForProject(projectId), [projectId]);
   const audioSettingsRef = useRef<ProjectAudioSettings>(createDefaultProjectAudioSettings(audioKey));
@@ -637,9 +651,8 @@ export function PreviewPlayer({
       void loadProjectAudioSettings(audioKey).then(async (loaded) => {
         if (!active) return;
         audioSettingsRef.current = loaded;
-        const hasV = hasPlayableProjectVoice(loaded);
-        const hasS = loaded.sfxEnabled && loaded.sfxStyle !== 'off';
-        setHasVoiceAndSfx(hasV && hasS);
+        const hasV = hasPlayableProjectVoice(loaded, effectiveVoiceExpectedOn);
+        setVoiceChipState(derivePreviewVoiceChipState(loaded, effectiveVoiceExpectedOn));
 
         if (voiceGainNodeRef.current) {
           voiceGainNodeRef.current.gain.value = Math.max(0, Math.min(1.5, loaded.voiceGain));
@@ -695,7 +708,7 @@ export function PreviewPlayer({
       active = false;
       unsub();
     };
-  }, [audioKey]);
+  }, [audioKey, effectiveVoiceExpectedOn]);
 
   useEffect(() => {
     return () => {
@@ -863,10 +876,35 @@ export function PreviewPlayer({
             {activeMeta.aspect} · {activeMeta.width}×{activeMeta.height} ·{' '}
             {activeMeta.sceneCount} {activeMeta.sceneCount === 1 ? 'scene' : 'scenes'}
           </p>
-          {hasVoiceAndSfx && (
+          {voiceChipState.status === 'ready' ? (
             <span className="mt-1 inline-flex items-center gap-1 rounded-md bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
               <Volume2 className="w-3 h-3 shrink-0" />
-              <span>Ready with voice + SFX</span>
+              <span>{voiceChipState.label}</span>
+            </span>
+          ) : voiceChipState.status === 'failed' ? (
+            onRetryVoice ? (
+              <button
+                type="button"
+                onClick={onRetryVoice}
+                title={voiceChipState.errorMessage || undefined}
+                className="mt-1 inline-flex items-center gap-1 rounded-md bg-amber-500/15 border border-amber-500/35 hover:bg-amber-500/25 px-2 py-0.5 text-[11px] font-medium text-amber-300 transition-colors"
+              >
+                <RotateCcw className="w-3 h-3 shrink-0" />
+                <span>{voiceChipState.label}</span>
+              </button>
+            ) : (
+              <span
+                title={voiceChipState.errorMessage || undefined}
+                className="mt-1 inline-flex items-center gap-1 rounded-md bg-amber-500/15 border border-amber-500/35 px-2 py-0.5 text-[11px] font-medium text-amber-300"
+              >
+                <AlertCircle className="w-3 h-3 shrink-0" />
+                <span>Voice failed</span>
+              </span>
+            )
+          ) : (
+            <span className="mt-1 inline-flex items-center gap-1 rounded-md bg-zinc-500/10 border border-zinc-500/25 px-2 py-0.5 text-[11px] font-medium text-zinc-400">
+              <VolumeX className="w-3 h-3 shrink-0" />
+              <span>{voiceChipState.label}</span>
             </span>
           )}
         </div>
@@ -1000,6 +1038,8 @@ export function PreviewPlayer({
         videoCode={effectiveVideoCode}
         captionSettings={effectiveCaptions}
         timeline={effectiveTimeline}
+        voiceExpectedOn={effectiveVoiceExpectedOn}
+        onRetryVoice={onRetryVoice}
         onClose={() => setExportOpen(false)}
         onExportSaved={() => onExportSaved?.()}
       />
