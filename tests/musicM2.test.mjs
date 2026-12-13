@@ -1,0 +1,578 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { ANALYSIS_SAMPLE_RATE } from '../lib/music/audioIntake.ts';
+import { analyzeMusicPcm } from '../lib/music/musicAnalyzer.ts';
+import {
+  getAdjustedBeatGrid,
+  MUSIC_CAMERA_MOVES,
+  MUSIC_MOODS,
+  MUSIC_TRANSITIONS,
+  MUSIC_TYPOGRAPHY_STYLES,
+} from '../lib/music/types.ts';
+import {
+  clampSceneMotionByMood,
+  getMoodMotionSpec,
+} from '../lib/music/moodTable.ts';
+import {
+  buildFallbackMusicVideoPlan,
+  normalizeAndGuardMusicVideoPlan,
+} from '../lib/music/musicDirector.ts';
+import {
+  computeImageCacheKey,
+  computeAverageZoneLuminance,
+  generateGeminiImageBlob,
+  isAiImagesUnavailableInSession,
+  resetImageProviderSessionState,
+} from '../services/images/imageProvider.ts';
+import {
+  createSeededRng,
+  PROCEDURAL_ART_STYLES,
+  selectProceduralStyleForScene,
+} from '../services/images/proceduralArt.ts';
+import { evaluateSceneCamera } from '../lib/musicRender/camera.ts';
+import { drawSceneTransition } from '../lib/musicRender/transitions.ts';
+import {
+  chooseLyricContrastColors,
+  computeTimedWordsForLine,
+  drawLyricsOverlay,
+  segmentGraphemes,
+  wrapTextToMaxTwoLines,
+} from '../lib/musicRender/lyricEngine.ts';
+import {
+  createDefaultMusicLayerRegistry,
+  drawOrderedSceneLayers,
+} from '../lib/musicRender/layerRegistry.ts';
+import {
+  countDistinctAiScenes,
+  createMusicCheckpointPayload,
+} from '../lib/music/runMusicVideoGeneration.ts';
+import { GenerationCheckpointSchema } from '../lib/codeVideo/checkpoint.ts';
+
+function generateClickTrackPcm({ sampleRate, durationSec, bpm }) {
+  const totalSamples = Math.floor(sampleRate * durationSec);
+  const out = new Float32Array(totalSamples);
+  const beatInterval = 60 / bpm;
+
+  for (let beatIdx = 0; ; beatIdx++) {
+    const t0 = beatIdx * beatInterval + 0.12;
+    if (t0 >= durationSec) break;
+    const s0 = Math.floor(t0 * sampleRate);
+    const clickLen = Math.min(Math.floor(0.05 * sampleRate), totalSamples - s0);
+    const isDownbeat = beatIdx % 4 === 0;
+    const amp = isDownbeat ? 0.9 : 0.65;
+    const freq = isDownbeat ? 1050 : 740;
+
+    for (let j = 0; j < clickLen; j++) {
+      const env = Math.exp((-6 * j) / Math.max(1, clickLen));
+      out[s0 + j] += amp * env * Math.sin((2 * Math.PI * freq * j) / sampleRate);
+    }
+  }
+
+  for (let i = 0; i < totalSamples; i++) {
+    const t = i / sampleRate;
+    const gain = t > durationSec * 0.35 && t < durationSec * 0.72 ? 0.14 : 0.03;
+    out[i] += gain * Math.sin(2 * Math.PI * 260 * t);
+  }
+  return out;
+}
+
+function createMock2dCtx() {
+  const calls = [];
+  const makeGrad = () => ({ addColorStop() {} });
+  const assertFinite = (...nums) => {
+    for (const n of nums) {
+      if (typeof n === 'number' && !Number.isFinite(n)) {
+        throw new Error(`Non-finite coordinate emitted to canvas ctx: ${n}`);
+      }
+    }
+  };
+  return {
+    calls,
+    save() { calls.push('save'); },
+    restore() { calls.push('restore'); },
+    beginPath() {},
+    closePath() {},
+    clip() {},
+    rect(x, y, w, h) { assertFinite(x, y, w, h); },
+    arc(x, y, r, s, e) { assertFinite(x, y, r, s, e); },
+    moveTo(x, y) { assertFinite(x, y); },
+    lineTo(x, y) { assertFinite(x, y); },
+    fill() {},
+    stroke() {},
+    fillRect(x, y, w, h) {
+      assertFinite(x, y, w, h);
+      calls.push(['fillRect', x, y, w, h]);
+    },
+    clearRect(x, y, w, h) { assertFinite(x, y, w, h); },
+    translate(x, y) { assertFinite(x, y); },
+    scale(x, y) { assertFinite(x, y); },
+    rotate(r) { assertFinite(r); },
+    drawImage(_src, ...args) {
+      assertFinite(...args);
+      calls.push(['drawImage', ...args]);
+    },
+    fillText(text, x, y) {
+      assertFinite(x, y);
+      calls.push(['fillText', text, x, y]);
+    },
+    strokeText(text, x, y) {
+      assertFinite(x, y);
+      calls.push(['strokeText', text, x, y]);
+    },
+    measureText(str) {
+      return { width: String(str).length * 14 };
+    },
+    createLinearGradient: makeGrad,
+    createRadialGradient: makeGrad,
+    globalAlpha: 1,
+    globalCompositeOperation: 'source-over',
+    fillStyle: '#000',
+    strokeStyle: '#000',
+    lineWidth: 1,
+    font: '20px sans-serif',
+    textAlign: 'center',
+    textBaseline: 'middle',
+    shadowColor: 'transparent',
+    shadowBlur: 0,
+    shadowOffsetY: 0,
+    imageSmoothingEnabled: true,
+  };
+}
+
+test('1. 80 BPM click-track tempo stays in 70-140 BPM window (not doubled to 160) & beatMultiplier adjusts grid', () => {
+  const pcm = generateClickTrackPcm({
+    sampleRate: ANALYSIS_SAMPLE_RATE,
+    durationSec: 28,
+    bpm: 80,
+  });
+
+  const analysis = analyzeMusicPcm(pcm, ANALYSIS_SAMPLE_RATE);
+  assert.equal(analysis.degraded, false);
+  assert.ok(
+    analysis.tempo.bpm >= 76 && analysis.tempo.bpm <= 84,
+    `Expected ~80 BPM inside 70-140 range, got ${analysis.tempo.bpm}`
+  );
+
+  const half = getAdjustedBeatGrid(analysis, 0.5);
+  const norm = getAdjustedBeatGrid(analysis, 1);
+  const dbl = getAdjustedBeatGrid(analysis, 2);
+
+  assert.ok(Math.abs(half.bpm - norm.bpm * 0.5) < 0.25);
+  assert.ok(Math.abs(dbl.bpm - norm.bpm * 2) < 0.25);
+  assert.ok(half.beats.length < norm.beats.length);
+  assert.ok(dbl.beats.length > norm.beats.length);
+});
+
+test('2. Mood rules enforce maxShake === 0 for calm moods & clampSceneMotionByMood', () => {
+  assert.equal(MUSIC_MOODS.length, 11);
+  for (const calmMood of ['calm', 'romantic', 'dreamy', 'sad', 'nostalgic']) {
+    const spec = getMoodMotionSpec(calmMood, 0.8);
+    assert.equal(spec.maxShake, 0, `${calmMood} must have maxShake === 0`);
+  }
+
+  const clamped = clampSceneMotionByMood({
+    id: 'scene_calm',
+    start: 0,
+    end: 5,
+    sectionLabel: 'verse',
+    lyricLineIndexes: [],
+    mood: 'romantic',
+    energy: 0.3,
+    imagePrompt: 'Soft warm sunset',
+    imageSource: 'ai',
+    camera: { move: 'whip', amount: 0.95 },
+    transitionIn: 'glitch',
+    effects: ['shake', 'chromatic', 'sparkles'],
+  });
+
+  assert.notEqual(clamped.camera.move, 'whip');
+  assert.notEqual(clamped.transitionIn, 'glitch');
+  assert.ok(!clamped.effects.includes('shake'));
+  assert.ok(!clamped.effects.includes('chromatic'));
+  assert.ok(clamped.effects.includes('sparkles'));
+  assert.ok(clamped.camera.amount <= 0.55);
+});
+
+test('3. Music Director normalization & fallback cover 0..duration seamlessly with upload-first & <=24 AI cap', () => {
+  const analysis = analyzeMusicPcm(
+    generateClickTrackPcm({ sampleRate: ANALYSIS_SAMPLE_RATE, durationSec: 36, bpm: 96 }),
+    ANALYSIS_SAMPLE_RATE
+  );
+
+  const pictures = [
+    { id: 'pic_1', name: 'first.jpg', width: 1080, height: 1920, mimeType: 'image/jpeg', sizeBytes: 12000, order: 0 },
+    { id: 'pic_2', name: 'second.jpg', width: 1080, height: 1920, mimeType: 'image/jpeg', sizeBytes: 12000, order: 1 },
+  ];
+
+  const lyricTiming = [
+    { index: 0, text: 'First twilight line', start: 2.0, end: 5.5, confidence: 'high' },
+    { index: 1, text: 'Second chorus line', start: 14.0, end: 18.2, confidence: 'high' },
+    { index: 2, text: 'Closing echo line', start: 30.0, end: 34.5, confidence: 'medium' },
+  ];
+
+  const ctx = {
+    durationSec: 36,
+    analysis,
+    beatMultiplier: 1,
+    lyricTiming,
+    lyricLines: lyricTiming.map((l) => l.text),
+    language: 'en',
+    direction: 'soft rainy night romance, anime look',
+    ratio: '9:16',
+    uploadedPictures: pictures,
+  };
+
+  // Craft raw AI plan with gaps, >14s scene, 3 identical transitions in a row, >24 prompts, missing uploads
+  const fakeScenes = [];
+  for (let i = 0; i < 30; i++) {
+    fakeScenes.push({
+      id: `raw_${i}`,
+      start: i * 1.2,
+      end: (i + 1) * 1.2, // < 1.5s triggers merging & normalization!
+      sectionLabel: i > 10 && i < 20 ? 'chorus' : 'verse',
+      lyricLineIndexes: [],
+      mood: 'romantic',
+      energy: 0.4,
+      imagePrompt: `Unique scene prompt number ${i}`,
+      imageSource: 'ai',
+      camera: { move: 'push-in', amount: 0.3 },
+      transitionIn: 'crossfade',
+      effects: ['dust'],
+    });
+  }
+
+  const guarded = normalizeAndGuardMusicVideoPlan(
+    {
+      schemaVersion: 1,
+      concept: 'Rainy dusk romance',
+      moodArc: 'Gentle build',
+      palette: ['#111111', '#222222', '#333333', '#444444', '#EAB308'],
+      look: { grain: 0.2, vignette: 0.3, grade: 'warm', letterbox: false },
+      typography: { style: 'karaoke-sweep', accent: '#EAB308' },
+      characterNotes: 'Same couple walking under translucent umbrella',
+      scenes: fakeScenes,
+    },
+    ctx
+  );
+
+  // Continuous 0..duration coverage
+  assert.equal(guarded.scenes[0].start, 0);
+  assert.equal(guarded.scenes[guarded.scenes.length - 1].end, 36);
+  for (let i = 0; i < guarded.scenes.length; i++) {
+    const s = guarded.scenes[i];
+    const dur = s.end - s.start;
+    assert.ok(dur >= 1.5 && dur <= 14.0, `Scene ${s.id} dur ${dur} out of [1.5, 14]`);
+    if (i > 0) {
+      const prev = guarded.scenes[i - 1];
+      assert.ok(Math.abs(s.start - prev.end) < 0.001);
+      assert.ok(
+        !(s.camera.move === prev.camera.move && s.transitionIn === prev.transitionIn),
+        'Adjacent scenes must not share both move and transition'
+      );
+    }
+    if (i >= 2) {
+      const p1 = guarded.scenes[i - 1].transitionIn;
+      const p2 = guarded.scenes[i - 2].transitionIn;
+      assert.ok(!(s.transitionIn === p1 && s.transitionIn === p2), 'No >2 consecutive identical transitions');
+    }
+  }
+
+  // Uploads applied FIRST in order
+  assert.equal(guarded.scenes[0].imageSource, 'upload:pic_1');
+  assert.equal(guarded.scenes[1].imageSource, 'upload:pic_2');
+
+  // Unique AI prompts capped <= 24
+  assert.ok(countDistinctAiScenes(guarded) <= 24);
+
+  // Every timed lyric line assigned to at least one scene
+  const assignedLines = new Set(guarded.scenes.flatMap((s) => s.lyricLineIndexes));
+  assert.ok(assignedLines.has(0) && assignedLines.has(1) && assignedLines.has(2));
+
+  // Fallback plan check
+  const fallback = buildFallbackMusicVideoPlan(ctx);
+  assert.equal(fallback.scenes[0].start, 0);
+  assert.equal(fallback.scenes[fallback.scenes.length - 1].end, 36);
+  assert.equal(fallback.scenes[0].imageSource, 'upload:pic_1');
+});
+
+test('4. Image provider handles billing/403/429 stop, transient 500 retry, and deterministic cache keys', async () => {
+  resetImageProviderSessionState();
+  const k1 = computeImageCacheKey('Soft   rainy night  ', '9:16');
+  const k2 = computeImageCacheKey('soft rainy night', '9:16');
+  const k3 = computeImageCacheKey('soft rainy night', '16:9');
+  assert.equal(k1, k2);
+  assert.notEqual(k1, k3);
+
+  // Transient 500 on first call, 200 on retry
+  let attemptCount = 0;
+  const retryRes = await generateGeminiImageBlob({
+    prompt: 'Moonlit lakeside reflection',
+    aspectRatio: '9:16',
+    apiKey: 'test-key',
+    fetchFn: async () => {
+      attemptCount++;
+      if (attemptCount === 1) {
+        return { ok: false, status: 500, text: async () => 'Transient error' };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }],
+                },
+              },
+            ],
+          }),
+      };
+    },
+  });
+  assert.equal(retryRes.ok, true);
+  assert.equal(attemptCount, 2);
+
+  // Billing limit:0 across all models triggers sessionAiImagesUnavailable
+  resetImageProviderSessionState();
+  let modelCalls = 0;
+  const billingRes = await generateGeminiImageBlob({
+    prompt: 'Sunlit hills',
+    aspectRatio: '16:9',
+    apiKey: 'test-key',
+    fetchFn: async () => {
+      modelCalls++;
+      return {
+        ok: false,
+        status: 429,
+        text: async () => 'Quota exceeded: free tier limit: 0',
+      };
+    },
+  });
+  assert.equal(billingRes.ok, false);
+  if (!billingRes.ok) {
+    assert.equal(billingRes.billingUnavailable, true);
+  }
+  assert.equal(isAiImagesUnavailableInSession(), true);
+  assert.equal(modelCalls, 3);
+  resetImageProviderSessionState();
+});
+
+test('5. All procedural art styles (>=16) and all 9 camera moves guarantee edge-cover safety', () => {
+  assert.ok(PROCEDURAL_ART_STYLES.length >= 16);
+  const rng1 = createSeededRng('scene_seed_1');
+  const rng2 = createSeededRng('scene_seed_1');
+  assert.equal(rng1(), rng2());
+
+  const style = selectProceduralStyleForScene('dreamy', 'scene_1', 0);
+  assert.ok(PROCEDURAL_ART_STYLES.includes(style));
+
+  for (const move of MUSIC_CAMERA_MOVES) {
+    for (const u of [0, 0.25, 0.5, 0.75, 1]) {
+      const cam = evaluateSceneCamera({
+        move,
+        amount: 0.9,
+        u,
+        t: u * 4,
+        beatPulse: 1.02,
+        energy: 0.8,
+        width: 540,
+        height: 960,
+      });
+      assert.ok(Number.isFinite(cam.scale) && cam.scale >= 1.0);
+      // Center +/- 0.5 must stay covered under transform:
+      // halfSpan = 0.5 * scale >= 0.5 + |txFrac| + |sin(rot)| * aspectCompensation
+      const txFrac = Math.abs(cam.txPx) / 540;
+      const tyFrac = Math.abs(cam.tyPx) / 960;
+      const minNeed = 1 + Math.max(txFrac, tyFrac) * 1.9 + Math.abs(Math.sin(cam.rotRad)) * 1.5;
+      assert.ok(
+        cam.scale >= minNeed - 0.02,
+        `Move ${move} at u=${u}: scale ${cam.scale.toFixed(3)} too small for minNeed ${minNeed.toFixed(3)}`
+      );
+    }
+  }
+});
+
+test('6. All transitions (11 including blur-dissolve) render cleanly with zero NaN across progress 0..1', () => {
+  assert.ok(MUSIC_TRANSITIONS.length >= 11);
+  const mockSrc = { width: 540, height: 960 };
+  const palette = ['#0B0D14', '#1E293B', '#475569', '#94A3B8', '#EAB308'];
+
+  for (const tr of MUSIC_TRANSITIONS) {
+    for (const p of [0, 0.25, 0.5, 0.75, 1]) {
+      const ctx = createMock2dCtx();
+      drawSceneTransition({
+        ctx,
+        prevCanvas: mockSrc,
+        nextCanvas: mockSrc,
+        transitionIn: tr,
+        progress01: p,
+        width: 540,
+        height: 960,
+        palette,
+      });
+      assert.ok(ctx.calls.length > 0, `Transition ${tr} at p=${p} drew nothing`);
+    }
+  }
+});
+
+test('7. Lyric engine preserves Bengali/Devanagari conjunct graphemes, skips empty lyrics, & contrasts luminance', () => {
+  assert.equal(MUSIC_TYPOGRAPHY_STYLES.length, 7);
+
+  // Bengali conjuncts "ক্ষ", "স্ত", "্র" must remain intact single graphemes
+  const bnClusters = segmentGraphemes('অক্ষর এবং বৃষ্টি', 'bn');
+  assert.ok(bnClusters.includes('ক্ষ'), `Expected intact ক্ষ in ${JSON.stringify(bnClusters)}`);
+  assert.ok(bnClusters.includes('বৃ'));
+
+  // Devanagari conjunct "क्ष", "प्रे" must remain intact single graphemes
+  const hiClusters = segmentGraphemes('अक्षर प्रेम', 'hi');
+  assert.ok(hiClusters.includes('क्ष'), `Expected intact क्ष in ${JSON.stringify(hiClusters)}`);
+
+  // Wrapping into max 2 lines preserves text cleanly
+  const wrapped = wrapTextToMaxTwoLines({
+    measureTextWidth: (s, size) => segmentGraphemes(s, 'bn').length * size * 0.58,
+    text: 'নীরব শহরের রাস্তায় বৃষ্টির শব্দ বাজে মনে',
+    maxWidth: 320,
+    baseSizePx: 30,
+    minSizePx: 20,
+    language: 'bn',
+  });
+  assert.ok(wrapped.lines.length >= 1 && wrapped.lines.length <= 2);
+
+  // Proportional approximate words
+  const words = computeTimedWordsForLine({
+    index: 0,
+    text: 'One longerword two',
+    start: 2.0,
+    end: 6.0,
+    confidence: 'high',
+  });
+  assert.equal(words.length, 3);
+  assert.equal(words[0].start, 2.0);
+  assert.equal(words[2].end, 6.0);
+  assert.ok(words[1].end - words[1].start > words[0].end - words[0].start);
+
+  // Zone luminance contrast selection
+  const darkRgba = new Uint8ClampedArray(16 * 16 * 4).fill(15);
+  const brightRgba = new Uint8ClampedArray(16 * 16 * 4).fill(245);
+  const darkLum = computeAverageZoneLuminance(darkRgba, 16, 16);
+  const brightLum = computeAverageZoneLuminance(brightRgba, 16, 16);
+  assert.ok(darkLum.bottom < 0.1);
+  assert.ok(brightLum.bottom > 0.9);
+
+  const onDark = chooseLyricContrastColors(darkLum.bottom, '#EAB308');
+  const onBright = chooseLyricContrastColors(brightLum.bottom, '#EAB308');
+  assert.equal(onDark.isLightBg, false);
+  assert.equal(onBright.isLightBg, true);
+  assert.equal(onDark.primaryColor, '#F8FAFC');
+  assert.notEqual(onBright.primaryColor, onDark.primaryColor);
+
+  // Instrumental (empty timing) emits zero text draws
+  const emptyCtx = createMock2dCtx();
+  drawLyricsOverlay({
+    ctx: emptyCtx,
+    t: 5.0,
+    width: 540,
+    height: 960,
+    ratio: '9:16',
+    letterbox: false,
+    beatPulse: 1,
+    lyricTiming: [],
+    language: 'en',
+    style: 'karaoke-sweep',
+    accentHex: '#EAB308',
+    bgLuminance: 0.2,
+  });
+  assert.equal(emptyCtx.calls.length, 0);
+});
+
+test('8. Layer registry extensibility and GenerationCheckpointSchema with musicPlan', () => {
+  const registry = createDefaultMusicLayerRegistry();
+  assert.equal(registry.has('image'), true);
+  assert.equal(registry.has('particles'), true);
+
+  let customDrawn = false;
+  registry.set('depth-image', {
+    kind: 'depth-image',
+    draw() { customDrawn = true; },
+  });
+  const ctx = createMock2dCtx();
+  drawOrderedSceneLayers(registry, ['image', 'depth-image', 'particles'], ctx, {
+    t: 1.0,
+    duration: 20,
+    width: 540,
+    height: 960,
+    scene: {
+      id: 'scene_1',
+      start: 0,
+      end: 5,
+      sectionLabel: 'intro',
+      lyricLineIndexes: [],
+      mood: 'dreamy',
+      energy: 0.4,
+      imagePrompt: 'Stars above calm water',
+      imageSource: 'ai',
+      camera: { move: 'push-in', amount: 0.3 },
+      transitionIn: 'crossfade',
+      effects: ['stars'],
+    },
+    sceneIndex: 0,
+    sceneProgress: 0.2,
+    beatPulse: 1,
+    camera: { scale: 1.05, txPx: 0, tyPx: 0, rotRad: 0, beatPulse: 1 },
+    lowEndMode: false,
+    palette: ['#09090B', '#18181B', '#3F3F46', '#A1A1AA', '#EAB308'],
+  });
+  assert.equal(customDrawn, true);
+
+  const cp = createMusicCheckpointPayload({
+    jobId: 'music_m2_test',
+    projectId: 'proj_1',
+    fingerprintInput: {
+      title: 'Test Track',
+      inputMode: 'describe',
+      activeRawText: 'rainy dusk',
+      aspect: '9:16',
+      duration: 'auto',
+      resolution: '720p',
+      fps: 30,
+      qualityMode: 'fast',
+      kind: 'music',
+      musicContentHash: 'abc123',
+    },
+    status: 'COMPLETED',
+    lastPercent: 100,
+    musicPlan: {
+      schemaVersion: 1,
+      concept: 'Rainy dusk',
+      moodArc: 'Steady arc',
+      palette: ['#09090B', '#18181B', '#3F3F46', '#A1A1AA', '#EAB308'],
+      look: { grain: 0.15, vignette: 0.3, grade: 'warm', letterbox: false },
+      typography: { style: 'karaoke-sweep', accent: '#EAB308' },
+      characterNotes: 'Consistent figure in coat',
+      scenes: [
+        {
+          id: 'scene_1',
+          start: 0,
+          end: 5,
+          sectionLabel: 'intro',
+          lyricLineIndexes: [],
+          mood: 'calm',
+          energy: 0.35,
+          imagePrompt: 'Lantern light on wet stone street',
+          imageSource: 'ai',
+          camera: { move: 'push-in', amount: 0.3 },
+          transitionIn: 'crossfade',
+          effects: ['dust'],
+        },
+      ],
+    },
+    musicSceneVisuals: [
+      { sceneId: 'scene_1', sourceKind: 'procedural' },
+    ],
+  });
+
+  const parsed = GenerationCheckpointSchema.safeParse(cp);
+  assert.equal(parsed.success, true);
+});
