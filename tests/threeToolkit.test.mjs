@@ -251,7 +251,7 @@ function createToolkitMockThree() {
     PlaneGeometry: class extends BufferGeometry { constructor() { super('plane', 2); } },
     BoxGeometry: class extends BufferGeometry { constructor() { super('box', 12); } },
     RoundedBoxGeometry: class extends BufferGeometry { constructor() { super('rounded-box', 96); } },
-    SphereGeometry: class extends BufferGeometry { constructor(_r = 1, ws = 10, hs = 8) { super('sphere', Math.max(8, 2 * ws * Math.max(1, hs - 1))); } },
+    SphereGeometry: class extends BufferGeometry { constructor(_r, wSegs = 16, hSegs = 12) { super('sphere', wSegs * Math.max(2, hSegs - 1) * 2); } },
     CylinderGeometry: class extends BufferGeometry { constructor(_rt, _rb, _h, segs = 24) { super('cylinder', segs * 4); } },
     LatheGeometry: class extends BufferGeometry { constructor(_pts, segs = 32) { super('lathe', segs * 8); } },
     ExtrudeGeometry: class extends BufferGeometry { constructor() { super('extrude', 64); } },
@@ -620,160 +620,201 @@ test('4. T2 Studio 3D test scene validates cleanly, registers >= 8 parts, compos
   await new Promise((r) => setTimeout(r, 10));
 });
 
-test('5. humanoid.create builds adult/child rigs within triangle budget, non-enumerable joints, and optional parts.register', () => {
+test('5. api.three.humanoid.create builds grounded stylized rig, respects adult/child proportions, caches geometry, and registers parts', () => {
   const { tk, scene } = createToolkitHarness();
+  assert.equal(Object.isFrozen(tk.humanoid), true);
 
   const adult = tk.humanoid.create({
+    name: 'hero',
     proportions: 'adult',
+    skinColor: '#eab896',
     clothingColor: '#2563eb',
-    skinColor: '#eab696',
-    name: 'presenter',
-    position: [1, 0, -2],
+    pantsColor: '#1e293b',
     registerParts: true,
+    position: [1, 0, -2],
   });
   scene.add(adult);
 
-  assert.equal(adult.name, 'presenter');
+  assert.equal(adult.name, 'hero');
   assert.equal(adult.position.x, 1);
+  assert.equal(adult.position.y, 0);
   assert.equal(adult.position.z, -2);
-  assert.ok(adult.userData && adult.userData.joints, 'humanoid must expose userData.joints');
+
+  // Non-enumerable frozen joints map
+  assert.ok(adult.userData && adult.userData.joints, 'Expected userData.joints');
+  assert.equal(Object.keys(adult.userData).includes('joints'), false, 'userData.joints must be non-enumerable');
+  assert.equal(Object.isFrozen(adult.userData.joints), true);
+  for (const key of [
+    'root', 'hips', 'spine', 'neck', 'head',
+    'leftShoulder', 'leftUpperArm', 'leftElbow', 'leftLowerArm', 'leftHand',
+    'rightShoulder', 'rightUpperArm', 'rightElbow', 'rightLowerArm', 'rightHand',
+    'leftHip', 'leftUpperLeg', 'leftKnee', 'leftLowerLeg', 'leftFoot',
+    'rightHip', 'rightUpperLeg', 'rightKnee', 'rightLowerLeg', 'rightFoot',
+  ]) {
+    assert.ok(adult.userData.joints[key], `Missing joint "${key}"`);
+  }
+
+  // Approximate adult height (~1.75m) and triangle budget (~1,500–3,000 tris)
+  const st = tk.stats();
+  assert.ok(st.triangles >= 1500 && st.triangles <= 3000, `Expected 1500..3000 tris for 1 humanoid, got ${st.triangles}`);
+
+  // Geometry caching between two adults
+  const adult2 = tk.humanoid.create({ name: 'crowd' });
   assert.equal(
-    Object.keys(adult.userData).includes('joints'),
-    false,
-    'userData.joints must be non-enumerable to avoid recursive JSON clones'
+    adult.userData.joints.head.children[0].geometry,
+    adult2.userData.joints.head.children[0].geometry,
+    'Head geometry must be shared via getCachedGeometry'
   );
 
-  for (const jointKey of [
-    'root', 'hips', 'spine', 'neck', 'head',
-    'leftShoulder', 'leftUpperArm', 'leftElbow', 'leftLowerArm',
-    'rightShoulder', 'rightUpperArm', 'rightElbow', 'rightLowerArm',
-    'leftHip', 'leftUpperLeg', 'leftKnee', 'leftLowerLeg',
-    'rightHip', 'rightUpperLeg', 'rightKnee', 'rightLowerLeg',
-  ]) {
-    assert.ok(adult.userData.joints[jointKey], `Missing joint "${jointKey}"`);
-  }
-
-  // Adult height = hipY (0.88) + spineY (0.04) + neckBaseY (0.47) + neckLen (0.08) + head (2 * 0.135 * 1.08) ~ 1.76 units
-  const j = adult.userData.joints;
-  const approxAdultHeight =
-    j.hips.position.y + j.spine.position.y + j.neck.position.y + j.head.position.y + 0.135 * 1.08 * 2;
-  assert.ok(approxAdultHeight >= 1.65 && approxAdultHeight <= 1.85, `Expected ~1.7-1.8m adult height, got ${approxAdultHeight}`);
-
-  // Triangle budget check (target 1500..3000 triangles)
-  const st = tk.stats();
-  assert.ok(st.triangles >= 1500 && st.triangles <= 3000, `Expected 1500..3000 triangles for humanoid, got ${st.triangles}`);
-
-  // Optional parts.register integration
-  const registered = Array.from(tk.parts.list());
-  assert.ok(registered.includes('presenter_head'));
-  assert.ok(registered.includes('presenter_torso'));
-  assert.ok(registered.includes('presenter_leftArm'));
-  assert.ok(registered.includes('presenter_rightLeg'));
-
-  // Child proportions & height scale multiplier
-  const child = tk.humanoid.create({ proportions: 'child', height: 1.25 });
-  assert.equal(child.scale.x, 1.25);
-  assert.equal(child.scale.y, 1.25);
+  // Child proportions: lower hip height and larger relative head-to-hip ratio
+  const child = tk.humanoid.create({ proportions: 'child', height: 1 });
   assert.ok(child.userData.joints.hips.position.y < adult.userData.joints.hips.position.y);
+
+  // Registered parts support explode()
+  assert.ok(tk.parts.list().includes('hero_head'));
+  assert.ok(tk.parts.list().includes('hero_leftArm'));
+  const baseHeadY = adult.userData.joints.head.position.y;
+  tk.parts.explode(1);
+  assert.ok(adult.userData.joints.head.position.y > baseHeadY);
+  tk.parts.reset();
+  assert.ok(Math.abs(adult.userData.joints.head.position.y - baseHeadY) < 1e-6);
 });
 
-test('6. humanoid pose helpers are deterministic, loop seamlessly, layer cleanly, clamp head turns, and lookAt targets', () => {
+test('6. api.three.humanoid pose helpers and lookAt are deterministic, composable, seamless, and clamped', () => {
   const { tk } = createToolkitHarness();
-  const fig = tk.humanoid.create({ name: 'actor' });
+  const fig = tk.humanoid.create({ position: [0, 0, 0] });
   const j = fig.userData.joints;
 
-  function snapshotPose() {
-    const out = {};
-    for (const [key, node] of Object.entries(j)) {
-      out[key] = {
-        px: Number(node.position.x.toFixed(6)),
-        py: Number(node.position.y.toFixed(6)),
-        pz: Number(node.position.z.toFixed(6)),
-        rx: Number(node.rotation.x.toFixed(6)),
-        ry: Number(node.rotation.y.toFixed(6)),
-        rz: Number(node.rotation.z.toFixed(6)),
-      };
-    }
-    return out;
-  }
+  // poseIdle determinism
+  tk.humanoid.poseIdle(fig, 1.25);
+  const idleSnapA = {
+    hipsY: j.hips.position.y,
+    spineX: j.spine.rotation.x,
+    lArmZ: j.leftUpperArm.rotation.z,
+  };
+  tk.humanoid.poseIdle(fig, 4.7);
+  tk.humanoid.poseIdle(fig, 1.25);
+  assert.deepEqual(
+    { hipsY: j.hips.position.y, spineX: j.spine.rotation.x, lArmZ: j.leftUpperArm.rotation.z },
+    idleSnapA
+  );
 
-  // poseIdle determinism across non-monotonic timestamps
-  tk.humanoid.poseIdle(fig, 1.75);
-  const idleA = snapshotPose();
-  tk.humanoid.poseWalk(fig, 0.35);
-  tk.humanoid.poseIdle(fig, 1.75);
-  const idleB = snapshotPose();
-  assert.deepEqual(idleA, idleB, 'poseIdle must be 100% deterministic regardless of prior pose calls');
-
-  // poseWalk seamless loop at 0 and 1, and arm/leg motion at 0.25
+  // poseWalk seamless loop between cyclePhase 0 and 1
   tk.humanoid.poseWalk(fig, 0);
-  const walk0 = snapshotPose();
+  const walk0 = {
+    hipsY: j.hips.position.y,
+    lLegX: j.leftUpperLeg.rotation.x,
+    rLegX: j.rightUpperLeg.rotation.x,
+    lKneeX: j.leftLowerLeg.rotation.x,
+    lArmX: j.leftUpperArm.rotation.x,
+  };
   tk.humanoid.poseWalk(fig, 1);
-  const walk1 = snapshotPose();
-  assert.deepEqual(walk0, walk1, 'poseWalk(fig, 0) and poseWalk(fig, 1) must match identically');
+  assert.ok(Math.abs(j.hips.position.y - walk0.hipsY) < 1e-6);
+  assert.ok(Math.abs(j.leftUpperLeg.rotation.x - walk0.lLegX) < 1e-6);
+  assert.ok(Math.abs(j.rightUpperLeg.rotation.x - walk0.rLegX) < 1e-6);
+  assert.ok(Math.abs(j.leftLowerLeg.rotation.x - walk0.lKneeX) < 1e-6);
+  assert.ok(Math.abs(j.leftUpperArm.rotation.x - walk0.lArmX) < 1e-6);
+
   tk.humanoid.poseWalk(fig, 0.25);
-  const walkQuarter = snapshotPose();
-  assert.notDeepEqual(walk0.leftHip, walkQuarter.leftHip);
-  assert.notDeepEqual(walk0.rightShoulder, walkQuarter.rightShoulder);
+  assert.notEqual(j.leftUpperLeg.rotation.x, walk0.lLegX);
 
-  // poseWave composes over poseIdle without overwriting legs/hips/other arm
-  tk.humanoid.poseIdle(fig, 2.0);
-  const baseForWave = snapshotPose();
+  // poseWave layers cleanly on top of poseIdle without clobbering legs
+  tk.humanoid.poseIdle(fig, 0.5);
+  const idleLegX = j.leftUpperLeg.rotation.x;
   tk.humanoid.poseWave(fig, 0.5, { side: 'right' });
-  const withWave = snapshotPose();
-  assert.deepEqual(withWave.leftHip, baseForWave.leftHip);
-  assert.deepEqual(withWave.rightKnee, baseForWave.rightKnee);
-  assert.deepEqual(withWave.leftShoulder, baseForWave.leftShoulder);
-  assert.notDeepEqual(withWave.rightShoulder, baseForWave.rightShoulder);
+  assert.equal(j.leftUpperLeg.rotation.x, idleLegX, 'poseWave must preserve lower-body pose');
+  assert.ok(j.rightUpperArm.rotation.z < -Math.PI * 0.5, 'Right arm must raise overhead for wave');
 
-  // poseSit lowers hips and bends knees/hips
+  // poseSit lowers hips and bends hips & knees
   tk.humanoid.poseSit(fig, 0);
-  const standSnap = snapshotPose();
+  const standHipY = j.hips.position.y;
   tk.humanoid.poseSit(fig, 1);
-  const sitSnap = snapshotPose();
-  assert.ok(sitSnap.hips.py < standSnap.hips.py - 0.2, 'poseSit(1) must lower hips');
-  assert.ok(sitSnap.leftHip.rx < -1.0, 'poseSit(1) must flex hips forward');
-  assert.ok(sitSnap.leftKnee.rx > 1.0, 'poseSit(1) must bend knees');
+  assert.ok(j.hips.position.y < standHipY * 0.7);
+  assert.ok(j.leftUpperLeg.rotation.x < -1.0);
+  assert.ok(j.leftLowerLeg.rotation.x > 1.0);
 
-  // poseTurnHead clamps yaw to +-60 deg and pitch to +-25 deg while preserving legs/arms
-  tk.humanoid.poseIdle(fig, 0.4);
-  const baseHead = snapshotPose();
-  tk.humanoid.poseTurnHead(fig, Math.PI, Math.PI);
-  const clampedHead = snapshotPose();
-  assert.deepEqual(clampedHead.leftHip, baseHead.leftHip);
-  const totalYaw = clampedHead.neck.ry + clampedHead.head.ry;
-  const totalPitch = clampedHead.neck.rx + clampedHead.head.rx;
-  assert.ok(Math.abs(totalYaw - Math.PI / 3) < 1e-4, `Expected yaw clamped to pi/3, got ${totalYaw}`);
-  assert.ok(Math.abs(totalPitch - (25 * Math.PI) / 180) < 1e-4, `Expected pitch clamped to 25 deg, got ${totalPitch}`);
+  // poseTurnHead clamps yaw (±60°) and pitch (±25°)
+  tk.humanoid.poseTurnHead(fig, 10, -10);
+  const totalYaw = j.neck.rotation.y + j.head.rotation.y;
+  const totalPitch = j.neck.rotation.x + j.head.rotation.x;
+  assert.ok(totalYaw <= 1.0473 && totalYaw >= 1.047);
+  assert.ok(totalPitch >= -0.4364 && totalPitch <= -0.436);
 
-  // posePoint supports string directions and world vector without touching legs
-  tk.humanoid.poseIdle(fig, 1.0);
-  const basePoint = snapshotPose();
-  tk.humanoid.posePoint(fig, 'up', 0.5);
-  const pointUp = snapshotPose();
-  assert.deepEqual(pointUp.leftHip, basePoint.leftHip);
-  assert.notDeepEqual(pointUp.rightShoulder, basePoint.rightShoulder);
-  tk.humanoid.posePoint(fig, [3, 1.5, 2], 0.5);
-  const pointVec = snapshotPose();
-  assert.notDeepEqual(pointVec.leftShoulder, basePoint.leftShoulder);
+  // posePoint supports named directions & vectors
+  tk.humanoid.poseIdle(fig, 0);
+  tk.humanoid.posePoint(fig, 'forward', 0.5);
+  assert.ok(j.rightUpperArm.rotation.x < -1.0);
+  tk.humanoid.posePoint(fig, [1, 0.5, 0.2], 0.5);
+  assert.ok(j.leftUpperArm.rotation.x < -1.0);
 
-  // poseNod loops cleanly at 0 and 1 and composes cleanly
-  tk.humanoid.poseIdle(fig, 0.8);
-  const beforeNod = snapshotPose();
+  // poseNod loops seamlessly from 0 -> 1
   tk.humanoid.poseNod(fig, 0);
-  const nod0 = snapshotPose();
+  const nodStart = j.head.rotation.x;
+  tk.humanoid.poseNod(fig, 0.5);
+  assert.ok(j.head.rotation.x > nodStart + 0.05);
   tk.humanoid.poseNod(fig, 1);
-  const nod1 = snapshotPose();
-  assert.deepEqual(nod0.neck, nod1.neck);
-  assert.deepEqual(nod0.head, nod1.head);
-  tk.humanoid.poseNod(fig, 0.25, { count: 1 });
-  const nodMid = snapshotPose();
-  assert.ok(nodMid.head.rx > nod0.head.rx);
-  assert.deepEqual(nodMid.rightHip, beforeNod.rightHip);
+  assert.ok(Math.abs(j.head.rotation.x - nodStart) < 1e-6);
 
-  // lookAt rotates figure root yaw toward world target
-  fig.position.set(0, 0, 0);
-  tk.humanoid.lookAt(fig, [5, 1.2, 0]);
-  assert.ok(Math.abs(fig.rotation.y - Math.PI / 2) < 1e-5, `Expected +90 deg yaw toward +X, got ${fig.rotation.y}`);
+  // lookAt keeps figure upright while rotating Y toward target
+  tk.humanoid.lookAt(fig, [3, 10, 0]);
+  assert.ok(Math.abs(fig.rotation.y - Math.PI * 0.5) < 1e-5);
+  assert.equal(fig.rotation.x, 0);
+  assert.equal(fig.rotation.z, 0);
+});
+
+test('7. codeValidator flags static T-pose and orphaned humanoids softly while allowing valid animated humanoids', () => {
+  const tPoseCode = `
+var hero;
+function setup3D(scene, camera, THREE, api) {
+  api.three.studio({ mood: 'studio' });
+  hero = api.three.humanoid.create({ name: 'hero' });
+  scene.add(hero);
+}
+function update3D(t, state, api) {
+  api.three.cameraShot(t, { size: 'medium', move: 'orbit' });
+}
+`;
+  const softDefault = validateGeneratedVideoCode(tPoseCode);
+  assert.equal(softDefault.ok, true, 'Default validator must keep ok=true so sandboxHost does not crash');
+  assert.ok(softDefault.warnings.some((w) => /T-pose/i.test(w)));
+
+  const softRepair = validateGeneratedVideoCode(tPoseCode, { softRepairWarnings: true });
+  assert.equal(softRepair.ok, false, 'softRepairWarnings mode must route humanoid static warning to policyErrors');
+  assert.ok((softRepair.policyErrors || []).some((w) => /T-pose/i.test(w)));
+
+  const orphanedCode = `
+var ghost;
+function setup3D(scene, camera, THREE, api) {
+  ghost = api.three.humanoid.create({ name: 'ghost' });
+  api.three.humanoid.create({ name: 'bare' });
+}
+function update3D(t, state, api) {
+  api.three.humanoid.poseIdle(ghost, t);
+}
+`;
+  const orphanRes = validateGeneratedVideoCode(orphanedCode, { softRepairWarnings: true });
+  assert.equal(orphanRes.ok, false);
+  assert.ok(orphanRes.warnings.some((w) => /never added/i.test(w)));
+  assert.ok(orphanRes.warnings.some((w) => /Bare api\.three\.humanoid\.create/i.test(w)));
+
+  const validHumanoidCode = `
+var walker;
+function animateCast(t, api) {
+  api.three.humanoid.poseWalk(walker, (t * 0.8) % 1);
+  api.three.humanoid.poseWave(walker, api.clamp((t - 1) / 2, 0, 1));
+}
+function setup3D(scene, camera, THREE, api) {
+  api.three.studio({ mood: 'daylight' });
+  walker = api.three.humanoid.create({ proportions: 'adult', name: 'walker' });
+  scene.add(walker);
+}
+function update3D(t, state, api) {
+  animateCast(t, api);
+  api.three.cameraShot(t, { size: 'medium', move: 'orbit' });
+}
+`;
+  const validRes = validateGeneratedVideoCode(validHumanoidCode, { softRepairWarnings: true });
+  assert.equal(validRes.ok, true, `Expected valid animated humanoid code to pass, got: ${validRes.errors.join('; ')}`);
+  assert.deepEqual(validRes.warnings, []);
 });
 

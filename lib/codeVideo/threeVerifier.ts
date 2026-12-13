@@ -1,3 +1,4 @@
+import { validateGeneratedVideoCode } from '@/lib/codeVideo/codeValidator';
 import { SandboxVideoHost } from '@/lib/codeVideo/sandboxHost';
 import type { GeneratedVideoCode } from '@/lib/codeVideo/types';
 
@@ -123,19 +124,9 @@ export function collectThreeVerificationSampleTimes(
   return Array.from(samples.values()).sort((a, b) => a.timeSec - b.timeSec);
 }
 
-export interface ThreeCharacterPlanObject {
-  name?: string;
-  isCharacter?: boolean;
-  pose?: string;
-}
-
 export function analyzeVerifiedFrameSequence(
   frames: SampledThreeFrameCheck[],
-  sceneStats?: ThreeSceneRenderStats | null,
-  opts?: {
-    code?: string;
-    worldObjects?: ThreeCharacterPlanObject[];
-  }
+  sceneStats?: ThreeSceneRenderStats | null
 ): ThreeVerificationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -185,46 +176,6 @@ export function analyzeVerifiedFrameSequence(
     }
   }
 
-  const hasPlannedCharacter = Array.isArray(opts?.worldObjects)
-    && opts.worldObjects.some((obj) => Boolean(obj && obj.isCharacter));
-  if (hasPlannedCharacter) {
-    const src = typeof opts?.code === 'string' ? opts.code : '';
-    if (src) {
-      const createsHumanoid = /\bhumanoid\s*\.\s*create\s*\(/.test(src);
-      const posesHumanoid = /\bhumanoid\s*\.\s*pose(?:Idle|Walk|Wave|Sit|TurnHead|Point|Nod)\s*\(/.test(
-        src
-      );
-      if (!createsHumanoid) {
-        warnings.push(
-          '3D plan marks a character object (isCharacter: true), but generated code does not call api.three.humanoid.create().'
-        );
-      } else if (!posesHumanoid) {
-        warnings.push(
-          '3D plan marks a character object (isCharacter: true), but generated code does not call any api.three.humanoid.pose* helper.'
-        );
-      }
-    }
-
-    if (frames.length >= 2) {
-      let minLuma = frames[0].stats.meanLuminance;
-      let maxLuma = frames[0].stats.meanLuminance;
-      let minStd = frames[0].stats.lumaStdDev;
-      let maxStd = frames[0].stats.lumaStdDev;
-      for (let i = 1; i < frames.length; i++) {
-        const s = frames[i].stats;
-        if (s.meanLuminance < minLuma) minLuma = s.meanLuminance;
-        if (s.meanLuminance > maxLuma) maxLuma = s.meanLuminance;
-        if (s.lumaStdDev < minStd) minStd = s.lumaStdDev;
-        if (s.lumaStdDev > maxStd) maxStd = s.lumaStdDev;
-      }
-      if (maxLuma - minLuma < 0.15 && maxStd - minStd < 0.15) {
-        warnings.push(
-          '3D scene with character (isCharacter: true) appears visually static across sampled frames.'
-        );
-      }
-    }
-  }
-
   return {
     ok: errors.length === 0,
     checkedFrames: frames.length,
@@ -237,12 +188,13 @@ export async function verify3DVideoCode(
   videoCode: GeneratedVideoCode,
   opts?: {
     shots?: Array<{ start: number; end: number; transition?: string }>;
-    worldObjects?: ThreeCharacterPlanObject[];
     timeoutMs?: number;
     lowResWidth?: number;
     lowResHeight?: number;
   }
 ): Promise<ThreeVerificationResult> {
+  const staticWarnings = validateGeneratedVideoCode(videoCode.code).warnings;
+
   if (typeof document === 'undefined') {
     return {
       ok: true,
@@ -250,7 +202,7 @@ export async function verify3DVideoCode(
       reason: 'DOM/WebGL unavailable in this environment; skipped live 3D frame sampling.',
       checkedFrames: 0,
       errors: [],
-      warnings: [],
+      warnings: [...staticWarnings],
     };
   }
 
@@ -327,17 +279,19 @@ export async function verify3DVideoCode(
       }
     }
 
-    return analyzeVerifiedFrameSequence(sampled, null, {
-      code: videoCode.code,
-      worldObjects: opts?.worldObjects,
-    });
+    const analysis = analyzeVerifiedFrameSequence(sampled);
+    if (staticWarnings.length > 0) {
+      const merged = new Set([...analysis.warnings, ...staticWarnings]);
+      analysis.warnings = Array.from(merged);
+    }
+    return analysis;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err || '3D runtime verification failed.');
     return {
       ok: false,
       checkedFrames: 0,
       errors: [message],
-      warnings: [],
+      warnings: [...staticWarnings],
     };
   } finally {
     host?.dispose();

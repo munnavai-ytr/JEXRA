@@ -133,13 +133,11 @@ export interface CheckpointPlannedScene {
   worldAction?: string;
 }
 
-export type CheckpointPlanWorldPose = 'idle' | 'walk' | 'wave' | 'sit' | 'point' | 'nod';
-
 export interface CheckpointPlanWorldObject {
   name: string;
   parts: string[];
   isCharacter?: boolean;
-  pose?: CheckpointPlanWorldPose;
+  pose?: string;
 }
 
 export interface CheckpointPlanWorld {
@@ -404,7 +402,7 @@ const PlanWorldObjectSchema = z.object({
   name: z.string().catch('subject'),
   parts: z.array(z.string()).catch([]),
   isCharacter: z.boolean().optional(),
-  pose: z.enum(['idle', 'walk', 'wave', 'sit', 'point', 'nod']).optional(),
+  pose: z.string().optional(),
 });
 
 const PlanWorldSchema = z.object({

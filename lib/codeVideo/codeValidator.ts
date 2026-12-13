@@ -6,12 +6,12 @@ export interface CodeValidationResult {
   sanitizedCode: string;
   errors: string[];
   policyErrors?: string[];
-  humanoidWarnings?: string[];
   warnings: string[];
 }
 
 export interface ValidateCodeOptions {
   screenTextPolicy?: 'none' | 'titles';
+  softRepairWarnings?: boolean;
 }
 
 export const MAX_GENERATED_CODE_BYTES = 140_000;
@@ -271,6 +271,158 @@ function scanJsCode(code: string): {
   }
 
   return { executableOnly: out, noComments, stringLiterals, unterminatedString };
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractFunctionBody(executableOnly: string, fnName: string): string | null {
+  const escaped = escapeRegExp(fnName);
+  const patterns = [
+    new RegExp(`\\bfunction\\s+${escaped}\\s*\\([^)]*\\)\\s*\\{`),
+    new RegExp(`\\b(?:const|let|var)\\s+${escaped}\\s*=\\s*(?:async\\s*)?function\\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\\s*\\([^)]*\\)\\s*\\{`),
+    new RegExp(`\\b(?:const|let|var)\\s+${escaped}\\s*=\\s*(?:async\\s*)?(?:\\([^)]*\\)|[A-Za-z_$][A-Za-z0-9_$]*)\\s*=>\\s*\\{`),
+  ];
+
+  for (const re of patterns) {
+    const m = re.exec(executableOnly);
+    if (!m) continue;
+    const openBraceIdx = m.index + m[0].length - 1;
+    let depth = 1;
+    let i = openBraceIdx + 1;
+    while (i < executableOnly.length && depth > 0) {
+      const ch = executableOnly[i];
+      if (ch === '{') depth++;
+      else if (ch === '}') depth--;
+      i++;
+    }
+    if (depth === 0) {
+      return executableOnly.slice(openBraceIdx + 1, i - 1);
+    }
+  }
+  return null;
+}
+
+const HELPER_SKIP_NAMES = new Set([
+  'if',
+  'for',
+  'while',
+  'switch',
+  'catch',
+  'function',
+  'return',
+  'new',
+  'typeof',
+  'void',
+  'delete',
+  'throw',
+  'Math',
+  'Number',
+  'String',
+  'Boolean',
+  'Array',
+  'Object',
+  'JSON',
+  'api',
+  'THREE',
+  'scene',
+  'camera',
+  'setup3D',
+  'update3D',
+  'update',
+]);
+
+function collectUpdateScopeText(executableOnly: string, entryNames: string[]): string {
+  const visited = new Set<string>();
+  const chunks: string[] = [];
+
+  const visit = (fnName: string, depth: number) => {
+    if (visited.has(fnName) || depth > 2) return;
+    visited.add(fnName);
+    const body = extractFunctionBody(executableOnly, fnName);
+    if (!body) return;
+    chunks.push(body);
+    const callRe = /(?:^|[^.\w$])([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g;
+    let m: RegExpExecArray | null;
+    while ((m = callRe.exec(body)) !== null) {
+      const callee = m[1];
+      if (!HELPER_SKIP_NAMES.has(callee) && !visited.has(callee)) {
+        visit(callee, depth + 1);
+      }
+    }
+  };
+
+  for (const entry of entryNames) {
+    visit(entry, 0);
+  }
+  return chunks.join('\n');
+}
+
+function checkHumanoidUsageWarnings(executableOnly: string): string[] {
+  if (!/\bhumanoid\s*\.\s*create\s*\(/.test(executableOnly)) {
+    return [];
+  }
+
+  const foundWarnings: string[] = [];
+
+  // 1. Static T-pose check: humanoid.create used without any humanoid.pose* in update3D / update (or helpers)
+  const updateScope = collectUpdateScopeText(executableOnly, ['update3D', 'update']);
+  const hasPoseInUpdate =
+    /\bhumanoid\s*\.\s*pose[A-Za-z0-9_]*\s*\(/.test(updateScope) ||
+    /\bpose(?:Idle|Walk|Wave|Sit|TurnHead|Point|Nod)\s*\(/.test(updateScope);
+  if (updateScope.length > 0 && !hasPoseInUpdate) {
+    foundWarnings.push(
+      'Humanoid created with api.three.humanoid.create() without calling any api.three.humanoid.pose*(...) in update3D() — figure will stay in a static T-pose.'
+    );
+  }
+
+  // 2. Orphaned humanoid check: assigned humanoid variable never passed to .add(...), or bare unassigned call
+  const hasAnyAdd = /\.\s*add\s*\(/.test(executableOnly);
+  const assignRe = /(?:^|[\s;,(])(?:(?:const|let|var)\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:api\s*\.\s*three\s*\.\s*)?humanoid\s*\.\s*create\s*\(/g;
+  const checkedVars = new Set<string>();
+  let assignMatch: RegExpExecArray | null;
+  while ((assignMatch = assignRe.exec(executableOnly)) !== null) {
+    const varName = assignMatch[1];
+    if (!varName || checkedVars.has(varName)) continue;
+    checkedVars.add(varName);
+    const esc = escapeRegExp(varName);
+    const directAddRe = new RegExp(`\\.\\s*add\\s*\\([^;{}]*\\b${esc}\\b`);
+    const spreadOrArrayPushRe = new RegExp(`\\.\\s*push\\s*\\([^;{}]*\\b${esc}\\b`);
+    const returnedFromFactoryRe = new RegExp(`\\breturn\\s+${esc}\\b`);
+    const isAdded =
+      directAddRe.test(executableOnly) ||
+      (hasAnyAdd && (spreadOrArrayPushRe.test(executableOnly) || returnedFromFactoryRe.test(executableOnly)));
+    if (!isAdded) {
+      foundWarnings.push(
+        `Humanoid "${varName}" created with api.three.humanoid.create() is never added to the scene or a parent group via .add(${varName}).`
+      );
+    }
+  }
+
+  const createCallRe = /(?:api\s*\.\s*three\s*\.\s*)?humanoid\s*\.\s*create\s*\(/g;
+  let createMatch: RegExpExecArray | null;
+  while ((createMatch = createCallRe.exec(executableOnly)) !== null) {
+    let idx = createMatch.index - 1;
+    while (idx >= 0 && /\s/.test(executableOnly[idx])) idx--;
+    const prevCh = idx >= 0 ? executableOnly[idx] : '';
+    const prevWord = idx >= 5 ? executableOnly.slice(Math.max(0, idx - 5), idx + 1) : '';
+    const isValidContext =
+      prevCh === '=' ||
+      prevCh === '(' ||
+      prevCh === ',' ||
+      prevCh === ':' ||
+      prevCh === '[' ||
+      /\breturn$/.test(prevWord);
+    if (!isValidContext) {
+      foundWarnings.push(
+        'Bare api.three.humanoid.create() call is not assigned or added to the scene via .add(...).'
+      );
+      break;
+    }
+  }
+
+  return foundWarnings;
 }
 
 export function detectVideoCodeMode(rawCode: string): VideoCodeRenderMode {
@@ -534,6 +686,17 @@ export function validateGeneratedVideoCode(
     }
   }
 
+  if (detectedMode === '3d') {
+    const humanoidWarnings = checkHumanoidUsageWarnings(executableOnly);
+    for (const hw of humanoidWarnings) {
+      warnings.push(hw);
+      if (options?.softRepairWarnings) {
+        policyErrors.push(hw);
+        errors.push(hw);
+      }
+    }
+  }
+
   // Check syntax validity when Function constructor is allowed in this JS environment
   if (errors.length === 0) {
     try {
@@ -555,66 +718,12 @@ export function validateGeneratedVideoCode(
     }
   }
 
-  const humanoidWarnings: string[] = [];
-  if (detectedMode === '3d') {
-    const humanoidCreateRe = /\bhumanoid\s*\.\s*create\s*\(/g;
-    if (humanoidCreateRe.test(executableOnly)) {
-      const hasHumanoidPose = /\bhumanoid\s*\.\s*pose(?:Idle|Walk|Wave|Sit|TurnHead|Point|Nod)\s*\(/.test(
-        executableOnly
-      );
-      if (!hasHumanoidPose) {
-        const msg =
-          '3D code calls api.three.humanoid.create() without calling any humanoid.pose* helper (poseIdle/poseWalk/poseWave/poseSit/posePoint/poseNod/poseTurnHead); character may remain static or unposed.';
-        warnings.push(msg);
-        humanoidWarnings.push(msg);
-      }
-
-      // Check for orphaned humanoid.create() results never added to a scene or group via .add(...)
-      const assignedVars = new Set<string>();
-      const assignRe =
-        /(?:^|[;\n{},])\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:api\s*\.\s*three\s*\.\s*)?humanoid\s*\.\s*create\s*\(/g;
-      let am: RegExpExecArray | null;
-      while ((am = assignRe.exec(executableOnly)) !== null) {
-        assignedVars.add(am[1]);
-      }
-
-      for (const varName of assignedVars) {
-        const addedViaDot = new RegExp(`\\.\\s*add\\s*\\([^)]*\\b${varName}\\b`).test(executableOnly);
-        const returnedOrPushed = new RegExp(
-          `(?:\\breturn\\s+${varName}\\b|\\.\\s*push\\s*\\([^)]*\\b${varName}\\b)`
-        ).test(executableOnly);
-        if (!addedViaDot && !returnedOrPushed) {
-          const msg = `3D code creates humanoid "${varName}" via humanoid.create() but never adds it to the scene or a group with .add(${varName}).`;
-          warnings.push(msg);
-          humanoidWarnings.push(msg);
-        }
-      }
-
-      // Check bare standalone calls not assigned, added, pushed, returned, or stored in a literal
-      const createCallRe = /(?:api\s*\.\s*three\s*\.\s*)?humanoid\s*\.\s*create\s*\(/g;
-      let cm: RegExpExecArray | null;
-      while ((cm = createCallRe.exec(executableOnly)) !== null) {
-        const prefix = executableOnly.slice(Math.max(0, cm.index - 48), cm.index);
-        const isBound =
-          /(?:=|\breturn|\.\s*add\s*\([^)]*|\.\s*push\s*\([^)]*|[:,[])\s*$/.test(prefix);
-        if (!isBound) {
-          const msg =
-            '3D code calls humanoid.create() without assigning its return value or adding it with .add(...).';
-          warnings.push(msg);
-          humanoidWarnings.push(msg);
-          break;
-        }
-      }
-    }
-  }
-
   return {
     ok: errors.length === 0,
     mode: detectedMode,
     sanitizedCode,
     errors,
     ...(policyErrors.length > 0 ? { policyErrors } : {}),
-    ...(humanoidWarnings.length > 0 ? { humanoidWarnings } : {}),
     warnings,
   };
 }

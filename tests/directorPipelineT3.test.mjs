@@ -14,13 +14,17 @@ import {
   analyzeVerifiedFrameSequence,
   collectThreeVerificationSampleTimes,
   computeFrameBufferStats,
+  verify3DVideoCode,
 } from '../lib/codeVideo/threeVerifier.ts';
 import { decideRenderMode } from '../lib/engine/renderModeDecision.ts';
 import { formatGenerationRecordReport, sanitizeGenerationReportForStorage } from '../lib/engine/generationInspector.ts';
 import {
+  build3DCodeWriterPrompts,
+  buildDirectorPlanPrompts,
   buildDirectorStageSummaries,
   checkTopicFidelityAndServes,
   enforceVoiceDurationCap,
+  parseCreativeCodePlan,
   resolveSafeScreenTextPolicy,
   runCodeToVideoEngine,
 } from '../services/engine/codeGenerator.ts';
@@ -906,3 +910,129 @@ test('7. threeVerifier rejects blank/flat frames and engine falls back cleanly t
   assert.equal(fallbackRes.report.threeFallbackUsed, true);
   assert.ok(toasts.some((t) => t.title === 'Used flat 2D for this video'));
 });
+
+test('10. 3D prompts document api.three.humanoid.*, director plan preserves isCharacter/pose, and verify3DVideoCode surfaces humanoid warnings', async () => {
+  const analysis = analyzeEngineInput({
+    mode: 'idea',
+    inputMode: 'describe',
+    promptText: 'A friendly presenter walks on stage, waves, and points toward a glowing chart.',
+    scriptText: '',
+    duration: '15s',
+    aspect: '16:9',
+  });
+
+  const planPrompts = buildDirectorPlanPrompts({
+    analysis,
+    aspect: '16:9',
+    width: 1280,
+    height: 720,
+    fallbackTitle: 'Stage Presenter',
+  });
+  assert.match(planPrompts.prompt, /"isCharacter"\?:\s*boolean/);
+  assert.match(planPrompts.prompt, /"pose"\?:\s*"idle\|walk\|wave\|sit\|point\|nod"/);
+
+  const parsedPlan = parseCreativeCodePlan(
+    JSON.stringify({
+      title: 'Stage Presenter',
+      language: 'en',
+      totalDuration: 15,
+      palette: ['#0f172a', '#1e293b', '#38bdf8', '#f59e0b', '#f8fafc', '#94a3b8'],
+      fontFamily: 'Inter',
+      visualStyle: 'Stylized 3D studio stage',
+      treatment: {
+        concept: 'Presenter introduces chart on 3D stage',
+        visualMetaphor: 'presenter and holographic pedestal',
+        look: 'studio',
+        renderMode: '3d',
+        pacing: 'steady',
+        transitionStyle: 'dolly',
+        motionStyle: 'smooth',
+        soundStyle: 'voice-led',
+        whyThisMode: '3D character and stage depth',
+      },
+      world: {
+        environment: 'Clean studio stage',
+        objects: [
+          { name: 'presenter', parts: ['head', 'torso', 'arms', 'legs'], isCharacter: true, pose: 'wave' },
+          { name: 'pedestal', parts: ['base', 'screen'] },
+        ],
+      },
+      scenes: [
+        {
+          id: 's1',
+          label: 'Wave',
+          start: 0,
+          end: 15,
+          visualConcept: 'Presenter waves beside pedestal',
+          motif: 'presenter',
+          transition: 'cut',
+          mainSubject: 'presenter',
+          serves: 'presenter',
+          worldAction: 'Presenter walks and waves',
+        },
+      ],
+    }),
+    analysis,
+    'Stage Presenter'
+  );
+
+  assert.equal(parsedPlan.world?.objects[0]?.isCharacter, true);
+  assert.equal(parsedPlan.world?.objects[0]?.pose, 'wave');
+  assert.equal(parsedPlan.world?.objects[1]?.isCharacter, undefined);
+
+  const codePrompts = build3DCodeWriterPrompts({
+    analysis,
+    plan: parsedPlan,
+    aspect: '16:9',
+    width: 1280,
+    height: 720,
+    fps: 30,
+  });
+  for (const sym of [
+    'api.three.humanoid.create',
+    'api.three.humanoid.poseIdle',
+    'api.three.humanoid.poseWalk',
+    'api.three.humanoid.poseWave',
+    'api.three.humanoid.poseSit',
+    'api.three.humanoid.poseTurnHead',
+    'api.three.humanoid.posePoint',
+    'api.three.humanoid.poseNod',
+    'api.three.humanoid.lookAt',
+    'never stuck in a static T-pose',
+  ]) {
+    assert.ok(codePrompts.systemInstruction.includes(sym), `Missing "${sym}" in 3D system instruction`);
+  }
+
+  // verify3DVideoCode propagates static humanoid T-pose warnings even when live WebGL is skipped in Node
+  const tPoseRes = await verify3DVideoCode({
+    version: 1,
+    engine: 'canvas2d-code-v1',
+    code: `
+var p;
+function setup3D(scene, camera, THREE, api) {
+  p = api.three.humanoid.create({ name: 'p' });
+  scene.add(p);
+}
+function update3D(t, state, api) {
+  api.three.cameraShot(t, { size: 'medium', move: 'orbit' });
+}
+`,
+    meta: {
+      title: 'T-Pose Check',
+      aspect: '16:9',
+      width: 1280,
+      height: 720,
+      fps: 30,
+      totalDuration: 15,
+      language: 'en',
+      palette: ['#0f172a'],
+      fontFamily: 'Inter',
+      renderMode: '3d',
+    },
+    scenesSummary: [{ id: 's1', label: 'Scene 1', start: 0, end: 15 }],
+    visualPlan: 'Studio',
+  });
+  assert.equal(tPoseRes.ok, true);
+  assert.ok(tPoseRes.warnings.some((w) => /T-pose/i.test(w)));
+});
+

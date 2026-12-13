@@ -136,8 +136,6 @@ import { runSkillDirector } from './skillDirector';
 import {
   type CheckpointPersistenceAdapter,
   type CheckpointPlanWorld,
-  type CheckpointPlanWorldObject,
-  type CheckpointPlanWorldPose,
   classifyRetryableError,
   computeInputFingerprint,
   computeMonotonicPercent,
@@ -981,15 +979,6 @@ function normalizeDirectorTreatment(
   };
 }
 
-const VALID_WORLD_POSES = new Set<CheckpointPlanWorldPose>([
-  'idle',
-  'walk',
-  'wave',
-  'sit',
-  'point',
-  'nod',
-]);
-
 function normalizePlanWorld(raw: unknown): CheckpointPlanWorld | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
@@ -998,9 +987,9 @@ function normalizePlanWorld(raw: unknown): CheckpointPlanWorld | undefined {
       ? obj.environment.trim().slice(0, 140)
       : '';
   const rawObjects = Array.isArray(obj.objects) ? obj.objects : [];
-  const objects: CheckpointPlanWorldObject[] = rawObjects
+  const objects = rawObjects
     .filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object'))
-    .map((it): CheckpointPlanWorldObject => {
+    .map((it) => {
       const name = typeof it.name === 'string' ? it.name.trim().slice(0, 64) : '';
       const parts = Array.isArray(it.parts)
         ? it.parts
@@ -1008,15 +997,13 @@ function normalizePlanWorld(raw: unknown): CheckpointPlanWorld | undefined {
             .map((p) => p.trim().slice(0, 48))
             .slice(0, 10)
         : [];
-      const isCharacter = it.isCharacter === true;
-      const rawPose = typeof it.pose === 'string' ? it.pose.trim().toLowerCase() : '';
-      const pose = VALID_WORLD_POSES.has(rawPose as CheckpointPlanWorldPose)
-        ? (rawPose as CheckpointPlanWorldPose)
-        : undefined;
+      const isCharacter = typeof it.isCharacter === 'boolean' ? it.isCharacter : undefined;
+      const poseRaw = typeof it.pose === 'string' ? it.pose.trim().toLowerCase().slice(0, 24) : '';
+      const pose = poseRaw || undefined;
       return {
         name,
         parts,
-        ...(isCharacter ? { isCharacter: true } : {}),
+        ...(isCharacter !== undefined ? { isCharacter } : {}),
         ...(pose ? { pose } : {}),
       };
     })
@@ -1536,7 +1523,7 @@ ${tlLines}`
       : '"creativeDirection": { "contentKind": "education|tech|business|story|news|how-to|abstract", "artDirection": string, "paletteRoles": { "background": hex, "backgroundAlt": hex, "surface": hex, "accent": hex, "accent2": hex, "text": hex, "muted": hex }, "typeSystem": { "fontFamily": string, "headlineWeight": 800, "bodyWeight": 500, "headlineFloorRatio": 0.07, "bodyFloorRatio": 0.04, "captionFloorRatio": 0.032, "numberTreatment": string, "keywordEmphasis": string }, "motionLanguage": { "feel": "calm|snappy|editorial|kinetic", "easingFamily": "easeOutCubic|easeInOutCubic|easeOutQuart|spring", "movementCadence": string }, "pacing": { "hookLengthSec": number, "avgSceneLengthSec": number, "density": "spacious|balanced|dense" }, "transitionVocabulary": string[], "complexityBudget": "low|medium|high" }, ';
 
     promptParts.push(
-      `Use SHORT tokens. Include "treatment" first (director vision), then "scenes" with "serves" naming which metaphor or mustShow item each scene serves. If "treatment.renderMode" is "3d", include top-level "world": { "environment": string, "objects": [{ "name": string, "parts": string[], "isCharacter"?: boolean, "pose"?: "idle|walk|wave|sit|point|nod" }] } (set "isCharacter": true and optional "pose" on human/presenter characters) and per-scene "worldAction". Leave primaryText and secondaryText empty unless the scene needs on-screen text under Screen Text Policy="${policyHint}".${creativeBrief && creativeBrief.mustShow.length > 0 ? ' Map EVERY mustShow item to at least one scene id in "intentCoverage".' : ''}
+      `Use SHORT tokens. Include "treatment" first (director vision), then "scenes" with "serves" naming which metaphor or mustShow item each scene serves. If "treatment.renderMode" is "3d", include top-level "world": { "environment": string, "objects": [{ "name": string, "parts": string[], "isCharacter"?: boolean, "pose"?: "idle|walk|wave|sit|point|nod" }] } and per-scene "worldAction". When an object is a human/character figure, set "isCharacter": true and pick a primary "pose". Leave primaryText and secondaryText empty unless the scene needs on-screen text under Screen Text Policy="${policyHint}".${creativeBrief && creativeBrief.mustShow.length > 0 ? ' Map EVERY mustShow item to at least one scene id in "intentCoverage".' : ''}
 Return JSON with keys: { "title": string, "language": "${analysis.language}", "totalDuration": ${targetDuration}, "palette": [bg1, bg2, accent1, accent2, text, muted], "fontFamily": "${defaultFontForLang(analysis.language)}", "visualStyle": string, "concept"?: string, ${treatmentSchemaHint}"world"?: { "environment": string, "objects": [{ "name": string, "parts": string[], "isCharacter"?: boolean, "pose"?: "idle|walk|wave|sit|point|nod" }] }, "cast"?: [{ "name": string, "skin": hex, "hair": hex, "top": hex, "bottom": hex, "trait": string }], ${briefSchemaHint}${directionSchemaHint}"continuityNotes": { "recurringSubjects": string[], "palette": string[], "naming": Record<string,string>, "visualStyle": string, "tone": string }, "scenes": [{ "id": string, "label": string, "start": number, "end": number, ${
         analysis.inputMode === 'script' ? '"beatIds": string[], ' : '"narration": string, '
       }"serves": string, "beat"?: "hook|setup|escalation|pivot|reveal|twist|payoff|explain|example|proof|cta", "shot": { "size": "wide|medium|close|extreme-close|insert", "move": "push-in|pull-out|pan-left|pan-right|tilt-up|tilt-down|whip|handheld|creep|none" }, "worldAction"?: string, "focus"?: string, "mood"?: "day|night|golden|danger|calm|neutral", "cast"?: string[], "visualConcept": string, "primaryText"?: string, "secondaryText"?: string, "motif": string, "layout": "${layoutListText}", "camera": "push-in|pan|parallax|none", "transition": string, "transitionIn": string, "transitionOut": string, "motion": "fade-rise+float|pop+pulse|slide-left+sway|slide-right+orbit", "mainSubject": string, "emphasisTarget": string, "visualNeed": "literal_subject|chart|comparison|ui|metaphor|text_only", "visualMedium": "literal_illustration|diagram|chart|ui_demo|kinetic_type|geometric_motion|metaphor|uploaded_image|mixed", "visual"?: string, "complexity": "low|medium|high", "continuityNote"?: string }] }.`
@@ -2345,21 +2332,21 @@ AVAILABLE RUNTIME APIs (EXACT T2 api.three SIGNATURES):
   * api.three.build.tubePath(points3D, radius, segs?, material?)
   * api.three.build.scatter(fnOrMesh, count, areaRadius, opts?)
   * api.three.build.gridFloor(size, divisions, color?, accent?)
+- Humanoid characters (stylized articulated low-poly rig; ~1.75m adult height, grounded at y=0, facing +Z):
+  * api.three.humanoid.create(opts?) // opts: { proportions?: 'adult'|'child', height?: number, skinColor?, clothingColor?, pantsColor?, shoeColor?, eyeColor?, material?, skinMaterial?, clothingMaterial?, registerParts?: boolean, position?: [x,y,z], rotation?: [rx,ry,rz], name? }
+  * api.three.humanoid.poseIdle(figure, t, opts?)
+  * api.three.humanoid.poseWalk(figure, cyclePhase, opts?) // cyclePhase 0..1 loops seamlessly
+  * api.three.humanoid.poseWave(figure, phase, opts?) // phase 0..1; layers over poseIdle; opts: { side?: 'left'|'right' }
+  * api.three.humanoid.poseSit(figure, amount, opts?) // amount 0..1 (standing -> seated)
+  * api.three.humanoid.poseTurnHead(figure, yaw, pitch?, opts?) // yaw/pitch in radians, clamped
+  * api.three.humanoid.posePoint(figure, direction, phase, opts?) // direction: [x,y,z] or 'left'|'right'|'up'|'forward', phase 0..1
+  * api.three.humanoid.poseNod(figure, phase, opts?) // phase 0..1 loops seamlessly
+  * api.three.humanoid.lookAt(figure, targetPosition)
 - Parts choreography:
   * api.three.parts.register(name, object3D, { explodeOffset: [x,y,z], explodeRotation: [rx,ry,rz] })
   * api.three.parts.explode(amount)   // 0..1 smooth separation along registered explodeOffsets
   * api.three.parts.highlight(name, t, opts?)
   * api.three.parts.get(name), .list(), .reset()
-- Humanoid character rig & pose helpers:
-  * api.three.humanoid.create(opts?) -> Group   // opts: { proportions?: 'adult'|'child', height?: number, skinColor?, clothingColor?, pantsColor?, shoeColor?, skinMaterial?, clothingMaterial?, pantsMaterial?, shoeMaterial?, name?, position?: [x,y,z], rotation?: [rx,ry,rz], registerParts?: boolean|string }
-  * api.three.humanoid.poseIdle(figure, t, opts?)                  // base pose: subtle breathing/sway; call first before layering gestures
-  * api.three.humanoid.poseWalk(figure, cyclePhase, opts?)         // base pose: seamless walk cycle (0..1)
-  * api.three.humanoid.poseSit(figure, amount, opts?)              // base pose: standing (0) to seated (1)
-  * api.three.humanoid.poseWave(figure, phase, opts?)              // gesture layer (0..1, opts.side?: 'left'|'right')
-  * api.three.humanoid.posePoint(figure, direction, phase, opts?)  // gesture layer ('left'|'right'|'up'|'forward' or [x,y,z], 0..1)
-  * api.three.humanoid.poseNod(figure, phase, opts?)               // gesture layer: seamless head nod (0..1)
-  * api.three.humanoid.poseTurnHead(figure, yawRad, pitchRad?, opts?) // gesture layer (clamped +-60 deg yaw, +-25 deg pitch)
-  * api.three.humanoid.lookAt(figure, targetPosition)              // rotates figure root yaw toward [x,y,z]
 - Camera & Shot Sequencing:
   * api.three.shotSequence(t, shots, opts?) where each shot has { start, end, size: 'wide'|'medium'|'close'|'extreme-close'|'insert', move: 'orbit'|'push-in'|'pull-out'|'pan-left'|'pan-right'|'crane-up'|'crane-down'|'whip'|'handheld'|'creep', target: [x,y,z], distance?, fov?, angle?, elevation?, boundingRadius?, easing? }
   * api.three.cameraShot(t, shot)
@@ -2375,7 +2362,7 @@ CRITICAL 3D SAFETY & VISUAL RULES:
 3. Frame 0 (\`t = 0\`) MUST be lit cleanly with visible hero geometry and high visual contrast (never pure black/flat single-color frame). Avoid huge triangles/drawCalls so every frame renders fast on mobile (<35ms).
 4. MUST BE 100% DETERMINISTIC from \`t\` in \`update3D(t, state, api)\` — never accumulate unbounded delta state across frames! Reset transforms deterministically each frame.
 5. SCREEN TEXT POLICY = "${screenTextPolicy}". ${screenTextPolicy === 'none' ? 'Do NOT define overlay(ctx, state, api) with scene title cards, subtitles, captions, or lower-third bars.' : `If titles are needed by the brief, render concise brief-requested text ONLY inside optional \`function overlay(ctx, state, api)\` within \`api.getSafeRect(state)\` using \`api.drawCard\` + \`api.drawTextInRect\` (${isComplexIndicOrArabic ? 'lineHeight >= 1.34' : 'lineHeight >= 1.24'}, language="${plan.language}").`}
-6. For any human character, presenter, or person in the brief or \`plan.world\`, ALWAYS use \`api.three.humanoid.create(opts)\` (never build stick figures out of bare spheres/boxes), add it to the scene, and pose it every frame in \`update3D\` via \`poseIdle\`/\`poseWalk\`/\`poseSit\` plus optional gesture layers (\`poseWave\`, \`posePoint\`, \`poseNod\`, \`poseTurnHead\`).`;
+6. When the scene involves people or characters (\`world.objects\` with \`isCharacter: true\` or human subjects), use \`api.three.humanoid.create(opts)\` (do NOT hand-assemble human bodies from raw primitives) and ALWAYS call at least one \`api.three.humanoid.pose*(...)\` inside \`update3D(t, state, api)\` so the figure is never stuck in a static T-pose.`;
 
   const compactScenes = plan.scenes.map((s) => ({
     id: s.id,
@@ -4994,31 +4981,22 @@ export async function runCodeToVideoEngine(
       const screenTextPolicy: ScreenTextPolicy = creativePlan.screenTextPolicy ?? 'none';
       const validation = validateGeneratedVideoCode(
         rawCode,
-        ignorePolicyErrors ? undefined : { screenTextPolicy }
+        ignorePolicyErrors ? undefined : { screenTextPolicy, softRepairWarnings: true }
       );
-      const humanoidWarnings = ignorePolicyErrors ? [] : (validation.humanoidWarnings ?? []);
-      const policyErrors = [
-        ...(validation.policyErrors ?? []),
-        ...humanoidWarnings,
-      ];
+      const policyErrors = validation.policyErrors ?? [];
       const policySet = new Set(policyErrors);
       const nonPolicyValidationErrors = validation.errors.filter((e) => !policySet.has(e));
       const detectedMode = detectVideoCodeMode(validation.sanitizedCode);
 
-      if (!validation.ok || humanoidWarnings.length > 0) {
-        const combinedErrors = Array.from(new Set([...validation.errors, ...humanoidWarnings]));
+      if (!validation.ok) {
         return {
           ok: false,
           code: validation.sanitizedCode,
-          errors: combinedErrors,
+          errors: validation.errors,
           policyErrors,
           nonPolicyErrors: nonPolicyValidationErrors,
           qualityFlags: [],
         };
-      }
-
-      for (const w of validation.warnings) {
-        report.addWarning(w);
       }
 
       if (detectedMode !== '3d') {
@@ -5082,12 +5060,21 @@ export async function runCodeToVideoEngine(
           end: s.end,
           transition: s.transition,
         })),
-        worldObjects: creativePlan.world?.objects,
         timeoutMs: 25_000,
       });
 
+      const seenWarnings = new Set<string>();
+      for (const w of validation.warnings) {
+        if (!seenWarnings.has(w)) {
+          seenWarnings.add(w);
+          report.addWarning(w);
+        }
+      }
       for (const w of verify3d.warnings) {
-        report.addWarning(w);
+        if (!seenWarnings.has(w)) {
+          seenWarnings.add(w);
+          report.addWarning(w);
+        }
       }
 
       return {
@@ -5564,7 +5551,7 @@ export async function runCodeToVideoEngine(
 
         if (!currentCheck.ok) {
           if (currentCheck.nonPolicyErrors.length === 0 && currentCheck.policyErrors.length > 0) {
-            const policyWarn = `Accepted video code after 1 repair pass with soft warning: ${currentCheck.policyErrors.join(' | ')}`;
+            const policyWarn = `Accepted video code after 1 repair pass with warning(s): ${currentCheck.policyErrors.join(' | ')}`;
             console.warn(policyWarn);
             report.addWarning(policyWarn);
             currentCheck = { ...currentCheck, ok: true };

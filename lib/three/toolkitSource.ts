@@ -1,7 +1,7 @@
 /**
  * Plain ES2020 3D toolkit source injected into the sandbox iframe ONLY when 3D mode is active.
  * Exposes `api.three.*` helpers (`studio`, `cameraShot`, `shotSequence`, `materials`, `build`,
- * `parts`, `budget`, `stats`, `finish`) on top of the T1 `THREE` + `scene` + `camera` facade.
+ * `parts`, `humanoid`, `budget`, `stats`, `finish`) on top of the T1 `THREE` + `scene` + `camera` facade.
  *
  * Strictly deterministic from time `t` and seeds, zero per-frame allocations inside camera/update
  * loops, zero external/network fetches, zero raw renderer exposure, and full disposal tracking.
@@ -1163,790 +1163,6 @@ function createThreeToolkit(InternalThree, publicThree, api, env) {
   }
 
   // =========================================================================
-  // 1.75 api.three.humanoid (procedural low-poly rig + deterministic poses)
-  // =========================================================================
-  var HUMANOID_PROPORTIONS = {
-    adult: {
-      hipY: 0.88,
-      pelvisW: 0.24,
-      pelvisH: 0.12,
-      pelvisD: 0.15,
-      spineY: 0.04,
-      torsoW: 0.29,
-      torsoH: 0.42,
-      torsoD: 0.17,
-      neckBaseY: 0.47,
-      neckR: 0.055,
-      neckLen: 0.08,
-      headR: 0.135,
-      headScaleY: 1.08,
-      shoulderX: 0.20,
-      shoulderY: 0.41,
-      upperArmR: 0.046,
-      upperArmLen: 0.27,
-      lowerArmR: 0.038,
-      lowerArmLen: 0.25,
-      handW: 0.065,
-      handH: 0.09,
-      handD: 0.045,
-      hipX: 0.095,
-      upperLegR: 0.062,
-      upperLegLen: 0.41,
-      lowerLegR: 0.048,
-      lowerLegLen: 0.41,
-      footW: 0.095,
-      footH: 0.06,
-      footD: 0.18
-    },
-    child: {
-      hipY: 0.54,
-      pelvisW: 0.19,
-      pelvisH: 0.10,
-      pelvisD: 0.13,
-      spineY: 0.03,
-      torsoW: 0.23,
-      torsoH: 0.30,
-      torsoD: 0.14,
-      neckBaseY: 0.33,
-      neckR: 0.046,
-      neckLen: 0.05,
-      headR: 0.145,
-      headScaleY: 1.06,
-      shoulderX: 0.155,
-      shoulderY: 0.28,
-      upperArmR: 0.038,
-      upperArmLen: 0.19,
-      lowerArmR: 0.032,
-      lowerArmLen: 0.18,
-      handW: 0.055,
-      handH: 0.075,
-      handD: 0.04,
-      hipX: 0.075,
-      upperLegR: 0.05,
-      upperLegLen: 0.25,
-      lowerLegR: 0.04,
-      lowerLegLen: 0.24,
-      footW: 0.08,
-      footH: 0.05,
-      footD: 0.145
-    }
-  };
-
-  function getCachedSphereGeo(key, radius, widthSegs, heightSegs) {
-    var rad = Math.max(0.004, finiteNum(radius, 0.1));
-    var ws = Math.max(6, Math.round(finiteNum(widthSegs, 10)));
-    var hs = Math.max(4, Math.round(finiteNum(heightSegs, 8)));
-    return getCachedGeometry(key + '_' + rad + '_' + ws + '_' + hs, function() {
-      if (typeof InternalThree.SphereGeometry === 'function') {
-        return new InternalThree.SphereGeometry(rad, ws, hs);
-      }
-      if (typeof InternalThree.RoundedBoxGeometry === 'function') {
-        return new InternalThree.RoundedBoxGeometry(rad * 2, rad * 2, rad * 2, 2, rad * 0.45);
-      }
-      return new InternalThree.BoxGeometry(rad * 2, rad * 2, rad * 2);
-    });
-  }
-
-  function makeJointCapMesh(key, radius, segW, segH, mat, opts) {
-    var geo = getCachedSphereGeo(key, radius, segW, segH);
-    var mesh = new InternalThree.Mesh(geo, mat);
-    return configureBuiltObject(mesh, opts);
-  }
-
-  function getHumanoidJoints(figure) {
-    if (!figure || !figure.userData || !figure.userData.joints) return null;
-    return figure.userData.joints;
-  }
-
-  function getHumanoidMeta(figure) {
-    if (!figure || !figure.userData || !figure.userData.humanoidMeta) {
-      return { baseHipY: 0.88, sitHipY: 0.49 };
-    }
-    return figure.userData.humanoidMeta;
-  }
-
-  function setEuler(obj, x, y, z) {
-    if (!obj || !obj.rotation) return;
-    if (typeof obj.rotation.set === 'function') {
-      obj.rotation.set(x, y, z);
-    } else {
-      obj.rotation.x = x;
-      obj.rotation.y = y;
-      obj.rotation.z = z;
-    }
-  }
-
-  function resolvePointDirection(direction, figure) {
-    if (typeof direction === 'string') {
-      var d = direction.trim().toLowerCase();
-      if (d === 'left') return { x: 0.96, y: 0.14, z: 0.24, preset: 'left' };
-      if (d === 'right') return { x: -0.96, y: 0.14, z: 0.24, preset: 'right' };
-      if (d === 'up') return { x: 0, y: 0.96, z: 0.26, preset: 'up' };
-      return { x: 0, y: 0.12, z: 0.99, preset: 'forward' };
-    }
-    var wx = 0;
-    var wy = 0.15;
-    var wz = 1;
-    if (Array.isArray(direction)) {
-      wx = finiteNum(direction[0], 0);
-      wy = finiteNum(direction[1], 0.15);
-      wz = finiteNum(direction[2], 1);
-    } else if (direction && typeof direction === 'object') {
-      wx = finiteNum(direction.x, 0);
-      wy = finiteNum(direction.y, 0.15);
-      wz = finiteNum(direction.z, 1);
-    }
-    var yaw = figure && figure.rotation ? finiteNum(figure.rotation.y, 0) : 0;
-    var cosY = Math.cos(yaw);
-    var sinY = Math.sin(yaw);
-    var lx = wx * cosY - wz * sinY;
-    var lz = wx * sinY + wz * cosY;
-    var len = Math.sqrt(lx * lx + wy * wy + lz * lz);
-    if (len < 1e-5) {
-      return { x: 0, y: 0.12, z: 0.99, preset: 'forward' };
-    }
-    return { x: lx / len, y: wy / len, z: lz / len, preset: 'vector' };
-  }
-
-  var humanoid = {
-    create: function(opts) {
-      var o = opts || {};
-      var propKey = String(o.proportions || 'adult').trim().toLowerCase() === 'child' ? 'child' : 'adult';
-      var p = HUMANOID_PROPORTIONS[propKey];
-      var heightScale = clampNum(finiteNum(o.height, 1), 0.2, 5);
-      var shadowOpts = {
-        castShadow: o.castShadow !== false,
-        receiveShadow: o.receiveShadow !== false
-      };
-
-      var skinMat = o.skinMaterial || o.material || materials.matte(resolveColorInput(o.skinColor, '#e8be9e'));
-      var clothingMat = o.clothingMaterial || o.material || materials.matte(resolveColorInput(o.clothingColor, '#3b82f6'));
-      var pantsMat = o.pantsMaterial || o.clothingMaterial || o.material || materials.matte(resolveColorInput(o.pantsColor, '#1e293b'));
-      var shoeMat = o.shoeMaterial || o.material || materials.rubber({ color: resolveColorInput(o.shoeColor, '#0f172a') });
-      var eyeMat = o.eyeMaterial || materials.matte(resolveColorInput(o.eyeColor, '#0f172a'));
-
-      var root = new InternalThree.Group();
-      root.name = o.name ? String(o.name) : 'humanoid';
-
-      var hipsGroup = new InternalThree.Group();
-      hipsGroup.name = 'hips';
-      hipsGroup.position.set(0, p.hipY, 0);
-      root.add(hipsGroup);
-
-      var pelvisMesh = build.roundedBox(
-        p.pelvisW,
-        p.pelvisH,
-        p.pelvisD,
-        p.pelvisD * 0.28,
-        Object.assign({ segments: 1, material: pantsMat, name: 'pelvis', position: [0, 0.01, 0] }, shadowOpts)
-      );
-      hipsGroup.add(pelvisMesh);
-
-      var spineGroup = new InternalThree.Group();
-      spineGroup.name = 'spine';
-      spineGroup.position.set(0, p.spineY, 0);
-      hipsGroup.add(spineGroup);
-
-      var chestMesh = build.roundedBox(
-        p.torsoW,
-        p.torsoH,
-        p.torsoD,
-        p.torsoD * 0.32,
-        Object.assign({ segments: 2, material: clothingMat, name: 'chest', position: [0, p.torsoH * 0.52, 0] }, shadowOpts)
-      );
-      spineGroup.add(chestMesh);
-
-      var neckGroup = new InternalThree.Group();
-      neckGroup.name = 'neck';
-      neckGroup.position.set(0, p.neckBaseY, 0);
-      spineGroup.add(neckGroup);
-
-      var neckMesh = build.cylinderAxis(
-        p.neckR,
-        p.neckLen,
-        Object.assign({
-          radiusTop: p.neckR * 0.92,
-          radiusBottom: p.neckR * 1.05,
-          segments: 10,
-          material: skinMat,
-          name: 'neck_mesh',
-          position: [0, p.neckLen * 0.45, 0]
-        }, shadowOpts)
-      );
-      neckGroup.add(neckMesh);
-
-      var headGroup = new InternalThree.Group();
-      headGroup.name = 'head';
-      headGroup.position.set(0, p.neckLen, 0);
-      neckGroup.add(headGroup);
-
-      var headGeo = getCachedSphereGeo('hum_head_' + propKey, p.headR, 14, 10);
-      var headMesh = new InternalThree.Mesh(headGeo, skinMat);
-      headMesh.name = 'head_mesh';
-      headMesh.position.set(0, p.headR * p.headScaleY, 0);
-      if (headMesh.scale && typeof headMesh.scale.set === 'function') {
-        headMesh.scale.set(0.95, p.headScaleY, 0.98);
-      }
-      configureBuiltObject(headMesh, shadowOpts);
-      headGroup.add(headMesh);
-
-      var eyeR = p.headR * 0.14;
-      var eyeY = p.headR * p.headScaleY + p.headR * 0.08;
-      var eyeZ = p.headR * 0.91;
-      var eyeX = p.headR * 0.34;
-      var leftEye = makeJointCapMesh('hum_eye_' + propKey, eyeR, 8, 6, eyeMat, Object.assign({ name: 'left_eye', position: [eyeX, eyeY, eyeZ] }, shadowOpts));
-      var rightEye = makeJointCapMesh('hum_eye_' + propKey, eyeR, 8, 6, eyeMat, Object.assign({ name: 'right_eye', position: [-eyeX, eyeY, eyeZ] }, shadowOpts));
-      headGroup.add(leftEye);
-      headGroup.add(rightEye);
-
-      function createArmChain(sideKey, sideSign) {
-        var shoulderGroup = new InternalThree.Group();
-        shoulderGroup.name = sideKey + 'Shoulder';
-        shoulderGroup.position.set(sideSign * p.shoulderX, p.shoulderY, 0);
-        spineGroup.add(shoulderGroup);
-
-        var shoulderCap = makeJointCapMesh(
-          'hum_shoulder_' + propKey,
-          p.upperArmR * 1.15,
-          10,
-          8,
-          clothingMat,
-          Object.assign({ name: sideKey + '_shoulder_cap' }, shadowOpts)
-        );
-        shoulderGroup.add(shoulderCap);
-
-        var upperArmGroup = new InternalThree.Group();
-        upperArmGroup.name = sideKey + 'UpperArm';
-        shoulderGroup.add(upperArmGroup);
-
-        var upperArmMesh = build.cylinderAxis(
-          p.upperArmR,
-          p.upperArmLen,
-          Object.assign({
-            radiusTop: p.upperArmR,
-            radiusBottom: p.upperArmR * 0.88,
-            segments: 10,
-            material: clothingMat,
-            name: sideKey + '_upper_arm',
-            position: [0, -p.upperArmLen * 0.5, 0]
-          }, shadowOpts)
-        );
-        upperArmGroup.add(upperArmMesh);
-
-        var elbowGroup = new InternalThree.Group();
-        elbowGroup.name = sideKey + 'Elbow';
-        elbowGroup.position.set(0, -p.upperArmLen, 0);
-        upperArmGroup.add(elbowGroup);
-
-        var elbowCap = makeJointCapMesh(
-          'hum_elbow_' + propKey,
-          p.lowerArmR * 1.06,
-          8,
-          6,
-          skinMat,
-          Object.assign({ name: sideKey + '_elbow_cap' }, shadowOpts)
-        );
-        elbowGroup.add(elbowCap);
-
-        var lowerArmGroup = new InternalThree.Group();
-        lowerArmGroup.name = sideKey + 'LowerArm';
-        elbowGroup.add(lowerArmGroup);
-
-        var lowerArmMesh = build.cylinderAxis(
-          p.lowerArmR,
-          p.lowerArmLen,
-          Object.assign({
-            radiusTop: p.lowerArmR,
-            radiusBottom: p.lowerArmR * 0.82,
-            segments: 10,
-            material: skinMat,
-            name: sideKey + '_lower_arm',
-            position: [0, -p.lowerArmLen * 0.5, 0]
-          }, shadowOpts)
-        );
-        lowerArmGroup.add(lowerArmMesh);
-
-        var handMesh = build.roundedBox(
-          p.handW,
-          p.handH,
-          p.handD,
-          p.handD * 0.35,
-          Object.assign({
-            segments: 1,
-            material: skinMat,
-            name: sideKey + '_hand',
-            position: [0, -p.lowerArmLen - p.handH * 0.42, 0]
-          }, shadowOpts)
-        );
-        lowerArmGroup.add(handMesh);
-
-        return {
-          shoulder: shoulderGroup,
-          upperArm: upperArmGroup,
-          elbow: elbowGroup,
-          lowerArm: lowerArmGroup
-        };
-      }
-
-      function createLegChain(sideKey, sideSign) {
-        var hipGroup = new InternalThree.Group();
-        hipGroup.name = sideKey + 'Hip';
-        hipGroup.position.set(sideSign * p.hipX, 0, 0);
-        hipsGroup.add(hipGroup);
-
-        var hipCap = makeJointCapMesh(
-          'hum_hip_' + propKey,
-          p.upperLegR * 1.05,
-          10,
-          8,
-          pantsMat,
-          Object.assign({ name: sideKey + '_hip_cap' }, shadowOpts)
-        );
-        hipGroup.add(hipCap);
-
-        var upperLegGroup = new InternalThree.Group();
-        upperLegGroup.name = sideKey + 'UpperLeg';
-        hipGroup.add(upperLegGroup);
-
-        var upperLegMesh = build.cylinderAxis(
-          p.upperLegR,
-          p.upperLegLen,
-          Object.assign({
-            radiusTop: p.upperLegR,
-            radiusBottom: p.upperLegR * 0.84,
-            segments: 10,
-            material: pantsMat,
-            name: sideKey + '_upper_leg',
-            position: [0, -p.upperLegLen * 0.5, 0]
-          }, shadowOpts)
-        );
-        upperLegGroup.add(upperLegMesh);
-
-        var kneeGroup = new InternalThree.Group();
-        kneeGroup.name = sideKey + 'Knee';
-        kneeGroup.position.set(0, -p.upperLegLen, 0);
-        upperLegGroup.add(kneeGroup);
-
-        var kneeCap = makeJointCapMesh(
-          'hum_knee_' + propKey,
-          p.lowerLegR * 1.06,
-          8,
-          6,
-          pantsMat,
-          Object.assign({ name: sideKey + '_knee_cap' }, shadowOpts)
-        );
-        kneeGroup.add(kneeCap);
-
-        var lowerLegGroup = new InternalThree.Group();
-        lowerLegGroup.name = sideKey + 'LowerLeg';
-        kneeGroup.add(lowerLegGroup);
-
-        var lowerLegMesh = build.cylinderAxis(
-          p.lowerLegR,
-          p.lowerLegLen,
-          Object.assign({
-            radiusTop: p.lowerLegR,
-            radiusBottom: p.lowerLegR * 0.78,
-            segments: 10,
-            material: pantsMat,
-            name: sideKey + '_lower_leg',
-            position: [0, -p.lowerLegLen * 0.5, 0]
-          }, shadowOpts)
-        );
-        lowerLegGroup.add(lowerLegMesh);
-
-        var footMesh = build.roundedBox(
-          p.footW,
-          p.footH,
-          p.footD,
-          p.footH * 0.35,
-          Object.assign({
-            segments: 1,
-            material: shoeMat,
-            name: sideKey + '_foot',
-            position: [0, -p.lowerLegLen - p.footH * 0.5, p.footD * 0.22]
-          }, shadowOpts)
-        );
-        lowerLegGroup.add(footMesh);
-
-        return {
-          hip: hipGroup,
-          upperLeg: upperLegGroup,
-          knee: kneeGroup,
-          lowerLeg: lowerLegGroup
-        };
-      }
-
-      var leftArm = createArmChain('left', 1);
-      var rightArm = createArmChain('right', -1);
-      var leftLeg = createLegChain('left', 1);
-      var rightLeg = createLegChain('right', -1);
-
-      if (root.scale && typeof root.scale.setScalar === 'function') {
-        root.scale.setScalar(heightScale);
-      } else if (root.scale && typeof root.scale.set === 'function') {
-        root.scale.set(heightScale, heightScale, heightScale);
-      }
-
-      configureBuiltObject(root, o);
-
-      var joints = {
-        root: root,
-        hips: hipsGroup,
-        spine: spineGroup,
-        neck: neckGroup,
-        head: headGroup,
-        leftShoulder: leftArm.shoulder,
-        leftUpperArm: leftArm.upperArm,
-        leftElbow: leftArm.elbow,
-        leftLowerArm: leftArm.lowerArm,
-        rightShoulder: rightArm.shoulder,
-        rightUpperArm: rightArm.upperArm,
-        rightElbow: rightArm.elbow,
-        rightLowerArm: rightArm.lowerArm,
-        leftHip: leftLeg.hip,
-        leftUpperLeg: leftLeg.upperLeg,
-        leftKnee: leftLeg.knee,
-        leftLowerLeg: leftLeg.lowerLeg,
-        rightHip: rightLeg.hip,
-        rightUpperLeg: rightLeg.upperLeg,
-        rightKnee: rightLeg.knee,
-        rightLowerLeg: rightLeg.lowerLeg
-      };
-
-      if (!root.userData || typeof root.userData !== 'object') {
-        root.userData = {};
-      }
-      Object.defineProperty(root.userData, 'joints', {
-        value: joints,
-        enumerable: false,
-        writable: false,
-        configurable: true
-      });
-      Object.defineProperty(root.userData, 'humanoidMeta', {
-        value: {
-          proportions: propKey,
-          baseHipY: p.hipY,
-          sitHipY: p.lowerLegLen + p.footH + 0.03
-        },
-        enumerable: false,
-        writable: false,
-        configurable: true
-      });
-
-      if (o.registerParts) {
-        var prefix = typeof o.registerParts === 'string' ? o.registerParts : root.name;
-        parts.register(prefix + '_head', headGroup, { explodeVector: [0, 0.55, 0], delay: 0 });
-        parts.register(prefix + '_torso', chestMesh, { explodeVector: [0, 0.2, 0.25], delay: 0.08 });
-        parts.register(prefix + '_leftArm', leftArm.shoulder, { explodeVector: [0.5, 0.15, 0], delay: 0.16 });
-        parts.register(prefix + '_rightArm', rightArm.shoulder, { explodeVector: [-0.5, 0.15, 0], delay: 0.16 });
-        parts.register(prefix + '_leftLeg', leftLeg.hip, { explodeVector: [0.25, -0.4, 0], delay: 0.24 });
-        parts.register(prefix + '_rightLeg', rightLeg.hip, { explodeVector: [-0.25, -0.4, 0], delay: 0.24 });
-      }
-
-      // Start in a subtle neutral resting stance rather than rigid zero-angle bind pose
-      humanoid.poseIdle(root, 0);
-      return root;
-    },
-
-    /**
-     * Base pose: subtle breathing and weight-shift sway deterministic from t.
-     * Call first each frame before layering gesture poses (poseWave, posePoint, poseNod, poseTurnHead).
-     */
-    poseIdle: function(figure, t, opts) {
-      var j = getHumanoidJoints(figure);
-      if (!j) return figure;
-      var o = opts || {};
-      var meta = getHumanoidMeta(figure);
-      var time = finiteNum(t, 0);
-      var amp = clampNum(finiteNum(o.intensity, 1), 0, 2.5);
-
-      var breath = Math.sin(time * 2.1);
-      var sway = Math.sin(time * 1.05);
-
-      j.hips.position.set(
-        sway * 0.014 * amp,
-        meta.baseHipY + breath * 0.01 * amp,
-        0
-      );
-      setEuler(j.hips, 0, sway * 0.028 * amp, sway * 0.018 * amp);
-      setEuler(j.spine, 0.02 + breath * 0.018 * amp, sway * 0.02 * amp, -sway * 0.014 * amp);
-      setEuler(j.neck, 0, 0, 0);
-      setEuler(j.head, breath * 0.018 * amp, Math.sin(time * 0.85) * 0.035 * amp, sway * 0.012 * amp);
-
-      setEuler(j.leftShoulder, 0.04 + breath * 0.015 * amp, 0, 0.07 + breath * 0.014 * amp);
-      setEuler(j.leftUpperArm, 0, 0, 0);
-      setEuler(j.leftElbow, -0.14 - breath * 0.02 * amp, 0, 0);
-      setEuler(j.leftLowerArm, 0, 0, 0);
-
-      setEuler(j.rightShoulder, 0.04 + breath * 0.015 * amp, 0, -0.07 - breath * 0.014 * amp);
-      setEuler(j.rightUpperArm, 0, 0, 0);
-      setEuler(j.rightElbow, -0.14 - breath * 0.02 * amp, 0, 0);
-      setEuler(j.rightLowerArm, 0, 0, 0);
-
-      setEuler(j.leftHip, -0.02, 0, 0.02);
-      setEuler(j.leftUpperLeg, 0, 0, 0);
-      setEuler(j.leftKnee, 0.04, 0, 0);
-      setEuler(j.leftLowerLeg, 0, 0, 0);
-
-      setEuler(j.rightHip, -0.02, 0, -0.02);
-      setEuler(j.rightUpperLeg, 0, 0, 0);
-      setEuler(j.rightKnee, 0.04, 0, 0);
-      setEuler(j.rightLowerLeg, 0, 0, 0);
-
-      return figure;
-    },
-
-    /**
-     * Base pose: seamless looping walk cycle for cyclePhase in [0, 1].
-     * Call instead of poseIdle; cyclePhase=0 and cyclePhase=1 produce the exact same pose.
-     */
-    poseWalk: function(figure, cyclePhase, opts) {
-      var j = getHumanoidJoints(figure);
-      if (!j) return figure;
-      var o = opts || {};
-      var meta = getHumanoidMeta(figure);
-      var p = ((finiteNum(cyclePhase, 0) % 1) + 1) % 1;
-      if (Math.abs(p - 1) < 1e-12) p = 0;
-      var a = p * Math.PI * 2;
-      var stride = clampNum(finiteNum(o.stride, 1), 0.2, 1.8);
-
-      var sinA = Math.sin(a);
-      var cosA = Math.cos(a);
-      var bob = (Math.cos(a * 2) - 1) * 0.022 * stride;
-
-      j.hips.position.set(
-        sinA * 0.02 * stride,
-        meta.baseHipY + bob,
-        0
-      );
-      setEuler(j.hips, 0.03, sinA * 0.07 * stride, cosA * 0.03 * stride);
-      setEuler(j.spine, 0.05 * stride, -sinA * 0.09 * stride, -cosA * 0.025 * stride);
-      setEuler(j.neck, 0, 0, 0);
-      setEuler(j.head, -0.03, sinA * 0.025 * stride, 0);
-
-      // Legs: negative X swings thigh forward (+Z), positive knee X bends calf backward
-      setEuler(j.leftHip, -sinA * 0.55 * stride, 0, 0.02);
-      setEuler(j.leftUpperLeg, 0, 0, 0);
-      setEuler(j.leftKnee, 0.08 + (0.5 + 0.5 * cosA) * 0.48 * stride, 0, 0);
-      setEuler(j.leftLowerLeg, 0, 0, 0);
-
-      setEuler(j.rightHip, sinA * 0.55 * stride, 0, -0.02);
-      setEuler(j.rightUpperLeg, 0, 0, 0);
-      setEuler(j.rightKnee, 0.08 + (0.5 - 0.5 * cosA) * 0.48 * stride, 0, 0);
-      setEuler(j.rightLowerLeg, 0, 0, 0);
-
-      // Opposing arm swing
-      setEuler(j.leftShoulder, sinA * 0.42 * stride, 0, 0.08);
-      setEuler(j.leftUpperArm, 0, 0, 0);
-      setEuler(j.leftElbow, -0.28 + sinA * 0.16 * stride, 0, 0);
-      setEuler(j.leftLowerArm, 0, 0, 0);
-
-      setEuler(j.rightShoulder, -sinA * 0.42 * stride, 0, -0.08);
-      setEuler(j.rightUpperArm, 0, 0, 0);
-      setEuler(j.rightElbow, -0.28 - sinA * 0.16 * stride, 0, 0);
-      setEuler(j.rightLowerArm, 0, 0, 0);
-
-      return figure;
-    },
-
-    /**
-     * Gesture layer: wave hand for phase in [0, 1].
-     * Only touches the waving arm's shoulder and elbow so it composes cleanly on top of poseIdle / poseSit.
-     */
-    poseWave: function(figure, phase, opts) {
-      var j = getHumanoidJoints(figure);
-      if (!j) return figure;
-      var o = opts || {};
-      var p = clampNum(finiteNum(phase, 0), 0, 1);
-      var env = p < 0.2
-        ? api.smoothstep(0, 0.2, p)
-        : (p > 0.8 ? 1 - api.smoothstep(0.8, 1, p) : 1);
-      if (env <= 1e-4) return figure;
-
-      var isLeft = String(o.side || 'right').trim().toLowerCase() === 'left';
-      var sideSign = isLeft ? 1 : -1;
-      var shoulder = isLeft ? j.leftShoulder : j.rightShoulder;
-      var elbow = isLeft ? j.leftElbow : j.rightElbow;
-
-      var osc = Math.sin(p * Math.PI * 4) * env;
-      var targetShoulderX = -0.35;
-      var targetShoulderZ = sideSign * 2.15;
-      var targetElbowX = -0.75 + osc * 0.15;
-      var targetElbowZ = sideSign * (0.25 + osc * 0.45);
-
-      setEuler(
-        shoulder,
-        lerpNum(0.04, targetShoulderX, env),
-        0,
-        lerpNum(sideSign * 0.07, targetShoulderZ, env)
-      );
-      setEuler(
-        elbow,
-        lerpNum(-0.14, targetElbowX, env),
-        0,
-        lerpNum(0, targetElbowZ, env)
-      );
-      return figure;
-    },
-
-    /**
-     * Base pose: blends smoothly from standing (amount=0) to seated (amount=1).
-     * Call instead of poseIdle.
-     */
-    poseSit: function(figure, amount, opts) {
-      var j = getHumanoidJoints(figure);
-      if (!j) return figure;
-      var o = opts || {};
-      var meta = getHumanoidMeta(figure);
-      var amt = clampNum(finiteNum(amount, 1), 0, 1);
-      var lean = finiteNum(o.lean, 0.06);
-
-      j.hips.position.set(0, lerpNum(meta.baseHipY, meta.sitHipY, amt), 0);
-      setEuler(j.hips, 0, 0, 0);
-      setEuler(j.spine, lerpNum(0.02, lean, amt), 0, 0);
-      setEuler(j.neck, 0, 0, 0);
-      setEuler(j.head, 0, 0, 0);
-
-      setEuler(j.leftHip, lerpNum(-0.02, -1.48, amt), 0, lerpNum(0.02, 0.08, amt));
-      setEuler(j.leftUpperLeg, 0, 0, 0);
-      setEuler(j.leftKnee, lerpNum(0.04, 1.48, amt), 0, 0);
-      setEuler(j.leftLowerLeg, 0, 0, 0);
-
-      setEuler(j.rightHip, lerpNum(-0.02, -1.48, amt), 0, lerpNum(-0.02, -0.08, amt));
-      setEuler(j.rightUpperLeg, 0, 0, 0);
-      setEuler(j.rightKnee, lerpNum(0.04, 1.48, amt), 0, 0);
-      setEuler(j.rightLowerLeg, 0, 0, 0);
-
-      setEuler(j.leftShoulder, lerpNum(0.04, -0.35, amt), 0, lerpNum(0.07, 0.1, amt));
-      setEuler(j.leftUpperArm, 0, 0, 0);
-      setEuler(j.leftElbow, lerpNum(-0.14, -0.78, amt), 0, 0);
-      setEuler(j.leftLowerArm, 0, 0, 0);
-
-      setEuler(j.rightShoulder, lerpNum(0.04, -0.35, amt), 0, lerpNum(-0.07, -0.1, amt));
-      setEuler(j.rightUpperArm, 0, 0, 0);
-      setEuler(j.rightElbow, lerpNum(-0.14, -0.78, amt), 0, 0);
-      setEuler(j.rightLowerArm, 0, 0, 0);
-
-      return figure;
-    },
-
-    /**
-     * Gesture/look layer: direct neck/head turn in radians (clamped to human range: yaw +-60 deg, pitch +-25 deg).
-     * Leaves torso, arms, and legs untouched so it layers cleanly on top of base poses.
-     */
-    poseTurnHead: function(figure, yawRad, pitchRad, opts) {
-      var j = getHumanoidJoints(figure);
-      if (!j) return figure;
-      var o = opts || {};
-      var maxYaw = Math.PI / 3;
-      var maxPitch = (25 * Math.PI) / 180;
-      var yaw = clampNum(finiteNum(yawRad, 0), -maxYaw, maxYaw);
-      var pitch = clampNum(finiteNum(pitchRad, 0), -maxPitch, maxPitch);
-      var roll = clampNum(finiteNum(o.roll, 0), -0.35, 0.35);
-
-      if (j.neck) {
-        setEuler(j.neck, pitch * 0.3, yaw * 0.3, roll * 0.25);
-      }
-      setEuler(j.head, pitch * 0.7, yaw * 0.7, roll * 0.75);
-      return figure;
-    },
-
-    /**
-     * Gesture layer: raises the appropriate arm to point toward direction
-     * ('left'|'right'|'up'|'forward' or [x,y,z] world-space vector) over phase in [0, 1].
-     * Only touches the pointing arm's shoulder and elbow so it composes cleanly on top of base poses.
-     */
-    posePoint: function(figure, direction, phase, opts) {
-      var j = getHumanoidJoints(figure);
-      if (!j) return figure;
-      var o = opts || {};
-      var p = clampNum(finiteNum(phase, 0), 0, 1);
-      var env = p < 0.2
-        ? api.smoothstep(0, 0.2, p)
-        : (p > 0.8 ? 1 - api.smoothstep(0.8, 1, p) : 1);
-      if (env <= 1e-4) return figure;
-
-      var dir = resolvePointDirection(direction, figure);
-      var isLeft;
-      if (o.side === 'left') isLeft = true;
-      else if (o.side === 'right') isLeft = false;
-      else if (dir.preset === 'left') isLeft = true;
-      else if (dir.preset === 'right') isLeft = false;
-      else isLeft = dir.x > 0.15;
-
-      var sideSign = isLeft ? 1 : -1;
-      var shoulder = isLeft ? j.leftShoulder : j.rightShoulder;
-      var elbow = isLeft ? j.leftElbow : j.rightElbow;
-
-      var clampedX = clampNum(dir.x, -0.985, 0.985);
-      var targetShoulderZ = Math.asin(clampedX);
-      var targetShoulderX = Math.atan2(-dir.z, -dir.y);
-
-      setEuler(
-        shoulder,
-        lerpNum(0.04, targetShoulderX, env),
-        0,
-        lerpNum(sideSign * 0.07, targetShoulderZ, env)
-      );
-      setEuler(
-        elbow,
-        lerpNum(-0.14, -0.06, env),
-        0,
-        0
-      );
-      return figure;
-    },
-
-    /**
-     * Gesture layer: seamless loopable head nod for phase in [0, 1] (phase=0 and phase=1 match).
-     * Only touches neck/head X pitch so it composes cleanly on top of poseIdle / poseSit.
-     */
-    poseNod: function(figure, phase, opts) {
-      var j = getHumanoidJoints(figure);
-      if (!j) return figure;
-      var o = opts || {};
-      var p = ((finiteNum(phase, 0) % 1) + 1) % 1;
-      if (Math.abs(p - 1) < 1e-12) p = 0;
-      var nods = Math.max(1, Math.round(finiteNum(o.count, 2)));
-      var amp = clampNum(finiteNum(o.intensity, 1), 0.1, 2) * 0.26;
-      var nodAngle = (0.5 - 0.5 * Math.cos(p * Math.PI * 2 * nods)) * amp;
-
-      if (j.neck && j.neck.rotation) {
-        j.neck.rotation.x = nodAngle * 0.35;
-      }
-      if (j.head && j.head.rotation) {
-        j.head.rotation.x = nodAngle * 0.65;
-      }
-      return figure;
-    },
-
-    /**
-     * Rotates the whole figure root around Y toward a world-space target point [x,y,z] or {x,y,z}.
-     */
-    lookAt: function(figure, targetPosition) {
-      if (!figure || !figure.rotation) return figure;
-      var tx = 0;
-      var tz = 0;
-      if (Array.isArray(targetPosition)) {
-        tx = finiteNum(targetPosition[0], 0);
-        tz = finiteNum(targetPosition[2], 0);
-      } else if (targetPosition && typeof targetPosition === 'object') {
-        tx = finiteNum(targetPosition.x, 0);
-        tz = finiteNum(targetPosition.z, 0);
-      }
-      var fx = figure.position ? finiteNum(figure.position.x, 0) : 0;
-      var fz = figure.position ? finiteNum(figure.position.z, 0) : 0;
-      var dx = tx - fx;
-      var dz = tz - fz;
-      if (dx * dx + dz * dz > 1e-8) {
-        figure.rotation.y = Math.atan2(dx, dz);
-      }
-      return figure;
-    }
-  };
-
-  // =========================================================================
   // 1.8 api.three.finish (2D overlay post-finish: vignette + deterministic grain)
   // =========================================================================
   var _finishStateScratch = { width: 720, height: 1280, fps: 30, frame: 0, t: 0 };
@@ -2000,6 +1216,702 @@ function createThreeToolkit(InternalThree, publicThree, api, env) {
     }
     return true;
   }
+
+  // =========================================================================
+  // 1.75 api.three.humanoid (procedural low-poly rig + deterministic poses)
+  // =========================================================================
+  var HUMANOID_PRESETS = {
+    adult: {
+      footHeight: 0.06,
+      footWidth: 0.095,
+      footLength: 0.21,
+      lowerLegLen: 0.41,
+      upperLegLen: 0.42,
+      legRadiusTop: 0.068,
+      legRadiusMid: 0.052,
+      legRadiusAnkle: 0.038,
+      pelvisWidth: 0.28,
+      pelvisHeight: 0.13,
+      pelvisDepth: 0.18,
+      torsoHeight: 0.44,
+      waistRadius: 0.115,
+      chestRadius: 0.155,
+      shoulderHalfWidth: 0.205,
+      hipHalfWidth: 0.095,
+      upperArmLen: 0.29,
+      lowerArmLen: 0.26,
+      armRadiusTop: 0.048,
+      armRadiusMid: 0.04,
+      armRadiusWrist: 0.032,
+      handRadius: 0.044,
+      neckLen: 0.08,
+      neckRadius: 0.045,
+      headRadius: 0.135
+    },
+    child: {
+      footHeight: 0.05,
+      footWidth: 0.08,
+      footLength: 0.16,
+      lowerLegLen: 0.26,
+      upperLegLen: 0.27,
+      legRadiusTop: 0.056,
+      legRadiusMid: 0.044,
+      legRadiusAnkle: 0.032,
+      pelvisWidth: 0.22,
+      pelvisHeight: 0.11,
+      pelvisDepth: 0.15,
+      torsoHeight: 0.33,
+      waistRadius: 0.098,
+      chestRadius: 0.126,
+      shoulderHalfWidth: 0.165,
+      hipHalfWidth: 0.078,
+      upperArmLen: 0.21,
+      lowerArmLen: 0.19,
+      armRadiusTop: 0.04,
+      armRadiusMid: 0.034,
+      armRadiusWrist: 0.028,
+      handRadius: 0.038,
+      neckLen: 0.06,
+      neckRadius: 0.038,
+      headRadius: 0.138
+    }
+  };
+
+  function getHumanoidSphereGeo(key, radius, wSegs, hSegs) {
+    return getCachedGeometry(key, function() {
+      if (typeof InternalThree.SphereGeometry === 'function') {
+        return new InternalThree.SphereGeometry(radius, wSegs, hSegs);
+      }
+      if (typeof InternalThree.RoundedBoxGeometry === 'function') {
+        return new InternalThree.RoundedBoxGeometry(radius * 1.9, radius * 1.9, radius * 1.9, 2, radius * 0.75);
+      }
+      return new InternalThree.BoxGeometry(radius * 1.7, radius * 1.7, radius * 1.7);
+    });
+  }
+
+  function getHumanoidCylinderGeo(key, rt, rb, h, segs) {
+    return getCachedGeometry(key, function() {
+      return new InternalThree.CylinderGeometry(rt, rb, h, segs);
+    });
+  }
+
+  function getHumanoidRBoxGeo(key, w, h, d, segs, rad) {
+    return getCachedGeometry(key, function() {
+      if (typeof InternalThree.RoundedBoxGeometry === 'function') {
+        return new InternalThree.RoundedBoxGeometry(w, h, d, segs, rad);
+      }
+      return new InternalThree.BoxGeometry(w, h, d);
+    });
+  }
+
+  function getHumanoidTorsoGeo(presetKey, p) {
+    return getCachedGeometry('humanoid_torso_' + presetKey, function() {
+      if (typeof InternalThree.LatheGeometry === 'function' && typeof InternalThree.Vector2 === 'function') {
+        var h = p.torsoHeight;
+        var pts = [
+          new InternalThree.Vector2(0.01, 0),
+          new InternalThree.Vector2(p.waistRadius, h * 0.06),
+          new InternalThree.Vector2(p.waistRadius * 1.08, h * 0.34),
+          new InternalThree.Vector2(p.chestRadius, h * 0.76),
+          new InternalThree.Vector2(p.chestRadius * 0.82, h * 0.95),
+          new InternalThree.Vector2(0.01, h)
+        ];
+        return new InternalThree.LatheGeometry(pts, 14);
+      }
+      return new InternalThree.CylinderGeometry(p.chestRadius, p.waistRadius, p.torsoHeight, 12);
+    });
+  }
+
+  function getHumanoidJoints(figure) {
+    if (!figure || !figure.userData || !figure.userData.joints) return null;
+    return figure.userData.joints;
+  }
+
+  function getHumanoidMeta(figure) {
+    if (figure && figure.userData && figure.userData._humanoidMeta) {
+      return figure.userData._humanoidMeta;
+    }
+    return { hipHeight: 0.89, preset: 'adult' };
+  }
+
+  function setObjRot(obj, rx, ry, rz) {
+    if (!obj || !obj.rotation) return;
+    if (typeof obj.rotation.set === 'function') {
+      obj.rotation.set(rx, ry, rz);
+    } else {
+      obj.rotation.x = rx;
+      obj.rotation.y = ry;
+      obj.rotation.z = rz;
+    }
+  }
+
+  // Composition rule:
+  // - Base poses ('poseIdle', 'poseWalk', 'poseSit') deterministically set baseline
+  //   posture across the full body for a given time/phase/amount.
+  // - Gesture overlays ('poseWave', 'posePoint', 'poseNod', 'poseTurnHead') only
+  //   modify their target joints and never reset unrelated joints, so they layer
+  //   cleanly on top of a base pose called earlier in the same 'update3D' frame.
+  var humanoid = {
+    create: function(opts) {
+      var o = opts || {};
+      var presetRaw = String(o.proportions || o.build || 'adult').trim().toLowerCase();
+      var presetKey = presetRaw === 'child' ? 'child' : 'adult';
+      var p = HUMANOID_PRESETS[presetKey];
+      var heightScale = clampNum(finiteNum(o.height, 1), 0.2, 5);
+      var hipHeight = p.footHeight + p.lowerLegLen + p.upperLegLen;
+
+      var baseMat = o.material || null;
+      var skinMat = o.skinMaterial || baseMat || materials.matte(resolveColorInput(o.skinColor, '#eab896'));
+      var clothingMat = o.clothingMaterial || baseMat || materials.matte(resolveColorInput(o.clothingColor, '#3b82f6'));
+      var pantsMat = o.pantsMaterial || o.clothingMaterial || baseMat || materials.matte(resolveColorInput(o.pantsColor, '#1e293b'));
+      var shoeMat = o.shoeMaterial || baseMat || materials.rubber({ color: resolveColorInput(o.shoeColor, '#0f172a') });
+      var eyeMat = o.eyeMaterial || materials.plastic(resolveColorInput(o.eyeColor, '#0f172a'));
+
+      var root = new InternalThree.Group();
+      root.name = o.name ? String(o.name) : 'humanoid';
+
+      var hipsGroup = new InternalThree.Group();
+      hipsGroup.name = 'hips';
+      hipsGroup.position.set(0, hipHeight, 0);
+      root.add(hipsGroup);
+
+      var pelvisGeo = getHumanoidRBoxGeo(
+        'humanoid_pelvis_' + presetKey,
+        p.pelvisWidth,
+        p.pelvisHeight,
+        p.pelvisDepth,
+        2,
+        p.pelvisDepth * 0.24
+      );
+      var pelvisMesh = new InternalThree.Mesh(pelvisGeo, pantsMat);
+      pelvisMesh.name = 'pelvis';
+      pelvisMesh.position.set(0, 0.02, 0);
+      hipsGroup.add(pelvisMesh);
+
+      var spineGroup = new InternalThree.Group();
+      spineGroup.name = 'spine';
+      spineGroup.position.set(0, 0.05, 0);
+      hipsGroup.add(spineGroup);
+
+      var chestGeo = getHumanoidTorsoGeo(presetKey, p);
+      var chestMesh = new InternalThree.Mesh(chestGeo, clothingMat);
+      chestMesh.name = 'chest';
+      if (chestMesh.scale && typeof chestMesh.scale.set === 'function') {
+        chestMesh.scale.set(1.12, 1, 0.68);
+      }
+      spineGroup.add(chestMesh);
+
+      var neckGroup = new InternalThree.Group();
+      neckGroup.name = 'neck';
+      neckGroup.position.set(0, p.torsoHeight, 0);
+      spineGroup.add(neckGroup);
+
+      var neckGeo = getHumanoidCylinderGeo(
+        'humanoid_neck_' + presetKey,
+        p.neckRadius * 0.9,
+        p.neckRadius,
+        p.neckLen,
+        10
+      );
+      var neckMesh = new InternalThree.Mesh(neckGeo, skinMat);
+      neckMesh.name = 'neckMesh';
+      neckMesh.position.set(0, p.neckLen * 0.5, 0);
+      neckGroup.add(neckMesh);
+
+      var headGroup = new InternalThree.Group();
+      headGroup.name = 'head';
+      headGroup.position.set(0, p.neckLen, 0);
+      neckGroup.add(headGroup);
+
+      var headGeo = getHumanoidSphereGeo('humanoid_head_' + presetKey, p.headRadius, 14, 10);
+      var headMesh = new InternalThree.Mesh(headGeo, skinMat);
+      headMesh.name = 'headMesh';
+      headMesh.position.set(0, p.headRadius * 1.04, 0);
+      if (headMesh.scale && typeof headMesh.scale.set === 'function') {
+        headMesh.scale.set(0.95, 1.08, 0.98);
+      }
+      headGroup.add(headMesh);
+
+      var eyeRadius = p.headRadius * 0.135;
+      var eyeGeo = getHumanoidSphereGeo('humanoid_eye_' + presetKey, eyeRadius, 8, 6);
+      var leftEyeMesh = new InternalThree.Mesh(eyeGeo, eyeMat);
+      leftEyeMesh.name = 'leftEye';
+      leftEyeMesh.position.set(p.headRadius * 0.34, p.headRadius * 1.08, p.headRadius * 0.88);
+      headGroup.add(leftEyeMesh);
+
+      var rightEyeMesh = new InternalThree.Mesh(eyeGeo, eyeMat);
+      rightEyeMesh.name = 'rightEye';
+      rightEyeMesh.position.set(-p.headRadius * 0.34, p.headRadius * 1.08, p.headRadius * 0.88);
+      headGroup.add(rightEyeMesh);
+
+      var shoulderCapGeo = getHumanoidSphereGeo('humanoid_shoulder_cap_' + presetKey, p.armRadiusTop * 1.05, 8, 6);
+      var upperArmGeo = getHumanoidCylinderGeo('humanoid_upper_arm_' + presetKey, p.armRadiusTop, p.armRadiusMid, p.upperArmLen, 10);
+      var elbowCapGeo = getHumanoidSphereGeo('humanoid_elbow_cap_' + presetKey, p.armRadiusMid * 0.98, 8, 6);
+      var lowerArmGeo = getHumanoidCylinderGeo('humanoid_lower_arm_' + presetKey, p.armRadiusMid, p.armRadiusWrist, p.lowerArmLen, 10);
+      var handGeo = getHumanoidSphereGeo('humanoid_hand_' + presetKey, p.handRadius, 8, 6);
+
+      function makeArmChain(side) {
+        var sign = side === 'left' ? 1 : -1;
+        var shoulderGroup = new InternalThree.Group();
+        shoulderGroup.name = side + 'Shoulder';
+        shoulderGroup.position.set(sign * p.shoulderHalfWidth, p.torsoHeight - 0.05, 0);
+        spineGroup.add(shoulderGroup);
+
+        var upperArmGroup = new InternalThree.Group();
+        upperArmGroup.name = side + 'UpperArm';
+        shoulderGroup.add(upperArmGroup);
+
+        var shoulderCap = new InternalThree.Mesh(shoulderCapGeo, clothingMat);
+        shoulderCap.name = side + 'ShoulderJoint';
+        upperArmGroup.add(shoulderCap);
+
+        var upperArmMesh = new InternalThree.Mesh(upperArmGeo, clothingMat);
+        upperArmMesh.name = side + 'UpperArmMesh';
+        upperArmMesh.position.set(0, -p.upperArmLen * 0.5, 0);
+        upperArmGroup.add(upperArmMesh);
+
+        var elbowGroup = new InternalThree.Group();
+        elbowGroup.name = side + 'Elbow';
+        elbowGroup.position.set(0, -p.upperArmLen, 0);
+        upperArmGroup.add(elbowGroup);
+
+        var lowerArmGroup = new InternalThree.Group();
+        lowerArmGroup.name = side + 'LowerArm';
+        elbowGroup.add(lowerArmGroup);
+
+        var elbowCap = new InternalThree.Mesh(elbowCapGeo, clothingMat);
+        elbowCap.name = side + 'ElbowJoint';
+        lowerArmGroup.add(elbowCap);
+
+        var lowerArmMesh = new InternalThree.Mesh(lowerArmGeo, clothingMat);
+        lowerArmMesh.name = side + 'LowerArmMesh';
+        lowerArmMesh.position.set(0, -p.lowerArmLen * 0.5, 0);
+        lowerArmGroup.add(lowerArmMesh);
+
+        var handMesh = new InternalThree.Mesh(handGeo, skinMat);
+        handMesh.name = side + 'Hand';
+        handMesh.position.set(0, -p.lowerArmLen - p.handRadius * 0.6, 0);
+        if (handMesh.scale && typeof handMesh.scale.set === 'function') {
+          handMesh.scale.set(0.85, 1.15, 0.72);
+        }
+        lowerArmGroup.add(handMesh);
+
+        return {
+          shoulderGroup: shoulderGroup,
+          upperArmGroup: upperArmGroup,
+          elbowGroup: elbowGroup,
+          lowerArmGroup: lowerArmGroup,
+          handMesh: handMesh
+        };
+      }
+
+      var leftArm = makeArmChain('left');
+      var rightArm = makeArmChain('right');
+
+      var hipCapGeo = getHumanoidSphereGeo('humanoid_hip_cap_' + presetKey, p.legRadiusTop * 1.02, 8, 6);
+      var upperLegGeo = getHumanoidCylinderGeo('humanoid_upper_leg_' + presetKey, p.legRadiusTop, p.legRadiusMid, p.upperLegLen, 10);
+      var kneeCapGeo = getHumanoidSphereGeo('humanoid_knee_cap_' + presetKey, p.legRadiusMid * 0.98, 8, 6);
+      var lowerLegGeo = getHumanoidCylinderGeo('humanoid_lower_leg_' + presetKey, p.legRadiusMid, p.legRadiusAnkle, p.lowerLegLen, 10);
+      var footGeo = getHumanoidRBoxGeo('humanoid_foot_' + presetKey, p.footWidth, p.footHeight, p.footLength, 1, p.footHeight * 0.28);
+
+      function makeLegChain(side) {
+        var sign = side === 'left' ? 1 : -1;
+        var hipGroup = new InternalThree.Group();
+        hipGroup.name = side + 'Hip';
+        hipGroup.position.set(sign * p.hipHalfWidth, 0, 0);
+        hipsGroup.add(hipGroup);
+
+        var upperLegGroup = new InternalThree.Group();
+        upperLegGroup.name = side + 'UpperLeg';
+        hipGroup.add(upperLegGroup);
+
+        var hipCap = new InternalThree.Mesh(hipCapGeo, pantsMat);
+        hipCap.name = side + 'HipJoint';
+        upperLegGroup.add(hipCap);
+
+        var upperLegMesh = new InternalThree.Mesh(upperLegGeo, pantsMat);
+        upperLegMesh.name = side + 'UpperLegMesh';
+        upperLegMesh.position.set(0, -p.upperLegLen * 0.5, 0);
+        upperLegGroup.add(upperLegMesh);
+
+        var kneeGroup = new InternalThree.Group();
+        kneeGroup.name = side + 'Knee';
+        kneeGroup.position.set(0, -p.upperLegLen, 0);
+        upperLegGroup.add(kneeGroup);
+
+        var lowerLegGroup = new InternalThree.Group();
+        lowerLegGroup.name = side + 'LowerLeg';
+        kneeGroup.add(lowerLegGroup);
+
+        var kneeCap = new InternalThree.Mesh(kneeCapGeo, pantsMat);
+        kneeCap.name = side + 'KneeJoint';
+        lowerLegGroup.add(kneeCap);
+
+        var lowerLegMesh = new InternalThree.Mesh(lowerLegGeo, pantsMat);
+        lowerLegMesh.name = side + 'LowerLegMesh';
+        lowerLegMesh.position.set(0, -p.lowerLegLen * 0.5, 0);
+        lowerLegGroup.add(lowerLegMesh);
+
+        var footMesh = new InternalThree.Mesh(footGeo, shoeMat);
+        footMesh.name = side + 'Foot';
+        footMesh.position.set(0, -p.lowerLegLen - p.footHeight * 0.5, p.footLength * 0.22);
+        lowerLegGroup.add(footMesh);
+
+        return {
+          hipGroup: hipGroup,
+          upperLegGroup: upperLegGroup,
+          kneeGroup: kneeGroup,
+          lowerLegGroup: lowerLegGroup,
+          footMesh: footMesh
+        };
+      }
+
+      var leftLeg = makeLegChain('left');
+      var rightLeg = makeLegChain('right');
+
+      var joints = {
+        root: root,
+        hips: hipsGroup,
+        spine: spineGroup,
+        neck: neckGroup,
+        head: headGroup,
+        leftShoulder: leftArm.shoulderGroup,
+        leftUpperArm: leftArm.upperArmGroup,
+        leftElbow: leftArm.elbowGroup,
+        leftLowerArm: leftArm.lowerArmGroup,
+        leftHand: leftArm.handMesh,
+        rightShoulder: rightArm.shoulderGroup,
+        rightUpperArm: rightArm.upperArmGroup,
+        rightElbow: rightArm.elbowGroup,
+        rightLowerArm: rightArm.lowerArmGroup,
+        rightHand: rightArm.handMesh,
+        leftHip: leftLeg.hipGroup,
+        leftUpperLeg: leftLeg.upperLegGroup,
+        leftKnee: leftLeg.kneeGroup,
+        leftLowerLeg: leftLeg.lowerLegGroup,
+        leftFoot: leftLeg.footMesh,
+        rightHip: rightLeg.hipGroup,
+        rightUpperLeg: rightLeg.upperLegGroup,
+        rightKnee: rightLeg.kneeGroup,
+        rightLowerLeg: rightLeg.lowerLegGroup,
+        rightFoot: rightLeg.footMesh
+      };
+
+      if (!root.userData || typeof root.userData !== 'object') {
+        root.userData = {};
+      }
+      Object.defineProperty(root.userData, 'joints', {
+        value: Object.freeze(joints),
+        enumerable: false,
+        configurable: true,
+        writable: false
+      });
+      Object.defineProperty(root.userData, '_humanoidMeta', {
+        value: Object.freeze({ hipHeight: hipHeight, preset: presetKey }),
+        enumerable: false,
+        configurable: true,
+        writable: false
+      });
+
+      if (root.scale && typeof root.scale.setScalar === 'function') {
+        root.scale.setScalar(heightScale);
+      } else if (root.scale && typeof root.scale.set === 'function') {
+        root.scale.set(heightScale, heightScale, heightScale);
+      }
+
+      configureBuiltObject(root, o);
+
+      if (o.registerParts === true) {
+        var prefix = o.name ? String(o.name) + '_' : '';
+        parts.register(prefix + 'head', headGroup, { explodeVector: [0, 0.55, 0] });
+        parts.register(prefix + 'torso', chestMesh, { explodeVector: [0, 0.25, 0] });
+        parts.register(prefix + 'leftArm', leftArm.shoulderGroup, { explodeVector: [0.65, 0.15, 0] });
+        parts.register(prefix + 'rightArm', rightArm.shoulderGroup, { explodeVector: [-0.65, 0.15, 0] });
+        parts.register(prefix + 'leftLeg', leftLeg.hipGroup, { explodeVector: [0.35, -0.45, 0] });
+        parts.register(prefix + 'rightLeg', rightLeg.hipGroup, { explodeVector: [-0.35, -0.45, 0] });
+      }
+
+      return root;
+    },
+
+    poseIdle: function(figure, t, opts) {
+      var joints = getHumanoidJoints(figure);
+      if (!joints) return figure;
+      var meta = getHumanoidMeta(figure);
+      var o = opts || {};
+      var time = finiteNum(t, 0);
+      var amp = clampNum(finiteNum(o.amplitude, 1), 0, 2.5);
+
+      var breath = Math.sin(time * 1.6);
+      var sway = Math.sin(time * 0.85);
+      var drift = Math.cos(time * 0.6);
+
+      if (joints.hips && joints.hips.position) {
+        joints.hips.position.y = meta.hipHeight + breath * 0.008 * amp;
+      }
+      setObjRot(joints.hips, 0, drift * 0.03 * amp, sway * 0.025 * amp);
+      setObjRot(joints.spine, 0.02 + breath * 0.022 * amp, Math.sin(time * 0.6) * 0.02 * amp, -sway * 0.015 * amp);
+      setObjRot(joints.neck, 0, 0, 0);
+      setObjRot(joints.head, Math.sin(time * 1.6 - 0.5) * 0.02 * amp, Math.sin(time * 0.55) * 0.045 * amp, 0);
+
+      setObjRot(joints.leftShoulder, 0, 0, 0);
+      setObjRot(joints.rightShoulder, 0, 0, 0);
+      setObjRot(joints.leftUpperArm, sway * 0.03 * amp, 0, 0.08 + breath * 0.015 * amp);
+      setObjRot(joints.leftLowerArm, -0.14 - breath * 0.02 * amp, 0, 0);
+      setObjRot(joints.rightUpperArm, -sway * 0.03 * amp, 0, -0.08 - breath * 0.015 * amp);
+      setObjRot(joints.rightLowerArm, -0.14 - breath * 0.02 * amp, 0, 0);
+
+      setObjRot(joints.leftHip, 0, 0, 0);
+      setObjRot(joints.rightHip, 0, 0, 0);
+      setObjRot(joints.leftUpperLeg, 0, 0, 0.02);
+      setObjRot(joints.leftLowerLeg, 0.02, 0, 0);
+      setObjRot(joints.rightUpperLeg, 0, 0, -0.02);
+      setObjRot(joints.rightLowerLeg, 0.02, 0, 0);
+      setObjRot(joints.leftFoot, 0, 0, 0);
+      setObjRot(joints.rightFoot, 0, 0, 0);
+
+      return figure;
+    },
+
+    poseWalk: function(figure, cyclePhase, opts) {
+      var joints = getHumanoidJoints(figure);
+      if (!joints) return figure;
+      var meta = getHumanoidMeta(figure);
+      var o = opts || {};
+      var rawP = finiteNum(cyclePhase, 0);
+      var p = ((rawP % 1) + 1) % 1;
+      var theta = p * Math.PI * 2;
+      var stride = clampNum(finiteNum(o.stride, 0.55), 0.1, 1.1);
+      var armSwing = clampNum(finiteNum(o.armSwing, 0.48), 0, 1.0);
+
+      var s = Math.sin(theta);
+      var c = Math.cos(theta);
+      var bob = -Math.cos(theta * 2) * 0.025 * stride;
+
+      if (joints.hips && joints.hips.position) {
+        joints.hips.position.y = meta.hipHeight + bob;
+      }
+      setObjRot(joints.hips, 0, s * 0.08 * stride, c * 0.035 * stride);
+      setObjRot(joints.spine, 0.06 * stride, -s * 0.11 * stride, -c * 0.025 * stride);
+      setObjRot(joints.neck, 0, 0, 0);
+      setObjRot(joints.head, -0.04 * stride, s * 0.03 * stride, 0);
+
+      setObjRot(joints.leftHip, 0, 0, 0);
+      setObjRot(joints.rightHip, 0, 0, 0);
+      setObjRot(joints.leftUpperLeg, -s * stride, 0, 0.02);
+      setObjRot(joints.rightUpperLeg, s * stride, 0, -0.02);
+
+      var leftKnee = 0.08 + Math.max(0, c) * 0.58 * stride + Math.max(0, -s) * 0.18 * stride;
+      var rightKnee = 0.08 + Math.max(0, -c) * 0.58 * stride + Math.max(0, s) * 0.18 * stride;
+      setObjRot(joints.leftLowerLeg, leftKnee, 0, 0);
+      setObjRot(joints.rightLowerLeg, rightKnee, 0, 0);
+      setObjRot(joints.leftFoot, s * 0.18 * stride, 0, 0);
+      setObjRot(joints.rightFoot, -s * 0.18 * stride, 0, 0);
+
+      setObjRot(joints.leftShoulder, 0, 0, 0);
+      setObjRot(joints.rightShoulder, 0, 0, 0);
+      setObjRot(joints.leftUpperArm, s * armSwing, 0, 0.08);
+      setObjRot(joints.rightUpperArm, -s * armSwing, 0, -0.08);
+      setObjRot(joints.leftLowerArm, -0.22 - Math.max(0, -s) * 0.35 * armSwing, 0, 0);
+      setObjRot(joints.rightLowerArm, -0.22 - Math.max(0, s) * 0.35 * armSwing, 0, 0);
+
+      return figure;
+    },
+
+    poseWave: function(figure, phase, opts) {
+      var joints = getHumanoidJoints(figure);
+      if (!joints) return figure;
+      var o = opts || {};
+      var p = clampNum(finiteNum(phase, 0), 0, 1);
+      var side = String(o.side || 'right').toLowerCase() === 'left' ? 'left' : 'right';
+      var sideSign = side === 'left' ? 1 : -1;
+
+      var upperArm = side === 'left' ? joints.leftUpperArm : joints.rightUpperArm;
+      var lowerArm = side === 'left' ? joints.leftLowerArm : joints.rightLowerArm;
+      if (!upperArm || !lowerArm) return figure;
+
+      var raiseEnv = p < 0.2
+        ? api.smoothstep(0, 0.2, p)
+        : (p > 0.8 ? 1 - api.smoothstep(0.8, 1.0, p) : 1);
+      var waveOsc = Math.sin(p * Math.PI * 6);
+
+      var baseUx = finiteNum(upperArm.rotation.x, 0);
+      var baseUz = finiteNum(upperArm.rotation.z, sideSign * 0.08);
+      var baseLx = finiteNum(lowerArm.rotation.x, -0.14);
+      var baseLz = finiteNum(lowerArm.rotation.z, 0);
+
+      upperArm.rotation.x = lerpNum(baseUx, -0.35, raiseEnv);
+      upperArm.rotation.z = lerpNum(baseUz, sideSign * (Math.PI * 0.72 + waveOsc * 0.16), raiseEnv);
+      lowerArm.rotation.x = lerpNum(baseLx, -0.75, raiseEnv);
+      lowerArm.rotation.z = lerpNum(baseLz, sideSign * waveOsc * 0.32, raiseEnv);
+
+      return figure;
+    },
+
+    poseSit: function(figure, amount, opts) {
+      var joints = getHumanoidJoints(figure);
+      if (!joints) return figure;
+      var meta = getHumanoidMeta(figure);
+      var o = opts || {};
+      var rawAmt = clampNum(finiteNum(amount, 1), 0, 1);
+      var amt = o.linear ? rawAmt : api.easeInOutCubic(rawAmt);
+
+      if (joints.hips && joints.hips.position) {
+        joints.hips.position.y = lerpNum(meta.hipHeight, meta.hipHeight * 0.54, amt);
+      }
+      setObjRot(joints.hips, lerpNum(0, -0.06, amt), 0, 0);
+      setObjRot(joints.spine, lerpNum(0, 0.08, amt), 0, 0);
+      setObjRot(joints.neck, 0, 0, 0);
+      setObjRot(joints.head, lerpNum(0, -0.02, amt), 0, 0);
+
+      setObjRot(joints.leftHip, 0, 0, 0);
+      setObjRot(joints.rightHip, 0, 0, 0);
+      setObjRot(joints.leftUpperLeg, lerpNum(0, -Math.PI * 0.46, amt), 0, lerpNum(0.02, 0.08, amt));
+      setObjRot(joints.rightUpperLeg, lerpNum(0, -Math.PI * 0.46, amt), 0, lerpNum(-0.02, -0.08, amt));
+      setObjRot(joints.leftLowerLeg, lerpNum(0.02, Math.PI * 0.48, amt), 0, 0);
+      setObjRot(joints.rightLowerLeg, lerpNum(0.02, Math.PI * 0.48, amt), 0, 0);
+      setObjRot(joints.leftFoot, lerpNum(0, -0.02, amt), 0, 0);
+      setObjRot(joints.rightFoot, lerpNum(0, -0.02, amt), 0, 0);
+
+      setObjRot(joints.leftShoulder, 0, 0, 0);
+      setObjRot(joints.rightShoulder, 0, 0, 0);
+      setObjRot(joints.leftUpperArm, lerpNum(0, -0.34, amt), 0, lerpNum(0.08, 0.14, amt));
+      setObjRot(joints.leftLowerArm, lerpNum(-0.14, -0.78, amt), 0, 0);
+      setObjRot(joints.rightUpperArm, lerpNum(0, -0.34, amt), 0, lerpNum(-0.08, -0.14, amt));
+      setObjRot(joints.rightLowerArm, lerpNum(-0.14, -0.78, amt), 0, 0);
+
+      return figure;
+    },
+
+    poseTurnHead: function(figure, yaw, pitch, opts) {
+      var joints = getHumanoidJoints(figure);
+      if (!joints) return figure;
+      void opts;
+      var yawClamped = clampNum(finiteNum(yaw, 0), -1.0472, 1.0472);
+      var pitchClamped = clampNum(finiteNum(pitch, 0), -0.4363, 0.4363);
+
+      if (joints.neck && joints.neck.rotation) {
+        joints.neck.rotation.y = yawClamped * 0.35;
+        joints.neck.rotation.x = pitchClamped * 0.3;
+      }
+      if (joints.head && joints.head.rotation) {
+        joints.head.rotation.y = yawClamped * 0.65;
+        joints.head.rotation.x = pitchClamped * 0.7;
+      }
+      return figure;
+    },
+
+    posePoint: function(figure, direction, phase, opts) {
+      var joints = getHumanoidJoints(figure);
+      if (!joints) return figure;
+      var o = opts || {};
+      var p = clampNum(finiteNum(phase, 0), 0, 1);
+
+      var dx = 0;
+      var dy = 0.1;
+      var dz = 1;
+      var side = o.side ? (String(o.side).toLowerCase() === 'left' ? 'left' : 'right') : '';
+
+      if (typeof direction === 'string') {
+        var dirKey = direction.trim().toLowerCase();
+        if (dirKey === 'left') {
+          dx = 1; dy = 0.12; dz = 0.35;
+          if (!side) side = 'left';
+        } else if (dirKey === 'right') {
+          dx = -1; dy = 0.12; dz = 0.35;
+          if (!side) side = 'right';
+        } else if (dirKey === 'up') {
+          dx = 0.15; dy = 1; dz = 0.25;
+          if (!side) side = 'right';
+        } else {
+          dx = 0; dy = 0.08; dz = 1;
+          if (!side) side = 'right';
+        }
+      } else if (Array.isArray(direction)) {
+        dx = finiteNum(direction[0], 0);
+        dy = finiteNum(direction[1], 0.08);
+        dz = finiteNum(direction[2], 1);
+      } else if (direction && typeof direction === 'object') {
+        dx = finiteNum(direction.x, 0);
+        dy = finiteNum(direction.y, 0.08);
+        dz = finiteNum(direction.z, 1);
+      }
+
+      if (!side) {
+        side = dx > 0.25 ? 'left' : 'right';
+      }
+      var sideSign = side === 'left' ? 1 : -1;
+      var upperArm = side === 'left' ? joints.leftUpperArm : joints.rightUpperArm;
+      var lowerArm = side === 'left' ? joints.leftLowerArm : joints.rightLowerArm;
+      if (!upperArm || !lowerArm) return figure;
+
+      var len = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
+      var nx = dx / len;
+      var ny = dy / len;
+      var nz = dz / len;
+
+      var elevAngle = Math.atan2(ny, Math.sqrt(nx * nx + nz * nz));
+      var targetRx = clampNum(-Math.PI * 0.5 - elevAngle * 0.85, -Math.PI * 0.92, 0.45);
+      var targetRz = clampNum(nx * 1.15, -Math.PI * 0.58, Math.PI * 0.58);
+      if (Math.abs(targetRz) < 0.06) {
+        targetRz = sideSign * 0.08;
+      }
+
+      var raiseEnv = p < 0.2
+        ? api.smoothstep(0, 0.2, p)
+        : (p > 0.8 ? 1 - api.smoothstep(0.8, 1.0, p) : 1);
+
+      var baseUx = finiteNum(upperArm.rotation.x, 0);
+      var baseUz = finiteNum(upperArm.rotation.z, sideSign * 0.08);
+      var baseLx = finiteNum(lowerArm.rotation.x, -0.14);
+
+      upperArm.rotation.x = lerpNum(baseUx, targetRx, raiseEnv);
+      upperArm.rotation.z = lerpNum(baseUz, targetRz, raiseEnv);
+      lowerArm.rotation.x = lerpNum(baseLx, -0.06, raiseEnv);
+
+      return figure;
+    },
+
+    poseNod: function(figure, phase, opts) {
+      var joints = getHumanoidJoints(figure);
+      if (!joints) return figure;
+      var o = opts || {};
+      var rawP = finiteNum(phase, 0);
+      var p = ((rawP % 1) + 1) % 1;
+      var count = Math.max(1, Math.min(4, Math.round(finiteNum(o.count, 1))));
+      var amp = clampNum(finiteNum(o.amplitude, 0.24), 0.04, 0.45);
+      var nod = (0.5 - 0.5 * Math.cos(p * Math.PI * 2 * count)) * amp;
+
+      if (joints.neck && joints.neck.rotation) {
+        joints.neck.rotation.x = nod * 0.3;
+      }
+      if (joints.head && joints.head.rotation) {
+        joints.head.rotation.x = nod * 0.7;
+      }
+      return figure;
+    },
+
+    lookAt: function(figure, targetPosition) {
+      if (!figure || !figure.rotation) return figure;
+      var tx = 0;
+      var tz = 1;
+      if (Array.isArray(targetPosition)) {
+        tx = finiteNum(targetPosition[0], 0);
+        tz = finiteNum(targetPosition[2], 1);
+      } else if (targetPosition && typeof targetPosition === 'object') {
+        tx = finiteNum(targetPosition.x, 0);
+        tz = finiteNum(targetPosition.z, 1);
+      }
+      var fx = figure.position ? finiteNum(figure.position.x, 0) : 0;
+      var fz = figure.position ? finiteNum(figure.position.z, 0) : 0;
+      var dx = tx - fx;
+      var dz = tz - fz;
+      if (dx * dx + dz * dz > 1e-8) {
+        figure.rotation.y = Math.atan2(dx, dz);
+      }
+      return figure;
+    }
+  };
 
   var facade = Object.freeze({
     THREE: publicThree,
