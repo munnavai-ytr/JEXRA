@@ -256,6 +256,12 @@ export interface MusicSceneVisualSummary {
   thumbDataUrl?: string;
 }
 
+export interface AiImagesUnavailableNotice {
+  code: 'ai_images_unavailable';
+  reason: string;
+  scenesAffected: number;
+}
+
 export interface MusicExportSource {
   title: string;
   track: MusicTrackData;
@@ -268,6 +274,7 @@ export interface MusicExportSource {
   durationSec: number;
   sceneVisualSummaries?: MusicSceneVisualSummary[];
   preferProceduralOnly?: boolean;
+  aiImagesNotice?: AiImagesUnavailableNotice | null;
 }
 
 export interface MusicExportWorkerPayload {

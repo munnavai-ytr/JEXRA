@@ -5,6 +5,7 @@ import { MotionConfig, motion, useReducedMotion } from 'motion/react';
 import {
   AlertCircle,
   Download,
+  ExternalLink,
   ImagePlus,
   Loader2,
   Palette,
@@ -24,6 +25,7 @@ import {
   formatMusicTime,
   formatMusicTimestampDecimal,
   getAdjustedBeatGrid,
+  type AiImagesUnavailableNotice,
   type BeatMultiplier,
   type LyricLineTiming,
   type MusicAnalysis,
@@ -40,6 +42,7 @@ import { createMusicRenderer } from '@/lib/musicRender/renderer';
 import type { MusicRendererInstance } from '@/lib/musicRender/types';
 import {
   regenerateSingleSceneVisual,
+  resetImageProviderSessionState,
   resolveSceneVisuals,
 } from '@/services/images/imageProvider';
 import { selectProceduralStyleSequence } from '@/services/images/proceduralArt';
@@ -59,6 +62,9 @@ interface MusicPreviewPlayerProps {
   sceneSummaries: MusicSceneVisualSummary[];
   lowEndMode: boolean;
   preferProceduralOnly?: boolean;
+  aiImagesNotice?: AiImagesUnavailableNotice | null;
+  retryingAiImages?: boolean;
+  onRetryWithAiImages?: () => void;
   onChangeBeatMultiplier: (next: BeatMultiplier) => void;
   onUpdatePlan: (nextPlan: MusicVideoPlan) => void;
   onUpdateSceneSummary: (summary: MusicSceneVisualSummary) => void;
@@ -78,6 +84,9 @@ export function MusicPreviewPlayer({
   sceneSummaries,
   lowEndMode,
   preferProceduralOnly = false,
+  aiImagesNotice = null,
+  retryingAiImages = false,
+  onRetryWithAiImages,
   onChangeBeatMultiplier,
   onUpdatePlan,
   onUpdateSceneSummary,
@@ -114,7 +123,33 @@ export function MusicPreviewPlayer({
     currentTimeRef.current = currentTime;
   }, [currentTime]);
 
-  const showAiFallbackBanner = preferProceduralOnly || aiFallbackDetected;
+  const summaryById = useMemo(() => {
+    const map = new Map<string, MusicSceneVisualSummary>();
+    for (const s of sceneSummaries) {
+      map.set(s.sceneId, s);
+    }
+    return map;
+  }, [sceneSummaries]);
+
+  const { plannedAiCount, proceduralFallbackCount } = useMemo(() => {
+    let aiTotal = 0;
+    let procCount = 0;
+    for (const s of plan.scenes) {
+      if (s.imageSource.startsWith('upload:')) continue;
+      aiTotal += 1;
+      const sum = summaryById.get(s.id);
+      if (!sum || sum.sourceKind === 'procedural') {
+        procCount += 1;
+      }
+    }
+    return { plannedAiCount: aiTotal, proceduralFallbackCount: procCount };
+  }, [plan.scenes, summaryById]);
+
+  const showAiFallbackBanner =
+    Boolean(aiImagesNotice) ||
+    preferProceduralOnly ||
+    aiFallbackDetected ||
+    (plannedAiCount > 0 && proceduralFallbackCount > 0);
 
   const beatClicksRef = useRef(beatClicksOn);
   useEffect(() => {
@@ -194,6 +229,14 @@ export function MusicPreviewPlayer({
     [plan.scenes]
   );
 
+  const summariesSignature = useMemo(
+    () =>
+      sceneSummaries
+        .map((s) => `${s.sceneId}:${s.sourceKind}:${s.cacheKey ?? ''}`)
+        .join('|'),
+    [sceneSummaries]
+  );
+
   useEffect(() => {
     let cancelled = false;
 
@@ -244,6 +287,7 @@ export function MusicPreviewPlayer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     planIdSignature,
+    summariesSignature,
     ratio,
     previewDims.width,
     previewDims.height,
@@ -332,14 +376,6 @@ export function MusicPreviewPlayer({
     }
   }, [audioReady, playing, durationSec, beatGrid.beats]);
 
-  const summaryById = useMemo(() => {
-    const map = new Map<string, MusicSceneVisualSummary>();
-    for (const s of sceneSummaries) {
-      map.set(s.sceneId, s);
-    }
-    return map;
-  }, [sceneSummaries]);
-
   const activeSceneIndex = useMemo(() => {
     for (let i = 0; i < plan.scenes.length; i++) {
       if (currentTime >= plan.scenes[i].start && currentTime < plan.scenes[i].end) {
@@ -359,6 +395,9 @@ export function MusicPreviewPlayer({
     if (!editingScene || editingSceneIdx < 0 || regeneratingScene) return;
     setRegeneratingScene(true);
     try {
+      // Allow retrying Gemini image API even if an earlier scene/video hit fallback
+      resetImageProviderSessionState();
+
       // Ensure scene source resets from upload if user clicks Regenerate image
       const targetScene = editingScene.imageSource.startsWith('upload:')
         ? { ...editingScene, imageSource: 'ai' }
@@ -371,7 +410,7 @@ export function MusicPreviewPlayer({
         ratio,
         width: previewDims.width,
         height: previewDims.height,
-        preferProceduralOnly,
+        preferProceduralOnly: false,
       });
 
       if (targetScene.imageSource !== editingScene.imageSource) {
@@ -385,8 +424,13 @@ export function MusicPreviewPlayer({
       onUpdateSceneSummary(res.summary);
       drawAtTime(currentTime);
 
-      if (res.notice) {
-        addToast({ type: 'info', title: res.notice });
+      if (res.notice || res.billingReason) {
+        setAiFallbackDetected(true);
+        addToast({
+          type: 'warning',
+          title: res.notice ?? 'AI images unavailable',
+          message: res.billingReason ?? 'Gemini image generation needs billing enabled.',
+        });
       } else {
         addToast({ type: 'success', title: 'Scene visual regenerated' });
       }
@@ -662,26 +706,75 @@ export function MusicPreviewPlayer({
           className="hidden"
         />
 
-        {/* D1 Billing Fallback Banner */}
+        {/* Persistent, non-dismissible AI image fallback card */}
         {showAiFallbackBanner && (
-          <div className="rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-accent)]/35 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
-            <p className="text-[12px] text-[var(--jx-text-2)] leading-relaxed flex-1 min-w-[200px]">
-              AI images are not available for this key. Using built-in art. You can add your own pictures for a more personal look.
-            </p>
-            <motion.button
-              type="button"
-              whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
-              disabled={uploadingBatchPictures || pictures.length >= MAX_MUSIC_PICTURES}
-              onClick={() => batchPictureInputRef.current?.click()}
-              className="min-h-[38px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] hover:border-[var(--jx-accent)]/50 text-[12px] font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
-            >
-              {uploadingBatchPictures ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--jx-accent)]" />
-              ) : (
-                <ImagePlus className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+          <div
+            role="status"
+            className="rounded-2xl bg-[var(--jx-surface)] border border-amber-500/40 p-3.5 sm:p-4 space-y-3"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 min-w-0 flex-1">
+                <p className="text-[13px] font-semibold text-[var(--jx-text)]">
+                  Code-generated backgrounds used
+                  {proceduralFallbackCount > 0
+                    ? ` (${proceduralFallbackCount} of ${plan.scenes.length} scenes)`
+                    : ''}
+                </p>
+                <p className="text-[12px] text-[var(--jx-text-2)] leading-relaxed">
+                  AI-generated character visuals couldn&apos;t be created for this video (Gemini image generation needs billing enabled on your API key&apos;s Google Cloud project — this is separate from text generation limits). The video below uses code-generated backgrounds instead.
+                </p>
+                {aiImagesNotice?.reason && (
+                  <p className="text-[11px] font-mono text-[var(--jx-text-3)] break-words">
+                    Reason: {aiImagesNotice.reason}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pl-6">
+              <a
+                href="https://ai.google.dev/gemini-api/docs/billing"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[36px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] hover:border-[var(--jx-accent)]/50 text-[12px] font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5"
+              >
+                <span>Learn how to enable billing</span>
+                <ExternalLink className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+              </a>
+
+              {onRetryWithAiImages && (
+                <motion.button
+                  type="button"
+                  whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
+                  disabled={retryingAiImages}
+                  onClick={onRetryWithAiImages}
+                  className="min-h-[36px] px-3 rounded-xl jexra-gradient text-[12px] font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {retryingAiImages ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  <span>{retryingAiImages ? 'Retrying AI images...' : 'Retry with AI images'}</span>
+                </motion.button>
               )}
-              <span>Add pictures</span>
-            </motion.button>
+
+              <motion.button
+                type="button"
+                whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
+                disabled={uploadingBatchPictures || pictures.length >= MAX_MUSIC_PICTURES}
+                onClick={() => batchPictureInputRef.current?.click()}
+                className="min-h-[36px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] hover:border-[var(--jx-accent)]/50 text-[12px] font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {uploadingBatchPictures ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--jx-accent)]" />
+                ) : (
+                  <ImagePlus className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+                )}
+                <span>Add pictures</span>
+              </motion.button>
+            </div>
           </div>
         )}
 
@@ -855,6 +948,9 @@ export function MusicPreviewPlayer({
               const summary = summaryById.get(scene.id);
               const isActive = idx === activeSceneIndex;
               const scenePal = scene.palette ?? plan.palette;
+              const isUpload = scene.imageSource.startsWith('upload:') || summary?.sourceKind === 'upload';
+              const isAi = !isUpload && summary?.sourceKind === 'ai';
+              const sourceLabel = isUpload ? 'Photo' : isAi ? 'AI' : 'Code bg';
               return (
                 <motion.button
                   key={scene.id}
@@ -886,6 +982,17 @@ export function MusicPreviewPlayer({
                         }}
                       />
                     )}
+                    <span
+                      className={`absolute top-1 left-1 px-1 py-0.5 rounded text-[9px] font-medium ${
+                        isAi
+                          ? 'bg-emerald-950/85 text-emerald-200'
+                          : isUpload
+                            ? 'bg-sky-950/85 text-sky-200'
+                            : 'bg-amber-950/85 text-amber-200'
+                      }`}
+                    >
+                      {sourceLabel}
+                    </span>
                     <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/75 text-[10px] font-mono text-white">
                       {formatMusicTime(scene.start)}
                     </span>
@@ -946,6 +1053,13 @@ export function MusicPreviewPlayer({
                 }}
                 className="hidden"
               />
+
+              {!editingScene.imageSource.startsWith('upload:') &&
+                summaryById.get(editingScene.id)?.sourceKind !== 'ai' && (
+                  <p className="rounded-xl bg-[var(--jx-surface-2)] border border-amber-500/35 px-3 py-2 text-[12px] text-[var(--jx-text-2)]">
+                    This planned AI scene is currently using a code-generated background. Retry image generation (requires billing) or upload your own picture.
+                  </p>
+                )}
 
               <div className="grid grid-cols-2 gap-2.5">
                 <motion.button

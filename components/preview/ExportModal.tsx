@@ -560,6 +560,14 @@ export function ExportModal({
     ? '24fps (Low-end cap)'
     : `${musicExport ? 30 : settings.defaultFps}fps`;
 
+  const musicProceduralScenes = musicExport
+    ? musicExport.plan.scenes.filter((sc) => {
+        if (sc.imageSource.startsWith('upload:')) return false;
+        const sum = musicExport.sceneVisualSummaries?.find((s) => s.sceneId === sc.id);
+        return !sum || sum.sourceKind === 'procedural';
+      }).length
+    : 0;
+
   return (
     <div
       role="dialog"
@@ -656,6 +664,24 @@ export function ExportModal({
                 </label>
               )}
             </div>
+
+            {(musicProceduralScenes > 0 || Boolean(musicExport.aiImagesNotice)) && (
+              <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 flex items-start gap-2 text-xs text-amber-800 dark:text-amber-200">
+                <AlertCircle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                <div className="space-y-1 min-w-0">
+                  <p className="font-medium leading-relaxed">
+                    {musicProceduralScenes > 0
+                      ? `${musicProceduralScenes} of ${musicExport.plan.scenes.length} scenes use code-generated backgrounds instead of AI character visuals.`
+                      : 'This export uses code-generated backgrounds instead of AI character visuals.'}
+                  </p>
+                  {musicExport.aiImagesNotice?.reason && (
+                    <p className="text-[11px] font-mono opacity-80 break-words">
+                      {musicExport.aiImagesNotice.reason}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
 
             <label className="flex items-start gap-2.5 rounded-xl bg-zinc-50 dark:bg-white/[0.03] border border-zinc-200 dark:border-white/[0.08] p-3 cursor-pointer">
               <input
@@ -866,6 +892,13 @@ export function ExportModal({
               <p className="text-[11px] text-zinc-500 dark:text-zinc-400 text-center">
                 Only use music you own or have the right to use.
               </p>
+            )}
+
+            {Boolean(result.musicProceduralFallbackScenes) && (
+              <div className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                Exported {result.musicProceduralFallbackScenes} scene
+                {result.musicProceduralFallbackScenes === 1 ? '' : 's'} with code-generated backgrounds (Gemini image generation needs billing enabled).
+              </div>
             )}
 
             {result.audioFallbackWavBlob && (

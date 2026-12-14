@@ -92,6 +92,7 @@ export interface ExportResult {
   audioFallbackNotice?: string;
   avgFrameMs?: number;
   totalExportMs?: number;
+  musicProceduralFallbackScenes?: number;
 }
 
 export interface ExportOptions {
@@ -1585,6 +1586,7 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
     typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined';
 
   let musicVisualsMap: Map<string, ResolvedSceneVisual> | null = null;
+  let musicProceduralFallbackScenes = 0;
   if (musicExport) {
     onProgress({
       engine: 'webcodecs',
@@ -1614,6 +1616,11 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
       signal,
     });
     musicVisualsMap = resolved.visualsMap;
+    musicProceduralFallbackScenes = musicExport.plan.scenes.filter((sc, idx) => {
+      if (sc.imageSource.startsWith('upload:')) return false;
+      const sum = resolved.summaries[idx];
+      return !sum || sum.sourceKind === 'procedural';
+    }).length;
   }
 
   let sandboxHost: SandboxVideoHost | null = null;
@@ -2163,6 +2170,7 @@ export async function exportSceneToVideo(options: ExportOptions): Promise<Export
     ...(audioFallbackNotice ? { audioFallbackNotice } : {}),
     ...(measuredAvgFrameMs !== undefined ? { avgFrameMs: measuredAvgFrameMs } : {}),
     ...(measuredTotalExportMs !== undefined ? { totalExportMs: measuredTotalExportMs } : {}),
+    ...(musicProceduralFallbackScenes > 0 ? { musicProceduralFallbackScenes } : {}),
   };
 }
 

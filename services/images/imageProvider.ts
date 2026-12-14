@@ -6,6 +6,7 @@ import {
 } from '@/lib/cryptoVault';
 import { stableHashString } from '@/lib/codeVideo/checkpoint';
 import type {
+  AiImagesUnavailableNotice,
   MusicRatio,
   MusicSceneVisualSummary,
   MusicVideoPlan,
@@ -23,8 +24,12 @@ export const GEMINI_IMAGE_MODELS = [
   'gemini-2.5-flash-image',
 ] as const;
 
+export const GEMINI_IMAGE_PREFLIGHT_MODEL = 'gemini-3.1-flash-lite-image' as const;
+
 export const BILLING_UNAVAILABLE_NOTICE =
   'AI images need a Gemini key with billing; code-made visuals were used';
+
+export type { AiImagesUnavailableNotice };
 
 export interface SceneZoneLuminance {
   top: number;
@@ -50,18 +55,25 @@ export interface ResolveSceneVisualsResult {
   summaries: MusicSceneVisualSummary[];
   notices: string[];
   aiImagesUnavailable: boolean;
+  aiImagesNotice: AiImagesUnavailableNotice | null;
 }
 
 let sessionWorkingImageModel: string | null = null;
 let sessionAiImagesUnavailable = false;
+let sessionAiImagesUnavailableReason: string | null = null;
 
 export function resetImageProviderSessionState(): void {
   sessionWorkingImageModel = null;
   sessionAiImagesUnavailable = false;
+  sessionAiImagesUnavailableReason = null;
 }
 
 export function isAiImagesUnavailableInSession(): boolean {
   return sessionAiImagesUnavailable;
+}
+
+export function getSessionAiImagesUnavailableReason(): string | null {
+  return sessionAiImagesUnavailableReason;
 }
 
 export function computeImageCacheKey(prompt: string, ratio: MusicRatio): string {
@@ -325,6 +337,166 @@ function extractInlineImageFromGeminiJson(data: unknown): { data: string; mimeTy
   return null;
 }
 
+async function requestSingleGeminiImageModel(params: {
+  model: string;
+  prompt: string;
+  aspectRatio: MusicRatio;
+  apiKey: string;
+  signal?: AbortSignal;
+  timeoutMs: number;
+  fetcher: ImageFetchFn;
+}): Promise<
+  | { ok: true; blob: Blob; modelUsed: string }
+  | {
+      ok: false;
+      billingUnavailable: boolean;
+      retryable: boolean;
+      reason: string;
+    }
+> {
+  const { model, prompt, aspectRatio, apiKey, signal, timeoutMs, fetcher } = params;
+  let includeModalities = true;
+
+  for (let modPass = 0; modPass < 2; modPass++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const forwardAbort = () => controller.abort();
+    signal?.addEventListener('abort', forwardAbort, { once: true });
+
+    try {
+      const generationConfig: Record<string, unknown> = {
+        imageConfig: { aspectRatio },
+      };
+      if (includeModalities) {
+        generationConfig.responseModalities = ['IMAGE'];
+      }
+
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        model
+      )}:generateContent`;
+
+      const res = await fetcher(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig,
+        }),
+        signal: controller.signal,
+      });
+
+      const rawText = await res.text();
+      if (res.ok) {
+        const json = JSON.parse(rawText) as unknown;
+        const inline = extractInlineImageFromGeminiJson(json);
+        if (inline) {
+          return {
+            ok: true,
+            blob: base64ToBlob(inline.data, inline.mimeType),
+            modelUsed: model,
+          };
+        }
+        return {
+          ok: false,
+          billingUnavailable: false,
+          retryable: false,
+          reason: `${model}: empty image response`,
+        };
+      }
+
+      // If responseModalities triggers HTTP 400, strip it on immediate second pass
+      if (
+        res.status === 400 &&
+        includeModalities &&
+        rawText.toLowerCase().includes('responsemodalities')
+      ) {
+        includeModalities = false;
+        continue;
+      }
+
+      if (isBillingOrPermissionImageError(res.status, rawText)) {
+        const snippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 140);
+        return {
+          ok: false,
+          billingUnavailable: true,
+          retryable: false,
+          reason: snippet ? `${model}: HTTP ${res.status} (${snippet})` : `${model}: HTTP ${res.status}`,
+        };
+      }
+
+      return {
+        ok: false,
+        billingUnavailable: false,
+        retryable: res.status >= 500 || res.status === 429,
+        reason: `${model}: HTTP ${res.status}`,
+      };
+    } catch (err) {
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      return {
+        ok: false,
+        billingUnavailable: false,
+        retryable: true,
+        reason: err instanceof Error ? err.message : 'Network error',
+      };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', forwardAbort);
+    }
+  }
+
+  return {
+    ok: false,
+    billingUnavailable: false,
+    retryable: false,
+    reason: `${model}: HTTP 400`,
+  };
+}
+
+/**
+ * Cheap pre-flight check using a single call to the lowest-cost Gemini image model
+ * (`gemini-3.1-flash-lite-image`) before committing to full per-scene visual generation.
+ * Does not lock session state so the caller can confirm with the user first.
+ */
+export async function preflightGeminiImageKey(params: {
+  apiKey: string;
+  aspectRatio?: MusicRatio;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  fetchFn?: ImageFetchFn;
+}): Promise<
+  | { ok: true; modelUsed: string }
+  | { ok: false; billingUnavailable: boolean; reason: string }
+> {
+  if (params.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  const fetcher: ImageFetchFn =
+    params.fetchFn ?? ((url, init) => fetch(url, init));
+  const res = await requestSingleGeminiImageModel({
+    model: GEMINI_IMAGE_PREFLIGHT_MODEL,
+    prompt: 'Minimal warm dusk gradient sky, no text',
+    aspectRatio: params.aspectRatio ?? '16:9',
+    apiKey: params.apiKey,
+    signal: params.signal,
+    timeoutMs: params.timeoutMs ?? 15_000,
+    fetcher,
+  });
+  if (res.ok) {
+    sessionWorkingImageModel = res.modelUsed;
+    return { ok: true, modelUsed: res.modelUsed };
+  }
+  return {
+    ok: false,
+    billingUnavailable: res.billingUnavailable,
+    reason: res.reason,
+  };
+}
+
 export async function generateGeminiImageBlob(params: {
   prompt: string;
   aspectRatio: MusicRatio;
@@ -357,98 +529,43 @@ export async function generateGeminiImageBlob(params: {
     }
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      let includeModalities = true;
-      for (let modPass = 0; modPass < 2; modPass++) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        const forwardAbort = () => controller.abort();
-        params.signal?.addEventListener('abort', forwardAbort, { once: true });
+      const res = await requestSingleGeminiImageModel({
+        model,
+        prompt: params.prompt,
+        aspectRatio: params.aspectRatio,
+        apiKey: params.apiKey,
+        signal: params.signal,
+        timeoutMs,
+        fetcher,
+      });
 
-        try {
-          const generationConfig: Record<string, unknown> = {
-            imageConfig: { aspectRatio: params.aspectRatio },
-          };
-          if (includeModalities) {
-            generationConfig.responseModalities = ['IMAGE'];
-          }
-
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-            model
-          )}:generateContent`;
-
-          const res = await fetcher(url, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-goog-api-key': params.apiKey,
-            },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: params.prompt }] }],
-              generationConfig,
-            }),
-            signal: controller.signal,
-          });
-
-          const rawText = await res.text();
-          if (res.ok) {
-            const json = JSON.parse(rawText) as unknown;
-            const inline = extractInlineImageFromGeminiJson(json);
-            if (inline) {
-              sessionWorkingImageModel = model;
-              return {
-                ok: true,
-                blob: base64ToBlob(inline.data, inline.mimeType),
-                modelUsed: model,
-              };
-            }
-            lastReason = `${model}: empty image response`;
-            allModelsUnavailableOrBilling = false;
-            continue modelLoop;
-          }
-
-          // If responseModalities triggers HTTP 400, strip it on immediate second pass
-          if (
-            res.status === 400 &&
-            includeModalities &&
-            rawText.toLowerCase().includes('responsemodalities')
-          ) {
-            includeModalities = false;
-            continue;
-          }
-
-          if (isBillingOrPermissionImageError(res.status, rawText)) {
-            lastReason = `${model}: HTTP ${res.status} (${rawText.slice(0, 120)})`;
-            continue modelLoop; // immediately try next model in orderedModels
-          }
-
-          allModelsUnavailableOrBilling = false;
-          lastReason = `${model}: HTTP ${res.status}`;
-          if ((res.status >= 500 || res.status === 429) && attempt === 0) {
-            await new Promise((r) => setTimeout(r, 900));
-            break; // breaks inner modPass loop to run attempt === 1
-          }
-          continue modelLoop;
-        } catch (err) {
-          if (params.signal?.aborted) {
-            throw new DOMException('Aborted', 'AbortError');
-          }
-          allModelsUnavailableOrBilling = false;
-          lastReason = err instanceof Error ? err.message : 'Network error';
-          if (attempt === 0) {
-            await new Promise((r) => setTimeout(r, 600));
-            break;
-          }
-          continue modelLoop;
-        } finally {
-          clearTimeout(timer);
-          params.signal?.removeEventListener('abort', forwardAbort);
-        }
+      if (res.ok) {
+        sessionWorkingImageModel = res.modelUsed;
+        return {
+          ok: true,
+          blob: res.blob,
+          modelUsed: res.modelUsed,
+        };
       }
+
+      lastReason = res.reason;
+      if (res.billingUnavailable) {
+        continue modelLoop; // immediately try next model in orderedModels
+      }
+
+      allModelsUnavailableOrBilling = false;
+      if (res.retryable && attempt === 0) {
+        const delayMs = res.reason.includes('HTTP') ? 900 : 600;
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      continue modelLoop;
     }
   }
 
   if (allModelsUnavailableOrBilling) {
     sessionAiImagesUnavailable = true;
+    sessionAiImagesUnavailableReason = lastReason;
   }
 
   return {
@@ -513,7 +630,11 @@ async function resolveOneSceneVisual(params: {
   promptBlobCache: Map<string, Promise<Blob | null>>;
   signal?: AbortSignal;
   fetchFn?: ImageFetchFn;
-}): Promise<{ visual: ResolvedSceneVisual; billingTriggeredNow: boolean }> {
+}): Promise<{
+  visual: ResolvedSceneVisual;
+  billingTriggeredNow: boolean;
+  billingReason?: string;
+}> {
   const {
     scene,
     sceneIndex,
@@ -606,6 +727,7 @@ async function resolveOneSceneVisual(params: {
   // 3. Gemini BYOK Image API (share in-flight promise per cacheKey so reused chorus prompts only call once)
   if (!preferProceduralOnly && !sessionAiImagesUnavailable && apiKey) {
     let billingTriggered = false;
+    let billingReason: string | undefined;
     let blobPromise = forceRegenerate ? undefined : promptBlobCache.get(cacheKey);
     let modelUsed: string | undefined;
 
@@ -633,6 +755,7 @@ async function resolveOneSceneVisual(params: {
         }
         if (res.billingUnavailable) {
           billingTriggered = true;
+          billingReason = res.reason;
         }
         return null;
       })();
@@ -684,6 +807,7 @@ async function resolveOneSceneVisual(params: {
           skipSurface: skipProceduralSurface,
         }),
         billingTriggeredNow: true,
+        billingReason,
       };
     }
   }
@@ -755,6 +879,7 @@ export async function resolveSceneVisuals(params: {
   const total = plan.scenes.length;
   let nextIdx = 0;
   let notifiedBilling = false;
+  let capturedBillingReason: string | null = null;
 
   const workerCount = Math.min(2, Math.max(1, total));
   const runWorker = async () => {
@@ -765,7 +890,7 @@ export async function resolveSceneVisuals(params: {
       const idx = nextIdx++;
       const scene = plan.scenes[idx];
 
-      const { visual, billingTriggeredNow } = await resolveOneSceneVisual({
+      const { visual, billingTriggeredNow, billingReason } = await resolveOneSceneVisual({
         scene,
         sceneIndex: idx,
         plan,
@@ -780,6 +905,10 @@ export async function resolveSceneVisuals(params: {
         signal,
         fetchFn,
       });
+
+      if (billingReason && !capturedBillingReason) {
+        capturedBillingReason = billingReason;
+      }
 
       if (billingTriggeredNow && !notifiedBilling) {
         notifiedBilling = true;
@@ -804,11 +933,31 @@ export async function resolveSceneVisuals(params: {
 
   await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
+  let scenesAffected = 0;
+  for (let i = 0; i < plan.scenes.length; i++) {
+    const sc = plan.scenes[i];
+    const sum = summaries[i];
+    if (!sc.imageSource.startsWith('upload:') && sum?.sourceKind === 'procedural') {
+      scenesAffected += 1;
+    }
+  }
+
+  const resolvedReason = capturedBillingReason ?? sessionAiImagesUnavailableReason;
+  const aiImagesNotice: AiImagesUnavailableNotice | null =
+    (notifiedBilling || sessionAiImagesUnavailable) && scenesAffected > 0
+      ? {
+          code: 'ai_images_unavailable',
+          reason: resolvedReason || BILLING_UNAVAILABLE_NOTICE,
+          scenesAffected,
+        }
+      : null;
+
   return {
     visualsMap,
     summaries,
     notices,
     aiImagesUnavailable: sessionAiImagesUnavailable,
+    aiImagesNotice,
   };
 }
 
@@ -821,12 +970,17 @@ export async function regenerateSingleSceneVisual(params: {
   height: number;
   preferProceduralOnly?: boolean;
   signal?: AbortSignal;
-}): Promise<{ visual: ResolvedSceneVisual; summary: MusicSceneVisualSummary; notice?: string }> {
+}): Promise<{
+  visual: ResolvedSceneVisual;
+  summary: MusicSceneVisualSummary;
+  notice?: string;
+  billingReason?: string;
+}> {
   const apiKey = params.preferProceduralOnly
     ? null
     : await loadEncryptedApiKey().catch(() => null);
 
-  const { visual, billingTriggeredNow } = await resolveOneSceneVisual({
+  const { visual, billingTriggeredNow, billingReason } = await resolveOneSceneVisual({
     scene: params.scene,
     sceneIndex: params.sceneIndex,
     plan: params.plan,
@@ -840,6 +994,8 @@ export async function regenerateSingleSceneVisual(params: {
     signal: params.signal,
   });
 
+  const reasonOut = billingReason ?? (sessionAiImagesUnavailable ? sessionAiImagesUnavailableReason ?? undefined : undefined);
+
   return {
     visual,
     summary: {
@@ -850,5 +1006,6 @@ export async function regenerateSingleSceneVisual(params: {
       ...(visual.thumbDataUrl ? { thumbDataUrl: visual.thumbDataUrl } : {}),
     },
     ...(billingTriggeredNow ? { notice: BILLING_UNAVAILABLE_NOTICE } : {}),
+    ...(reasonOut ? { billingReason: reasonOut } : {}),
   };
 }

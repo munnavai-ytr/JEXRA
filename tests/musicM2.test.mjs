@@ -21,9 +21,12 @@ import {
 import {
   computeImageCacheKey,
   computeAverageZoneLuminance,
+  GEMINI_IMAGE_PREFLIGHT_MODEL,
   generateGeminiImageBlob,
   isAiImagesUnavailableInSession,
+  preflightGeminiImageKey,
   resetImageProviderSessionState,
+  resolveSceneVisuals,
 } from '../services/images/imageProvider.ts';
 import {
   createSeededRng,
@@ -46,6 +49,7 @@ import {
 import {
   countDistinctAiScenes,
   createMusicCheckpointPayload,
+  resolveVisualsAndWarmup,
 } from '../lib/music/runMusicVideoGeneration.ts';
 import { GenerationCheckpointSchema } from '../lib/codeVideo/checkpoint.ts';
 
@@ -575,4 +579,168 @@ test('8. Layer registry extensibility and GenerationCheckpointSchema with musicP
 
   const parsed = GenerationCheckpointSchema.safeParse(cp);
   assert.equal(parsed.success, true);
+});
+
+test('9. preflightGeminiImageKey makes a single flash-lite call without locking session state', async () => {
+  resetImageProviderSessionState();
+  const requestedUrls = [];
+
+  const failRes = await preflightGeminiImageKey({
+    apiKey: 'test-key',
+    aspectRatio: '9:16',
+    fetchFn: async (url) => {
+      requestedUrls.push(url);
+      return {
+        ok: false,
+        status: 429,
+        text: async () => 'Quota exceeded for image generation, free tier limit: 0',
+      };
+    },
+  });
+
+  assert.equal(requestedUrls.length, 1);
+  assert.ok(requestedUrls[0].includes(GEMINI_IMAGE_PREFLIGHT_MODEL));
+  assert.equal(failRes.ok, false);
+  if (!failRes.ok) {
+    assert.equal(failRes.billingUnavailable, true);
+    assert.ok(failRes.reason.includes('HTTP 429'));
+  }
+  // Pre-flight must NOT permanently poison session state before user confirms
+  assert.equal(isAiImagesUnavailableInSession(), false);
+
+  const okRes = await preflightGeminiImageKey({
+    apiKey: 'test-key',
+    aspectRatio: '16:9',
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }],
+              },
+            },
+          ],
+        }),
+    }),
+  });
+  assert.equal(okRes.ok, true);
+  if (okRes.ok) {
+    assert.equal(okRes.modelUsed, GEMINI_IMAGE_PREFLIGHT_MODEL);
+  }
+  resetImageProviderSessionState();
+});
+
+test('10. resolveSceneVisuals returns structured aiImagesNotice and resolveVisualsAndWarmup resets per video run', async () => {
+  const prevOffscreen = globalThis.OffscreenCanvas;
+  const prevCreateBitmap = globalThis.createImageBitmap;
+  try {
+    globalThis.OffscreenCanvas = class MockOffscreenCanvas {
+      constructor(w, h) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext() {
+        const ctx = createMock2dCtx();
+        ctx.createImageData = (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) });
+        ctx.putImageData = () => {};
+        ctx.createPattern = () => ({});
+        ctx.getImageData = (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4).fill(30) });
+        ctx.ellipse = () => {};
+        ctx.quadraticCurveTo = () => {};
+        ctx.bezierCurveTo = () => {};
+        ctx.roundRect = () => {};
+        ctx.setLineDash = () => {};
+        return ctx;
+      }
+    };
+    globalThis.createImageBitmap = async () => ({ width: 540, height: 960, close() {} });
+
+    resetImageProviderSessionState();
+    const analysis = analyzeMusicPcm(
+      generateClickTrackPcm({ sampleRate: ANALYSIS_SAMPLE_RATE, durationSec: 18, bpm: 92 }),
+      ANALYSIS_SAMPLE_RATE
+    );
+    const plan = buildFallbackMusicVideoPlan({
+      durationSec: 18,
+      analysis,
+      beatMultiplier: 1,
+      lyricTiming: [],
+      lyricLines: [],
+      language: 'en',
+      direction: 'rainy neon character walk',
+      ratio: '9:16',
+      uploadedPictures: [],
+    });
+
+    // Video run 1: fails billing -> captures reason, sets within-video flag, avoids poisoning forever
+    let run1Calls = 0;
+    const res1 = await resolveSceneVisuals({
+      plan,
+      ratio: '9:16',
+      width: 540,
+      height: 960,
+      skipProceduralSurface: true,
+      apiKeyOverride: 'key-1',
+      fetchFn: async () => {
+        run1Calls++;
+        return {
+          ok: false,
+          status: 403,
+          text: async () => 'Billing account required for image generation',
+        };
+      },
+    });
+
+    assert.equal(res1.aiImagesUnavailable, true);
+    assert.ok(res1.aiImagesNotice);
+    assert.equal(res1.aiImagesNotice.code, 'ai_images_unavailable');
+    assert.ok(res1.aiImagesNotice.reason.includes('HTTP 403'));
+    assert.equal(res1.aiImagesNotice.scenesAffected, plan.scenes.length);
+    // At most 2 scenes hit the API in parallel (not all scenes individually after short-circuit)
+    assert.ok(run1Calls <= 6);
+
+    // Video run 2 via resolveVisualsAndWarmup: automatically resets session state & retries API!
+    let run2Calls = 0;
+    const { resolved: res2 } = await resolveVisualsAndWarmup({
+      plan,
+      analysis,
+      beatMultiplier: 1,
+      lyricTiming: [],
+      lyricLanguage: 'en',
+      ratio: '9:16',
+      durationSec: 18,
+      lowEndMode: true,
+      preferProceduralOnly: false,
+      apiKeyOverride: 'key-2',
+      fetchFn: async () => {
+        run2Calls++;
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }],
+                  },
+                },
+              ],
+            }),
+        };
+      },
+    });
+
+    assert.ok(run2Calls > 0, 'New video run must retry Gemini image API instead of staying poisoned');
+    assert.equal(res2.aiImagesUnavailable, false);
+    assert.equal(res2.aiImagesNotice, null);
+    assert.ok(res2.summaries.every((s) => s.sourceKind === 'ai'));
+  } finally {
+    globalThis.OffscreenCanvas = prevOffscreen;
+    globalThis.createImageBitmap = prevCreateBitmap;
+    resetImageProviderSessionState();
+  }
 });

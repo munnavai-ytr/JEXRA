@@ -23,6 +23,7 @@ import {
   formatMusicTime,
   formatMusicTimestampDecimal,
   getAdjustedBeatGrid,
+  type AiImagesUnavailableNotice,
   type BeatMultiplier,
   type LyricLineTiming,
   type MusicAnalysis,
@@ -53,12 +54,15 @@ interface MusicProjectViewProps {
   sceneSummaries?: MusicSceneVisualSummary[];
   lowEndMode?: boolean;
   preferProceduralOnly?: boolean;
+  aiImagesNotice?: AiImagesUnavailableNotice | null;
+  retryingAiImages?: boolean;
   saving?: boolean;
   generatingVideo?: boolean;
   onBackToEditor: () => void;
   onOpenReviewLyrics?: () => void;
   onChangeBeatMultiplier?: (next: BeatMultiplier) => void;
   onGenerateVideo?: () => void;
+  onRetryWithAiImages?: () => void;
   onUpdatePlan?: (nextPlan: MusicVideoPlan) => void;
   onUpdateSceneSummary?: (summary: MusicSceneVisualSummary) => void;
   onAddPicture?: (pic: UploadedPictureData) => void;
@@ -86,12 +90,15 @@ function MusicProjectViewInner({
   sceneSummaries = [],
   lowEndMode = false,
   preferProceduralOnly = false,
+  aiImagesNotice = null,
+  retryingAiImages = false,
   saving = false,
   generatingVideo = false,
   onBackToEditor,
   onOpenReviewLyrics,
   onChangeBeatMultiplier,
   onGenerateVideo,
+  onRetryWithAiImages,
   onUpdatePlan,
   onUpdateSceneSummary,
   onAddPicture,
@@ -312,6 +319,9 @@ function MusicProjectViewInner({
             sceneSummaries={sceneSummaries}
             lowEndMode={lowEndMode}
             preferProceduralOnly={preferProceduralOnly}
+            aiImagesNotice={aiImagesNotice}
+            retryingAiImages={retryingAiImages}
+            onRetryWithAiImages={onRetryWithAiImages}
             onChangeBeatMultiplier={onChangeBeatMultiplier}
             onUpdatePlan={onUpdatePlan}
             onUpdateSceneSummary={onUpdateSceneSummary}
