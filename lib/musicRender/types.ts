@@ -7,8 +7,9 @@ import type {
   MusicVideoPlanScene,
 } from '@/lib/music/types';
 import type { ResolvedSceneVisual } from '@/services/images/imageProvider';
+import type { CharacterLayerSession } from './characterLayer';
 
-export type MusicLayerKind = 'image' | 'particles' | 'depth-image' | 'vrm';
+export type MusicLayerKind = 'image' | 'particles' | 'depth-image' | 'character' | 'vrm';
 
 export interface MusicLayerDescriptor {
   id: string;
@@ -38,6 +39,9 @@ export interface MusicRenderFrameState {
   lowEndMode: boolean;
   palette: [string, string, string, string, string];
   visual?: ResolvedSceneVisual;
+  characterNotes?: string;
+  characterPalette?: [string, string, string, string, string];
+  characterSession?: CharacterLayerSession;
 }
 
 export interface MusicLayerRenderer {

@@ -1,5 +1,6 @@
 import { drawAnimatedProceduralScene } from '@/services/images/proceduralArt';
 import { drawTransformedSceneSurface } from './camera';
+import { characterLayerRenderer } from './characterLayer';
 import { drawDeterministicParticles } from './particles';
 import type { MusicLayerKind, MusicLayerRenderer } from './types';
 
@@ -85,6 +86,7 @@ export function createDefaultMusicLayerRegistry(): Map<
 > {
   const registry = new Map<MusicLayerKind, MusicLayerRenderer>();
   registry.set('image', imageLayerRenderer);
+  registry.set('character', characterLayerRenderer);
   registry.set('particles', particlesLayerRenderer);
   return registry;
 }

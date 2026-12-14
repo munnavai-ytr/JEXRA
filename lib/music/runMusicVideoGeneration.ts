@@ -31,9 +31,7 @@ import { get2dContext } from '@/lib/musicRender/canvasUtil';
 import { ensureMusicRendererFontsLoaded } from '@/lib/musicRender/fonts';
 import { createMusicRenderer } from '@/lib/musicRender/renderer';
 import {
-  resetImageProviderSessionState,
   resolveSceneVisuals,
-  type ImageFetchFn,
   type ResolveSceneVisualsResult,
 } from '@/services/images/imageProvider';
 
@@ -267,10 +265,8 @@ export async function resolveVisualsAndWarmup(params: {
   ratio: MusicRatio;
   durationSec: number;
   lowEndMode: boolean;
-  preferProceduralOnly: boolean;
+  preferProceduralOnly?: boolean;
   existingSummaries?: MusicSceneVisualSummary[];
-  apiKeyOverride?: string | null;
-  fetchFn?: ImageFetchFn;
   signal?: AbortSignal;
   onVisualProgress?: (completed: number, total: number, lastSceneId: string) => void;
   onStageBuildStart?: () => void;
@@ -280,20 +276,14 @@ export async function resolveVisualsAndWarmup(params: {
 }> {
   const dims = getMusicPreviewDimensions(params.ratio, params.lowEndMode);
 
-  // Start every video generation run with fresh image-provider state so one
-  // run's billing/quota error never silently locks subsequent videos.
-  resetImageProviderSessionState();
-
   const resolved = await resolveSceneVisuals({
     plan: params.plan,
     ratio: params.ratio,
     width: dims.width,
     height: dims.height,
-    preferProceduralOnly: params.preferProceduralOnly,
+    preferProceduralOnly: params.preferProceduralOnly ?? true,
     skipProceduralSurface: true,
     existingSummaries: params.existingSummaries,
-    apiKeyOverride: params.apiKeyOverride,
-    fetchFn: params.fetchFn,
     signal: params.signal,
     onProgress: params.onVisualProgress,
   });

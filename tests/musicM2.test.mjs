@@ -21,11 +21,7 @@ import {
 import {
   computeImageCacheKey,
   computeAverageZoneLuminance,
-  GEMINI_IMAGE_PREFLIGHT_MODEL,
-  generateGeminiImageBlob,
-  isAiImagesUnavailableInSession,
-  preflightGeminiImageKey,
-  resetImageProviderSessionState,
+  regenerateSingleSceneVisual,
   resolveSceneVisuals,
 } from '../services/images/imageProvider.ts';
 import {
@@ -46,6 +42,13 @@ import {
   createDefaultMusicLayerRegistry,
   drawOrderedSceneLayers,
 } from '../lib/musicRender/layerRegistry.ts';
+import {
+  characterLayerRenderer,
+  createCharacterLayerSession,
+  deriveCharacterAppearance,
+  selectCharacterPoseForScene,
+} from '../lib/musicRender/characterLayer.ts';
+import { createMusicRenderer } from '../lib/musicRender/renderer.ts';
 import {
   countDistinctAiScenes,
   createMusicCheckpointPayload,
@@ -141,6 +144,32 @@ function createMock2dCtx() {
     shadowBlur: 0,
     shadowOffsetY: 0,
     imageSmoothingEnabled: true,
+  };
+}
+
+function createMockRich2dCtx() {
+  const ctx = createMock2dCtx();
+  ctx.createImageData = (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) });
+  ctx.putImageData = () => {};
+  ctx.createPattern = () => ({});
+  ctx.getImageData = (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4).fill(30) });
+  ctx.ellipse = () => {};
+  ctx.quadraticCurveTo = () => {};
+  ctx.bezierCurveTo = () => {};
+  ctx.roundRect = () => {};
+  ctx.setLineDash = () => {};
+  return ctx;
+}
+
+function createMockOffscreenCanvasClass() {
+  return class MockOffscreenCanvas {
+    constructor(w, h) {
+      this.width = w;
+      this.height = h;
+    }
+    getContext() {
+      return createMockRich2dCtx();
+    }
   };
 }
 
@@ -300,67 +329,72 @@ test('3. Music Director normalization & fallback cover 0..duration seamlessly wi
   assert.equal(fallback.scenes[0].imageSource, 'upload:pic_1');
 });
 
-test('4. Image provider handles billing/403/429 stop, transient 500 retry, and deterministic cache keys', async () => {
-  resetImageProviderSessionState();
+test('4. Image provider uses deterministic cache keys & resolves/regenerates scenes offline with zero network calls', async () => {
   const k1 = computeImageCacheKey('Soft   rainy night  ', '9:16');
   const k2 = computeImageCacheKey('soft rainy night', '9:16');
   const k3 = computeImageCacheKey('soft rainy night', '16:9');
   assert.equal(k1, k2);
   assert.notEqual(k1, k3);
 
-  // Transient 500 on first call, 200 on retry
-  let attemptCount = 0;
-  const retryRes = await generateGeminiImageBlob({
-    prompt: 'Moonlit lakeside reflection',
-    aspectRatio: '9:16',
-    apiKey: 'test-key',
-    fetchFn: async () => {
-      attemptCount++;
-      if (attemptCount === 1) {
-        return { ok: false, status: 500, text: async () => 'Transient error' };
-      }
-      return {
-        ok: true,
-        status: 200,
-        text: async () =>
-          JSON.stringify({
-            candidates: [
-              {
-                content: {
-                  parts: [{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }],
-                },
-              },
-            ],
-          }),
-      };
-    },
-  });
-  assert.equal(retryRes.ok, true);
-  assert.equal(attemptCount, 2);
+  const prevFetch = globalThis.fetch;
+  const prevOffscreen = globalThis.OffscreenCanvas;
+  const prevCreateBitmap = globalThis.createImageBitmap;
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls++;
+    throw new Error('Network image API must never be called by Music Video pipeline');
+  };
+  globalThis.OffscreenCanvas = createMockOffscreenCanvasClass();
+  globalThis.createImageBitmap = async () => ({ width: 540, height: 960, close() {} });
 
-  // Billing limit:0 across all models triggers sessionAiImagesUnavailable
-  resetImageProviderSessionState();
-  let modelCalls = 0;
-  const billingRes = await generateGeminiImageBlob({
-    prompt: 'Sunlit hills',
-    aspectRatio: '16:9',
-    apiKey: 'test-key',
-    fetchFn: async () => {
-      modelCalls++;
-      return {
-        ok: false,
-        status: 429,
-        text: async () => 'Quota exceeded: free tier limit: 0',
-      };
-    },
-  });
-  assert.equal(billingRes.ok, false);
-  if (!billingRes.ok) {
-    assert.equal(billingRes.billingUnavailable, true);
+  try {
+    const analysis = analyzeMusicPcm(
+      generateClickTrackPcm({ sampleRate: ANALYSIS_SAMPLE_RATE, durationSec: 18, bpm: 92 }),
+      ANALYSIS_SAMPLE_RATE
+    );
+    const plan = buildFallbackMusicVideoPlan({
+      durationSec: 18,
+      analysis,
+      beatMultiplier: 1,
+      lyricTiming: [],
+      lyricLines: [],
+      language: 'en',
+      direction: 'rainy neon character walk',
+      ratio: '9:16',
+      uploadedPictures: [],
+    });
+
+    const resolved = await resolveSceneVisuals({
+      plan,
+      ratio: '9:16',
+      width: 540,
+      height: 960,
+      skipProceduralSurface: true,
+    });
+    assert.equal(fetchCalls, 0);
+    assert.equal(resolved.summaries.length, plan.scenes.length);
+    assert.ok(resolved.summaries.every((s) => s.sourceKind === 'procedural'));
+
+    const targetScene = plan.scenes[0];
+    assert.equal(resolved.visualsMap.get(targetScene.id)?.sourceKind, 'procedural');
+    const regen = await regenerateSingleSceneVisual({
+      scene: targetScene,
+      sceneIndex: 0,
+      plan,
+      ratio: '9:16',
+      width: 540,
+      height: 960,
+      skipProceduralSurface: true,
+    });
+    assert.equal(fetchCalls, 0);
+    assert.equal(regen.summary.sourceKind, 'procedural');
+    assert.equal(regen.visual.sceneId, targetScene.id);
+    assert.equal(regen.visual.sourceKind, 'procedural');
+  } finally {
+    globalThis.fetch = prevFetch;
+    globalThis.OffscreenCanvas = prevOffscreen;
+    globalThis.createImageBitmap = prevCreateBitmap;
   }
-  assert.equal(isAiImagesUnavailableInSession(), true);
-  assert.equal(modelCalls, 3);
-  resetImageProviderSessionState();
 });
 
 test('5. All procedural art styles (>=16) and all 9 camera moves guarantee edge-cover safety', () => {
@@ -491,9 +525,10 @@ test('7. Lyric engine preserves Bengali/Devanagari conjunct graphemes, skips emp
   assert.equal(emptyCtx.calls.length, 0);
 });
 
-test('8. Layer registry extensibility and GenerationCheckpointSchema with musicPlan', () => {
+test('8. Layer registry extensibility (with character layer) and GenerationCheckpointSchema with musicPlan', () => {
   const registry = createDefaultMusicLayerRegistry();
   assert.equal(registry.has('image'), true);
+  assert.equal(registry.has('character'), true);
   assert.equal(registry.has('particles'), true);
 
   let customDrawn = false;
@@ -581,84 +616,103 @@ test('8. Layer registry extensibility and GenerationCheckpointSchema with musicP
   assert.equal(parsed.success, true);
 });
 
-test('9. preflightGeminiImageKey makes a single flash-lite call without locking session state', async () => {
-  resetImageProviderSessionState();
-  const requestedUrls = [];
+test('9. Humanoid character appearance derivation, mood pose choreography, and safe headless disposal', () => {
+  const palette = ['#0B0D14', '#1E293B', '#475569', '#94A3B8', '#EAB308'];
 
-  const failRes = await preflightGeminiImageKey({
-    apiKey: 'test-key',
-    aspectRatio: '9:16',
-    fetchFn: async (url) => {
-      requestedUrls.push(url);
-      return {
-        ok: false,
-        status: 429,
-        text: async () => 'Quota exceeded for image generation, free tier limit: 0',
-      };
+  const a1 = deriveCharacterAppearance('Young woman in crimson jacket and blue jeans', palette);
+  const a2 = deriveCharacterAppearance('Young woman in crimson jacket and blue jeans', palette);
+  assert.deepEqual(a1, a2);
+  assert.equal(a1.proportions, 'adult');
+  assert.equal(a1.clothingColor, '#e11d48');
+  assert.equal(a1.pantsColor, '#1d4ed8');
+
+  const kid = deriveCharacterAppearance('Curious boy in teal hoodie and white sneakers', palette);
+  assert.equal(kid.proportions, 'child');
+  assert.ok(kid.height < 1.0);
+  assert.equal(kid.clothingColor, '#14b8a6');
+  assert.equal(kid.shoeColor, '#f1f5f9');
+
+  const energeticPose = selectCharacterPoseForScene({
+    scene: { id: 's1', mood: 'energetic', energy: 0.85, sectionLabel: 'chorus' },
+    sceneIndex: 0,
+    t: 2.3,
+    sceneProgress: 0.5,
+    beatPulse: 1.02,
+  });
+  assert.equal(energeticPose.basePose, 'walk');
+  assert.equal(energeticPose.overlay, 'wave');
+  assert.ok(energeticPose.stride > 0.4);
+
+  const sadIntroPose = selectCharacterPoseForScene({
+    scene: { id: 's2', mood: 'sad', energy: 0.25, sectionLabel: 'intro' },
+    sceneIndex: 0,
+    t: 1.0,
+    sceneProgress: 0.4,
+    beatPulse: 1.0,
+  });
+  assert.equal(sadIntroPose.basePose, 'sit');
+  assert.ok(sadIntroPose.sitAmount >= 0.7);
+
+  const intensePointPose = selectCharacterPoseForScene({
+    scene: { id: 's3', mood: 'intense', energy: 0.8, sectionLabel: 'bridge' },
+    sceneIndex: 1,
+    t: 3.1,
+    sceneProgress: 0.6,
+    beatPulse: 1.01,
+  });
+  assert.equal(intensePointPose.overlay, 'point');
+
+  // Headless Node without WebGL must no-op cleanly without throwing and dispose idempotently
+  const session = createCharacterLayerSession();
+  const mockCtx = createMock2dCtx();
+  characterLayerRenderer.draw(mockCtx, {
+    t: 1.0,
+    duration: 20,
+    width: 540,
+    height: 960,
+    scene: {
+      id: 's1',
+      start: 0,
+      end: 5,
+      sectionLabel: 'chorus',
+      lyricLineIndexes: [],
+      mood: 'energetic',
+      energy: 0.85,
+      imagePrompt: 'Neon rain rooftop',
+      imageSource: 'ai',
+      camera: { move: 'push-in', amount: 0.4 },
+      transitionIn: 'crossfade',
+      effects: ['sparkles'],
     },
+    sceneIndex: 0,
+    sceneProgress: 0.5,
+    beatPulse: 1.01,
+    camera: { scale: 1.04, txPx: 0, tyPx: 0, rotRad: 0, beatPulse: 1.01 },
+    lowEndMode: false,
+    palette,
+    characterNotes: 'Jacket performer',
+    characterPalette: palette,
+    characterSession: session,
   });
-
-  assert.equal(requestedUrls.length, 1);
-  assert.ok(requestedUrls[0].includes(GEMINI_IMAGE_PREFLIGHT_MODEL));
-  assert.equal(failRes.ok, false);
-  if (!failRes.ok) {
-    assert.equal(failRes.billingUnavailable, true);
-    assert.ok(failRes.reason.includes('HTTP 429'));
-  }
-  // Pre-flight must NOT permanently poison session state before user confirms
-  assert.equal(isAiImagesUnavailableInSession(), false);
-
-  const okRes = await preflightGeminiImageKey({
-    apiKey: 'test-key',
-    aspectRatio: '16:9',
-    fetchFn: async () => ({
-      ok: true,
-      status: 200,
-      text: async () =>
-        JSON.stringify({
-          candidates: [
-            {
-              content: {
-                parts: [{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }],
-              },
-            },
-          ],
-        }),
-    }),
-  });
-  assert.equal(okRes.ok, true);
-  if (okRes.ok) {
-    assert.equal(okRes.modelUsed, GEMINI_IMAGE_PREFLIGHT_MODEL);
-  }
-  resetImageProviderSessionState();
+  session.dispose();
+  session.dispose();
 });
 
-test('10. resolveSceneVisuals returns structured aiImagesNotice and resolveVisualsAndWarmup resets per video run', async () => {
+test('10. Music renderer routes AI scenes through character layer, skips character over uploads, & warms up offline', async () => {
   const prevOffscreen = globalThis.OffscreenCanvas;
   const prevCreateBitmap = globalThis.createImageBitmap;
-  try {
-    globalThis.OffscreenCanvas = class MockOffscreenCanvas {
-      constructor(w, h) {
-        this.width = w;
-        this.height = h;
-      }
-      getContext() {
-        const ctx = createMock2dCtx();
-        ctx.createImageData = (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) });
-        ctx.putImageData = () => {};
-        ctx.createPattern = () => ({});
-        ctx.getImageData = (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4).fill(30) });
-        ctx.ellipse = () => {};
-        ctx.quadraticCurveTo = () => {};
-        ctx.bezierCurveTo = () => {};
-        ctx.roundRect = () => {};
-        ctx.setLineDash = () => {};
-        return ctx;
-      }
-    };
-    globalThis.createImageBitmap = async () => ({ width: 540, height: 960, close() {} });
+  const prevFetch = globalThis.fetch;
+  const origCharacterDraw = characterLayerRenderer.draw;
+  let fetchCalls = 0;
 
-    resetImageProviderSessionState();
+  try {
+    globalThis.OffscreenCanvas = createMockOffscreenCanvasClass();
+    globalThis.createImageBitmap = async () => ({ width: 540, height: 960, close() {} });
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      throw new Error('Unexpected fetch during music video warmup');
+    };
+
     const analysis = analyzeMusicPcm(
       generateClickTrackPcm({ sampleRate: ANALYSIS_SAMPLE_RATE, durationSec: 18, bpm: 92 }),
       ANALYSIS_SAMPLE_RATE
@@ -672,39 +726,28 @@ test('10. resolveSceneVisuals returns structured aiImagesNotice and resolveVisua
       language: 'en',
       direction: 'rainy neon character walk',
       ratio: '9:16',
-      uploadedPictures: [],
+      uploadedPictures: [
+        { id: 'pic_1', name: 'photo.jpg', width: 540, height: 960, mimeType: 'image/jpeg', sizeBytes: 1000, order: 0 },
+      ],
     });
 
-    // Video run 1: fails billing -> captures reason, sets within-video flag, avoids poisoning forever
-    let run1Calls = 0;
-    const res1 = await resolveSceneVisuals({
-      plan,
-      ratio: '9:16',
-      width: 540,
-      height: 960,
-      skipProceduralSurface: true,
-      apiKeyOverride: 'key-1',
-      fetchFn: async () => {
-        run1Calls++;
-        return {
-          ok: false,
-          status: 403,
-          text: async () => 'Billing account required for image generation',
-        };
-      },
-    });
+    const uploadScene = plan.scenes.find((s) => s.imageSource.startsWith('upload:'));
+    const aiScene = plan.scenes.find((s) => !s.imageSource.startsWith('upload:'));
+    assert.ok(uploadScene, 'Expected first scene to use uploaded picture');
+    assert.ok(aiScene, 'Expected subsequent scenes to use 3D character stage');
 
-    assert.equal(res1.aiImagesUnavailable, true);
-    assert.ok(res1.aiImagesNotice);
-    assert.equal(res1.aiImagesNotice.code, 'ai_images_unavailable');
-    assert.ok(res1.aiImagesNotice.reason.includes('HTTP 403'));
-    assert.equal(res1.aiImagesNotice.scenesAffected, plan.scenes.length);
-    // At most 2 scenes hit the API in parallel (not all scenes individually after short-circuit)
-    assert.ok(run1Calls <= 6);
+    const charDraws = [];
+    characterLayerRenderer.draw = (ctx, state) => {
+      charDraws.push({
+        sceneId: state.scene.id,
+        imageSource: state.scene.imageSource,
+        hasSession: Boolean(state.characterSession),
+        characterNotes: state.characterNotes,
+      });
+      return origCharacterDraw(ctx, state);
+    };
 
-    // Video run 2 via resolveVisualsAndWarmup: automatically resets session state & retries API!
-    let run2Calls = 0;
-    const { resolved: res2 } = await resolveVisualsAndWarmup({
+    const { resolved } = await resolveVisualsAndWarmup({
       plan,
       analysis,
       beatMultiplier: 1,
@@ -713,34 +756,47 @@ test('10. resolveSceneVisuals returns structured aiImagesNotice and resolveVisua
       ratio: '9:16',
       durationSec: 18,
       lowEndMode: true,
-      preferProceduralOnly: false,
-      apiKeyOverride: 'key-2',
-      fetchFn: async () => {
-        run2Calls++;
-        return {
-          ok: true,
-          status: 200,
-          text: async () =>
-            JSON.stringify({
-              candidates: [
-                {
-                  content: {
-                    parts: [{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }],
-                  },
-                },
-              ],
-            }),
-        };
-      },
     });
 
-    assert.ok(run2Calls > 0, 'New video run must retry Gemini image API instead of staying poisoned');
-    assert.equal(res2.aiImagesUnavailable, false);
-    assert.equal(res2.aiImagesNotice, null);
-    assert.ok(res2.summaries.every((s) => s.sourceKind === 'ai'));
+    assert.equal(fetchCalls, 0);
+    assert.ok(resolved.summaries.every((s) => s.sourceKind === 'procedural'));
+
+    const renderer = createMusicRenderer({
+      plan,
+      visualsMap: resolved.visualsMap,
+      analysis,
+      beatMultiplier: 1,
+      lyricTiming: [],
+      lyricLanguage: 'en',
+      width: 540,
+      height: 960,
+      lowEndMode: true,
+    });
+
+    const outCtx = createMockRich2dCtx();
+    // Sample mid-point of the upload scene (must NOT draw character layer)
+    charDraws.length = 0;
+    renderer.renderFrame(outCtx, (uploadScene.start + uploadScene.end) * 0.5);
+    assert.equal(
+      charDraws.some((d) => d.sceneId === uploadScene.id),
+      false,
+      'Upload photo scene must NOT overlay 3D humanoid character'
+    );
+
+    // Sample mid-point of an AI scene (must invoke character layer with session)
+    charDraws.length = 0;
+    const aiMid = Math.min(aiScene.end - 0.1, aiScene.start + (aiScene.end - aiScene.start) * 0.65);
+    renderer.renderFrame(outCtx, aiMid);
+    assert.ok(
+      charDraws.some((d) => d.sceneId === aiScene.id && d.hasSession && d.characterNotes === plan.characterNotes),
+      'Non-upload scene must render character layer with characterSession and plan.characterNotes'
+    );
+
+    renderer.dispose();
   } finally {
+    characterLayerRenderer.draw = origCharacterDraw;
     globalThis.OffscreenCanvas = prevOffscreen;
     globalThis.createImageBitmap = prevCreateBitmap;
-    resetImageProviderSessionState();
+    globalThis.fetch = prevFetch;
   }
 });

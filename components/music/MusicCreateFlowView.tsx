@@ -5,7 +5,6 @@ import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'motion/
 import {
   AlertCircle,
   Check,
-  ExternalLink,
   FileText,
   ImagePlus,
   ListMusic,
@@ -18,7 +17,6 @@ import {
 import { ExportModal } from '@/components/preview/ExportModal';
 import { BottomSheet } from '@/components/new/BottomSheet';
 import { ToolTerminalPanel } from '@/components/new/ToolTerminalPanel';
-import { loadEncryptedApiKey } from '@/lib/cryptoVault';
 import {
   ANALYSIS_SAMPLE_RATE,
   decodeStoredMusicBlobToMono22k,
@@ -48,9 +46,7 @@ import { runMusicAnalysisInWorker } from '@/lib/music/musicAnalyzerWorkerClient'
 import {
   buildMusicDirectorContextFromInputs,
   buildMusicFingerprintParams,
-  countDistinctAiScenes,
   directOrResumeMusicPlan,
-  getMusicPreviewDimensions,
   MUSIC_VIDEO_GEN_STAGES,
   resolveVisualsAndWarmup,
   saveMusicGenerationCheckpoint,
@@ -58,7 +54,6 @@ import {
 } from '@/lib/music/runMusicVideoGeneration';
 import {
   formatMusicTime,
-  type AiImagesUnavailableNotice,
   type BeatMultiplier,
   type LyricLineTiming,
   type LyricTimingSource,
@@ -72,13 +67,6 @@ import {
   type MusicVideoPlan,
   type UploadedPictureData,
 } from '@/lib/music/types';
-import {
-  BILLING_UNAVAILABLE_NOTICE,
-  isAiImagesUnavailableInSession,
-  preflightGeminiImageKey,
-  resetImageProviderSessionState,
-  resolveSceneVisuals,
-} from '@/services/images/imageProvider';
 import { appendTerminalLog } from '@/lib/terminal/progressLog';
 import type { TerminalLogEntry } from '@/lib/terminal/commandRegistry';
 import type { ProjectSceneData } from '@/lib/types';
@@ -154,16 +142,6 @@ export function MusicCreateFlowView() {
   const [genError, setGenError] = useState('');
   const [genElapsedSec, setGenElapsedSec] = useState(0);
   const [genLogs, setGenLogs] = useState<TerminalLogEntry[]>([]);
-  const [preferProceduralSession, setPreferProceduralSession] = useState(false);
-  const [aiImagesNotice, setAiImagesNotice] = useState<AiImagesUnavailableNotice | null>(null);
-  const [retryingAiImages, setRetryingAiImages] = useState(false);
-  const [pendingBillingPrompt, setPendingBillingPrompt] = useState<{
-    plan: MusicVideoPlan;
-    aiCount: number;
-    existingSummaries?: MusicSceneVisualSummary[];
-    preflightFailed: boolean;
-    reason?: string;
-  } | null>(null);
   const [exportModalOpen, setExportModalOpen] = useState(false);
 
   const musicTrack = draft.musicTrack ?? null;
@@ -984,19 +962,7 @@ export function MusicCreateFlowView() {
           v.dispose?.();
         }
 
-        if (resolved.aiImagesNotice) {
-          setAiImagesNotice(resolved.aiImagesNotice);
-          pushGenLog(
-            'warn',
-            'visuals',
-            `AI image fallback (${resolved.aiImagesNotice.scenesAffected} scenes): ${resolved.aiImagesNotice.reason}`
-          );
-          addToast({
-            type: 'warning',
-            title: 'Code-generated backgrounds used',
-            message: 'AI character images could not be generated; see preview notice for details and retry.',
-          });
-        } else if (resolved.notices.length > 0) {
+        if (resolved.notices.length > 0) {
           for (const note of resolved.notices) {
             pushGenLog('warn', 'visuals', note);
           }
@@ -1082,16 +1048,10 @@ export function MusicCreateFlowView() {
       const controller = new AbortController();
       genAbortRef.current = controller;
 
-      // Reset sticky image-provider state so each new video run gets a clean attempt.
-      resetImageProviderSessionState();
-      setPreferProceduralSession(false);
-      setAiImagesNotice(null);
-
       genStartMsRef.current = Date.now();
       setGenElapsedSec(0);
       setGenError('');
       setGenLogs([]);
-      setPendingBillingPrompt(null);
       setGenCompleted(new Set<MusicVideoGenStageId>(['listen']));
       setGenStage('direct');
       setGenPct(14);
@@ -1162,65 +1122,7 @@ export function MusicCreateFlowView() {
           pushGenLog('info', 'variety', dirRes.qualityLogLine);
         }
 
-        const aiCount = countDistinctAiScenes(dirRes.plan);
-        const apiKey = await loadEncryptedApiKey().catch(() => null);
-
-        if (aiCount > 0 && !apiKey) {
-          const reason = 'No Gemini API key configured in Settings for AI character images.';
-          pushGenLog('warn', 'visuals', reason);
-          setAiImagesNotice({
-            code: 'ai_images_unavailable',
-            reason,
-            scenesAffected: aiCount,
-          });
-          await continueVisualGeneration(dirRes.plan, true, dirRes.existingSummaries);
-          return;
-        }
-
-        if (aiCount > 0 && apiKey) {
-          setGenStatus('Checking Gemini image access...');
-          pushGenLog(
-            'tool',
-            'visuals',
-            'Running pre-flight Gemini image capability check (gemini-3.1-flash-lite-image)...'
-          );
-
-          const preflight = await preflightGeminiImageKey({
-            apiKey,
-            aspectRatio: musicRatio,
-            signal: controller.signal,
-          });
-
-          if (!preflight.ok && preflight.billingUnavailable) {
-            pushGenLog('warn', 'visuals', `Gemini image pre-flight blocked: ${preflight.reason}`);
-            setGenStatus('Gemini AI image generation needs billing enabled...');
-            setPendingBillingPrompt({
-              plan: dirRes.plan,
-              aiCount,
-              existingSummaries: dirRes.existingSummaries,
-              preflightFailed: true,
-              reason: preflight.reason,
-            });
-            return;
-          }
-
-          if (preflight.ok) {
-            pushGenLog('success', 'visuals', `Gemini image access verified (${preflight.modelUsed}).`);
-          } else {
-            pushGenLog('warn', 'visuals', `Pre-flight note: ${preflight.reason}`);
-          }
-
-          setGenStatus('Confirm visual image source to continue...');
-          setPendingBillingPrompt({
-            plan: dirRes.plan,
-            aiCount,
-            existingSummaries: dirRes.existingSummaries,
-            preflightFailed: false,
-          });
-          return;
-        }
-
-        await continueVisualGeneration(dirRes.plan, false, dirRes.existingSummaries);
+        await continueVisualGeneration(dirRes.plan, true, dirRes.existingSummaries);
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           setGenRunning(false);
@@ -1246,126 +1148,6 @@ export function MusicCreateFlowView() {
     ]
   );
 
-  const handleRetryWithAiImages = useCallback(async () => {
-    const latestDraft = useAppStore.getState().draft;
-    const track = latestDraft.musicTrack;
-    const plan = latestDraft.musicPlan;
-    if (!track?.analysis || !plan || retryingAiImages) return;
-
-    setRetryingAiImages(true);
-    try {
-      resetImageProviderSessionState();
-      setPreferProceduralSession(false);
-
-      const apiKey = await loadEncryptedApiKey().catch(() => null);
-      const plannedAiScenesCount = plan.scenes.filter(
-        (s) => !s.imageSource.startsWith('upload:')
-      ).length;
-
-      if (!apiKey) {
-        const notice: AiImagesUnavailableNotice = {
-          code: 'ai_images_unavailable',
-          reason: 'No Gemini API key configured in Settings for AI character images.',
-          scenesAffected: plannedAiScenesCount,
-        };
-        setAiImagesNotice(notice);
-        addToast({
-          type: 'warning',
-          title: 'Gemini API key required',
-          message: 'Add your Gemini API key in Settings, then retry AI images.',
-        });
-        return;
-      }
-
-      const preflight = await preflightGeminiImageKey({
-        apiKey,
-        aspectRatio: musicRatio,
-      });
-
-      if (!preflight.ok && preflight.billingUnavailable) {
-        setAiImagesNotice({
-          code: 'ai_images_unavailable',
-          reason: preflight.reason,
-          scenesAffected: plannedAiScenesCount,
-        });
-        addToast({
-          type: 'warning',
-          title: 'Billing still required for AI images',
-          message: preflight.reason,
-        });
-        return;
-      }
-
-      const dims = getMusicPreviewDimensions(musicRatio, settings.lowEndMode);
-      const resolved = await resolveSceneVisuals({
-        plan,
-        ratio: musicRatio,
-        width: dims.width,
-        height: dims.height,
-        preferProceduralOnly: false,
-        skipProceduralSurface: true,
-        existingSummaries: latestDraft.musicSceneVisuals,
-      });
-
-      for (const v of resolved.visualsMap.values()) {
-        v.dispose?.();
-      }
-
-      setDraft({ musicSceneVisuals: resolved.summaries });
-      setAiImagesNotice(resolved.aiImagesNotice);
-
-      const fpParams = buildMusicFingerprintParams({
-        title: latestDraft.title || track.fileName,
-        rawDescribeText: latestDraft.promptText || '',
-        track,
-        ratio: musicRatio,
-        lengthMode,
-        customDurationSeconds: clampedCustomSec,
-        lowEndMode: settings.lowEndMode,
-      });
-
-      await saveMusicGenerationCheckpoint({
-        jobId: `music_m2_${track.contentHash}`,
-        projectId: latestDraft.id,
-        fingerprintInput: fpParams,
-        status: 'COMPLETED',
-        lastPercent: 100,
-        musicPlan: plan,
-        musicSceneVisuals: resolved.summaries,
-      });
-
-      if (resolved.aiImagesNotice) {
-        addToast({
-          type: 'warning',
-          title: 'AI character images unavailable',
-          message: resolved.aiImagesNotice.reason,
-        });
-      } else {
-        addToast({
-          type: 'success',
-          title: 'AI visuals updated',
-          message: 'Generated AI scene visuals for your video.',
-        });
-      }
-    } catch (err) {
-      addToast({
-        type: 'error',
-        title: 'Retry failed',
-        message: err instanceof Error ? err.message : 'Could not retry AI images.',
-      });
-    } finally {
-      setRetryingAiImages(false);
-    }
-  }, [
-    retryingAiImages,
-    musicRatio,
-    settings.lowEndMode,
-    lengthMode,
-    clampedCustomSec,
-    setDraft,
-    addToast,
-  ]);
-
   // MusicExportSource payload for ExportModal when plan is ready
   const musicExportSource = useMemo<MusicExportSource | null>(() => {
     if (!musicTrack?.analysis || !draft.musicPlan) return null;
@@ -1382,8 +1164,7 @@ export function MusicCreateFlowView() {
       ratio: musicRatio,
       durationSec: effDuration,
       sceneVisualSummaries: draft.musicSceneVisuals,
-      preferProceduralOnly: preferProceduralSession || isAiImagesUnavailableInSession(),
-      aiImagesNotice,
+      preferProceduralOnly: true,
     };
   }, [
     musicTrack,
@@ -1395,8 +1176,6 @@ export function MusicCreateFlowView() {
     lengthMode,
     clampedCustomSec,
     musicRatio,
-    preferProceduralSession,
-    aiImagesNotice,
   ]);
 
   // Sticky button summary line
@@ -1427,7 +1206,6 @@ export function MusicCreateFlowView() {
                 type="button"
                 onClick={() => {
                   genAbortRef.current?.abort();
-                  setPendingBillingPrompt(null);
                   setGenRunning(false);
                 }}
                 className="text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] px-3 py-2 transition-colors"
@@ -1553,136 +1331,6 @@ export function MusicCreateFlowView() {
                 },
               }}
             />
-
-            <BottomSheet
-              open={Boolean(pendingBillingPrompt)}
-              title={
-                pendingBillingPrompt?.preflightFailed
-                  ? 'Gemini AI images unavailable'
-                  : 'AI image generation'
-              }
-              subtitle={
-                pendingBillingPrompt?.preflightFailed
-                  ? 'Billing is required for Gemini image models.'
-                  : 'Choose how to create visuals for this song.'
-              }
-              onClose={() => {
-                genAbortRef.current?.abort();
-                setPendingBillingPrompt(null);
-                setGenRunning(false);
-              }}
-            >
-              {pendingBillingPrompt && (
-                <div className="space-y-4">
-                  {pendingBillingPrompt.preflightFailed ? (
-                    <>
-                      <p className="text-[14px] text-[var(--jx-text-2)] leading-relaxed">
-                        Your Gemini key can&apos;t generate AI images right now (billing not enabled for image models — this is separate from text generation limits). Continue anyway with code-generated backgrounds, or fix this first?
-                      </p>
-                      {pendingBillingPrompt.reason && (
-                        <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2 text-[11px] font-mono text-[var(--jx-text-3)] break-words">
-                          {pendingBillingPrompt.reason}
-                        </div>
-                      )}
-                      <div>
-                        <a
-                          href="https://ai.google.dev/gemini-api/docs/billing"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--jx-accent)] hover:underline"
-                        >
-                          <span>Learn how to enable billing</span>
-                          <ExternalLink className="w-3.5 h-3.5" />
-                        </a>
-                      </div>
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <motion.button
-                          type="button"
-                          whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
-                          onClick={() => {
-                            const target = pendingBillingPrompt;
-                            setPendingBillingPrompt(null);
-                            setPreferProceduralSession(true);
-                            setAiImagesNotice({
-                              code: 'ai_images_unavailable',
-                              reason: target.reason || BILLING_UNAVAILABLE_NOTICE,
-                              scenesAffected: target.aiCount,
-                            });
-                            void continueVisualGeneration(
-                              target.plan,
-                              true,
-                              target.existingSummaries
-                            );
-                          }}
-                          className="flex-1 min-h-[46px] px-4 rounded-xl jexra-gradient text-[14px] font-semibold"
-                        >
-                          Continue with code-generated visuals
-                        </motion.button>
-                        <motion.button
-                          type="button"
-                          whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
-                          onClick={() => {
-                            genAbortRef.current?.abort();
-                            setPendingBillingPrompt(null);
-                            setGenRunning(false);
-                          }}
-                          className="flex-1 min-h-[46px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[14px] font-medium text-[var(--jx-text)] hover:text-[var(--jx-accent)]"
-                        >
-                          Cancel and fix my key
-                        </motion.button>
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <p className="text-[14px] text-[var(--jx-text-2)] leading-relaxed">
-                        Gemini image access verified. Generating about {pendingBillingPrompt.aiCount}{' '}
-                        {pendingBillingPrompt.aiCount === 1 ? 'image' : 'images'} will use your Gemini quota or billing.
-                      </p>
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <motion.button
-                          type="button"
-                          whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
-                          onClick={() => {
-                            const target = pendingBillingPrompt;
-                            setPendingBillingPrompt(null);
-                            void continueVisualGeneration(
-                              target.plan,
-                              false,
-                              target.existingSummaries
-                            );
-                          }}
-                          className="flex-1 min-h-[46px] px-4 rounded-xl jexra-gradient text-[14px] font-semibold"
-                        >
-                          Continue
-                        </motion.button>
-                        <motion.button
-                          type="button"
-                          whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
-                          onClick={() => {
-                            const target = pendingBillingPrompt;
-                            setPendingBillingPrompt(null);
-                            setPreferProceduralSession(true);
-                            setAiImagesNotice({
-                              code: 'ai_images_unavailable',
-                              reason: 'User selected code-generated visuals for this run.',
-                              scenesAffected: target.aiCount,
-                            });
-                            void continueVisualGeneration(
-                              target.plan,
-                              true,
-                              target.existingSummaries
-                            );
-                          }}
-                          className="flex-1 min-h-[46px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[14px] font-medium text-[var(--jx-text)] hover:text-[var(--jx-accent)]"
-                        >
-                          Use code-made visuals
-                        </motion.button>
-                      </div>
-                    </>
-                  )}
-                </div>
-              )}
-            </BottomSheet>
           </div>
         </div>
       </MotionConfig>
@@ -1711,9 +1359,6 @@ export function MusicCreateFlowView() {
           plan={draft.musicPlan ?? null}
           sceneSummaries={draft.musicSceneVisuals ?? []}
           lowEndMode={settings.lowEndMode}
-          preferProceduralOnly={preferProceduralSession || isAiImagesUnavailableInSession()}
-          aiImagesNotice={aiImagesNotice}
-          retryingAiImages={retryingAiImages}
           saving={savingProject}
           generatingVideo={genRunning}
           onBackToEditor={() => setDraft({ musicReady: false })}
@@ -1722,7 +1367,6 @@ export function MusicCreateFlowView() {
           onGenerateVideo={() =>
             void handleStartVideoGeneration({ forceNewPlan: Boolean(draft.musicPlan) })
           }
-          onRetryWithAiImages={() => void handleRetryWithAiImages()}
           onUpdatePlan={(nextPlan) => {
             setDraft({ musicPlan: nextPlan });
           }}

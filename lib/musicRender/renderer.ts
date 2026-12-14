@@ -23,6 +23,7 @@ import {
   type FilmGrainResources,
 } from './effects';
 import { get2dContext } from './canvasUtil';
+import { createCharacterLayerSession } from './characterLayer';
 import { createDefaultMusicLayerRegistry, drawOrderedSceneLayers } from './layerRegistry';
 import { drawLyricsOverlay } from './lyricEngine';
 import { drawSceneTransition } from './transitions';
@@ -95,7 +96,7 @@ export function createMusicRenderer(config: MusicRendererConfig): MusicRendererI
   const beatMult: BeatMultiplier = config.beatMultiplier ?? 1;
   const adjustedGrid = getAdjustedBeatGrid(analysis, beatMult);
   const registry = createDefaultMusicLayerRegistry();
-  const baseLayers: MusicLayerKind[] = ['image', 'particles'];
+  const characterSession = createCharacterLayerSession();
 
   // Pre-allocate offscreen buffers once
   const sceneCanvasA = createSurfaceCanvas(width, height);
@@ -169,7 +170,11 @@ export function createMusicRenderer(config: MusicRendererConfig): MusicRendererI
     targetCtx.fillStyle = scenePalette[0] || '#050608';
     targetCtx.fillRect(0, 0, width, height);
 
-    drawOrderedSceneLayers(registry, baseLayers, targetCtx, {
+    const sceneLayers: MusicLayerKind[] = scene.imageSource.startsWith('upload:')
+      ? ['image', 'particles']
+      : ['image', 'character', 'particles'];
+
+    drawOrderedSceneLayers(registry, sceneLayers, targetCtx, {
       t,
       duration: getDuration(),
       width,
@@ -182,6 +187,9 @@ export function createMusicRenderer(config: MusicRendererConfig): MusicRendererI
       lowEndMode,
       palette: scenePalette,
       visual: visualsMap.get(scene.id),
+      characterNotes: currentPlan.characterNotes,
+      characterPalette: currentPlan.palette,
+      characterSession,
     });
   };
 
@@ -363,6 +371,7 @@ export function createMusicRenderer(config: MusicRendererConfig): MusicRendererI
   };
 
   const dispose = () => {
+    characterSession.dispose();
     for (const v of visualsMap.values()) {
       v.dispose?.();
     }
