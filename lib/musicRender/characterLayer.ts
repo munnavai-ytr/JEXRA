@@ -97,6 +97,21 @@ function clampNum(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
 }
 
+function smoothstepNum(edge0: number, edge1: number, x: number): number {
+  const span = edge1 - edge0;
+  const t = Math.abs(span) < 1e-6 ? 0 : clampNum((x - edge0) / span, 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+function lerpNum(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+function positiveMod1(v: number): number {
+  const m = v % 1;
+  return m < 0 ? m + 1 : m;
+}
+
 function createToolkitApiShim() {
   const clamp = clampNum;
   const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
@@ -289,25 +304,85 @@ export function deriveCharacterAppearance(
   };
 }
 
+function getSceneCharacterMotionMeta(
+  scene: Pick<MusicVideoPlanScene, 'mood' | 'energy' | 'sectionLabel'>,
+  sceneIndex: number
+): {
+  isWalk: boolean;
+  walkRate: number;
+} {
+  const mood = scene.mood;
+  const energy = clampNum(scene.energy, 0, 1);
+  if (
+    mood === 'energetic' ||
+    mood === 'joyful' ||
+    (scene.sectionLabel === 'chorus' && energy >= 0.56)
+  ) {
+    return { isWalk: true, walkRate: 1.1 + energy * 0.65 };
+  }
+  if (mood === 'intense' || mood === 'epic') {
+    return { isWalk: sceneIndex % 2 === 0, walkRate: 1.05 + energy * 0.45 };
+  }
+  if ((mood === 'romantic' || mood === 'hopeful') && (energy >= 0.45 || scene.sectionLabel === 'verse')) {
+    return { isWalk: true, walkRate: 0.8 + energy * 0.35 };
+  }
+  return { isWalk: false, walkRate: 0 };
+}
+
 /**
- * Pure deterministic pose choreographer mapping scene mood, energy, section, and time
- * to natural full-body poses (never static T-pose).
+ * Precomputes per-scene starting walk cycle phase offsets [0, 1) so consecutive walk scenes
+ * maintain exact stride continuity across cuts and A/B transition windows.
+ */
+export function computeSceneCharacterPhaseOffsets(
+  scenes: ReadonlyArray<Pick<MusicVideoPlanScene, 'start' | 'end' | 'mood' | 'energy' | 'sectionLabel'>>
+): number[] {
+  const offsets: number[] = new Array(scenes.length).fill(0);
+  for (let i = 1; i < scenes.length; i++) {
+    const prev = scenes[i - 1];
+    const curr = scenes[i];
+    const prevMeta = getSceneCharacterMotionMeta(prev, i - 1);
+    const currMeta = getSceneCharacterMotionMeta(curr, i);
+    if (prevMeta.isWalk && currMeta.isWalk) {
+      const prevSpan = Math.max(0, prev.end - prev.start);
+      offsets[i] = positiveMod1(offsets[i - 1] + prevSpan * prevMeta.walkRate);
+    } else {
+      offsets[i] = 0;
+    }
+  }
+  return offsets;
+}
+
+/**
+ * Pure deterministic pose choreographer mapping scene mood, energy, section, and scene-relative time
+ * to natural full-body poses (never static T-pose) with continuous facing direction across cuts.
  */
 export function selectCharacterPoseForScene(params: {
-  scene: Pick<MusicVideoPlanScene, 'id' | 'mood' | 'energy' | 'sectionLabel'>;
+  scene: Pick<MusicVideoPlanScene, 'id' | 'mood' | 'energy' | 'sectionLabel'> & { start?: number };
   sceneIndex: number;
   t: number;
   sceneProgress: number;
   beatPulse: number;
+  elapsedInScene?: number;
+  phaseOffset?: number;
 }): CharacterPoseDecision {
   const { scene, sceneIndex, t, sceneProgress, beatPulse } = params;
   const mood: MusicMood = scene.mood;
   const energy = clampNum(scene.energy, 0, 1);
   const u = clampNum(sceneProgress, 0, 1);
-  const pulseLift = Math.max(0, (beatPulse - 1) * 18);
+  const elapsedInScene = Math.max(
+    0,
+    Number.isFinite(params.elapsedInScene)
+      ? (params.elapsedInScene as number)
+      : t - (typeof scene.start === 'number' ? scene.start : 0)
+  );
+  const phaseOffset = Number.isFinite(params.phaseOffset) ? (params.phaseOffset as number) : 0;
+
+  // Keep beat nudge very gentle so heads never jerk on downbeats
+  const pulseLift = clampNum((beatPulse - 1) * 1.4, 0, 0.035);
+  // Continuous slow facing drift and gaze in global time so cuts never flip sign
+  const bodyYaw = Math.sin(t * 0.15) * 0.2;
+  const headYaw = Math.sin(t * 0.48) * 0.18;
   const side: 'left' | 'right' = sceneIndex % 2 === 0 ? 'right' : 'left';
-  const baseFacingSign = sceneIndex % 2 === 0 ? 1 : -1;
-  const bodyYaw = baseFacingSign * (0.16 + 0.14 * Math.sin(u * Math.PI + sceneIndex * 0.7));
 
   if (
     mood === 'energetic' ||
@@ -319,36 +394,39 @@ export function selectCharacterPoseForScene(params: {
       mood === 'joyful' || (scene.sectionLabel === 'chorus' && sceneIndex % 2 === 0);
     return {
       basePose: 'walk',
-      phase: (t * walkRate) % 1,
+      phase: positiveMod1(phaseOffset + elapsedInScene * walkRate),
       amplitude: 1.0 + energy * 0.35,
       stride: 0.42 + energy * 0.34,
       armSwing: 0.44 + energy * 0.34,
       sitAmount: 0,
       overlay: waveWindow ? 'wave' : 'point',
-      overlayPhase: clampNum(u * 1.15, 0, 1),
+      overlayPhase: u,
       overlaySide: side,
       pointDirection: mood === 'joyful' ? 'up' : 'front',
-      headYaw: Math.sin(t * 1.1 + sceneIndex) * 0.18,
-      headPitch: 0.04 + pulseLift * 0.14,
+      headYaw,
+      headPitch: 0.03 + Math.sin(t * 0.65) * 0.035 + pulseLift,
       bodyYaw,
     };
   }
 
   if (mood === 'intense' || mood === 'epic') {
+    const walkRate = 1.05 + energy * 0.45;
     const isStrideShot = sceneIndex % 2 === 0;
     return {
       basePose: isStrideShot ? 'walk' : 'idle',
-      phase: isStrideShot ? (t * (1.05 + energy * 0.45)) % 1 : t,
-      amplitude: 1.2 + energy * 0.3,
+      phase: isStrideShot
+        ? positiveMod1(phaseOffset + elapsedInScene * walkRate)
+        : elapsedInScene,
+      amplitude: 1.15 + energy * 0.25,
       stride: 0.52 + energy * 0.25,
       armSwing: 0.5,
       sitAmount: 0,
       overlay: isStrideShot ? 'none' : 'point',
-      overlayPhase: clampNum(u, 0, 1),
+      overlayPhase: u,
       overlaySide: side,
       pointDirection: sceneIndex % 4 === 1 ? 'up' : 'front',
-      headYaw: Math.sin(t * 0.8 + sceneIndex) * 0.24,
-      headPitch: 0.06 + pulseLift * 0.16,
+      headYaw: Math.sin(t * 0.42) * 0.2,
+      headPitch: 0.04 + Math.sin(t * 0.6) * 0.03 + pulseLift,
       bodyYaw,
     };
   }
@@ -361,23 +439,23 @@ export function selectCharacterPoseForScene(params: {
     if (isSeated) {
       return {
         basePose: 'sit',
-        phase: t,
+        phase: elapsedInScene,
         amplitude: 0.75,
         stride: 0,
         armSwing: 0,
-        sitAmount: 0.86 + 0.08 * Math.sin(t * 0.65),
+        sitAmount: 0.88 + 0.06 * Math.sin(t * 0.55),
         overlay: 'none',
         overlayPhase: 0,
         overlaySide: side,
         pointDirection: 'front',
-        headYaw: Math.sin(t * 0.45 + sceneIndex) * 0.28,
-        headPitch: -0.12 - Math.abs(Math.sin(t * 0.35)) * 0.06,
-        bodyYaw: bodyYaw * 0.8,
+        headYaw: Math.sin(t * 0.35) * 0.2,
+        headPitch: -0.09 - Math.abs(Math.sin(t * 0.3)) * 0.04,
+        bodyYaw: bodyYaw * 0.85,
       };
     }
     return {
       basePose: 'idle',
-      phase: t * 0.85,
+      phase: elapsedInScene * 0.85,
       amplitude: 0.78,
       stride: 0,
       armSwing: 0,
@@ -386,17 +464,18 @@ export function selectCharacterPoseForScene(params: {
       overlayPhase: 0,
       overlaySide: side,
       pointDirection: 'front',
-      headYaw: Math.sin(t * 0.5 + sceneIndex) * 0.25,
-      headPitch: -0.07 + pulseLift * 0.08,
+      headYaw: Math.sin(t * 0.38) * 0.18,
+      headPitch: -0.05 + Math.sin(t * 0.45) * 0.03 + pulseLift * 0.5,
       bodyYaw,
     };
   }
 
   if (mood === 'romantic' || mood === 'hopeful') {
+    const walkRate = 0.8 + energy * 0.35;
     const stroll = energy >= 0.45 || scene.sectionLabel === 'verse';
     return {
       basePose: stroll ? 'walk' : 'idle',
-      phase: stroll ? (t * (0.8 + energy * 0.35)) % 1 : t,
+      phase: stroll ? positiveMod1(phaseOffset + elapsedInScene * walkRate) : elapsedInScene,
       amplitude: 0.95,
       stride: 0.32 + energy * 0.16,
       armSwing: 0.32,
@@ -405,15 +484,15 @@ export function selectCharacterPoseForScene(params: {
       overlayPhase: clampNum((u - 0.15) / 0.7, 0, 1),
       overlaySide: 'left',
       pointDirection: 'front',
-      headYaw: Math.sin(t * 0.7 + sceneIndex) * 0.22,
-      headPitch: 0.02 + pulseLift * 0.1,
+      headYaw: Math.sin(t * 0.45) * 0.18,
+      headPitch: 0.02 + Math.sin(t * 0.52) * 0.03 + pulseLift,
       bodyYaw,
     };
   }
 
   return {
     basePose: 'idle',
-    phase: t,
+    phase: elapsedInScene,
     amplitude: 0.85 + energy * 0.25,
     stride: 0,
     armSwing: 0,
@@ -422,9 +501,99 @@ export function selectCharacterPoseForScene(params: {
     overlayPhase: 0,
     overlaySide: side,
     pointDirection: 'front',
-    headYaw: Math.sin(t * 0.58 + sceneIndex * 1.1) * 0.3,
-    headPitch: Math.cos(t * 0.48) * 0.06 + pulseLift * 0.1,
+    headYaw: Math.sin(t * 0.42) * 0.2,
+    headPitch: Math.sin(t * 0.48) * 0.04 + pulseLift,
     bodyYaw,
+  };
+}
+
+const POSE_BLEND_WINDOW_SEC = 0.38;
+const CAMERA_BLEND_WINDOW_SEC = 0.5;
+
+const JOINT_KEYS = [
+  'hips',
+  'spine',
+  'neck',
+  'head',
+  'leftShoulder',
+  'leftUpperArm',
+  'leftLowerArm',
+  'rightShoulder',
+  'rightUpperArm',
+  'rightLowerArm',
+  'leftHip',
+  'leftUpperLeg',
+  'leftLowerLeg',
+  'leftFoot',
+  'rightHip',
+  'rightUpperLeg',
+  'rightLowerLeg',
+  'rightFoot',
+] as const;
+
+// 18 joints * 3 rotation axes + hips.position.y + figure.rotation.y = 56 floats
+const SNAPSHOT_FLOAT_COUNT = JOINT_KEYS.length * 3 + 2;
+
+function captureFigureJointSnapshot(figure: THREE.Group, out: Float32Array): void {
+  const joints = (figure.userData?.joints ?? null) as Record<string, THREE.Object3D | undefined> | null;
+  let idx = 0;
+  for (let i = 0; i < JOINT_KEYS.length; i++) {
+    const j = joints?.[JOINT_KEYS[i]];
+    out[idx++] = j?.rotation?.x ?? 0;
+    out[idx++] = j?.rotation?.y ?? 0;
+    out[idx++] = j?.rotation?.z ?? 0;
+  }
+  out[idx++] = joints?.hips?.position?.y ?? 0;
+  out[idx] = figure.rotation?.y ?? 0;
+}
+
+function blendFigureFromSnapshot(
+  figure: THREE.Group,
+  from: Float32Array,
+  alpha: number
+): void {
+  const joints = (figure.userData?.joints ?? null) as Record<string, THREE.Object3D | undefined> | null;
+  const a = clampNum(alpha, 0, 1);
+  let idx = 0;
+  for (let i = 0; i < JOINT_KEYS.length; i++) {
+    const j = joints?.[JOINT_KEYS[i]];
+    const fx = from[idx++];
+    const fy = from[idx++];
+    const fz = from[idx++];
+    if (j?.rotation) {
+      j.rotation.x = lerpNum(fx, j.rotation.x, a);
+      j.rotation.y = lerpNum(fy, j.rotation.y, a);
+      j.rotation.z = lerpNum(fz, j.rotation.z, a);
+    }
+  }
+  const fromHipY = from[idx++];
+  if (joints?.hips?.position) {
+    joints.hips.position.y = lerpNum(fromHipY, joints.hips.position.y, a);
+  }
+  const fromRootYaw = from[idx];
+  figure.rotation.y = lerpNum(fromRootYaw, figure.rotation.y, a);
+}
+
+function lerpSameBasePoseDecision(
+  from: CharacterPoseDecision,
+  to: CharacterPoseDecision,
+  alpha: number
+): CharacterPoseDecision {
+  const a = clampNum(alpha, 0, 1);
+  return {
+    basePose: to.basePose,
+    phase: to.phase,
+    amplitude: lerpNum(from.amplitude, to.amplitude, a),
+    stride: lerpNum(from.stride, to.stride, a),
+    armSwing: lerpNum(from.armSwing, to.armSwing, a),
+    sitAmount: lerpNum(from.sitAmount, to.sitAmount, a),
+    overlay: to.overlay,
+    overlayPhase: to.overlayPhase,
+    overlaySide: to.overlaySide,
+    pointDirection: to.pointDirection,
+    headYaw: lerpNum(from.headYaw, to.headYaw, a),
+    headPitch: lerpNum(from.headPitch, to.headPitch, a),
+    bodyYaw: lerpNum(from.bodyYaw, to.bodyYaw, a),
   };
 }
 
@@ -549,6 +718,7 @@ export function createCharacterLayerSession(): CharacterLayerSession {
   const camTarget = new THREE.Vector3(0, 0.82, 0);
   const rimColorScratch = new THREE.Color('#38bdf8');
   const skyColorScratch = new THREE.Color('#dbeafe');
+  const prevPoseJointBuffer = new Float32Array(SNAPSHOT_FLOAT_COUNT);
 
   const computeRenderDims = (w: number, h: number, lowEndMode: boolean) => {
     const safeW = Math.max(64, Math.round(w));
@@ -626,12 +796,14 @@ export function createCharacterLayerSession(): CharacterLayerSession {
     return true;
   };
 
-  const updateCameraForState = (state: MusicRenderFrameState, pose: CharacterPoseDecision) => {
-    if (!camera) return;
-    const { scene: sc, sceneProgress: u, sceneIndex, beatPulse, width, height } = state;
-    const aspect = width / Math.max(1, height);
+  const evaluateSceneCameraParams = (
+    sc: MusicVideoPlanScene,
+    u: number,
+    t: number,
+    aspect: number,
+    targetY: number
+  ) => {
     const isPortrait = aspect < 1;
-
     const baseDist = isPortrait ? 3.85 : 3.25;
     const baseFov = isPortrait ? 40 : 37;
     const amt = clampNum(sc.camera.amount, 0.15, 1.0);
@@ -639,51 +811,81 @@ export function createCharacterLayerSession(): CharacterLayerSession {
     const smoothU = u * u * (3 - 2 * u);
 
     let dist = baseDist;
-    let azimuth = (sceneIndex % 2 === 0 ? 1 : -1) * 0.22;
+    // Continuous base drift across cuts (zero sceneIndex sign flips)
+    let azimuth = Math.sin(t * 0.22) * 0.18;
     let elevation = 0.09;
-    let targetY = pose.basePose === 'sit' ? 0.62 : 0.82;
     let fov = baseFov;
+    let outTargetY = targetY;
 
     if (move === 'push-in') {
-      dist = baseDist * (1.12 - 0.26 * amt * smoothU);
-      fov = baseFov - 2.5 * amt * smoothU;
+      dist = baseDist * (1.06 - 0.18 * amt * smoothU);
+      fov = baseFov - 2.0 * amt * smoothU;
     } else if (move === 'pull-out') {
-      dist = baseDist * (0.9 + 0.28 * amt * smoothU);
-      fov = baseFov + 2.5 * amt * smoothU;
+      dist = baseDist * (0.94 + 0.2 * amt * smoothU);
+      fov = baseFov + 2.0 * amt * smoothU;
     } else if (move === 'orbit-slow') {
-      azimuth += (sceneIndex % 2 === 0 ? 1 : -1) * (smoothU - 0.5) * 0.85 * amt;
+      azimuth += (smoothU - 0.5) * 0.44 * amt;
     } else if (move === 'drift-left') {
-      azimuth -= (smoothU - 0.5) * 0.52 * amt;
+      azimuth -= (smoothU - 0.5) * 0.34 * amt;
     } else if (move === 'drift-right') {
-      azimuth += (smoothU - 0.5) * 0.52 * amt;
+      azimuth += (smoothU - 0.5) * 0.34 * amt;
     } else if (move === 'tilt-up') {
-      elevation = -0.04 + 0.28 * amt * smoothU;
-      targetY -= 0.12 - 0.18 * smoothU;
+      elevation = 0.02 + 0.16 * amt * smoothU;
+      outTargetY -= 0.06 - 0.1 * smoothU;
     } else if (move === 'tilt-down') {
-      elevation = 0.26 * amt - 0.22 * amt * smoothU;
-      targetY += 0.12 - 0.16 * smoothU;
+      elevation = 0.18 * amt - 0.14 * amt * smoothU;
+      outTargetY += 0.06 - 0.1 * smoothU;
     } else if (move === 'handheld') {
-      azimuth += Math.sin(state.t * 1.4) * 0.14 * amt;
-      elevation += Math.cos(state.t * 1.1) * 0.06 * amt;
+      azimuth += Math.sin(t * 1.1) * 0.07 * amt;
+      elevation += Math.cos(t * 0.85) * 0.03 * amt;
     } else if (move === 'whip') {
-      azimuth += (smoothU - 0.5) * 1.15 * amt;
+      azimuth += (smoothU - 0.5) * 0.55 * amt;
     }
 
-    const beatNudge = Math.max(0, (beatPulse - 1) * 2.2);
-    dist = clampNum(dist / (1 + beatNudge * 0.4), 2.2, 5.2);
+    return { dist, azimuth, elevation, targetY: outTargetY, fov };
+  };
 
-    const cosEl = Math.cos(elevation);
-    const camX = Math.sin(azimuth) * cosEl * dist;
-    const camY = targetY + Math.sin(elevation) * dist;
-    const camZ = Math.cos(azimuth) * cosEl * dist;
+  const updateCameraForState = (
+    state: MusicRenderFrameState,
+    pose: CharacterPoseDecision,
+    prevPose: CharacterPoseDecision | null,
+    elapsedInScene: number
+  ) => {
+    if (!camera) return;
+    const { scene: sc, prevScene, sceneProgress: u, beatPulse, width, height } = state;
+    const aspect = width / Math.max(1, height);
+
+    const currTargetY = pose.basePose === 'sit' ? 0.62 : 0.82;
+    let camParams = evaluateSceneCameraParams(sc, u, state.t, aspect, currTargetY);
+
+    if (prevScene && elapsedInScene < CAMERA_BLEND_WINDOW_SEC) {
+      const prevTargetY = prevPose?.basePose === 'sit' ? 0.62 : currTargetY;
+      const prevCam = evaluateSceneCameraParams(prevScene, 1, state.t, aspect, prevTargetY);
+      const camAlpha = smoothstepNum(0, CAMERA_BLEND_WINDOW_SEC, elapsedInScene);
+      camParams = {
+        dist: lerpNum(prevCam.dist, camParams.dist, camAlpha),
+        azimuth: lerpNum(prevCam.azimuth, camParams.azimuth, camAlpha),
+        elevation: lerpNum(prevCam.elevation, camParams.elevation, camAlpha),
+        targetY: lerpNum(prevCam.targetY, camParams.targetY, camAlpha),
+        fov: lerpNum(prevCam.fov, camParams.fov, camAlpha),
+      };
+    }
+
+    const beatNudge = clampNum((beatPulse - 1) * 1.2, 0, 0.035);
+    const dist = clampNum(camParams.dist / (1 + beatNudge), 2.3, 5.0);
+
+    const cosEl = Math.cos(camParams.elevation);
+    const camX = Math.sin(camParams.azimuth) * cosEl * dist;
+    const camY = camParams.targetY + Math.sin(camParams.elevation) * dist;
+    const camZ = Math.cos(camParams.azimuth) * cosEl * dist;
 
     camera.position.set(camX, camY, camZ);
-    camTarget.set(0, targetY, 0);
+    camTarget.set(0, camParams.targetY, 0);
     camera.lookAt(camTarget);
 
-    if (Math.abs(camera.aspect - aspect) > 1e-4 || Math.abs(camera.fov - fov) > 0.05) {
+    if (Math.abs(camera.aspect - aspect) > 1e-4 || Math.abs(camera.fov - camParams.fov) > 0.05) {
       camera.aspect = aspect;
-      camera.fov = fov;
+      camera.fov = camParams.fov;
       camera.updateProjectionMatrix();
     }
   };
@@ -745,21 +947,69 @@ export function createCharacterLayerSession(): CharacterLayerSession {
       }
     }
 
+    const elapsedInScene = Math.max(
+      0,
+      Number.isFinite(state.elapsedInScene)
+        ? (state.elapsedInScene as number)
+        : state.t - state.scene.start
+    );
+
     const pose = selectCharacterPoseForScene({
       scene: state.scene,
       sceneIndex: state.sceneIndex,
       t: state.t,
       sceneProgress: state.sceneProgress,
       beatPulse: state.beatPulse,
+      elapsedInScene,
+      phaseOffset: state.characterPhaseOffset ?? 0,
     });
-    applyCharacterPoseDecision(toolkit.facade.humanoid, figure, pose);
+
+    let prevPose: CharacterPoseDecision | null = null;
+    const needsBlend =
+      Boolean(state.prevScene) && elapsedInScene < Math.max(POSE_BLEND_WINDOW_SEC, CAMERA_BLEND_WINDOW_SEC);
+
+    if (needsBlend && state.prevScene) {
+      const prevSpan = Math.max(0, state.prevScene.end - state.prevScene.start);
+      // Compute prevScene's matching phaseOffset so walk strides align seamlessly
+      const prevIdx = Math.max(0, state.sceneIndex - 1);
+      const prevMeta = getSceneCharacterMotionMeta(state.prevScene, prevIdx);
+      const currMeta = getSceneCharacterMotionMeta(state.scene, state.sceneIndex);
+      const prevPhaseOffset =
+        prevMeta.isWalk && currMeta.isWalk
+          ? positiveMod1((state.characterPhaseOffset ?? 0) - prevSpan * prevMeta.walkRate)
+          : 0;
+      prevPose = selectCharacterPoseForScene({
+        scene: state.prevScene,
+        sceneIndex: Math.max(0, state.sceneIndex - 1),
+        t: state.t,
+        sceneProgress: 1,
+        beatPulse: state.beatPulse,
+        elapsedInScene: Math.max(0, state.t - state.prevScene.start),
+        phaseOffset: prevPhaseOffset,
+      });
+    }
+
+    if (prevPose && elapsedInScene < POSE_BLEND_WINDOW_SEC) {
+      const poseAlpha = smoothstepNum(0, POSE_BLEND_WINDOW_SEC, elapsedInScene);
+      if (prevPose.basePose === pose.basePose && pose.basePose === 'walk') {
+        const blendedPose = lerpSameBasePoseDecision(prevPose, pose, poseAlpha);
+        applyCharacterPoseDecision(toolkit.facade.humanoid, figure, blendedPose);
+      } else {
+        applyCharacterPoseDecision(toolkit.facade.humanoid, figure, prevPose);
+        captureFigureJointSnapshot(figure, prevPoseJointBuffer);
+        applyCharacterPoseDecision(toolkit.facade.humanoid, figure, pose);
+        blendFigureFromSnapshot(figure, prevPoseJointBuffer, poseAlpha);
+      }
+    } else {
+      applyCharacterPoseDecision(toolkit.facade.humanoid, figure, pose);
+    }
 
     if (groundShadowMesh && groundShadowMat) {
       groundShadowMat.opacity = pose.basePose === 'sit' ? 0.3 : 0.24;
       groundShadowMesh.position.y = 0.008;
     }
 
-    updateCameraForState(state, pose);
+    updateCameraForState(state, pose, prevPose, elapsedInScene);
 
     glRenderer.render(scene, camera);
     ctx.drawImage(glCanvas, 0, 0, state.width, state.height);

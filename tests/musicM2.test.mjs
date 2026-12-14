@@ -44,6 +44,7 @@ import {
 } from '../lib/musicRender/layerRegistry.ts';
 import {
   characterLayerRenderer,
+  computeSceneCharacterPhaseOffsets,
   createCharacterLayerSession,
   deriveCharacterAppearance,
   selectCharacterPoseForScene,
@@ -742,6 +743,10 @@ test('10. Music renderer routes AI scenes through character layer, skips charact
         sceneId: state.scene.id,
         imageSource: state.scene.imageSource,
         hasSession: Boolean(state.characterSession),
+        session: state.characterSession,
+        prevSceneId: state.prevScene?.id ?? null,
+        elapsedInScene: state.elapsedInScene,
+        phaseOffset: state.characterPhaseOffset,
         characterNotes: state.characterNotes,
       });
       return origCharacterDraw(ctx, state);
@@ -792,6 +797,25 @@ test('10. Music renderer routes AI scenes through character layer, skips charact
       'Non-upload scene must render character layer with characterSession and plan.characterNotes'
     );
 
+    // Sample inside a scene-cut transition between two AI scenes: must isolate into two independent A/B sessions
+    const aiCutIdx = plan.scenes.findIndex(
+      (s, i) => i > 0 && !s.imageSource.startsWith('upload:') && !plan.scenes[i - 1].imageSource.startsWith('upload:')
+    );
+    assert.ok(aiCutIdx > 0, 'Expected at least two adjacent AI scenes to test A/B transition isolation');
+    const prevAi = plan.scenes[aiCutIdx - 1];
+    const nextAi = plan.scenes[aiCutIdx];
+    charDraws.length = 0;
+    renderer.renderFrame(outCtx, nextAi.start + 0.12);
+    const prevDraw = charDraws.find((d) => d.sceneId === prevAi.id);
+    const nextDraw = charDraws.find((d) => d.sceneId === nextAi.id);
+    assert.ok(prevDraw && nextDraw, 'Transition frame must draw both prev and next AI character scenes');
+    assert.notEqual(
+      prevDraw.session,
+      nextDraw.session,
+      'Transition must use separate A and B characterSession instances so poses never overwrite each other'
+    );
+    assert.equal(nextDraw.prevSceneId, prevAi.id);
+
     renderer.dispose();
   } finally {
     characterLayerRenderer.draw = origCharacterDraw;
@@ -799,4 +823,49 @@ test('10. Music renderer routes AI scenes through character layer, skips charact
     globalThis.createImageBitmap = prevCreateBitmap;
     globalThis.fetch = prevFetch;
   }
+});
+
+test('11. Walk stride phase and facing yaw remain continuous across adjacent scene cuts', () => {
+  const walkScenes = [
+    { id: 'w1', start: 0, end: 4.1, sectionLabel: 'verse', mood: 'energetic', energy: 0.72 },
+    { id: 'w2', start: 4.1, end: 8.7, sectionLabel: 'chorus', mood: 'joyful', energy: 0.84 },
+    { id: 's3', start: 8.7, end: 13.0, sectionLabel: 'bridge', mood: 'sad', energy: 0.25 },
+  ];
+  const offsets = computeSceneCharacterPhaseOffsets(walkScenes);
+  assert.equal(offsets[0], 0);
+  assert.ok(offsets[1] > 0 && offsets[1] < 1);
+
+  // At t = 4.1s (exact cut boundary between w1 and w2), end of w1 and start of w2 match stride phase & facing yaw
+  const endW1 = selectCharacterPoseForScene({
+    scene: walkScenes[0],
+    sceneIndex: 0,
+    t: 4.1,
+    sceneProgress: 1,
+    elapsedInScene: 4.1,
+    phaseOffset: offsets[0],
+    beatPulse: 1,
+  });
+  const startW2 = selectCharacterPoseForScene({
+    scene: walkScenes[1],
+    sceneIndex: 1,
+    t: 4.1,
+    sceneProgress: 0,
+    elapsedInScene: 0,
+    phaseOffset: offsets[1],
+    beatPulse: 1,
+  });
+
+  const phaseDiff = Math.abs(endW1.phase - startW2.phase);
+  assert.ok(
+    Math.min(phaseDiff, 1 - phaseDiff) < 1e-6,
+    `Walk stride phase snapped across cut: ${endW1.phase} -> ${startW2.phase}`
+  );
+  assert.ok(
+    Math.abs(endW1.bodyYaw - startW2.bodyYaw) < 1e-6,
+    `Body facing yaw jumped across cut: ${endW1.bodyYaw} -> ${startW2.bodyYaw}`
+  );
+  assert.ok(
+    Math.abs(endW1.headYaw - startW2.headYaw) < 1e-6,
+    `Head yaw jumped across cut: ${endW1.headYaw} -> ${startW2.headYaw}`
+  );
 });

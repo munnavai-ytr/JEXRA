@@ -32,8 +32,11 @@ export interface MusicRenderFrameState {
   width: number;
   height: number;
   scene: MusicVideoPlanScene;
+  prevScene?: MusicVideoPlanScene;
   sceneIndex: number;
   sceneProgress: number;
+  elapsedInScene?: number;
+  characterPhaseOffset?: number;
   beatPulse: number;
   camera: CameraTransformState;
   lowEndMode: boolean;

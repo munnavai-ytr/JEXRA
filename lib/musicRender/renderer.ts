@@ -23,7 +23,10 @@ import {
   type FilmGrainResources,
 } from './effects';
 import { get2dContext } from './canvasUtil';
-import { createCharacterLayerSession } from './characterLayer';
+import {
+  computeSceneCharacterPhaseOffsets,
+  createCharacterLayerSession,
+} from './characterLayer';
 import { createDefaultMusicLayerRegistry, drawOrderedSceneLayers } from './layerRegistry';
 import { drawLyricsOverlay } from './lyricEngine';
 import { drawSceneTransition } from './transitions';
@@ -96,7 +99,9 @@ export function createMusicRenderer(config: MusicRendererConfig): MusicRendererI
   const beatMult: BeatMultiplier = config.beatMultiplier ?? 1;
   const adjustedGrid = getAdjustedBeatGrid(analysis, beatMult);
   const registry = createDefaultMusicLayerRegistry();
-  const characterSession = createCharacterLayerSession();
+  const characterSessionA = createCharacterLayerSession();
+  const characterSessionB = createCharacterLayerSession();
+  let scenePhaseOffsets = computeSceneCharacterPhaseOffsets(currentPlan.scenes);
 
   // Pre-allocate offscreen buffers once
   const sceneCanvasA = createSurfaceCanvas(width, height);
@@ -132,10 +137,13 @@ export function createMusicRenderer(config: MusicRendererConfig): MusicRendererI
     scene: MusicVideoPlanScene,
     sceneIndex: number,
     t: number,
-    beatPulse: number
+    beatPulse: number,
+    characterSession: ReturnType<typeof createCharacterLayerSession>,
+    prevScene?: MusicVideoPlanScene
   ) => {
     const span = Math.max(0.2, scene.end - scene.start);
-    const u = clamp01((t - scene.start) / span);
+    const elapsedInScene = Math.max(0, t - scene.start);
+    const u = clamp01(elapsedInScene / span);
     const camera = evaluateSceneCamera({
       move: scene.camera.move,
       amount: scene.camera.amount,
@@ -180,8 +188,11 @@ export function createMusicRenderer(config: MusicRendererConfig): MusicRendererI
       width,
       height,
       scene,
+      prevScene,
       sceneIndex,
       sceneProgress: u,
+      elapsedInScene,
+      characterPhaseOffset: scenePhaseOffsets[sceneIndex] ?? 0,
       beatPulse,
       camera: effectiveCamera,
       lowEndMode,
@@ -227,13 +238,14 @@ export function createMusicRenderer(config: MusicRendererConfig): MusicRendererI
 
     const activePalette = activeScene.palette ?? currentPlan.palette;
     if (inTransition && prevScene) {
+      const prevPrevScene = sceneIdx > 1 ? scenes[sceneIdx - 2] : undefined;
       const prevPulse = computeBeatPulse(
         t,
         adjustedGrid.beats,
         getMoodMotionSpec(prevScene.mood, prevScene.energy).beatPulseScale
       );
-      renderSceneSurface(ctxA, prevScene, sceneIdx - 1, t, prevPulse);
-      renderSceneSurface(ctxB, activeScene, sceneIdx, t, beatPulse);
+      renderSceneSurface(ctxA, prevScene, sceneIdx - 1, t, prevPulse, characterSessionA, prevPrevScene);
+      renderSceneSurface(ctxB, activeScene, sceneIdx, t, beatPulse, characterSessionB, prevScene);
       ctxComp.fillStyle = '#050608';
       ctxComp.fillRect(0, 0, width, height);
       drawSceneTransition({
@@ -248,7 +260,15 @@ export function createMusicRenderer(config: MusicRendererConfig): MusicRendererI
         scratchCanvas: glowCanvas,
       });
     } else {
-      renderSceneSurface(ctxComp, activeScene, sceneIdx, t, beatPulse);
+      renderSceneSurface(
+        ctxComp,
+        activeScene,
+        sceneIdx,
+        t,
+        beatPulse,
+        characterSessionA,
+        prevScene ?? undefined
+      );
     }
 
     // Copy composite base onto output
@@ -360,6 +380,7 @@ export function createMusicRenderer(config: MusicRendererConfig): MusicRendererI
 
   const updatePlan = (nextPlan: MusicVideoPlan) => {
     currentPlan = nextPlan;
+    scenePhaseOffsets = computeSceneCharacterPhaseOffsets(nextPlan.scenes);
   };
 
   const updateSceneVisual = (sceneId: string, visual: ResolvedSceneVisual) => {
@@ -371,7 +392,8 @@ export function createMusicRenderer(config: MusicRendererConfig): MusicRendererI
   };
 
   const dispose = () => {
-    characterSession.dispose();
+    characterSessionA.dispose();
+    characterSessionB.dispose();
     for (const v of visualsMap.values()) {
       v.dispose?.();
     }
