@@ -1,9 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import dynamic from 'next/dynamic';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
 import {
   AlertCircle,
   ArrowUpDown,
@@ -14,32 +12,11 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import { GeneratedVideoCode, GeneratedVideoCodeSchema } from '@/lib/codeVideo/types';
-import { renderCodeVideoThumbnailDataUrl } from '@/lib/codeVideo/sandboxHost';
 import {
   AspectRatio,
   ProjectRecord,
-  ProjectSkillBriefSummary,
   ProjectStatus,
-  SkillRecord,
 } from '@/lib/types';
-import { SceneDocument, SceneDocumentSchema } from '@/lib/sceneSchema';
-import {
-  type CaptionSettings,
-  CaptionSettingsSchema,
-} from '@/lib/captions/types';
-import {
-  type VoiceTimeline,
-  VoiceTimelineSchema,
-} from '@/lib/sync/voiceTimeline';
-import {
-  MusicLengthSettingSchema,
-  MusicLyricsDataSchema,
-  MusicSceneVisualSummarySchema,
-  MusicTrackDataSchema,
-  MusicVideoPlanSchema,
-  type MusicExportSource,
-} from '@/lib/music/types';
 import {
   deleteUserProject,
   duplicateUserProject,
@@ -48,17 +25,8 @@ import {
   syncUnsyncedProjects,
   updateUserProfile,
 } from '@/services/supabase';
-import {
-  loadAllExports,
-  loadAllProjectThumbnails,
-  loadExportedVideoBlob,
-  saveProjectThumbnail,
-} from '@/lib/cryptoVault';
-import { renderSceneThumbnailDataUrl } from '@/src/lib/renderer';
 import { useAppStore } from '@/store/useAppStore';
-import { ExportModal } from '@/components/preview/ExportModal';
 import { ProfileHeader } from './ProfileHeader';
-import { ProfileTabKey, ProfileTabs } from './ProfileTabs';
 import { ProjectCard } from './ProjectCard';
 import { ProfileProjectsSkeleton } from './ProfileProjectsSkeleton';
 import {
@@ -66,229 +34,20 @@ import {
   ProjectMenuSheet,
   RenameProjectSheet,
 } from './ProfileActionSheets';
-import { SkillsTabPanel } from './SkillsTabPanel';
 
-const SkillProjectDetailsModal = dynamic(
-  () =>
-    import('@/components/skills/SkillProjectDetailsModal').then(
-      (m) => m.SkillProjectDetailsModal
-    ),
-  { ssr: false }
-);
-
-const SkillSheet = dynamic(
-  () => import('@/components/skills/SkillSheet').then((m) => m.SkillSheet),
-  { ssr: false }
-);
-
-const SkillUploadSheet = dynamic(
-  () => import('@/components/skills/SkillUploadSheet').then((m) => m.SkillUploadSheet),
-  { ssr: false }
-);
-
-function parseSceneRecord(project: ProjectRecord): Record<string, unknown> | null {
-  if (typeof project.scene === 'string') {
-    try {
-      return JSON.parse(project.scene) as Record<string, unknown>;
-    } catch {
-      return null;
-    }
-  } else if (project.scene && typeof project.scene === 'object') {
-    return project.scene as Record<string, unknown>;
-  }
-  return null;
-}
-
-function extractSkillProvenance(project: ProjectRecord): {
-  skillNameSnapshot?: string;
-  skillContentHash?: string;
-  skillBrief?: ProjectSkillBriefSummary;
-  skillPromptSnapshot?: string;
-  originalInputText?: string;
-  polishedInputText?: string;
-} | null {
-  const sceneObj = parseSceneRecord(project);
-  if (!sceneObj) return null;
-  const skillNameSnapshot =
-    typeof sceneObj.skillNameSnapshot === 'string' ? sceneObj.skillNameSnapshot : undefined;
-  const skillContentHash =
-    typeof sceneObj.skillContentHash === 'string' ? sceneObj.skillContentHash : undefined;
-  const skillBrief =
-    sceneObj.skillBrief && typeof sceneObj.skillBrief === 'object'
-      ? (sceneObj.skillBrief as ProjectSkillBriefSummary)
-      : undefined;
-  const skillPromptSnapshot =
-    typeof sceneObj.skillPromptSnapshot === 'string' ? sceneObj.skillPromptSnapshot : undefined;
-  const originalInputText =
-    typeof sceneObj.originalInputText === 'string' ? sceneObj.originalInputText : undefined;
-  const polishedInputText =
-    typeof sceneObj.polishedInputText === 'string' ? sceneObj.polishedInputText : undefined;
-  if (!skillNameSnapshot && !skillBrief && !originalInputText && !polishedInputText) return null;
-  return {
-    skillNameSnapshot,
-    skillContentHash,
-    skillBrief,
-    skillPromptSnapshot,
-    originalInputText,
-    polishedInputText,
-  };
-}
-
-function extractSceneDoc(project: ProjectRecord): SceneDocument | null {
-  const sceneObj = parseSceneRecord(project);
-  if (!sceneObj?.generatedScene) return null;
-  const parsed = SceneDocumentSchema.safeParse(sceneObj.generatedScene);
-  return parsed.success ? parsed.data : null;
-}
-
-function extractVideoCode(project: ProjectRecord): GeneratedVideoCode | null {
-  const sceneObj = parseSceneRecord(project);
-  if (!sceneObj?.generatedVideoCode) return null;
-  const parsed = GeneratedVideoCodeSchema.safeParse(sceneObj.generatedVideoCode);
-  return parsed.success ? parsed.data : null;
-}
-
-function extractCaptionSettings(project: ProjectRecord): CaptionSettings | undefined {
-  const sceneObj = parseSceneRecord(project);
-  if (!sceneObj?.captions) return undefined;
-  const parsed = CaptionSettingsSchema.safeParse(sceneObj.captions);
-  return parsed.success ? parsed.data : undefined;
-}
-
-function extractVoiceTimeline(project: ProjectRecord): VoiceTimeline | undefined {
-  const sceneObj = parseSceneRecord(project);
-  const rawTimeline =
-    sceneObj?.timeline ?? extractVideoCode(project)?.meta?.timeline;
-  if (!rawTimeline) return undefined;
-  const parsed = VoiceTimelineSchema.safeParse(rawTimeline);
-  return parsed.success ? parsed.data : undefined;
-}
-
-function extractMusicThumbnailUrl(project: ProjectRecord): string | null {
-  const sceneObj = parseSceneRecord(project);
-  if (!sceneObj || sceneObj.kind !== 'music') return null;
-  if (!Array.isArray(sceneObj.musicSceneVisuals)) return null;
-  for (const item of sceneObj.musicSceneVisuals) {
-    const parsed = MusicSceneVisualSummarySchema.safeParse(item);
-    if (parsed.success && parsed.data.thumbDataUrl) {
-      return parsed.data.thumbDataUrl;
-    }
-  }
-  return null;
-}
-
-function extractMusicExportSource(project: ProjectRecord): MusicExportSource | null {
-  const sceneObj = parseSceneRecord(project);
-  if (!sceneObj || sceneObj.kind !== 'music') return null;
-
-  const trackRes = MusicTrackDataSchema.safeParse(sceneObj.music);
-  const planRes = MusicVideoPlanSchema.safeParse(sceneObj.musicPlan);
-  if (!trackRes.success || !planRes.success) return null;
-  const trackAnalysis = trackRes.data.analysis;
-  if (!trackAnalysis) return null;
-
-  const lyricsRes = MusicLyricsDataSchema.safeParse(sceneObj.lyrics);
-  const lengthRes = MusicLengthSettingSchema.safeParse(sceneObj.length);
-  const summaries = Array.isArray(sceneObj.musicSceneVisuals)
-    ? sceneObj.musicSceneVisuals
-        .map((item) => MusicSceneVisualSummarySchema.safeParse(item))
-        .filter((r) => r.success)
-        .map((r) => r.data)
-    : undefined;
-
-  const ratio = sceneObj.ratio === '16:9' ? '16:9' : '9:16';
-  const track = trackRes.data;
-  const durationSec =
-    lengthRes.success && lengthRes.data.mode === 'custom'
-      ? Math.min(track.duration, Math.max(5, lengthRes.data.seconds))
-      : track.duration;
-
-  return {
-    title: project.title,
-    track,
-    analysis: trackAnalysis,
-    plan: planRes.data,
-    beatMultiplier: track.beatMultiplier ?? 1,
-    lyricTiming: lyricsRes.success ? lyricsRes.data.timing : [],
-    lyricLanguage: lyricsRes.success ? lyricsRes.data.language : 'unknown',
-    ratio,
-    durationSec,
-    sceneVisualSummaries: summaries,
-  };
-}
-
-const PROFILE_TAB_SESSION_KEY = 'jexra_profile_tab_v1';
 const VIRTUAL_BATCH_SIZE = 20;
 
-let memoryProfileTab: ProfileTabKey | null = null;
-const profileTabListeners = new Set<() => void>();
-
-function subscribeProfileTab(callback: () => void) {
-  profileTabListeners.add(callback);
-  return () => {
-    profileTabListeners.delete(callback);
-  };
-}
-
-function getProfileTabSnapshot(): ProfileTabKey {
-  try {
-    if (typeof window !== 'undefined') {
-      const urlTab = new URLSearchParams(window.location.search).get('tab');
-      if (urlTab === 'skills' || urlTab === 'projects') {
-        memoryProfileTab = urlTab;
-        return urlTab;
-      }
-      const saved = window.sessionStorage?.getItem(PROFILE_TAB_SESSION_KEY);
-      if (saved === 'skills' || saved === 'projects') {
-        memoryProfileTab = saved;
-        return saved;
-      }
-    }
-  } catch {
-    // Ignore sessionStorage errors in restricted frames
-  }
-  if (memoryProfileTab) return memoryProfileTab;
-  return 'projects';
-}
-
-function getProfileTabServerSnapshot(): ProfileTabKey {
-  return 'projects';
-}
-
 export function ProfileView() {
-  const router = useRouter();
   const user = useAppStore((s) => s.user);
   const profile = useAppStore((s) => s.profile);
   const projects = useAppStore((s) => s.projects);
   const projectsLoading = useAppStore((s) => s.projectsLoading);
-  const skills = useAppStore((s) => s.skills);
-  const skillsLoading = useAppStore((s) => s.skillsLoading);
-  const draftSelectedSkillId = useAppStore((s) => s.draft.selectedSkillId);
 
   const setProfile = useAppStore((s) => s.setProfile);
   const setProjects = useAppStore((s) => s.setProjects);
   const setProjectsLoading = useAppStore((s) => s.setProjectsLoading);
   const setLastSaveError = useAppStore((s) => s.setLastSaveError);
-  const prefillFromProject = useAppStore((s) => s.prefillFromProject);
-  const setDraft = useAppStore((s) => s.setDraft);
   const addToast = useAppStore((s) => s.addToast);
-
-  // Session-remembered tab (never triggers data reload on switch)
-  const activeTab = useSyncExternalStore(
-    subscribeProfileTab,
-    getProfileTabSnapshot,
-    getProfileTabServerSnapshot
-  );
-
-  const handleChangeTab = useCallback((tab: ProfileTabKey) => {
-    memoryProfileTab = tab;
-    try {
-      window.sessionStorage?.setItem(PROFILE_TAB_SESSION_KEY, tab);
-    } catch {
-      // Ignore sessionStorage errors
-    }
-    profileTabListeners.forEach((listener) => listener());
-  }, []);
 
   const [fetchError, setFetchError] = useState('');
   const [searchInput, setSearchInput] = useState('');
@@ -308,27 +67,9 @@ export function ProfileView() {
   const [syncingNow, setSyncingNow] = useState(false);
 
   const [initialLoaded, setInitialLoaded] = useState(false);
-  const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
-  const [exportCounts, setExportCounts] = useState<Record<string, string>>({});
-  const [exportTarget, setExportTarget] = useState<{
-    projectId: string;
-    sceneDoc?: SceneDocument | null;
-    videoCode?: GeneratedVideoCode | null;
-    musicExport?: MusicExportSource | null;
-    captionSettings?: CaptionSettings;
-    timeline?: VoiceTimeline;
-  } | null>(null);
-  const [skillDetailsProject, setSkillDetailsProject] = useState<ProjectRecord | null>(null);
-
-  // Existing Skill sheets state
-  const [skillSheetOpen, setSkillSheetOpen] = useState(false);
-  const [activeSkillFocusId, setActiveSkillFocusId] = useState<string | null>(null);
-  const [skillUploadOpen, setSkillUploadOpen] = useState(false);
-  const [replaceTargetSkill, setReplaceTargetSkill] = useState<SkillRecord | null>(null);
 
   const [visibleLimit, setVisibleLimit] = useState(VIRTUAL_BATCH_SIZE);
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
-  const generatingThumbsRef = useRef<Set<string>>(new Set());
 
   // Debounce search input (250ms)
   useEffect(() => {
@@ -338,21 +79,6 @@ export function ProfileView() {
     }, 250);
     return () => clearTimeout(timer);
   }, [searchInput]);
-
-  const refreshLocalMetadata = useCallback(async () => {
-    const [thumbMap, allExports] = await Promise.all([
-      loadAllProjectThumbnails(),
-      loadAllExports(),
-    ]);
-    setThumbnails(thumbMap);
-    const latestExportByProj: Record<string, string> = {};
-    for (const exp of allExports) {
-      if (!latestExportByProj[exp.projectId]) {
-        latestExportByProj[exp.projectId] = exp.id;
-      }
-    }
-    setExportCounts(latestExportByProj);
-  }, []);
 
   const refreshProjects = useCallback(
     async (opts?: { showLoader?: boolean; attemptSync?: boolean }) => {
@@ -392,8 +118,6 @@ export function ProfileView() {
         } else {
           setFetchError('');
         }
-
-        await refreshLocalMetadata();
       } catch (err) {
         console.error('[JEXRA Profile Fetch Error]', err);
         setFetchError(err instanceof Error ? err.message : 'Unable to load project history.');
@@ -402,10 +126,10 @@ export function ProfileView() {
         setProjectsLoading(false);
       }
     },
-    [user, setProjects, setProjectsLoading, setLastSaveError, addToast, refreshLocalMetadata]
+    [user, setProjects, setProjectsLoading, setLastSaveError, addToast]
   );
 
-  // Fetch projects once on mount + window focus / online (never on tab switch)
+  // Fetch projects once on mount + window focus / online
   useEffect(() => {
     if (!user) return;
     let active = true;
@@ -432,53 +156,6 @@ export function ProfileView() {
       window.removeEventListener('online', onOnline);
     };
   }, [user, refreshProjects]);
-
-  // Lazily render and cache first-frame thumbnails in IndexedDB for projects with scenes
-  useEffect(() => {
-    let cancelled = false;
-
-    const missing = projects.filter(
-      (p) => !thumbnails[p.id] && !generatingThumbsRef.current.has(p.id)
-    );
-    if (missing.length === 0) return;
-
-    const generateQueue = async () => {
-      for (const proj of missing.slice(0, 12)) {
-        if (cancelled) break;
-        const musicThumb = extractMusicThumbnailUrl(proj);
-        if (musicThumb) {
-          generatingThumbsRef.current.add(proj.id);
-          await saveProjectThumbnail(proj.id, musicThumb).catch(() => undefined);
-          if (!cancelled) {
-            setThumbnails((prev) => ({ ...prev, [proj.id]: musicThumb }));
-          }
-          continue;
-        }
-        const videoCode = extractVideoCode(proj);
-        const sceneDoc = videoCode ? null : extractSceneDoc(proj);
-        if (!videoCode && !sceneDoc) continue;
-        generatingThumbsRef.current.add(proj.id);
-
-        try {
-          const dataUrl = videoCode
-            ? await renderCodeVideoThumbnailDataUrl(videoCode, 220)
-            : await renderSceneThumbnailDataUrl(sceneDoc!, 220);
-          if (dataUrl && !cancelled) {
-            await saveProjectThumbnail(proj.id, dataUrl);
-            setThumbnails((prev) => ({ ...prev, [proj.id]: dataUrl }));
-          }
-        } catch {
-          // Ignore thumbnail error
-        }
-      }
-    };
-
-    void generateQueue();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [projects, thumbnails]);
 
   const filteredProjects = useMemo(() => {
     return projects
@@ -508,7 +185,6 @@ export function ProfileView() {
 
   // Incremental reveal on scroll for large project lists
   useEffect(() => {
-    if (activeTab !== 'projects') return;
     const el = loadMoreSentinelRef.current;
     if (!el || visibleLimit >= filteredProjects.length) return;
 
@@ -523,7 +199,7 @@ export function ProfileView() {
 
     observer.observe(el);
     return () => observer.disconnect();
-  }, [activeTab, visibleLimit, filteredProjects.length]);
+  }, [visibleLimit, filteredProjects.length]);
 
   const unsyncedCount = useMemo(
     () => projects.filter((p) => p.unsynced).length,
@@ -613,10 +289,6 @@ export function ProfileView() {
       setDuplicatingId(project.id);
       try {
         const res = await duplicateUserProject(project);
-        if (thumbnails[project.id]) {
-          await saveProjectThumbnail(res.record.id, thumbnails[project.id]);
-          setThumbnails((prev) => ({ ...prev, [res.record.id]: thumbnails[project.id] }));
-        }
         setProjects([res.record, ...projects]);
 
         if (!res.synced && res.error) {
@@ -643,7 +315,7 @@ export function ProfileView() {
         setDuplicatingId(null);
       }
     },
-    [projects, thumbnails, setProjects, setLastSaveError, addToast]
+    [projects, setProjects, setLastSaveError, addToast]
   );
 
   const handleDeleteProject = useCallback(
@@ -669,90 +341,13 @@ export function ProfileView() {
     [user, projects, setProjects, addToast]
   );
 
-  const handleOpenProject = useCallback(
-    (project: ProjectRecord) => {
-      prefillFromProject(project);
-      router.push('/new');
-    },
-    [prefillFromProject, router]
-  );
-
-  const handleExportAgain = useCallback(
-    (project: ProjectRecord) => {
-      const musicExport = extractMusicExportSource(project);
-      if (musicExport) {
-        setExportTarget({
-          projectId: project.id,
-          musicExport,
-        });
-        return;
-      }
-
-      const sceneObj = parseSceneRecord(project);
-      if (sceneObj?.kind === 'music') {
-        addToast({
-          type: 'info',
-          title: 'Generate video first',
-          message: 'Opening project so you can generate your music video before exporting.',
-        });
-        handleOpenProject(project);
-        return;
-      }
-
-      const videoCode = extractVideoCode(project);
-      const sceneDoc = extractSceneDoc(project);
-      if (!videoCode && !sceneDoc) {
-        addToast({
-          type: 'info',
-          title: 'Generate video first',
-          message: 'Opening project so you can generate a preview before exporting.',
-        });
-        handleOpenProject(project);
-        return;
-      }
-      const captionSettings = extractCaptionSettings(project);
-      const timeline = extractVoiceTimeline(project);
-      setExportTarget({
-        projectId: project.id,
-        sceneDoc,
-        videoCode,
-        captionSettings,
-        timeline,
-      });
-    },
-    [addToast, handleOpenProject]
-  );
-
-  const handleDownloadSavedExport = useCallback(
-    async (project: ProjectRecord) => {
-      const exportId = exportCounts[project.id];
-      if (!exportId) return;
-      const stored = await loadExportedVideoBlob(exportId);
-      if (!stored?.blob) {
-        addToast({ type: 'error', title: 'Saved export not found in IndexedDB' });
-        return;
-      }
-      const url = URL.createObjectURL(stored.blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = stored.filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    },
-    [exportCounts, addToast]
-  );
-
-  const handleOpenAddSkill = useCallback(() => {
-    setReplaceTargetSkill(null);
-    setSkillUploadOpen(true);
-  }, []);
-
-  const handleOpenSkillRow = useCallback((skill: SkillRecord) => {
-    setActiveSkillFocusId(skill.id);
-    setSkillSheetOpen(true);
-  }, []);
+  const handleOpenProject = useCallback(() => {
+    addToast({
+      type: 'info',
+      title:
+        "এই ভিডিওটি এখন খোলা যাচ্ছে না — নতুন ভিডিও ইঞ্জিন তৈরি হচ্ছে / This video can't be opened right now — the new video engine is being built",
+    });
+  }, [addToast]);
 
   return (
     <div
@@ -770,17 +365,8 @@ export function ProfileView() {
         onManualSync={() => void handleManualSync()}
       />
 
-      {/* 2. SEGMENTED TABS: [ Projects | Skills ] */}
-      <ProfileTabs activeTab={activeTab} onChangeTab={handleChangeTab} />
-
-      {/* 3. PROJECTS TAB PANEL */}
-      <section
-        role="tabpanel"
-        id="profile-panel-projects"
-        aria-labelledby="profile-tab-projects"
-        hidden={activeTab !== 'projects'}
-        className={activeTab === 'projects' ? 'space-y-4' : 'hidden'}
-      >
+      {/* 2. PROJECTS LIST */}
+      <section aria-label="Saved projects" className="space-y-4">
         {/* Search + Compact Filter Row (only shown when projects exist) */}
         {projects.length > 0 && (
           <div className="space-y-2.5">
@@ -972,7 +558,6 @@ export function ProfileView() {
                 <ProjectCard
                   key={project.id}
                   project={project}
-                  thumbnailUrl={thumbnails[project.id]}
                   isDuplicating={duplicatingId === project.id}
                   isMenuOpen={menuProject?.id === project.id}
                   onOpen={handleOpenProject}
@@ -1000,35 +585,14 @@ export function ProfileView() {
         )}
       </section>
 
-      {/* 4. SKILLS TAB PANEL */}
-      <section
-        role="tabpanel"
-        id="profile-panel-skills"
-        aria-labelledby="profile-tab-skills"
-        hidden={activeTab !== 'skills'}
-        className={activeTab === 'skills' ? 'space-y-4' : 'hidden'}
-      >
-        <SkillsTabPanel
-          skills={skills}
-          skillsLoading={skillsLoading}
-          onAddSkill={handleOpenAddSkill}
-          onOpenSkill={handleOpenSkillRow}
-        />
-      </section>
-
       {/* PROJECT BOTTOM ACTION SHEETS */}
       <ProjectMenuSheet
         project={menuProject}
-        hasSavedExport={Boolean(menuProject && exportCounts[menuProject.id])}
-        hasSkillProvenance={Boolean(menuProject && extractSkillProvenance(menuProject))}
         isDuplicating={Boolean(menuProject && duplicatingId === menuProject.id)}
         onClose={() => setMenuProject(null)}
         onOpen={handleOpenProject}
         onDuplicate={(proj) => void handleDuplicateProject(proj)}
         onRename={(proj) => setRenameTarget(proj)}
-        onExportAgain={handleExportAgain}
-        onDownloadExport={(proj) => void handleDownloadSavedExport(proj)}
-        onViewSkillDetails={(proj) => setSkillDetailsProject(proj)}
         onRequestDelete={(proj) => setDeleteTarget(proj)}
       />
 
@@ -1046,107 +610,6 @@ export function ProfileView() {
         onCancel={() => setRenameTarget(null)}
         onSubmit={(proj, title) => void handleRenameSubmit(proj, title)}
       />
-
-      {/* EXPORT MODAL */}
-      {exportTarget && (
-        <ExportModal
-          open={Boolean(exportTarget)}
-          projectId={exportTarget.projectId}
-          sceneDoc={exportTarget.sceneDoc}
-          videoCode={exportTarget.videoCode}
-          musicExport={exportTarget.musicExport}
-          captionSettings={exportTarget.captionSettings}
-          timeline={exportTarget.timeline}
-          onClose={() => setExportTarget(null)}
-          onExportSaved={() => void refreshLocalMetadata()}
-        />
-      )}
-
-      {/* EXISTING SKILL PROVENANCE MODAL */}
-      {skillDetailsProject && (() => {
-        const prov = extractSkillProvenance(skillDetailsProject);
-        if (!prov) return null;
-        return (
-          <SkillProjectDetailsModal
-            open={true}
-            projectTitle={skillDetailsProject.title}
-            skillNameSnapshot={prov.skillNameSnapshot}
-            skillContentHash={prov.skillContentHash}
-            skillBrief={prov.skillBrief}
-            skillPromptSnapshot={prov.skillPromptSnapshot}
-            originalInputText={prov.originalInputText}
-            polishedInputText={prov.polishedInputText}
-            onGenerateWithoutSkill={() => {
-              const target = skillDetailsProject;
-              prefillFromProject(target);
-              const restore: Record<string, unknown> = {
-                selectedSkillId: null,
-                skillId: null,
-                skillNameSnapshot: undefined,
-                skillContentHash: undefined,
-                skillBrief: undefined,
-                skillPromptSnapshot: undefined,
-                originalInputText: undefined,
-                polishedInputText: undefined,
-                generatedScene: null,
-                generatedVideoCode: null,
-              };
-              if (prov.originalInputText) {
-                if (target.mode === 'script') {
-                  restore.scriptText = prov.originalInputText;
-                } else if (target.mode === 'upload') {
-                  restore.uploadedTextContent = prov.originalInputText;
-                } else {
-                  restore.promptText = prov.originalInputText;
-                }
-              }
-              setDraft(restore);
-              router.push('/new');
-            }}
-            onClose={() => setSkillDetailsProject(null)}
-          />
-        );
-      })()}
-
-      {/* EXISTING SKILL SHEETS (open/manage + upload/replace) */}
-      {skillSheetOpen && (
-        <SkillSheet
-          open={skillSheetOpen}
-          selectedSkillId={activeSkillFocusId ?? draftSelectedSkillId ?? null}
-          onSelectSkill={(id) => {
-            setDraft({ selectedSkillId: id });
-            if (id) {
-              router.push('/new');
-            }
-          }}
-          onUploadSkill={() => {
-            setSkillSheetOpen(false);
-            setReplaceTargetSkill(null);
-            setSkillUploadOpen(true);
-          }}
-          onReplaceSkillFile={(skill) => {
-            setSkillSheetOpen(false);
-            setReplaceTargetSkill(skill);
-            setSkillUploadOpen(true);
-          }}
-          onClose={() => setSkillSheetOpen(false)}
-        />
-      )}
-
-      {skillUploadOpen && (
-        <SkillUploadSheet
-          key={replaceTargetSkill?.id ?? 'new'}
-          open={skillUploadOpen}
-          replaceSkill={replaceTargetSkill}
-          onSaved={(saved) => {
-            setDraft({ selectedSkillId: saved.id });
-          }}
-          onClose={() => {
-            setSkillUploadOpen(false);
-            setReplaceTargetSkill(null);
-          }}
-        />
-      )}
     </div>
   );
 }

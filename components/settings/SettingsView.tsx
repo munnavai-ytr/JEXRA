@@ -1,54 +1,35 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import {
   ArrowLeft,
-  Box,
   Bug,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Copy,
-  Eye,
-  EyeOff,
   Film,
   HardDrive,
-  KeyRound,
   Loader2,
   LogOut,
   Palette,
   Shield,
-  ShieldCheck,
   Smartphone,
-  Sparkles,
-  Trash2,
-  Wand2,
-  Zap,
 } from 'lucide-react';
 import {
   clearAppCache,
-  clearEncryptedApiKey,
   getStorageMetrics,
-  loadEncryptedApiKey,
   loadLocalProjects,
-  saveEncryptedApiKey,
 } from '@/lib/cryptoVault';
-import {
-  clearUnavailableModelsForKey,
-  fetchGeminiModels,
-  filterAvailableModelsForKey,
-  reconcileFallbackOrder,
-} from '@/services/gemini';
 import {
   fetchUserProfile,
   getSupabaseClient,
   updateUserProfile,
 } from '@/services/supabase';
 import { useAppStore } from '@/store/useAppStore';
-import { QualityMode, ThemePreference, VideoFps, VideoResolution } from '@/lib/types';
+import { ThemePreference, VideoFps, VideoResolution } from '@/lib/types';
 import { PWAInstallButton } from '@/components/PWAInstallButton';
 import { Skeleton } from '@/components/Skeleton';
 import { APP_VERSION } from '@/lib/logging/errorLogger';
@@ -60,20 +41,6 @@ import {
   SpringSwitch,
   SubScreenShell,
 } from './SettingsPrimitives';
-
-const SettingsModelsScreen = dynamic(
-  () => import('./SettingsModelsScreen').then((mod) => mod.SettingsModelsScreen),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="space-y-4">
-        <Skeleton className="h-11 w-full rounded-xl" />
-        <Skeleton className="h-28 w-full rounded-[18px]" />
-        <Skeleton className="h-56 w-full rounded-[18px]" />
-      </div>
-    ),
-  }
-);
 
 const SettingsDeveloperSection = dynamic(
   () => import('./SettingsDeveloperSection').then((mod) => mod.SettingsDeveloperSection),
@@ -88,28 +55,11 @@ const SettingsDeveloperSection = dynamic(
   }
 );
 
-const ThreeTestPanel = dynamic(
-  () => import('./ThreeTestPanel').then((mod) => mod.ThreeTestPanel),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="space-y-4">
-        <Skeleton className="h-32 w-full rounded-[18px]" />
-        <Skeleton className="h-64 w-full rounded-[18px]" />
-      </div>
-    ),
-  }
-);
-
 type SubScreenId =
   | 'account'
-  | 'api-key'
-  | 'models'
-  | 'quality'
   | 'video'
   | 'appearance'
   | 'storage'
-  | 'three-test'
   | 'diagnostics';
 
 function formatBytes(bytes: number): string {
@@ -120,13 +70,9 @@ function formatBytes(bytes: number): string {
 
 const SUB_SCREEN_META: Record<SubScreenId, { title: string; subtitle?: string }> = {
   account: { title: 'Account & Profile', subtitle: 'Profile details and connected accounts' },
-  'api-key': { title: 'Gemini API key', subtitle: 'Encrypted locally with AES-GCM' },
-  models: { title: 'Models', subtitle: 'Choose primary and ordered backups' },
-  quality: { title: 'Generation quality', subtitle: 'Speed vs AI visual polish' },
   video: { title: 'Video defaults', subtitle: 'Resolution, frame rate, and device mode' },
   appearance: { title: 'Appearance', subtitle: 'Theme on this device' },
   storage: { title: 'Data & Storage', subtitle: 'Local cache, sync, and app install' },
-  'three-test': { title: '3D test', subtitle: 'Sandboxed WebGL feasibility and MP4 export' },
   diagnostics: { title: 'Diagnostics', subtitle: 'Image source test' },
 };
 
@@ -134,21 +80,9 @@ export function SettingsView() {
   const router = useRouter();
   const user = useAppStore((s) => s.user);
   const profile = useAppStore((s) => s.profile);
-  const hasApiKey = useAppStore((s) => s.hasApiKey);
-  const apiKeyUpdatedAt = useAppStore((s) => s.apiKeyUpdatedAt);
-  const models = useAppStore((s) => s.models);
-  const modelsLoading = useAppStore((s) => s.modelsLoading);
-  const unavailableModels = useAppStore((s) => s.unavailableModels);
-  const removedStaleBackupModels = useAppStore((s) => s.removedStaleBackupModels);
   const settings = useAppStore((s) => s.settings);
-  const skills = useAppStore((s) => s.skills);
   const isAdminSessionActive = useAppStore((s) => s.isAdminSessionActive);
 
-  const setHasApiKey = useAppStore((s) => s.setHasApiKey);
-  const setModels = useAppStore((s) => s.setModels);
-  const setModelsLoading = useAppStore((s) => s.setModelsLoading);
-  const syncUnavailableModelsForKey = useAppStore((s) => s.syncUnavailableModelsForKey);
-  const dismissStaleBackupNotice = useAppStore((s) => s.dismissStaleBackupNotice);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const setAuthSession = useAppStore((s) => s.setAuthSession);
   const setAdminSessionActive = useAppStore((s) => s.setAdminSessionActive);
@@ -163,10 +97,6 @@ export function SettingsView() {
   const pushedHistoryRef = useRef(false);
   const exitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const [apiKeyInput, setApiKeyInput] = useState('');
-  const [showKey, setShowKey] = useState(false);
-  const [testingKey, setTestingKey] = useState(false);
-  const [savingKey, setSavingKey] = useState(false);
   const [storageInfo, setStorageInfo] = useState<{ usedBytes: number; quotaBytes: number } | null>(
     null
   );
@@ -181,7 +111,6 @@ export function SettingsView() {
   const [failedAvatarUrl, setFailedAvatarUrl] = useState<string | null>(null);
 
   // Confirm sheets
-  const [confirmRemoveKeyOpen, setConfirmRemoveKeyOpen] = useState(false);
   const [confirmClearCacheOpen, setConfirmClearCacheOpen] = useState(false);
 
   // Hidden Diagnostics 5-tap trigger + Image source test state
@@ -258,37 +187,6 @@ export function SettingsView() {
   }, [closeSubScreenState]);
 
   useEffect(() => {
-    loadEncryptedApiKey().then((stored) => {
-      if (stored) {
-        setApiKeyInput(stored);
-        syncUnavailableModelsForKey(stored);
-        if (
-          typeof window !== 'undefined' &&
-          new URLSearchParams(window.location.search).get('testKey') === '1'
-        ) {
-          clearUnavailableModelsForKey(stored);
-          syncUnavailableModelsForKey(stored);
-          fetchGeminiModels(stored)
-            .then(async (fetched) => {
-              const store = useAppStore.getState();
-              await store.setModels(fetched);
-              store.addToast({
-                type: 'success',
-                title: 'Gemini API key verified',
-                message: `Loaded ${fetched.length} models.`,
-              });
-            })
-            .catch((err) => {
-              useAppStore.getState().addToast({
-                type: 'error',
-                title: 'Key verification failed',
-                message: err instanceof Error ? err.message : 'Your API key was rejected.',
-              });
-            });
-        }
-      }
-    });
-
     getStorageMetrics().then((m) =>
       setStorageInfo({ usedBytes: m.usedBytes, quotaBytes: m.quotaBytes })
     );
@@ -312,153 +210,7 @@ export function SettingsView() {
         setUnsyncedLocalCount(rows.filter((r) => !r.synced).length);
       });
     }
-  }, [user?.id, syncUnavailableModelsForKey]);
-
-  const { available: visibleModels, hiddenCount: hiddenUnavailableCount } = useMemo(
-    () => filterAvailableModelsForKey(models, unavailableModels),
-    [models, unavailableModels]
-  );
-
-  const selectedBackupModels = useMemo(
-    () => reconcileFallbackOrder(settings.fallbackOrder, visibleModels),
-    [visibleModels, settings.fallbackOrder]
-  );
-
-  const handleSaveKey = async () => {
-    if (!apiKeyInput.trim()) {
-      addToast({ type: 'error', title: 'Enter a Gemini API key first' });
-      return;
-    }
-    setSavingKey(true);
-    try {
-      await saveEncryptedApiKey(apiKeyInput);
-      setHasApiKey(true, new Date().toISOString());
-      addToast({
-        type: 'success',
-        title: 'API key encrypted locally',
-        message: 'Stored in IndexedDB via Web Crypto AES-GCM.',
-      });
-    } catch (err) {
-      addToast({
-        type: 'error',
-        title: 'Failed to encrypt key',
-        message: err instanceof Error ? err.message : 'Web Crypto unavailable.',
-      });
-    } finally {
-      setSavingKey(false);
-    }
-  };
-
-  const handleTestKeyAndLoadModels = async () => {
-    const keyToTest = apiKeyInput.trim() || (await loadEncryptedApiKey()) || '';
-    if (!keyToTest) {
-      addToast({ type: 'warning', title: 'Paste your Gemini API key to test' });
-      return;
-    }
-
-    setTestingKey(true);
-    setModelsLoading(true);
-    try {
-      clearUnavailableModelsForKey(keyToTest);
-      syncUnavailableModelsForKey(keyToTest);
-      const fetched = await fetchGeminiModels(keyToTest);
-      await saveEncryptedApiKey(keyToTest);
-      setHasApiKey(true, new Date().toISOString());
-      await setModels(fetched);
-
-      addToast({
-        type: 'success',
-        title: 'Gemini API key verified',
-        message: `Loaded ${fetched.length} models.`,
-      });
-    } catch (err) {
-      addToast({
-        type: 'error',
-        title: 'Key verification failed',
-        message: err instanceof Error ? err.message : 'Invalid API key or network error.',
-      });
-    } finally {
-      setTestingKey(false);
-      setModelsLoading(false);
-    }
-  };
-
-  const handleRefreshModels = useCallback(async () => {
-    const key = apiKeyInput.trim() || (await loadEncryptedApiKey()) || '';
-    if (!key) {
-      addToast({ type: 'warning', title: 'Add a Gemini API key first' });
-      return;
-    }
-    setModelsLoading(true);
-    try {
-      clearUnavailableModelsForKey(key);
-      syncUnavailableModelsForKey(key);
-      const fetched = await fetchGeminiModels(key);
-      await setModels(fetched);
-      addToast({
-        type: 'success',
-        title: 'Model list refreshed',
-        message: `Loaded ${fetched.length} models from your key.`,
-      });
-    } catch (err) {
-      addToast({
-        type: 'error',
-        title: 'Failed to refresh models',
-        message: err instanceof Error ? err.message : 'Request failed.',
-      });
-    } finally {
-      setModelsLoading(false);
-    }
-  }, [apiKeyInput, addToast, setModels, setModelsLoading, syncUnavailableModelsForKey]);
-
-  const handleRemoveKeyConfirmed = async () => {
-    setConfirmRemoveKeyOpen(false);
-    await clearEncryptedApiKey();
-    setApiKeyInput('');
-    setHasApiKey(false, null);
-    await setModels([]);
-    addToast({ type: 'info', title: 'API key removed from this device' });
-  };
-
-  const moveFallbackModel = useCallback(
-    (index: number, direction: -1 | 1) => {
-      const targetIdx = index + direction;
-      if (targetIdx < 0 || targetIdx >= selectedBackupModels.length) return;
-      const next = [...selectedBackupModels];
-      const [moved] = next.splice(index, 1);
-      next.splice(targetIdx, 0, moved);
-      updateSettings({ fallbackOrder: next });
-    },
-    [selectedBackupModels, updateSettings]
-  );
-
-  const toggleBackupModel = useCallback(
-    (modelId: string) => {
-      if (selectedBackupModels.includes(modelId)) {
-        updateSettings({
-          fallbackOrder: selectedBackupModels.filter((id) => id !== modelId),
-        });
-      } else {
-        updateSettings({
-          fallbackOrder: [...selectedBackupModels, modelId],
-        });
-      }
-    },
-    [selectedBackupModels, updateSettings]
-  );
-
-  const removeBackupModel = useCallback(
-    (modelId: string) => {
-      updateSettings({
-        fallbackOrder: selectedBackupModels.filter((id) => id !== modelId),
-      });
-    },
-    [selectedBackupModels, updateSettings]
-  );
-
-  const clearBackupModels = useCallback(() => {
-    updateSettings({ fallbackOrder: [] });
-  }, [updateSettings]);
+  }, [user?.id]);
 
   const handleSaveDisplayName = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -501,14 +253,13 @@ export function SettingsView() {
 
   const handleClearCacheConfirmed = async () => {
     setConfirmClearCacheOpen(false);
-    await clearAppCache({ clearApiKey: false });
+    await clearAppCache();
     clearLocalCaches();
     const metrics = await getStorageMetrics();
     setStorageInfo({ usedBytes: metrics.usedBytes, quotaBytes: metrics.quotaBytes });
     addToast({
       type: 'success',
       title: 'Cache cleared',
-      message: 'Encrypted API key was preserved.',
     });
   };
 
@@ -642,34 +393,11 @@ export function SettingsView() {
     }
   }, [diagRunning, diagCooldownSec]);
 
-  const handleOpenSkills = useCallback(() => {
-    try {
-      window.sessionStorage?.setItem('jexra_profile_tab_v1', 'skills');
-    } catch {
-      // Ignore storage errors
-    }
-    router.push('/profile?tab=skills');
-  }, [router]);
-
   const accountName = profile?.name || user?.email?.split('@')[0] || 'Creator';
   const initialLetter = (accountName.trim().charAt(0) || 'C').toUpperCase();
   const avatarUrl = profile?.avatar_url;
   const showAvatarPhoto = Boolean(avatarUrl && failedAvatarUrl !== avatarUrl);
   const displayedUserId = authUserId || user?.id || '';
-
-  const qualityMode: QualityMode =
-    settings.quality ?? (settings.reviewWithAi ? 'best' : 'fast');
-
-  const modelsSummaryValue =
-    models.length === 0
-      ? 'Not loaded'
-      : settings.backupEnabled
-        ? `${settings.selectedModel || 'Select'} · ${
-            selectedBackupModels.length > 0
-              ? `+${selectedBackupModels.length} backup${selectedBackupModels.length > 1 ? 's' : ''}`
-              : '0 backups'
-          }`
-        : `${settings.selectedModel || 'Select'} · Off`;
 
   const videoSummaryValue = `${settings.defaultResolution} · ${settings.defaultFps}fps${
     settings.lowEndMode ? ' · Low-end' : ''
@@ -682,11 +410,6 @@ export function SettingsView() {
     storageInfo && storageInfo.quotaBytes > 0
       ? Math.min(100, Math.max(1, (storageInfo.usedBytes / storageInfo.quotaBytes) * 100))
       : 0;
-
-  const activeSkillsCount = useMemo(
-    () => skills.filter((s) => !s.deleted).length,
-    [skills]
-  );
 
   const isSubOpen = activeSubScreen !== null;
   const subMeta = renderedSubScreen ? SUB_SCREEN_META[renderedSubScreen] : null;
@@ -747,33 +470,6 @@ export function SettingsView() {
           />
         </SettingsGroup>
 
-        {/* AI Group */}
-        <SettingsGroup label="AI">
-          <SettingsRow
-            onClick={() => openSubScreen('api-key')}
-            icon={<KeyRound className="w-4 h-4 text-[var(--jx-accent)]" />}
-            title="Gemini API key"
-            value={hasApiKey ? 'Saved' : 'Not set'}
-            badge={
-              hasApiKey ? (
-                <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
-              ) : null
-            }
-          />
-          <SettingsRow
-            onClick={() => openSubScreen('models')}
-            icon={<Sparkles className="w-4 h-4 text-[#60A5FA]" />}
-            title="Models"
-            value={modelsSummaryValue}
-          />
-          <SettingsRow
-            onClick={() => openSubScreen('quality')}
-            icon={<Wand2 className="w-4 h-4 text-[var(--jx-accent)]" />}
-            title="Generation quality"
-            value={qualityMode === 'best' ? 'Best' : 'Fast'}
-          />
-        </SettingsGroup>
-
         {/* Video & Display Group */}
         <SettingsGroup label="Video & Display">
           <SettingsRow
@@ -792,12 +488,6 @@ export function SettingsView() {
 
         {/* Workspace & Storage Group */}
         <SettingsGroup label="Workspace & Storage">
-          <SettingsRow
-            onClick={handleOpenSkills}
-            icon={<Sparkles className="w-4 h-4 text-[var(--jx-accent)]" />}
-            title="Skills"
-            value={`${activeSkillsCount} saved`}
-          />
           <SettingsRow
             onClick={() => openSubScreen('storage')}
             icon={<HardDrive className="w-4 h-4 text-[var(--jx-text-2)]" />}
@@ -824,13 +514,13 @@ export function SettingsView() {
           </SettingsGroup>
         )}
 
-        {/* Advanced section */}
-        <section className="space-y-2">
-          <h2 className="px-2 text-[11px] font-semibold tracking-wider uppercase text-[var(--jx-text-3)]">
-            Advanced
-          </h2>
+        {/* Advanced section (admin-only developer tools) */}
+        {isAdminSessionActive && (
+          <section className="space-y-2">
+            <h2 className="px-2 text-[11px] font-semibold tracking-wider uppercase text-[var(--jx-text-3)]">
+              Advanced
+            </h2>
 
-          {isAdminSessionActive && (
             <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden">
               <button
                 type="button"
@@ -847,7 +537,7 @@ export function SettingsView() {
                       Developer
                     </p>
                     <p className="text-xs text-[var(--jx-text-3)] leading-[1.4] truncate">
-                      Sync, diagnostics, and generation inspector
+                      Sync and connectivity diagnostics
                     </p>
                   </div>
                 </div>
@@ -871,25 +561,13 @@ export function SettingsView() {
                   displayedUserId={displayedUserId}
                   sessionStatus={sessionStatus}
                   unsyncedLocalCount={unsyncedLocalCount}
-                  apiKeyInput={apiKeyInput}
                   onAuthUserIdChange={setAuthUserId}
                   onSessionStatusChange={setSessionStatus}
                 />
               </SmoothAccordion>
             </div>
-          )}
-
-          <div className="px-2 pt-0.5">
-            <button
-              type="button"
-              onClick={() => openSubScreen('three-test')}
-              className="px-2.5 py-1.5 rounded-lg border border-[var(--jx-border)] bg-[var(--jx-surface)]/70 hover:bg-[var(--jx-surface-2)] text-[11px] font-medium text-[var(--jx-text-3)] hover:text-[var(--jx-text-2)] inline-flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-            >
-              <Box className="w-3.5 h-3.5" />
-              <span>3D test</span>
-            </button>
-          </div>
-        </section>
+          </section>
+        )}
 
         {isAdminSessionActive && (
           <div className="pt-2 pb-safe">
@@ -907,7 +585,7 @@ export function SettingsView() {
         {/* Credits / Version Footer */}
         <footer className="pt-3 pb-4 text-center space-y-1">
           <p className="text-[11px] text-[var(--jx-text-3)]">
-            JEXRA Studio · On-device music &amp; video engine
+            JEXRA Studio
           </p>
           <button
             type="button"
@@ -1017,194 +695,6 @@ export function SettingsView() {
           </div>
         )}
 
-        {renderedSubScreen === 'api-key' && (
-          <div className="space-y-5">
-            <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 sm:p-5 space-y-4">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <p className="text-sm font-semibold text-[var(--jx-text)] leading-[1.45]">
-                    Your Gemini API Key (BYOK)
-                  </p>
-                  <p className="text-xs text-[var(--jx-text-2)] leading-[1.45] mt-0.5">
-                    Stored encrypted on this device only. All models returned by your key are loaded automatically.
-                  </p>
-                </div>
-                {hasApiKey && (
-                  <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/25 inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400 shrink-0">
-                    <ShieldCheck className="w-3.5 h-3.5" />
-                    <span>Encrypted</span>
-                  </span>
-                )}
-              </div>
-
-              <div className="space-y-2">
-                <label
-                  htmlFor="gemini-byok-key"
-                  className="block text-[11px] font-semibold tracking-wider uppercase text-[var(--jx-text-3)]"
-                >
-                  API Key
-                </label>
-                <div className="relative">
-                  <input
-                    id="gemini-byok-key"
-                    type={showKey ? 'text' : 'password'}
-                    autoComplete="off"
-                    spellCheck={false}
-                    placeholder="AIza..."
-                    value={apiKeyInput}
-                    onChange={(e) => setApiKeyInput(e.target.value)}
-                    className="w-full min-h-[48px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] pl-3.5 pr-12 text-sm font-mono text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowKey((v) => !v)}
-                    aria-label={showKey ? 'Hide API key' : 'Show API key'}
-                    className="min-h-[44px] min-w-[44px] flex items-center justify-center absolute right-0.5 top-1/2 -translate-y-1/2 text-[var(--jx-text-2)] hover:text-[var(--jx-text)]"
-                  >
-                    {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <button
-                  type="button"
-                  onClick={handleTestKeyAndLoadModels}
-                  disabled={testingKey}
-                  className="min-h-[46px] px-4 rounded-xl jexra-gradient text-sm font-semibold inline-flex items-center justify-center gap-2 hover:opacity-95 active:scale-[0.98] transition-transform duration-100 disabled:opacity-60"
-                >
-                  {testingKey ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <CheckCircle2 className="w-4 h-4" />
-                  )}
-                  <span>{testingKey ? 'Verifying Key...' : 'Test Key & Load Models'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleSaveKey}
-                  disabled={savingKey}
-                  className="min-h-[46px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] hover:opacity-90 active:scale-[0.98] text-[var(--jx-text)] text-sm font-medium inline-flex items-center justify-center gap-2 transition-transform duration-100 disabled:opacity-60"
-                >
-                  <span>{savingKey ? 'Saving...' : 'Save key only'}</span>
-                </button>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--jx-border)]">
-                <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--jx-text-2)]">
-                  {models.length > 0 && (
-                    <span className="px-2.5 py-1 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] font-mono text-[var(--jx-text)]">
-                      {models.length} models loaded
-                    </span>
-                  )}
-                  {apiKeyUpdatedAt && (
-                    <span>Updated {new Date(apiKeyUpdatedAt).toLocaleDateString()}</span>
-                  )}
-                </div>
-
-                {hasApiKey && (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmRemoveKeyOpen(true)}
-                    className="min-h-[44px] px-3.5 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-500 dark:text-rose-400 hover:bg-rose-500/20 text-xs font-semibold inline-flex items-center gap-1.5"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                    <span>Remove key</span>
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {renderedSubScreen === 'models' && (
-          <SettingsModelsScreen
-            models={visibleModels}
-            modelsLoading={modelsLoading}
-            selectedModel={settings.selectedModel}
-            backupEnabled={settings.backupEnabled}
-            retryCount={settings.retryCount}
-            selectedBackupModels={selectedBackupModels}
-            removedStaleBackupModels={removedStaleBackupModels}
-            hiddenUnavailableCount={hiddenUnavailableCount}
-            onDismissStaleNotice={dismissStaleBackupNotice}
-            onRefreshModels={() => void handleRefreshModels()}
-            onSelectPrimary={(modelId) => updateSettings({ selectedModel: modelId })}
-            onToggleBackupEnabled={(enabled) => updateSettings({ backupEnabled: enabled })}
-            onChangeRetryCount={(next) => updateSettings({ retryCount: next })}
-            onToggleBackupModel={toggleBackupModel}
-            onMoveBackupModel={moveFallbackModel}
-            onRemoveBackupModel={removeBackupModel}
-            onClearBackups={clearBackupModels}
-            onOpenApiKeyScreen={() => openSubScreen('api-key')}
-          />
-        )}
-
-        {renderedSubScreen === 'quality' && (
-          <div className="space-y-4">
-            <div
-              role="radiogroup"
-              aria-label="Generation quality"
-              className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden divide-y divide-[var(--jx-border)]"
-            >
-              {([
-                {
-                  id: 'fast',
-                  title: 'Fast',
-                  desc: 'Generates and validates code directly with zero extra AI visual polish pass.',
-                  icon: Zap,
-                },
-                {
-                  id: 'best',
-                  title: 'Best',
-                  desc: 'Runs an additional AI visual polish check on rendered scenes for higher quality.',
-                  icon: Sparkles,
-                },
-              ] as const).map((opt) => {
-                const active = qualityMode === opt.id;
-                const Icon = opt.icon;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    onClick={() => updateSettings({ quality: opt.id })}
-                    className={`w-full min-h-[68px] px-4 py-3.5 text-left flex items-center justify-between gap-3 active:scale-[0.985] transition-transform duration-100 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)] ${
-                      active ? 'bg-[var(--jx-accent)]/10' : 'hover:bg-[var(--jx-surface-2)]/65'
-                    }`}
-                  >
-                    <div className="flex items-start gap-3 min-w-0 flex-1">
-                      <div className="w-9 h-9 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0 mt-0.5">
-                        <Icon className="w-4 h-4 text-[var(--jx-accent)]" />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="text-sm font-semibold text-[var(--jx-text)] leading-[1.45]">
-                          {opt.title}
-                        </p>
-                        <p className="text-xs text-[var(--jx-text-2)] leading-[1.45] mt-0.5">
-                          {opt.desc}
-                        </p>
-                      </div>
-                    </div>
-
-                    <span
-                      className={`w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 ${
-                        active
-                          ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]'
-                          : 'border-[var(--jx-text-3)]'
-                      }`}
-                    >
-                      {active && <span className="w-2 h-2 rounded-full bg-[var(--jx-on-accent)]" />}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
         {renderedSubScreen === 'video' && (
           <div className="space-y-5">
             <SettingsGroup label="Resolution">
@@ -1273,7 +763,7 @@ export function SettingsView() {
                     )}
                   </div>
                   <p className="text-xs text-[var(--jx-text-2)] leading-[1.45] mt-0.5">
-                    Caps MP4 export to 720p / 24fps and reduces blur &amp; heavy motion
+                    Caps resolution to 720p / 24fps and reduces blur &amp; heavy motion
                   </p>
                 </div>
                 <SpringSwitch
@@ -1396,8 +886,6 @@ export function SettingsView() {
           </div>
         )}
 
-        {renderedSubScreen === 'three-test' && <ThreeTestPanel />}
-
         {renderedSubScreen === 'diagnostics' && (
           <div className="space-y-4">
             <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 sm:p-5 space-y-4">
@@ -1406,7 +894,7 @@ export function SettingsView() {
                   Image source test
                 </p>
                 <p className="text-xs text-[var(--jx-text-2)] leading-relaxed">
-                  Runs a single external image fetch check (15s cooldown) and inspects CORS availability, latency, dimensions, and lower-corner pixels. Not used during video creation.
+                  Runs a single external image fetch check (15s cooldown) and inspects CORS availability, latency, dimensions, and lower-corner pixels.
                 </p>
               </div>
 
@@ -1469,20 +957,11 @@ export function SettingsView() {
         )}
       </SubScreenShell>
 
-      {/* Smooth Draggable Confirm Bottom Sheets */}
-      <ConfirmBottomSheet
-        open={confirmRemoveKeyOpen}
-        title="Remove Gemini API key?"
-        description="Your encrypted API key will be deleted from this device. You can add it again anytime."
-        confirmLabel="Remove key"
-        onConfirm={() => void handleRemoveKeyConfirmed()}
-        onCancel={() => setConfirmRemoveKeyOpen(false)}
-      />
-
+      {/* Smooth Draggable Confirm Bottom Sheet */}
       <ConfirmBottomSheet
         open={confirmClearCacheOpen}
         title="Clear local cache?"
-        description="Cached models, thumbnails, and local exports will be removed. Your encrypted Gemini API key will be kept."
+        description="Cached data and local thumbnails will be removed. Your saved projects will be kept."
         confirmLabel="Clear cache"
         destructive={false}
         onConfirm={() => void handleClearCacheConfirmed()}

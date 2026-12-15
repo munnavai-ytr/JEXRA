@@ -1,12 +1,11 @@
 'use client';
 
-import { memo, useState } from 'react';
-import { CloudOff, Film, Loader2, MoreVertical, Music } from 'lucide-react';
-import { ProjectRecord, ProjectStatus } from '@/lib/types';
+import { memo } from 'react';
+import { CloudOff, Film, Loader2, MoreVertical } from 'lucide-react';
+import { getProjectKind, ProjectRecord, ProjectStatus } from '@/lib/types';
 
 interface ProjectCardProps {
   project: ProjectRecord;
-  thumbnailUrl?: string;
   isDuplicating: boolean;
   isMenuOpen: boolean;
   onOpen: (project: ProjectRecord) => void;
@@ -58,30 +57,15 @@ function getStatusBadge(status: ProjectStatus): { label: 'Draft' | 'Ready' | 'Fa
 
 export const ProjectCard = memo(function ProjectCard({
   project,
-  thumbnailUrl,
   isDuplicating,
   isMenuOpen,
   onOpen,
   onOpenMenu,
 }: ProjectCardProps) {
-  const [failedThumbUrl, setFailedThumbUrl] = useState<string | null>(null);
-  const showThumb = Boolean(thumbnailUrl && failedThumbUrl !== thumbnailUrl);
   const badge = getStatusBadge(project.status);
   const relDate = formatProjectRelativeDate(project.created_at);
-  const isMusicProject = (() => {
-    if (!project.scene) return false;
-    if (typeof project.scene === 'object') {
-      return (project.scene as { kind?: unknown }).kind === 'music';
-    }
-    if (typeof project.scene === 'string') {
-      try {
-        return (JSON.parse(project.scene) as { kind?: unknown }).kind === 'music';
-      } catch {
-        return false;
-      }
-    }
-    return false;
-  })();
+  const kind = getProjectKind(project);
+  const kindLabel = kind === 'music' ? 'Music' : 'Video';
 
   return (
     <article
@@ -97,33 +81,21 @@ export const ProjectCard = memo(function ProjectCard({
         onClick={() => onOpen(project)}
         className="jx-card-open text-left w-full flex-1 flex flex-col min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)]"
       >
-        {/* Fixed-ratio Thumbnail Container (zero layout shift) */}
+        {/* Fixed-ratio Neutral Gradient Placeholder Thumbnail */}
         <div className="relative aspect-[16/10] w-full bg-[var(--jx-surface-2)] overflow-hidden shrink-0">
-          {showThumb ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={thumbnailUrl!}
-              alt={project.title}
-              loading="lazy"
-              decoding="async"
-              onError={() => setFailedThumbUrl(thumbnailUrl ?? null)}
-              className="w-full h-full object-cover"
-            />
-          ) : (
-            <div
-              className="w-full h-full flex items-center justify-center"
-              style={{
-                backgroundImage:
-                  'radial-gradient(circle at 30% 30%, rgba(227, 166, 63, 0.16), transparent 62%), linear-gradient(135deg, var(--jx-surface-2) 0%, var(--jx-surface) 100%)',
-              }}
-            >
-              {isMusicProject ? (
-                <Music className="w-5 h-5 text-[var(--jx-accent)] opacity-85" />
-              ) : (
-                <Film className="w-5 h-5 text-[var(--jx-accent)] opacity-85" />
-              )}
-            </div>
-          )}
+          <div
+            className="w-full h-full flex items-center justify-center"
+            style={{
+              backgroundImage:
+                'radial-gradient(circle at 30% 30%, rgba(227, 166, 63, 0.16), transparent 62%), linear-gradient(135deg, var(--jx-surface-2) 0%, var(--jx-surface) 100%)',
+            }}
+          >
+            <Film className="w-5 h-5 text-[var(--jx-accent)] opacity-85" />
+          </div>
+
+          <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded-md bg-[var(--jx-surface)]/85 border border-[var(--jx-border)] text-[10px] font-medium text-[var(--jx-text-2)]">
+            {kindLabel}
+          </span>
 
           {project.unsynced && (
             <span
@@ -144,7 +116,7 @@ export const ProjectCard = memo(function ProjectCard({
         </div>
       </button>
 
-      {/* Footer: Relative Date + Status Badge + ⋮ Menu */}
+      {/* Footer: Relative Date + Status Badge + Menu */}
       <div className="px-3 pb-2 pt-0.5 flex items-center justify-between gap-1.5 min-w-0">
         <div className="flex items-center flex-wrap gap-1.5 min-w-0">
           <span

@@ -3,12 +3,9 @@
 import { useEffect, useState } from 'react';
 import {
   Copy,
-  Download,
-  Film,
   FolderOpen,
   Loader2,
   Pencil,
-  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -16,31 +13,21 @@ import { ProjectRecord } from '@/lib/types';
 
 interface ProjectMenuSheetProps {
   project: ProjectRecord | null;
-  hasSavedExport: boolean;
-  hasSkillProvenance: boolean;
   isDuplicating: boolean;
   onClose: () => void;
   onOpen: (project: ProjectRecord) => void;
   onDuplicate: (project: ProjectRecord) => void;
   onRename: (project: ProjectRecord) => void;
-  onExportAgain: (project: ProjectRecord) => void;
-  onDownloadExport: (project: ProjectRecord) => void;
-  onViewSkillDetails: (project: ProjectRecord) => void;
   onRequestDelete: (project: ProjectRecord) => void;
 }
 
 export function ProjectMenuSheet({
   project,
-  hasSavedExport,
-  hasSkillProvenance,
   isDuplicating,
   onClose,
   onOpen,
   onDuplicate,
   onRename,
-  onExportAgain,
-  onDownloadExport,
-  onViewSkillDetails,
   onRequestDelete,
 }: ProjectMenuSheetProps) {
   useEffect(() => {
@@ -128,49 +115,6 @@ export function ProjectMenuSheet({
             <Pencil className="w-4 h-4 text-[var(--jx-text-2)] shrink-0" />
             <span>Rename</span>
           </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              onClose();
-              onExportAgain(project);
-            }}
-            className="w-full min-h-[44px] px-3.5 rounded-xl text-left text-sm font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] flex items-center gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-          >
-            <Film className="w-4 h-4 text-[var(--jx-text-2)] shrink-0" />
-            <span>Export again</span>
-          </button>
-
-          {hasSavedExport && (
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                onClose();
-                onDownloadExport(project);
-              }}
-              className="w-full min-h-[44px] px-3.5 rounded-xl text-left text-sm font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] flex items-center gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-            >
-              <Download className="w-4 h-4 text-emerald-500 shrink-0" />
-              <span>Download Saved MP4</span>
-            </button>
-          )}
-
-          {hasSkillProvenance && (
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                onClose();
-                onViewSkillDetails(project);
-              }}
-              className="w-full min-h-[44px] px-3.5 rounded-xl text-left text-sm font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] flex items-center gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-            >
-              <Sparkles className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />
-              <span>Skill details</span>
-            </button>
-          )}
 
           <div className="my-1.5 border-t border-[var(--jx-border)]" />
 

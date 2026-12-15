@@ -11,7 +11,7 @@ import {
   hasSupabaseEnv,
   syncUnsyncedProjects,
 } from '@/services/supabase';
-import { hasStoredApiKey } from '@/lib/cryptoVault';
+import { purgeLegacyApiKey } from '@/lib/cryptoVault';
 import { SetupScreen } from './SetupScreen';
 import { BrandMark } from './BrandMark';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -19,6 +19,8 @@ import { OfflineIndicator } from './OfflineIndicator';
 import { ToastContainer } from './ToastContainer';
 import { ErrorBoundary } from './ErrorBoundary';
 import { Skeleton } from './Skeleton';
+
+const LEGACY_KEY_PURGED_FLAG = 'jexra_legacy_key_purged_v1';
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -31,10 +33,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const settings = useAppStore((s) => s.settings);
 
   const hydrateFromDevice = useAppStore((s) => s.hydrateFromDevice);
-  const loadSkillsFromDevice = useAppStore((s) => s.loadSkillsFromDevice);
-  const loadStylesFromDevice = useAppStore((s) => s.loadStylesFromDevice);
   const setAuthSession = useAppStore((s) => s.setAuthSession);
-  const setHasApiKey = useAppStore((s) => s.setHasApiKey);
   const addToast = useAppStore((s) => s.addToast);
 
   const [envReady, setEnvReady] = useState<boolean | null>(null);
@@ -48,22 +47,34 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     pathnameRef.current = pathname;
   }, [pathname]);
 
-  // 1. Register service worker, notify on updates, & hydrate settings/cache from device
+  // 1. Register service worker, notify on updates, purge any legacy API key, & hydrate settings from device
   useEffect(() => {
     let mounted = true;
 
-    Promise.all([
-      hydrateFromDevice(),
-      hasStoredApiKey(),
-      loadSkillsFromDevice(),
-      loadStylesFromDevice(),
-    ]).then(
-      ([, keyStatus]) => {
-        if (!mounted) return;
-        setHasApiKey(keyStatus.exists, keyStatus.updatedAt);
-        setEnvReady(hasSupabaseEnv());
+    hydrateFromDevice().then(() => {
+      if (!mounted) return;
+      setEnvReady(hasSupabaseEnv());
+    });
+
+    if (typeof window !== 'undefined') {
+      let alreadyPurged = false;
+      try {
+        alreadyPurged = window.localStorage.getItem(LEGACY_KEY_PURGED_FLAG) === '1';
+      } catch {
+        alreadyPurged = false;
       }
-    );
+      if (!alreadyPurged) {
+        purgeLegacyApiKey()
+          .then(() => {
+            try {
+              window.localStorage.setItem(LEGACY_KEY_PURGED_FLAG, '1');
+            } catch {
+              // Ignore storage errors
+            }
+          })
+          .catch(() => undefined);
+      }
+    }
 
     if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
       let refreshing = false;
@@ -121,7 +132,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return () => {
       mounted = false;
     };
-  }, [hydrateFromDevice, loadSkillsFromDevice, loadStylesFromDevice, setHasApiKey, addToast]);
+  }, [hydrateFromDevice, addToast]);
 
   // 1b. Background auto-retry for unsynced local projects on sign-in / reconnect / focus
   useEffect(() => {
