@@ -13,7 +13,9 @@ import { buildShip, SLOOP } from "./ship";
 import { deckBarrel } from "./props";
 import { BARREL, D_SCALE } from "./layout";
 
-const staticFile = (p: string) => "/" + p;
+/** sky resolution: "1k" (default, light for phones) or "2k". Set BEFORE mountWorld/load. */
+export const skyRes = { v: "1k" as "1k" | "2k" };
+const staticFile = (p: string) => "/" + (skyRes.v === "1k" ? p.replace("_2k.hdr", "_1k.hdr") : p);
 
 export type HourMix = { a: Hour; b?: Hour; k?: number };
 export type World = ReturnType<typeof mountWorld>;

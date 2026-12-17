@@ -10,12 +10,13 @@ import { fileURLToPath } from "node:url";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "public");
 const PH = "https://dl.polyhaven.org/file/ph-assets";
 const tex = (name, kind, as) => ({ url: `${PH}/Textures/jpg/1k/${name}/${name}_${kind}_1k.jpg`, to: `tex/${name}_${as}_1k.jpg` });
-const sky = (name) => ({ url: `${PH}/HDRIs/hdr/2k/${name}_2k.hdr`, to: `sky/${name}_2k.hdr` });
+const sky = (name, res = "2k") => ({ url: `${PH}/HDRIs/hdr/${res}/${name}_${res}.hdr`, to: `sky/${name}_${res}.hdr` });
 
-/** what the example needs: the sail weave (normal map) and the three skies (afternoon, night, dawn) */
+/** what the example needs: the sail weave (normal map) and the three skies (1k default + 2k) */
 const ASSETS = [
   tex("rough_linen", "diff", "col"), tex("rough_linen", "nor_gl", "nor"), tex("rough_linen", "rough", "rough"),
-  sky("kloppenheim_06_puresky"), sky("rogland_moonlit_night"), sky("spruit_sunrise"),
+  sky("kloppenheim_06_puresky", "1k"), sky("rogland_moonlit_night", "1k"), sky("spruit_sunrise", "1k"),
+  sky("kloppenheim_06_puresky", "2k"), sky("rogland_moonlit_night", "2k"), sky("spruit_sunrise", "2k"),
 ];
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
