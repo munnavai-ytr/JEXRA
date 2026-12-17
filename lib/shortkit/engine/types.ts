@@ -18,6 +18,37 @@ export interface RenderOpts {
   cam?: CamFrame; // overrides the scene's own camera, in the scene's camera space
 }
 
+export type ShadowRes = 0 | 1024 | 2048 | 4096;
+
+export interface LayerFlags {
+  sky: boolean;
+  sea: boolean;
+  ship: boolean;
+  chars: boolean;
+  ink: boolean;
+}
+
+export interface QualityOpts {
+  shadow?: ShadowRes;
+  antialias?: boolean;
+  dpr?: number;
+}
+
+export interface FrameTimings {
+  update: number;
+  chars: number;
+  render: number;
+  gpu?: number;
+}
+
+export interface SceneStats {
+  geometries: number;
+  textures: number;
+  calls?: number;
+  triangles?: number;
+  buildMs?: number;
+}
+
 export interface ShortScene {
   id: string;
   fps: number;
@@ -30,6 +61,10 @@ export interface ShortScene {
   load: () => Promise<{ skyOk: boolean }>;
   /** Draws frame F into `canvas`. MUST be a pure function of (F, opts): the same F always gives the same picture, in any call order. */
   renderFrame: (F: number, opts?: RenderOpts) => void;
-  stats: () => { geometries: number; textures: number };
+  setLayers?: (layers: Partial<LayerFlags>) => void;
+  setQuality?: (opts: QualityOpts) => void;
+  setTiming?: (on: boolean) => void;
+  lastTimings?: () => FrameTimings | null;
+  stats: () => SceneStats;
   dispose: () => void;
 }

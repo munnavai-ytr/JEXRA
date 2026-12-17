@@ -12,3 +12,6 @@ Edits made to vendored files from `cartoon-shorts-kit` inside `lib/shortkit/`:
 
 3. `lib/shortkit/checkers/camera_check.ts`
    - S2 (Part 5): Added, unmodified (copied byte-for-byte from `checkers/camera_check.ts`).
+
+4. `lib/shortkit/examples/pirate_ship/lights.ts`
+   - S3 (Milestone 1): Added `export const shadowRes = { v: 2048 as 0 | 1024 | 2048 | 4096 };` and passed `map: shadowRes.v || 1024` (disabling shadow casting/map when `0`) so `pirateScene` and `setScene` can control shadow resolution without allocating a 4096×4096 shadow map by default on mobile.

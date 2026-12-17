@@ -50,9 +50,13 @@ const mixN = (a: number, b: number, k: number) => a + (b - a) * k;
 export type Lights = { light: Light; sky: SkyBlend | null; /** sun halo (follows scene.userData.camera) */ halo: THREE.Sprite; load: (url: (h: Hour) => string) => Promise<void>;
   blend: (a: Hour, b: Hour, k: number) => { sea: SeaColors; sun: THREE.Vector3; sunCol: THREE.Color; character: CharacterLight; expo: number } };
 
+/** shadow map resolution: 2048 default on half-res phones, 4096 full-res, 0 off. Set BEFORE mountLights/mountWorld. */
+export const shadowRes = { v: 2048 as 0 | 1024 | 2048 | 4096 };
+
 export const mountLights = (scene: THREE.Scene, gl: THREE.WebGLRenderer): Lights => {
   const P = palette("#efe2c4", "#1fb3bd", "#ffb050"), A0 = PRESETS.afternoon;
-  const light = mountLight(scene, gl, P, { ...A0.light, map: 4096, skyCol: A0.skyCol, groundCol: A0.groundCol });
+  const light = mountLight(scene, gl, P, { ...A0.light, map: shadowRes.v || 1024, skyCol: A0.skyCol, groundCol: A0.groundCol });
+  if (shadowRes.v === 0) { gl.shadowMap.enabled = false; light.sun.castShadow = false; }
   scene.fog = new THREE.Fog(new THREE.Color(A0.fogColor), A0.fog[0], A0.fog[1]);
   let urlOf: (h: Hour) => string = () => "";
   const PP = palette("#efe2c4", "#1fb3bd", "#ffb050"); PP.skyTop = new THREE.Color(A0.painted.top); PP.horizon = new THREE.Color(A0.painted.hor);
