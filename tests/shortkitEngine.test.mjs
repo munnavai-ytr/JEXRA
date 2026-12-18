@@ -60,6 +60,7 @@ import {
   registerWebGLContext,
   unregisterWebGLContext,
 } from '../lib/shortkit/engine/contextRegistry.ts';
+import { withTimeout } from '../lib/shortkit/engine/async.ts';
 
 test('activeWord handles before, inside, <=8 frame gap, >8 frame gap, and after last word', () => {
   const words = [
@@ -619,4 +620,59 @@ test('contextRegistry enforces clean active WebGL context accounting', () => {
   unregisterWebGLContext(id1);
   assert.equal(getActiveWebGLContexts().length, 0);
 });
+
+test('withTimeout resolves before deadline and clears its timer', async () => {
+  let cleared = 0;
+  const origClear = globalThis.clearTimeout;
+  globalThis.clearTimeout = (id) => {
+    cleared += 1;
+    return origClear(id);
+  };
+  try {
+    const val = await withTimeout(
+      new Promise((resolve) => setTimeout(() => resolve('sky-ready'), 5)),
+      200,
+      'scene.load'
+    );
+    assert.equal(val, 'sky-ready');
+    assert.ok(cleared >= 1, 'Expected clearTimeout to be called on early resolve');
+  } finally {
+    globalThis.clearTimeout = origClear;
+  }
+});
+
+test('withTimeout rejects with label when deadline expires first', async () => {
+  let releasePending;
+  const pending = new Promise((resolve) => {
+    releasePending = resolve;
+  });
+
+  await assert.rejects(
+    withTimeout(pending, 15, 'scene.load'),
+    (err) => err instanceof Error && err.message.includes('scene.load')
+  );
+
+  // Settle underlying promise afterward to ensure no dangling rejection
+  releasePending?.('late');
+  await pending;
+});
+
+test('withTimeout propagates underlying rejection before deadline and clears timer', async () => {
+  let cleared = 0;
+  const origClear = globalThis.clearTimeout;
+  globalThis.clearTimeout = (id) => {
+    cleared += 1;
+    return origClear(id);
+  };
+  try {
+    await assert.rejects(
+      withTimeout(Promise.reject(new Error('network boom')), 200, 'fonts'),
+      (err) => err instanceof Error && err.message === 'network boom'
+    );
+    assert.ok(cleared >= 1, 'Expected clearTimeout to be called on early reject');
+  } finally {
+    globalThis.clearTimeout = origClear;
+  }
+});
+
 

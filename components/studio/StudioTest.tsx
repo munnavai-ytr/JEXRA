@@ -69,6 +69,7 @@ import {
   type ActiveJobRecord,
   type HeavyJobKind,
 } from '@/lib/shortkit/engine/jobStorage';
+import { withTimeout } from '@/lib/shortkit/engine/async';
 import type { CamFrame, ShortScene, WordCue } from '@/lib/shortkit/engine/types';
 import {
   CrashRecoveryBanner,
@@ -106,6 +107,10 @@ const BANGLA_WORDS: WordCue[] = [
 
 const IDLE_AUTO_STOP_MS = 90_000;
 const STILLS_COOLDOWN_MS = 1_500;
+const ENGINE_WATCHDOG_MS = 45_000;
+const ASSET_LOAD_TIMEOUT_MS = 30_000;
+
+type SetupStep = 'idle' | 'teardown' | 'createSetScene' | 'scene.load' | 'fonts' | 'player';
 
 const PREVIEW_SCALE_MAP: Record<PreviewScaleId, number> = {
   '360p': 0.35,
@@ -199,6 +204,7 @@ export function StudioTest() {
   const compRef = useRef<Compositor | null>(null);
   const playerRef = useRef<Player | null>(null);
   const setupCancelRef = useRef<(() => void) | null>(null);
+  const setupStepRef = useRef<SetupStep>('idle');
   const initQueueRef = useRef<Promise<void>>(Promise.resolve());
   const leakGuardRef = useRef(createLeakGuard());
   const safetyGuardRef = useRef<ReturnType<typeof createSafetyGuard> | null>(null);
@@ -343,26 +349,43 @@ export function StudioTest() {
     setSetStills(next);
   }, []);
 
-  const teardownPreview = useCallback(async () => {
-    setupCancelRef.current?.();
-    setupCancelRef.current = null;
+  const teardownPreview = useCallback(
+    async ({
+      waitQueue = true,
+      clearLoading = true,
+      cancelPending = true,
+    }: {
+      waitQueue?: boolean;
+      clearLoading?: boolean;
+      cancelPending?: boolean;
+    } = {}) => {
+      if (cancelPending) {
+        setupCancelRef.current?.();
+        setupCancelRef.current = null;
+      }
 
-    if (playerRef.current) {
-      playerRef.current.dispose();
-      playerRef.current = null;
-    }
-    if (sceneRef.current) {
-      sceneRef.current.dispose();
-      sceneRef.current = null;
-    }
-    compRef.current = null;
-    if (mountRef.current) {
-      mountRef.current.replaceChildren();
-    }
-    await initQueueRef.current.catch(() => undefined);
-    setPlaying(false);
-    setLoading(false);
-  }, []);
+      if (playerRef.current) {
+        playerRef.current.dispose();
+        playerRef.current = null;
+      }
+      if (sceneRef.current) {
+        sceneRef.current.dispose();
+        sceneRef.current = null;
+      }
+      compRef.current = null;
+      if (mountRef.current) {
+        mountRef.current.replaceChildren();
+      }
+      if (waitQueue) {
+        await initQueueRef.current.catch(() => undefined);
+      }
+      if (clearLoading) {
+        setPlaying(false);
+        setLoading(false);
+      }
+    },
+    []
+  );
 
   const getDynamicDrawOpts = useCallback((F: number) => {
     const o = optsRef.current;
@@ -402,8 +425,17 @@ export function StudioTest() {
     let activePlayer: Player | null = null;
     let unsubTick: (() => void) | null = null;
 
+    let watchdogTimer: number | null = null;
+    const clearWatchdog = () => {
+      if (watchdogTimer !== null) {
+        window.clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+      }
+    };
+
     const cleanupLocal = () => {
       cancelled = true;
+      clearWatchdog();
       if (unsubTick) {
         unsubTick();
         unsubTick = null;
@@ -432,14 +464,35 @@ export function StudioTest() {
     setError(null);
     setEngineStopNotice(null);
 
+    setupStepRef.current = 'teardown';
+    watchdogTimer = window.setTimeout(() => {
+      watchdogTimer = null;
+      if (cancelled) return;
+      const stalledStep = setupStepRef.current;
+      console.error(
+        `[StudioTest] Engine start timed out (45 s) while waiting in step: ${stalledStep}`
+      );
+      cleanupLocal();
+      setupCancelRef.current = null;
+      setupStepRef.current = 'idle';
+      engineRunningRef.current = false;
+      setEngineRunning(false);
+      setLoading(false);
+      setStatus(EMPTY_STATUS);
+      setError(
+        `Engine start timed out (45 s). Tap Start engine to try again. (Step: ${stalledStep})`
+      );
+    }, ENGINE_WATCHDOG_MS);
+
     const runSetup = async () => {
-      await teardownPreview();
+      setupStepRef.current = 'teardown';
+      await teardownPreview({ waitQueue: false, clearLoading: false, cancelPending: false });
       if (cancelled || !engineRunningRef.current || activeJobRef.current !== null) return;
-      setupCancelRef.current = cleanupLocal;
 
       skyRes.v = targetSky;
       const demoConfig = currentDemoId ? buildDemoSceneActors(currentDemoId) : null;
 
+      setupStepRef.current = 'createSetScene';
       const scene = await createSetScene({
         setId: currentSetId,
         scale,
@@ -453,13 +506,42 @@ export function StudioTest() {
       }
       activeScene = scene;
 
-      const [{ skyOk }] = await Promise.all([
-        scene.load(),
-        Promise.all([
-          document.fonts.load('800 78px Montserrat'),
-          document.fonts.load('800 78px "Noto Sans Bengali"', 'আমি'),
-        ]).catch(() => undefined),
-      ]);
+      setupStepRef.current = 'scene.load';
+      let sceneLoaded = false;
+      let fontsLoaded = false;
+      let skyOk = false;
+      try {
+        const [{ skyOk: loadedSkyOk }] = await Promise.all([
+          withTimeout(scene.load(), ASSET_LOAD_TIMEOUT_MS, 'scene.load').then((res) => {
+            sceneLoaded = true;
+            if (!fontsLoaded) setupStepRef.current = 'fonts';
+            return res;
+          }),
+          withTimeout(
+            Promise.all([
+              document.fonts.load('800 78px Montserrat'),
+              document.fonts.load('800 78px "Noto Sans Bengali"', 'আমি'),
+            ]),
+            ASSET_LOAD_TIMEOUT_MS,
+            'fonts'
+          )
+            .catch((fontErr) => {
+              console.warn('[StudioTest] Subtitle font load skipped:', fontErr);
+              return undefined;
+            })
+            .finally(() => {
+              fontsLoaded = true;
+              if (!sceneLoaded) setupStepRef.current = 'scene.load';
+            }),
+        ]);
+        skyOk = loadedSkyOk;
+      } catch (loadErr) {
+        if (!cancelled) {
+          scene.dispose();
+          activeScene = null;
+        }
+        throw loadErr;
+      }
 
       if (cancelled) {
         scene.dispose();
@@ -467,6 +549,7 @@ export function StudioTest() {
         return;
       }
 
+      setupStepRef.current = 'player';
       const comp = createCompositor(scene, scale);
       comp.canvas.className = 'block w-full h-full';
       container.replaceChildren(comp.canvas);
@@ -541,6 +624,8 @@ export function StudioTest() {
       playerRef.current = player;
 
       player.seek(frameRef.current);
+      clearWatchdog();
+      setupStepRef.current = 'idle';
       setError(null);
       setLoading(false);
     };
@@ -549,6 +634,8 @@ export function StudioTest() {
       .catch(() => undefined)
       .then(runSetup)
       .catch((err) => {
+        clearWatchdog();
+        setupStepRef.current = 'idle';
         if (cancelled) return;
         setLoading(false);
         setError(err instanceof Error ? err.message : String(err));
