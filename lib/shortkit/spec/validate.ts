@@ -1,0 +1,417 @@
+import { CAST } from '../engine/cast/cast';
+import { SETS } from '../engine/sets/registry';
+import type { SetHour } from '../engine/sets/types';
+import type { SpecIssue } from './issues';
+import { LIMITS, type ActSpec, type ShortSpec } from './schema';
+import { lineWindowForShot, wordsForLine } from './words';
+
+const BENGALI_CHAR_RE = /[\u0980-\u09FF]/;
+const WALK_SPEED_LIMIT_M_PER_S = 1.8;
+
+const NEEDS_TARGET_ACTS = new Set<ActSpec['do']>(['walk', 'point', 'look', 'turn']);
+
+const DEFAULT_ACT_WINDOW: Record<ActSpec['do'], { at: number; span: number }> = {
+  walk: { at: 0, span: 0.9 },
+  turn: { at: 0, span: 0.25 },
+  point: { at: 0.1, span: 0.7 },
+  look: { at: 0.1, span: 0.7 },
+  wave: { at: 0.1, span: 0.7 },
+  nod: { at: 0.1, span: 0.7 },
+  shakeHead: { at: 0.1, span: 0.7 },
+  carry: { at: 0.1, span: 0.7 },
+};
+
+export function validateSpec(spec: ShortSpec): SpecIssue[] {
+  const issues: SpecIssue[] = [];
+
+  // 1. Set & hour checks
+  const setDef = SETS[spec.setId];
+  if (!setDef) {
+    issues.push({
+      code: 'UNKNOWN_SET',
+      severity: 'error',
+      path: 'setId',
+      message: `Unknown set "${spec.setId}".`,
+      hint: `Pick one of: ${Object.keys(SETS).join(', ')}.`,
+    });
+  } else if (!setDef.hours.includes(spec.hour as SetHour)) {
+    issues.push({
+      code: 'HOUR_NOT_IN_SET',
+      severity: 'error',
+      path: 'hour',
+      message: `Set "${spec.setId}" does not support hour "${spec.hour}".`,
+      hint: `Use one of: ${setDef.hours.join(', ')}.`,
+    });
+  }
+
+  const anchors = setDef?.anchors ?? {};
+
+  // 2. Cast checks
+  const actorIds = new Set<string>();
+  const actorAnchor = new Map<string, string>();
+  const actorPosXZ = new Map<string, readonly [number, number]>();
+
+  for (let i = 0; i < spec.cast.length; i++) {
+    const entry = spec.cast[i];
+    const basePath = `cast[${i}]`;
+
+    if (actorIds.has(entry.id)) {
+      issues.push({
+        code: 'DUPLICATE_ACTOR_ID',
+        severity: 'error',
+        path: `${basePath}.id`,
+        message: `Duplicate actor id "${entry.id}".`,
+        hint: 'Give every cast entry a unique id.',
+      });
+    } else {
+      actorIds.add(entry.id);
+      actorAnchor.set(entry.id, entry.start);
+    }
+
+    if (!CAST[entry.castId]) {
+      issues.push({
+        code: 'UNKNOWN_CAST',
+        severity: 'error',
+        path: `${basePath}.castId`,
+        message: `Unknown cast member "${entry.castId}".`,
+        hint: `Pick one of: ${Object.keys(CAST).join(', ')}.`,
+      });
+    }
+
+    if (setDef && !anchors[entry.start]) {
+      issues.push({
+        code: 'UNKNOWN_ANCHOR',
+        severity: 'error',
+        path: `${basePath}.start`,
+        message: `Unknown start anchor "${entry.start}" on set "${spec.setId}".`,
+        hint: `Available anchors: ${Object.keys(anchors).join(', ')}.`,
+      });
+    } else if (anchors[entry.start]) {
+      const pos = anchors[entry.start].pos;
+      actorPosXZ.set(entry.id, [pos[0], pos[2]]);
+    }
+  }
+
+  // 3. Shot count vs total seconds
+  const minShotsAllowed = Math.max(LIMITS.minShots, Math.floor(spec.seconds / LIMITS.maxShotSec));
+  const maxShotsAllowed = Math.min(LIMITS.maxShots, Math.ceil(spec.seconds / LIMITS.minShotSec));
+  if (spec.shots.length < minShotsAllowed || spec.shots.length > maxShotsAllowed) {
+    issues.push({
+      code: 'SHOT_COUNT_FOR_DURATION',
+      severity: 'error',
+      path: 'shots',
+      message: `Shot count ${spec.shots.length} is invalid for ${spec.seconds}s (must be ${minShotsAllowed}..${maxShotsAllowed}).`,
+      hint: `Each shot is ${LIMITS.minShotSec}..${LIMITS.maxShotSec}s; adjust shot count or seconds.`,
+    });
+  }
+
+  // 4. Duration sum
+  const sumSec = spec.shots.reduce((acc, s) => acc + s.seconds, 0);
+  if (Math.abs(sumSec - spec.seconds) > 0.05) {
+    issues.push({
+      code: 'SECONDS_MISMATCH',
+      severity: 'error',
+      path: 'shots',
+      message: `Shot durations sum to ${sumSec.toFixed(2)}s, expected ${spec.seconds}s (±0.05s).`,
+      hint: 'Adjust shot durations so they add up to seconds.',
+    });
+  }
+
+  // 5. Whip transitions & framing runs & dialogue checks
+  let whipCount = 0;
+  let lineCount = 0;
+  let sameFramingRun = 1;
+  let anyBengaliLine = false;
+  let anyNonEmptyLine = false;
+
+  if (spec.shots.length > 0 && spec.shots[0].seconds > 3.2) {
+    issues.push({
+      code: 'LONG_FIRST_SHOT',
+      severity: 'warning',
+      path: 'shots[0].seconds',
+      message: `Opening shot is ${spec.shots[0].seconds}s (> 3.2s hook guideline).`,
+      hint: 'Shorten the first shot to 1.8–3.0s for a stronger opening hook.',
+    });
+  }
+
+  // Cumulative frame ranges for frame-accurate overlap & line fit checks
+  const totalFrames = Math.round(spec.seconds * 30);
+  let cumSec = 0;
+  let prevFrameEnd = 0;
+
+  // Per-actor walk frame intervals for locomotion overlap across shots
+  const actorWalkFrames = new Map<string, Array<{ f0: number; f1: number; path: string }>>();
+
+  for (let sIdx = 0; sIdx < spec.shots.length; sIdx++) {
+    const shot = spec.shots[sIdx];
+    const shotPath = `shots[${sIdx}]`;
+
+    cumSec += shot.seconds;
+    const shotStart = prevFrameEnd;
+    const shotEnd =
+      sIdx === spec.shots.length - 1
+        ? totalFrames
+        : Math.min(totalFrames, Math.round(cumSec * 30));
+    prevFrameEnd = shotEnd;
+    const shotFrameLen = Math.max(1, shotEnd - shotStart);
+
+    // Focus validation
+    if (shot.focus !== 'group') {
+      const isActor = actorIds.has(shot.focus);
+      const isAnchor = Boolean(setDef && anchors[shot.focus]);
+      if (!isActor && !isAnchor) {
+        issues.push({
+          code: 'UNKNOWN_ANCHOR',
+          severity: 'error',
+          path: `${shotPath}.focus`,
+          message: `Focus "${shot.focus}" is not "group", a cast actor id, or a set anchor.`,
+          hint: 'Use "group", an actor id, or a set anchor id.',
+        });
+      }
+    }
+
+    // Framing run warning
+    if (sIdx > 0) {
+      if (shot.framing === spec.shots[sIdx - 1].framing) {
+        sameFramingRun++;
+        if (sameFramingRun === 4) {
+          issues.push({
+            code: 'SAME_FRAMING_RUN',
+            severity: 'warning',
+            path: `${shotPath}.framing`,
+            message: `4+ consecutive shots use "${shot.framing}" framing.`,
+            hint: 'Mix wide, medium, and close framings for visual variety.',
+          });
+        }
+      } else {
+        sameFramingRun = 1;
+      }
+    }
+
+    // Whip transition count (ignored on shot 0)
+    if (sIdx > 0 && shot.transition === 'whip') {
+      whipCount++;
+      if (whipCount > LIMITS.maxWhips) {
+        issues.push({
+          code: 'TOO_MANY_WHIPS',
+          severity: 'error',
+          path: `${shotPath}.transition`,
+          message: `More than ${LIMITS.maxWhips} whip transitions in one short.`,
+          hint: 'Switch extra transitions to "cut".',
+        });
+      }
+    }
+
+    // Per-shot walk normalized ranges for intra-shot overlap check
+    const shotWalkRanges = new Map<string, Array<{ a0: number; a1: number; path: string }>>();
+
+    for (let aIdx = 0; aIdx < shot.acts.length; aIdx++) {
+      const act = shot.acts[aIdx];
+      const actPath = `${shotPath}.acts[${aIdx}]`;
+
+      if (!actorIds.has(act.actor)) {
+        issues.push({
+          code: 'UNKNOWN_ACTOR',
+          severity: 'error',
+          path: `${actPath}.actor`,
+          message: `Act references unknown actor "${act.actor}".`,
+        });
+      }
+
+      const target = act.to;
+      if (NEEDS_TARGET_ACTS.has(act.do)) {
+        if (!target || target.trim().length === 0) {
+          issues.push({
+            code: 'ACT_NEEDS_TARGET',
+            severity: 'error',
+            path: `${actPath}.to`,
+            message: `Action "${act.do}" requires a "to" target.`,
+          });
+        } else if (act.do === 'walk') {
+          if (actorIds.has(target) && (!setDef || !anchors[target])) {
+            issues.push({
+              code: 'ACT_TARGET_INVALID',
+              severity: 'error',
+              path: `${actPath}.to`,
+              message: `Walk target "${target}" is an actor id, but "walk" requires a set anchor id.`,
+              hint: `Pick an anchor on ${spec.setId}: ${Object.keys(anchors).join(', ')}.`,
+            });
+          } else if (setDef && !anchors[target]) {
+            issues.push({
+              code: 'UNKNOWN_ANCHOR',
+              severity: 'error',
+              path: `${actPath}.to`,
+              message: `Unknown walk target anchor "${target}" on set "${spec.setId}".`,
+            });
+          }
+        } else {
+          // point / look / turn accept anchor id OR actor id
+          const validTarget = actorIds.has(target) || Boolean(setDef && anchors[target]);
+          if (setDef && !validTarget) {
+            issues.push({
+              code: 'UNKNOWN_ANCHOR',
+              severity: 'error',
+              path: `${actPath}.to`,
+              message: `Target "${target}" for "${act.do}" is neither an actor id nor an anchor id.`,
+            });
+          }
+        }
+      }
+
+      const defWin = DEFAULT_ACT_WINDOW[act.do];
+      const at = act.at ?? defWin.at;
+      const span = act.span ?? defWin.span;
+      const a0 = at;
+      const a1 = Math.min(1, at + span);
+
+      if (act.do === 'walk') {
+        // Overlap within shot
+        const existingNorm = shotWalkRanges.get(act.actor) ?? [];
+        for (const prev of existingNorm) {
+          if (a0 < prev.a1 - 1e-6 && prev.a0 < a1 - 1e-6) {
+            issues.push({
+              code: 'LOCOMOTION_OVERLAP',
+              severity: 'error',
+              path: actPath,
+              message: `Actor "${act.actor}" has overlapping walk acts in shot ${sIdx}.`,
+            });
+            break;
+          }
+        }
+        existingNorm.push({ a0, a1, path: actPath });
+        shotWalkRanges.set(act.actor, existingNorm);
+
+        // Overlap in frame space
+        const wf0 = shotStart + Math.round(a0 * shotFrameLen);
+        const wf1 = Math.max(wf0 + 1, shotStart + Math.round(a1 * shotFrameLen));
+        const existingFrames = actorWalkFrames.get(act.actor) ?? [];
+        for (const prev of existingFrames) {
+          if (wf0 < prev.f1 && prev.f0 < wf1) {
+            issues.push({
+              code: 'LOCOMOTION_OVERLAP',
+              severity: 'error',
+              path: actPath,
+              message: `Actor "${act.actor}" walk frame window [${wf0}, ${wf1}] overlaps an earlier walk.`,
+            });
+            break;
+          }
+        }
+        existingFrames.push({ f0: wf0, f1: wf1, path: actPath });
+        actorWalkFrames.set(act.actor, existingFrames);
+
+        // Speed check & position tracking
+        if (target && anchors[target]) {
+          const dest = anchors[target].pos;
+          const prevPos = actorPosXZ.get(act.actor);
+          if (prevPos) {
+            const dist = Math.hypot(dest[0] - prevPos[0], dest[2] - prevPos[1]);
+            const walkSec = shot.seconds * Math.max(0.05, span);
+            const speed = dist / walkSec;
+            if (speed > WALK_SPEED_LIMIT_M_PER_S) {
+              issues.push({
+                code: 'WALK_TOO_FAST',
+                severity: 'error',
+                path: actPath,
+                message: `Walk distance ${dist.toFixed(2)}m in ${walkSec.toFixed(2)}s (${speed.toFixed(2)} m/s) exceeds ${WALK_SPEED_LIMIT_M_PER_S} m/s.`,
+                hint: 'Increase shot.seconds, widen walk span, or pick a closer anchor.',
+              });
+            }
+          }
+          actorPosXZ.set(act.actor, [dest[0], dest[2]]);
+          actorAnchor.set(act.actor, target);
+        }
+      }
+    }
+
+    // Line checks
+    if (shot.line) {
+      lineCount++;
+      const trimmed = shot.line.text.trim();
+      if (trimmed.length > 0) {
+        anyNonEmptyLine = true;
+        if (BENGALI_CHAR_RE.test(trimmed)) {
+          anyBengaliLine = true;
+          if (spec.language === 'en') {
+            issues.push({
+              code: 'LANGUAGE_MISMATCH',
+              severity: 'warning',
+              path: `${shotPath}.line.text`,
+              message: 'Line contains Bengali script while language is "en".',
+            });
+          }
+        }
+      }
+
+      if (!actorIds.has(shot.line.actor)) {
+        issues.push({
+          code: 'UNKNOWN_ACTOR',
+          severity: 'error',
+          path: `${shotPath}.line.actor`,
+          message: `Line references unknown actor "${shot.line.actor}".`,
+        });
+      }
+
+      const win = lineWindowForShot(shotStart, shotEnd, shot.line.at ?? 0.08);
+      const cues = wordsForLine(trimmed, win.f0, win.f1);
+      const winSec = Math.max(0.1, (win.f1 - win.f0) / 30);
+      const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
+      if (cues === null || wordCount / winSec > LIMITS.maxWordsPerSecond) {
+        issues.push({
+          code: 'LINE_TOO_LONG',
+          severity: 'error',
+          path: `${shotPath}.line.text`,
+          message: `Line has too many words (${wordCount}) for ${shot.seconds}s shot (max ${LIMITS.maxWordsPerSecond} words/s and >= 8f/word).`,
+          hint: 'Shorten the line or lengthen the shot.',
+        });
+      }
+
+      // Speaker visibility warning
+      const speakerAtAnchor = actorAnchor.get(shot.line.actor);
+      const focusCoversSpeaker =
+        shot.focus === 'group' ||
+        shot.focus === shot.line.actor ||
+        (speakerAtAnchor !== undefined && shot.focus === speakerAtAnchor);
+      if (!focusCoversSpeaker && shot.framing !== 'wide') {
+        issues.push({
+          code: 'SPEAKER_NOT_VISIBLE',
+          severity: 'warning',
+          path: `${shotPath}.focus`,
+          message: `Speaker "${shot.line.actor}" may not be framed when focus is "${shot.focus}" (${shot.framing}).`,
+          hint: 'Focus on the speaker, "group", or use "wide" framing.',
+        });
+      }
+    }
+  }
+
+  if (lineCount === 0) {
+    issues.push({
+      code: 'NO_DIALOGUE',
+      severity: 'warning',
+      path: 'shots',
+      message: 'None of the shots have dialogue lines.',
+      hint: 'Add at least 2 spoken lines for subtitle pacing.',
+    });
+  } else if (spec.language === 'bn' && anyNonEmptyLine && !anyBengaliLine) {
+    issues.push({
+      code: 'LANGUAGE_MISMATCH',
+      severity: 'warning',
+      path: 'language',
+      message: 'Language is "bn" but no dialogue line contains Bengali script.',
+    });
+  }
+
+  if (spec.shots.length > 0) {
+    const lastShot = spec.shots[spec.shots.length - 1];
+    if (lastShot.acts.length === 0 && !lastShot.line) {
+      issues.push({
+        code: 'STATIC_ENDING',
+        severity: 'warning',
+        path: `shots[${spec.shots.length - 1}]`,
+        message: 'Final shot has no acts and no dialogue line.',
+        hint: 'Add a closing reaction, wave, nod, or final line.',
+      });
+    }
+  }
+
+  return issues;
+}

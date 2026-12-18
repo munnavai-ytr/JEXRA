@@ -4,6 +4,7 @@ import '@fontsource/montserrat/800.css';
 import '@fontsource/noto-sans-bengali/800.css';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
 import {
   Activity,
   AlertTriangle,
@@ -20,7 +21,8 @@ import {
 } from '@/lib/shortkit/engine/scenes/setScene';
 import { getSet } from '@/lib/shortkit/engine/sets/registry';
 import type { SetHour } from '@/lib/shortkit/engine/sets/types';
-import { getDemo } from '@/lib/shortkit/engine/demos';
+import { getDemo, listDemos } from '@/lib/shortkit/engine/demos';
+import { loadGeneratedDemo } from '@/lib/shortkit/spec/storage';
 import { getCastMember } from '@/lib/shortkit/engine/cast/cast';
 import { actorGroundD, actorPose } from '@/lib/shortkit/engine/acting/actions';
 import { createCompositor, type Compositor } from '@/lib/shortkit/engine/compose';
@@ -49,9 +51,9 @@ import {
   type DeterminismRunResult,
 } from '@/lib/shortkit/engine/determinism';
 import {
-  EXPORT_DURATIONS,
   EXPORT_RESOLUTIONS,
   estimateFileSizeMb,
+  resolveExportFrames,
   type ExportDurationId,
   type ExportResolutionId,
 } from '@/lib/shortkit/engine/export/mp4Helpers';
@@ -166,6 +168,7 @@ function buildDemoSceneActors(demoId: string): {
   actors: SetSceneActor[];
   words: WordCue[];
   defaultCam: (F: number) => CamFrame;
+  frames: number;
 } {
   const demo = getDemo(demoId);
   const actors: SetSceneActor[] = demo.actors.map((track) => {
@@ -181,6 +184,7 @@ function buildDemoSceneActors(demoId: string): {
     actors,
     words: demo.words,
     defaultCam: (F: number) => evalTrack(demo.track, F) as CamFrame,
+    frames: demo.frames,
   };
 }
 
@@ -226,13 +230,20 @@ export function StudioTest() {
     readInterruptedJob()
   );
 
+  const [demoRevision, setDemoRevision] = useState<number>(0);
+  const [scriptLoadError, setScriptLoadError] = useState<string | null>(null);
   const [activeDemoId, setActiveDemoId] = useState<string | null>(null);
   const [selectedSetId, setSelectedSetId] = useState<string>('pirate-deck');
   const selectedSet = useMemo(() => getSet(selectedSetId), [selectedSetId]);
-  const activeDemo = useMemo(
-    () => (activeDemoId ? getDemo(activeDemoId) : null),
-    [activeDemoId]
-  );
+  const demos = useMemo(() => {
+    void demoRevision;
+    return listDemos();
+  }, [demoRevision]);
+  const activeDemo = useMemo(() => {
+    void demoRevision;
+    return activeDemoId ? getDemo(activeDemoId) : null;
+  }, [activeDemoId, demoRevision]);
+  const storyFrames = activeDemo ? activeDemo.frames : 300;
 
   const [frame, setFrame] = useState<number>(120);
   const [playing, setPlaying] = useState<boolean>(false);
@@ -313,6 +324,23 @@ export function StudioTest() {
     subtitlesOn,
     banglaSample,
   });
+
+  // Load any saved generated ShortSpec once on mount (without auto-selecting it)
+  useEffect(() => {
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      const res = loadGeneratedDemo();
+      if (res.error) {
+        setScriptLoadError(res.error);
+      } else if (res.story) {
+        setDemoRevision((v) => v + 1);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Lazily instantiate SafetyGuard on mount & dispose on unmount
   useEffect(() => {
@@ -496,6 +524,7 @@ export function StudioTest() {
       const scene = await createSetScene({
         setId: currentSetId,
         scale,
+        frames: demoConfig?.frames,
         actors: demoConfig?.actors,
         words: demoConfig?.words,
         defaultCam: demoConfig?.defaultCam,
@@ -841,6 +870,7 @@ export function StudioTest() {
     if (nextDemoId === null) {
       optsRef.current = { ...optsRef.current, demoId: null };
       setActiveDemoId(null);
+      if (exportDurationId === 'full') setExportDurationId('10s');
       return;
     }
 
@@ -850,6 +880,11 @@ export function StudioTest() {
     }
     frameRef.current = 0;
     setFrame(0);
+    if ((demo.generated || demo.frames !== 300) && exportDurationId === '10s') {
+      setExportDurationId('full');
+    } else if (!demo.generated && demo.frames === 300 && exportDurationId === 'full') {
+      setExportDurationId('10s');
+    }
     optsRef.current = {
       ...optsRef.current,
       setId: demo.setId,
@@ -963,6 +998,7 @@ export function StudioTest() {
       scale,
       antialias: extra?.antialias,
       shadow: extra?.shadow,
+      frames: demoConfig?.frames,
       actors: demoConfig?.actors,
       words: demoConfig?.words,
       defaultCam: demoConfig?.defaultCam,
@@ -1196,7 +1232,16 @@ export function StudioTest() {
 
   const handleEstimateExport = useCallback(async () => {
     const preset = EXPORT_RESOLUTIONS[exportResId];
-    const durPreset = EXPORT_DURATIONS[exportDurationId];
+    const currentStoryFrames = optsRef.current.demoId
+      ? getDemo(optsRef.current.demoId).frames
+      : 300;
+    const effectiveDurId: ExportDurationId =
+      exportDurationId === '2s'
+        ? '2s'
+        : currentStoryFrames !== 300
+          ? 'full'
+          : exportDurationId;
+    const targetFrames = resolveExportFrames(effectiveDurId, currentStoryFrames);
     setEstimatingExport(true);
     setExportError(null);
     setExportNotice(null);
@@ -1212,7 +1257,8 @@ export function StudioTest() {
           await tempScene.load();
           const comp = createCompositor(tempScene, preset.scale);
 
-          const sampleFrames = [100, 101, 102, 103, 104];
+          const maxIdx = Math.max(0, tempScene.frames - 1);
+          const sampleFrames = [100, 101, 102, 103, 104].map((f) => Math.min(maxIdx, f));
           const times: number[] = [];
           for (const f of sampleFrames) {
             const { ms } = comp.draw(f, getDynamicDrawOpts(f));
@@ -1220,13 +1266,13 @@ export function StudioTest() {
           }
           const warm = times.slice(1);
           const msPerFrame = warm.reduce((a, b) => a + b, 0) / warm.length;
-          const totalF = Math.min(tempScene.frames, durPreset.frames);
+          const totalF = Math.min(tempScene.frames, targetFrames);
           const estSec = (msPerFrame * totalF) / 1000;
           const estMb = estimateFileSizeMb(totalF, tempScene.fps, preset.bitrate);
 
           setExportEstimate({
             resId: exportResId,
-            durationId: exportDurationId,
+            durationId: effectiveDurId,
             estSec,
             estMb,
             msPerFrame,
@@ -1265,7 +1311,8 @@ export function StudioTest() {
       const targetHour = overrides?.hour ?? optsRef.current.hour;
 
       const preset = EXPORT_RESOLUTIONS[targetResId];
-      const durPreset = EXPORT_DURATIONS[targetDurId];
+      const targetDemo = targetDemoId ? getDemo(targetDemoId) : null;
+      const targetFrames = resolveExportFrames(targetDurId, targetDemo?.frames ?? 300);
 
       setExportError(null);
       setExportNotice(null);
@@ -1284,7 +1331,7 @@ export function StudioTest() {
             const demoConfig = targetDemoId ? buildDemoSceneActors(targetDemoId) : null;
             let activeExportJobId = overrides?.resumeJobId ?? '';
             let latestSeg = 0;
-            let totalSegs = Math.ceil(durPreset.frames / 60);
+            let totalSegs = Math.ceil(targetFrames / 60);
 
             const drawOptsForExport = (F: number) => {
               const demo = targetDemoId ? getDemo(targetDemoId) : null;
@@ -1305,12 +1352,13 @@ export function StudioTest() {
                 createSetScene({
                   setId: targetSetId,
                   scale: sc,
+                  frames: demoConfig?.frames,
                   actors: demoConfig?.actors,
                   words: demoConfig?.words,
                   defaultCam: demoConfig?.defaultCam,
                 }),
               scale: preset.scale,
-              frames: durPreset.frames,
+              frames: targetFrames,
               bitrate: preset.bitrate,
               gentle: targetGentle,
               segmentFrames: 60,
@@ -1498,13 +1546,40 @@ export function StudioTest() {
   return (
     <div className="mx-auto w-full max-w-md px-4 py-6 space-y-4">
       <header className="space-y-1">
-        <h1 className="text-xl font-display font-bold text-[var(--jx-text)]">
-          Story Engine Test
-        </h1>
+        <div className="flex items-center justify-between gap-2">
+          <h1 className="text-xl font-display font-bold text-[var(--jx-text)]">
+            Story Engine Test
+          </h1>
+          <Link
+            href="/studio-test/script"
+            className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-1.5 text-xs font-semibold text-[var(--jx-text)] hover:opacity-90 shrink-0"
+          >
+            Script lab →
+          </Link>
+        </div>
         <p className="text-xs text-[var(--jx-text-2)]">
           ডেভেলপার টেস্ট পেজ — ফোন-সেফ ইঞ্জিন কন্ট্রোল
         </p>
       </header>
+
+      {scriptLoadError && (
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-300 flex items-start justify-between gap-2"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span className="break-words">{scriptLoadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setScriptLoadError(null)}
+            className="text-[11px] font-semibold underline shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {interruptedJob && (
         <CrashRecoveryBanner
@@ -1533,6 +1608,7 @@ export function StudioTest() {
       )}
 
       <StudioSelectors
+        demos={demos}
         activeDemoId={activeDemoId}
         selectedSetId={selectedSetId}
         disabled={activeJob !== null}
@@ -1616,6 +1692,7 @@ export function StudioTest() {
         playing={playing}
         loop={loop}
         frame={frame}
+        totalFrames={storyFrames}
         disabled={anyBusy || Boolean(error)}
         autoPauseNotice={autoPauseNotice}
         onTogglePlay={handleTogglePlay}
@@ -1646,6 +1723,8 @@ export function StudioTest() {
       <StudioExportPanel
         resId={exportResId}
         durationId={exportDurationId}
+        storyFrames={storyFrames}
+        hasGeneratedStory={Boolean(activeDemo?.generated)}
         gentle={exportGentle}
         anyBusy={anyBusy}
         webgl2Available={webgl2Available}

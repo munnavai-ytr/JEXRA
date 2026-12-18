@@ -131,6 +131,7 @@ export const TransportPanel = React.memo(function TransportPanel({
   playing,
   loop,
   frame,
+  totalFrames = 300,
   disabled,
   autoPauseNotice,
   onTogglePlay,
@@ -142,6 +143,7 @@ export const TransportPanel = React.memo(function TransportPanel({
   playing: boolean;
   loop: boolean;
   frame: number;
+  totalFrames?: number;
   disabled: boolean;
   autoPauseNotice: string | null;
   onTogglePlay: () => void;
@@ -149,6 +151,9 @@ export const TransportPanel = React.memo(function TransportPanel({
   onSeek: (next: number) => void;
   onStopEngine: () => void;
 }) {
+  const maxFrame = Math.max(1, Math.round(totalFrames)) - 1;
+  const clampedFrame = Math.min(maxFrame, Math.max(0, frame));
+
   return (
     <section className="rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3">
       <div className="flex items-center gap-2">
@@ -200,16 +205,16 @@ export const TransportPanel = React.memo(function TransportPanel({
         <div className="flex items-center justify-between text-xs font-medium text-[var(--jx-text)]">
           <label htmlFor="studio-frame-slider">Timeline</label>
           <span className="font-mono text-[var(--jx-text-2)]">
-            {frame} / 299 · {formatFrameTime(frame, 30)}
+            {clampedFrame} / {maxFrame} · {formatFrameTime(clampedFrame, 30)}
           </span>
         </div>
         <input
           id="studio-frame-slider"
           type="range"
           min={0}
-          max={299}
+          max={maxFrame}
           step={1}
-          value={frame}
+          value={clampedFrame}
           disabled={!engineRunning || disabled}
           onChange={(e) => onSeek(Number(e.target.value))}
           className="w-full accent-[var(--jx-accent)] cursor-pointer disabled:opacity-50"

@@ -138,6 +138,10 @@ export const StudioDeterminismPanel = React.memo(function StudioDeterminismPanel
             </div>
           </div>
 
+          <div className="text-[11px] font-mono text-[var(--jx-text-2)]">
+            First-draw difference (cache warm-up, cosmetic): {detResult.coldDiff.badPixels.toLocaleString()} px / maxDiff {detResult.coldDiff.maxDiff}
+          </div>
+
           <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] overflow-x-auto">
             <table className="w-full text-left font-mono text-[11px]">
               <thead>

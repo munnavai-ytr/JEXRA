@@ -220,7 +220,9 @@ export async function exportMp4(opts: ExportMp4Opts): Promise<ExportMp4Result> {
           demoId: opts.jobMeta?.demoId ?? null,
           hour: opts.jobMeta?.hour ?? 'afternoon',
           resId: opts.jobMeta?.resId ?? '360p',
-          durationPreset: opts.jobMeta?.durationPreset ?? (total <= 60 ? '2s' : '10s'),
+          durationPreset:
+            opts.jobMeta?.durationPreset ??
+            (total <= 60 ? '2s' : total === 300 ? '10s' : 'full'),
           scale: opts.scale,
           width,
           height,

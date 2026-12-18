@@ -1,5 +1,5 @@
 export type ExportResolutionId = '360p' | '540p' | '720p' | '1080p';
-export type ExportDurationId = '2s' | '10s';
+export type ExportDurationId = '2s' | '10s' | 'full';
 
 export interface ExportResolutionPreset {
   id: ExportResolutionId;
@@ -65,7 +65,19 @@ export const EXPORT_DURATIONS: Record<ExportDurationId, ExportDurationPreset> = 
     label: 'Full 10 seconds (300f)',
     frames: 300,
   },
+  full: {
+    id: 'full',
+    label: 'Full story',
+    frames: 300,
+  },
 };
+
+export function resolveExportFrames(id: ExportDurationId, storyFrames = 300): number {
+  const total = Math.max(1, Math.round(Number.isFinite(storyFrames) ? storyFrames : 300));
+  if (id === '2s') return Math.min(60, total);
+  if (id === '10s') return Math.min(300, total);
+  return total;
+}
 
 export const H264_CODEC_CANDIDATES = [
   'avc1.42E01F',

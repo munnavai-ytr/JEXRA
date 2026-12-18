@@ -1,0 +1,120 @@
+import { z } from 'zod';
+import type { SpecIssue } from './issues';
+
+export const SPEC_VERSION = 1 as const;
+
+export const LIMITS = {
+  minSeconds: 10,
+  maxSeconds: 30,
+  minShots: 3,
+  maxShots: 14,
+  minShotSec: 1.5,
+  maxShotSec: 4.0,
+  maxActors: 3,
+  maxTitle: 60,
+  maxLineChars: 80,
+  maxWordsPerSecond: 3.0,
+  maxActsPerShot: 4,
+  maxNote: 160,
+  maxWhips: 2,
+} as const;
+
+export const FRAMING = ['wide', 'medium', 'close'] as const;
+export const SIDE = ['left', 'center', 'right'] as const;
+export const HEIGHT = ['low', 'eye', 'high'] as const;
+export const MOVE = ['push', 'pull', 'arcL', 'arcR', 'drift', 'shake'] as const;
+export const TRANSITION = ['cut', 'whip'] as const;
+// "talk" is NOT an act: the speaker of a shot's line talks automatically.
+export const ACT = [
+  'walk',
+  'point',
+  'look',
+  'turn',
+  'wave',
+  'nod',
+  'shakeHead',
+  'carry',
+] as const;
+
+const localId = z.string().regex(/^[a-z][a-z0-9_]{0,15}$/);
+
+export const ActSchema = z.object({
+  actor: localId,
+  do: z.enum(ACT),
+  to: z.string().min(1).max(24).optional(), // anchor id or actor id (required for walk/point/look/turn)
+  at: z.number().min(0).max(0.9).optional(), // start, fraction of the shot
+  span: z.number().min(0.1).max(1).optional(), // length, fraction of the shot
+  side: z.enum(['L', 'R']).optional(), // for point/wave/carry
+});
+
+export const LineSchema = z.object({
+  actor: localId,
+  text: z.string().min(1).max(LIMITS.maxLineChars),
+  at: z.number().min(0).max(0.6).optional(), // start, fraction of the shot (default 0.08)
+});
+
+export const ShotSchema = z.object({
+  seconds: z.number().min(LIMITS.minShotSec).max(LIMITS.maxShotSec),
+  framing: z.enum(FRAMING),
+  focus: z.string().min(1).max(24), // an actor id, an anchor id, or "group"
+  side: z.enum(SIDE).default('center'),
+  height: z.enum(HEIGHT).default('eye'),
+  move: z.enum(MOVE),
+  transition: z.enum(TRANSITION).default('cut'), // how this shot is entered (ignored for shot 0)
+  acts: z.array(ActSchema).max(LIMITS.maxActsPerShot).default([]),
+  line: LineSchema.optional(),
+});
+
+export const CastEntrySchema = z.object({
+  id: localId, // local actor id used inside shots
+  castId: z.string().min(1).max(24), // catalog cast id
+  start: z.string().min(1).max(24), // anchor id where the actor starts
+});
+
+export const ShortSpecSchema = z.object({
+  version: z.literal(SPEC_VERSION),
+  title: z.string().min(1).max(LIMITS.maxTitle),
+  language: z.enum(['en', 'bn']),
+  setId: z.string().min(1).max(24),
+  hour: z.enum(['afternoon', 'night', 'dawn']),
+  seconds: z.number().int().min(LIMITS.minSeconds).max(LIMITS.maxSeconds),
+  cast: z.array(CastEntrySchema).min(1).max(LIMITS.maxActors),
+  shots: z.array(ShotSchema).min(LIMITS.minShots).max(LIMITS.maxShots),
+  note: z.string().max(LIMITS.maxNote).optional(),
+});
+
+export type ActSpec = z.infer<typeof ActSchema>;
+export type LineSpec = z.infer<typeof LineSchema>;
+export type ShotSpec = z.infer<typeof ShotSchema>;
+export type CastEntrySpec = z.infer<typeof CastEntrySchema>;
+export type ShortSpec = z.infer<typeof ShortSpecSchema>;
+
+export function formatZodPath(path: readonly PropertyKey[]): string {
+  if (path.length === 0) return '(root)';
+  let out = '';
+  for (const seg of path) {
+    if (typeof seg === 'number') {
+      out += `[${seg}]`;
+    } else {
+      const key = String(seg);
+      out += out.length === 0 ? key : `.${key}`;
+    }
+  }
+  return out;
+}
+
+export function parseSpec(
+  raw: unknown
+): { ok: true; spec: ShortSpec } | { ok: false; issues: SpecIssue[] } {
+  const res = ShortSpecSchema.safeParse(raw);
+  if (res.success) {
+    return { ok: true, spec: res.data };
+  }
+  const issues: SpecIssue[] = res.error.issues.map((zi) => ({
+    code: `SCHEMA_${String(zi.code).toUpperCase()}`,
+    severity: 'error',
+    path: formatZodPath(zi.path),
+    message: zi.message,
+  }));
+  return { ok: false, issues };
+}

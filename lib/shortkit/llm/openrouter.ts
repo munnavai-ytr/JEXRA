@@ -1,0 +1,418 @@
+export type LlmErrorKind =
+  | 'auth'
+  | 'rate'
+  | 'network'
+  | 'timeout'
+  | 'model'
+  | 'parse'
+  | 'abort';
+
+export class LlmError extends Error {
+  readonly kind: LlmErrorKind;
+  readonly status?: number;
+
+  constructor(kind: LlmErrorKind, message: string, status?: number) {
+    super(message);
+    this.name = 'LlmError';
+    this.kind = kind;
+    this.status = status;
+  }
+}
+
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+export interface OpenRouterModel {
+  id: string;
+  name: string;
+  contextLength: number;
+  pricingPrompt: number;
+  pricingCompletion: number;
+  isFree: boolean;
+}
+
+const MODELS_URL = 'https://openrouter.ai/api/v1/models';
+const CHAT_URL = 'https://openrouter.ai/api/v1/chat/completions';
+const MODELS_CACHE_KEY = 'jexra.openrouter.models.v1';
+const MODELS_TTL_MS = 10 * 60 * 1000;
+const CHAT_TIMEOUT_MS = 90_000;
+
+let memModelsCache: { ts: number; models: OpenRouterModel[] } | null = null;
+
+export function clearModelsCache(): void {
+  memModelsCache = null;
+  try {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.removeItem(MODELS_CACHE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function redactSecret(text: string, key?: string): string {
+  let out = text.replace(/sk-or-v1-[A-Za-z0-9_-]+/g, '[redacted]');
+  const k = key?.trim();
+  if (k && k.length >= 6) {
+    out = out.split(k).join('[redacted]');
+  }
+  return out;
+}
+
+export function stripThinkingTags(text: string): string {
+  return text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+}
+
+function toNum(v: unknown): number {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string') {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n;
+  }
+  return 0;
+}
+
+export async function listModels(opts?: {
+  fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+  nowMs?: number;
+  forceRefresh?: boolean;
+}): Promise<OpenRouterModel[]> {
+  const now = opts?.nowMs ?? Date.now();
+  if (!opts?.forceRefresh && memModelsCache && now - memModelsCache.ts < MODELS_TTL_MS) {
+    return memModelsCache.models;
+  }
+
+  if (!opts?.forceRefresh && typeof window !== 'undefined') {
+    try {
+      const raw = window.sessionStorage.getItem(MODELS_CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { ts?: number; models?: OpenRouterModel[] };
+        if (
+          typeof parsed.ts === 'number' &&
+          now - parsed.ts < MODELS_TTL_MS &&
+          Array.isArray(parsed.models)
+        ) {
+          memModelsCache = { ts: parsed.ts, models: parsed.models };
+          return parsed.models;
+        }
+      }
+    } catch {
+      // ignore cache parse failures
+    }
+  }
+
+  const doFetch = opts?.fetchImpl ?? fetch;
+  let resp: Response;
+  try {
+    resp = await doFetch(MODELS_URL, {
+      method: 'GET',
+      signal: opts?.signal,
+    });
+  } catch (err) {
+    if (opts?.signal?.aborted) {
+      throw new LlmError('abort', 'Model list request cancelled.');
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new LlmError('network', `Failed to load OpenRouter models: ${redactSecret(msg)}`);
+  }
+
+  if (!resp.ok) {
+    throw new LlmError(
+      resp.status === 429 ? 'rate' : 'network',
+      `Failed to fetch OpenRouter models (HTTP ${resp.status}).`,
+      resp.status
+    );
+  }
+
+  let body: { data?: Array<Record<string, unknown>> };
+  try {
+    body = (await resp.json()) as { data?: Array<Record<string, unknown>> };
+  } catch {
+    throw new LlmError('parse', 'Invalid JSON returned from OpenRouter models endpoint.');
+  }
+
+  const items = Array.isArray(body.data) ? body.data : [];
+  const models: OpenRouterModel[] = [];
+
+  for (const item of items) {
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    if (!id) continue;
+    const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : id;
+    const contextLength = toNum(item.context_length);
+    const pricing = (item.pricing && typeof item.pricing === 'object'
+      ? item.pricing
+      : {}) as Record<string, unknown>;
+    const pricingPrompt = toNum(pricing.prompt);
+    const pricingCompletion = toNum(pricing.completion);
+    const isFree =
+      (pricingPrompt === 0 && pricingCompletion === 0) || id.endsWith(':free');
+    models.push({
+      id,
+      name,
+      contextLength,
+      pricingPrompt,
+      pricingCompletion,
+      isFree,
+    });
+  }
+
+  models.sort((a, b) => Number(b.isFree) - Number(a.isFree) || a.name.localeCompare(b.name));
+
+  memModelsCache = { ts: now, models };
+  try {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.setItem(MODELS_CACHE_KEY, JSON.stringify(memModelsCache));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+
+  return models;
+}
+
+interface ChatOnceResult {
+  content: string;
+  model: string;
+}
+
+async function chatOnce(opts: {
+  key: string;
+  model: string;
+  messages: ChatMessage[];
+  includeResponseFormat: boolean;
+  referer: string;
+  signal?: AbortSignal;
+  fetchImpl: typeof fetch;
+  timeoutMs: number;
+}): Promise<{ ok: true; res: ChatOnceResult } | { ok: false; err: LlmError; shouldRetryWithoutFormat: boolean; shouldRetryEmpty: boolean }> {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onCallerAbort = () => controller.abort();
+  if (opts.signal) {
+    if (opts.signal.aborted) {
+      return {
+        ok: false,
+        err: new LlmError('abort', 'Generation cancelled.'),
+        shouldRetryWithoutFormat: false,
+        shouldRetryEmpty: false,
+      };
+    }
+    opts.signal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, opts.timeoutMs);
+
+  try {
+    const payload: Record<string, unknown> = {
+      model: opts.model,
+      messages: opts.messages,
+      temperature: 0.4,
+      max_tokens: 2200,
+    };
+    if (opts.includeResponseFormat) {
+      payload.response_format = { type: 'json_object' };
+    }
+
+    let resp: Response;
+    try {
+      resp = await opts.fetchImpl(CHAT_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${opts.key}`,
+          'HTTP-Referer': opts.referer,
+          'X-Title': 'JEXRA Script Lab',
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (opts.signal?.aborted) {
+        return {
+          ok: false,
+          err: new LlmError('abort', 'Generation cancelled.'),
+          shouldRetryWithoutFormat: false,
+          shouldRetryEmpty: false,
+        };
+      }
+      if (timedOut) {
+        return {
+          ok: false,
+          err: new LlmError('timeout', 'OpenRouter request timed out (90s).'),
+          shouldRetryWithoutFormat: false,
+          shouldRetryEmpty: false,
+        };
+      }
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        err: new LlmError('network', `Network error: ${redactSecret(rawMsg, opts.key)}`),
+        shouldRetryWithoutFormat: false,
+        shouldRetryEmpty: false,
+      };
+    }
+
+    const rawText = await resp.text();
+    let parsedBody: Record<string, unknown> | null = null;
+    try {
+      parsedBody = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      parsedBody = null;
+    }
+
+    const bodyErrMsg =
+      parsedBody?.error && typeof parsedBody.error === 'object'
+        ? String((parsedBody.error as Record<string, unknown>).message ?? '')
+        : '';
+    const errDetail = redactSecret(bodyErrMsg || rawText.slice(0, 200), opts.key);
+
+    if (!resp.ok) {
+      if (resp.status === 401 || resp.status === 403) {
+        return {
+          ok: false,
+          err: new LlmError('auth', 'OpenRouter rejected the API key (check key & credits).', resp.status),
+          shouldRetryWithoutFormat: false,
+          shouldRetryEmpty: false,
+        };
+      }
+      if (resp.status === 429) {
+        return {
+          ok: false,
+          err: new LlmError('rate', 'OpenRouter rate limit reached. Wait a moment and retry.', 429),
+          shouldRetryWithoutFormat: false,
+          shouldRetryEmpty: false,
+        };
+      }
+
+      const mentionsFormat = /response_format|json_object|structured|unsupported/i.test(errDetail);
+      const canDropFormat =
+        opts.includeResponseFormat &&
+        (resp.status === 400 || resp.status === 404 || resp.status === 422 || mentionsFormat);
+
+      return {
+        ok: false,
+        err: new LlmError(
+          'model',
+          `Model request failed (HTTP ${resp.status}): ${errDetail || 'unknown error'}`,
+          resp.status
+        ),
+        shouldRetryWithoutFormat: canDropFormat,
+        shouldRetryEmpty: false,
+      };
+    }
+
+    if (parsedBody?.error) {
+      const mentionsFormat = /response_format|json_object|structured/i.test(errDetail);
+      return {
+        ok: false,
+        err: new LlmError('model', `OpenRouter error: ${errDetail || 'provider error'}`),
+        shouldRetryWithoutFormat: opts.includeResponseFormat && mentionsFormat,
+        shouldRetryEmpty: !mentionsFormat,
+      };
+    }
+
+    const choices = Array.isArray(parsedBody?.choices) ? parsedBody.choices : [];
+    const first = (choices[0] ?? {}) as Record<string, unknown>;
+    const msgObj = (first.message ?? {}) as Record<string, unknown>;
+    const rawContent = typeof msgObj.content === 'string' ? msgObj.content : '';
+    const cleaned = stripThinkingTags(rawContent);
+
+    if (!cleaned) {
+      return {
+        ok: false,
+        err: new LlmError('model', 'Model returned empty content.'),
+        shouldRetryWithoutFormat: false,
+        shouldRetryEmpty: true,
+      };
+    }
+
+    const resolvedModel =
+      typeof parsedBody?.model === 'string' && parsedBody.model.trim()
+        ? parsedBody.model.trim()
+        : opts.model;
+
+    return { ok: true, res: { content: cleaned, model: resolvedModel } };
+  } finally {
+    clearTimeout(timer);
+    if (opts.signal) {
+      opts.signal.removeEventListener('abort', onCallerAbort);
+    }
+  }
+}
+
+export async function chat(opts: {
+  key: string;
+  model: string;
+  messages: ChatMessage[];
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+  referer?: string;
+  timeoutMs?: number;
+}): Promise<ChatOnceResult> {
+  const key = opts.key.trim();
+  const model = opts.model.trim();
+  if (!key) {
+    throw new LlmError('auth', 'Enter your OpenRouter API key first.');
+  }
+  if (!model) {
+    throw new LlmError('model', 'Pick or enter an OpenRouter model ID first.');
+  }
+
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const referer =
+    opts.referer ??
+    (typeof window !== 'undefined' ? window.location.origin : 'https://jexra.app');
+  const timeoutMs = opts.timeoutMs ?? CHAT_TIMEOUT_MS;
+
+  const first = await chatOnce({
+    key,
+    model,
+    messages: opts.messages,
+    includeResponseFormat: true,
+    referer,
+    signal: opts.signal,
+    fetchImpl,
+    timeoutMs,
+  });
+
+  if (first.ok) return first.res;
+
+  if (first.shouldRetryWithoutFormat) {
+    const fallback = await chatOnce({
+      key,
+      model,
+      messages: opts.messages,
+      includeResponseFormat: false,
+      referer,
+      signal: opts.signal,
+      fetchImpl,
+      timeoutMs,
+    });
+    if (fallback.ok) return fallback.res;
+    throw fallback.err;
+  }
+
+  if (first.shouldRetryEmpty) {
+    const retry = await chatOnce({
+      key,
+      model,
+      messages: opts.messages,
+      includeResponseFormat: false,
+      referer,
+      signal: opts.signal,
+      fetchImpl,
+      timeoutMs,
+    });
+    if (retry.ok) return retry.res;
+    throw retry.err;
+  }
+
+  throw first.err;
+}

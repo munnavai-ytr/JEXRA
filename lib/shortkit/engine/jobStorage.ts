@@ -1,3 +1,4 @@
+import type { ExportDurationId } from './export/mp4Helpers';
 import type { SetHour } from './sets/types';
 
 export const JOB_STORAGE_KEY = 'jexra.job';
@@ -14,7 +15,7 @@ export interface ActiveJobRecord {
   hour: SetHour;
   sky2k?: boolean;
   resId?: string;
-  durationPreset?: '2s' | '10s';
+  durationPreset?: ExportDurationId;
   gentle?: boolean;
   totalFrames?: number;
   frame?: number;

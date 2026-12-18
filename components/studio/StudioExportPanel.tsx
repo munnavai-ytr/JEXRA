@@ -12,6 +12,7 @@ import {
   EXPORT_DURATIONS,
   EXPORT_RESOLUTIONS,
   estimateFileSizeMb,
+  resolveExportFrames,
   type ExportDurationId,
   type ExportResolutionId,
 } from '@/lib/shortkit/engine/export/mp4Helpers';
@@ -38,6 +39,8 @@ export interface ExportEstimateInfo {
 export const StudioExportPanel = React.memo(function StudioExportPanel({
   resId,
   durationId,
+  storyFrames = 300,
+  hasGeneratedStory = false,
   gentle,
   anyBusy,
   webgl2Available,
@@ -61,6 +64,8 @@ export const StudioExportPanel = React.memo(function StudioExportPanel({
 }: {
   resId: ExportResolutionId;
   durationId: ExportDurationId;
+  storyFrames?: number;
+  hasGeneratedStory?: boolean;
   gentle: boolean;
   anyBusy: boolean;
   webgl2Available: boolean;
@@ -83,9 +88,14 @@ export const StudioExportPanel = React.memo(function StudioExportPanel({
   onVideoDecodeError: (msg: string) => void;
 }) {
   const selectedPreset = EXPORT_RESOLUTIONS[resId];
-  const selectedDuration = EXPORT_DURATIONS[durationId];
+  const fullPresetId: ExportDurationId = hasGeneratedStory || storyFrames !== 300 ? 'full' : '10s';
+  const durationChoices: ExportDurationId[] = ['2s', fullPresetId];
+  const effectiveDurationId: ExportDurationId =
+    durationId === '2s' ? '2s' : fullPresetId;
+  const targetFrames = resolveExportFrames(effectiveDurationId, storyFrames);
+  const fullSec = Math.round(storyFrames / 30);
   const staticSizeMb = estimateFileSizeMb(
-    selectedDuration.frames,
+    targetFrames,
     30,
     selectedPreset.bitrate
   );
@@ -131,10 +141,14 @@ export const StudioExportPanel = React.memo(function StudioExportPanel({
         </div>
       )}
 
-      {/* Duration presets ('2s' test default vs '10s' full) */}
+      {/* Duration presets ('2s' test default vs '10s'/'full') */}
       <div className="grid grid-cols-2 gap-2">
-        {(['2s', '10s'] as ExportDurationId[]).map((id) => {
+        {durationChoices.map((id) => {
           const dur = EXPORT_DURATIONS[id];
+          const label =
+            id === 'full'
+              ? `Full story (${fullSec}s · ${storyFrames}f)`
+              : dur.label;
           return (
             <button
               key={id}
@@ -142,12 +156,12 @@ export const StudioExportPanel = React.memo(function StudioExportPanel({
               disabled={anyBusy}
               onClick={() => onDurationChange(id)}
               className={`min-h-[36px] rounded-xl px-2.5 py-1.5 text-xs font-semibold border transition-colors disabled:opacity-50 ${
-                durationId === id
+                effectiveDurationId === id
                   ? 'jexra-gradient border-transparent'
                   : 'bg-[var(--jx-surface-2)] border-[var(--jx-border)] text-[var(--jx-text)]'
               }`}
             >
-              {dur.label}
+              {label}
             </button>
           );
         })}
@@ -192,7 +206,7 @@ export const StudioExportPanel = React.memo(function StudioExportPanel({
             className="flex-1 min-h-[40px] rounded-xl jexra-gradient px-3 py-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
           >
             <Film className="w-4 h-4" />
-            <span>Export MP4 ({selectedDuration.frames}f)</span>
+            <span>Export MP4 ({targetFrames}f)</span>
           </button>
         )}
       </div>
@@ -205,9 +219,9 @@ export const StudioExportPanel = React.memo(function StudioExportPanel({
 
       {exportEstimate &&
         exportEstimate.resId === resId &&
-        exportEstimate.durationId === durationId && (
+        exportEstimate.durationId === effectiveDurationId && (
           <div className="text-[11px] font-mono text-[var(--jx-text-2)]">
-            5f estimate ({selectedPreset.label}, {selectedDuration.frames}f): ~
+            5f estimate ({selectedPreset.label}, {targetFrames}f): ~
             {exportEstimate.estSec.toFixed(1)}s ({exportEstimate.msPerFrame.toFixed(0)} ms/f) · ~
             {exportEstimate.estMb.toFixed(1)} MB
           </div>

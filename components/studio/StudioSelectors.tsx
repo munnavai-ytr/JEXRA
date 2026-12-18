@@ -2,22 +2,25 @@
 
 import React from 'react';
 import { Clapperboard, MapPin } from 'lucide-react';
-import { DEMO_LIST, getDemo } from '@/lib/shortkit/engine/demos';
+import { getDemo, listDemos, type DemoStory } from '@/lib/shortkit/engine/demos';
 import { SET_LIST, getSet } from '@/lib/shortkit/engine/sets/registry';
 
 export const StudioSelectors = React.memo(function StudioSelectors({
+  demos,
   activeDemoId,
   selectedSetId,
   disabled,
   onDemoSelect,
   onSetChange,
 }: {
+  demos?: DemoStory[];
   activeDemoId: string | null;
   selectedSetId: string;
   disabled: boolean;
   onDemoSelect: (id: string | null) => void;
   onSetChange: (id: string) => void;
 }) {
+  const demoItems = demos ?? listDemos();
   const activeDemo = activeDemoId ? getDemo(activeDemoId) : null;
   const selectedSet = getSet(selectedSetId);
 
@@ -27,9 +30,9 @@ export const StudioSelectors = React.memo(function StudioSelectors({
         <div className="flex items-center justify-between text-xs font-medium text-[var(--jx-text-2)]">
           <span className="flex items-center gap-1.5">
             <Clapperboard className="w-3.5 h-3.5" />
-            <span>10s Demo Story</span>
+            <span>Demo / Generated story</span>
           </span>
-          <span className="font-mono text-[11px]">
+          <span className="font-mono text-[11px] truncate max-w-[180px]">
             {activeDemo ? activeDemo.subtitle : 'Free set inspect'}
           </span>
         </div>
@@ -46,7 +49,7 @@ export const StudioSelectors = React.memo(function StudioSelectors({
           >
             Free set
           </button>
-          {DEMO_LIST.map((d) => (
+          {demoItems.map((d) => (
             <button
               key={d.id}
               type="button"
@@ -58,7 +61,7 @@ export const StudioSelectors = React.memo(function StudioSelectors({
                   : 'bg-[var(--jx-surface-2)] border-[var(--jx-border)] text-[var(--jx-text)]'
               }`}
             >
-              {d.title}
+              {d.generated ? `${d.title} (${Math.round(d.frames / 30)}s)` : d.title}
             </button>
           ))}
         </div>

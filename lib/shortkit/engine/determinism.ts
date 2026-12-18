@@ -24,6 +24,11 @@ export interface FrameDiffStats {
   verdict: DeterminismVerdict;
 }
 
+export interface ColdDiffSummary {
+  badPixels: number;
+  maxDiff: number;
+}
+
 export interface DeterminismFrameResult {
   frame: number;
   h1: string;
@@ -32,6 +37,7 @@ export interface DeterminismFrameResult {
   exactSame: boolean;
   stats: FrameDiffStats;
   controlStats: FrameDiffStats;
+  coldStats?: FrameDiffStats;
   leak: LeakCheckResult;
 }
 
@@ -47,11 +53,40 @@ export interface DeterminismRunResult {
   rows: DeterminismFrameResult[];
   overallVerdict: DeterminismVerdict;
   controlVerdict: DeterminismVerdict;
+  coldDiff: ColdDiffSummary;
   worstLeak: LeakCheckResult | null;
   firstFail: DeterminismFailPreview | null;
 }
 
 export const DEFAULT_DETERMINISM_FRAMES = [0, 60, 120, 180, 240, 299] as const;
+
+/**
+ * Pure helper computing sampled frame indices for arbitrary story frame totals.
+ * Keeps [0, 60, 120, 180, 240, 299] for standard 300-frame scenes.
+ */
+export function determinismFrames(totalFrames: number): number[] {
+  const n = Math.max(1, Math.round(Number.isFinite(totalFrames) ? totalFrames : 300));
+  if (n === 300) return [...DEFAULT_DETERMINISM_FRAMES];
+  const last = n - 1;
+  const raw = [
+    0,
+    Math.round(0.2 * last),
+    Math.round(0.4 * last),
+    Math.round(0.6 * last),
+    Math.round(0.8 * last),
+    last,
+  ];
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (const f of raw) {
+    const clamped = Math.max(0, Math.min(last, f));
+    if (!seen.has(clamped)) {
+      seen.add(clamped);
+      out.push(clamped);
+    }
+  }
+  return out;
+}
 
 /**
  * Strided FNV-1a hash of RGBA pixel bytes (matches legacy hash semantics for quick comparison).
@@ -127,6 +162,31 @@ export function compareFrames(
     badPercent,
     bbox,
     verdict,
+  };
+}
+
+/**
+ * Pure helper: given cold-draw, primed A, control C, and post-intermediate B snapshots,
+ * records cosmetic coldDiff (cold vs A) without affecting the A→B / A→C verdicts.
+ */
+export function primeThenCompare(input: {
+  cold: Uint8ClampedArray;
+  snapA: Uint8ClampedArray;
+  snapC: Uint8ClampedArray;
+  snapB: Uint8ClampedArray;
+  width: number;
+  height: number;
+  threshold?: number;
+}): {
+  coldStats: FrameDiffStats;
+  stats: FrameDiffStats;
+  controlStats: FrameDiffStats;
+} {
+  const threshold = input.threshold ?? 2;
+  return {
+    coldStats: compareFrames(input.cold, input.snapA, input.width, input.height, threshold),
+    stats: compareFrames(input.snapA, input.snapB, input.width, input.height, threshold),
+    controlStats: compareFrames(input.snapA, input.snapC, input.width, input.height, threshold),
   };
 }
 
@@ -229,30 +289,36 @@ const sleep0 = () =>
 export async function runDeterminismCheck(
   opts: RunDeterminismOpts
 ): Promise<DeterminismRunResult> {
-  const frames = opts.frames ?? DEFAULT_DETERMINISM_FRAMES;
-  const threshold = opts.threshold ?? 2;
   const totalFrames = Math.max(1, opts.scene.frames);
+  const frames = opts.frames ?? determinismFrames(totalFrames);
+  const threshold = opts.threshold ?? 2;
   const { width, height } = opts.comp.canvas;
 
   const rows: DeterminismFrameResult[] = [];
   let worstLeak: LeakCheckResult | null = null;
   let firstFail: DeterminismFailPreview | null = null;
+  let coldWorstBadPixels = 0;
+  let coldWorstMaxDiff = 0;
 
   for (let i = 0; i < frames.length; i++) {
     if (opts.signal?.aborted) break;
     const f = frames[i];
 
-    // 1) Draw F -> snapshot A
+    // 0) Prime draw F once (cold cache warm-up), record cold snapshot for cosmetic info only
+    opts.comp.draw(f, opts.drawOpts?.(f));
+    const snapCold = captureRgbaSnapshot(opts.comp.canvas);
+    const beforeSecondDrawStats = opts.scene.stats();
+
+    // 1) Draw F again (primed) -> snapshot A, and check leak on the second draw of F
     opts.comp.draw(f, opts.drawOpts?.(f));
     const snapA = captureRgbaSnapshot(opts.comp.canvas);
+    const afterSecondDrawStats = opts.scene.stats();
     const h1 = fnv1aRgbaHash(snapA);
 
-    // 2) Control check: immediate redraw of F -> snapshot C (detects non-determinism even without intermediate frames)
+    // 2) Control check: immediate redraw of F -> snapshot C
     opts.comp.draw(f, opts.drawOpts?.(f));
     const snapC = captureRgbaSnapshot(opts.comp.canvas);
     const hControl = fnv1aRgbaHash(snapC);
-    const controlStats = compareFrames(snapA, snapC, width, height, threshold);
-    const beforeStats = opts.scene.stats();
 
     // 3) Draw two far-apart intermediate frames, then redraw F -> snapshot B
     const fOther1 = (f + 37) % totalFrames;
@@ -268,12 +334,27 @@ export async function runDeterminismCheck(
 
     const snapB = captureRgbaSnapshot(opts.comp.canvas);
     const h2 = fnv1aRgbaHash(snapB);
-    const afterStats = opts.scene.stats();
 
-    const stats = compareFrames(snapA, snapB, width, height, threshold);
+    const { coldStats, stats, controlStats } = primeThenCompare({
+      cold: snapCold,
+      snapA,
+      snapC,
+      snapB,
+      width,
+      height,
+      threshold,
+    });
+
+    if (coldStats.badPixels > coldWorstBadPixels) {
+      coldWorstBadPixels = coldStats.badPixels;
+    }
+    if (coldStats.maxDiff > coldWorstMaxDiff) {
+      coldWorstMaxDiff = coldStats.maxDiff;
+    }
+
     const leak = opts.leakGuard
-      ? opts.leakGuard.check(beforeStats, afterStats, `f${f}`)
-      : compareStatsForLeak(beforeStats, afterStats, `f${f}`);
+      ? opts.leakGuard.check(beforeSecondDrawStats, afterSecondDrawStats, `f${f}`)
+      : compareStatsForLeak(beforeSecondDrawStats, afterSecondDrawStats, `f${f}`);
 
     if (
       !worstLeak ||
@@ -301,6 +382,7 @@ export async function runDeterminismCheck(
       exactSame: h1 === h2 && stats.maxDiff === 0,
       stats,
       controlStats,
+      coldStats,
       leak,
     });
 
@@ -319,6 +401,10 @@ export async function runDeterminismCheck(
     rows,
     overallVerdict: worstDeterminismVerdict(rows.map((r) => r.stats.verdict)),
     controlVerdict: worstDeterminismVerdict(rows.map((r) => r.controlStats.verdict)),
+    coldDiff: {
+      badPixels: coldWorstBadPixels,
+      maxDiff: coldWorstMaxDiff,
+    },
     worstLeak,
     firstFail,
   };

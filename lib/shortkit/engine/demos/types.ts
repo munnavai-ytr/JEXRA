@@ -14,4 +14,6 @@ export interface DemoStory {
   camMid: V3;
   words: WordCue[];
   actors: ActorTrack[];
+  lang?: 'en' | 'bn';
+  generated?: true;
 }

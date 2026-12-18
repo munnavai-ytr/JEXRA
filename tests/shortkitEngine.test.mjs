@@ -15,12 +15,14 @@ import {
   formatPerfTable,
 } from '../lib/shortkit/engine/perf.ts';
 import {
+  EXPORT_DURATIONS,
   EXPORT_RESOLUTIONS,
   H264_CODEC_CANDIDATES,
   bitrateForResolution,
   createEtaTracker,
   ensureEvenSize,
   estimateFileSizeMb,
+  resolveExportFrames,
 } from '../lib/shortkit/engine/export/mp4Helpers.ts';
 import { SET_LIST, SETS, getSet } from '../lib/shortkit/engine/sets/registry.ts';
 import { pirateDeckSet } from '../lib/shortkit/engine/sets/pirateDeck.ts';
@@ -32,7 +34,13 @@ import {
   actionEnd,
   actorGroundD,
 } from '../lib/shortkit/engine/acting/actions.ts';
-import { DEMO_LIST, getDemo } from '../lib/shortkit/engine/demos/index.ts';
+import {
+  DEMO_LIST,
+  getDemo,
+  listDemos,
+  registerDemo,
+  unregisterDemo,
+} from '../lib/shortkit/engine/demos/index.ts';
 import {
   classifyThrottle,
   nextSegment,
@@ -42,6 +50,8 @@ import {
 import {
   compareFrames,
   buildDiffMask,
+  determinismFrames,
+  primeThenCompare,
   worstDeterminismVerdict,
 } from '../lib/shortkit/engine/determinism.ts';
 import {
@@ -675,4 +685,75 @@ test('withTimeout propagates underlying rejection before deadline and clears tim
   }
 });
 
+test('primeThenCompare isolates cold warm-up diff from steady-state determinism verdict', () => {
+  const w = 10;
+  const h = 10;
+  const steady = new Uint8ClampedArray(w * h * 4).fill(100);
+  const cold = new Uint8ClampedArray(steady);
+  cold[0] = 200; // cosmetic warm-up diff on first draw only
 
+  const passRes = primeThenCompare({
+    cold,
+    snapA: steady,
+    snapC: steady,
+    snapB: steady,
+    width: w,
+    height: h,
+  });
+  assert.equal(passRes.coldStats.badPixels, 1);
+  assert.equal(passRes.coldStats.maxDiff, 100);
+  assert.equal(passRes.stats.verdict, 'DETERMINISTIC');
+  assert.equal(passRes.controlStats.verdict, 'DETERMINISTIC');
+
+  const brokenB = new Uint8ClampedArray(steady);
+  brokenB.fill(220);
+  const failRes = primeThenCompare({
+    cold,
+    snapA: steady,
+    snapC: steady,
+    snapB: brokenB,
+    width: w,
+    height: h,
+  });
+  assert.equal(failRes.stats.verdict, 'NOT DETERMINISTIC');
+});
+
+test('determinismFrames preserves 300f defaults and scales proportionally for longer/shorter stories', () => {
+  assert.deepEqual(determinismFrames(300), [0, 60, 120, 180, 240, 299]);
+  assert.deepEqual(determinismFrames(600), [0, 120, 240, 359, 479, 599]);
+  assert.deepEqual(determinismFrames(900), [0, 180, 360, 539, 719, 899]);
+});
+
+test('runtime demo registry registers, lists, fetches, and unregisters generated stories', () => {
+  const baseCount = DEMO_LIST.length;
+  assert.equal(listDemos().length, baseCount);
+
+  const customStory = {
+    ...getDemo('pirate-demo'),
+    id: 'spec-test-story',
+    title: 'Spec Test Story',
+    frames: 600,
+    generated: true,
+  };
+
+  registerDemo(customStory);
+  try {
+    assert.equal(listDemos().length, baseCount + 1);
+    assert.equal(getDemo('spec-test-story').title, 'Spec Test Story');
+    assert.equal(getDemo('spec-test-story').frames, 600);
+  } finally {
+    unregisterDemo('spec-test-story');
+  }
+
+  assert.equal(listDemos().length, baseCount);
+  assert.throws(() => getDemo('spec-test-story'));
+});
+
+test('resolveExportFrames handles 2s, 10s, and full duration presets across story lengths', () => {
+  assert.equal(EXPORT_DURATIONS.full.id, 'full');
+  assert.equal(resolveExportFrames('2s', 600), 60);
+  assert.equal(resolveExportFrames('10s', 600), 300);
+  assert.equal(resolveExportFrames('full', 600), 600);
+  assert.equal(resolveExportFrames('full', 900), 900);
+  assert.equal(resolveExportFrames('10s', 180), 180);
+});
