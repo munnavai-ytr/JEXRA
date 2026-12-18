@@ -106,3 +106,39 @@ export function goldRing(light: V3): THREE.Object3D {
   g.add(new THREE.Mesh(new THREE.TorusGeometry(0.075, 0.046, 10, 32), inkMat(INK, THREE.BackSide)), new THREE.Mesh(new THREE.TorusGeometry(0.075, 0.024, 10, 32), gold));
   cache.set(k, g); return g.clone();
 }
+
+export function propCacheSize(): number {
+  return cache.size;
+}
+
+export function clearPropCaches(): void {
+  const disposed = new Set<{ dispose: () => void }>();
+  const disposeOnce = (res: unknown) => {
+    if (!res || typeof res !== "object" || res === LENS_MAT) return;
+    const item = res as { dispose?: () => void };
+    if (typeof item.dispose === "function" && !disposed.has(item as { dispose: () => void })) {
+      disposed.add(item as { dispose: () => void });
+      item.dispose();
+    }
+  };
+  for (const root of cache.values()) {
+    root.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      disposeOnce(mesh.geometry);
+      const rawMat = mesh.material;
+      if (!rawMat) return;
+      const mats = Array.isArray(rawMat) ? rawMat : [rawMat];
+      for (const mat of mats) {
+        if (mat === LENS_MAT) continue;
+        const maybeMat = mat as {
+          uniforms?: { uMap?: { value?: unknown } };
+          map?: unknown;
+        };
+        disposeOnce(maybeMat.uniforms?.uMap?.value);
+        disposeOnce(maybeMat.map);
+        disposeOnce(mat);
+      }
+    });
+  }
+  cache.clear();
+}

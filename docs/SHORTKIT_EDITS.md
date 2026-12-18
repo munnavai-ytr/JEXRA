@@ -15,3 +15,12 @@ Edits made to vendored files from `cartoon-shorts-kit` inside `lib/shortkit/`:
 
 4. `lib/shortkit/examples/pirate_ship/lights.ts`
    - S3 (Milestone 1): Added `export const shadowRes = { v: 2048 as 0 | 1024 | 2048 | 4096 };` and passed `map: shadowRes.v || 1024` (disabling shadow casting/map when `0`) so `pirateScene` and `setScene` can control shadow resolution without allocating a 4096×4096 shadow map by default on mobile.
+
+5. `lib/shortkit/kit/character/build.ts`
+   - V1.1 (H4): Additive exports `characterCacheSize()` and `clearCharacterCaches()` to inspect and dispose module-scoped `cache` geometries, materials, and `uniforms.uMap` / `map` textures when unloading scenes. Zero behavior change.
+
+6. `lib/shortkit/kit/character/hats.ts`
+   - V1.1 (H4): Additive exports `hatCacheSize()` and `clearHatCaches()` to inspect and dispose cached `THREE.Object3D` geometries, materials, and textures. Zero behavior change.
+
+7. `lib/shortkit/kit/character/props3.ts`
+   - V1.1 (H4): Additive exports `propCacheSize()` and `clearPropCaches()` to inspect and dispose cached prop geometries, materials, and textures (preserving shared `LENS_MAT`). Zero behavior change.

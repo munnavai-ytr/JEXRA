@@ -118,3 +118,38 @@ export function makeHair(p: Hair, light: V3): THREE.Object3D {
   }
   cache.set(k, g); return g.clone();
 }
+
+export function hatCacheSize(): number {
+  return cache.size;
+}
+
+export function clearHatCaches(): void {
+  const disposed = new Set<{ dispose: () => void }>();
+  const disposeOnce = (res: unknown) => {
+    if (!res || typeof res !== "object") return;
+    const item = res as { dispose?: () => void };
+    if (typeof item.dispose === "function" && !disposed.has(item as { dispose: () => void })) {
+      disposed.add(item as { dispose: () => void });
+      item.dispose();
+    }
+  };
+  for (const root of cache.values()) {
+    root.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      disposeOnce(mesh.geometry);
+      const rawMat = mesh.material;
+      if (!rawMat) return;
+      const mats = Array.isArray(rawMat) ? rawMat : [rawMat];
+      for (const mat of mats) {
+        const maybeMat = mat as {
+          uniforms?: { uMap?: { value?: unknown } };
+          map?: unknown;
+        };
+        disposeOnce(maybeMat.uniforms?.uMap?.value);
+        disposeOnce(maybeMat.map);
+        disposeOnce(mat);
+      }
+    });
+  }
+  cache.clear();
+}

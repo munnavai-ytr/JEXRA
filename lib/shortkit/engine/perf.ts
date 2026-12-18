@@ -46,6 +46,10 @@ export const PERF_LAB_CONFIGS: PerfConfig[] = [
   { id: 'ship-only', label: 'ship only (540, no-AA)', scale: 0.5, shadow: 2048, antialias: false, layers: { ...ALL_LAYERS, sky: false, sea: false, ship: true, chars: false, ink: true } },
 ];
 
+export const PERF_LAB_CONFIGS_PHONE: PerfConfig[] = PERF_LAB_CONFIGS.filter(
+  (cfg) => cfg.id !== 'baseline'
+);
+
 export const PERF_FRAMES: number[] = Array.from({ length: 30 }, (_, i) => 100 + i);
 export const PERF_WARMUP_COUNT = 3;
 

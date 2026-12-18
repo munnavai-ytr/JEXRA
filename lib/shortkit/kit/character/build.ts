@@ -378,3 +378,30 @@ export function buildCharacter(pose: Pose3, sty: Style3, env: Env): THREE.Group 
 export function disposeCharacter(g: THREE.Object3D) {
   for (const b of (g.userData.trash ?? []) as { dispose: () => void }[]) b.dispose();
 }
+
+export function characterCacheSize(): number {
+  return cache.size;
+}
+
+export function clearCharacterCaches(): void {
+  const disposed = new Set<{ dispose: () => void }>();
+  const disposeOnce = (res: unknown) => {
+    if (!res || typeof res !== "object") return;
+    const item = res as { dispose?: () => void };
+    if (typeof item.dispose === "function" && !disposed.has(item as { dispose: () => void })) {
+      disposed.add(item as { dispose: () => void });
+      item.dispose();
+    }
+  };
+  for (const val of cache.values()) {
+    if (!val || typeof val !== "object") continue;
+    const maybeMat = val as {
+      uniforms?: { uMap?: { value?: unknown } };
+      map?: unknown;
+    };
+    disposeOnce(maybeMat.uniforms?.uMap?.value);
+    disposeOnce(maybeMat.map);
+    disposeOnce(val);
+  }
+  cache.clear();
+}

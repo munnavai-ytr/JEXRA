@@ -6,14 +6,30 @@ import { evalTrack, trackCuts, trackSweeps } from '../lib/shortkit/engine/camera
 import { pirateDemoTrack } from '../lib/shortkit/engine/camera/demo.ts';
 import { checkTrack } from '../lib/shortkit/engine/camera/check.ts';
 import * as THREE from 'three';
-import { applyCharacterLight } from '../lib/shortkit/engine/lightFix.ts';
+import {
+  LIGHT_KEY_STEP,
+  applyCharacterLight,
+  quantizeLight,
+} from '../lib/shortkit/engine/lightFix.ts';
 import { compareStatsForLeak, createLeakGuard } from '../lib/shortkit/engine/leakGuard.ts';
 import {
   PERF_LAB_CONFIGS,
+  PERF_LAB_CONFIGS_PHONE,
   PERF_FRAMES,
   aggregatePerfSamples,
   formatPerfTable,
 } from '../lib/shortkit/engine/perf.ts';
+import {
+  RESOURCE_BUDGET,
+  checkResourceBudget,
+} from '../lib/shortkit/engine/budget.ts';
+import {
+  MAX_DIAG_EVENTS,
+  diagClear,
+  diagLog,
+  diagSnapshot,
+  formatDiag,
+} from '../lib/shortkit/engine/diag.ts';
 import {
   EXPORT_DURATIONS,
   EXPORT_RESOLUTIONS,
@@ -756,4 +772,77 @@ test('resolveExportFrames handles 2s, 10s, and full duration presets across stor
   assert.equal(resolveExportFrames('full', 600), 600);
   assert.equal(resolveExportFrames('full', 900), 900);
   assert.equal(resolveExportFrames('10s', 180), 180);
+});
+
+test('quantizeLight normalizes -0, bounds error <= step/2, and keeps distinct keys bounded on rocking waves', () => {
+  const zeroVec = quantizeLight(new THREE.Vector3(-0.001, 1, -0.04));
+  assert.equal(Object.is(zeroVec[0], -0), false);
+  assert.equal(Object.is(zeroVec[2], -0), false);
+  assert.deepEqual(zeroVec, [0, 1, 0]);
+
+  const keys = new Set();
+  for (let f = 0; f < 900; f++) {
+    // Realistic deck roll/pitch oscillation (~±3.4° roll, ±2.3° pitch around ship key light)
+    const roll = 0.06 * Math.sin(f * 0.05);
+    const pitch = 0.04 * Math.cos(f * 0.037);
+    const raw = new THREE.Vector3(0.45, 0.78, 0.43)
+      .applyAxisAngle(new THREE.Vector3(0, 0, 1), roll)
+      .applyAxisAngle(new THREE.Vector3(1, 0, 0), pitch)
+      .normalize();
+
+    const q = quantizeLight(raw, LIGHT_KEY_STEP);
+    assert.ok(Math.abs(q[0] - raw.x) <= LIGHT_KEY_STEP / 2 + 1e-9);
+    assert.ok(Math.abs(q[1] - raw.y) <= LIGHT_KEY_STEP / 2 + 1e-9);
+    assert.ok(Math.abs(q[2] - raw.z) <= LIGHT_KEY_STEP / 2 + 1e-9);
+    keys.add(q.join(','));
+  }
+
+  assert.ok(
+    keys.size <= 12,
+    `Expected <= 12 distinct quantized light keys across 900 rocking frames, got ${keys.size}`
+  );
+});
+
+test('checkResourceBudget enforces texture and geometry limits and PERF_LAB_CONFIGS_PHONE skips baseline', () => {
+  assert.equal(checkResourceBudget({ textures: RESOURCE_BUDGET.textures, geometries: RESOURCE_BUDGET.geometries }).ok, true);
+
+  const overTex = checkResourceBudget({ textures: RESOURCE_BUDGET.textures + 1, geometries: 100 });
+  assert.equal(overTex.ok, false);
+  assert.match(overTex.reason ?? '', /Textures/);
+
+  const overGeo = checkResourceBudget({ textures: 50, geometries: RESOURCE_BUDGET.geometries + 5 });
+  assert.equal(overGeo.ok, false);
+  assert.match(overGeo.reason ?? '', /Geometries/);
+
+  assert.equal(PERF_LAB_CONFIGS_PHONE.length, PERF_LAB_CONFIGS.length - 1);
+  assert.equal(PERF_LAB_CONFIGS_PHONE.some((c) => c.id === 'baseline'), false);
+});
+
+test('diag ring buffer caps at 60 events, preserves order, and scrubs secrets & query strings', () => {
+  diagClear();
+  for (let i = 0; i < MAX_DIAG_EVENTS + 15; i++) {
+    diagLog(
+      'info',
+      `Event #${i} https://example.com/api?key=secret123 sk-or-v1-leaked9999`,
+      { apiKey: 'sk-or-v1-shouldredact', step: i },
+      1_700_000_000_000 + i * 1000
+    );
+  }
+
+  const snap = diagSnapshot();
+  assert.equal(snap.length, MAX_DIAG_EVENTS);
+  assert.match(snap[0].message, /Event #15/);
+  assert.match(snap[snap.length - 1].message, /Event #74/);
+
+  for (const evt of snap) {
+    assert.equal(evt.message.includes('secret123'), false);
+    assert.equal(evt.message.includes('sk-or-v1-leaked9999'), false);
+    assert.equal(evt.data?.apiKey, '[redacted]');
+  }
+
+  const text = formatDiag(snap, 'Textures 50 · Geometries 120');
+  assert.match(text, /Textures 50/);
+  assert.equal(text.includes('sk-or-v1-leaked9999'), false);
+  diagClear();
+  assert.equal(diagSnapshot().length, 0);
 });

@@ -17,6 +17,7 @@ import {
   clearModelsCache,
   listModels,
   redactSecret,
+  testKeyAndModel,
 } from '../lib/shortkit/llm/openrouter.ts';
 import { generateShortSpec } from '../lib/shortkit/llm/generate.ts';
 import { SYSTEM_PROMPT, buildMessages } from '../lib/shortkit/llm/prompt.ts';
@@ -384,5 +385,132 @@ test('generateShortSpec succeeds on first try, repairs validation failures on 2n
         !err.message.includes(secretKey)
     );
     assert.equal(calls, 3);
+  }
+});
+
+test('openrouter invokes fetch without illegal object receiver on both fetchImpl and default globalThis.fetch', async () => {
+  const secretKey = 'sk-or-v1-strictreceiver12345';
+  const prevFetch = globalThis.fetch;
+
+  function strictReceiverFetch(url, init) {
+    if (this !== undefined && this !== globalThis) {
+      throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+    }
+    const target = String(url);
+    if (target.endsWith('/models')) {
+      return Promise.resolve(
+        new Response(JSON.stringify({ data: [{ id: 'test/free:free', pricing: { prompt: '0', completion: '0' } }] }), { status: 200 })
+      );
+    }
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({
+          model: 'test/free:free',
+          choices: [{ finish_reason: 'stop', message: { content: 'OK' } }],
+        }),
+        { status: 200 }
+      )
+    );
+  }
+
+  try {
+    // 1. Explicit fetchImpl option must NOT receive opts as `this`
+    clearModelsCache();
+    const m1 = await listModels({ fetchImpl: strictReceiverFetch, nowMs: 10_000, forceRefresh: true });
+    assert.equal(m1.length, 1);
+
+    const k1 = await testKeyAndModel({
+      key: secretKey,
+      model: 'test/free:free',
+      fetchImpl: strictReceiverFetch,
+    });
+    assert.equal(k1.model, 'test/free:free');
+
+    // 2. Default globalThis.fetch fallback path when fetchImpl is omitted
+    globalThis.fetch = strictReceiverFetch;
+    clearModelsCache();
+    const m2 = await listModels({ nowMs: 20_000, forceRefresh: true });
+    assert.equal(m2.length, 1);
+
+    const c2 = await chat({
+      key: secretKey,
+      model: 'test/free:free',
+      messages: [{ role: 'user', content: 'hi' }],
+      skipResponseFormat: true,
+    });
+    assert.equal(c2.content, 'OK');
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('openrouter maps HTTP 402 to credits error, finish_reason length to truncated, and never leaks key in errors/console', async () => {
+  const secretKey = 'sk-or-v1-creditskey54321';
+  const consoleCalls = [];
+  const origError = console.error;
+  const origWarn = console.warn;
+  const origLog = console.log;
+  console.error = (...args) => consoleCalls.push(args.join(' '));
+  console.warn = (...args) => consoleCalls.push(args.join(' '));
+  console.log = (...args) => consoleCalls.push(args.join(' '));
+
+  try {
+    // HTTP 402 -> credits
+    await assert.rejects(
+      chat({
+        key: secretKey,
+        model: 'paid/model',
+        messages: [{ role: 'user', content: 'hi' }],
+        fetchImpl: async () =>
+          new Response(`Insufficient credits for ${secretKey}`, { status: 402 }),
+      }),
+      (err) =>
+        err instanceof LlmError &&
+        err.kind === 'credits' &&
+        err.status === 402 &&
+        !err.message.includes(secretKey)
+    );
+
+    // finish_reason: 'length' -> truncated (by default)
+    await assert.rejects(
+      chat({
+        key: secretKey,
+        model: 'small/model',
+        messages: [{ role: 'user', content: 'hi' }],
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              model: 'small/model',
+              choices: [{ finish_reason: 'length', message: { content: '{"partial":' } }],
+            }),
+            { status: 200 }
+          ),
+      }),
+      (err) =>
+        err instanceof LlmError &&
+        err.kind === 'truncated' &&
+        !err.message.includes(secretKey)
+    );
+
+    // testKeyAndModel tolerates finish_reason === 'length' and returns clean model name without leaking key
+    const res = await testKeyAndModel({
+      key: secretKey,
+      model: 'small/model',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            model: 'small/model',
+            choices: [{ finish_reason: 'length', message: { content: 'OK' } }],
+          }),
+          { status: 200 }
+        ),
+    });
+    assert.deepEqual(res, { model: 'small/model' });
+    assert.equal(JSON.stringify(res).includes(secretKey), false);
+    assert.equal(consoleCalls.length, 0);
+  } finally {
+    console.error = origError;
+    console.warn = origWarn;
+    console.log = origLog;
   }
 });

@@ -13,7 +13,12 @@ import {
   setKey,
   setModel,
 } from '@/lib/shortkit/llm/keyStore';
-import { listModels, LlmError, type OpenRouterModel } from '@/lib/shortkit/llm/openrouter';
+import {
+  listModels,
+  LlmError,
+  testKeyAndModel,
+  type OpenRouterModel,
+} from '@/lib/shortkit/llm/openrouter';
 import { SET_LIST } from '@/lib/shortkit/engine/sets/registry';
 import { compileSpec, type CompileReport } from '@/lib/shortkit/spec/compile';
 import { SpecError, type SpecIssue } from '@/lib/shortkit/spec/issues';
@@ -37,6 +42,8 @@ export function ScriptLab() {
   const [models, setModels] = useState<OpenRouterModel[]>([]);
   const [modelsLoading, setModelsLoading] = useState<boolean>(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
+  const [testingKey, setTestingKey] = useState<boolean>(false);
+  const [keyTestResult, setKeyTestResult] = useState<{ ok: boolean; message: string } | null>(null);
 
   const [idea, setIdea] = useState<string>('');
   const [seconds, setSeconds] = useState<number>(20);
@@ -116,6 +123,7 @@ export function ScriptLab() {
   const handleApiKeyChange = (next: string) => {
     setApiKeyState(next);
     setKey(next, rememberKey);
+    setKeyTestResult(null);
   };
 
   const handleRememberChange = (next: boolean) => {
@@ -127,11 +135,38 @@ export function ScriptLab() {
     clearKey();
     setApiKeyState('');
     setRememberKeyState(false);
+    setKeyTestResult(null);
   };
 
   const handleModelChange = (next: string) => {
     setModelIdState(next);
     setModel(next);
+    setKeyTestResult(null);
+  };
+
+  const handleTestKey = async () => {
+    if (busy || testingKey) return;
+    if (!apiKey.trim()) {
+      setKeyTestResult({ ok: false, message: 'Enter your OpenRouter API key first.' });
+      return;
+    }
+    if (!modelId.trim()) {
+      setKeyTestResult({ ok: false, message: 'Select or enter a model ID first.' });
+      return;
+    }
+    setTestingKey(true);
+    setKeyTestResult(null);
+    try {
+      const res = await testKeyAndModel({ key: apiKey, model: modelId });
+      setKeyTestResult({ ok: true, message: `Key works (${res.model})` });
+    } catch (err) {
+      setKeyTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setTestingKey(false);
+    }
   };
 
   const handleRefreshModels = async () => {
@@ -282,12 +317,15 @@ export function ScriptLab() {
         models={models}
         modelsLoading={modelsLoading}
         modelsError={modelsError}
+        testingKey={testingKey}
+        keyTestResult={keyTestResult}
         disabled={busy}
         onApiKeyChange={handleApiKeyChange}
         onRememberChange={handleRememberChange}
         onClearKey={handleClearKey}
         onModelChange={handleModelChange}
         onRefreshModels={handleRefreshModels}
+        onTestKey={handleTestKey}
       />
 
       {/* Built-in samples (no LLM required) */}

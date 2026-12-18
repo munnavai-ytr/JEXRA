@@ -1,9 +1,11 @@
 export type LlmErrorKind =
   | 'auth'
+  | 'credits'
   | 'rate'
   | 'network'
   | 'timeout'
   | 'model'
+  | 'truncated'
   | 'parse'
   | 'abort';
 
@@ -104,7 +106,8 @@ export async function listModels(opts?: {
     }
   }
 
-  const doFetch = opts?.fetchImpl ?? fetch;
+  const doFetch: typeof fetch =
+    opts?.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
   let resp: Response;
   try {
     resp = await doFetch(MODELS_URL, {
@@ -183,9 +186,12 @@ async function chatOnce(opts: {
   model: string;
   messages: ChatMessage[];
   includeResponseFormat: boolean;
+  maxTokens: number;
+  temperature: number;
+  allowTruncated?: boolean;
   referer: string;
   signal?: AbortSignal;
-  fetchImpl: typeof fetch;
+  fetchImpl?: typeof fetch;
   timeoutMs: number;
 }): Promise<{ ok: true; res: ChatOnceResult } | { ok: false; err: LlmError; shouldRetryWithoutFormat: boolean; shouldRetryEmpty: boolean }> {
   const controller = new AbortController();
@@ -209,12 +215,15 @@ async function chatOnce(opts: {
     controller.abort();
   }, opts.timeoutMs);
 
+  const doFetch: typeof fetch =
+    opts.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+
   try {
     const payload: Record<string, unknown> = {
       model: opts.model,
       messages: opts.messages,
-      temperature: 0.4,
-      max_tokens: 2200,
+      temperature: opts.temperature,
+      max_tokens: opts.maxTokens,
     };
     if (opts.includeResponseFormat) {
       payload.response_format = { type: 'json_object' };
@@ -222,13 +231,13 @@ async function chatOnce(opts: {
 
     let resp: Response;
     try {
-      resp = await opts.fetchImpl(CHAT_URL, {
+      resp = await doFetch(CHAT_URL, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${opts.key}`,
           'HTTP-Referer': opts.referer,
-          'X-Title': 'JEXRA Script Lab',
+          'X-Title': 'Jexra',
         },
         body: JSON.stringify(payload),
         signal: controller.signal,
@@ -282,6 +291,14 @@ async function chatOnce(opts: {
           shouldRetryEmpty: false,
         };
       }
+      if (resp.status === 402) {
+        return {
+          ok: false,
+          err: new LlmError('credits', 'No credits on this key — choose a free model or add credits.', 402),
+          shouldRetryWithoutFormat: false,
+          shouldRetryEmpty: false,
+        };
+      }
       if (resp.status === 429) {
         return {
           ok: false,
@@ -320,11 +337,24 @@ async function chatOnce(opts: {
 
     const choices = Array.isArray(parsedBody?.choices) ? parsedBody.choices : [];
     const first = (choices[0] ?? {}) as Record<string, unknown>;
+    const finishReason = typeof first.finish_reason === 'string' ? first.finish_reason : '';
+    if (finishReason === 'length' && !opts.allowTruncated) {
+      return {
+        ok: false,
+        err: new LlmError(
+          'truncated',
+          'The model ran out of tokens before finishing the JSON. Try a shorter story, fewer seconds, or a model with a larger output limit.'
+        ),
+        shouldRetryWithoutFormat: false,
+        shouldRetryEmpty: false,
+      };
+    }
+
     const msgObj = (first.message ?? {}) as Record<string, unknown>;
     const rawContent = typeof msgObj.content === 'string' ? msgObj.content : '';
     const cleaned = stripThinkingTags(rawContent);
 
-    if (!cleaned) {
+    if (!cleaned && !(opts.allowTruncated && finishReason === 'length')) {
       return {
         ok: false,
         err: new LlmError('model', 'Model returned empty content.'),
@@ -355,6 +385,10 @@ export async function chat(opts: {
   fetchImpl?: typeof fetch;
   referer?: string;
   timeoutMs?: number;
+  maxTokens?: number;
+  temperature?: number;
+  skipResponseFormat?: boolean;
+  allowTruncated?: boolean;
 }): Promise<ChatOnceResult> {
   const key = opts.key.trim();
   const model = opts.model.trim();
@@ -365,20 +399,24 @@ export async function chat(opts: {
     throw new LlmError('model', 'Pick or enter an OpenRouter model ID first.');
   }
 
-  const fetchImpl = opts.fetchImpl ?? fetch;
   const referer =
     opts.referer ??
     (typeof window !== 'undefined' ? window.location.origin : 'https://jexra.app');
   const timeoutMs = opts.timeoutMs ?? CHAT_TIMEOUT_MS;
+  const maxTokens = opts.maxTokens ?? 6000;
+  const temperature = opts.temperature ?? 0.8;
 
   const first = await chatOnce({
     key,
     model,
     messages: opts.messages,
-    includeResponseFormat: true,
+    includeResponseFormat: !opts.skipResponseFormat,
+    maxTokens,
+    temperature,
+    allowTruncated: opts.allowTruncated,
     referer,
     signal: opts.signal,
-    fetchImpl,
+    fetchImpl: opts.fetchImpl,
     timeoutMs,
   });
 
@@ -390,9 +428,12 @@ export async function chat(opts: {
       model,
       messages: opts.messages,
       includeResponseFormat: false,
+      maxTokens,
+      temperature,
+      allowTruncated: opts.allowTruncated,
       referer,
       signal: opts.signal,
-      fetchImpl,
+      fetchImpl: opts.fetchImpl,
       timeoutMs,
     });
     if (fallback.ok) return fallback.res;
@@ -405,9 +446,12 @@ export async function chat(opts: {
       model,
       messages: opts.messages,
       includeResponseFormat: false,
+      maxTokens,
+      temperature,
+      allowTruncated: opts.allowTruncated,
       referer,
       signal: opts.signal,
-      fetchImpl,
+      fetchImpl: opts.fetchImpl,
       timeoutMs,
     });
     if (retry.ok) return retry.res;
@@ -416,3 +460,24 @@ export async function chat(opts: {
 
   throw first.err;
 }
+
+export async function testKeyAndModel(opts: {
+  key: string;
+  model: string;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+}): Promise<{ model: string }> {
+  const res = await chat({
+    key: opts.key,
+    model: opts.model,
+    messages: [{ role: 'user', content: 'Reply with the single word OK' }],
+    maxTokens: 8,
+    temperature: 0,
+    skipResponseFormat: true,
+    allowTruncated: true,
+    signal: opts.signal,
+    fetchImpl: opts.fetchImpl,
+  });
+  return { model: res.model };
+}
+

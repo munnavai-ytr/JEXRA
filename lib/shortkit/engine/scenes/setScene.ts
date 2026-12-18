@@ -15,9 +15,11 @@ import {
   HEIGHT,
   WIDTH,
 } from '../../examples/pirate_ship/layout';
-import { applyCharacterLight } from '../lightFix';
+import { applyCharacterLight, quantizeLight } from '../lightFix';
 import { registerWebGLContext, unregisterWebGLContext } from '../contextRegistry';
 import { disposeSceneResources } from '../dispose';
+import { releaseAllCharacterCaches } from '../kitCaches';
+import { diagLog } from '../diag';
 import { getSet } from '../sets/registry';
 import type { SetHour } from '../sets/types';
 import type {
@@ -55,6 +57,7 @@ export interface CreateSetSceneOpts {
   defaultCam?: (F: number) => CamFrame;
   actors?: SetSceneActor[];
   includeDefaultActors?: boolean;
+  onContextLost?: () => void;
 }
 
 export async function createSetScene(
@@ -71,6 +74,17 @@ export async function createSetScene(
   let disposed = false;
 
   const canvas = document.createElement('canvas');
+  const handleContextLost = (e: Event) => {
+    e.preventDefault();
+    diagLog('context-lost', 'GPU WebGL context lost on setScene canvas', {
+      setId: setDef.id,
+      w,
+      h,
+    });
+    opts.onContextLost?.();
+  };
+  canvas.addEventListener('webglcontextlost', handleContextLost);
+
   let gl: THREE.WebGLRenderer;
   try {
     gl = new THREE.WebGLRenderer({
@@ -81,6 +95,7 @@ export async function createSetScene(
       preserveDrawingBuffer: true,
     });
   } catch (err) {
+    canvas.removeEventListener('webglcontextlost', handleContextLost);
     unregisterWebGLContext(ctxId);
     canvas.width = 0;
     canvas.height = 0;
@@ -101,11 +116,21 @@ export async function createSetScene(
   try {
     mounted = setDef.mount(scene, gl, { shadow: initialShadow });
   } catch (err) {
+    canvas.removeEventListener('webglcontextlost', handleContextLost);
     disposeSceneResources(scene, gl, canvas);
     unregisterWebGLContext(ctxId);
     throw err;
   }
   const buildMs = performance.now() - tBuild0;
+  diagLog('scene', 'Built set scene', {
+    setId: setDef.id,
+    w,
+    h,
+    shadow: initialShadow,
+    buildMs: Math.round(buildMs),
+    textures: gl.info.memory.textures,
+    geometries: gl.info.memory.geometries,
+  });
 
   const activeActors: SetSceneActor[] =
     opts.actors !== undefined
@@ -237,25 +262,26 @@ export async function createSetScene(
         .set(lightInfo.keyDir[0], lightInfo.keyDir[1], lightInfo.keyDir[2])
         .applyQuaternion(_qInv);
 
-      const baseEnv: Env = {
+      const buildEnv: Env = {
         cam: [_camD.x, _camD.y, _camD.z],
-        light: [_keyD.x, _keyD.y, _keyD.z],
+        light: quantizeLight(_keyD),
         shadow: lightInfo.shadow,
         shadowStrength: lightInfo.shadowStrength,
         shadowLength: lightInfo.shadowLength,
       };
+      const exactLightEnv = { light: [_keyD.x, _keyD.y, _keyD.z] as const };
 
       currentChars = activeActors.map((actor) => {
         const env: Env = actor.ground
-          ? { ...baseEnv, ground: actor.ground(F) }
-          : baseEnv;
+          ? { ...buildEnv, ground: actor.ground(F) }
+          : buildEnv;
         return buildCharacter(actor.pose(F), actor.style, env);
       });
       for (const g of currentChars) {
         mounted.chars.add(g);
       }
       mounted.siteLight(mounted.chars, lightInfo);
-      applyCharacterLight(mounted.chars, baseEnv);
+      applyCharacterLight(mounted.chars, exactLightEnv);
       mounted.setLayers?.({});
     }
 
@@ -307,10 +333,18 @@ export async function createSetScene(
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      canvas.removeEventListener('webglcontextlost', handleContextLost);
       clearChars();
       mounted.dispose?.();
       disposeSceneResources(scene, gl, canvas);
+      const releasedCaches = releaseAllCharacterCaches();
       unregisterWebGLContext(ctxId);
+      diagLog('scene', 'Disposed set scene', {
+        setId: setDef.id,
+        w,
+        h,
+        releasedCaches: releasedCaches.total,
+      });
     },
   };
 }

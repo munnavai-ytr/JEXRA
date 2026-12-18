@@ -43,6 +43,8 @@ export const StudioExportPanel = React.memo(function StudioExportPanel({
   hasGeneratedStory = false,
   gentle,
   anyBusy,
+  isPhoneHot,
+  hotReason,
   webgl2Available,
   webcodecsSupported,
   exportLock,
@@ -68,6 +70,8 @@ export const StudioExportPanel = React.memo(function StudioExportPanel({
   hasGeneratedStory?: boolean;
   gentle: boolean;
   anyBusy: boolean;
+  isPhoneHot?: boolean;
+  hotReason?: string | null;
   webgl2Available: boolean;
   webcodecsSupported: boolean;
   exportLock: boolean;
@@ -90,8 +94,12 @@ export const StudioExportPanel = React.memo(function StudioExportPanel({
   const selectedPreset = EXPORT_RESOLUTIONS[resId];
   const fullPresetId: ExportDurationId = hasGeneratedStory || storyFrames !== 300 ? 'full' : '10s';
   const durationChoices: ExportDurationId[] = ['2s', fullPresetId];
-  const effectiveDurationId: ExportDurationId =
-    durationId === '2s' ? '2s' : fullPresetId;
+  const effectiveDurationId: ExportDurationId = isPhoneHot
+    ? '2s'
+    : durationId === '2s'
+      ? '2s'
+      : fullPresetId;
+  const effectiveGentle = isPhoneHot ? true : gentle;
   const targetFrames = resolveExportFrames(effectiveDurationId, storyFrames);
   const fullSec = Math.round(storyFrames / 30);
   const staticSizeMb = estimateFileSizeMb(
@@ -149,11 +157,12 @@ export const StudioExportPanel = React.memo(function StudioExportPanel({
             id === 'full'
               ? `Full story (${fullSec}s · ${storyFrames}f)`
               : dur.label;
+          const lockedByHeat = Boolean(isPhoneHot) && id !== '2s';
           return (
             <button
               key={id}
               type="button"
-              disabled={anyBusy}
+              disabled={anyBusy || lockedByHeat}
               onClick={() => onDurationChange(id)}
               className={`min-h-[36px] rounded-xl px-2.5 py-1.5 text-xs font-semibold border transition-colors disabled:opacity-50 ${
                 effectiveDurationId === id
@@ -167,17 +176,23 @@ export const StudioExportPanel = React.memo(function StudioExportPanel({
         })}
       </div>
 
-      {/* Gentle export toggle (default ON) */}
+      {/* Gentle export toggle (default ON, forced ON when hot) */}
       <label className="flex items-center gap-2 text-xs text-[var(--jx-text)] cursor-pointer select-none">
         <input
           type="checkbox"
-          checked={gentle}
-          disabled={anyBusy}
+          checked={effectiveGentle}
+          disabled={anyBusy || Boolean(isPhoneHot)}
           onChange={(e) => onGentleChange(e.target.checked)}
           className="h-4 w-4 rounded accent-[var(--jx-accent)]"
         />
         <span>Gentle export — recommended on phones (60f bursts + cooling)</span>
       </label>
+
+      {isPhoneHot && hotReason && (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+          {hotReason} (Only 2s test gentle export stays enabled.)
+        </div>
+      )}
 
       <div className="flex items-center gap-2">
         <button
@@ -201,7 +216,12 @@ export const StudioExportPanel = React.memo(function StudioExportPanel({
         ) : (
           <button
             type="button"
-            disabled={anyBusy || !webgl2Available || !webcodecsSupported}
+            disabled={
+              anyBusy ||
+              !webgl2Available ||
+              !webcodecsSupported ||
+              (Boolean(isPhoneHot) && effectiveDurationId !== '2s')
+            }
             onClick={onStartExport}
             className="flex-1 min-h-[40px] rounded-xl jexra-gradient px-3 py-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
           >

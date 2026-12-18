@@ -36,6 +36,8 @@ function shortVerdictLabel(verdict: DeterminismVerdict): string {
 
 export const StudioDeterminismPanel = React.memo(function StudioDeterminismPanel({
   anyBusy,
+  hotDisabled,
+  hotReason,
   webgl2Available,
   runningDeterminism,
   runningLayerDet,
@@ -49,6 +51,8 @@ export const StudioDeterminismPanel = React.memo(function StudioDeterminismPanel
   onRunShipSubDeterminism,
 }: {
   anyBusy: boolean;
+  hotDisabled?: boolean;
+  hotReason?: string | null;
   webgl2Available: boolean;
   runningDeterminism: boolean;
   runningLayerDet: boolean;
@@ -85,7 +89,7 @@ export const StudioDeterminismPanel = React.memo(function StudioDeterminismPanel
       <div className="grid grid-cols-3 gap-2">
         <button
           type="button"
-          disabled={anyBusy || !webgl2Available}
+          disabled={anyBusy || Boolean(hotDisabled) || !webgl2Available}
           onClick={onRunDeterminism}
           className="min-h-[40px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-2.5 py-2 text-[11px] font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-1.5 hover:opacity-90 disabled:opacity-50"
         >
@@ -95,7 +99,7 @@ export const StudioDeterminismPanel = React.memo(function StudioDeterminismPanel
 
         <button
           type="button"
-          disabled={anyBusy || !webgl2Available}
+          disabled={anyBusy || Boolean(hotDisabled) || !webgl2Available}
           onClick={onRunLayerDeterminism}
           className="min-h-[40px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-2.5 py-2 text-[11px] font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-1.5 hover:opacity-90 disabled:opacity-50"
         >
@@ -105,7 +109,7 @@ export const StudioDeterminismPanel = React.memo(function StudioDeterminismPanel
 
         <button
           type="button"
-          disabled={anyBusy || !webgl2Available || !canShipSubLayers}
+          disabled={anyBusy || Boolean(hotDisabled) || !webgl2Available || !canShipSubLayers}
           title={
             canShipSubLayers
               ? 'Test each Pirate Ship sub-layer in isolation'
@@ -118,6 +122,12 @@ export const StudioDeterminismPanel = React.memo(function StudioDeterminismPanel
           <span>{runningShipSubDet ? 'Testing…' : 'By ship part'}</span>
         </button>
       </div>
+
+      {hotDisabled && hotReason && (
+        <div className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
+          {hotReason}
+        </div>
+      )}
 
       {detResult && (
         <div className="space-y-2">

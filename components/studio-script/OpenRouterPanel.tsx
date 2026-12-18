@@ -2,6 +2,7 @@
 
 import React, { useMemo, useState } from 'react';
 import {
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Eye,
@@ -20,12 +21,15 @@ export function OpenRouterPanel({
   models,
   modelsLoading,
   modelsError,
+  testingKey,
+  keyTestResult,
   disabled,
   onApiKeyChange,
   onRememberChange,
   onClearKey,
   onModelChange,
   onRefreshModels,
+  onTestKey,
 }: {
   apiKey: string;
   rememberKey: boolean;
@@ -33,12 +37,15 @@ export function OpenRouterPanel({
   models: OpenRouterModel[];
   modelsLoading: boolean;
   modelsError: string | null;
+  testingKey: boolean;
+  keyTestResult: { ok: boolean; message: string } | null;
   disabled: boolean;
   onApiKeyChange: (next: string) => void;
   onRememberChange: (next: boolean) => void;
   onClearKey: () => void;
   onModelChange: (next: string) => void;
   onRefreshModels: () => void;
+  onTestKey: () => void;
 }) {
   const [expanded, setExpanded] = useState<boolean>(() => !apiKey || !modelId);
   const [showKey, setShowKey] = useState<boolean>(false);
@@ -161,18 +168,41 @@ export function OpenRouterPanel({
               </button>
             </div>
 
-            <input
-              id="openrouter-model-manual"
-              type="text"
-              value={modelId}
-              disabled={disabled}
-              spellCheck={false}
-              autoCapitalize="none"
-              autoCorrect="off"
-              placeholder="e.g. openai/gpt-4o-mini or google/gemini-2.0-flash-001"
-              onChange={(e) => onModelChange(e.target.value)}
-              className="w-full min-h-[40px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2 text-xs font-mono text-[var(--jx-text)] focus:outline-none focus:ring-2 focus:ring-[var(--jx-accent)] disabled:opacity-50"
-            />
+            <div className="flex items-center gap-2">
+              <input
+                id="openrouter-model-manual"
+                type="text"
+                value={modelId}
+                disabled={disabled}
+                spellCheck={false}
+                autoCapitalize="none"
+                autoCorrect="off"
+                placeholder="e.g. openai/gpt-4o-mini or google/gemini-2.0-flash-001"
+                onChange={(e) => onModelChange(e.target.value)}
+                className="flex-1 min-w-0 min-h-[40px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2 text-xs font-mono text-[var(--jx-text)] focus:outline-none focus:ring-2 focus:ring-[var(--jx-accent)] disabled:opacity-50"
+              />
+              <button
+                type="button"
+                disabled={disabled || testingKey || !apiKey.trim() || !modelId.trim()}
+                onClick={onTestKey}
+                className="shrink-0 min-h-[40px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2 text-xs font-semibold text-[var(--jx-text)] disabled:opacity-50"
+              >
+                {testingKey ? 'Testing…' : 'Test key'}
+              </button>
+            </div>
+
+            {keyTestResult && (
+              <div
+                className={`rounded-xl border px-3 py-2 text-[11px] flex items-center gap-1.5 break-words ${
+                  keyTestResult.ok
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : 'border-red-500/40 bg-red-500/10 text-red-600 dark:text-red-400'
+                }`}
+              >
+                {keyTestResult.ok && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
+                <span>{keyTestResult.message}</span>
+              </div>
+            )}
 
             {modelsError && (
               <div className="text-[11px] text-red-600 dark:text-red-400 break-words">

@@ -1,5 +1,7 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
+import { checkResourceBudget } from '../budget';
 import { createCompositor, type ComposeDrawOpts } from '../compose';
+import { diagLog } from '../diag';
 import { nextSegment, planSegments, type Heat } from '../safety';
 import type { SafetyGuard } from '../safetyBrowser';
 import type { SetHour } from '../sets/types';
@@ -65,6 +67,7 @@ export interface ExportMp4Opts {
   onCooling?: (secondsLeft: number, heat: Heat) => void;
   onHotPause?: (heat: Heat) => Promise<'resume' | 'cancel'>;
   onNotice?: (message: string) => void;
+  onBudgetExceeded?: (reason: string) => void;
   signal?: AbortSignal;
 }
 
@@ -241,6 +244,15 @@ export async function exportMp4(opts: ExportMp4Opts): Promise<ExportMp4Result> {
     }
 
     opts.onJobCreated?.(jobRecord.jobId, segments.length);
+    diagLog('export', resumed ? 'Resuming MP4 export' : 'Starting MP4 export', {
+      jobId: jobRecord.jobId,
+      width,
+      height,
+      totalFrames: total,
+      segments: segments.length,
+      gentle,
+      resumed,
+    });
 
     const eta = createEtaTracker(10);
     const frameDurationUs = Math.round(1_000_000 / fps);
@@ -326,6 +338,20 @@ export async function exportMp4(opts: ExportMp4Opts): Promise<ExportMp4Result> {
         opts.guard?.report(frameElapsed);
         completedFramesCount++;
 
+        if (completedFramesCount % 10 === 0) {
+          const budget = checkResourceBudget(scene.stats());
+          if (!budget.ok) {
+            const msg = `${budget.reason}. Stopped to protect the phone. Press Reset engine.`;
+            diagLog('budget', msg, {
+              textures: budget.textures,
+              geometries: budget.geometries,
+              frame: f,
+            });
+            opts.onBudgetExceeded?.(msg);
+            throw new Error(msg);
+          }
+        }
+
         const remainingFrames = Math.max(0, total - completedFramesCount);
         const { avgFrameMs, etaSec } = eta.push(frameElapsed, remainingFrames);
 
@@ -396,6 +422,11 @@ export async function exportMp4(opts: ExportMp4Opts): Promise<ExportMp4Result> {
       await saveExportJob(jobRecord);
 
       opts.onSegment?.(seg.index + 1, segments.length, jobRecord.jobId);
+      diagLog('export', 'Saved export segment', {
+        jobId: jobRecord.jobId,
+        segment: seg.index + 1,
+        totalSegments: segments.length,
+      });
 
       // Gentle duty-cycle burst cooldown between segments (not needed after the final segment)
       if (gentle && opts.guard && nextSegment(segments, completedSet) !== null) {
@@ -462,6 +493,14 @@ export async function exportMp4(opts: ExportMp4Opts): Promise<ExportMp4Result> {
     // Clean up completed IDB job & segments
     await deleteExportJob(jobRecord.jobId);
 
+    const elapsedMs = performance.now() - startTime;
+    diagLog('export', 'Finished MP4 export', {
+      jobId: jobRecord.jobId,
+      frames: total,
+      bytes: blob.size,
+      elapsedMs: Math.round(elapsedMs),
+    });
+
     return {
       jobId: jobRecord.jobId,
       blob,
@@ -471,10 +510,19 @@ export async function exportMp4(opts: ExportMp4Opts): Promise<ExportMp4Result> {
       frames: total,
       fps,
       bitrate,
-      elapsedMs: performance.now() - startTime,
+      elapsedMs,
       resumed,
       notice,
     };
+  } catch (err) {
+    const e = err as { name?: string; message?: string };
+    diagLog(
+      e?.name === 'AbortError' ? 'export' : 'error',
+      e?.name === 'AbortError'
+        ? 'Export aborted'
+        : `Export failed: ${e?.message ?? String(err)}`
+    );
+    throw err;
   } finally {
     if (activeEncoder && activeEncoder.state !== 'closed') {
       try {

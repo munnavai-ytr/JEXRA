@@ -37,6 +37,7 @@ import {
 import {
   PERF_FRAMES,
   PERF_LAB_CONFIGS,
+  PERF_LAB_CONFIGS_PHONE,
   LAYER_DETERMINISM_PRESETS,
   SHIP_SUBLAYER_DETERMINISM_PRESETS,
   aggregatePerfSamples,
@@ -45,6 +46,9 @@ import {
   type PerfRow,
   type PerfSample,
 } from '@/lib/shortkit/engine/perf';
+import { checkResourceBudget } from '@/lib/shortkit/engine/budget';
+import { diagLog } from '@/lib/shortkit/engine/diag';
+import { releaseAllCharacterCaches } from '@/lib/shortkit/engine/kitCaches';
 import {
   explainLeakWarning,
   runDeterminismCheck,
@@ -99,6 +103,9 @@ import {
   StudioDeterminismPanel,
   type LayerPresetCheckResult,
 } from './StudioDeterminismPanel';
+import { StudioDiagnosticsPanel } from './StudioDiagnosticsPanel';
+
+const PHONE_HOT_MESSAGE = 'Phone is hot — let it cool for a few minutes';
 
 const BANGLA_WORDS: WordCue[] = [
   { t: 'আমি', f0: 92, f1: 110 },
@@ -256,6 +263,7 @@ export function StudioTest() {
   const [sky2k, setSky2k] = useState<boolean>(false);
 
   const [heat, setHeat] = useState<Heat>('cool');
+  const [isTouchDevice, setIsTouchDevice] = useState<boolean>(false);
   const [coolingSec, setCoolingSec] = useState<number>(0);
   const [hotPaused, setHotPaused] = useState<boolean>(false);
   const hotPauseResolverRef = useRef<((decision: 'resume' | 'cancel') => void) | null>(
@@ -307,6 +315,7 @@ export function StudioTest() {
   const activeJobRef = useRef(activeJob);
   const sky2kRef = useRef(sky2k);
   const previewScaleRef = useRef(previewScaleId);
+  const heatRef = useRef<Heat>(heat);
 
   useEffect(() => {
     engineRunningRef.current = engineRunning;
@@ -314,7 +323,16 @@ export function StudioTest() {
     activeJobRef.current = activeJob;
     sky2kRef.current = sky2k;
     previewScaleRef.current = previewScaleId;
-  }, [engineRunning, playing, activeJob, sky2k, previewScaleId]);
+    heatRef.current = heat;
+  }, [engineRunning, playing, activeJob, sky2k, previewScaleId, heat]);
+
+  const updateHeat = useCallback((nextHeat: Heat) => {
+    if (heatRef.current !== nextHeat) {
+      heatRef.current = nextHeat;
+      setHeat(nextHeat);
+      diagLog('heat', `Thermal state changed to ${nextHeat}`, { heat: nextHeat });
+    }
+  }, []);
 
   const optsRef = useRef({
     setId: selectedSetId,
@@ -325,16 +343,24 @@ export function StudioTest() {
     banglaSample,
   });
 
-  // Load any saved generated ShortSpec once on mount (without auto-selecting it)
+  // Load any saved generated ShortSpec once on mount & detect touch device post-mount
   useEffect(() => {
     let cancelled = false;
     queueMicrotask(() => {
       if (cancelled) return;
+      setIsTouchDevice(typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0);
       const res = loadGeneratedDemo();
       if (res.error) {
         setScriptLoadError(res.error);
+        diagLog('error', 'Failed to load generated story', { detail: res.error });
       } else if (res.story) {
         setDemoRevision((v) => v + 1);
+        diagLog('story', 'Loaded generated story', {
+          id: res.story.id,
+          title: res.story.title,
+          setId: res.story.setId,
+          frames: res.story.frames,
+        });
       }
     });
     return () => {
@@ -413,6 +439,28 @@ export function StudioTest() {
       }
     },
     []
+  );
+
+  const handleContextLost = useCallback(
+    (source: string) => {
+      playerRef.current?.pause();
+      exportAbortRef.current?.abort();
+      engineRunningRef.current = false;
+      setEngineRunning(false);
+      setPlaying(false);
+      setLoading(false);
+      void teardownPreview({ waitQueue: false, clearLoading: true });
+      releaseAllCharacterCaches();
+      setStatus(EMPTY_STATUS);
+      const msg =
+        'GPU context was lost (phone out of GPU memory or too hot). Engine stopped — let the phone cool, then Start engine.';
+      diagLog('context-lost', msg, { source });
+      setError(msg);
+      if (activeJobRef.current === 'export') {
+        setExportError(msg);
+      }
+    },
+    [teardownPreview]
   );
 
   const getDynamicDrawOpts = useCallback((F: number) => {
@@ -497,6 +545,7 @@ export function StudioTest() {
       watchdogTimer = null;
       if (cancelled) return;
       const stalledStep = setupStepRef.current;
+      diagLog('engine', 'Engine start timed out (45s)', { step: stalledStep });
       console.error(
         `[StudioTest] Engine start timed out (45 s) while waiting in step: ${stalledStep}`
       );
@@ -528,6 +577,7 @@ export function StudioTest() {
         actors: demoConfig?.actors,
         words: demoConfig?.words,
         defaultCam: demoConfig?.defaultCam,
+        onContextLost: () => handleContextLost('preview'),
       });
       if (cancelled) {
         scene.dispose();
@@ -624,7 +674,7 @@ export function StudioTest() {
 
         if (tick.avgMs > 0 && guard) {
           const h = guard.report(tick.avgMs, tick.dropped);
-          setHeat(h);
+          updateHeat(h);
         }
 
         // Poll heavy stats + JS heap at most 1 Hz while playing (or immediately when paused/seeking)
@@ -632,6 +682,22 @@ export function StudioTest() {
         if (!tick.playing || now - lastStatusPollAtRef.current >= 1000) {
           lastStatusPollAtRef.current = now;
           const mem = scene.stats();
+          const budget = checkResourceBudget(mem);
+          if (!budget.ok) {
+            const budgetMsg = `${budget.reason}. Stopped to protect the phone. Press Reset engine.`;
+            diagLog('budget', budgetMsg, {
+              textures: budget.textures,
+              geometries: budget.geometries,
+            });
+            activePlayer?.pause();
+            engineRunningRef.current = false;
+            setEngineRunning(false);
+            setPlaying(false);
+            setStatus(EMPTY_STATUS);
+            setError(budgetMsg);
+            void teardownPreview({ waitQueue: false, clearLoading: true });
+            return;
+          }
           setStatus({
             skyOk,
             skyResolution: targetSky,
@@ -666,10 +732,12 @@ export function StudioTest() {
         clearWatchdog();
         setupStepRef.current = 'idle';
         if (cancelled) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        diagLog('error', `Engine setup error: ${msg}`);
         setLoading(false);
-        setError(err instanceof Error ? err.message : String(err));
+        setError(msg);
       });
-  }, [teardownPreview, webgl2Available]);
+  }, [teardownPreview, webgl2Available, handleContextLost, updateHeat]);
 
   // Trigger preview reload when active settings change while engine is ON
   useEffect(() => {
@@ -693,6 +761,7 @@ export function StudioTest() {
     const pauseNow = () => {
       if (playerRef.current?.playing) {
         playerRef.current.pause();
+        diagLog('engine', 'Playback paused (tab hidden/background)');
       }
     };
     const onVisibility = () => {
@@ -717,6 +786,7 @@ export function StudioTest() {
         setEngineRunning(false);
         setStatus(EMPTY_STATUS);
         setEngineStopNotice('Paused 90s — engine stopped to free GPU & RAM.');
+        diagLog('engine', 'Engine stopped (idle 90s)');
       });
     }, IDLE_AUTO_STOP_MS);
     return () => window.clearTimeout(timer);
@@ -781,6 +851,12 @@ export function StudioTest() {
     if (!webgl2Available || activeJob !== null) return;
     setEngineStopNotice(null);
     setAutoPauseNotice(null);
+    setError(null);
+    diagLog('engine', 'Engine started (user)', {
+      setId: optsRef.current.setId,
+      demoId: optsRef.current.demoId ?? 'none',
+      scale: previewScaleRef.current,
+    });
     engineRunningRef.current = true;
     setEngineRunning(true);
   };
@@ -792,7 +868,26 @@ export function StudioTest() {
     await teardownPreview();
     setStatus(EMPTY_STATUS);
     setEngineStopNotice('Engine stopped — 0 WebGL contexts active.');
+    diagLog('engine', 'Engine stopped (user)');
   };
+
+  const handleResetEngine = useCallback(async () => {
+    if (activeJobRef.current !== null) return;
+    playerRef.current?.pause();
+    engineRunningRef.current = false;
+    setEngineRunning(false);
+    setAutoPauseNotice(null);
+    setEngineStopNotice(null);
+    setError(null);
+    await teardownPreview();
+    const released = releaseAllCharacterCaches();
+    setStatus(EMPTY_STATUS);
+    diagLog('engine', 'Reset engine', { releasedCaches: released.total });
+    if (webgl2Available) {
+      engineRunningRef.current = true;
+      setEngineRunning(true);
+    }
+  }, [teardownPreview, webgl2Available]);
 
   const captureSetStillsInternal = useCallback(
     async (setId: string, captureHour: SetHour, targetSky: '1k' | '2k') => {
@@ -803,6 +898,7 @@ export function StudioTest() {
         scale: 0.35,
         shadow: 1024,
         includeDefaultActors: false,
+        onContextLost: () => handleContextLost('stills'),
       });
       try {
         await stillScene.load();
@@ -821,7 +917,7 @@ export function StudioTest() {
         stillScene.dispose();
       }
     },
-    []
+    [handleContextLost]
   );
 
   const redrawIfPaused = useCallback(() => {
@@ -922,7 +1018,11 @@ export function StudioTest() {
   };
 
   const handleCaptureStills = async () => {
-    if (!webgl2Available || activeJob !== null) return;
+    if (!webgl2Available || activeJobRef.current !== null) return;
+    if (heatRef.current === 'hot' || heatRef.current === 'critical') {
+      setError(PHONE_HOT_MESSAGE);
+      return;
+    }
     setCapturingStills(true);
     setError(null);
 
@@ -939,7 +1039,9 @@ export function StudioTest() {
       );
       revokeAndSetStills(thumbs);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      diagLog('error', `Capture stills failed: ${msg}`);
+      setError(msg);
     } finally {
       setCapturingStills(false);
     }
@@ -987,26 +1089,34 @@ export function StudioTest() {
     setSky2k(checked);
   };
 
-  const createCurrentConfiguredScene = async (
-    scale: number,
-    extra?: { antialias?: boolean; shadow?: 0 | 1024 | 2048 | 4096 }
-  ) => {
-    const o = optsRef.current;
-    const demoConfig = o.demoId ? buildDemoSceneActors(o.demoId) : null;
-    return createSetScene({
-      setId: o.setId,
-      scale,
-      antialias: extra?.antialias,
-      shadow: extra?.shadow,
-      frames: demoConfig?.frames,
-      actors: demoConfig?.actors,
-      words: demoConfig?.words,
-      defaultCam: demoConfig?.defaultCam,
-    });
-  };
+  const createCurrentConfiguredScene = useCallback(
+    async (
+      scale: number,
+      extra?: { antialias?: boolean; shadow?: 0 | 1024 | 2048 | 4096; source?: string }
+    ) => {
+      const o = optsRef.current;
+      const demoConfig = o.demoId ? buildDemoSceneActors(o.demoId) : null;
+      return createSetScene({
+        setId: o.setId,
+        scale,
+        antialias: extra?.antialias,
+        shadow: extra?.shadow,
+        frames: demoConfig?.frames,
+        actors: demoConfig?.actors,
+        words: demoConfig?.words,
+        defaultCam: demoConfig?.defaultCam,
+        onContextLost: () => handleContextLost(extra?.source ?? 'heavy-job'),
+      });
+    },
+    [handleContextLost]
+  );
 
   const handleRunDeterminism = useCallback(async () => {
     if (!webgl2Available || activeJobRef.current !== null) return;
+    if (heatRef.current === 'hot' || heatRef.current === 'critical') {
+      setError(PHONE_HOT_MESSAGE);
+      return;
+    }
     setRunningDeterminism(true);
     setError(null);
 
@@ -1014,7 +1124,7 @@ export function StudioTest() {
       await runHeavyJob('determinism', async () => {
         const prevSky = skyRes.v;
         skyRes.v = sky2kRef.current ? '2k' : '1k';
-        const detScene = await createCurrentConfiguredScene(0.35);
+        const detScene = await createCurrentConfiguredScene(0.35, { source: 'determinism' });
         try {
           await detScene.load();
           const comp = createCompositor(detScene, 0.35);
@@ -1026,7 +1136,7 @@ export function StudioTest() {
             safetyGuard: safetyGuardRef.current,
             onCooling: (sec, h) => {
               setCoolingSec(sec);
-              setHeat(h);
+              updateHeat(h);
             },
           });
           setDetResult(result);
@@ -1037,11 +1147,13 @@ export function StudioTest() {
         }
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      diagLog('error', `Determinism check failed: ${msg}`);
+      setError(msg);
     } finally {
       setRunningDeterminism(false);
     }
-  }, [webgl2Available, runHeavyJob, getDynamicDrawOpts]);
+  }, [webgl2Available, runHeavyJob, getDynamicDrawOpts, createCurrentConfiguredScene, updateHeat]);
 
   const runPresetDeterminismSweep = useCallback(
     async (
@@ -1050,6 +1162,10 @@ export function StudioTest() {
       setBusy: (busy: boolean) => void
     ) => {
       if (!webgl2Available || activeJobRef.current !== null) return;
+      if (heatRef.current === 'hot' || heatRef.current === 'critical') {
+        setError(PHONE_HOT_MESSAGE);
+        return;
+      }
       setBusy(true);
       setError(null);
 
@@ -1057,7 +1173,7 @@ export function StudioTest() {
         await runHeavyJob('determinism', async () => {
           const prevSky = skyRes.v;
           skyRes.v = sky2kRef.current ? '2k' : '1k';
-          const detScene = await createCurrentConfiguredScene(0.35);
+          const detScene = await createCurrentConfiguredScene(0.35, { source: 'determinism-sweep' });
           try {
             await detScene.load();
             const comp = createCompositor(detScene, 0.35);
@@ -1074,7 +1190,7 @@ export function StudioTest() {
                 safetyGuard: safetyGuardRef.current,
                 onCooling: (sec, h) => {
                   setCoolingSec(sec);
-                  setHeat(h);
+                  updateHeat(h);
                 },
               });
 
@@ -1117,12 +1233,14 @@ export function StudioTest() {
           }
         });
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        const msg = err instanceof Error ? err.message : String(err);
+        diagLog('error', `Determinism sweep failed: ${msg}`);
+        setError(msg);
       } finally {
         setBusy(false);
       }
     },
-    [webgl2Available, runHeavyJob, getDynamicDrawOpts]
+    [webgl2Available, runHeavyJob, getDynamicDrawOpts, createCurrentConfiguredScene, updateHeat]
   );
 
   const handleRunLayerDeterminism = useCallback(() => {
@@ -1142,7 +1260,12 @@ export function StudioTest() {
   }, [runPresetDeterminismSweep]);
 
   const handleRunPerfLab = async () => {
-    if (!webgl2Available || activeJob !== null) return;
+    if (!webgl2Available || activeJobRef.current !== null) return;
+    if (heatRef.current === 'hot' || heatRef.current === 'critical') {
+      setError(PHONE_HOT_MESSAGE);
+      return;
+    }
+    const labConfigs = isTouchDevice ? PERF_LAB_CONFIGS_PHONE : PERF_LAB_CONFIGS;
     setRunningPerf(true);
     setPerfRows(null);
     setPerfProgress('Preparing Perf Lab…');
@@ -1169,10 +1292,10 @@ export function StudioTest() {
           };
 
           try {
-            for (let i = 0; i < PERF_LAB_CONFIGS.length; i++) {
-              const cfg = PERF_LAB_CONFIGS[i];
+            for (let i = 0; i < labConfigs.length; i++) {
+              const cfg = labConfigs[i];
               setPerfProgress(
-                `Running ${i + 1}/${PERF_LAB_CONFIGS.length}: ${cfg.label}`
+                `Running ${i + 1}/${labConfigs.length}: ${cfg.label}`
               );
               await yieldMs(0);
 
@@ -1182,6 +1305,7 @@ export function StudioTest() {
                 labScene = await createCurrentConfiguredScene(cfg.scale, {
                   antialias: cfg.antialias,
                   shadow: cfg.shadow,
+                  source: 'perf-lab',
                 });
                 await labScene.load();
                 labScene.setTiming?.(true);
@@ -1210,7 +1334,7 @@ export function StudioTest() {
                 await guard.burst({
                   onCoolingTick: (sec, h) => {
                     setCoolingSec(sec);
-                    setHeat(h);
+                    updateHeat(h);
                   },
                 });
               }
@@ -1223,7 +1347,9 @@ export function StudioTest() {
         }
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      diagLog('error', `Perf lab failed: ${msg}`);
+      setError(msg);
     } finally {
       setPerfProgress(null);
       setRunningPerf(false);
@@ -1231,12 +1357,15 @@ export function StudioTest() {
   };
 
   const handleEstimateExport = useCallback(async () => {
+    if (!webgl2Available || activeJobRef.current !== null) return;
     const preset = EXPORT_RESOLUTIONS[exportResId];
     const currentStoryFrames = optsRef.current.demoId
       ? getDemo(optsRef.current.demoId).frames
       : 300;
-    const effectiveDurId: ExportDurationId =
-      exportDurationId === '2s'
+    const hotNow = heatRef.current === 'hot' || heatRef.current === 'critical';
+    const effectiveDurId: ExportDurationId = hotNow
+      ? '2s'
+      : exportDurationId === '2s'
         ? '2s'
         : currentStoryFrames !== 300
           ? 'full'
@@ -1253,7 +1382,7 @@ export function StudioTest() {
         let tempScene: ShortScene | null = null;
         try {
           skyRes.v = sky2k ? '2k' : '1k';
-          tempScene = await createCurrentConfiguredScene(preset.scale);
+          tempScene = await createCurrentConfiguredScene(preset.scale, { source: 'export-estimate' });
           await tempScene.load();
           const comp = createCompositor(tempScene, preset.scale);
 
@@ -1283,12 +1412,14 @@ export function StudioTest() {
         }
       });
     } catch (err) {
-      setExportError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      diagLog('error', `Export estimate failed: ${msg}`);
+      setExportError(msg);
     } finally {
       setEstimatingExport(false);
       setExportLock(false);
     }
-  }, [exportResId, exportDurationId, sky2k, runHeavyJob, getDynamicDrawOpts]);
+  }, [exportResId, exportDurationId, sky2k, webgl2Available, runHeavyJob, getDynamicDrawOpts, createCurrentConfiguredScene]);
 
   const runExportJob = useCallback(
     async (overrides?: {
@@ -1301,9 +1432,11 @@ export function StudioTest() {
       gentle?: boolean;
       useSky2k?: boolean;
     }) => {
+      if (!webgl2Available || activeJobRef.current !== null) return;
+      const hotNow = heatRef.current === 'hot' || heatRef.current === 'critical';
       const targetResId = overrides?.resId ?? exportResId;
-      const targetDurId = overrides?.durationId ?? exportDurationId;
-      const targetGentle = overrides?.gentle ?? exportGentle;
+      const targetDurId: ExportDurationId = hotNow ? '2s' : (overrides?.durationId ?? exportDurationId);
+      const targetGentle = hotNow ? true : (overrides?.gentle ?? exportGentle);
       const targetSky2k = overrides?.useSky2k ?? sky2k;
       const targetSetId = overrides?.setId ?? optsRef.current.setId;
       const targetDemoId =
@@ -1356,6 +1489,7 @@ export function StudioTest() {
                   actors: demoConfig?.actors,
                   words: demoConfig?.words,
                   defaultCam: demoConfig?.defaultCam,
+                  onContextLost: () => handleContextLost('export'),
                 }),
               scale: preset.scale,
               frames: targetFrames,
@@ -1384,14 +1518,17 @@ export function StudioTest() {
               },
               onCooling: (sec, h) => {
                 setCoolingSec(sec);
-                setHeat(h);
+                updateHeat(h);
               },
               onHotPause: (h) => {
-                setHeat(h);
+                updateHeat(h);
                 setHotPaused(true);
                 return new Promise<'resume' | 'cancel'>((resolve) => {
                   hotPauseResolverRef.current = resolve;
                 });
+              },
+              onBudgetExceeded: (msg) => {
+                setError(msg);
               },
               onNotice: (msg) => setExportNotice(msg),
               onProgress: (p) => {
@@ -1450,7 +1587,7 @@ export function StudioTest() {
         setExportLock(false);
       }
     },
-    [exportResId, exportDurationId, exportGentle, sky2k, runHeavyJob]
+    [exportResId, exportDurationId, exportGentle, sky2k, webgl2Available, runHeavyJob, handleContextLost, updateHeat]
   );
 
   const handleStartExport = useCallback(() => {
@@ -1535,6 +1672,12 @@ export function StudioTest() {
     runningShipSubDet ||
     runningPerf ||
     exportLock;
+
+  const isPhoneHot = heat === 'hot' || heat === 'critical';
+  const hotReason = isPhoneHot ? PHONE_HOT_MESSAGE : null;
+  const perfConfigCount = isTouchDevice
+    ? PERF_LAB_CONFIGS_PHONE.length
+    : PERF_LAB_CONFIGS.length;
 
   const showSlowPreviewBanner =
     engineRunning &&
@@ -1683,7 +1826,8 @@ export function StudioTest() {
         stillCams={selectedSet.stillCams}
         stills={setStills}
         capturing={capturingStills}
-        disabled={anyBusy || !webgl2Available}
+        disabled={anyBusy || isPhoneHot || !webgl2Available}
+        hotReason={hotReason}
         onCapture={handleCaptureStills}
       />
 
@@ -1694,11 +1838,13 @@ export function StudioTest() {
         frame={frame}
         totalFrames={storyFrames}
         disabled={anyBusy || Boolean(error)}
+        resetDisabled={activeJob !== null}
         autoPauseNotice={autoPauseNotice}
         onTogglePlay={handleTogglePlay}
         onLoopToggle={handleLoopToggle}
         onSeek={handleSeek}
         onStopEngine={handleStopEngine}
+        onResetEngine={handleResetEngine}
       />
 
       <OptionsPanel
@@ -1727,6 +1873,8 @@ export function StudioTest() {
         hasGeneratedStory={Boolean(activeDemo?.generated)}
         gentle={exportGentle}
         anyBusy={anyBusy}
+        isPhoneHot={isPhoneHot}
+        hotReason={hotReason}
         webgl2Available={webgl2Available}
         webcodecsSupported={webcodecsSupported}
         exportLock={exportLock}
@@ -1761,6 +1909,8 @@ export function StudioTest() {
 
       <StudioDeterminismPanel
         anyBusy={anyBusy}
+        hotDisabled={isPhoneHot}
+        hotReason={hotReason}
         webgl2Available={webgl2Available}
         runningDeterminism={runningDeterminism}
         runningLayerDet={runningLayerDet}
@@ -1779,7 +1929,7 @@ export function StudioTest() {
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
-            disabled={anyBusy || !webgl2Available}
+            disabled={anyBusy || isPhoneHot || !webgl2Available}
             onClick={handleRunPerfLab}
             className="flex-1 min-h-[40px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2 text-xs font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-2 hover:opacity-90 disabled:opacity-50"
           >
@@ -1788,7 +1938,9 @@ export function StudioTest() {
             ) : (
               <Activity className="w-4 h-4" />
             )}
-            <span>{runningPerf ? 'Profiling…' : 'Perf lab (10 configs)'}</span>
+            <span>
+              {runningPerf ? 'Profiling…' : `Perf lab (${perfConfigCount} configs)`}
+            </span>
           </button>
 
           {perfTableText && (
@@ -1802,6 +1954,12 @@ export function StudioTest() {
             </button>
           )}
         </div>
+
+        {isPhoneHot && hotReason && (
+          <div className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
+            {hotReason}
+          </div>
+        )}
 
         {perfProgress && (
           <div className="text-[11px] font-mono text-[var(--jx-text-2)]">
@@ -1825,6 +1983,12 @@ export function StudioTest() {
         status={status}
         leakResult={leakResult}
         leakNote={explainLeakWarning(leakResult, selectedSetId)}
+      />
+
+      <StudioDiagnosticsPanel
+        textures={status.textures}
+        geometries={status.geometries}
+        heapMb={status.heapMb}
       />
     </div>
   );
