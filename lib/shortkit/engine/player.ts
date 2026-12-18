@@ -9,6 +9,48 @@ export interface PlayerTickState {
   fps: number;
 }
 
+export interface PlayerOpts {
+  /** Minimum interval between throttled React UI tick notifications (default 250ms = max 4 Hz). */
+  emitIntervalMs?: number;
+  /** Maximum continuous playback duration in seconds before auto-pausing (default 20s). */
+  maxPlaySec?: number;
+  /** Called when playback auto-pauses due to maxPlaySec cap. */
+  onAutoPause?: (reason: 'time-cap') => void;
+}
+
+export interface ThrottledPublisher<T> {
+  publish: (value: T, force?: boolean) => boolean;
+  reset: () => void;
+}
+
+/**
+ * Pure time-gated publisher used to cap React UI updates (<= 4 Hz while playing)
+ * while always forwarding forced state transitions (pause, seek, stop).
+ */
+export function createThrottledPublisher<T>(
+  listener: (value: T) => void,
+  minIntervalMs = 250,
+  nowFn: () => number = () =>
+    typeof performance !== 'undefined' ? performance.now() : Date.now()
+): ThrottledPublisher<T> {
+  let lastEmitAt = -Infinity;
+
+  return {
+    publish(value: T, force = false): boolean {
+      const now = nowFn();
+      if (!force && now - lastEmitAt < minIntervalMs) {
+        return false;
+      }
+      lastEmitAt = now;
+      listener(value);
+      return true;
+    },
+    reset() {
+      lastEmitAt = -Infinity;
+    },
+  };
+}
+
 export interface Player {
   play(): void;
   pause(): void;
@@ -24,25 +66,37 @@ export interface Player {
 export function createPlayer(
   comp: Compositor,
   scene: ShortScene,
-  getOpts: () => Parameters<Compositor['draw']>[1]
+  getOpts: () => Parameters<Compositor['draw']>[1],
+  playerOpts?: PlayerOpts
 ): Player {
   const maxFrame = Math.max(0, scene.frames - 1);
   const clampFrame = (f: number) =>
     Math.max(0, Math.min(maxFrame, Math.round(Number.isFinite(f) ? f : 0)));
+  const emitIntervalMs = playerOpts?.emitIntervalMs ?? 250;
+  const maxPlayMs = Math.max(1000, (playerOpts?.maxPlaySec ?? 20) * 1000);
 
   let isPlaying = false;
   let isDisposed = false;
-  let isLoop = true;
+  let isLoop = false; // Default Loop OFF for phone safety
   let currentFrame = 0;
   let startFrame = 0;
   let lastStep = 0;
   let t0 = 0;
+  let playStartedAt = 0;
   let rafId = 0;
   let dropped = 0;
 
   const drawTimes: number[] = [];
   const renderTimestamps: number[] = [];
   const listeners = new Set<(s: PlayerTickState) => void>();
+
+  const publisher = createThrottledPublisher<PlayerTickState>(
+    (state) => {
+      listeners.forEach((cb) => cb(state));
+    },
+    emitIntervalMs,
+    () => performance.now()
+  );
 
   const computeAvgMs = () => {
     if (drawTimes.length === 0) return 0;
@@ -58,7 +112,7 @@ export function createPlayer(
     return renderTimestamps.length;
   };
 
-  const emit = (now = performance.now()) => {
+  const emit = (now = performance.now(), force = false) => {
     const state: PlayerTickState = {
       frame: currentFrame,
       playing: isPlaying,
@@ -66,7 +120,7 @@ export function createPlayer(
       dropped,
       fps: computeFps(now),
     };
-    listeners.forEach((cb) => cb(state));
+    publisher.publish(state, force);
   };
 
   const recordDraw = (ms: number, now: number) => {
@@ -86,6 +140,15 @@ export function createPlayer(
   const tick = (now: number) => {
     if (!isPlaying || isDisposed) return;
 
+    // Auto-pause after continuous playback cap (20s default) so a phone never runs hot unattended
+    if (now - playStartedAt >= maxPlayMs) {
+      isPlaying = false;
+      rafId = 0;
+      emit(now, true);
+      playerOpts?.onAutoPause?.('time-cap');
+      return;
+    }
+
     const targetStep =
       startFrame + Math.floor(((now - t0) * scene.fps) / 1000);
 
@@ -101,7 +164,7 @@ export function createPlayer(
         }
         isPlaying = false;
         rafId = 0;
-        emit(emitNow);
+        emit(emitNow, true);
         return;
       }
 
@@ -116,7 +179,7 @@ export function createPlayer(
       if (nextFrame !== currentFrame) {
         currentFrame = nextFrame;
         const emitNow = renderNow(currentFrame);
-        emit(emitNow);
+        emit(emitNow, false); // Throttled to <= 4 Hz while playing
       }
     }
 
@@ -135,7 +198,8 @@ export function createPlayer(
     startFrame = currentFrame;
     lastStep = currentFrame;
     t0 = performance.now();
-    emit(t0);
+    playStartedAt = t0;
+    emit(t0, true);
     rafId = window.requestAnimationFrame(tick);
   };
 
@@ -146,7 +210,7 @@ export function createPlayer(
     }
     if (!isPlaying) return;
     isPlaying = false;
-    emit();
+    emit(performance.now(), true);
   };
 
   const toggle = () => {
@@ -164,7 +228,7 @@ export function createPlayer(
       t0 = performance.now();
     }
     const emitNow = renderNow(currentFrame);
-    emit(emitNow);
+    emit(emitNow, true);
   };
 
   const onTick = (cb: (s: PlayerTickState) => void) => {

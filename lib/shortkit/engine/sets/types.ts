@@ -40,6 +40,8 @@ export interface SetInstance {
   anchors: Record<string, SetAnchor>;
   livingCount: number;
   load: () => Promise<{ skyOk: boolean }>;
+  /** Advances stage transforms for frame F BEFORE camera is positioned in stage space. */
+  prepare?: (F: number) => void;
   update: (F: number, cam: THREE.PerspectiveCamera, hour: SetHour) => SetCharacterLight;
   siteLight: (chars: THREE.Object3D, info: SetCharacterLight) => void;
   setLayers?: (layers: Partial<LayerFlags>) => void;

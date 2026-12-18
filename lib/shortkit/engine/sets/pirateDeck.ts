@@ -108,13 +108,66 @@ export const pirateDeckSet: SetDef = {
       (c) => c.renderOrder === -9 && (c as THREE.Mesh).isMesh
     ) as THREE.Mesh | undefined;
 
+    const origShipUpdate = W.ship.update;
     const layers: LayerFlags = {
       sky: true,
       sea: true,
       ship: true,
       chars: true,
       ink: true,
+      hull: true,
+      sails: true,
+      rigging: true,
+      lanterns: true,
+      deckProps: true,
+      skipShipUpdate: false,
     };
+
+    W.ship.update = (t, sun, sunCol, cam) => {
+      if (!layers.skipShipUpdate) {
+        origShipUpdate(t, sun, sunCol, cam);
+      }
+    };
+
+    // Classify direct children of W.ship.g and W.ship.deck into ship sub-layers
+    type ShipPartKind = 'hull' | 'sails' | 'rigging' | 'lanterns' | 'deckProps';
+    const sailSet = new Set<THREE.Object3D>(W.ship.sails);
+    const lanternSet = new Set<THREE.Object3D>(W.ship.lanterns);
+    const shipPartNodes: Array<{ node: THREE.Object3D; kind: ShipPartKind }> = [];
+
+    const gChildren = W.ship.g.children;
+    for (let i = 0; i < gChildren.length; i++) {
+      const child = gChildren[i];
+      if (child === W.ship.deck) continue;
+      if (sailSet.has(child)) {
+        shipPartNodes.push({ node: child, kind: 'sails' });
+      } else if (lanternSet.has(child)) {
+        shipPartNodes.push({ node: child, kind: 'lanterns' });
+        // Each lantern in ship.ts is immediately followed by 3 davit meshes (post, arm, hookM)
+        for (let k = 1; k <= 3 && i + k < gChildren.length; k++) {
+          const sib = gChildren[i + k];
+          if ((sib as THREE.Mesh).isMesh && !sailSet.has(sib) && !lanternSet.has(sib)) {
+            shipPartNodes.push({ node: sib, kind: 'lanterns' });
+            i++;
+          } else {
+            break;
+          }
+        }
+      } else if (child.userData?.noInk === true) {
+        shipPartNodes.push({ node: child, kind: 'rigging' });
+      } else {
+        shipPartNodes.push({ node: child, kind: 'hull' });
+      }
+    }
+
+    for (const deckChild of W.ship.deck.children) {
+      if (deckChild === W.chars) continue;
+      if (deckChild.userData?.noInk === true) {
+        shipPartNodes.push({ node: deckChild, kind: 'rigging' });
+      } else {
+        shipPartNodes.push({ node: deckChild, kind: 'deckProps' });
+      }
+    }
 
     const applyVisibility = () => {
       if (W.L.sky?.dome) W.L.sky.dome.visible = layers.sky;
@@ -128,12 +181,12 @@ export const pirateDeckSet: SetDef = {
       W.chars.visible = layers.chars;
       W.ship.g.visible = true;
       W.ship.deck.visible = true;
-      for (const c of W.ship.g.children) {
-        if (c !== W.ship.deck) c.visible = layers.ship;
+
+      for (const { node, kind } of shipPartNodes) {
+        const partOn = layers[kind] !== false;
+        node.visible = layers.ship && partOn;
       }
-      for (const c of W.ship.deck.children) {
-        if (c !== W.chars) c.visible = layers.ship;
-      }
+
       if (layers.ship) {
         W.ship.g.traverse((o) => {
           if (o !== W.chars && o.userData?.isInk === true) {
@@ -164,6 +217,9 @@ export const pirateDeckSet: SetDef = {
           console.error('[pirate-deck] asset load error', err);
           return { skyOk: false };
         }
+      },
+      prepare: (F: number) => {
+        W.float(F);
       },
       update: (F, cam, hour): PirateCharacterLight => {
         W.float(F);

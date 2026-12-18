@@ -1,17 +1,40 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
 import { createCompositor, type ComposeDrawOpts } from '../compose';
+import { nextSegment, planSegments, type Heat } from '../safety';
+import type { SafetyGuard } from '../safetyBrowser';
+import type { SetHour } from '../sets/types';
 import type { ShortScene } from '../types';
+import {
+  bytesEqual,
+  cleanupExpiredExports,
+  deleteExportJob,
+  deleteExportSegments,
+  getExportJob,
+  getExportSegments,
+  makeSegmentKey,
+  saveExportJob,
+  saveExportSegment,
+  serializeChunkBytes,
+  sortSegmentsForMux,
+  type ExportJobRecord,
+  type ExportSegmentRecord,
+  type SerializedEncodedChunk,
+} from './idb';
 import {
   H264_CODEC_CANDIDATES,
   bitrateForResolution,
   createEtaTracker,
   ensureEvenSize,
   estimateFileSizeMb,
+  type ExportDurationId,
+  type ExportResolutionId,
 } from './mp4Helpers';
 
 export interface ExportProgress {
   frame: number;
   total: number;
+  segmentIndex: number;
+  totalSegments: number;
   etaSec: number;
   msPerFrame: number;
   estimatedSizeMb: number;
@@ -24,11 +47,29 @@ export interface ExportMp4Opts {
   drawOpts?: (frame: number) => ComposeDrawOpts | undefined;
   frames?: number;
   bitrate?: number;
+  gentle?: boolean;
+  segmentFrames?: number;
+  guard?: SafetyGuard;
+  resumeJobId?: string;
+  jobMeta?: {
+    setId: string;
+    demoId: string | null;
+    hour: SetHour;
+    resId: ExportResolutionId;
+    durationPreset: ExportDurationId;
+    sky2k: boolean;
+  };
+  onJobCreated?: (jobId: string, totalSegments: number) => void;
   onProgress?: (p: ExportProgress) => void;
+  onSegment?: (segmentIndex: number, totalSegments: number, jobId: string) => void;
+  onCooling?: (secondsLeft: number, heat: Heat) => void;
+  onHotPause?: (heat: Heat) => Promise<'resume' | 'cancel'>;
+  onNotice?: (message: string) => void;
   signal?: AbortSignal;
 }
 
 export interface ExportMp4Result {
+  jobId: string;
   blob: Blob;
   codec: string;
   width: number;
@@ -37,6 +78,8 @@ export interface ExportMp4Result {
   fps: number;
   bitrate: number;
   elapsedMs: number;
+  resumed: boolean;
+  notice?: string;
 }
 
 const MAX_ENCODE_QUEUE = 6;
@@ -107,11 +150,17 @@ export async function exportMp4(opts: ExportMp4Opts): Promise<ExportMp4Result> {
   throwIfAborted(opts.signal);
 
   const startTime = performance.now();
+  const gentle = opts.gentle !== false;
+  const segmentFrames = Math.max(15, opts.segmentFrames ?? 60);
   let scene: ShortScene | null = null;
-  let encoder: VideoEncoder | null = null;
+  let activeEncoder: VideoEncoder | null = null;
   let wakeLock: { release?: () => Promise<void> } | null = null;
+  let encodeCanvas: HTMLCanvasElement | null = null;
+  let ownEncodeCanvas = false;
 
   try {
+    await cleanupExpiredExports();
+
     try {
       const nav = navigator as Navigator & {
         wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
@@ -136,14 +185,234 @@ export async function exportMp4(opts: ExportMp4Opts): Promise<ExportMp4Result> {
     const selected = await selectSupportedH264Config(width, height, bitrate, fps);
     throwIfAborted(opts.signal);
 
-    let encodeCanvas = comp.canvas;
-    let encodeCtx: CanvasRenderingContext2D | null = null;
     if (comp.canvas.width !== width || comp.canvas.height !== height) {
       encodeCanvas = document.createElement('canvas');
       encodeCanvas.width = width;
       encodeCanvas.height = height;
-      encodeCtx = encodeCanvas.getContext('2d');
+      ownEncodeCanvas = true;
+    } else {
+      encodeCanvas = comp.canvas;
     }
+    const encodeCtx = ownEncodeCanvas ? encodeCanvas.getContext('2d') : null;
+
+    const segments = planSegments(total, segmentFrames);
+    const jobId = opts.resumeJobId || `mp4-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+    let jobRecord: ExportJobRecord | null = null;
+    let resumed = false;
+    let notice: string | undefined;
+
+    if (opts.resumeJobId) {
+      const existing = await getExportJob(opts.resumeJobId);
+      if (existing && existing.config.totalFrames === total && existing.config.width === width && existing.config.height === height) {
+        jobRecord = existing;
+        resumed = existing.completedSegments.length > 0;
+      }
+    }
+
+    if (!jobRecord) {
+      jobRecord = {
+        jobId,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        config: {
+          setId: opts.jobMeta?.setId ?? scene.id,
+          demoId: opts.jobMeta?.demoId ?? null,
+          hour: opts.jobMeta?.hour ?? 'afternoon',
+          resId: opts.jobMeta?.resId ?? '360p',
+          durationPreset: opts.jobMeta?.durationPreset ?? (total <= 60 ? '2s' : '10s'),
+          scale: opts.scale,
+          width,
+          height,
+          bitrate,
+          fps,
+          totalFrames: total,
+          gentle,
+          sky2k: opts.jobMeta?.sky2k ?? false,
+        },
+        codec: selected.codec,
+        decoderDescription: null,
+        totalSegments: segments.length,
+        completedSegments: [],
+      };
+      await saveExportJob(jobRecord);
+    }
+
+    opts.onJobCreated?.(jobRecord.jobId, segments.length);
+
+    const eta = createEtaTracker(10);
+    const frameDurationUs = Math.round(1_000_000 / fps);
+    const completedSet = new Set<number>(jobRecord.completedSegments);
+    let completedFramesCount = 0;
+    for (const seg of segments) {
+      if (completedSet.has(seg.index)) {
+        completedFramesCount += seg.count;
+      }
+    }
+
+    while (true) {
+      const seg = nextSegment(segments, completedSet);
+      if (!seg) break;
+
+      throwIfAborted(opts.signal);
+
+      const segChunks: SerializedEncodedChunk[] = [];
+      let segDecoderDesc: ArrayBuffer | null = null;
+      let encoderError: Error | null = null;
+
+      const encoder = new VideoEncoder({
+        output: (chunk, meta) => {
+          const buf = new ArrayBuffer(chunk.byteLength);
+          chunk.copyTo(buf);
+          segChunks.push({
+            type: chunk.type,
+            timestamp: chunk.timestamp,
+            duration: chunk.duration ?? frameDurationUs,
+            data: buf,
+          });
+          if (!segDecoderDesc && meta?.decoderConfig?.description) {
+            segDecoderDesc = serializeChunkBytes(meta.decoderConfig.description);
+          }
+        },
+        error: (err) => {
+          encoderError = err instanceof Error ? err : new Error(String(err));
+        },
+      });
+      activeEncoder = encoder;
+
+      encoder.configure({
+        codec: selected.codec,
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        hardwareAcceleration: selected.hardwareAcceleration,
+      });
+
+      for (let f = seg.f0; f <= seg.f1; f++) {
+        throwIfAborted(opts.signal);
+        if (encoderError) throw encoderError;
+
+        while (encoder.encodeQueueSize > MAX_ENCODE_QUEUE) {
+          throwIfAborted(opts.signal);
+          if (encoderError) throw encoderError;
+          await sleep(8);
+        }
+
+        const fStart = performance.now();
+        comp.draw(f, opts.drawOpts?.(f));
+
+        if (encodeCtx) {
+          encodeCtx.clearRect(0, 0, width, height);
+          encodeCtx.drawImage(comp.canvas, 0, 0, width, height);
+        }
+
+        const timestamp = Math.round((f * 1_000_000) / fps);
+        const videoFrame = new VideoFrame(encodeCanvas, {
+          timestamp,
+          duration: frameDurationUs,
+        });
+
+        try {
+          const relIdx = f - seg.f0;
+          encoder.encode(videoFrame, { keyFrame: relIdx === 0 || relIdx % fps === 0 });
+        } finally {
+          videoFrame.close();
+        }
+
+        const frameElapsed = performance.now() - fStart;
+        opts.guard?.report(frameElapsed);
+        completedFramesCount++;
+
+        const remainingFrames = Math.max(0, total - completedFramesCount);
+        const { avgFrameMs, etaSec } = eta.push(frameElapsed, remainingFrames);
+
+        opts.onProgress?.({
+          frame: completedFramesCount,
+          total,
+          segmentIndex: seg.index,
+          totalSegments: segments.length,
+          etaSec,
+          msPerFrame: avgFrameMs,
+          estimatedSizeMb,
+          codec: selected.codec,
+        });
+
+        await sleep(gentle ? 1 : 0);
+      }
+
+      throwIfAborted(opts.signal);
+      if (encoderError) throw encoderError;
+
+      await encoder.flush();
+      if (encoderError) throw encoderError;
+
+      if (encoder.state !== 'closed') {
+        encoder.close();
+      }
+      activeEncoder = null;
+
+      // Verify AVCC decoderConfig.description consistency across resumed segments
+      if (
+        resumed &&
+        jobRecord.decoderDescription &&
+        segDecoderDesc &&
+        !bytesEqual(jobRecord.decoderDescription, segDecoderDesc)
+      ) {
+        await deleteExportSegments(jobRecord.jobId);
+        completedSet.clear();
+        completedFramesCount = 0;
+        resumed = false;
+        jobRecord.decoderDescription = segDecoderDesc;
+        jobRecord.completedSegments = [];
+        jobRecord.updatedAt = Date.now();
+        await saveExportJob(jobRecord);
+        notice = 'Video encoder config changed after resume — restarted export cleanly from segment 1.';
+        opts.onNotice?.(notice);
+        continue;
+      }
+
+      if (!jobRecord.decoderDescription && segDecoderDesc) {
+        jobRecord.decoderDescription = segDecoderDesc;
+      }
+
+      const segRecord: ExportSegmentRecord = {
+        key: makeSegmentKey(jobRecord.jobId, seg.index),
+        jobId: jobRecord.jobId,
+        segmentIndex: seg.index,
+        f0: seg.f0,
+        f1: seg.f1,
+        chunks: segChunks,
+        decoderDescription: segDecoderDesc,
+        createdAt: Date.now(),
+      };
+      await saveExportSegment(segRecord);
+
+      completedSet.add(seg.index);
+      jobRecord.completedSegments = Array.from(completedSet).sort((a, b) => a - b);
+      jobRecord.updatedAt = Date.now();
+      await saveExportJob(jobRecord);
+
+      opts.onSegment?.(seg.index + 1, segments.length, jobRecord.jobId);
+
+      // Gentle duty-cycle burst cooldown between segments (not needed after the final segment)
+      if (gentle && opts.guard && nextSegment(segments, completedSet) !== null) {
+        await opts.guard.burst({
+          signal: opts.signal,
+          onCoolingTick: opts.onCooling,
+          onHotPause: opts.onHotPause,
+        });
+      }
+    }
+
+    throwIfAborted(opts.signal);
+
+    // Final ordered muxing from IndexedDB segments
+    const savedSegments = sortSegmentsForMux(await getExportSegments(jobRecord.jobId));
+    const muxDescription =
+      jobRecord.decoderDescription ??
+      savedSegments.find((s) => s.decoderDescription)?.decoderDescription ??
+      undefined;
 
     const target = new ArrayBufferTarget();
     const muxer = new Muxer({
@@ -158,83 +427,41 @@ export async function exportMp4(opts: ExportMp4Opts): Promise<ExportMp4Result> {
       firstTimestampBehavior: 'strict',
     });
 
-    let encoderError: Error | null = null;
-    encoder = new VideoEncoder({
-      output: (chunk, meta) => {
+    let globalChunkIndex = 0;
+    for (const seg of savedSegments) {
+      for (const serialized of seg.chunks) {
+        const chunk = new EncodedVideoChunk({
+          type: serialized.type,
+          timestamp: serialized.timestamp,
+          duration: serialized.duration,
+          data: serialized.data,
+        });
+
+        const meta: EncodedVideoChunkMetadata | undefined =
+          globalChunkIndex === 0
+            ? {
+                decoderConfig: {
+                  codec: selected.codec,
+                  codedWidth: width,
+                  codedHeight: height,
+                  description: muxDescription,
+                },
+              }
+            : undefined;
+
         muxer.addVideoChunk(chunk, meta);
-      },
-      error: (err) => {
-        encoderError = err instanceof Error ? err : new Error(String(err));
-      },
-    });
-
-    encoder.configure({
-      codec: selected.codec,
-      width,
-      height,
-      bitrate,
-      framerate: fps,
-      hardwareAcceleration: selected.hardwareAcceleration,
-    });
-
-    const eta = createEtaTracker(10);
-    const frameDurationUs = Math.round(1_000_000 / fps);
-
-    for (let f = 0; f < total; f++) {
-      throwIfAborted(opts.signal);
-      if (encoderError) throw encoderError;
-
-      while (encoder.encodeQueueSize > MAX_ENCODE_QUEUE) {
-        throwIfAborted(opts.signal);
-        if (encoderError) throw encoderError;
-        await sleep(8);
+        globalChunkIndex++;
       }
-
-      const fStart = performance.now();
-      comp.draw(f, opts.drawOpts?.(f));
-
-      if (encodeCtx) {
-        encodeCtx.clearRect(0, 0, width, height);
-        encodeCtx.drawImage(comp.canvas, 0, 0, width, height);
-      }
-
-      const timestamp = Math.round((f * 1_000_000) / fps);
-      const videoFrame = new VideoFrame(encodeCanvas, {
-        timestamp,
-        duration: frameDurationUs,
-      });
-
-      try {
-        encoder.encode(videoFrame, { keyFrame: f % fps === 0 });
-      } finally {
-        videoFrame.close();
-      }
-
-      const frameElapsed = performance.now() - fStart;
-      const { avgFrameMs, etaSec } = eta.push(frameElapsed, total - 1 - f);
-
-      opts.onProgress?.({
-        frame: f + 1,
-        total,
-        etaSec,
-        msPerFrame: avgFrameMs,
-        estimatedSizeMb,
-        codec: selected.codec,
-      });
-
-      await sleep(0);
     }
-
-    throwIfAborted(opts.signal);
-    if (encoderError) throw encoderError;
-
-    await encoder.flush();
-    if (encoderError) throw encoderError;
 
     muxer.finalize();
     const blob = new Blob([target.buffer], { type: 'video/mp4' });
 
+    // Clean up completed IDB job & segments
+    await deleteExportJob(jobRecord.jobId);
+
     return {
+      jobId: jobRecord.jobId,
       blob,
       codec: selected.codec,
       width,
@@ -243,14 +470,20 @@ export async function exportMp4(opts: ExportMp4Opts): Promise<ExportMp4Result> {
       fps,
       bitrate,
       elapsedMs: performance.now() - startTime,
+      resumed,
+      notice,
     };
   } finally {
-    if (encoder && encoder.state !== 'closed') {
+    if (activeEncoder && activeEncoder.state !== 'closed') {
       try {
-        encoder.close();
+        activeEncoder.close();
       } catch {
         // ignore close failure
       }
+    }
+    if (ownEncodeCanvas && encodeCanvas) {
+      encodeCanvas.width = 0;
+      encodeCanvas.height = 0;
     }
     if (scene) {
       scene.dispose();

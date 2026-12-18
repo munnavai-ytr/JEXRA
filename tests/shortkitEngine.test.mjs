@@ -33,6 +33,33 @@ import {
   actorGroundD,
 } from '../lib/shortkit/engine/acting/actions.ts';
 import { DEMO_LIST, getDemo } from '../lib/shortkit/engine/demos/index.ts';
+import {
+  classifyThrottle,
+  nextSegment,
+  planSegments,
+  restAfterBurst,
+} from '../lib/shortkit/engine/safety.ts';
+import {
+  compareFrames,
+  buildDiffMask,
+  worstDeterminismVerdict,
+} from '../lib/shortkit/engine/determinism.ts';
+import {
+  EXPORT_TTL_MS,
+  bytesEqual,
+  isExpiredExportJob,
+  makeSegmentKey,
+  serializeChunkBytes,
+  sortSegmentsForMux,
+} from '../lib/shortkit/engine/export/idb.ts';
+import { CRASH_STALE_MS, parseInterruptedJob } from '../lib/shortkit/engine/jobStorage.ts';
+import { createThrottledPublisher } from '../lib/shortkit/engine/player.ts';
+import {
+  clearWebGLContextsForTest,
+  getActiveWebGLContexts,
+  registerWebGLContext,
+  unregisterWebGLContext,
+} from '../lib/shortkit/engine/contextRegistry.ts';
 
 test('activeWord handles before, inside, <=8 frame gap, >8 frame gap, and after last word', () => {
   const words = [
@@ -393,5 +420,203 @@ test('All 3 Demo stories have finite pure-F actor poses, no >12f freezes, and pa
       }
     }
   }
+});
+
+test('safety classifyThrottle and restAfterBurst escalate accurately across heat states', () => {
+  assert.equal(classifyThrottle({ frameMs: 50, baselineMs: 50, pressure: 'nominal' }), 'cool');
+  assert.equal(classifyThrottle({ frameMs: 70, baselineMs: 50 }), 'warm'); // 1.4x baseline
+  assert.equal(classifyThrottle({ frameMs: 85, baselineMs: 50 }), 'hot'); // 1.7x baseline
+  assert.equal(classifyThrottle({ frameMs: 120, baselineMs: 50 }), 'critical'); // 2.4x baseline
+
+  // Absolute ms & Chromium PressureObserver & battery thresholds
+  assert.equal(classifyThrottle({ frameMs: 250 }), 'warm');
+  assert.equal(classifyThrottle({ frameMs: 500 }), 'hot');
+  assert.equal(classifyThrottle({ frameMs: 800 }), 'critical');
+  assert.equal(classifyThrottle({ frameMs: 20, pressure: 'fair' }), 'warm');
+  assert.equal(classifyThrottle({ frameMs: 20, pressure: 'serious' }), 'hot');
+  assert.equal(classifyThrottle({ frameMs: 20, pressure: 'critical' }), 'critical');
+  assert.equal(classifyThrottle({ frameMs: 20, batteryLevel: 0.22, batteryCharging: false }), 'warm');
+  assert.equal(classifyThrottle({ frameMs: 20, batteryLevel: 0.15, batteryCharging: false }), 'hot');
+  assert.equal(classifyThrottle({ frameMs: 20, batteryLevel: 0.08, batteryCharging: false }), 'critical');
+  assert.equal(classifyThrottle({ frameMs: 20, batteryLevel: 0.08, batteryCharging: true }), 'cool');
+
+  const rCool = restAfterBurst('cool');
+  const rWarm = restAfterBurst('warm');
+  const rHot = restAfterBurst('hot');
+  const rCrit = restAfterBurst('critical');
+  assert.ok(rCool > 0 && rCool < rWarm && rWarm < rHot && rHot < rCrit);
+});
+
+test('planSegments and nextSegment partition 300f & 60f and track completed segments', () => {
+  const segs300 = planSegments(300, 60);
+  assert.equal(segs300.length, 5);
+  assert.deepEqual(
+    segs300.map((s) => [s.index, s.f0, s.f1, s.count, s.keyFrame]),
+    [
+      [0, 0, 59, 60, true],
+      [1, 60, 119, 60, true],
+      [2, 120, 179, 60, true],
+      [3, 180, 239, 60, true],
+      [4, 240, 299, 60, true],
+    ]
+  );
+
+  const segs60 = planSegments(60, 60);
+  assert.equal(segs60.length, 1);
+  assert.equal(segs60[0].f0, 0);
+  assert.equal(segs60[0].f1, 59);
+
+  assert.equal(nextSegment(segs300, [])?.index, 0);
+  assert.equal(nextSegment(segs300, [0, 1])?.index, 2);
+  assert.equal(nextSegment(segs300, [0, 1, 2, 3])?.index, 4);
+  assert.equal(nextSegment(segs300, [0, 1, 2, 3, 4]), null);
+});
+
+test('determinism compareFrames and buildDiffMask compute exact maxDiff, badPercent, bbox, and verdicts', () => {
+  const W = 10;
+  const H = 10;
+  const makeFrame = (fill = 100) => {
+    const arr = new Uint8ClampedArray(W * H * 4);
+    for (let i = 0; i < W * H; i++) {
+      arr[i * 4] = fill;
+      arr[i * 4 + 1] = fill;
+      arr[i * 4 + 2] = fill;
+      arr[i * 4 + 3] = 255;
+    }
+    return arr;
+  };
+
+  const a = makeFrame(100);
+  const bExact = makeFrame(100);
+  const exactStats = compareFrames(a, bExact, W, H, 2);
+  assert.equal(exactStats.verdict, 'DETERMINISTIC');
+  assert.equal(exactStats.maxDiff, 0);
+  assert.equal(exactStats.badPixels, 0);
+  assert.equal(exactStats.badPercent, 0);
+  assert.equal(exactStats.bbox, null);
+
+  // Localized 2x2 block change at (3,2)..(4,3) => 4/100 = 4% badPixels => NOT DETERMINISTIC
+  const bChanged = makeFrame(100);
+  for (let y = 2; y <= 3; y++) {
+    for (let x = 3; x <= 4; x++) {
+      const off = (y * W + x) * 4;
+      bChanged[off] = 140; // +40
+    }
+  }
+  const diffStats = compareFrames(a, bChanged, W, H, 2);
+  assert.equal(diffStats.verdict, 'NOT DETERMINISTIC');
+  assert.equal(diffStats.maxDiff, 40);
+  assert.equal(diffStats.badPixels, 4);
+  assert.equal(diffStats.badPercent, 4);
+  assert.deepEqual(diffStats.bbox, { x0: 3, y0: 2, x1: 4, y1: 3 });
+
+  const mask = buildDiffMask(a, bChanged, W, H, 2);
+  const changedOff = (2 * W + 3) * 4;
+  assert.deepEqual(
+    [mask[changedOff], mask[changedOff + 1], mask[changedOff + 2], mask[changedOff + 3]],
+    [255, 0, 220, 255]
+  );
+
+  // 1 pixel out of 400 (0.25%) with small delta 8 => VISUALLY DETERMINISTIC
+  const W2 = 20;
+  const H2 = 20;
+  const va = new Uint8ClampedArray(W2 * H2 * 4).fill(255);
+  const vb = new Uint8ClampedArray(W2 * H2 * 4).fill(255);
+  vb[0] = 247; // delta 8 <= 12, 1/400 = 0.25% <= 0.5%
+  const visStats = compareFrames(va, vb, W2, H2, 2);
+  assert.equal(visStats.verdict, 'VISUALLY DETERMINISTIC');
+  assert.equal(
+    worstDeterminismVerdict(['DETERMINISTIC', 'VISUALLY DETERMINISTIC']),
+    'VISUALLY DETERMINISTIC'
+  );
+  assert.equal(
+    worstDeterminismVerdict(['VISUALLY DETERMINISTIC', 'NOT DETERMINISTIC']),
+    'NOT DETERMINISTIC'
+  );
+});
+
+test('export idb pure helpers handle byte serialization, decoder description equality, 24h TTL, and ordered muxing', () => {
+  const src = new Uint8Array([1, 2, 3, 4, 5]).subarray(1, 4); // [2, 3, 4]
+  const buf = serializeChunkBytes(src);
+  assert.ok(buf instanceof ArrayBuffer);
+  assert.deepEqual(Array.from(new Uint8Array(buf)), [2, 3, 4]);
+
+  assert.equal(bytesEqual(buf, new Uint8Array([2, 3, 4])), true);
+  assert.equal(bytesEqual(buf, new Uint8Array([2, 9, 4])), false);
+  assert.equal(bytesEqual(null, undefined), true);
+  assert.equal(bytesEqual(buf, null), false);
+
+  const now = 1_700_000_000_000;
+  assert.equal(isExpiredExportJob(now - EXPORT_TTL_MS + 1000, now), false);
+  assert.equal(isExpiredExportJob(now - EXPORT_TTL_MS - 1, now), true);
+
+  assert.equal(makeSegmentKey('job1', 3), 'job1:3');
+  const sorted = sortSegmentsForMux([
+    { segmentIndex: 3 },
+    { segmentIndex: 0 },
+    { segmentIndex: 2 },
+    { segmentIndex: 1 },
+  ]);
+  assert.deepEqual(
+    sorted.map((s) => s.segmentIndex),
+    [0, 1, 2, 3]
+  );
+});
+
+test('parseInterruptedJob detects >5s stale jobs and ignores fresh or malformed records', () => {
+  const now = 1_700_000_000_000;
+  const baseJob = {
+    id: 'export-123',
+    kind: 'export',
+    setId: 'pirate-deck',
+    demoId: null,
+    hour: 'afternoon',
+    ts: now - CRASH_STALE_MS - 100,
+  };
+
+  const stale = parseInterruptedJob(JSON.stringify(baseJob), now);
+  assert.equal(stale?.id, 'export-123');
+
+  const fresh = parseInterruptedJob(
+    JSON.stringify({ ...baseJob, ts: now - CRASH_STALE_MS + 500 }),
+    now
+  );
+  assert.equal(fresh, null);
+  assert.equal(parseInterruptedJob('{bad json', now), null);
+  assert.equal(parseInterruptedJob(null, now), null);
+});
+
+test('createThrottledPublisher caps playback emits to <=4 Hz while allowing forced transitions', () => {
+  let nowMs = 0;
+  const emitted = [];
+  const pub = createThrottledPublisher(
+    (v) => {
+      emitted.push(v);
+    },
+    250,
+    () => nowMs
+  );
+
+  // Simulate 120 ticks across 1000ms (~8.3ms apart)
+  for (let i = 0; i < 120; i++) {
+    nowMs = i * 8.3;
+    pub.publish(i);
+  }
+  assert.ok(emitted.length <= 5, `Expected <= 5 throttled emits in 1000ms, got ${emitted.length}`);
+
+  // Forced transition (e.g. pause / seek / finish) emits immediately regardless of interval
+  const forcedOk = pub.publish(999, true);
+  assert.equal(forcedOk, true);
+  assert.equal(emitted[emitted.length - 1], 999);
+});
+
+test('contextRegistry enforces clean active WebGL context accounting', () => {
+  clearWebGLContextsForTest();
+  assert.equal(getActiveWebGLContexts().length, 0);
+
+  const id1 = registerWebGLContext('preview:540x960');
+  assert.equal(getActiveWebGLContexts().length, 1);
+  unregisterWebGLContext(id1);
+  assert.equal(getActiveWebGLContexts().length, 0);
 });
 

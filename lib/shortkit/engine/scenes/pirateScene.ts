@@ -13,6 +13,8 @@ import {
   shipCam,
 } from '../../examples/pirate_ship/layout';
 import { applyCharacterLight } from '../lightFix';
+import { registerWebGLContext, unregisterWebGLContext } from '../contextRegistry';
+import { disposeSceneResources } from '../dispose';
 import type {
   CamFrame,
   FrameTimings,
@@ -45,14 +47,25 @@ export async function createPirateScene(
     sceneOpts?.shadow ?? (scale <= 0.5 ? 2048 : 4096);
   shadowRes.v = initialShadow;
 
+  const ctxId = registerWebGLContext(`pirateScene@${w}x${h}`);
+  let disposed = false;
+
   const canvas = document.createElement('canvas');
-  const gl = new THREE.WebGLRenderer({
-    canvas,
-    antialias: sceneOpts?.antialias ?? true,
-    stencil: false,
-    powerPreference: 'high-performance',
-    preserveDrawingBuffer: true,
-  });
+  let gl: THREE.WebGLRenderer;
+  try {
+    gl = new THREE.WebGLRenderer({
+      canvas,
+      antialias: sceneOpts?.antialias ?? true,
+      stencil: false,
+      powerPreference: 'high-performance',
+      preserveDrawingBuffer: true,
+    });
+  } catch (err) {
+    unregisterWebGLContext(ctxId);
+    canvas.width = 0;
+    canvas.height = 0;
+    throw err;
+  }
   gl.setPixelRatio(sceneOpts?.dpr ?? 1);
   gl.setSize(w, h, false);
   gl.shadowMap.enabled = initialShadow > 0;
@@ -61,7 +74,14 @@ export async function createPirateScene(
   const scene = new THREE.Scene();
   scene.background = new THREE.Color('#cfe3f2'); // fallback if the sky file is missing
   const camera = new THREE.PerspectiveCamera(50, w / h, 0.05, 2500);
-  const W = mountWorld(scene, gl);
+  let W: ReturnType<typeof mountWorld>;
+  try {
+    W = mountWorld(scene, gl);
+  } catch (err) {
+    disposeSceneResources(scene, gl, canvas);
+    unregisterWebGLContext(ctxId);
+    throw err;
+  }
   W.L.light.sun.castShadow = initialShadow > 0;
 
   // Locate paintedSky mesh (renderOrder -9) added during mountLights
@@ -289,6 +309,8 @@ export async function createPirateScene(
       triangles: gl.info.render.triangles,
     }),
     dispose: () => {
+      if (disposed) return;
+      disposed = true;
       current.forEach((g) => {
         W.chars.remove(g);
         disposeCharacter(g);
@@ -296,8 +318,8 @@ export async function createPirateScene(
       W.chars.clear();
       current = [];
       W.L.light.sun.shadow.map?.dispose();
-      gl.dispose();
-      gl.forceContextLoss();
+      disposeSceneResources(scene, gl, canvas);
+      unregisterWebGLContext(ctxId);
     },
   };
 }

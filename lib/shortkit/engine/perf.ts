@@ -25,6 +25,12 @@ const ALL_LAYERS: LayerFlags = {
   ship: true,
   chars: true,
   ink: true,
+  hull: true,
+  sails: true,
+  rigging: true,
+  lanterns: true,
+  deckProps: true,
+  skipShipUpdate: false,
 };
 
 export const PERF_LAB_CONFIGS: PerfConfig[] = [
@@ -37,7 +43,7 @@ export const PERF_LAB_CONFIGS: PerfConfig[] = [
   { id: 'no-chars', label: 'no chars (540, no-AA)', scale: 0.5, shadow: 2048, antialias: false, layers: { ...ALL_LAYERS, chars: false } },
   { id: 'no-sea', label: 'no sea (540, no-AA)', scale: 0.5, shadow: 2048, antialias: false, layers: { ...ALL_LAYERS, sea: false } },
   { id: 'no-sky', label: 'no sky (540, no-AA)', scale: 0.5, shadow: 2048, antialias: false, layers: { ...ALL_LAYERS, sky: false } },
-  { id: 'ship-only', label: 'ship only (540, no-AA)', scale: 0.5, shadow: 2048, antialias: false, layers: { sky: false, sea: false, ship: true, chars: false, ink: true } },
+  { id: 'ship-only', label: 'ship only (540, no-AA)', scale: 0.5, shadow: 2048, antialias: false, layers: { ...ALL_LAYERS, sky: false, sea: false, ship: true, chars: false, ink: true } },
 ];
 
 export const PERF_FRAMES: number[] = Array.from({ length: 30 }, (_, i) => 100 + i);
@@ -95,14 +101,72 @@ export function formatPerfTable(rows: PerfRow[]): string {
 }
 
 export interface LayerDeterminismPreset {
-  id: 'all' | 'no-chars' | 'no-sea' | 'no-ship';
+  id:
+    | 'all'
+    | 'no-chars'
+    | 'no-sea'
+    | 'no-ship'
+    | 'only-hull'
+    | 'only-sails'
+    | 'only-rigging'
+    | 'only-lanterns'
+    | 'only-deck-props'
+    | 'all-ship'
+    | 'ship-no-update';
   label: string;
   layers: LayerFlags;
 }
 
 export const LAYER_DETERMINISM_PRESETS: LayerDeterminismPreset[] = [
-  { id: 'all', label: 'all layers', layers: { sky: true, sea: true, ship: true, chars: true, ink: true } },
-  { id: 'no-chars', label: 'no chars', layers: { sky: true, sea: true, ship: true, chars: false, ink: true } },
-  { id: 'no-sea', label: 'no sea', layers: { sky: true, sea: false, ship: true, chars: true, ink: true } },
-  { id: 'no-ship', label: 'no ship', layers: { sky: true, sea: true, ship: false, chars: true, ink: false } },
+  { id: 'all', label: 'all layers', layers: { ...ALL_LAYERS } },
+  { id: 'no-chars', label: 'no chars', layers: { ...ALL_LAYERS, chars: false } },
+  { id: 'no-sea', label: 'no sea', layers: { ...ALL_LAYERS, sea: false } },
+  { id: 'no-ship', label: 'no ship', layers: { ...ALL_LAYERS, ship: false, ink: false } },
+];
+
+const NO_SHIP_PARTS = {
+  hull: false,
+  sails: false,
+  rigging: false,
+  lanterns: false,
+  deckProps: false,
+  skipShipUpdate: false,
+} as const;
+
+export const SHIP_SUBLAYER_DETERMINISM_PRESETS: LayerDeterminismPreset[] = [
+  {
+    id: 'only-hull',
+    label: 'only hull',
+    layers: { ...ALL_LAYERS, sea: false, chars: false, ...NO_SHIP_PARTS, hull: true },
+  },
+  {
+    id: 'only-sails',
+    label: 'only sails',
+    layers: { ...ALL_LAYERS, sea: false, chars: false, ...NO_SHIP_PARTS, sails: true },
+  },
+  {
+    id: 'only-rigging',
+    label: 'only rigging',
+    layers: { ...ALL_LAYERS, sea: false, chars: false, ...NO_SHIP_PARTS, rigging: true },
+  },
+  {
+    id: 'only-lanterns',
+    label: 'only lanterns',
+    layers: { ...ALL_LAYERS, sea: false, chars: false, ...NO_SHIP_PARTS, lanterns: true },
+  },
+  {
+    id: 'only-deck-props',
+    label: 'only deck props',
+    layers: { ...ALL_LAYERS, sea: false, chars: false, ...NO_SHIP_PARTS, deckProps: true },
+  },
+  {
+    id: 'all-ship',
+    label: 'all ship',
+    layers: { ...ALL_LAYERS, sea: false, chars: false },
+  },
+  {
+    id: 'ship-no-update',
+    label: 'ship without update',
+    layers: { ...ALL_LAYERS, sea: false, chars: false, skipShipUpdate: true },
+  },
 ];

@@ -16,6 +16,8 @@ import {
   WIDTH,
 } from '../../examples/pirate_ship/layout';
 import { applyCharacterLight } from '../lightFix';
+import { registerWebGLContext, unregisterWebGLContext } from '../contextRegistry';
+import { disposeSceneResources } from '../dispose';
 import { getSet } from '../sets/registry';
 import type { SetHour } from '../sets/types';
 import type {
@@ -65,14 +67,26 @@ export async function createSetScene(
   const initialShadow: ShadowRes =
     opts.shadow ?? (scale <= 0.5 ? 2048 : 4096);
 
+  const ctxId = registerWebGLContext(`setScene:${setDef.id}@${w}x${h}`);
+  let disposed = false;
+
   const canvas = document.createElement('canvas');
-  const gl = new THREE.WebGLRenderer({
-    canvas,
-    antialias: opts.antialias ?? true,
-    stencil: false,
-    powerPreference: 'high-performance',
-    preserveDrawingBuffer: true,
-  });
+  let gl: THREE.WebGLRenderer;
+  try {
+    gl = new THREE.WebGLRenderer({
+      canvas,
+      antialias: opts.antialias ?? true,
+      stencil: false,
+      powerPreference: 'high-performance',
+      preserveDrawingBuffer: true,
+    });
+  } catch (err) {
+    unregisterWebGLContext(ctxId);
+    canvas.width = 0;
+    canvas.height = 0;
+    throw err;
+  }
+
   gl.setPixelRatio(opts.dpr ?? 1);
   gl.setSize(w, h, false);
   gl.shadowMap.enabled = initialShadow > 0;
@@ -82,8 +96,15 @@ export async function createSetScene(
   scene.background = new THREE.Color('#cfe3f2');
   const camera = new THREE.PerspectiveCamera(50, w / h, 0.05, 2500);
 
+  let mounted: ReturnType<typeof setDef.mount>;
   const tBuild0 = performance.now();
-  const mounted = setDef.mount(scene, gl, { shadow: initialShadow });
+  try {
+    mounted = setDef.mount(scene, gl, { shadow: initialShadow });
+  } catch (err) {
+    disposeSceneResources(scene, gl, canvas);
+    unregisterWebGLContext(ctxId);
+    throw err;
+  }
   const buildMs = performance.now() - tBuild0;
 
   const activeActors: SetSceneActor[] =
@@ -161,6 +182,9 @@ export async function createSetScene(
   const renderFrame = (F: number, renderOpts?: RenderOpts) => {
     const hour = resolveHour(renderOpts?.hour);
     const tUpd0 = performance.now();
+
+    // Advance stage transform (e.g. wave float) BEFORE reading stage.matrixWorld for camera
+    mounted.prepare?.(F);
 
     const s = renderOpts?.cam ?? activeDefaultCam(F);
     mounted.stage.updateMatrixWorld(true);
@@ -281,10 +305,12 @@ export async function createSetScene(
       buildMs,
     }),
     dispose: () => {
+      if (disposed) return;
+      disposed = true;
       clearChars();
       mounted.dispose?.();
-      gl.dispose();
-      gl.forceContextLoss();
+      disposeSceneResources(scene, gl, canvas);
+      unregisterWebGLContext(ctxId);
     },
   };
 }

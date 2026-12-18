@@ -26,6 +26,12 @@ export interface LayerFlags {
   ship: boolean;
   chars: boolean;
   ink: boolean;
+  hull?: boolean;
+  sails?: boolean;
+  rigging?: boolean;
+  lanterns?: boolean;
+  deckProps?: boolean;
+  skipShipUpdate?: boolean;
 }
 
 export interface QualityOpts {
