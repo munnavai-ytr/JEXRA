@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
   AlertCircle,
   ArrowUpDown,
@@ -17,6 +18,7 @@ import {
   ProjectRecord,
   ProjectStatus,
 } from '@/lib/types';
+import { isStoryProject } from '@/lib/story/scene';
 import {
   deleteUserProject,
   duplicateUserProject,
@@ -38,6 +40,7 @@ import {
 const VIRTUAL_BATCH_SIZE = 20;
 
 export function ProfileView() {
+  const router = useRouter();
   const user = useAppStore((s) => s.user);
   const profile = useAppStore((s) => s.profile);
   const projects = useAppStore((s) => s.projects);
@@ -341,13 +344,20 @@ export function ProfileView() {
     [user, projects, setProjects, addToast]
   );
 
-  const handleOpenProject = useCallback(() => {
-    addToast({
-      type: 'info',
-      title:
-        "এই ভিডিওটি এখন খোলা যাচ্ছে না — নতুন ভিডিও ইঞ্জিন তৈরি হচ্ছে / This video can't be opened right now — the new video engine is being built",
-    });
-  }, [addToast]);
+  const handleOpenProject = useCallback(
+    (project: ProjectRecord) => {
+      if (isStoryProject(project)) {
+        router.push(`/new?project=${encodeURIComponent(project.id)}`);
+        return;
+      }
+      addToast({
+        type: 'info',
+        title:
+          "এই ভিডিওটি এখন খোলা যাচ্ছে না — নতুন ভিডিও ইঞ্জিন তৈরি হচ্ছে / This video can't be opened right now — the new video engine is being built",
+      });
+    },
+    [addToast, router]
+  );
 
   return (
     <div

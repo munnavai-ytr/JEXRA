@@ -55,7 +55,7 @@ export function HomeView() {
               Turn an idea or script into your next video
             </h2>
             <p className="mt-3 text-sm sm:text-base text-zinc-600 dark:text-zinc-400 leading-relaxed">
-              Manage your saved projects from your profile or explore what is coming next in the studio.
+              Write an idea, get a cartoon story video. Your saved projects are in your profile.
             </p>
           </div>
 

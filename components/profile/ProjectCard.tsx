@@ -3,6 +3,7 @@
 import { memo } from 'react';
 import { CloudOff, Film, Loader2, MoreVertical } from 'lucide-react';
 import { getProjectKind, ProjectRecord, ProjectStatus } from '@/lib/types';
+import { isStoryProject } from '@/lib/story/scene';
 
 interface ProjectCardProps {
   project: ProjectRecord;
@@ -65,7 +66,11 @@ export const ProjectCard = memo(function ProjectCard({
   const badge = getStatusBadge(project.status);
   const relDate = formatProjectRelativeDate(project.created_at);
   const kind = getProjectKind(project);
-  const kindLabel = kind === 'music' ? 'Music' : 'Video';
+  const kindLabel = isStoryProject(project)
+    ? 'Story'
+    : kind === 'music'
+      ? 'Music'
+      : 'Video';
 
   return (
     <article

@@ -1,0 +1,144 @@
+'use client';
+
+import React, { useEffect, useState } from 'react';
+import { AlertTriangle, BookOpen, KeyRound, Loader2, RotateCcw, X } from 'lucide-react';
+import type { GenerateStage } from '@/lib/shortkit/llm/generate';
+import type { MappedStoryError } from '@/lib/story/errors';
+
+function stageLabel(stage: GenerateStage): string {
+  switch (stage) {
+    case 'generating':
+      return 'Writing your story…';
+    case 'repairing':
+      return 'Fixing timing & details…';
+    case 'compiling':
+      return 'Checking shots & camera…';
+    case 'done':
+      return 'Ready!';
+  }
+}
+
+export function ScriptStep({
+  busy,
+  stage,
+  startedAtMs,
+  error,
+  onCancel,
+  onRetry,
+  onChangeKey,
+  onUseSample,
+  onBackToIdea,
+}: {
+  busy: boolean;
+  stage: GenerateStage;
+  startedAtMs: number | null;
+  error: MappedStoryError | null;
+  onCancel: () => void;
+  onRetry: () => void;
+  onChangeKey: () => void;
+  onUseSample: () => void;
+  onBackToIdea: () => void;
+}) {
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  useEffect(() => {
+    if (!busy || startedAtMs === null) {
+      return;
+    }
+    const update = () => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)));
+    };
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [busy, startedAtMs]);
+
+  if (busy) {
+    return (
+      <section className="rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] p-6 sm:p-8 text-center space-y-5">
+        <div className="w-12 h-12 rounded-2xl jexra-gradient flex items-center justify-center mx-auto">
+          <Loader2 className="w-6 h-6 text-zinc-950 animate-spin" />
+        </div>
+
+        <div className="space-y-1.5">
+          <h2 className="text-base sm:text-lg font-display font-bold text-[var(--jx-text)] leading-[1.4]">
+            {stageLabel(stage)}
+          </h2>
+          <p className="text-xs text-[var(--jx-text-2)] leading-[1.45]">
+            স্ক্রিপ্ট লেখা হচ্ছে — একটু অপেক্ষা করুন ({elapsedSec}s)
+          </p>
+          <p className="text-[11px] font-mono text-[var(--jx-text-3)]">
+            Elapsed: {elapsedSec}s
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={onCancel}
+          className="min-h-[44px] px-5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-2 hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+        >
+          <X className="w-4 h-4" />
+          <span>Cancel</span>
+        </button>
+      </section>
+    );
+  }
+
+  return (
+    <section
+      role="alert"
+      className="rounded-2xl bg-[var(--jx-surface)] border border-rose-500/35 p-5 sm:p-6 space-y-4"
+    >
+      <div className="flex items-start gap-3">
+        <div className="w-10 h-10 rounded-xl bg-rose-500/15 flex items-center justify-center shrink-0">
+          <AlertTriangle className="w-5 h-5 text-rose-500" />
+        </div>
+        <div className="space-y-1 min-w-0">
+          <h2 className="text-sm sm:text-base font-display font-semibold text-[var(--jx-text)]">
+            {error?.title ?? 'Script was not finished'}
+          </h2>
+          <p className="text-xs text-[var(--jx-text-2)] leading-[1.5] break-words">
+            {error?.message ?? 'Tap Try again or use one of the ready sample stories.'}
+          </p>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        <button
+          type="button"
+          onClick={onRetry}
+          className="min-h-[44px] px-4 rounded-xl jexra-gradient text-xs font-semibold text-zinc-950 inline-flex items-center justify-center gap-2 hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+        >
+          <RotateCcw className="w-4 h-4" />
+          <span>Try again</span>
+        </button>
+        <button
+          type="button"
+          onClick={onChangeKey}
+          className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-2 hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+        >
+          <KeyRound className="w-4 h-4 text-[var(--jx-accent)]" />
+          <span>Change model / key</span>
+        </button>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--jx-border)]">
+        <button
+          type="button"
+          onClick={onBackToIdea}
+          className="min-h-[44px] px-3 rounded-xl text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+        >
+          ← Edit idea
+        </button>
+        <button
+          type="button"
+          onClick={onUseSample}
+          className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5 hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+        >
+          <BookOpen className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+          <span>Use a sample instead</span>
+        </button>
+      </div>
+    </section>
+  );
+}

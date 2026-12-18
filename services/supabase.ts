@@ -1,5 +1,5 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import { Profile, ProjectRecord } from '@/lib/types';
+import { Profile, ProjectRecord, readProjectScene } from '@/lib/types';
 
 const RUNTIME_URL_KEY = 'jexra_runtime_supabase_url';
 const RUNTIME_ANON_KEY = 'jexra_runtime_supabase_anon_key';
@@ -395,6 +395,7 @@ export async function saveProjectWithLocalMirror(
     if (localId !== saved.id) {
       await deleteLocalProject(localId);
       await migrateExportsProjectId(localId, saved.id);
+      await import('@/lib/story/videoStore').then((m) => m.migrateStoryVideoId(localId, saved.id)).catch(() => undefined);
     }
     await saveLocalProject({
       ...saved,
@@ -570,14 +571,26 @@ export async function renameUserProject(
 export async function duplicateUserProject(
   project: ProjectRecord
 ): Promise<{ record: ProjectRecord; synced: boolean; error?: SupabaseErrorDetails }> {
+  const parsedScene = readProjectScene(project);
+  const isStory = parsedScene.engine === 'story-v1';
+  let nextScene: ProjectRecord['scene'] = project.scene;
+  let nextStatus: ProjectRecord['status'] = project.status;
+
+  if (isStory) {
+    const { video: _removedVideo, ...restScene } = parsedScene;
+    void _removedVideo;
+    nextScene = restScene;
+    nextStatus = 'draft';
+  }
+
   return saveProjectWithLocalMirror(project.user_id, {
     title: `${project.title} (Copy)`,
     mode: project.mode,
     aspect: project.aspect,
     duration: project.duration,
     model: project.model,
-    scene: project.scene,
-    status: project.status,
+    scene: nextScene,
+    status: nextStatus,
   });
 }
 
@@ -586,6 +599,7 @@ export async function deleteUserProject(userId: string, projectId: string): Prom
 
   await deleteLocalProject(projectId);
   await deleteProjectThumbnail(projectId);
+  await import('@/lib/story/videoStore').then((m) => m.deleteStoryVideo(projectId)).catch(() => undefined);
 
   if (!isRemoteProjectId(projectId)) {
     return;
