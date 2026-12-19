@@ -24,3 +24,6 @@ Edits made to vendored files from `cartoon-shorts-kit` inside `lib/shortkit/`:
 
 7. `lib/shortkit/kit/character/props3.ts`
    - V1.1 (H4): Additive exports `propCacheSize()` and `clearPropCaches()` to inspect and dispose cached prop geometries, materials, and textures (preserving shared `LENS_MAT`). Zero behavior change.
+
+8. `lib/shortkit/engine/camera/moves.ts`
+   - V2.1 (C1): Added optional `ease?: 'inOut' | 'linear' | 'out'` field on `push`, `pull`, `arc`, and `whip` moves. `undefined` and `'inOut'` keep the existing `easeInOutCubic` curve (existing demo tracks stay bit-identical). `'linear'` returns `t`; `'out'` returns `1 - (1 - t)^3`.

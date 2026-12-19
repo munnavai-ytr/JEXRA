@@ -16,7 +16,7 @@ export const LIMITS = {
   maxWordsPerSecond: 3.0,
   maxActsPerShot: 4,
   maxNote: 160,
-  maxWhips: 2,
+  maxWhips: 4,
 } as const;
 
 export const FRAMING = ['wide', 'medium', 'close'] as const;

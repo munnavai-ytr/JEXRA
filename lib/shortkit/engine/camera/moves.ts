@@ -1,11 +1,13 @@
 import type { CamFrame, V3 } from '../types';
 
+export type MoveEase = 'inOut' | 'linear' | 'out';
+
 export type Move =
   | { type: 'hold'; f0: number; f1: number }
-  | { type: 'push'; f0: number; f1: number; to: number } // dolly toward the target: distance becomes `to` * current (never changes fov)
-  | { type: 'pull'; f0: number; f1: number; to: number } // reveal pull-back: same maths, `to` > 1
-  | { type: 'arc'; f0: number; f1: number; deg: number } // orbit the target by `deg` degrees around the vertical axis at constant distance
-  | { type: 'whip'; f0: number; f1: number; deg: number } // fast yaw of the VIEW by `deg` degrees (use f1 - f0 between 3 and 17)
+  | { type: 'push'; f0: number; f1: number; to: number; ease?: MoveEase } // dolly toward the target: distance becomes `to` * current (never changes fov)
+  | { type: 'pull'; f0: number; f1: number; to: number; ease?: MoveEase } // reveal pull-back: same maths, `to` > 1
+  | { type: 'arc'; f0: number; f1: number; deg: number; ease?: MoveEase } // orbit the target by `deg` degrees around the vertical axis at constant distance
+  | { type: 'whip'; f0: number; f1: number; deg: number; ease?: MoveEase } // fast yaw of the VIEW by `deg` degrees (use f1 - f0 between 3 and 17)
   | { type: 'shake'; f0: number; f1: number; amp: number; axis: 'x' | 'y' } // decaying sine, amp in metres, 3-14 frames
   | { type: 'cut'; f0: number; cam: CamFrame }; // hard cut at frame f0 to a new base camera
 
@@ -17,6 +19,13 @@ export interface CameraTrack {
 function easeInOutCubic(t: number): number {
   const x = Math.min(1, Math.max(0, t));
   return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+}
+
+function applyEase(t: number, ease?: MoveEase): number {
+  const x = Math.min(1, Math.max(0, t));
+  if (ease === 'linear') return x;
+  if (ease === 'out') return 1 - Math.pow(1 - x, 3);
+  return easeInOutCubic(x);
 }
 
 function cloneCam(c: CamFrame): CamFrame {
@@ -99,7 +108,7 @@ export function evalTrack(track: CameraTrack, F: number): CamFrame {
 
     const span = m.f1 - m.f0;
     const rawT = span <= 0 ? 1 : Math.min(1, Math.max(0, (f - m.f0) / span));
-    const k = easeInOutCubic(rawT);
+    const k = applyEase(rawT, m.ease);
 
     if (m.type === 'push' || m.type === 'pull') {
       const offset = subV3(state.pos, state.target);

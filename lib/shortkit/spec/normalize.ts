@@ -142,5 +142,26 @@ export function normalizeSpec(input: ShortSpec): { spec: ShortSpec; fixed: SpecI
     }
   }
 
+  // 4. Pacing guard: consecutive shots must not share the same (framing, side) pair
+  const NEXT_FRAMING: Record<ShotSpec['framing'], ShotSpec['framing']> = {
+    wide: 'medium',
+    medium: 'close',
+    close: 'wide',
+  };
+  for (let sIdx = 1; sIdx < spec.shots.length; sIdx++) {
+    const prev = spec.shots[sIdx - 1];
+    const curr = spec.shots[sIdx];
+    if (curr.framing === prev.framing && curr.side === prev.side) {
+      const oldFraming = curr.framing;
+      curr.framing = NEXT_FRAMING[oldFraming];
+      fixed.push({
+        code: 'FRAMING_VARIED',
+        severity: 'fixed',
+        path: `shots[${sIdx}].framing`,
+        message: `Changed framing from "${oldFraming}" to "${curr.framing}" to avoid consecutive identical (${oldFraming}, ${curr.side}) shots.`,
+      });
+    }
+  }
+
   return { spec, fixed };
 }

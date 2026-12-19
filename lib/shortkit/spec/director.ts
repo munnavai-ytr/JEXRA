@@ -1,14 +1,16 @@
 import { evalTrack, type CameraTrack, type Move } from '../engine/camera/moves';
 import { SETS } from '../engine/sets/registry';
 import type { CamFrame, V3 } from '../engine/types';
+import type { SpecIssue } from './issues';
+import {
+  resolveActorLayout,
+  type ActorLayout,
+  type ShotFrameSpan,
+} from './layout';
 import { getCameraLimits, isPointInCameraBox, type SetCameraLimits } from './limits';
-import type { ActSpec, ShortSpec, ShotSpec } from './schema';
+import type { ShortSpec, ShotSpec } from './schema';
 
-export interface ShotFrameSpan {
-  index: number;
-  f0: number;
-  f1: number; // exclusive end for this shot (next shot f0 or totalFrames)
-}
+export type { ShotFrameSpan };
 
 export interface DirectedCamera {
   track: CameraTrack;
@@ -16,6 +18,7 @@ export interface DirectedCamera {
   sweeps: { f0: number; f1: number }[];
   midPositions: V3[];
   shotSpans: ShotFrameSpan[];
+  focusIssues: SpecIssue[];
 }
 
 const FRAMING_PRESETS: Record<
@@ -38,6 +41,8 @@ const SIDE_AZIMUTH_RAD: Record<ShotSpec['side'], number> = {
   center: 0,
   right: (40 * Math.PI) / 180,
 };
+
+const EMPTY_ANCHOR_RADIUS_M = 2.0;
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
@@ -97,70 +102,16 @@ function setBaseAzimuth(box: SetCameraLimits, focus: V3): number {
   return Math.atan2(boxCenterX - focus[0], boxCenterZ - focus[2]);
 }
 
-interface WalkSegment {
-  actor: string;
-  f0: number;
-  f1: number;
-  from: V3;
-  to: V3;
-}
-
+/**
+ * Shared single source of truth for actor positions, delegating directly to resolveActorLayout.
+ */
 export function buildActorPositionLookup(
   spec: ShortSpec,
-  shotSpans: ShotFrameSpan[]
+  shotSpans: ShotFrameSpan[],
+  layout?: ActorLayout
 ): (actorId: string, frame: number) => V3 {
-  const setDef = SETS[spec.setId];
-  const anchors = setDef?.anchors ?? {};
-  const initial = new Map<string, V3>();
-  const walks = new Map<string, WalkSegment[]>();
-
-  for (const c of spec.cast) {
-    const a = anchors[c.start];
-    initial.set(c.id, a ? [...a.pos] : [0, 0, 0]);
-    walks.set(c.id, []);
-  }
-
-  const runningPos = new Map<string, V3>();
-  for (const [id, p] of initial.entries()) {
-    runningPos.set(id, [...p]);
-  }
-
-  for (let i = 0; i < spec.shots.length; i++) {
-    const shot = spec.shots[i];
-    const span = shotSpans[i];
-    const len = Math.max(1, span.f1 - span.f0);
-    for (const act of shot.acts as ActSpec[]) {
-      if (act.do === 'walk' && act.to && anchors[act.to]) {
-        const at = act.at ?? 0;
-        const wSpan = act.span ?? 0.9;
-        const f0 = span.f0 + Math.round(at * len);
-        const f1 = Math.max(f0 + 1, span.f0 + Math.round(Math.min(1, at + wSpan) * len));
-        const from = runningPos.get(act.actor) ?? [0, 0, 0];
-        const to: V3 = [...anchors[act.to].pos];
-        walks.get(act.actor)?.push({ actor: act.actor, f0, f1, from: [...from], to });
-        runningPos.set(act.actor, [...to]);
-      }
-    }
-  }
-
-  return (actorId: string, frame: number): V3 => {
-    let pos = [...(initial.get(actorId) ?? [0, 0, 0])] as V3;
-    const list = walks.get(actorId) ?? [];
-    for (const w of list) {
-      if (frame < w.f0) break;
-      if (frame >= w.f1) {
-        pos = [...w.to];
-      } else {
-        const u = clamp((frame - w.f0) / Math.max(1, w.f1 - w.f0), 0, 1);
-        pos = [
-          w.from[0] + (w.to[0] - w.from[0]) * u,
-          w.from[1] + (w.to[1] - w.from[1]) * u,
-          w.from[2] + (w.to[2] - w.from[2]) * u,
-        ];
-      }
-    }
-    return pos;
-  };
+  const resolved = layout ?? resolveActorLayout(spec, shotSpans);
+  return (actorId: string, frame: number): V3 => resolved.posAt(actorId, frame);
 }
 
 function enforceMinMaxAndClearance(
@@ -269,7 +220,7 @@ function positionForShotAngle(
 }
 
 /**
- * Evaluates a candidate list of moves on `cam` over `[fStart, fEnd]` (the visible shot span)
+ * Evaluates a candidate list of moves on `cam` over `[fStart, fEnd]`
  * to ensure EVERY frame stays strictly inside `box` and within [minDist, maxDist].
  */
 function movesStayInBox(
@@ -297,95 +248,177 @@ function movesStayInBox(
   return true;
 }
 
+function landOnPresetBase(
+  cam: CamFrame,
+  type: ShotSpec['move'],
+  box: SetCameraLimits
+): { cam: CamFrame; s0: number } {
+  if (type !== 'push' && type !== 'pull') {
+    return { cam, s0: 1.0 };
+  }
+  const factors = type === 'push' ? [1.3, 1.2, 1.1, 1.0] : [0.78, 0.85, 0.92, 1.0];
+  const off: V3 = [
+    cam.pos[0] - cam.target[0],
+    cam.pos[1] - cam.target[1],
+    cam.pos[2] - cam.target[2],
+  ];
+  for (const s0 of factors) {
+    if (s0 === 1.0) return { cam, s0: 1.0 };
+    const shiftedPos: V3 = [
+      cam.target[0] + off[0] * s0,
+      cam.target[1] + off[1] * s0,
+      cam.target[2] + off[2] * s0,
+    ];
+    if (!isPointInCameraBox(shiftedPos, box, 1e-3)) continue;
+    const h = horizDist(shiftedPos, cam.target);
+    const d = dist3(shiftedPos, cam.target);
+    if (h < box.minDist + 0.02 || d > box.maxDist - 0.02) continue;
+    return { cam: roundCam({ ...cam, pos: shiftedPos }), s0 };
+  }
+  return { cam, s0: 1.0 };
+}
+
 function clampMoveToBox(
   cam: CamFrame,
   type: ShotSpec['move'],
   moveStart: number,
   moveEnd: number,
   visibleEnd: number,
-  box: SetCameraLimits
+  box: SetCameraLimits,
+  landScale = 1.0
 ): Move[] {
   const fits = (ms: Move[]) => movesStayInBox(cam, ms, moveStart, visibleEnd, box);
 
   const tryArcList = (degs: number[]): Move | null => {
     for (const d of degs) {
-      const m: Move = { type: 'arc', f0: moveStart, f1: moveEnd, deg: round3(d) };
+      const m: Move = { type: 'arc', f0: moveStart, f1: moveEnd, deg: round3(d), ease: 'linear' };
       if (fits([m])) return m;
     }
     return null;
   };
 
-  const tryScaleList = (kind: 'push' | 'pull', targets: number[]): Move | null => {
+  const tryScaleList = (
+    kind: 'push' | 'pull',
+    targets: number[],
+    ease: 'out' | 'linear' = 'out'
+  ): Move | null => {
     for (const to of targets) {
-      const m: Move = { type: kind, f0: moveStart, f1: moveEnd, to: round3(to) };
+      const m: Move = { type: kind, f0: moveStart, f1: moveEnd, to: round3(to), ease };
       if (fits([m])) return m;
     }
     return null;
   };
 
-  const tryComposed = (primary: Move | null, secondaryDegs: number[]): Move[] | null => {
-    if (!primary) return null;
-    for (const d of secondaryDegs) {
-      const arc: Move = { type: 'arc', f0: moveStart, f1: moveEnd, deg: round3(d) };
-      if (fits([primary, arc])) return [primary, arc];
+  const tryComposedList = (
+    kind: 'push' | 'pull',
+    targets: number[],
+    arcDegs: number[],
+    primaryEase: 'out' | 'linear' = 'out',
+    requireArc = false
+  ): Move[] | null => {
+    for (const to of targets) {
+      const primary: Move = { type: kind, f0: moveStart, f1: moveEnd, to: round3(to), ease: primaryEase };
+      for (const d of arcDegs) {
+        const arc: Move = { type: 'arc', f0: moveStart, f1: moveEnd, deg: round3(d), ease: 'linear' };
+        if (fits([primary, arc])) return [primary, arc];
+      }
+      if (!requireArc && fits([primary])) return [primary];
     }
-    if (fits([primary])) return [primary];
     return null;
   };
 
   if (type === 'arcL') {
-    const m = tryArcList([-24, -18, -12, -8, 24, 18, 12, 8]);
-    return m ? [m] : [{ type: 'hold', f0: moveStart, f1: moveEnd }];
+    const m = tryArcList([-38, -30, -24, -18, -12, -8, 38, 30, 24, 18, 12, 8, -6, 6, -4, 4]);
+    if (m) return [m];
+    const inward = tryComposedList('push', [0.86, 0.78, 0.70, 0.92], [-22, -16, -10, 22, 16, 10], 'out');
+    if (inward) return inward;
+    const outward = tryComposedList('pull', [1.18, 1.28, 1.4], [-22, -16, -10, 22, 16, 10], 'out');
+    return outward ?? [{ type: 'hold', f0: moveStart, f1: moveEnd }];
   }
 
   if (type === 'arcR') {
-    const m = tryArcList([24, 18, 12, 8, -24, -18, -12, -8]);
-    return m ? [m] : [{ type: 'hold', f0: moveStart, f1: moveEnd }];
+    const m = tryArcList([38, 30, 24, 18, 12, 8, -38, -30, -24, -18, -12, -8, 6, -6, 4, -4]);
+    if (m) return [m];
+    const inward = tryComposedList('push', [0.86, 0.78, 0.70, 0.92], [22, 16, 10, -22, -16, -10], 'out');
+    if (inward) return inward;
+    const outward = tryComposedList('pull', [1.18, 1.28, 1.4], [22, 16, 10, -22, -16, -10], 'out');
+    return outward ?? [{ type: 'hold', f0: moveStart, f1: moveEnd }];
   }
 
   if (type === 'push') {
-    const p = tryScaleList('push', [0.85, 0.88, 0.91, 0.94]);
-    const comp = tryComposed(p, [12, -12, 8, -8]);
-    if (comp) return comp;
-    const altArc = tryArcList([16, -16, 12, -12, 8, -8]);
+    const baseTargets = [0.62, 0.68, 0.74, 0.80, 0.86, 0.92];
+    const landTargets = landScale > 1.0 ? [round3(1 / landScale)] : [];
+    const allTargets = [...landTargets, ...baseTargets];
+    const compWithArc = tryComposedList(
+      'push',
+      allTargets,
+      [22, -22, 16, -16, 10, -10],
+      'out',
+      true
+    );
+    if (compWithArc) return compWithArc;
+    const compPlain = tryComposedList('push', allTargets, [], 'out', false);
+    if (compPlain) return compPlain;
+    const altArc = tryArcList([30, -30, 24, -24, 18, -18, 12, -12, 8, -8, 6, -6]);
     if (altArc) return [altArc];
-    const altPull = tryScaleList('pull', [1.22, 1.16]);
-    const pullComp = tryComposed(altPull, [-12, 12, -8, 8]);
-    return pullComp ?? [{ type: 'hold', f0: moveStart, f1: moveEnd }];
+    const altPull = tryComposedList('pull', [1.4, 1.28, 1.18], [-22, 22, -16, 16, -10, 10], 'out');
+    return altPull ?? [{ type: 'hold', f0: moveStart, f1: moveEnd }];
   }
 
   if (type === 'pull') {
-    const p = tryScaleList('pull', [1.25, 1.2, 1.14, 1.08]);
-    const comp = tryComposed(p, [-12, 12, -8, 8]);
-    if (comp) return comp;
-    const altArc = tryArcList([-18, 18, -14, 14, -10, 10]);
+    const baseTargets = [1.7, 1.55, 1.4, 1.28, 1.18];
+    const landTargets = landScale < 1.0 ? [round3(1 / landScale)] : [];
+    const allTargets = [...landTargets, ...baseTargets];
+    const compWithArc = tryComposedList(
+      'pull',
+      allTargets,
+      [-22, 22, -16, 16, -10, 10],
+      'out',
+      true
+    );
+    if (compWithArc) return compWithArc;
+    const compPlain = tryComposedList('pull', allTargets, [], 'out', false);
+    if (compPlain) return compPlain;
+    const altArc = tryArcList([-30, 30, -24, 24, -18, 18, -12, 12, -8, 8, -6, 6]);
     if (altArc) return [altArc];
-    const altPush = tryScaleList('push', [0.78, 0.84, 0.88]);
-    const pushComp = tryComposed(altPush, [-12, 12, -8, 8]);
-    return pushComp ?? [{ type: 'hold', f0: moveStart, f1: moveEnd }];
+    const altPush = tryComposedList('push', [0.74, 0.80, 0.86, 0.92], [-22, 22, -16, 16, -10, 10], 'out');
+    return altPush ?? [{ type: 'hold', f0: moveStart, f1: moveEnd }];
   }
 
   if (type === 'drift') {
-    const p = tryScaleList('push', [0.92, 0.95]);
-    const comp = tryComposed(p, [14, -14, 10, -10]);
+    const comp = tryComposedList(
+      'push',
+      [0.86, 0.9, 0.94],
+      [26, -26, 18, -18, 12, -12],
+      'linear',
+      true
+    );
     if (comp) return comp;
-    const altArc = tryArcList([16, -16, 10, -10]);
+    const pullComp = tryComposedList(
+      'pull',
+      [1.18, 1.12],
+      [26, -26, 18, -18, 12, -12],
+      'linear',
+      true
+    );
+    if (pullComp) return pullComp;
+    const altArc = tryArcList([26, -26, 18, -18, 12, -12, 8, -8]);
     return altArc ? [altArc] : [{ type: 'hold', f0: moveStart, f1: moveEnd }];
   }
 
-  // 'shake': 10-frame decay shake + gentle arc/push/pull
-  const shakeEnd = Math.min(visibleEnd, moveStart + 10);
+  // 'shake': decaying shake amp 0.07 over 12 frames + linear arc (or pull/push fallback)
+  const shakeEnd = Math.min(visibleEnd, moveStart + 12);
   const shakeMove: Move | null =
     shakeEnd > moveStart + 2
-      ? { type: 'shake', f0: moveStart, f1: shakeEnd, amp: 0.05, axis: 'y' }
+      ? { type: 'shake', f0: moveStart, f1: shakeEnd, amp: 0.07, axis: 'y' }
       : null;
-  for (const d of [14, -14, 9, -9, 6, -6]) {
-    const arc: Move = { type: 'arc', f0: moveStart, f1: moveEnd, deg: d };
+  for (const d of [24, -24, 18, -18, 12, -12, 8, -8]) {
+    const arc: Move = { type: 'arc', f0: moveStart, f1: moveEnd, deg: d, ease: 'linear' };
     const candidate = shakeMove ? [shakeMove, arc] : [arc];
     if (fits(candidate)) return candidate;
   }
   const altScale =
-    tryScaleList('pull', [1.14, 1.09]) ?? tryScaleList('push', [0.86, 0.91]);
+    tryScaleList('pull', [1.3, 1.2], 'out') ?? tryScaleList('push', [0.74, 0.82, 0.88], 'out');
   if (altScale) {
     const cand = shakeMove ? [shakeMove, altScale] : [altScale];
     if (fits(cand)) return cand;
@@ -394,49 +427,125 @@ function clampMoveToBox(
   return shakeMove ? [shakeMove] : [{ type: 'hold', f0: moveStart, f1: moveEnd }];
 }
 
+function actorInHorizontalCone(cam: CamFrame, actorPos: V3): boolean {
+  const dx = actorPos[0] - cam.pos[0];
+  const dz = actorPos[2] - cam.pos[2];
+  const d = Math.hypot(dx, dz);
+  if (d < 1.0 || d > 7.5) return false;
+
+  const fx = cam.target[0] - cam.pos[0];
+  const fz = cam.target[2] - cam.pos[2];
+  const fl = Math.hypot(fx, fz);
+  if (fl < 1e-5) return false;
+
+  const dot = clamp((dx * fx + dz * fz) / (d * fl), -1, 1);
+  const yaw = Math.acos(dot);
+
+  const halfVFov = ((cam.fov || 46) * Math.PI) / 180 * 0.5;
+  const halfHFov = Math.atan(Math.tan(halfVFov) * (9 / 16));
+  return yaw <= 0.8 * halfHFov;
+}
+
+function anyActorInFrame(
+  cam: CamFrame,
+  spec: ShortSpec,
+  actorPosAt: (id: string, f: number) => V3,
+  frame: number
+): boolean {
+  for (const c of spec.cast) {
+    if (actorInHorizontalCone(cam, actorPosAt(c.id, frame))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function pickNearestActorId(
+  spec: ShortSpec,
+  target: V3,
+  actorPosAt: (id: string, f: number) => V3,
+  frame: number
+): string | null {
+  let bestId: string | null = null;
+  let bestDist = Infinity;
+  for (const c of spec.cast) {
+    const d = horizDist(actorPosAt(c.id, frame), target);
+    if (d < bestDist) {
+      bestDist = d;
+      bestId = c.id;
+    }
+  }
+  return bestId;
+}
+
+function resolveFocusPoint(
+  focusId: string,
+  spec: ShortSpec,
+  actorIds: Set<string>,
+  anchors: Record<string, { id: string; pos: V3; ground?: number }>,
+  actorPosAt: (id: string, f: number) => V3,
+  frame: number
+): { focus: V3; focusAnchorId: string | null } {
+  if (focusId === 'group') {
+    let sx = 0;
+    let sy = 0;
+    let sz = 0;
+    for (const c of spec.cast) {
+      const p = actorPosAt(c.id, frame);
+      sx += p[0];
+      sy += p[1];
+      sz += p[2];
+    }
+    const n = Math.max(1, spec.cast.length);
+    return { focus: [sx / n, sy / n + 1.0, sz / n], focusAnchorId: null };
+  }
+  if (actorIds.has(focusId)) {
+    const p = actorPosAt(focusId, frame);
+    return { focus: [p[0], p[1] + 1.0, p[2]], focusAnchorId: null };
+  }
+  if (anchors[focusId]) {
+    const a = anchors[focusId];
+    return { focus: [a.pos[0], (a.ground ?? 0) + 0.9, a.pos[2]], focusAnchorId: focusId };
+  }
+  return { focus: [0, 1.0, 0], focusAnchorId: null };
+}
+
 export function buildCameraTrack(
   spec: ShortSpec,
-  shotSpans: ShotFrameSpan[]
+  shotSpans: ShotFrameSpan[],
+  layout?: ActorLayout
 ): DirectedCamera {
   const setDef = SETS[spec.setId];
   const anchors = setDef?.anchors ?? {};
   const box = getCameraLimits(spec.setId);
-  const actorPosAt = buildActorPositionLookup(spec, shotSpans);
+  const resolvedLayout = layout ?? resolveActorLayout(spec, shotSpans);
+  const actorPosAt = (actorId: string, frame: number): V3 =>
+    resolvedLayout.posAt(actorId, frame);
 
   const actorIds = new Set(spec.cast.map((c) => c.id));
+  const focusIssues: SpecIssue[] = [];
 
   const baseCams: CamFrame[] = [];
+  const landScales: number[] = [];
   const midPositions: V3[] = [];
   const shotFocuses: V3[] = [];
 
-  for (let i = 0; i < spec.shots.length; i++) {
+  const buildShotBaseCam = (
+    i: number,
+    focusId: string,
+    prevCam: CamFrame | null
+  ): { cam: CamFrame; focus: V3; s0: number } => {
     const shot = spec.shots[i];
     const span = shotSpans[i];
-    const midF = (span.f0 + span.f1) * 0.5;
-
-    let focus: V3 = [0, 1.0, 0];
-    let focusAnchorId: string | null = null;
-
-    if (shot.focus === 'group') {
-      let sx = 0;
-      let sy = 0;
-      let sz = 0;
-      for (const c of spec.cast) {
-        const p = actorPosAt(c.id, midF);
-        sx += p[0];
-        sy += p[1];
-        sz += p[2];
-      }
-      const n = Math.max(1, spec.cast.length);
-      focus = [sx / n, sy / n + 1.0, sz / n];
-    } else if (actorIds.has(shot.focus)) {
-      const p = actorPosAt(shot.focus, midF);
-      focus = [p[0], p[1] + 1.0, p[2]];
-    } else if (anchors[shot.focus]) {
-      const a = anchors[shot.focus];
-      focus = [a.pos[0], (a.ground ?? 0) + 0.9, a.pos[2]];
-      focusAnchorId = shot.focus;
-    }
+    const sampleF = i === 0 ? span.f0 : (span.f0 + span.f1) * 0.5;
+    const { focus, focusAnchorId } = resolveFocusPoint(
+      focusId,
+      spec,
+      actorIds,
+      anchors,
+      actorPosAt,
+      sampleF
+    );
 
     const nonFocusAnchors: V3[] = Object.values(anchors)
       .filter((a) => a.id !== focusAnchorId)
@@ -455,8 +564,15 @@ export function buildCameraTrack(
       nonFocusAnchors
     );
 
-    if (i > 0) {
-      const prevCam = baseCams[i - 1];
+    const landed = landOnPresetBase(
+      { pos, target: focus, fov: preset.fov, roll: 0 },
+      shot.move,
+      box
+    );
+    pos = landed.cam.pos;
+    let chosenS0 = landed.s0;
+
+    if (prevCam) {
       const candidate: CamFrame = { pos, target: focus, fov: preset.fov, roll: 0 };
       if (
         dist3(prevCam.pos, candidate.pos) <= 3.05 &&
@@ -464,7 +580,7 @@ export function buildCameraTrack(
       ) {
         for (const offsetDeg of [28, -28, 42, -42, 60, -60]) {
           const altAz = desiredAz + (offsetDeg * Math.PI) / 180;
-          const altPos = positionForShotAngle(
+          const altPresetPos = positionForShotAngle(
             focus,
             shot.framing,
             shot.height,
@@ -472,75 +588,215 @@ export function buildCameraTrack(
             box,
             nonFocusAnchors
           );
-          const altCam: CamFrame = { pos: altPos, target: focus, fov: preset.fov, roll: 0 };
+          const altLanded = landOnPresetBase(
+            { pos: altPresetPos, target: focus, fov: preset.fov, roll: 0 },
+            shot.move,
+            box
+          );
+          const altCam: CamFrame = {
+            pos: altLanded.cam.pos,
+            target: focus,
+            fov: preset.fov,
+            roll: 0,
+          };
           if (
             dist3(prevCam.pos, altCam.pos) > 3.05 ||
             viewAngDeg(prevCam, altCam) > 20.5
           ) {
-            pos = altPos;
+            pos = altLanded.cam.pos;
+            chosenS0 = altLanded.s0;
             break;
           }
         }
       }
     }
 
-    const cam = roundCam({
-      pos,
-      target: focus,
-      fov: preset.fov,
-      roll: 0,
-    });
+    const cam = roundCam({ pos, target: focus, fov: preset.fov, roll: 0 });
+    return { cam, focus, s0: chosenS0 };
+  };
 
-    baseCams.push(cam);
-    shotFocuses.push(focus);
-    midPositions.push([...cam.pos]);
+  for (let i = 0; i < spec.shots.length; i++) {
+    const shot = spec.shots[i];
+    const span = shotSpans[i];
+    const sampleF = i === 0 ? span.f0 : (span.f0 + span.f1) * 0.5;
+    let effectiveFocusId = shot.focus;
+
+    // Defect C guard: if focus is an anchor and no actor is within 2.0m (XZ), retarget to speaker/actor
+    if (
+      effectiveFocusId !== 'group' &&
+      !actorIds.has(effectiveFocusId) &&
+      anchors[effectiveFocusId]
+    ) {
+      const aPos = anchors[effectiveFocusId].pos;
+      const hasNearby = spec.cast.some((c) => horizDist(actorPosAt(c.id, sampleF), aPos) <= EMPTY_ANCHOR_RADIUS_M);
+      if (!hasNearby) {
+        const replacement =
+          shot.line?.actor ??
+          shot.acts[0]?.actor ??
+          pickNearestActorId(spec, aPos, actorPosAt, sampleF) ??
+          'group';
+        effectiveFocusId = replacement;
+        focusIssues.push({
+          code: 'FOCUS_NO_ACTOR',
+          severity: 'fixed',
+          path: `shots[${i}].focus`,
+          message: `Anchor "${shot.focus}" had no actor within ${EMPTY_ANCHOR_RADIUS_M} m; focused "${replacement}" instead.`,
+        });
+      }
+    }
+
+    const built = buildShotBaseCam(i, effectiveFocusId, i > 0 ? baseCams[i - 1] : null);
+    baseCams.push(built.cam);
+    landScales.push(built.s0);
+    shotFocuses.push(built.focus);
+    midPositions.push([...built.cam.pos]);
   }
 
   const moves: Move[] = [];
   const cuts: number[] = [];
   const sweeps: { f0: number; f1: number }[] = [];
+  let prevEndCam: CamFrame | null = null;
+  const effectiveFocusIds: string[] = [];
 
   for (let i = 0; i < spec.shots.length; i++) {
     const shot = spec.shots[i];
     const span = shotSpans[i];
-    const shotLen = Math.max(1, span.f1 - span.f0);
+    const sampleF = i === 0 ? span.f0 : (span.f0 + span.f1) * 0.5;
+    let effectiveFocusId = shot.focus;
+
+    // Defect C guard: if focus is an anchor and no actor is within 2.0m (XZ), retarget to speaker/actor
+    if (
+      effectiveFocusId !== 'group' &&
+      !actorIds.has(effectiveFocusId) &&
+      anchors[effectiveFocusId]
+    ) {
+      const aPos = anchors[effectiveFocusId].pos;
+      const hasNearby = spec.cast.some(
+        (c) => horizDist(actorPosAt(c.id, sampleF), aPos) <= EMPTY_ANCHOR_RADIUS_M
+      );
+      if (!hasNearby) {
+        const replacement =
+          shot.line?.actor ??
+          shot.acts[0]?.actor ??
+          pickNearestActorId(spec, aPos, actorPosAt, sampleF) ??
+          'group';
+        effectiveFocusId = replacement;
+        focusIssues.push({
+          code: 'FOCUS_NO_ACTOR',
+          severity: 'fixed',
+          path: `shots[${i}].focus`,
+          message: `Anchor "${shot.focus}" had no actor within ${EMPTY_ANCHOR_RADIUS_M} m; focused "${replacement}" instead.`,
+        });
+      }
+    }
+    effectiveFocusIds.push(effectiveFocusId);
+  }
+
+  for (let i = 0; i < spec.shots.length; i++) {
+    const shot = spec.shots[i];
+    const span = shotSpans[i];
     const hasNextWhip =
       i + 1 < spec.shots.length &&
       spec.shots[i + 1].transition === 'whip' &&
       span.f1 - span.f0 >= 14;
 
-    if (i > 0) {
-      cuts.push(span.f0);
-      moves.push({ type: 'cut', f0: span.f0, cam: baseCams[i] });
-    }
-
-    // Small lead-in on shot 0 avoids dead frames at f=0..4; tail extension avoids cut plateaus.
+    // No padTail: directed move spans exactly the visible shot window
     const moveStart = i === 0 ? -4 : span.f0;
-    const padTail = hasNextWhip ? 0 : Math.max(6, Math.round(shotLen * 0.2));
-    const visibleEnd = hasNextWhip ? span.f1 - 9 : span.f1 - 1;
+    const visibleEnd = hasNextWhip ? span.f1 - 9 : Math.max(span.f0, span.f1 - 1);
     const moveEnd = hasNextWhip
       ? Math.max(span.f0 + 2, span.f1 - 9)
-      : span.f1 + padTail;
+      : Math.max(span.f0 + 1, span.f1 - 1);
 
-    if (visibleEnd > span.f0) {
-      const shotMoves = clampMoveToBox(
-        baseCams[i],
-        shot.move,
-        moveStart,
-        moveEnd,
-        visibleEnd,
-        box
-      );
-      for (const m of shotMoves) {
-        moves.push(m);
+    // Ensure cut distinction against the PREVIOUS SHOT'S ACTUAL END FRAME (prevEndCam)
+    let shotCam = baseCams[i];
+    let shotS0 = landScales[i];
+    let shotFocus = shotFocuses[i];
+    if (prevEndCam) {
+      if (
+        dist3(prevEndCam.pos, shotCam.pos) <= 3.05 &&
+        viewAngDeg(prevEndCam, shotCam) <= 20.5
+      ) {
+        const rebuiltCut = buildShotBaseCam(i, effectiveFocusIds[i], prevEndCam);
+        shotCam = rebuiltCut.cam;
+        shotS0 = rebuiltCut.s0;
+        shotFocus = rebuiltCut.focus;
+        baseCams[i] = shotCam;
+        landScales[i] = shotS0;
+        shotFocuses[i] = shotFocus;
+        midPositions[i] = [...shotCam.pos];
       }
     }
 
+    const directMovesFor = (cam: CamFrame, s0: number): Move[] =>
+      visibleEnd > span.f0
+        ? clampMoveToBox(cam, shot.move, moveStart, moveEnd, visibleEnd, box, s0)
+        : [];
+
+    let shotMoves = directMovesFor(shotCam, shotS0);
+
+    // Post-direct view-cone check at 25%, 60%, 95% (plus frame 0 strictly for shot 0)
+    const sampleFrames = (
+      i === 0
+        ? [
+            span.f0,
+            span.f0 + Math.round(0.25 * (span.f1 - span.f0)),
+            span.f0 + Math.round(0.6 * (span.f1 - span.f0)),
+            Math.min(span.f1 - 1, span.f0 + Math.round(0.95 * (span.f1 - span.f0))),
+          ]
+        : [
+            span.f0 + Math.round(0.25 * (span.f1 - span.f0)),
+            span.f0 + Math.round(0.6 * (span.f1 - span.f0)),
+            Math.min(span.f1 - 1, span.f0 + Math.round(0.95 * (span.f1 - span.f0))),
+          ]
+    ).map((f) => Math.max(span.f0, Math.min(span.f1 - 1, f)));
+
+    const checkSamplesVisible = (cam: CamFrame, ms: Move[]): boolean => {
+      const sim: CameraTrack = { base: cam, moves: ms };
+      for (const sf of sampleFrames) {
+        if (!anyActorInFrame(evalTrack(sim, sf), spec, actorPosAt, sf)) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    if (!checkSamplesVisible(shotCam, shotMoves)) {
+      const fallbackFocusId = shot.line?.actor ?? 'group';
+      const rebuilt = buildShotBaseCam(i, fallbackFocusId, prevEndCam);
+      shotCam = rebuilt.cam;
+      shotS0 = rebuilt.s0;
+      shotFocus = rebuilt.focus;
+      shotMoves = directMovesFor(shotCam, shotS0);
+      baseCams[i] = shotCam;
+      shotFocuses[i] = shotFocus;
+      midPositions[i] = [...shotCam.pos];
+
+      if (!checkSamplesVisible(shotCam, shotMoves)) {
+        focusIssues.push({
+          code: 'NO_ACTOR_IN_FRAME',
+          severity: 'warning',
+          path: `shots[${i}]`,
+          message: `No actor stayed inside the horizontal frame cone across shot ${i}.`,
+          hint: 'Use "wide" framing, focus on the speaking actor, or keep actors closer together.',
+        });
+      }
+    }
+
+    if (i > 0) {
+      cuts.push(span.f0);
+      moves.push({ type: 'cut', f0: span.f0, cam: shotCam });
+    }
+
+    for (const m of shotMoves) {
+      moves.push(m);
+    }
+
+    const endSimMoves: Move[] = [...shotMoves];
     if (hasNextWhip) {
       const wf0 = span.f1 - 9;
       const wf1 = span.f1 - 1;
       const nextFocus = shotFocuses[i + 1];
-      const curCam = baseCams[i];
+      const curCam = shotCam;
       const dCur = Math.atan2(
         curCam.target[0] - curCam.pos[0],
         curCam.target[2] - curCam.pos[2]
@@ -551,9 +807,13 @@ export function buildCameraTrack(
       );
       const delta = Math.atan2(Math.sin(dNext - dCur), Math.cos(dNext - dCur));
       const deg = delta >= 0 ? 25 : -25;
-      moves.push({ type: 'whip', f0: wf0, f1: wf1, deg });
+      const whipMove: Move = { type: 'whip', f0: wf0, f1: wf1, deg, ease: 'linear' };
+      moves.push(whipMove);
+      endSimMoves.push(whipMove);
       sweeps.push({ f0: wf0, f1: wf1 });
     }
+
+    prevEndCam = evalTrack({ base: shotCam, moves: endSimMoves }, Math.max(span.f0, span.f1 - 1));
   }
 
   return {
@@ -565,5 +825,6 @@ export function buildCameraTrack(
     sweeps,
     midPositions,
     shotSpans,
+    focusIssues,
   };
 }

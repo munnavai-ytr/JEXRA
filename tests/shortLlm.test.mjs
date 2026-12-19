@@ -278,9 +278,14 @@ test('chat retries without response_format on 400, surfaces auth/rate errors saf
   );
 });
 
-test('prompt builder includes catalog and instructions cleanly', () => {
+test('prompt builder includes catalog and V2.1 pacing, overlap, and focus instructions', () => {
   assert.match(SYSTEM_PROMPT, /ShortSpec v1/);
   assert.match(SYSTEM_PROMPT, /pirate-deck/);
+  assert.match(SYSTEM_PROMPT, /max 4 "whip"/);
+  assert.match(SYSTEM_PROMPT, /1\.6–2\.2 s/);
+  assert.match(SYSTEM_PROMPT, /Never focus an empty anchor/);
+  assert.match(SYSTEM_PROMPT, /same "walk" destination anchor/);
+  assert.match(SYSTEM_PROMPT, /at least 1 m apart/);
   const msgs = buildMessages({
     idea: 'Two sailors find a map',
     seconds: 20,

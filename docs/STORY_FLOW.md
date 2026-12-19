@@ -17,6 +17,7 @@ This document describes the user-facing Story Video create flow mounted at `/new
   [3. Review]  ◄─────────────────────────── Opened from /profile (?project=<id>)
      │  Edit title, compatible place, time of day, lines
      │  Live CAM OK/Warn check + speaking-pace warnings
+     │  Also surfaces V2.1 notes (pacing, overlap, focus)
      │  Save draft | Regenerate | Change idea
      ▼
   [4. Preview & Export]

@@ -5,8 +5,9 @@ import type { DemoStory } from '../engine/demos/types';
 import { SETS } from '../engine/sets/registry';
 import type { V3, WordCue } from '../engine/types';
 import { evalTrack } from '../engine/camera/moves';
-import { buildActorPositionLookup, buildCameraTrack, type ShotFrameSpan } from './director';
+import { buildCameraTrack } from './director';
 import { SpecError, type SpecIssue } from './issues';
+import { resolveActorLayout, type ShotFrameSpan } from './layout';
 import { getCameraLimits, isPointInCameraBox } from './limits';
 import { normalizeSpec } from './normalize';
 import type { ActSpec, ShortSpec } from './schema';
@@ -67,34 +68,26 @@ export function compileSpec(rawSpec: ShortSpec): {
     prevEnd = f1;
   }
 
-  // Spread actors starting at the same anchor by ±0.4m along x
-  const startPositions = new Map<string, V3>();
-  const anchorBuckets = new Map<string, string[]>();
-  for (const c of spec.cast) {
-    const list = anchorBuckets.get(c.start) ?? [];
-    list.push(c.id);
-    anchorBuckets.set(c.start, list);
-  }
-  for (const [anchorId, ids] of anchorBuckets.entries()) {
-    const base = anchors[anchorId].pos;
-    if (ids.length === 1) {
-      startPositions.set(ids[0], [...base]);
-    } else {
-      for (let idx = 0; idx < ids.length; idx++) {
-        const offset = (idx - (ids.length - 1) / 2) * 0.8; // e.g. 2 actors -> -0.4, +0.4
-        startPositions.set(ids[idx], [base[0] + offset, base[1], base[2]]);
-      }
-      fixed.push({
-        code: 'ACTORS_SPREAD',
-        severity: 'fixed',
-        path: 'cast',
-        message: `Spread ${ids.length} actors sharing start anchor "${anchorId}" by ±0.4 m on x.`,
-      });
+  // Single shared source of actor positions for both compiler and camera director
+  const layout = resolveActorLayout(spec, shotSpans);
+  for (const iss of layout.issues) {
+    if (iss.severity === 'fixed') {
+      fixed.push(iss);
+    } else if (iss.severity === 'warning') {
+      warnings.push(iss);
     }
   }
 
-  // Track directed camera & compute camMid
-  const directed = buildCameraTrack(spec, shotSpans);
+  // Track directed camera using the shared ActorLayout & compute camMid
+  const directed = buildCameraTrack(spec, shotSpans, layout);
+  for (const iss of directed.focusIssues) {
+    if (iss.severity === 'fixed') {
+      fixed.push(iss);
+    } else if (iss.severity === 'warning') {
+      warnings.push(iss);
+    }
+  }
+
   const camMidSum: V3 = [0, 0, 0];
   for (const mp of directed.midPositions) {
     camMidSum[0] += mp[0];
@@ -108,15 +101,12 @@ export function compileSpec(rawSpec: ShortSpec): {
     Math.round((camMidSum[2] / midDiv) * 1000) / 1000,
   ];
 
-  // Build walk-aware position lookup for every actor, then offset start collisions and track current positions cleanly
-  const actorPosAt = buildActorPositionLookup(spec, shotSpans);
-
-  // Per-actor action construction
+  // Per-actor action construction backed by ActorLayout
   const actionsByActor = new Map<string, Action[]>();
-  const runningPos = new Map<string, V3>();
+  const walkCursorByActor = new Map<string, number>();
   for (const c of spec.cast) {
     actionsByActor.set(c.id, []);
-    runningPos.set(c.id, [...(startPositions.get(c.id) ?? anchors[c.start].pos)]);
+    walkCursorByActor.set(c.id, 0);
   }
 
   const allWords: WordCue[] = [];
@@ -128,17 +118,9 @@ export function compileSpec(rawSpec: ShortSpec): {
     const shotMid = (span.f0 + span.f1) * 0.5;
 
     const resolveTargetPos = (to: string): V3 => {
-      if (anchors[to]) return [...anchors[to].pos];
-      return actorPosAt(to, shotMid);
+      if (anchors[to]) return [...anchors[to].pos] as V3;
+      return layout.posAt(to, shotMid);
     };
-
-    const occupiedOrSpeaking = new Set<string>();
-    if (shot.line) {
-      occupiedOrSpeaking.add(shot.line.actor);
-    }
-    for (const act of shot.acts) {
-      occupiedOrSpeaking.add(act.actor);
-    }
 
     // Track if actor has an explicit turn/point near a walk end
     const explicitTurnOrPointStartByActor = new Map<string, number[]>();
@@ -157,35 +139,38 @@ export function compileSpec(rawSpec: ShortSpec): {
       const f0 = span.f0 + Math.round(at * shotLen);
       const f1 = Math.max(f0 + 1, span.f0 + Math.round(Math.min(1, at + aSpan) * shotLen));
       const actorActions = actionsByActor.get(act.actor)!;
-      const curPos = runningPos.get(act.actor)!;
 
       if (act.do === 'walk' && act.to) {
-        const dest: V3 = [...anchors[act.to].pos];
+        const actorWalks = layout.walks.get(act.actor) ?? [];
+        const cursor = walkCursorByActor.get(act.actor) ?? 0;
+        const resolved = actorWalks[cursor];
+        walkCursorByActor.set(act.actor, cursor + 1);
+        if (!resolved) continue;
+
         actorActions.push({
           type: 'walk',
-          f0,
-          f1,
-          from: [...curPos],
-          to: dest,
+          f0: resolved.f0,
+          f1: resolved.f1,
+          from: [...resolved.from] as V3,
+          to: [...resolved.to] as V3,
         });
-        runningPos.set(act.actor, dest);
 
         // Unless actor has an explicit turn/point within 15 frames after f1, add turn toward camMid
         const nextExplicit = explicitTurnOrPointStartByActor.get(act.actor) ?? [];
         const hasNearbyTurnOrPoint = nextExplicit.some(
-          (tf0) => tf0 >= f1 - 5 && tf0 <= f1 + 15
+          (tf0) => tf0 >= resolved.f1 - 5 && tf0 <= resolved.f1 + 15
         );
-        if (!hasNearbyTurnOrPoint && f1 + 12 <= totalFrames) {
+        if (!hasNearbyTurnOrPoint && resolved.f1 + 12 <= totalFrames) {
           actorActions.push({
             type: 'turn',
-            f0: Math.max(0, f1 - 2),
-            f1: Math.min(totalFrames, f1 + 12),
-            toFace: towardsXZ([dest[0], dest[2]], [camMid[0], camMid[2]]),
+            f0: Math.max(0, resolved.f1 - 2),
+            f1: Math.min(totalFrames, resolved.f1 + 12),
+            toFace: towardsXZ([resolved.to[0], resolved.to[2]], [camMid[0], camMid[2]]),
           });
         }
       } else if (act.do === 'turn' && act.to) {
         const targetPos = resolveTargetPos(act.to);
-        const pos = runningPos.get(act.actor)!;
+        const pos = layout.posAt(act.actor, f0);
         actorActions.push({
           type: 'turn',
           f0,
@@ -256,7 +241,7 @@ export function compileSpec(rawSpec: ShortSpec): {
       }
 
       // Reaction look: other silent/unoccupied actors look toward the speaker
-      const speakerPos = actorPosAt(shot.line.actor, shotMid);
+      const speakerPos = layout.posAt(shot.line.actor, shotMid);
       for (const c of spec.cast) {
         if (c.id === shot.line.actor) continue;
         const busy = shot.acts.some((a) => a.actor === c.id);
@@ -277,7 +262,7 @@ export function compileSpec(rawSpec: ShortSpec): {
 
   const actors: ActorTrack[] = spec.cast.map((entry) => {
     const member = CAST[entry.castId];
-    const startAt = startPositions.get(entry.id) ?? anchors[entry.start].pos;
+    const startAt = layout.start.get(entry.id) ?? anchors[entry.start].pos;
     const acts = [...(actionsByActor.get(entry.id) ?? [])].sort((a, b) => a.f0 - b.f0);
     return {
       id: entry.id,

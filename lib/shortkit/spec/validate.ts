@@ -132,6 +132,27 @@ export function validateSpec(spec: ShortSpec): SpecIssue[] {
       message: `Opening shot is ${spec.shots[0].seconds}s (> 3.2s hook guideline).`,
       hint: 'Shorten the first shot to 1.8–3.0s for a stronger opening hook.',
     });
+  } else if (spec.shots.length > 0 && spec.shots[0].seconds > 2.2) {
+    issues.push({
+      code: 'OPENING_TOO_LONG',
+      severity: 'warning',
+      path: 'shots[0].seconds',
+      message: `Opening shot is ${spec.shots[0].seconds}s (> 2.2s fast-hook target).`,
+      hint: 'Keep shot 0 at 2.0s or shorter for fast short-form retention.',
+    });
+  }
+
+  if (spec.shots.length > 0) {
+    const avgShotSec = sumSec / spec.shots.length;
+    if (avgShotSec > 2.4) {
+      issues.push({
+        code: 'PACING_SLOW',
+        severity: 'warning',
+        path: 'shots',
+        message: `Average shot length is ${avgShotSec.toFixed(2)}s (> 2.4s fast-pacing target).`,
+        hint: 'Aim for 1.6–2.2s per shot (about 9–12 shots for 20s).',
+      });
+    }
   }
 
   // Cumulative frame ranges for frame-accurate overlap & line fit checks
