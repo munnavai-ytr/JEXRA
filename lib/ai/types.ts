@@ -59,11 +59,30 @@ export interface ModelInfo {
   chat: boolean;
 }
 
+export type ChatProgressPhase = 'connecting' | 'waiting' | 'streaming';
+
+export interface ChatProgress {
+  phase: ChatProgressPhase;
+  elapsedMs: number;
+  chars: number;
+}
+
 export interface ChatOpts {
   model: string;
   messages: ChatMessage[];
   signal?: AbortSignal;
+  /** Stream responses via SSE when supported (default true for story generation). */
+  stream?: boolean;
+  /** Max silence after the first streamed byte arrives (default 60 s). */
+  idleTimeoutMs?: number;
+  /** Max silence before the first streamed byte arrives (default 150 s). */
+  firstByteTimeoutMs?: number;
+  /** Total wall-clock cap (default 360 s streaming, 120 s non-stream). */
+  totalTimeoutMs?: number;
+  /** @deprecated Use totalTimeoutMs instead. */
   timeoutMs?: number;
+  /** Receives live progress phase, elapsed ms, and streamed character count (never raw text). */
+  onProgress?: (p: ChatProgress) => void;
   maxTokens?: number;
   temperature?: number;
   allowTruncated?: boolean;

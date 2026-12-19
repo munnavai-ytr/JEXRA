@@ -53,7 +53,7 @@ Some providers (for example NVIDIA NIM) block direct browser `fetch()` requests 
 | `cors` | No | Yes (unverified) | Use OpenRouter, Gemini, or Groq instead |
 | `model` | No | No | Pick another model or type a model ID |
 | `network` | Yes (2×) | Yes (unverified) | Check internet / retry |
-| `timeout` | Yes (2×) | No | Retry or pick a faster model |
+| `timeout` | Yes (≤1×, if no bytes) | No | Retry or pick a faster model |
 | `server` | Yes (2×) | Yes (unverified) | Wait briefly and retry |
 | `truncated` / `parse` / `empty` | No | No | Retry or pick another model |
 | `abort` | No | No | Cancelled by user |
@@ -78,6 +78,22 @@ Some providers (for example NVIDIA NIM) block direct browser `fetch()` requests 
 8. Generate a story with each key; verify `llmProvider` and `llmModel` save without any key.
 9. Delete a key (and test **Remove all keys** confirmation).
 10. Trigger a failure while signed in and check Admin Panel → Logs shows `provider` (and no key/label/URL).
+
+## Streaming & timeouts
+
+Story generation streams responses over Server-Sent Events (SSE) by default (`stream: true`, `maxTokens: 12000`) on both OpenAI-compatible and Anthropic adapters (`lib/ai/adapters/sse.ts`). Key **Test** probes and 8-token checks stay non-streaming (`stream: false`, 25 s timeout).
+
+- **Reasoning/thinking filtering**: `delta.reasoning`, `delta.reasoning_content`, `reasoning_details` (OpenAI-compatible) and `thinking_delta` / `signature_delta` (Anthropic) are ignored and never placed into `content`, progress UI, or telemetry.
+- **Dual timeouts (`withStreamTimeouts`)**:
+  - **First-byte silence**: **150 s** before any chunk/comment/ping arrives (big reasoning models are often quiet initially).
+  - **Idle silence**: **60 s** after the first byte arrives; reset on every chunk, SSE comment (`: keep-alive`), or Anthropic `ping`.
+  - **Total cap**: **360 s** (6 min) for streaming, **120 s** for non-streaming.
+  - User **Cancel** always aborts the reader immediately and classifies as `abort` (never `timeout`).
+- **Automatic fallbacks**:
+  - If a provider rejects `stream_options` (400/422), JEXRA retries once without it and remembers the quirk per session.
+  - If a provider rejects `stream` (400/422), returns non-SSE JSON, or `response.body` is unavailable, JEXRA falls back to normal JSON parsing and remembers `disableStream` when rejected.
+  - Token-limit errors step down gracefully (`12000 → 8000 → 3500`).
+- **Retry rules**: `timeout` is retried **at most once** and only when zero streamed bytes arrived (dead connection). Timeouts mid-stream or at the total cap show the error immediately without looping repairs or retries.
 
 ## Analytics & usage sharing
 

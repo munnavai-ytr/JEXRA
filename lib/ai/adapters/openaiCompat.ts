@@ -3,18 +3,24 @@ import { normalizeModels, stripGeminiPrefix } from '../models.ts';
 import type { ChatOpts, ModelInfo } from '../types.ts';
 import { joinUrl } from '../urlTools.ts';
 import {
+  DEFAULT_NON_STREAM_TOTAL_TIMEOUT_MS,
+  DEFAULT_STREAM_FIRST_BYTE_TIMEOUT_MS,
+  DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+  DEFAULT_STREAM_TOTAL_TIMEOUT_MS,
+  createTimeoutLlmError,
   detectCorsOrNetwork,
   extractErrorDetail,
   getSessionQuirks,
   isBillingError,
   isServerStatus,
   parseResetHeader,
-  setSessionQuirk,
   safeFetch,
+  setSessionQuirk,
   withFetchTimeout,
+  withStreamTimeouts,
 } from './shared.ts';
+import { parseSseStream } from './sse.ts';
 
-const DEFAULT_TIMEOUT_MS = 90_000;
 const MODELS_TIMEOUT_MS = 20_000;
 
 export interface OpenAiCompatConfig {
@@ -45,6 +51,111 @@ function resolveModelId(providerId: string, rawModel: string): string {
   return providerId === 'gemini' ? stripGeminiPrefix(trimmed) : trimmed;
 }
 
+function extractOpenAiUsage(rawUsage: unknown): { promptTokens: number; completionTokens: number } | undefined {
+  if (!rawUsage || typeof rawUsage !== 'object') return undefined;
+  const u = rawUsage as Record<string, unknown>;
+  const pTok =
+    typeof u.prompt_tokens === 'number' && Number.isFinite(u.prompt_tokens) && u.prompt_tokens >= 0
+      ? Math.round(u.prompt_tokens)
+      : undefined;
+  const cTok =
+    typeof u.completion_tokens === 'number' &&
+    Number.isFinite(u.completion_tokens) &&
+    u.completion_tokens >= 0
+      ? Math.round(u.completion_tokens)
+      : undefined;
+  if (pTok !== undefined || cTok !== undefined) {
+    return { promptTokens: pTok ?? 0, completionTokens: cTok ?? 0 };
+  }
+  return undefined;
+}
+
+function extractDeltaText(delta: unknown): string {
+  if (!delta || typeof delta !== 'object') return '';
+  const d = delta as Record<string, unknown>;
+  // Explicitly ignore reasoning fields (reasoning, reasoning_content, reasoning_details)
+  const content = d.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    let out = '';
+    for (const part of content) {
+      if (
+        part &&
+        typeof part === 'object' &&
+        (part as Record<string, unknown>).type === 'text' &&
+        typeof (part as Record<string, unknown>).text === 'string'
+      ) {
+        out += (part as Record<string, unknown>).text as string;
+      }
+    }
+    return out;
+  }
+  return '';
+}
+
+function mapProviderErrorBody(
+  cfg: OpenAiCompatConfig,
+  parsedBody: Record<string, unknown>,
+  status: number,
+  omitResponseFormat: boolean
+): AttemptRetry {
+  const errDetail = extractErrorDetail(parsedBody, '', cfg.secret);
+  const errObj =
+    parsedBody.error && typeof parsedBody.error === 'object'
+      ? (parsedBody.error as Record<string, unknown>)
+      : null;
+  const errCode = typeof errObj?.code === 'number' ? errObj.code : status;
+  const errType = typeof errObj?.type === 'string' ? errObj.type : '';
+
+  if (isBillingError(errCode, errDetail) || /insufficient_quota|billing/i.test(errType)) {
+    return {
+      ok: false,
+      err: new LlmError(
+        'credits',
+        `${cfg.providerName} reported no credits or billing quota left.`,
+        errCode
+      ),
+    };
+  }
+  if (errCode === 401 || errCode === 403 || /auth|invalid_api_key/i.test(errType)) {
+    return {
+      ok: false,
+      err: new LlmError('auth', `${cfg.providerName} rejected the API key.`, errCode),
+    };
+  }
+  if (errCode === 429 || /rate_limit/i.test(errType)) {
+    return {
+      ok: false,
+      err: new LlmError(
+        'rate',
+        `${cfg.providerName} rate limit reached. Wait a moment and retry.`,
+        429
+      ),
+    };
+  }
+  if (isServerStatus(errCode) || /overloaded|server_error/i.test(errType)) {
+    return {
+      ok: false,
+      err: new LlmError(
+        'server',
+        `${cfg.providerName} is temporarily busy (HTTP ${errCode}).`,
+        errCode
+      ),
+    };
+  }
+  if (!omitResponseFormat && /response_format|json_object|structured/i.test(errDetail)) {
+    return {
+      ok: false,
+      err: new LlmError('model', errDetail),
+      retry: 'omit_response_format',
+    };
+  }
+  return {
+    ok: false,
+    err: new LlmError('model', `${cfg.providerName} error: ${errDetail || 'provider error'}`),
+  };
+}
+
 interface AttemptResult {
   ok: true;
   content: string;
@@ -59,8 +170,40 @@ interface AttemptRetry {
     | 'max_completion_tokens'
     | 'omit_temperature'
     | 'omit_response_format'
+    | 'omit_stream_options'
+    | 'disable_stream'
+    | 'shrink_max_tokens_8000'
     | 'shrink_max_tokens'
     | 'empty_retry';
+}
+
+function finalizeContent(
+  cfg: OpenAiCompatConfig,
+  opts: ChatOpts,
+  rawContent: string,
+  finishReason: string | undefined,
+  usage: { promptTokens: number; completionTokens: number } | undefined
+): AttemptResult | AttemptRetry {
+  if (finishReason === 'length' && !opts.allowTruncated) {
+    return {
+      ok: false,
+      err: new LlmError(
+        'truncated',
+        `${cfg.providerName} stopped before finishing the JSON (token limit reached).`
+      ),
+    };
+  }
+
+  const cleaned = stripThinkingTags(rawContent);
+  if (!cleaned && !(opts.allowTruncated && finishReason === 'length')) {
+    return {
+      ok: false,
+      err: new LlmError('model', `${cfg.providerName} returned empty content.`),
+      retry: 'empty_retry',
+    };
+  }
+
+  return { ok: true, content: cleaned, finishReason, ...(usage ? { usage } : {}) };
 }
 
 async function chatOnce(
@@ -71,17 +214,36 @@ async function chatOnce(
     useMaxCompletionTokens: boolean;
     omitTemperature: boolean;
     omitResponseFormat: boolean;
+    omitStreamOptions: boolean;
+    disableStream: boolean;
     maxTokens: number;
   }
 ): Promise<AttemptResult | AttemptRetry> {
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const t = withFetchTimeout(timeoutMs, opts.signal);
+  const streamEnabled = Boolean(opts.stream) && !state.disableStream;
+  const totalTimeoutMs =
+    opts.totalTimeoutMs ??
+    opts.timeoutMs ??
+    (streamEnabled ? DEFAULT_STREAM_TOTAL_TIMEOUT_MS : DEFAULT_NON_STREAM_TOTAL_TIMEOUT_MS);
+
+  const timers = withStreamTimeouts({
+    firstByteTimeoutMs: streamEnabled
+      ? opts.firstByteTimeoutMs ?? DEFAULT_STREAM_FIRST_BYTE_TIMEOUT_MS
+      : totalTimeoutMs,
+    idleTimeoutMs: streamEnabled
+      ? opts.idleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
+      : totalTimeoutMs,
+    totalTimeoutMs,
+    callerSignal: opts.signal,
+  });
   const doFetch = safeFetch(opts.fetchImpl);
+  const startMs = Date.now();
 
   try {
     if (opts.signal?.aborted) {
       return { ok: false, err: new LlmError('abort', 'Generation cancelled.') };
     }
+
+    opts.onProgress?.({ phase: 'connecting', elapsedMs: 0, chars: 0 });
 
     const payload: Record<string, unknown> = {
       model: state.modelId,
@@ -98,6 +260,12 @@ async function chatOnce(
     if (!state.omitResponseFormat) {
       payload.response_format = { type: 'json_object' };
     }
+    if (streamEnabled) {
+      payload.stream = true;
+      if (!state.omitStreamOptions) {
+        payload.stream_options = { include_usage: true };
+      }
+    }
 
     const url = joinUrl(cfg.baseUrl, '/chat/completions');
     let resp: Response;
@@ -106,19 +274,20 @@ async function chatOnce(
         method: 'POST',
         headers: buildHeaders(cfg),
         body: JSON.stringify(payload),
-        signal: t.signal,
+        signal: timers.signal,
       });
     } catch (err) {
       if (opts.signal?.aborted) {
         return { ok: false, err: new LlmError('abort', 'Generation cancelled.') };
       }
-      if (t.isTimedOut()) {
+      const timeoutReason = timers.getTimeoutReason();
+      if (timeoutReason) {
         return {
           ok: false,
-          err: new LlmError(
-            'timeout',
-            `${cfg.providerName} request timed out (${Math.round(timeoutMs / 1000)}s).`
-          ),
+          err: createTimeoutLlmError(timers.formatTimeoutMessage(cfg.providerName), {
+            gotBytes: timers.hasReceivedBytes(),
+            timeoutKind: timeoutReason.kind,
+          }),
         };
       }
       const mapped = await detectCorsOrNetwork({
@@ -132,17 +301,38 @@ async function chatOnce(
       return { ok: false, err: mapped };
     }
 
-    const rawText = await resp.text();
-    let parsedBody: Record<string, unknown> | null = null;
-    try {
-      parsedBody = JSON.parse(rawText) as Record<string, unknown>;
-    } catch {
-      parsedBody = null;
-    }
-
-    const errDetail = extractErrorDetail(parsedBody, rawText, cfg.secret);
+    const contentType = resp.headers.get('content-type') ?? '';
+    const isSse = /text\/event-stream/i.test(contentType);
 
     if (!resp.ok) {
+      let rawText = '';
+      try {
+        rawText = await resp.text();
+      } catch (err) {
+        if (opts.signal?.aborted) {
+          return { ok: false, err: new LlmError('abort', 'Generation cancelled.') };
+        }
+        const timeoutReason = timers.getTimeoutReason();
+        if (timeoutReason) {
+          return {
+            ok: false,
+            err: createTimeoutLlmError(timers.formatTimeoutMessage(cfg.providerName), {
+              gotBytes: timers.hasReceivedBytes(),
+              timeoutKind: timeoutReason.kind,
+            }),
+          };
+        }
+        throw err;
+      }
+
+      let parsedBody: Record<string, unknown> | null = null;
+      try {
+        parsedBody = JSON.parse(rawText) as Record<string, unknown>;
+      } catch {
+        parsedBody = null;
+      }
+      const errDetail = extractErrorDetail(parsedBody, rawText, cfg.secret);
+
       if (isBillingError(resp.status, errDetail)) {
         return {
           ok: false,
@@ -188,6 +378,28 @@ async function chatOnce(
 
       if (resp.status === 400 || resp.status === 422) {
         if (
+          streamEnabled &&
+          !state.omitStreamOptions &&
+          /stream_options|include_usage/i.test(errDetail)
+        ) {
+          return {
+            ok: false,
+            err: new LlmError('model', errDetail, resp.status),
+            retry: 'omit_stream_options',
+          };
+        }
+        if (
+          streamEnabled &&
+          /stream/i.test(errDetail) &&
+          /unsupported|not support|invalid|not allowed|disabled|cannot stream/i.test(errDetail)
+        ) {
+          return {
+            ok: false,
+            err: new LlmError('model', errDetail, resp.status),
+            retry: 'disable_stream',
+          };
+        }
+        if (
           !state.useMaxCompletionTokens &&
           /max_tokens/i.test(errDetail) &&
           /max_completion_tokens|not supported|unsupported/i.test(errDetail)
@@ -230,7 +442,7 @@ async function chatOnce(
         return {
           ok: false,
           err: new LlmError('model', errDetail, resp.status),
-          retry: 'shrink_max_tokens',
+          retry: state.maxTokens > 8000 ? 'shrink_max_tokens_8000' : 'shrink_max_tokens',
         };
       }
 
@@ -256,75 +468,140 @@ async function chatOnce(
       };
     }
 
+    opts.onProgress?.({ phase: 'waiting', elapsedMs: Date.now() - startMs, chars: 0 });
+
+    // Streaming SSE path (with automatic fallback to JSON if non-SSE or missing body)
+    if (streamEnabled && isSse && resp.body) {
+      let rawContent = '';
+      let finishReason: string | undefined;
+      let usage: { promptTokens: number; completionTokens: number } | undefined;
+
+      try {
+        for await (const ev of parseSseStream(resp.body, {
+          signal: timers.signal,
+          onActivity: () => timers.markActivity(),
+        })) {
+          if (opts.signal?.aborted) {
+            return { ok: false, err: new LlmError('abort', 'Generation cancelled.') };
+          }
+          const payloadStr = ev.data.trim();
+          if (!payloadStr || payloadStr === '[DONE]') continue;
+
+          let chunk: Record<string, unknown> | null = null;
+          try {
+            chunk = JSON.parse(payloadStr) as Record<string, unknown>;
+          } catch {
+            continue;
+          }
+          if (!chunk || typeof chunk !== 'object') continue;
+
+          if (chunk.error) {
+            return mapProviderErrorBody(cfg, chunk, resp.status, state.omitResponseFormat);
+          }
+
+          const chunkUsage = extractOpenAiUsage(chunk.usage);
+          if (chunkUsage) {
+            usage = chunkUsage;
+          }
+
+          const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
+          const first = (choices[0] ?? null) as Record<string, unknown> | null;
+          if (!first) continue;
+
+          if (typeof first.finish_reason === 'string' && first.finish_reason) {
+            finishReason = first.finish_reason;
+          }
+
+          const deltaText = extractDeltaText(first.delta);
+          if (deltaText) {
+            rawContent += deltaText;
+            opts.onProgress?.({
+              phase: 'streaming',
+              elapsedMs: Date.now() - startMs,
+              chars: rawContent.length,
+            });
+          }
+        }
+      } catch (err) {
+        if (opts.signal?.aborted) {
+          return { ok: false, err: new LlmError('abort', 'Generation cancelled.') };
+        }
+        const timeoutReason = timers.getTimeoutReason();
+        if (timeoutReason) {
+          return {
+            ok: false,
+            err: createTimeoutLlmError(timers.formatTimeoutMessage(cfg.providerName), {
+              gotBytes: timers.hasReceivedBytes(),
+              timeoutKind: timeoutReason.kind,
+            }),
+          };
+        }
+        const mapped = await detectCorsOrNetwork({
+          providerName: cfg.providerName,
+          baseUrl: cfg.baseUrl,
+          err,
+          secret: cfg.secret,
+          probeFetchImpl: opts.probeFetchImpl,
+          isOnline: opts.isOnline,
+        });
+        return { ok: false, err: mapped };
+      }
+
+      return finalizeContent(cfg, opts, rawContent, finishReason, usage);
+    }
+
+    // Non-streaming JSON path (also serves as fallback for proxies ignoring stream: true or missing body)
+    let rawText = '';
+    try {
+      rawText = await resp.text();
+      if (rawText) timers.markActivity();
+    } catch (err) {
+      if (opts.signal?.aborted) {
+        return { ok: false, err: new LlmError('abort', 'Generation cancelled.') };
+      }
+      const timeoutReason = timers.getTimeoutReason();
+      if (timeoutReason) {
+        return {
+          ok: false,
+          err: createTimeoutLlmError(timers.formatTimeoutMessage(cfg.providerName), {
+            gotBytes: timers.hasReceivedBytes(),
+            timeoutKind: timeoutReason.kind,
+          }),
+        };
+      }
+      const mapped = await detectCorsOrNetwork({
+        providerName: cfg.providerName,
+        baseUrl: cfg.baseUrl,
+        err,
+        secret: cfg.secret,
+        probeFetchImpl: opts.probeFetchImpl,
+        isOnline: opts.isOnline,
+      });
+      return { ok: false, err: mapped };
+    }
+
+    let parsedBody: Record<string, unknown> | null = null;
+    try {
+      parsedBody = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      parsedBody = null;
+    }
+
     if (parsedBody?.error) {
-      if (isBillingError(resp.status, errDetail)) {
-        return {
-          ok: false,
-          err: new LlmError(
-            'credits',
-            `${cfg.providerName} reported no credits or billing quota left.`,
-            resp.status
-          ),
-        };
-      }
-      if (!state.omitResponseFormat && /response_format|json_object|structured/i.test(errDetail)) {
-        return {
-          ok: false,
-          err: new LlmError('model', errDetail),
-          retry: 'omit_response_format',
-        };
-      }
-      return {
-        ok: false,
-        err: new LlmError('model', `${cfg.providerName} error: ${errDetail || 'provider error'}`),
-      };
+      return mapProviderErrorBody(cfg, parsedBody, resp.status, state.omitResponseFormat);
     }
 
     const choices = Array.isArray(parsedBody?.choices) ? parsedBody.choices : [];
     const first = (choices[0] ?? {}) as Record<string, unknown>;
     const finishReason =
       typeof first.finish_reason === 'string' ? first.finish_reason : undefined;
-
-    if (finishReason === 'length' && !opts.allowTruncated) {
-      return {
-        ok: false,
-        err: new LlmError(
-          'truncated',
-          `${cfg.providerName} stopped before finishing the JSON (token limit reached).`
-        ),
-      };
-    }
-
     const msgObj = (first.message ?? {}) as Record<string, unknown>;
     const rawContent = typeof msgObj.content === 'string' ? msgObj.content : '';
-    const cleaned = stripThinkingTags(rawContent);
+    const usage = extractOpenAiUsage(parsedBody?.usage);
 
-    if (!cleaned && !(opts.allowTruncated && finishReason === 'length')) {
-      return {
-        ok: false,
-        err: new LlmError('model', `${cfg.providerName} returned empty content.`),
-        retry: 'empty_retry',
-      };
-    }
-
-    let usage: { promptTokens: number; completionTokens: number } | undefined;
-    const rawUsage = parsedBody?.usage;
-    if (rawUsage && typeof rawUsage === 'object') {
-      const u = rawUsage as Record<string, unknown>;
-      const pTok = typeof u.prompt_tokens === 'number' && Number.isFinite(u.prompt_tokens) && u.prompt_tokens >= 0
-        ? Math.round(u.prompt_tokens)
-        : undefined;
-      const cTok = typeof u.completion_tokens === 'number' && Number.isFinite(u.completion_tokens) && u.completion_tokens >= 0
-        ? Math.round(u.completion_tokens)
-        : undefined;
-      if (pTok !== undefined || cTok !== undefined) {
-        usage = { promptTokens: pTok ?? 0, completionTokens: cTok ?? 0 };
-      }
-    }
-
-    return { ok: true, content: cleaned, finishReason, ...(usage ? { usage } : {}) };
+    return finalizeContent(cfg, opts, rawContent, finishReason, usage);
   } finally {
-    t.cleanup();
+    timers.cleanup();
   }
 }
 
@@ -352,12 +629,14 @@ export async function openAiCompatChat(
     useMaxCompletionTokens: Boolean(remembered.useMaxCompletionTokens),
     omitTemperature: Boolean(remembered.omitTemperature),
     omitResponseFormat: Boolean(opts.skipResponseFormat || remembered.omitResponseFormat),
+    omitStreamOptions: Boolean(remembered.omitStreamOptions),
+    disableStream: Boolean(remembered.disableStream),
     maxTokens: opts.maxTokens ?? 6000,
   };
 
   const tried = new Set<string>();
 
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 6; i++) {
     const res = await chatOnce({ ...cfg, secret }, opts, state);
     if (res.ok) {
       return {
@@ -381,6 +660,14 @@ export async function openAiCompatChat(
     } else if (res.retry === 'omit_response_format') {
       state.omitResponseFormat = true;
       setSessionQuirk(cfg.providerId, modelId, { omitResponseFormat: true });
+    } else if (res.retry === 'omit_stream_options') {
+      state.omitStreamOptions = true;
+      setSessionQuirk(cfg.providerId, modelId, { omitStreamOptions: true });
+    } else if (res.retry === 'disable_stream') {
+      state.disableStream = true;
+      setSessionQuirk(cfg.providerId, modelId, { disableStream: true });
+    } else if (res.retry === 'shrink_max_tokens_8000') {
+      state.maxTokens = Math.min(state.maxTokens, 8000);
     } else if (res.retry === 'shrink_max_tokens') {
       state.maxTokens = Math.min(state.maxTokens, 3500);
     } else if (res.retry === 'empty_retry') {

@@ -78,7 +78,8 @@ export function mapLlmErrorToMessage(
       return {
         kind,
         title: 'Took too long',
-        message: `${provider} timed out before finishing. Try again or pick a faster model.`,
+        message:
+          'This model is slow today. It was still working but took too long. Try again, or pick a faster model.',
         suggestChangeKey: true,
         canRetry: true,
         cancelled: false,

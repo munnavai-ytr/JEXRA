@@ -10,8 +10,10 @@ import {
 import {
   computeRetryDelayMs,
   getFallbackModels,
+  isRetryableForStory,
   withRetry,
 } from '../lib/shortkit/llm/resilience.ts';
+import { generateShortSpec } from '../lib/shortkit/llm/generate.ts';
 import { mapLlmErrorToMessage } from '../lib/story/errors.ts';
 
 test('parseRetryAfter parses numeric seconds, HTTP dates, clamping, and ignores garbage', () => {
@@ -226,6 +228,90 @@ test('getFallbackModels excludes failed model and prefers free models with openr
 
   const empty = getFallbackModels('some/model', [], 3);
   assert.deepEqual(empty, ['openrouter/free']);
+});
+
+test('isRetryableForStory truth table and timeout retry cap', async () => {
+  assert.equal(isRetryableForStory(new LlmError('rate', 'r')), true);
+  assert.equal(isRetryableForStory(new LlmError('server', 's')), true);
+  assert.equal(isRetryableForStory(new LlmError('network', 'n')), true);
+  assert.equal(isRetryableForStory(new LlmError('timeout', 't'), { gotBytes: false }), true);
+  assert.equal(isRetryableForStory(new LlmError('timeout', 't'), { gotBytes: true }), false);
+
+  const totalTimeout = Object.assign(new LlmError('timeout', 'too long'), {
+    gotBytes: false,
+    timeoutKind: 'total',
+  });
+  assert.equal(isRetryableForStory(totalTimeout), false);
+
+  for (const kind of ['auth', 'credits', 'cors', 'model', 'truncated', 'parse', 'abort']) {
+    assert.equal(isRetryableForStory(new LlmError(kind, 'no')), false);
+  }
+
+  // Timeout without bytes retried at most once
+  let deadCalls = 0;
+  await assert.rejects(
+    withRetry(
+      async () => {
+        deadCalls += 1;
+        throw new LlmError('timeout', 'no bytes');
+      },
+      {
+        maxRetries: 2,
+        shouldRetry: (err) => isRetryableForStory(err, { gotBytes: false }),
+        maxRetriesForError: (err) => (err instanceof LlmError && err.kind === 'timeout' ? 1 : 2),
+        sleep: async () => undefined,
+      }
+    ),
+    LlmError
+  );
+  assert.equal(deadCalls, 2);
+
+  // Timeout after bytes arrived is never retried
+  let streamedCalls = 0;
+  await assert.rejects(
+    withRetry(
+      async () => {
+        streamedCalls += 1;
+        throw Object.assign(new LlmError('timeout', 'stalled mid-stream'), { gotBytes: true });
+      },
+      {
+        maxRetries: 2,
+        shouldRetry: (err) => isRetryableForStory(err),
+        maxRetriesForError: (err) => (err instanceof LlmError && err.kind === 'timeout' ? 1 : 2),
+        sleep: async () => undefined,
+      }
+    ),
+    LlmError
+  );
+  assert.equal(streamedCalls, 1);
+});
+
+test('generateShortSpec does not loop repairs on timeout', async () => {
+  let chatCalls = 0;
+  const fakeClient = {
+    providerId: 'openai',
+    keyId: 'k1',
+    listModels: async () => [],
+    test: async () => ({ ok: true, modelCount: 1, ms: 1 }),
+    chat: async (opts) => {
+      chatCalls += 1;
+      assert.equal(opts.stream, true);
+      assert.equal(opts.maxTokens, 12_000);
+      throw new LlmError('timeout', 'slow');
+    },
+  };
+
+  await assert.rejects(
+    generateShortSpec({
+      client: fakeClient,
+      model: 'gpt-5',
+      idea: 'test idea',
+      seconds: 20,
+      language: 'en',
+    }),
+    (err) => err instanceof LlmError && err.kind === 'timeout'
+  );
+  assert.equal(chatCalls, 1);
 });
 
 test('mapLlmErrorToMessage maps every error kind with no leaked keys', () => {

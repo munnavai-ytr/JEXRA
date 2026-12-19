@@ -325,6 +325,7 @@ export function createChatClient(
       await runChatRaw({
         model: probeModel,
         messages: [{ role: 'user', content: 'Reply with OK' }],
+        stream: false,
         maxTokens: 8,
         temperature: 0,
         skipResponseFormat: true,

@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, BookOpen, KeyRound, Loader2, RotateCcw, X } from 'lucide-react';
+import type { ChatProgress } from '@/lib/ai/types';
 import type { GenerateStage } from '@/lib/shortkit/llm/generate';
 import type { MappedStoryError } from '@/lib/story/errors';
 
@@ -16,6 +17,34 @@ function stageLabel(stage: GenerateStage): string {
     case 'done':
       return 'Ready!';
   }
+}
+
+function formatElapsed(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${mins}:${String(rem).padStart(2, '0')}`;
+}
+
+function getLiveStatusLine(
+  stage: GenerateStage,
+  streamProgress: ChatProgress | null | undefined,
+  elapsedSec: number
+): string {
+  if (stage === 'compiling') return 'Checking shots & camera…';
+  if (stage === 'done') return 'Ready!';
+  if (streamProgress?.phase === 'streaming') {
+    const rounded = Math.max(0, Math.round(streamProgress.chars / 50) * 50);
+    return `Writing story… ${rounded.toLocaleString()} characters`;
+  }
+  if (!streamProgress || streamProgress.phase === 'connecting') {
+    return elapsedSec >= 8
+      ? 'Model is thinking… (big models can take 1–3 min)'
+      : 'Connecting…';
+  }
+  return elapsedSec >= 8
+    ? 'Model is thinking… (big models can take 1–3 min)'
+    : 'Waiting for model…';
 }
 
 export interface RetryStatusInfo {
@@ -33,6 +62,7 @@ export function ScriptStep({
   busy,
   stage,
   startedAtMs,
+  streamProgress = null,
   error,
   retryStatus,
   cooldownSec = 0,
@@ -49,6 +79,7 @@ export function ScriptStep({
   busy: boolean;
   stage: GenerateStage;
   startedAtMs: number | null;
+  streamProgress?: ChatProgress | null;
   error: MappedStoryError | null;
   retryStatus?: RetryStatusInfo | null;
   cooldownSec?: number;
@@ -69,14 +100,24 @@ export function ScriptStep({
       return;
     }
     const update = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)));
     };
-    update();
+    const kick = window.setTimeout(update, 0);
     const timer = window.setInterval(update, 1000);
-    return () => window.clearInterval(timer);
+    const onVis = () => {
+      if (!document.hidden) update();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearTimeout(kick);
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   }, [busy, startedAtMs]);
 
   if (busy) {
+    const liveStatus = getLiveStatusLine(stage, streamProgress, elapsedSec);
     return (
       <section className="rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] p-6 sm:p-8 text-center space-y-5">
         <div className="w-12 h-12 rounded-2xl jexra-gradient flex items-center justify-center mx-auto">
@@ -89,11 +130,14 @@ export function ScriptStep({
               ? `Busy — retrying in ${retryStatus.remainingSec} s (${retryStatus.attempt}/${retryStatus.maxRetries})`
               : stageLabel(stage)}
           </h2>
-          <p className="text-xs text-[var(--jx-text-2)] leading-[1.45]">
-            স্ক্রিপ্ট লেখা হচ্ছে — একটু অপেক্ষা করুন ({elapsedSec}s)
+          <p className="text-xs font-medium text-[var(--jx-accent)] leading-[1.45]" aria-live="polite">
+            {retryStatus ? 'Waiting to retry…' : liveStatus}
           </p>
-          <p className="text-[11px] font-mono text-[var(--jx-text-3)]">
-            Elapsed: {elapsedSec}s
+          <p className="text-xs text-[var(--jx-text-2)] leading-[1.45]">
+            স্ক্রিপ্ট লেখা হচ্ছে — একটু অপেক্ষা করুন ({formatElapsed(elapsedSec)})
+          </p>
+          <p className="text-[11px] font-mono text-[var(--jx-text-3)] tabular-nums">
+            {formatElapsed(elapsedSec)}
           </p>
         </div>
 

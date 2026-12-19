@@ -25,6 +25,8 @@ export interface WithRetryOptions {
   signal?: AbortSignal;
   backoffMs?: readonly number[];
   maxDelayMs?: number;
+  shouldRetry?: (err: unknown, attemptIndex: number) => boolean;
+  maxRetriesForError?: (err: unknown) => number;
   onRetry?: (info: RetryInfo) => void;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   random?: () => number;
@@ -55,6 +57,29 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 export function isRetryableLlmError(err: unknown): err is LlmError {
   return err instanceof LlmError && RETRYABLE_KINDS.has(err.kind);
+}
+
+/**
+ * Retry policy for Story Video generation:
+ * - 'rate', 'server', 'network' are retryable (up to 2 retries).
+ * - 'timeout' is retryable ONLY when zero streamed bytes arrived AND it was not a total-cap timeout.
+ * - All other errors (auth, credits, cors, model, truncated, parse, abort) never retry.
+ */
+export function isRetryableForStory(
+  err: unknown,
+  opts?: { gotBytes?: boolean }
+): err is LlmError {
+  if (!(err instanceof LlmError)) return false;
+  if (err.kind === 'rate' || err.kind === 'server' || err.kind === 'network') {
+    return true;
+  }
+  if (err.kind === 'timeout') {
+    const meta = err as LlmError & { gotBytes?: boolean; timeoutKind?: string };
+    if (meta.timeoutKind === 'total') return false;
+    const gotBytes = opts?.gotBytes ?? Boolean(meta.gotBytes);
+    return !gotBytes;
+  }
+  return false;
 }
 
 /**
@@ -108,10 +133,18 @@ export async function withRetry<T>(
       if (signal?.aborted) {
         throw createAbortError();
       }
-      if (!isRetryableLlmError(err) || attempt >= maxRetries) {
+      const allowed = opts?.shouldRetry
+        ? opts.shouldRetry(err, attempt) && err instanceof LlmError
+        : isRetryableLlmError(err);
+      const effectiveMax =
+        err instanceof LlmError && opts?.maxRetriesForError
+          ? Math.min(maxRetries, Math.max(0, opts.maxRetriesForError(err)))
+          : maxRetries;
+      if (!allowed || attempt >= effectiveMax) {
         throw err;
       }
-      const delayMs = computeRetryDelayMs(attempt, err.retryAfterSec, {
+      const llmErr = err as LlmError;
+      const delayMs = computeRetryDelayMs(attempt, llmErr.retryAfterSec, {
         backoffMs: opts?.backoffMs,
         maxDelayMs: opts?.maxDelayMs,
         random: opts?.random,
@@ -119,11 +152,11 @@ export async function withRetry<T>(
       attempt += 1;
       opts?.onRetry?.({
         attempt,
-        maxRetries,
+        maxRetries: effectiveMax,
         delayMs,
-        kind: err.kind,
-        status: err.status,
-        retryAfterSec: err.retryAfterSec,
+        kind: llmErr.kind,
+        status: llmErr.status,
+        retryAfterSec: llmErr.retryAfterSec,
       });
       await sleep(delayMs, signal);
     }

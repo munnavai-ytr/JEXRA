@@ -4,10 +4,12 @@ import { SpecError, type SpecIssue } from '../spec/issues';
 import { normalizeSpec } from '../spec/normalize';
 import { parseSpec, type ShortSpec } from '../spec/schema';
 import { validateSpec } from '../spec/validate';
-import type { ChatClient } from '../../ai/types';
+import type { ChatClient, ChatProgress } from '../../ai/types';
 import { extractJson } from './extractJson';
 import { chat, LlmError, type ChatMessage } from './openrouter';
 import { buildMessages } from './prompt';
+
+export const STORY_MAX_TOKENS = 12_000;
 
 export type GenerateStage = 'generating' | 'repairing' | 'compiling' | 'done';
 
@@ -23,7 +25,10 @@ export interface GenerateInput {
   note?: string;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
+  /** Defaults to true for multi-provider client. */
+  stream?: boolean;
   onProgress?: (stage: GenerateStage, attempt: number, detail?: string) => void;
+  onLlmProgress?: (p: ChatProgress) => void;
 }
 
 export interface GenerateResult {
@@ -65,17 +70,23 @@ export async function generateShortSpec(input: GenerateInput): Promise<GenerateR
       attempt === 1 ? 'Asking model for ShortSpec JSON…' : `Repair attempt ${attempt - 1}/2…`
     );
 
+    // Transport errors (timeout, abort, rate, network, etc.) are intentionally never caught here
+    // so the repair loop only runs for bad model content, never multiplying timeouts.
     const { content } = input.client
       ? await input.client.chat({
           model: input.model,
           messages,
+          stream: input.stream ?? true,
+          maxTokens: STORY_MAX_TOKENS,
           signal: input.signal,
           fetchImpl: input.fetchImpl,
+          onProgress: input.onLlmProgress,
         })
       : await chat({
           key: input.key ?? '',
           model: input.model,
           messages,
+          maxTokens: STORY_MAX_TOKENS,
           signal: input.signal,
           fetchImpl: input.fetchImpl,
         });

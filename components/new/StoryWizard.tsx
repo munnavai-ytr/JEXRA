@@ -12,12 +12,12 @@ import { createChatClient } from '@/lib/ai/client';
 import { keyVault } from '@/lib/ai/keyVault';
 import { defaultModelFor, getCachedModelEntry } from '@/lib/ai/models';
 import { getProvider } from '@/lib/ai/providers';
-import type { SavedKey } from '@/lib/ai/types';
+import type { ChatProgress, SavedKey } from '@/lib/ai/types';
 import { useAiStore } from '@/lib/ai/useAiStore';
 import { trackFunnel } from '@/lib/ai/usage/share';
 import { generateShortSpec, type GenerateStage } from '@/lib/shortkit/llm/generate';
 import { LlmError } from '@/lib/shortkit/llm/openrouter';
-import { withRetry } from '@/lib/shortkit/llm/resilience';
+import { isRetryableForStory, withRetry } from '@/lib/shortkit/llm/resilience';
 import { SpecError } from '@/lib/shortkit/spec/issues';
 import { SAMPLE_SPECS } from '@/lib/shortkit/spec/samples';
 import { LIMITS, type ShortSpec } from '@/lib/shortkit/spec/schema';
@@ -135,6 +135,7 @@ type WizardAction =
       llmModel: string;
     }
   | { type: 'GEN_ERROR'; error: MappedStoryError }
+  | { type: 'CANCEL_GEN' }
   | { type: 'LOAD_SAMPLE'; spec: ShortSpec; evaluation: SpecEvaluation }
   | {
       type: 'LOAD_PROJECT';
@@ -208,6 +209,8 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
       };
     case 'GEN_ERROR':
       return { ...state, genBusy: false, genError: action.error };
+    case 'CANCEL_GEN':
+      return { ...state, step: 'idea', genBusy: false, genError: null };
     case 'LOAD_SAMPLE':
       return {
         ...state,
@@ -320,6 +323,7 @@ export function StoryWizard() {
     typeof navigator === 'undefined' ? true : navigator.onLine !== false
   );
   const [retryStatus, setRetryStatus] = useState<RetryStatusInfo | null>(null);
+  const [streamProgress, setStreamProgress] = useState<ChatProgress | null>(null);
   const [cooldownSec, setCooldownSec] = useState<number>(0);
   const [fallbackModels, setFallbackModels] = useState<string[]>([]);
   const [interruptedJob, setInterruptedJob] = useState<ActiveJobRecord | null>(null);
@@ -332,6 +336,8 @@ export function StoryWizard() {
   const abortRef = useRef<AbortController | null>(null);
   const loadedIdRef = useRef<string | null>(null);
   const genInFlightRef = useRef(false);
+  const gotStreamBytesRef = useRef(false);
+  const lastStreamEmitRef = useRef(0);
   const interruptedCheckedRef = useRef(false);
   const draftHydratedRef = useRef(false);
   const retryTimerRef = useRef<number | null>(null);
@@ -670,6 +676,9 @@ export function StoryWizard() {
       }
 
       genInFlightRef.current = true;
+      gotStreamBytesRef.current = false;
+      lastStreamEmitRef.current = 0;
+      setStreamProgress({ phase: 'connecting', elapsedMs: 0, chars: 0 });
       clearRetryTimer();
       setFallbackModels([]);
       abortRef.current?.abort();
@@ -688,8 +697,10 @@ export function StoryWizard() {
       }
       try {
         const res = await withRetry(
-          () =>
-            generateShortSpec({
+          () => {
+            gotStreamBytesRef.current = false;
+            lastStreamEmitRef.current = 0;
+            return generateShortSpec({
               client,
               model,
               idea: state.ideaForm.idea.trim(),
@@ -701,16 +712,42 @@ export function StoryWizard() {
                   : undefined,
               note: state.ideaForm.note.trim() || undefined,
               signal: controller.signal,
+              stream: true,
               onProgress: (stage) => {
                 clearRetryTimer();
                 dispatch({ type: 'GEN_PROGRESS', stage });
               },
-            }),
+              onLlmProgress: (p) => {
+                if (p.phase === 'streaming' || p.chars > 0) {
+                  gotStreamBytesRef.current = true;
+                }
+                const nowMs = performance.now();
+                if (
+                  p.phase === 'streaming' &&
+                  nowMs - lastStreamEmitRef.current < 250
+                ) {
+                  return;
+                }
+                lastStreamEmitRef.current = nowMs;
+                const roundedChars = Math.round(p.chars / 50) * 50;
+                setStreamProgress({
+                  phase: p.phase,
+                  elapsedMs: p.elapsedMs,
+                  chars: roundedChars,
+                });
+              },
+            });
+          },
           {
             maxRetries: 2,
             signal: controller.signal,
+            shouldRetry: (err) =>
+              isRetryableForStory(err, { gotBytes: gotStreamBytesRef.current }),
+            maxRetriesForError: (err) =>
+              err instanceof LlmError && err.kind === 'timeout' ? 1 : 2,
             onRetry: (info) => {
               retryAttemptsMade = info.attempt;
+              setStreamProgress({ phase: 'connecting', elapsedMs: 0, chars: 0 });
               logStoryEvent('story_llm', 'LLM_RETRY', 'info', {
                 provider: targetKey.providerId,
                 model,
@@ -738,6 +775,7 @@ export function StoryWizard() {
         );
         clearRetryTimer();
         clearCooldown();
+        setStreamProgress(null);
         void touchKeyUsed(targetKey.id, model);
         void recordTest(targetKey.id, { ok: true });
         if (res.attempts > 1) {
@@ -771,9 +809,10 @@ export function StoryWizard() {
         }
       } catch (err) {
         clearRetryTimer();
+        setStreamProgress(null);
         const elapsedMs = Math.round(performance.now() - genStartMs);
         if (controller.signal.aborted || (err instanceof LlmError && err.kind === 'abort')) {
-          dispatch({ type: 'GEN_ERROR', error: mapLlmErrorToMessage('abort') });
+          dispatch({ type: 'CANCEL_GEN' });
           return;
         }
         if (err instanceof LlmError) {
@@ -1329,6 +1368,7 @@ export function StoryWizard() {
           busy={state.genBusy}
           stage={state.genStage}
           startedAtMs={state.genStartedAt}
+          streamProgress={streamProgress}
           error={state.genError}
           retryStatus={retryStatus}
           cooldownSec={cooldownSec}
@@ -1336,7 +1376,9 @@ export function StoryWizard() {
           otherKeys={otherReadyKeys}
           onCancel={() => {
             clearRetryTimer();
+            setStreamProgress(null);
             abortRef.current?.abort();
+            dispatch({ type: 'CANCEL_GEN' });
           }}
           onRetry={() => void runGeneration()}
           onChangeKey={() => {

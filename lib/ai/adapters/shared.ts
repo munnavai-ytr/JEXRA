@@ -5,6 +5,30 @@ export interface QuirkFlags {
   useMaxCompletionTokens?: boolean;
   omitTemperature?: boolean;
   omitResponseFormat?: boolean;
+  omitStreamOptions?: boolean;
+  disableStream?: boolean;
+}
+
+export const DEFAULT_STREAM_FIRST_BYTE_TIMEOUT_MS = 150_000;
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 60_000;
+export const DEFAULT_STREAM_TOTAL_TIMEOUT_MS = 360_000;
+export const DEFAULT_NON_STREAM_TOTAL_TIMEOUT_MS = 120_000;
+
+export type TimeoutReasonKind = 'first_byte' | 'idle' | 'total';
+
+export interface TimeoutErrorMeta {
+  gotBytes?: boolean;
+  timeoutKind?: TimeoutReasonKind;
+}
+
+export function createTimeoutLlmError(
+  message: string,
+  meta: TimeoutErrorMeta
+): LlmError & TimeoutErrorMeta {
+  const err = new LlmError('timeout', message) as LlmError & TimeoutErrorMeta;
+  err.gotBytes = meta.gotBytes;
+  err.timeoutKind = meta.timeoutKind;
+  return err;
 }
 
 const sessionQuirks = new Map<string, QuirkFlags>();
@@ -202,6 +226,121 @@ export function withFetchTimeout(
       clearTimeout(timer);
       if (callerSignal) {
         callerSignal.removeEventListener('abort', onCallerAbort);
+      }
+    },
+  };
+}
+
+export interface StreamTimeoutController {
+  signal: AbortSignal;
+  markActivity: () => void;
+  hasReceivedBytes: () => boolean;
+  getTimeoutReason: () => { kind: TimeoutReasonKind; limitMs: number } | null;
+  formatTimeoutMessage: (providerName: string) => string;
+  cleanup: () => void;
+}
+
+/**
+ * Dual-timer abort controller for streaming (and generous non-stream) LLM calls:
+ * - First-byte silence timer (default 150 s) before any byte/comment/ping arrives
+ * - Idle silence timer (default 60 s) reset on every chunk/comment/ping after first byte
+ * - Hard total wall-clock cap (default 360 s streaming, 120 s non-stream)
+ * Caller abort always wins over timeout classification.
+ */
+export function withStreamTimeouts(opts: {
+  firstByteTimeoutMs?: number;
+  idleTimeoutMs?: number;
+  totalTimeoutMs: number;
+  callerSignal?: AbortSignal;
+}): StreamTimeoutController {
+  const controller = new AbortController();
+  const totalMs = Math.max(1, opts.totalTimeoutMs);
+  const firstByteMs = Math.max(1, opts.firstByteTimeoutMs ?? DEFAULT_STREAM_FIRST_BYTE_TIMEOUT_MS);
+  const idleMs = Math.max(1, opts.idleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS);
+
+  let disposed = false;
+  let receivedBytes = false;
+  let timeoutReason: { kind: TimeoutReasonKind; limitMs: number } | null = null;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let totalTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearAll = () => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+    if (totalTimer !== null) {
+      clearTimeout(totalTimer);
+      totalTimer = null;
+    }
+  };
+
+  const triggerTimeout = (kind: TimeoutReasonKind, limitMs: number) => {
+    if (disposed || opts.callerSignal?.aborted || controller.signal.aborted) return;
+    timeoutReason = { kind, limitMs };
+    clearAll();
+    controller.abort();
+  };
+
+  const armIdle = (ms: number, kind: TimeoutReasonKind) => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+    if (disposed || controller.signal.aborted) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      triggerTimeout(kind, ms);
+    }, Math.min(ms, totalMs));
+  };
+
+  const onCallerAbort = () => {
+    clearAll();
+    controller.abort();
+  };
+
+  if (opts.callerSignal) {
+    if (opts.callerSignal.aborted) {
+      controller.abort();
+    } else {
+      opts.callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
+
+  if (!controller.signal.aborted) {
+    totalTimer = setTimeout(() => {
+      totalTimer = null;
+      triggerTimeout('total', totalMs);
+    }, totalMs);
+    armIdle(firstByteMs, 'first_byte');
+  }
+
+  return {
+    signal: controller.signal,
+    markActivity: () => {
+      if (disposed || controller.signal.aborted) return;
+      receivedBytes = true;
+      armIdle(idleMs, 'idle');
+    },
+    hasReceivedBytes: () => receivedBytes,
+    getTimeoutReason: () => (opts.callerSignal?.aborted ? null : timeoutReason),
+    formatTimeoutMessage: (providerName: string) => {
+      if (!timeoutReason) {
+        return `${providerName} request timed out.`;
+      }
+      if (timeoutReason.kind === 'total') {
+        const mins = Math.max(1, Math.round(timeoutReason.limitMs / 60_000));
+        return `${providerName} took longer than ${mins} min`;
+      }
+      const secs = Math.max(1, Math.round(timeoutReason.limitMs / 1000));
+      return `${providerName} stopped responding for ${secs} s`;
+    },
+    cleanup: () => {
+      if (disposed) return;
+      disposed = true;
+      clearAll();
+      if (opts.callerSignal) {
+        opts.callerSignal.removeEventListener('abort', onCallerAbort);
       }
     },
   };
