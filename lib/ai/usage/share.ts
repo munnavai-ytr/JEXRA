@@ -21,7 +21,11 @@ export type FunnelStep =
   | 'preview'
   | 'export_start'
   | 'export_ok'
-  | 'saved';
+  | 'saved'
+  | 'voice_ok'
+  | 'analysis_ok'
+  | 'characters_ok'
+  | 'plan_ok';
 
 export type KeyAction = 'added' | 'tested_ok' | 'tested_bad' | 'deleted';
 
@@ -82,6 +86,10 @@ const VALID_FUNNEL: ReadonlySet<string> = new Set<FunnelStep>([
   'export_start',
   'export_ok',
   'saved',
+  'voice_ok',
+  'analysis_ok',
+  'characters_ok',
+  'plan_ok',
 ]);
 
 const VALID_KEY_ACTIONS: ReadonlySet<string> = new Set<KeyAction>([

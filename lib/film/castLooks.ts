@@ -1,0 +1,192 @@
+// Pure read-only metadata mirroring lib/shortkit/spec/catalog.ts and engine sets.
+// Kept Three.js-free so pure analysis modules and Bun unit tests run cleanly without WebGL.
+import type { AgeHint, FilmHour, FilmSetId, TimingResult } from './types.ts';
+
+export interface CastLookMeta {
+  id: string;
+  label: string;
+  blurb: string;
+  ageHint: AgeHint;
+  keywords: readonly string[];
+  accentColor: string;
+}
+
+export const CAST_LOOKS: readonly CastLookMeta[] = [
+  {
+    id: 'captain',
+    label: 'Captain',
+    blurb: 'Navy coat, gold buttons, red sash, tricorn hat, big mustache',
+    ageHint: 'adult',
+    keywords: [
+      'captain', 'leader', 'boss', 'king', 'commander', 'sailor', 'ship', 'hero', 'chief', 'master',
+      'ক্যাপ্টেন', 'নেতা', 'সর্দার', 'নাবিক', 'রাজা', 'নায়ক', 'মাস্টার', 'মাঝি',
+    ],
+    accentColor: '#27409A',
+  },
+  {
+    id: 'deckhand',
+    label: 'Deckhand',
+    blurb: 'Blue striped sailor shirt, yellow polka-dot bandana, bright smile',
+    ageHint: 'adult',
+    keywords: [
+      'friend', 'helper', 'crew', 'worker', 'youth', 'young', 'boy', 'mate', 'companion', 'runner',
+      'বন্ধু', 'সহকারী', 'ছেলে', 'যুবক', 'কর্মী', 'সাথী', 'নাবিক',
+    ],
+    accentColor: '#2F62C9',
+  },
+  {
+    id: 'merchant',
+    label: 'Merchant',
+    blurb: 'Olive tunic, cream apron, straw sun hat, mustache, warm smile',
+    ageHint: 'adult',
+    keywords: [
+      'merchant', 'shopkeeper', 'trader', 'vendor', 'baker', 'seller', 'farmer', 'owner', 'uncle', 'cook', 'market',
+      'ব্যবসায়ী', 'দোকানদার', 'বিক্রেতা', 'চাচা', 'কৃষক', 'মহাজন', 'কারিগর', 'বাজার', 'হকার',
+    ],
+    accentColor: '#3F6A52',
+  },
+  {
+    id: 'mechanic',
+    label: 'Mechanic',
+    blurb: 'Denim overalls over amber shirt, bandana, spiky hair, cheek smudge',
+    ageHint: 'adult',
+    keywords: [
+      'mechanic', 'engineer', 'driver', 'builder', 'repair', 'train', 'smith', 'worker', 'tech', 'inventor',
+      'মিস্ত্রি', 'চালক', 'কারিগর', 'প্রকৌশলী', 'ট্রেন', 'ড্রাইভার', 'শ্রমিক',
+    ],
+    accentColor: '#E05B2C',
+  },
+  {
+    id: 'detective',
+    label: 'Detective',
+    blurb: 'Camel trench coat, charcoal tricorn hat, calm half-lidded eyes',
+    ageHint: 'adult',
+    keywords: [
+      'detective', 'police', 'officer', 'inspector', 'spy', 'guard', 'stranger', 'investigator', 'judge', 'mystery',
+      'গোয়েন্দা', 'পুলিশ', 'দারোগা', 'অফিসার', 'রক্ষী', 'আগন্তুক', 'সন্ধানী', 'রহস্য',
+    ],
+    accentColor: '#8C6B47',
+  },
+  {
+    id: 'child',
+    label: 'Child',
+    blurb: 'Smaller stature, yellow striped tee, red scarf, spiky chestnut hair',
+    ageHint: 'child',
+    keywords: [
+      'child', 'kid', 'boy', 'girl', 'son', 'daughter', 'student', 'little', 'baby', 'young', 'orphan',
+      'শিশু', 'ছেলে', 'মেয়ে', 'বাচ্চা', 'খোকা', 'খুকি', 'ছাত্র', 'ছাত্রী', 'ছোট', 'সন্তান',
+    ],
+    accentColor: '#F0B829',
+  },
+  {
+    id: 'elder',
+    label: 'Elder',
+    blurb: 'Plum cardigan over cream tunic, teal sash, silver hair ponytail',
+    ageHint: 'elder',
+    keywords: [
+      'elder', 'old', 'grandfather', 'grandmother', 'grandpa', 'grandma', 'wise', 'sage', 'teacher', 'mother', 'father', 'aunt',
+      'বৃদ্ধ', 'বৃদ্ধা', 'দাদা', 'দাদী', 'নানা', 'নানী', 'জ্ঞানী', 'শিক্ষক', 'মুরুব্বি', 'মা', 'বাবা', 'বুড়ো', 'বুড়ি',
+    ],
+    accentColor: '#6D597A',
+  },
+] as const;
+
+export const CAST_LOOK_IDS: readonly string[] = CAST_LOOKS.map((l) => l.id);
+
+export const CAST_LOOK_BY_ID: Readonly<Record<string, CastLookMeta>> = Object.fromEntries(
+  CAST_LOOKS.map((l) => [l.id, l])
+);
+
+export function isCastLookId(id: string): id is string {
+  return Object.prototype.hasOwnProperty.call(CAST_LOOK_BY_ID, id);
+}
+
+export function getCastLook(id: string): CastLookMeta {
+  return CAST_LOOK_BY_ID[id] ?? CAST_LOOKS[0];
+}
+
+export interface FilmSetMeta {
+  id: FilmSetId;
+  name: string;
+  hours: readonly FilmHour[];
+  blurb: string;
+  accentColor: string;
+}
+
+export const FILM_SETS: readonly FilmSetMeta[] = [
+  {
+    id: 'pirate-deck',
+    name: 'Ship Deck',
+    hours: ['afternoon', 'night', 'dawn'],
+    blurb: 'Wooden ship deck at sea with mast, barrel, bow, and stern',
+    accentColor: '#1E3A5F',
+  },
+  {
+    id: 'town-street',
+    name: 'Town Street',
+    hours: ['afternoon', 'night'],
+    blurb: 'Old cobbled street with bakery stoop, awning, bench, crates, and lanterns',
+    accentColor: '#8C5A3C',
+  },
+  {
+    id: 'canyon-railway',
+    name: 'Railway Station',
+    hours: ['afternoon', 'dawn'],
+    blurb: 'Desert canyon station with platform, tracks, water tower, and signal post',
+    accentColor: '#A65D3B',
+  },
+] as const;
+
+export const FILM_SET_IDS: readonly FilmSetId[] = FILM_SETS.map((s) => s.id);
+
+export const FILM_SET_BY_ID: Readonly<Record<FilmSetId, FilmSetMeta>> = Object.fromEntries(
+  FILM_SETS.map((s) => [s.id, s])
+) as Record<FilmSetId, FilmSetMeta>;
+
+export const HOUR_LABELS: Readonly<Record<FilmHour, string>> = {
+  afternoon: 'Afternoon',
+  dawn: 'Dawn',
+  night: 'Night',
+};
+
+export function isFilmSetId(v: unknown): v is FilmSetId {
+  return typeof v === 'string' && Object.prototype.hasOwnProperty.call(FILM_SET_BY_ID, v);
+}
+
+export function getFilmSet(id: FilmSetId): FilmSetMeta {
+  return FILM_SET_BY_ID[id] ?? FILM_SET_BY_ID['town-street'];
+}
+
+export function clampHourForSet(setId: FilmSetId, hour: unknown): FilmHour {
+  const meta = getFilmSet(setId);
+  if (typeof hour === 'string' && (meta.hours as readonly string[]).includes(hour)) {
+    return hour as FilmHour;
+  }
+  return meta.hours[0];
+}
+
+/**
+ * Compact deterministic FNV-1a hash covering script text and sentence timings.
+ * Used to detect when the script or voice changed so analysis can be re-run cleanly.
+ */
+export function computeScriptHash(scriptText: string, timing?: TimingResult | null): string {
+  const normalizedScript = scriptText.trim().replace(/\s+/g, ' ');
+  const timingSig = timing
+    ? timing.sentences
+        .map((s) => `${s.id}:${s.start.toFixed(1)}-${s.end.toFixed(1)}`)
+        .join(',')
+    : '';
+  const payload = `${normalizedScript}|${timingSig}`;
+
+  let h1 = 0x811c9dc5;
+  for (let i = 0; i < payload.length; i += 1) {
+    h1 ^= payload.charCodeAt(i);
+    h1 = Math.imul(h1, 0x01000193);
+  }
+  let h2 = 0x9e3779b9;
+  for (let i = payload.length - 1; i >= 0; i -= 1) {
+    h2 ^= payload.charCodeAt(i);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}-${payload.length.toString(36)}`;
+}
