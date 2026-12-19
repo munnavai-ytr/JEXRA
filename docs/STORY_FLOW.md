@@ -113,21 +113,58 @@ Story projects use the existing `projects` table / local mirror without any sche
 - `StoryWizard` reads the project from the Zustand store first, falling back to `fetchAndMergeUserProjects(user.id)` if not yet cached.
 - Non-story projects keep the existing info toast.
 
-## LLM Error → User Message Mapping
+## LLM Error → User Message & Action Mapping
 
-All errors pass through `mapLlmErrorToMessage` in `lib/story/errors.ts` and redact any API key before returning.
+All errors pass through `mapLlmErrorToMessage` in `lib/story/errors.ts` and redact any API key before returning. `withRetry` in `lib/shortkit/llm/resilience.ts` retries only `rate`, `server`, `network`, and `timeout` up to 2 times with jittered backoff (`Retry-After` or `2s → 5s`, ±20%, capped at `30s`).
 
-| Error kind | Title | Message |
-| --- | --- | --- |
-| `auth` | Key was rejected | Key was rejected — check your OpenRouter key and try again. |
-| `credits` | Not enough credits | Not enough OpenRouter credits — try a free model or add credits. |
-| `rate` | Rate limited | Rate limited — wait a minute or pick another model. |
-| `model` | Model not available | Model not available — choose another model. |
-| `network` | Connection problem | Could not reach OpenRouter. Check your internet connection and try again. |
-| `timeout` | Took too long | The model timed out before finishing. Try again or pick a faster model. |
-| `server` | Service busy | OpenRouter had a temporary server issue. Please try again in a moment. |
-| `truncated` | Stopped early | The model stopped early — try again or pick a different model. |
-| `parse` | Script format issue | The model returned an incomplete script. Try again or switch to another model. |
-| `empty` | Empty response | The model sent back nothing. Try again or pick another model. |
-| `abort` | Cancelled | Script writing was cancelled. |
-| `unknown` | Could not write script | Something went wrong while writing your script. Please try again. (or redacted detail) |
+| Error kind | Title | User message | Retry / Action |
+| --- | --- | --- | --- |
+| `auth` | Key was rejected | Key was rejected — check your OpenRouter key and try again. | No auto-retry · Change key |
+| `credits` | Not enough credits | Not enough OpenRouter credits — try a free model or add credits. | No auto-retry · Suggest up to 3 fallback models |
+| `rate` | Rate limited | This model is busy right now — wait a moment or try another model. | Auto-retry (2×) · Cooldown countdown (`Retry-After` or 15s) · Fallback model chips |
+| `model` | Model not available | Model not available — choose another model. | No auto-retry · Suggest up to 3 fallback models |
+| `network` | Connection problem | Could not reach OpenRouter. Check your internet connection and try again. | Auto-retry (2×) · Offline banner blocks call |
+| `timeout` | Took too long | The model timed out before finishing. Try again or pick a faster model. | Auto-retry (2×) · Change model |
+| `server` | Service busy | OpenRouter is temporarily busy. Please try again in a moment. | Auto-retry (2×) for HTTP `408/425/500/502/503/504` |
+| `truncated` | Stopped early | The model stopped early — try again or pick a different model. | No auto-retry · Retry / Change model |
+| `parse` | Script format issue | The model returned an incomplete script. Try again or switch to another model. | No auto-retry · Retry / Change model |
+| `empty` | Empty response | The model sent back nothing. Try again or pick another model. | No auto-retry · Retry / Change model |
+| `abort` | Cancelled | Script writing was cancelled. | No auto-retry · Ignored by telemetry |
+| `unknown` | Could not write script | Something went wrong while writing your script. Please try again. (or redacted detail) | No auto-retry · Retry / Sample |
+
+## V3 Resilience: Device Tiers & Perf History
+
+Device tiers are computed purely in `lib/story/deviceTier.ts` (`detectTier` + `settingsForTier`).
+
+| Tier | Hardware rule | Default export | Gentle | Preview scale | Shadow | Max res |
+| --- | --- | --- | --- | --- | --- | --- |
+| `low` | `lowEndMode` or `deviceMemory <= 3` or `hardwareConcurrency <= 4` | `360p` | ON | `0.4` | `1024` | `540p` |
+| `mid` | Everything else (including unknown `deviceMemory`) | `540p` | ON | `0.5` | `2048` | `720p` |
+| `high` | `deviceMemory >= 8` and `hardwareConcurrency >= 8` | `720p` | OFF | `0.5` | `2048` | `720p` |
+
+- **History adjustment**: most recent `context_lost` / `budget` / `interrupted` demotes 1 tier; 2 consecutive clean exports promote at most 1 tier (capped at `mid` unless hardware is `high`).
+- **Perf history** (`jexra.story.perf.v1` in `localStorage`, max 12 entries):
+  - `{ ts, resId, frames, msPerFrame, ok, reason? }`
+  - Used to show median-based ETA hints (`"Usually ~N s / ~M min on this device"`).
+- **Fallback ladder** (`nextLighterSetting`): `720p → 540p → 360p`, always turning **Gentle** ON. At `360p + Gentle`, the UI shows a calm struggle message pointing to closing other tabs, cooling down, and **Diagnostics → Copy diagnostics**.
+
+## V3 Resilience: Draft Safety, Storage Care & Crash Recovery
+
+- **In-progress draft** (`jexra.story.draft.v1` in `sessionStorage`, debounced 400 ms): persists wizard step, idea, language, length, place, hour, model, note, and current spec. **Never** stores the OpenRouter API key. Cleared on successful save, **Start over**, or **Make another**.
+- **Storage care** (`lib/story/storage.ts`, `components/new/VideosSheet.tsx`):
+  - Pre-export non-blocking warning when `quota - usage < 2.5 × estimatedSizeBytes`.
+  - **Videos on this device** sheet reads metadata via an IndexedDB cursor (`listStoryVideos()`) without loading MP4 blobs into memory; supports Download and Delete (with confirmation).
+  - Cleanup hint shows when local videos exceed **300 MB** or **5 videos**.
+  - Silent one-time `navigator.storage.persist?.()` request after the first successful save (`jexra.story.persistRequested.v1`).
+- **Crash containment**: `StoryErrorBoundary` isolates Step 4 / `StoryStage` render crashes with **Reset engine** and **Back to script** actions. `useStoryEngine` also listens for unhandled promise rejections while active.
+- **Interrupted-export recovery**: On wizard mount, `readInterruptedJob()` checks for a stale `export` heartbeat in `jexra.job`. If found, logs `EXPORT_INTERRUPTED` once, records `reason: 'interrupted'` in perf history, clears the heartbeat, and shows a dismissible **"Your last export didn't finish"** card offering the next lighter setting.
+
+## V3 Telemetry Catalogue (`app_error_logs`)
+
+`lib/story/telemetry.ts` sends fire-and-forget events under 3 Admin Log sources: `story_llm`, `story_engine`, and `story_export` (filterable in Admin Panel → Logs).
+
+- **Limits**: max **20 events/session**, **60 s duplicate `(source, code)` suppression** (emits a single `info` `"suppressed N duplicates"` summary after the window), **no-op when offline**, string clamp **200 chars**.
+- **Codes**: `LLM_FAILED`, `LLM_RETRY`, `LLM_REPAIR_USED`, `ENGINE_START_FAILED`, `ENGINE_WATCHDOG`, `CONTEXT_LOST`, `BUDGET_EXCEEDED`, `HEAT_BLOCKED` (once/session), `EXPORT_FAILED`, `EXPORT_CANCELLED`, `EXPORT_INTERRUPTED`, `EXPORT_OK`, `STORAGE_QUOTA`, `UI_CRASH`.
+- **Allowed detail keys (strict whitelist)**: `model`, `status`, `kind`, `attempts`, `ms`, `setId`, `frames`, `resId`, `tier`, `heat`, `textures`, `geometries`, `segment`, `retryAfterSec`.
+- **NEVER logged**: OpenRouter/Gemini/Bearer keys (also redacted globally in `lib/logging/errorLogger.ts` as `[REDACTED_KEY]`), story idea text, spoken dialogue lines, ShortSpec JSON, React `componentStack`, or video file contents.
+

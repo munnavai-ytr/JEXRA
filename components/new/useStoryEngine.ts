@@ -31,10 +31,13 @@ import { createPlayer, type Player } from '@/lib/shortkit/engine/player';
 import type { Heat } from '@/lib/shortkit/engine/safety';
 import { createSafetyGuard, type SafetyGuard } from '@/lib/shortkit/engine/safetyBrowser';
 import { createSetScene } from '@/lib/shortkit/engine/scenes/setScene';
-import type { CamFrame, ShortScene } from '@/lib/shortkit/engine/types';
+import type { CamFrame, ShadowRes, ShortScene } from '@/lib/shortkit/engine/types';
+import type { DeviceTier } from '@/lib/story/deviceTier';
+import { recordPerfEntry, type PerfFailureReason } from '@/lib/story/perfHistory';
 import { buildSceneConfigFromStory } from '@/lib/story/sceneConfig';
+import { logStoryEvent } from '@/lib/story/telemetry';
 
-const PREVIEW_SCALE = 0.5;
+const DEFAULT_PREVIEW_SCALE = 0.5;
 const IDLE_AUTO_STOP_MS = 90_000;
 const ENGINE_WATCHDOG_MS = 45_000;
 const ASSET_LOAD_TIMEOUT_MS = 30_000;
@@ -83,14 +86,25 @@ export interface EngineStats {
   heapMb: number | null;
 }
 
+export interface EngineTierOptions {
+  tier: DeviceTier;
+  previewScale: number;
+  shadow: ShadowRes;
+}
+
 /**
  * Mirrors StudioTest.tsx's phone-safe single-WebGL-context lifecycle without
  * importing or modifying StudioTest.tsx.
  */
 export function useStoryEngine(
   story: DemoStory,
-  mountRef: RefObject<HTMLDivElement | null>
+  mountRef: RefObject<HTMLDivElement | null>,
+  tierOpts?: EngineTierOptions
 ) {
+  const previewScale = tierOpts?.previewScale ?? DEFAULT_PREVIEW_SCALE;
+  const shadowRes: ShadowRes = tierOpts?.shadow ?? 2048;
+  const tierName: DeviceTier = tierOpts?.tier ?? 'mid';
+
   const sceneRef = useRef<ShortScene | null>(null);
   const compRef = useRef<Compositor | null>(null);
   const playerRef = useRef<Player | null>(null);
@@ -101,6 +115,8 @@ export function useStoryEngine(
   const hotPauseResolverRef = useRef<((d: 'resume' | 'cancel') => void) | null>(null);
   const lastStatusPollRef = useRef<number>(0);
   const storyRef = useRef<DemoStory>(story);
+  const heatBlockedLoggedRef = useRef(false);
+  const exportFailureReasonRef = useRef<PerfFailureReason | null>(null);
 
   const [webgl2Available] = useState<boolean>(() =>
     typeof window === 'undefined' ? true : probeWebGL2()
@@ -124,6 +140,7 @@ export function useStoryEngine(
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [lastExportFailureKind, setLastExportFailureKind] = useState<PerfFailureReason | null>(null);
   const [stats, setStats] = useState<EngineStats>({ textures: 0, geometries: 0, heapMb: null });
 
   const engineRunningRef = useRef(false);
@@ -201,6 +218,9 @@ export function useStoryEngine(
   const handleContextLost = useCallback(
     (source: string) => {
       playerRef.current?.pause();
+      if (exportingRef.current) {
+        exportFailureReasonRef.current = 'context_lost';
+      }
       exportAbortRef.current?.abort();
       engineRunningRef.current = false;
       setEngineRunning(false);
@@ -212,18 +232,41 @@ export function useStoryEngine(
       const msg =
         'Graphics memory was lost (phone got hot or low on RAM). Engine stopped — let the phone cool, then tap Reset engine.';
       diagLog('context-lost', msg, { source });
+      logStoryEvent(
+        source === 'story-export' ? 'story_export' : 'story_engine',
+        'CONTEXT_LOST',
+        'error',
+        {
+          setId: storyRef.current.setId,
+          tier: tierName,
+          heat: heatRef.current,
+        },
+        source
+      );
       setError(msg);
       if (exportingRef.current) {
         setExportError(msg);
+        setLastExportFailureKind('context_lost');
       }
     },
-    [teardownPreview]
+    [teardownPreview, tierName]
   );
+
+  const logHeatBlockedOnce = useCallback(() => {
+    if (heatBlockedLoggedRef.current) return;
+    heatBlockedLoggedRef.current = true;
+    logStoryEvent('story_engine', 'HEAT_BLOCKED', 'warn', {
+      heat: heatRef.current,
+      tier: tierName,
+      setId: storyRef.current.setId,
+    });
+  }, [tierName]);
 
   const startPreview = useCallback(() => {
     if (!webgl2Available || exportingRef.current) return;
     if (heatRef.current === 'hot' || heatRef.current === 'critical') {
       setError(HOT_COOL_MESSAGE);
+      logHeatBlockedOnce();
       return;
     }
     const container = mountRef.current;
@@ -280,6 +323,13 @@ export function useStoryEngine(
       watchdogTimer = null;
       if (cancelled) return;
       diagLog('engine', 'Story preview timed out (45s)', { step });
+      logStoryEvent(
+        'story_engine',
+        'ENGINE_WATCHDOG',
+        'error',
+        { setId: storyRef.current.setId, tier: tierName, heat: heatRef.current },
+        `Timeout at ${step}`
+      );
       cleanupLocal();
       setupCancelRef.current = null;
       engineRunningRef.current = false;
@@ -303,7 +353,8 @@ export function useStoryEngine(
         step = 'createSetScene';
         const scene = await createSetScene({
           setId: curStory.setId,
-          scale: PREVIEW_SCALE,
+          scale: previewScale,
+          shadow: shadowRes,
           frames: cfg.frames,
           actors: cfg.actors,
           words: cfg.words,
@@ -336,7 +387,7 @@ export function useStoryEngine(
         }
 
         step = 'player';
-        const comp = createCompositor(scene, PREVIEW_SCALE);
+        const comp = createCompositor(scene, previewScale);
         comp.canvas.className = 'block w-full h-full';
         container.replaceChildren(comp.canvas);
 
@@ -389,6 +440,13 @@ export function useStoryEngine(
                 textures: budget.textures,
                 geometries: budget.geometries,
               });
+              logStoryEvent('story_engine', 'BUDGET_EXCEEDED', 'warn', {
+                setId: storyRef.current.setId,
+                tier: tierName,
+                heat: heatRef.current,
+                textures: budget.textures,
+                geometries: budget.geometries,
+              });
               activePlayer?.pause();
               engineRunningRef.current = false;
               setEngineRunning(false);
@@ -433,13 +491,20 @@ export function useStoryEngine(
         if (cancelled) return;
         const msg = err instanceof Error ? err.message : String(err);
         diagLog('error', `Story preview failed: ${msg}`);
+        logStoryEvent(
+          'story_engine',
+          'ENGINE_START_FAILED',
+          'error',
+          { setId: storyRef.current.setId, tier: tierName, heat: heatRef.current },
+          msg
+        );
         engineRunningRef.current = false;
         setEngineRunning(false);
         setLoading(false);
         setError(msg);
         releaseAllCharacterCaches();
       });
-  }, [handleContextLost, teardownPreview, updateHeat, webgl2Available]);
+  }, [handleContextLost, logHeatBlockedOnce, previewScale, shadowRes, teardownPreview, tierName, updateHeat, webgl2Available]);
 
   const stopPreview = useCallback(async () => {
     engineRunningRef.current = false;
@@ -459,6 +524,7 @@ export function useStoryEngine(
     setPlaying(false);
     setError(null);
     setExportError(null);
+    setLastExportFailureKind(null);
     setNotice(null);
     await teardownPreview();
     const released = releaseAllCharacterCaches();
@@ -517,6 +583,28 @@ export function useStoryEngine(
     return () => window.clearTimeout(timer);
   }, [engineRunning, playing, loading, exporting, frame, stopPreview]);
 
+  // Surface unhandled promise rejections while engine/export is active
+  useEffect(() => {
+    const onUnhandled = (event: PromiseRejectionEvent) => {
+      if (!engineRunningRef.current && !exportingRef.current) return;
+      const reason = event.reason as { message?: string } | undefined;
+      const msg =
+        typeof reason?.message === 'string' && reason.message.trim()
+          ? reason.message.trim().slice(0, 160)
+          : 'An unexpected error interrupted the preview.';
+      if (exportingRef.current) {
+        setExportError(msg);
+        setLastExportFailureKind('error');
+        logStoryEvent('story_export', 'EXPORT_FAILED', 'error', { tier: tierName }, msg);
+      } else {
+        setError(msg);
+        logStoryEvent('story_engine', 'ENGINE_START_FAILED', 'error', { tier: tierName }, msg);
+      }
+    };
+    window.addEventListener('unhandledrejection', onUnhandled);
+    return () => window.removeEventListener('unhandledrejection', onUnhandled);
+  }, [tierName]);
+
   // Dispose everything on unmount
   useEffect(() => {
     return () => {
@@ -537,12 +625,16 @@ export function useStoryEngine(
       if (!webgl2Available || exportingRef.current) return;
       if (heatRef.current === 'hot' || heatRef.current === 'critical') {
         setExportError(HOT_COOL_MESSAGE);
+        setLastExportFailureKind(null);
+        logHeatBlockedOnce();
         return;
       }
 
       exportingRef.current = true;
+      exportFailureReasonRef.current = null;
       setExporting(true);
       setExportError(null);
+      setLastExportFailureKind(null);
       setExportNotice(null);
       setExportProgress(null);
       setError(null);
@@ -576,6 +668,9 @@ export function useStoryEngine(
       });
 
       const prevSky = skyRes.v;
+      const exportStartMs = performance.now();
+      let lastSegIdx = 0;
+      let lastFramesDone = 0;
       try {
         skyRes.v = '1k';
         const cfg = buildSceneConfigFromStory(curStory);
@@ -586,6 +681,7 @@ export function useStoryEngine(
             createSetScene({
               setId: curStory.setId,
               scale: sc,
+              shadow: shadowRes,
               frames: cfg.frames,
               actors: cfg.actors,
               words: cfg.words,
@@ -627,10 +723,27 @@ export function useStoryEngine(
             });
           },
           onBudgetExceeded: (reason) => {
+            exportFailureReasonRef.current = 'budget';
             setExportError(reason);
+            setLastExportFailureKind('budget');
+            logStoryEvent(
+              'story_export',
+              'BUDGET_EXCEEDED',
+              'warn',
+              {
+                setId: curStory.setId,
+                resId: opts.resId,
+                tier: tierName,
+                heat: heatRef.current,
+                segment: lastSegIdx,
+              },
+              reason
+            );
           },
           onNotice: (msg) => setExportNotice(msg),
           onProgress: (p) => {
+            lastSegIdx = p.segmentIndex;
+            lastFramesDone = p.frame;
             setExportProgress(p);
             if (p.frame % 10 === 0 || p.frame === p.total) {
               writeJobHeartbeat({
@@ -656,6 +769,25 @@ export function useStoryEngine(
         });
 
         clearJobHeartbeat();
+        const elapsedMs = Math.max(1, Math.round(performance.now() - exportStartMs));
+        const msPerFrame = result.frames > 0 ? Math.round((elapsedMs / result.frames) * 10) / 10 : 0;
+        if (opts.durationId !== '2s') {
+          recordPerfEntry({
+            ts: Date.now(),
+            resId: opts.resId,
+            frames: result.frames,
+            msPerFrame,
+            ok: true,
+          });
+        }
+        logStoryEvent('story_export', 'EXPORT_OK', 'info', {
+          setId: curStory.setId,
+          resId: opts.resId,
+          frames: result.frames,
+          ms: elapsedMs,
+          tier: tierName,
+          heat: heatRef.current,
+        });
         await opts.onFinished({
           blob: result.blob,
           width: result.width,
@@ -667,11 +799,54 @@ export function useStoryEngine(
         });
       } catch (err) {
         clearJobHeartbeat();
+        const elapsedMs = Math.max(1, Math.round(performance.now() - exportStartMs));
+        const msPerFrame = lastFramesDone > 0 ? Math.round((elapsedMs / lastFramesDone) * 10) / 10 : 0;
         const e = err as { name?: string; message?: string };
-        if (e?.name === 'AbortError') {
+        const forcedReason = exportFailureReasonRef.current;
+
+        if (e?.name === 'AbortError' && !forcedReason) {
           setExportError('Video export cancelled.');
+          setLastExportFailureKind(null);
+          logStoryEvent('story_export', 'EXPORT_CANCELLED', 'info', {
+            setId: curStory.setId,
+            resId: opts.resId,
+            frames: lastFramesDone,
+            ms: elapsedMs,
+            tier: tierName,
+            segment: lastSegIdx,
+          });
         } else {
-          setExportError(e?.message || 'Could not make the video. Please try again.');
+          const reason: PerfFailureReason = forcedReason ?? 'error';
+          if (opts.durationId !== '2s') {
+            recordPerfEntry({
+              ts: Date.now(),
+              resId: opts.resId,
+              frames: lastFramesDone,
+              msPerFrame,
+              ok: false,
+              reason,
+            });
+          }
+          setLastExportFailureKind(reason);
+          if (!forcedReason) {
+            setExportError(e?.message || 'Could not make the video. Please try again.');
+          }
+          logStoryEvent(
+            'story_export',
+            'EXPORT_FAILED',
+            'error',
+            {
+              kind: reason,
+              setId: curStory.setId,
+              resId: opts.resId,
+              frames: lastFramesDone,
+              ms: elapsedMs,
+              tier: tierName,
+              heat: heatRef.current,
+              segment: lastSegIdx,
+            },
+            e?.message || reason
+          );
         }
       } finally {
         skyRes.v = prevSky;
@@ -680,11 +855,12 @@ export function useStoryEngine(
         setCoolingSec(0);
         exportAbortRef.current = null;
         exportingRef.current = false;
+        exportFailureReasonRef.current = null;
         setExporting(false);
         releaseAllCharacterCaches();
       }
     },
-    [handleContextLost, teardownPreview, updateHeat, webgl2Available]
+    [handleContextLost, logHeatBlockedOnce, shadowRes, teardownPreview, tierName, updateHeat, webgl2Available]
   );
 
   const cancelExport = useCallback(() => {
@@ -720,6 +896,7 @@ export function useStoryEngine(
     exportProgress,
     exportNotice,
     exportError,
+    lastExportFailureKind,
     stats,
     startPreview,
     stopPreview,

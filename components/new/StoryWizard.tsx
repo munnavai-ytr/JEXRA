@@ -3,13 +3,25 @@
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { AlertTriangle, ArrowLeft, Loader2 } from 'lucide-react';
+import {
+  clearJobHeartbeat,
+  readInterruptedJob,
+  type ActiveJobRecord,
+} from '@/lib/shortkit/engine/jobStorage';
 import { generateShortSpec, type GenerateStage } from '@/lib/shortkit/llm/generate';
-import { getKey, getModel, maskKey } from '@/lib/shortkit/llm/keyStore';
-import { LlmError } from '@/lib/shortkit/llm/openrouter';
+import { getKey, getModel, maskKey, setModel } from '@/lib/shortkit/llm/keyStore';
+import { getCachedModels, LlmError } from '@/lib/shortkit/llm/openrouter';
+import { getFallbackModels, withRetry } from '@/lib/shortkit/llm/resilience';
 import { SpecError } from '@/lib/shortkit/spec/issues';
 import { SAMPLE_SPECS } from '@/lib/shortkit/spec/samples';
 import { LIMITS, type ShortSpec } from '@/lib/shortkit/spec/schema';
 import type { SetHour } from '@/lib/shortkit/engine/sets/types';
+import {
+  clearStoryDraft,
+  loadStoryDraft,
+  saveStoryDraft,
+  type StoryDraftStep,
+} from '@/lib/story/draft';
 import {
   applyHourChange,
   applyLineEdit,
@@ -19,7 +31,10 @@ import {
   type SpecEvaluation,
 } from '@/lib/story/edit';
 import { mapLlmErrorToMessage, type MappedStoryError } from '@/lib/story/errors';
+import { recordPerfEntry, type StoryResId } from '@/lib/story/perfHistory';
 import { isStoryProject, parseStoryScene, toProjectPayload } from '@/lib/story/scene';
+import { requestPersistOnce } from '@/lib/story/storage';
+import { logStoryEvent } from '@/lib/story/telemetry';
 import type { StoryPromptMeta, StoryVideoMeta } from '@/lib/story/types';
 import {
   getStoryVideo,
@@ -33,13 +48,15 @@ import {
 import { useAppStore } from '@/store/useAppStore';
 import { KeySetupSheet } from './KeySetupSheet';
 import { LeaveConfirmSheet } from './LeaveConfirmSheet';
+import { StoryErrorBoundary } from './StoryErrorBoundary';
 import { StoryStage } from './StoryStage';
 import { StoryStepper, type WizardStep } from './StoryStepper';
 import type { ExportFinishedPayload } from './useStoryEngine';
+import { VideosSheet } from './VideosSheet';
 import { DoneStep } from './steps/DoneStep';
 import { IdeaStep, type IdeaFormValues } from './steps/IdeaStep';
 import { ReviewStep } from './steps/ReviewStep';
-import { ScriptStep } from './steps/ScriptStep';
+import { ScriptStep, type RetryStatusInfo } from './steps/ScriptStep';
 
 const STEP_INDEX: Record<WizardStep, number> = {
   idea: 0,
@@ -117,6 +134,14 @@ type WizardAction =
   | { type: 'SET_EVALUATION'; evaluation: SpecEvaluation }
   | { type: 'SET_SAVING'; saving: boolean }
   | { type: 'SAVED_PROJECT'; projectId: string }
+  | {
+      type: 'RESTORE_DRAFT';
+      step: WizardStep;
+      ideaForm: IdeaFormValues;
+      spec: ShortSpec | null;
+      evaluation: SpecEvaluation | null;
+      llmModel: string | null;
+    }
   | {
       type: 'VIDEO_FINISHED';
       blob: Blob;
@@ -215,6 +240,17 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
       return { ...state, savingDraft: action.saving };
     case 'SAVED_PROJECT':
       return { ...state, projectId: action.projectId, dirty: false, savingDraft: false };
+    case 'RESTORE_DRAFT':
+      return {
+        ...state,
+        step: action.step,
+        maxReached: Math.max(state.maxReached, STEP_INDEX[action.step]),
+        ideaForm: action.ideaForm,
+        spec: action.spec,
+        evaluation: action.evaluation,
+        llmModel: action.llmModel,
+        dirty: Boolean(action.spec),
+      };
     case 'VIDEO_FINISHED':
       return {
         ...state,
@@ -244,9 +280,18 @@ export function StoryWizard() {
   const [state, dispatch] = useReducer(reducer, INITIAL_STATE);
   const [keyVersion, setKeyVersion] = useState(0);
   const [keySheetOpen, setKeySheetOpen] = useState(false);
+  const [videosOpen, setVideosOpen] = useState(false);
   const [autoGenerateAfterKey, setAutoGenerateAfterKey] = useState(false);
   const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
   const [regenConfirmOpen, setRegenConfirmOpen] = useState(false);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine !== false
+  );
+  const [retryStatus, setRetryStatus] = useState<RetryStatusInfo | null>(null);
+  const [cooldownSec, setCooldownSec] = useState<number>(0);
+  const [fallbackModels, setFallbackModels] = useState<string[]>([]);
+  const [interruptedJob, setInterruptedJob] = useState<ActiveJobRecord | null>(null);
+  const [boundaryResetKey, setBoundaryResetKey] = useState(0);
   const [projectLoadState, setProjectLoadState] = useState<'idle' | 'loading' | 'error'>(() =>
     requestedProjectId ? 'loading' : 'idle'
   );
@@ -254,6 +299,45 @@ export function StoryWizard() {
 
   const abortRef = useRef<AbortController | null>(null);
   const loadedIdRef = useRef<string | null>(null);
+  const genInFlightRef = useRef(false);
+  const interruptedCheckedRef = useRef(false);
+  const draftHydratedRef = useRef(false);
+  const retryTimerRef = useRef<number | null>(null);
+  const cooldownTimerRef = useRef<number | null>(null);
+
+  const clearRetryTimer = useCallback(() => {
+    if (retryTimerRef.current !== null) {
+      window.clearInterval(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    setRetryStatus(null);
+  }, []);
+
+  const startCooldown = useCallback((seconds: number) => {
+    if (cooldownTimerRef.current !== null) {
+      window.clearInterval(cooldownTimerRef.current);
+      cooldownTimerRef.current = null;
+    }
+    const clamped = Math.max(1, Math.min(120, Math.round(seconds)));
+    const until = Date.now() + clamped * 1000;
+    setCooldownSec(clamped);
+    cooldownTimerRef.current = window.setInterval(() => {
+      const rem = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+      setCooldownSec(rem);
+      if (rem <= 0 && cooldownTimerRef.current !== null) {
+        window.clearInterval(cooldownTimerRef.current);
+        cooldownTimerRef.current = null;
+      }
+    }, 1000);
+  }, []);
+
+  const clearCooldown = useCallback(() => {
+    if (cooldownTimerRef.current !== null) {
+      window.clearInterval(cooldownTimerRef.current);
+      cooldownTimerRef.current = null;
+    }
+    setCooldownSec(0);
+  }, []);
 
   const currentKey = useMemo(() => {
     void keyVersion;
@@ -264,12 +348,125 @@ export function StoryWizard() {
     return typeof window === 'undefined' ? '' : getModel();
   }, [keyVersion]);
 
-  // Abort any in-flight generation on unmount
+  // Track browser online/offline state
+  useEffect(() => {
+    const goOnline = () => setIsOnline(true);
+    const goOffline = () => setIsOnline(false);
+    window.addEventListener('online', goOnline);
+    window.addEventListener('offline', goOffline);
+    return () => {
+      window.removeEventListener('online', goOnline);
+      window.removeEventListener('offline', goOffline);
+    };
+  }, []);
+
+  // Interrupted-export detection on wizard mount (R6)
+  const checkInterruptedExport = useCallback(() => {
+    if (interruptedCheckedRef.current) return;
+    const job = readInterruptedJob();
+    if (!job || job.kind !== 'export') return;
+    interruptedCheckedRef.current = true;
+    const resId: StoryResId =
+      job.resId === '360p' || job.resId === '540p' || job.resId === '720p'
+        ? job.resId
+        : '540p';
+    recordPerfEntry({
+      ts: Date.now(),
+      resId,
+      frames: typeof job.frame === 'number' ? job.frame : 0,
+      msPerFrame: 0,
+      ok: false,
+      reason: 'interrupted',
+    });
+    logStoryEvent('story_export', 'EXPORT_INTERRUPTED', 'warn', {
+      setId: job.setId,
+      resId,
+      frames: typeof job.frame === 'number' ? job.frame : undefined,
+      segment: typeof job.segmentIndex === 'number' ? job.segmentIndex : undefined,
+    });
+    clearJobHeartbeat();
+    void Promise.resolve().then(() => setInterruptedJob(job));
+  }, []);
+
+  useEffect(() => {
+    checkInterruptedExport();
+  }, [checkInterruptedExport]);
+
+  // Restore sessionStorage draft once on mount when creating a new story
+  useEffect(() => {
+    if (requestedProjectId || draftHydratedRef.current) return;
+    draftHydratedRef.current = true;
+    const draft = loadStoryDraft();
+    if (!draft) return;
+    const hasContent = Boolean(draft.idea.trim() || draft.spec);
+    if (!hasContent) return;
+
+    void Promise.resolve().then(() => {
+      const evalRes = draft.spec ? evaluateSpec(draft.spec) : null;
+      const stepMap: Record<StoryDraftStep, WizardStep> = {
+        1: 'idea',
+        2: 'idea',
+        3: evalRes ? 'review' : 'idea',
+        4: evalRes?.ok ? 'preview' : evalRes ? 'review' : 'idea',
+        5: evalRes ? 'review' : 'idea',
+      };
+      dispatch({
+        type: 'RESTORE_DRAFT',
+        step: stepMap[draft.step],
+        ideaForm: {
+          idea: draft.idea,
+          seconds: draft.seconds,
+          language: draft.language,
+          preferredSetId: draft.setId,
+          note: draft.note,
+        },
+        spec: evalRes ? evalRes.spec : null,
+        evaluation: evalRes,
+        llmModel: draft.model || null,
+      });
+    });
+  }, [requestedProjectId]);
+
+  // Debounced 400ms sessionStorage draft persistence (never stores API key)
+  useEffect(() => {
+    if (requestedProjectId || state.step === 'done') return;
+    const hasContent = Boolean(state.ideaForm.idea.trim() || state.spec);
+    if (!hasContent) return;
+
+    const timer = window.setTimeout(() => {
+      const stepNum: StoryDraftStep =
+        state.step === 'idea'
+          ? 1
+          : state.step === 'script'
+            ? 2
+            : state.step === 'review'
+              ? 3
+              : state.step === 'preview'
+                ? 4
+                : 5;
+      saveStoryDraft({
+        step: stepNum,
+        idea: state.ideaForm.idea,
+        language: state.ideaForm.language,
+        seconds: state.ideaForm.seconds,
+        setId: state.ideaForm.preferredSetId,
+        hour: state.spec?.hour ?? 'afternoon',
+        model: state.llmModel ?? currentModel,
+        note: state.ideaForm.note,
+        spec: state.spec,
+      });
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [currentModel, requestedProjectId, state.ideaForm, state.llmModel, state.spec, state.step]);
+
+  // Abort any in-flight generation & clear timers on unmount
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      clearRetryTimer();
+      clearCooldown();
     };
-  }, []);
+  }, [clearCooldown, clearRetryTimer]);
 
   // Warn before unloading tab when there are unsaved changes
   useEffect(() => {
@@ -369,6 +566,18 @@ export function StoryWizard() {
 
   const runGeneration = useCallback(
     async (keyOverride?: string, modelOverride?: string) => {
+      if (genInFlightRef.current) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setFallbackModels([]);
+        dispatch({
+          type: 'GEN_ERROR',
+          error: mapLlmErrorToMessage('network', {
+            detail: 'You are offline.',
+          }),
+        });
+        return;
+      }
+
       const key = (keyOverride ?? getKey()).trim();
       const model = (modelOverride ?? getModel()).trim();
       if (!key || !model) {
@@ -377,28 +586,75 @@ export function StoryWizard() {
         return;
       }
 
+      genInFlightRef.current = true;
+      clearRetryTimer();
+      setFallbackModels([]);
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
 
+      const genStartMs = performance.now();
+      let retryAttemptsMade = 0;
+
       dispatch({ type: 'START_GEN' });
       try {
-        const res = await generateShortSpec({
-          key,
-          model,
-          idea: state.ideaForm.idea.trim(),
-          seconds: state.ideaForm.seconds,
-          language: state.ideaForm.language,
-          preferredSetId:
-            state.ideaForm.preferredSetId !== 'auto'
-              ? state.ideaForm.preferredSetId
-              : undefined,
-          note: state.ideaForm.note.trim() || undefined,
-          signal: controller.signal,
-          onProgress: (stage) => {
-            dispatch({ type: 'GEN_PROGRESS', stage });
-          },
-        });
+        const res = await withRetry(
+          () =>
+            generateShortSpec({
+              key,
+              model,
+              idea: state.ideaForm.idea.trim(),
+              seconds: state.ideaForm.seconds,
+              language: state.ideaForm.language,
+              preferredSetId:
+                state.ideaForm.preferredSetId !== 'auto'
+                  ? state.ideaForm.preferredSetId
+                  : undefined,
+              note: state.ideaForm.note.trim() || undefined,
+              signal: controller.signal,
+              onProgress: (stage) => {
+                clearRetryTimer();
+                dispatch({ type: 'GEN_PROGRESS', stage });
+              },
+            }),
+          {
+            maxRetries: 2,
+            signal: controller.signal,
+            onRetry: (info) => {
+              retryAttemptsMade = info.attempt;
+              logStoryEvent('story_llm', 'LLM_RETRY', 'info', {
+                model,
+                kind: info.kind,
+                status: info.status,
+                attempts: info.attempt,
+                retryAfterSec: info.retryAfterSec,
+              });
+              const waitUntil = Date.now() + info.delayMs;
+              const updateWait = () => {
+                const rem = Math.max(1, Math.ceil((waitUntil - Date.now()) / 1000));
+                setRetryStatus({
+                  attempt: info.attempt,
+                  maxRetries: info.maxRetries,
+                  remainingSec: rem,
+                });
+              };
+              if (retryTimerRef.current !== null) {
+                window.clearInterval(retryTimerRef.current);
+              }
+              updateWait();
+              retryTimerRef.current = window.setInterval(updateWait, 500);
+            },
+          }
+        );
+        clearRetryTimer();
+        clearCooldown();
+        if (res.attempts > 1) {
+          logStoryEvent('story_llm', 'LLM_REPAIR_USED', 'info', {
+            model,
+            attempts: res.attempts,
+            ms: Math.round(performance.now() - genStartMs),
+          });
+        }
         dispatch({
           type: 'GEN_SUCCESS',
           spec: res.spec,
@@ -414,11 +670,27 @@ export function StoryWizard() {
           llmModel: model,
         });
       } catch (err) {
-        if (controller.signal.aborted) {
+        clearRetryTimer();
+        const elapsedMs = Math.round(performance.now() - genStartMs);
+        if (controller.signal.aborted || (err instanceof LlmError && err.kind === 'abort')) {
           dispatch({ type: 'GEN_ERROR', error: mapLlmErrorToMessage('abort') });
           return;
         }
         if (err instanceof LlmError) {
+          if (err.kind === 'rate') {
+            startCooldown(err.retryAfterSec ?? 15);
+          }
+          if (err.kind === 'rate' || err.kind === 'model' || err.kind === 'credits') {
+            setFallbackModels(getFallbackModels(model, getCachedModels(), 3));
+          }
+          logStoryEvent('story_llm', 'LLM_FAILED', 'error', {
+            model,
+            kind: err.kind,
+            status: err.status,
+            attempts: retryAttemptsMade + 1,
+            ms: elapsedMs,
+            retryAfterSec: err.retryAfterSec,
+          });
           dispatch({
             type: 'GEN_ERROR',
             error: mapLlmErrorToMessage(err.kind, { detail: err.message, key }),
@@ -426,12 +698,24 @@ export function StoryWizard() {
           return;
         }
         if (err instanceof SpecError) {
+          logStoryEvent('story_llm', 'LLM_FAILED', 'error', {
+            model,
+            kind: 'parse',
+            attempts: retryAttemptsMade + 1,
+            ms: elapsedMs,
+          });
           dispatch({
             type: 'GEN_ERROR',
             error: mapLlmErrorToMessage('parse', { detail: err.message, key }),
           });
           return;
         }
+        logStoryEvent('story_llm', 'LLM_FAILED', 'error', {
+          model,
+          kind: 'unknown',
+          attempts: retryAttemptsMade + 1,
+          ms: elapsedMs,
+        });
         dispatch({
           type: 'GEN_ERROR',
           error: mapLlmErrorToMessage('unknown', {
@@ -439,12 +723,26 @@ export function StoryWizard() {
             key,
           }),
         });
+      } finally {
+        genInFlightRef.current = false;
       }
     },
-    [state.ideaForm]
+    [clearCooldown, clearRetryTimer, startCooldown, state.ideaForm]
   );
 
+  const handlePickFallbackModel = (nextModel: string) => {
+    setModel(nextModel);
+    setKeyVersion((v) => v + 1);
+    clearCooldown();
+    setFallbackModels([]);
+    void runGeneration(undefined, nextModel);
+  };
+
   const handleIdeaSubmit = () => {
+    if (!isOnline) {
+      addToast({ type: 'warning', title: "You're offline — try a sample story or reconnect." });
+      return;
+    }
     if (!getKey().trim() || !getModel().trim()) {
       setAutoGenerateAfterKey(true);
       setKeySheetOpen(true);
@@ -509,6 +807,8 @@ export function StoryWizard() {
       }
       upsertStoreProject(res.record.id, prevId, res.record);
       dispatch({ type: 'SAVED_PROJECT', projectId: res.record.id });
+      clearStoryDraft();
+      void requestPersistOnce();
       if (!res.synced) {
         addToast({
           type: 'warning',
@@ -596,7 +896,16 @@ export function StoryWizard() {
           createdAt: meta.exportedAt,
         });
         if (!stored.ok) {
+          if (stored.reason === 'quota') {
+            logStoryEvent('story_export', 'STORAGE_QUOTA', 'warn', {
+              resId: res.resId,
+              frames: res.frames,
+            });
+          }
           storageWarning = "Couldn't keep a copy on this device — download the MP4 before closing this page.";
+        } else {
+          clearStoryDraft();
+          void requestPersistOnce();
         }
       } else {
         storageWarning = "Couldn't keep a copy on this device — download the MP4 before closing this page.";
@@ -769,6 +1078,43 @@ export function StoryWizard() {
         onSelect={(step) => dispatch({ type: 'SET_STEP', step })}
       />
 
+      {interruptedJob && state.step !== 'preview' && (
+        <div
+          role="alert"
+          className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-3.5 space-y-2 text-xs text-amber-800 dark:text-amber-200"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+            <div className="space-y-0.5 min-w-0">
+              <p className="font-semibold leading-[1.45]">Your last export didn&apos;t finish</p>
+              <p className="text-[11px] leading-[1.45] opacity-90">
+                The tab closed or ran out of memory
+                {interruptedJob.resId ? ` during ${interruptedJob.resId}` : ''}. When you export
+                again, we&apos;ll suggest a lighter setting.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {state.evaluation?.story && (
+              <button
+                type="button"
+                onClick={() => dispatch({ type: 'SET_STEP', step: 'preview' })}
+                className="min-h-[44px] px-3.5 rounded-xl bg-amber-600 text-white font-semibold"
+              >
+                Open preview
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setInterruptedJob(null)}
+              className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[var(--jx-text)] font-semibold"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
       {state.step === 'idea' && (
         <IdeaStep
           values={state.ideaForm}
@@ -776,6 +1122,8 @@ export function StoryWizard() {
           maskedKey={maskKey(currentKey)}
           modelId={currentModel}
           busy={state.genBusy}
+          isOnline={isOnline}
+          hasDraft={Boolean(state.ideaForm.idea.trim() || state.spec)}
           onChange={(patch) => dispatch({ type: 'PATCH_IDEA', patch })}
           onOpenKeySheet={() => {
             setAutoGenerateAfterKey(false);
@@ -783,6 +1131,13 @@ export function StoryWizard() {
           }}
           onSubmit={handleIdeaSubmit}
           onPickSample={handlePickSample}
+          onOpenVideos={() => setVideosOpen(true)}
+          onStartOver={() => {
+            clearStoryDraft();
+            clearCooldown();
+            setFallbackModels([]);
+            dispatch({ type: 'RESET' });
+          }}
         />
       )}
 
@@ -792,12 +1147,19 @@ export function StoryWizard() {
           stage={state.genStage}
           startedAtMs={state.genStartedAt}
           error={state.genError}
-          onCancel={() => abortRef.current?.abort()}
+          retryStatus={retryStatus}
+          cooldownSec={cooldownSec}
+          fallbackModels={fallbackModels}
+          onCancel={() => {
+            clearRetryTimer();
+            abortRef.current?.abort();
+          }}
           onRetry={() => void runGeneration()}
           onChangeKey={() => {
             setAutoGenerateAfterKey(true);
             setKeySheetOpen(true);
           }}
+          onPickFallbackModel={handlePickFallbackModel}
           onUseSample={() => handlePickSample(SAMPLE_SPECS[0])}
           onBackToIdea={() => dispatch({ type: 'SET_STEP', step: 'idea' })}
         />
@@ -829,11 +1191,19 @@ export function StoryWizard() {
       )}
 
       {state.step === 'preview' && state.evaluation?.story && (
-        <StoryStage
-          story={state.evaluation.story}
-          onBackToReview={() => dispatch({ type: 'SET_STEP', step: 'review' })}
-          onExportFinished={handleExportFinished}
-        />
+        <StoryErrorBoundary
+          key={boundaryResetKey}
+          onResetEngine={() => setBoundaryResetKey((k) => k + 1)}
+          onBackToScript={() => dispatch({ type: 'SET_STEP', step: 'review' })}
+        >
+          <StoryStage
+            story={state.evaluation.story}
+            interruptedJob={interruptedJob}
+            onDismissInterrupted={() => setInterruptedJob(null)}
+            onBackToReview={() => dispatch({ type: 'SET_STEP', step: 'review' })}
+            onExportFinished={handleExportFinished}
+          />
+        </StoryErrorBoundary>
       )}
 
       {state.step === 'done' && state.spec && (
@@ -845,13 +1215,19 @@ export function StoryWizard() {
           savedProjectId={state.projectId}
           onMakeAnother={() => {
             loadedIdRef.current = null;
+            clearStoryDraft();
+            clearCooldown();
+            setFallbackModels([]);
             dispatch({ type: 'RESET' });
             router.replace('/new');
           }}
           onBackToPreview={() => dispatch({ type: 'SET_STEP', step: 'preview' })}
           onBackToReview={() => dispatch({ type: 'SET_STEP', step: 'review' })}
+          onOpenVideos={() => setVideosOpen(true)}
         />
       )}
+
+      <VideosSheet open={videosOpen} onClose={() => setVideosOpen(false)} />
 
       <KeySetupSheet
         open={keySheetOpen}

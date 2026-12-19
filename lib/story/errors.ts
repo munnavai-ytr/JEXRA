@@ -40,7 +40,7 @@ export function mapLlmErrorToMessage(
       return {
         kind,
         title: 'Rate limited',
-        message: 'Rate limited — wait a minute or pick another model.',
+        message: 'This model is busy right now — wait a moment or try another model.',
         suggestChangeKey: true,
         canRetry: true,
         cancelled: false,
@@ -76,7 +76,7 @@ export function mapLlmErrorToMessage(
       return {
         kind,
         title: 'Service busy',
-        message: 'OpenRouter had a temporary server issue. Please try again in a moment.',
+        message: 'OpenRouter is temporarily busy. Please try again in a moment.',
         suggestChangeKey: false,
         canRetry: true,
         cancelled: false,

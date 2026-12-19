@@ -2,6 +2,7 @@ export type LlmErrorKind =
   | 'auth'
   | 'credits'
   | 'rate'
+  | 'server'
   | 'network'
   | 'timeout'
   | 'model'
@@ -12,12 +13,19 @@ export type LlmErrorKind =
 export class LlmError extends Error {
   readonly kind: LlmErrorKind;
   readonly status?: number;
+  readonly retryAfterSec?: number;
 
-  constructor(kind: LlmErrorKind, message: string, status?: number) {
+  constructor(
+    kind: LlmErrorKind,
+    message: string,
+    status?: number,
+    retryAfterSec?: number
+  ) {
     super(message);
     this.name = 'LlmError';
     this.kind = kind;
     this.status = status;
+    this.retryAfterSec = retryAfterSec;
   }
 }
 
@@ -54,8 +62,32 @@ export function clearModelsCache(): void {
   }
 }
 
+export function parseRetryAfter(
+  header: string | null | undefined,
+  nowMs = Date.now()
+): number | undefined {
+  if (!header || typeof header !== 'string') return undefined;
+  const trimmed = header.trim();
+  if (!trimmed) return undefined;
+
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (!Number.isFinite(num) || num <= 0) return undefined;
+    return Math.min(120, Math.max(1, Math.ceil(num)));
+  }
+
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isFinite(parsedDate)) return undefined;
+  const deltaSec = Math.ceil((parsedDate - nowMs) / 1000);
+  if (deltaSec <= 0) return undefined;
+  return Math.min(120, Math.max(1, deltaSec));
+}
+
 export function redactSecret(text: string, key?: string): string {
-  let out = text.replace(/sk-or-v1-[A-Za-z0-9_-]+/g, '[redacted]');
+  let out = text
+    .replace(/sk-or-v1-[A-Za-z0-9_-]+/g, '[redacted]')
+    .replace(/\bsk-[A-Za-z0-9_-]{20,}\b/g, '[redacted]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, 'Bearer [redacted]');
   const k = key?.trim();
   if (k && k.length >= 6) {
     out = out.split(k).join('[redacted]');
@@ -74,6 +106,26 @@ function toNum(v: unknown): number {
     if (Number.isFinite(n)) return n;
   }
   return 0;
+}
+
+export function getCachedModels(): OpenRouterModel[] {
+  if (memModelsCache && Array.isArray(memModelsCache.models)) {
+    return memModelsCache.models;
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.sessionStorage.getItem(MODELS_CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { models?: OpenRouterModel[] };
+        if (Array.isArray(parsed.models)) {
+          return parsed.models;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return [];
 }
 
 export async function listModels(opts?: {
@@ -123,10 +175,22 @@ export async function listModels(opts?: {
   }
 
   if (!resp.ok) {
+    const isServer =
+      resp.status === 408 ||
+      resp.status === 425 ||
+      resp.status === 500 ||
+      resp.status === 502 ||
+      resp.status === 503 ||
+      resp.status === 504;
+    const retryAfterSec =
+      resp.status === 429 || isServer
+        ? parseRetryAfter(resp.headers?.get?.('retry-after'))
+        : undefined;
     throw new LlmError(
-      resp.status === 429 ? 'rate' : 'network',
+      resp.status === 429 ? 'rate' : isServer ? 'server' : 'network',
       `Failed to fetch OpenRouter models (HTTP ${resp.status}).`,
-      resp.status
+      resp.status,
+      retryAfterSec
     );
   }
 
@@ -300,9 +364,36 @@ async function chatOnce(opts: {
         };
       }
       if (resp.status === 429) {
+        const retryAfterSec = parseRetryAfter(resp.headers?.get?.('retry-after'));
         return {
           ok: false,
-          err: new LlmError('rate', 'OpenRouter rate limit reached. Wait a moment and retry.', 429),
+          err: new LlmError(
+            'rate',
+            'OpenRouter rate limit reached. Wait a moment and retry.',
+            429,
+            retryAfterSec
+          ),
+          shouldRetryWithoutFormat: false,
+          shouldRetryEmpty: false,
+        };
+      }
+      if (
+        resp.status === 408 ||
+        resp.status === 425 ||
+        resp.status === 500 ||
+        resp.status === 502 ||
+        resp.status === 503 ||
+        resp.status === 504
+      ) {
+        const retryAfterSec = parseRetryAfter(resp.headers?.get?.('retry-after'));
+        return {
+          ok: false,
+          err: new LlmError(
+            'server',
+            `OpenRouter is temporarily busy (HTTP ${resp.status}).`,
+            resp.status,
+            retryAfterSec
+          ),
           shouldRetryWithoutFormat: false,
           shouldRetryEmpty: false,
         };

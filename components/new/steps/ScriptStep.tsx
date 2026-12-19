@@ -18,14 +18,24 @@ function stageLabel(stage: GenerateStage): string {
   }
 }
 
+export interface RetryStatusInfo {
+  attempt: number;
+  maxRetries: number;
+  remainingSec: number;
+}
+
 export function ScriptStep({
   busy,
   stage,
   startedAtMs,
   error,
+  retryStatus,
+  cooldownSec = 0,
+  fallbackModels = [],
   onCancel,
   onRetry,
   onChangeKey,
+  onPickFallbackModel,
   onUseSample,
   onBackToIdea,
 }: {
@@ -33,9 +43,13 @@ export function ScriptStep({
   stage: GenerateStage;
   startedAtMs: number | null;
   error: MappedStoryError | null;
+  retryStatus?: RetryStatusInfo | null;
+  cooldownSec?: number;
+  fallbackModels?: readonly string[];
   onCancel: () => void;
   onRetry: () => void;
   onChangeKey: () => void;
+  onPickFallbackModel?: (modelId: string) => void;
   onUseSample: () => void;
   onBackToIdea: () => void;
 }) {
@@ -62,7 +76,9 @@ export function ScriptStep({
 
         <div className="space-y-1.5">
           <h2 className="text-base sm:text-lg font-display font-bold text-[var(--jx-text)] leading-[1.4]">
-            {stageLabel(stage)}
+            {retryStatus
+              ? `Busy — retrying in ${retryStatus.remainingSec} s (${retryStatus.attempt}/${retryStatus.maxRetries})`
+              : stageLabel(stage)}
           </h2>
           <p className="text-xs text-[var(--jx-text-2)] leading-[1.45]">
             স্ক্রিপ্ট লেখা হচ্ছে — একটু অপেক্ষা করুন ({elapsedSec}s)
@@ -106,11 +122,12 @@ export function ScriptStep({
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
         <button
           type="button"
+          disabled={cooldownSec > 0}
           onClick={onRetry}
-          className="min-h-[44px] px-4 rounded-xl jexra-gradient text-xs font-semibold text-zinc-950 inline-flex items-center justify-center gap-2 hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          className="min-h-[44px] px-4 rounded-xl jexra-gradient text-xs font-semibold text-zinc-950 inline-flex items-center justify-center gap-2 hover:opacity-90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
         >
           <RotateCcw className="w-4 h-4" />
-          <span>Try again</span>
+          <span>{cooldownSec > 0 ? `Try again in ${cooldownSec} s` : 'Try again'}</span>
         </button>
         <button
           type="button"
@@ -121,6 +138,26 @@ export function ScriptStep({
           <span>Change model / key</span>
         </button>
       </div>
+
+      {fallbackModels.length > 0 && onPickFallbackModel && (
+        <div className="space-y-2 pt-2 border-t border-[var(--jx-border)]">
+          <p className="text-[11px] font-medium text-[var(--jx-text-2)]">
+            Try another model instead:
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {fallbackModels.slice(0, 3).map((modelId) => (
+              <button
+                key={modelId}
+                type="button"
+                onClick={() => onPickFallbackModel(modelId)}
+                className="min-h-[44px] max-w-full px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[11px] font-medium text-[var(--jx-text)] hover:border-[var(--jx-accent)]/60 truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              >
+                Try with {modelId}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--jx-border)]">
         <button

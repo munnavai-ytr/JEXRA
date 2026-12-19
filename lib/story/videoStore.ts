@@ -206,3 +206,54 @@ export async function listStoryVideoIds(): Promise<string[]> {
     db?.close();
   }
 }
+
+export interface StoryVideoMetaItem {
+  projectId: string;
+  createdAt: string;
+  sizeBytes: number;
+  resId: string;
+  mime: 'video/mp4';
+}
+
+/**
+ * Lists metadata for stored MP4 videos via an IndexedDB cursor so blobs are
+ * never accumulated in memory.
+ */
+export async function listStoryVideos(): Promise<StoryVideoMetaItem[]> {
+  if (typeof indexedDB === 'undefined') return [];
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openDb();
+    return await new Promise<StoryVideoMetaItem[]>((resolve, reject) => {
+      const items: StoryVideoMetaItem[] = [];
+      const tx = db!.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve(items);
+          return;
+        }
+        const rec = cursor.value as Partial<StoryVideoRecord> | undefined;
+        if (rec && typeof rec.projectId === 'string') {
+          items.push({
+            projectId: rec.projectId,
+            createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : '',
+            sizeBytes:
+              typeof rec.sizeBytes === 'number' && Number.isFinite(rec.sizeBytes)
+                ? rec.sizeBytes
+                : 0,
+            resId: typeof rec.resId === 'string' ? rec.resId : '',
+            mime: 'video/mp4',
+          });
+        }
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error ?? new Error('Video list failed'));
+    });
+  } catch {
+    return [];
+  } finally {
+    db?.close();
+  }
+}

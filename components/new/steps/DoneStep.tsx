@@ -8,6 +8,7 @@ import {
   Download,
   Film,
   FolderOpen,
+  HardDrive,
   Plus,
   Share2,
 } from 'lucide-react';
@@ -23,6 +24,7 @@ export function DoneStep({
   onMakeAnother,
   onBackToPreview,
   onBackToReview,
+  onOpenVideos,
 }: {
   title: string;
   videoBlob: Blob | null;
@@ -32,6 +34,7 @@ export function DoneStep({
   onMakeAnother: () => void;
   onBackToPreview: () => void;
   onBackToReview: () => void;
+  onOpenVideos?: () => void;
 }) {
   const [shareError, setShareError] = useState<string | null>(null);
   const filename = useMemo(() => storyVideoFilename(title), [title]);
@@ -199,13 +202,25 @@ export function DoneStep({
         </Link>
       </div>
 
-      <button
-        type="button"
-        onClick={onBackToReview}
-        className="w-full min-h-[44px] text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-xl"
-      >
-        ← Back to script review
-      </button>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={onBackToReview}
+          className="min-h-[44px] px-2 text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-xl"
+        >
+          ← Back to script review
+        </button>
+        {onOpenVideos && (
+          <button
+            type="button"
+            onClick={onOpenVideos}
+            className="min-h-[44px] px-2 text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-xl"
+          >
+            <HardDrive className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+            <span>Videos on this device</span>
+          </button>
+        )}
+      </div>
     </div>
   );
 }

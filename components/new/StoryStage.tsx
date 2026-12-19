@@ -21,7 +21,28 @@ import {
   resolveExportFrames,
 } from '@/lib/shortkit/engine/export/mp4Helpers';
 import type { Heat } from '@/lib/shortkit/engine/safety';
+import type { ActiveJobRecord } from '@/lib/shortkit/engine/jobStorage';
 import { StudioDiagnosticsPanel } from '@/components/studio/StudioDiagnosticsPanel';
+import {
+  capResToMax,
+  detectTier,
+  estimateExportSeconds,
+  formatEtaHint,
+  nextLighterSetting,
+  readBrowserTierInput,
+  settingsForTier,
+} from '@/lib/story/deviceTier';
+import {
+  loadPerfHistory,
+  medianMsPerFrameForRes,
+  type StoryResId,
+} from '@/lib/story/perfHistory';
+import {
+  formatBytes,
+  getStorageInfo,
+  isLowStorageForExport,
+  type StorageInfo,
+} from '@/lib/story/storage';
 import { useAppStore } from '@/store/useAppStore';
 import {
   HOT_COOL_MESSAGE,
@@ -29,14 +50,25 @@ import {
   type ExportFinishedPayload,
 } from './useStoryEngine';
 
-type StoryResId = '360p' | '540p' | '720p';
 const RES_OPTIONS: readonly StoryResId[] = ['360p', '540p', '720p'];
 
-function defaultResFromSettings(lowEndMode: boolean, defaultResolution: string): StoryResId {
+function pickInitialRes(
+  lowEndMode: boolean,
+  defaultResolution: string,
+  tierDefault: StoryResId,
+  maxRes: StoryResId
+): StoryResId {
   if (lowEndMode) return '360p';
-  if (defaultResolution === '480p') return '540p';
-  if (defaultResolution === '720p' || defaultResolution === '1080p') return '720p';
-  return '540p';
+  const fromSettings: StoryResId =
+    defaultResolution === '480p'
+      ? '540p'
+      : defaultResolution === '720p' || defaultResolution === '1080p'
+        ? '720p'
+        : tierDefault;
+  // Prefer the lighter of device tier default and user setting, capped at maxRes
+  const rank: Record<StoryResId, number> = { '360p': 0, '540p': 1, '720p': 2 };
+  const chosen = rank[tierDefault] < rank[fromSettings] ? tierDefault : fromSettings;
+  return capResToMax(chosen, maxRes);
 }
 
 function formatClock(frames: number, fps = 30): string {
@@ -60,19 +92,50 @@ function heatChipClass(heat: Heat): string {
 
 export function StoryStage({
   story,
+  interruptedJob,
+  onDismissInterrupted,
   onBackToReview,
   onExportFinished,
 }: {
   story: DemoStory;
+  interruptedJob?: ActiveJobRecord | null;
+  onDismissInterrupted?: () => void;
   onBackToReview: () => void;
   onExportFinished: (res: ExportFinishedPayload) => Promise<void> | void;
 }) {
   const settings = useAppStore((s) => s.settings);
+
+  const initialPerf = useMemo(() => loadPerfHistory(), []);
+  const tierSettings = useMemo(() => {
+    const tier = detectTier(readBrowserTierInput(settings.lowEndMode, initialPerf));
+    return settingsForTier(tier);
+  }, [settings.lowEndMode, initialPerf]);
+
   const [resId, setResId] = useState<StoryResId>(() =>
-    defaultResFromSettings(settings.lowEndMode, settings.defaultResolution)
+    pickInitialRes(
+      settings.lowEndMode,
+      settings.defaultResolution,
+      tierSettings.resId,
+      tierSettings.maxRes
+    )
   );
-  const [gentle, setGentle] = useState<boolean>(true);
+  const [gentle, setGentle] = useState<boolean>(() => tierSettings.gentle);
   const [quickTestBlobUrl, setQuickTestBlobUrl] = useState<string | null>(null);
+  const [storageInfo, setStorageInfo] = useState<StorageInfo>({
+    usage: null,
+    quota: null,
+    persisted: null,
+  });
+
+  useEffect(() => {
+    let active = true;
+    void getStorageInfo().then((info) => {
+      if (active) setStorageInfo(info);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -81,7 +144,11 @@ export function StoryStage({
   }, [quickTestBlobUrl]);
 
   const mountRef = useRef<HTMLDivElement | null>(null);
-  const engine = useStoryEngine(story, mountRef);
+  const engine = useStoryEngine(story, mountRef, {
+    tier: tierSettings.tier,
+    previewScale: tierSettings.previewScale,
+    shadow: tierSettings.shadow,
+  });
 
   const isHot = engine.heat === 'hot' || engine.heat === 'critical';
   const preset = EXPORT_RESOLUTIONS[resId];
@@ -90,25 +157,68 @@ export function StoryStage({
     () => estimateFileSizeMb(fullFrames, 30, preset.bitrate),
     [fullFrames, preset.bitrate]
   );
+  const estBytes = estMb * 1024 * 1024;
+  const lowStorage = isLowStorageForExport(storageInfo, estBytes);
+
+  const etaHint = useMemo(() => {
+    const median = medianMsPerFrameForRes(initialPerf, resId);
+    const secs = estimateExportSeconds(fullFrames, median);
+    return formatEtaHint(secs);
+  }, [initialPerf, resId, fullFrames]);
+
+  const fallbackOption = useMemo(() => nextLighterSetting(resId, gentle), [resId, gentle]);
+  const interruptedFallback = useMemo(() => {
+    if (!interruptedJob) return null;
+    const prevRes: StoryResId =
+      interruptedJob.resId === '360p' ||
+      interruptedJob.resId === '540p' ||
+      interruptedJob.resId === '720p'
+        ? interruptedJob.resId
+        : resId;
+    return nextLighterSetting(prevRes, Boolean(interruptedJob.gentle));
+  }, [interruptedJob, resId]);
+
+  const navInfo = useMemo(() => {
+    if (typeof navigator === 'undefined') {
+      return { cores: 'n/a', memory: 'n/a' };
+    }
+    const nav = navigator as Navigator & { deviceMemory?: number };
+    return {
+      cores:
+        typeof nav.hardwareConcurrency === 'number' ? String(nav.hardwareConcurrency) : 'n/a',
+      memory: typeof nav.deviceMemory === 'number' ? `${nav.deviceMemory} GB` : 'n/a',
+    };
+  }, []);
 
   const pct =
     engine.exportProgress && engine.exportProgress.total > 0
       ? Math.min(100, Math.round((engine.exportProgress.frame / engine.exportProgress.total) * 100))
       : 0;
 
-  const handleMakeVideo = () => {
+  const runExportWith = (targetRes: StoryResId, targetGentle: boolean) => {
     setQuickTestBlobUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
       return null;
     });
     void engine.startExport({
-      resId,
+      resId: targetRes,
       durationId: 'full',
-      gentle,
+      gentle: targetGentle,
       onFinished: async (res) => {
         await onExportFinished(res);
       },
     });
+  };
+
+  const handleMakeVideo = () => {
+    runExportWith(resId, gentle);
+  };
+
+  const handleFallbackRetry = (targetRes: StoryResId, targetGentle: boolean) => {
+    onDismissInterrupted?.();
+    setResId(targetRes);
+    setGentle(targetGentle);
+    runExportWith(targetRes, targetGentle);
   };
 
   const handleQuickTest = () => {
@@ -151,6 +261,47 @@ export function StoryStage({
           <span>{engine.heat}</span>
         </span>
       </div>
+
+      {/* Interrupted export recovery card (R6) */}
+      {interruptedJob && (
+        <div
+          role="alert"
+          className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-3.5 space-y-2.5 text-xs text-amber-800 dark:text-amber-200"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+            <div className="space-y-0.5 min-w-0">
+              <p className="font-semibold leading-[1.45]">Your last export didn&apos;t finish</p>
+              <p className="text-[11px] leading-[1.45] opacity-90 break-words">
+                The tab closed or ran out of memory
+                {interruptedJob.resId ? ` during ${interruptedJob.resId}` : ''}. Try a lighter
+                setting so it finishes smoothly.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {interruptedFallback && (
+              <button
+                type="button"
+                disabled={engine.exporting || isHot || !engine.webgl2Available}
+                onClick={() =>
+                  handleFallbackRetry(interruptedFallback.resId, interruptedFallback.gentle)
+                }
+                className="min-h-[44px] px-3.5 rounded-xl bg-amber-600 text-white font-semibold disabled:opacity-50"
+              >
+                {interruptedFallback.label}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onDismissInterrupted?.()}
+              className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[var(--jx-text)] font-semibold"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Preview stage (never auto-started) */}
       <div className="mx-auto w-full max-w-[340px]">
@@ -337,11 +488,33 @@ export function StoryStage({
                   );
                 })}
               </div>
-              <p className="text-[11px] text-[var(--jx-text-2)]">
+              <p className="text-[11px] text-[var(--jx-text-2)] leading-[1.45]">
                 Est. size ~{estMb.toFixed(1)} MB · {preset.label} · Phones may take several minutes
                 — keep the screen on.
               </p>
+              {(tierSettings.tier === 'low' || etaHint) && (
+                <p className="text-[11px] text-[var(--jx-accent)] leading-[1.45]">
+                  {tierSettings.tier === 'low'
+                    ? `Recommended for this phone: ${tierSettings.resId} with Gentle mode.`
+                    : ''}
+                  {tierSettings.tier === 'low' && etaHint ? ' · ' : ''}
+                  {etaHint ?? ''}
+                </p>
+              )}
             </div>
+
+            {lowStorage && (
+              <div
+                role="status"
+                className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300 flex items-start gap-2 leading-[1.45]"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  Storage looks low on this device. You can still export, or delete old videos to
+                  make room.
+                </span>
+              </div>
+            )}
 
             <label className="flex items-center gap-2.5 min-h-[44px] text-xs text-[var(--jx-text)] cursor-pointer select-none">
               <input
@@ -398,9 +571,30 @@ export function StoryStage({
             )}
 
             {engine.exportError && (
-              <p role="alert" className="text-xs text-rose-500 break-words">
-                {engine.exportError}
-              </p>
+              <div
+                role="alert"
+                className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 space-y-2 text-xs text-rose-600 dark:text-rose-400"
+              >
+                <p className="break-words leading-[1.45]">{engine.exportError}</p>
+                {engine.lastExportFailureKind && !engine.exporting && (
+                  fallbackOption ? (
+                    <button
+                      type="button"
+                      disabled={isHot || !engine.webgl2Available}
+                      onClick={() => handleFallbackRetry(fallbackOption.resId, fallbackOption.gentle)}
+                      className="min-h-[44px] px-3.5 rounded-xl bg-rose-600 text-white font-semibold disabled:opacity-50"
+                    >
+                      {fallbackOption.label}
+                    </button>
+                  ) : (
+                    <p className="text-[11px] text-[var(--jx-text-2)] leading-[1.45]">
+                      This phone is already on the lightest setting (360p + Gentle). Close other
+                      tabs, let the phone cool down, or open Diagnostics below and tap Copy
+                      diagnostics to share details.
+                    </p>
+                  )
+                )}
+              </div>
             )}
 
             {isHot && (
@@ -451,6 +645,25 @@ export function StoryStage({
         geometries={engine.stats.geometries}
         heapMb={engine.stats.heapMb}
       />
+
+      {/* Collapsed Device info row */}
+      <details className="rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-4 py-3 text-xs text-[var(--jx-text-2)]">
+        <summary className="cursor-pointer font-medium text-[var(--jx-text)] min-h-[32px] flex items-center select-none">
+          Device
+        </summary>
+        <div className="pt-2.5 mt-2 border-t border-[var(--jx-border)] grid grid-cols-2 gap-y-1.5 gap-x-3 font-mono text-[11px]">
+          <span>Tier: {tierSettings.tier}</span>
+          <span>Cores: {navInfo.cores}</span>
+          <span>RAM: {navInfo.memory}</span>
+          <span>History: {initialPerf.length} runs</span>
+          <span>
+            Used: {storageInfo.usage !== null ? formatBytes(storageInfo.usage) : 'n/a'}
+          </span>
+          <span>
+            Quota: {storageInfo.quota !== null ? formatBytes(storageInfo.quota) : 'n/a'}
+          </span>
+        </div>
+      </details>
 
       {/* Hot-pause modal */}
       {engine.hotPaused && (

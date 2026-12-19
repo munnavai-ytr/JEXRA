@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
-import { BookOpen, KeyRound, Sparkles } from 'lucide-react';
+import { BookOpen, HardDrive, KeyRound, Sparkles, WifiOff } from 'lucide-react';
 import { SET_LIST } from '@/lib/shortkit/engine/sets/registry';
 import { maskKey } from '@/lib/shortkit/llm/keyStore';
 import { SAMPLE_SPECS } from '@/lib/shortkit/spec/samples';
@@ -25,20 +25,28 @@ export function IdeaStep({
   maskedKey,
   modelId,
   busy,
+  isOnline = true,
+  hasDraft = false,
   onChange,
   onOpenKeySheet,
   onSubmit,
   onPickSample,
+  onOpenVideos,
+  onStartOver,
 }: {
   values: IdeaFormValues;
   hasKey: boolean;
   maskedKey: string;
   modelId: string;
   busy: boolean;
+  isOnline?: boolean;
+  hasDraft?: boolean;
   onChange: (patch: Partial<IdeaFormValues>) => void;
   onOpenKeySheet: () => void;
   onSubmit: () => void;
   onPickSample: (spec: ShortSpec) => void;
+  onOpenVideos?: () => void;
+  onStartOver?: () => void;
 }) {
   const [samplesOpen, setSamplesOpen] = useState(false);
   const [touched, setTouched] = useState(false);
@@ -47,7 +55,7 @@ export function IdeaStep({
   const ideaTooShort = trimmedLen < IDEA_MIN_CHARS;
   const ideaTooLong = values.idea.length > IDEA_MAX_CHARS;
   const noteTooLong = values.note.length > LIMITS.maxNote;
-  const canSubmit = !busy && !ideaTooShort && !ideaTooLong && !noteTooLong;
+  const canSubmit = isOnline && !busy && !ideaTooShort && !ideaTooLong && !noteTooLong;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -84,6 +92,16 @@ export function IdeaStep({
             ? `Key ${maskedKey || maskKey('connected')} · ${modelId || 'Select model'}`
             : 'No OpenRouter key yet — we will ask when you tap Write my story'}
         </div>
+
+        {!isOnline && (
+          <div
+            role="status"
+            className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 flex items-start gap-2 text-xs text-amber-700 dark:text-amber-300 leading-[1.45]"
+          >
+            <WifiOff className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>You&apos;re offline — try a sample story or reconnect.</span>
+          </div>
+        )}
 
         {/* Idea textarea */}
         <div className="space-y-1.5">
@@ -250,11 +268,11 @@ export function IdeaStep({
 
         <button
           type="submit"
-          disabled={ideaTooLong || noteTooLong || busy}
+          disabled={!isOnline || ideaTooLong || noteTooLong || busy}
           className="w-full min-h-[46px] rounded-xl jexra-gradient text-sm font-semibold text-zinc-950 inline-flex items-center justify-center gap-2 hover:opacity-90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
         >
           <Sparkles className="w-4 h-4" />
-          <span>Write my story</span>
+          <span>{isOnline ? 'Write my story' : 'Offline — use a sample'}</span>
         </button>
       </div>
 
@@ -298,6 +316,31 @@ export function IdeaStep({
               </button>
             ))}
           </div>
+        )}
+      </div>
+
+      {/* Footer links: device videos & start over */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+        {onOpenVideos ? (
+          <button
+            type="button"
+            onClick={onOpenVideos}
+            className="min-h-[44px] px-2 rounded-xl text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          >
+            <HardDrive className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+            <span>Videos on this device</span>
+          </button>
+        ) : (
+          <span />
+        )}
+        {hasDraft && onStartOver && (
+          <button
+            type="button"
+            onClick={onStartOver}
+            className="min-h-[44px] px-2 rounded-xl text-xs font-medium text-[var(--jx-text-2)] hover:text-rose-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          >
+            Start over
+          </button>
         )}
       </div>
     </form>

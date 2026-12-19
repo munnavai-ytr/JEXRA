@@ -37,6 +37,9 @@ const SOURCE_OPTIONS = [
   { value: 'react_boundary', label: 'react_boundary' },
   { value: 'autosave', label: 'autosave' },
   { value: 'model_health', label: 'model_health' },
+  { value: 'story_llm', label: 'story_llm' },
+  { value: 'story_engine', label: 'story_engine' },
+  { value: 'story_export', label: 'story_export' },
 ];
 
 export function AdminLogFeed({
