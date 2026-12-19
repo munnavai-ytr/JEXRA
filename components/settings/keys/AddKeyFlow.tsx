@@ -22,6 +22,7 @@ import { catalogSearch, getPopularProviders, getProvider } from '@/lib/ai/provid
 import type { Protocol, ProviderDef, SavedKey, TestResult } from '@/lib/ai/types';
 import { useAiStore } from '@/lib/ai/useAiStore';
 import { normalizeBaseUrl } from '@/lib/ai/urlTools';
+import { trackKey } from '@/lib/ai/usage/share';
 import { logStoryEvent } from '@/lib/story/telemetry';
 import { ProviderAvatar } from './ProviderAvatar';
 
@@ -331,6 +332,7 @@ export function AddKeyFlow({
           ? defaultModelFor(provider.id, cached.models)
           : manualModelId.trim() || provider.staticModels?.[0] || undefined;
 
+      trackKey('added', saved.providerId);
       setSecretInput('');
       onSaved?.(saved, suggested);
       onClose();
@@ -384,12 +386,14 @@ export function AddKeyFlow({
       setTesting(false);
 
       if (result.ok) {
+        trackKey('tested_ok', provider.id);
         await persistKey({
           ...v,
           status: 'ok',
           modelCount: result.modelCount,
         });
       } else {
+        trackKey('tested_bad', provider.id, result.kind);
         logStoryEvent(
           'story_llm',
           result.kind === 'cors' ? 'CORS_BLOCKED' : 'KEY_TEST_FAILED',

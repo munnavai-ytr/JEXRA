@@ -78,3 +78,7 @@ Some providers (for example NVIDIA NIM) block direct browser `fetch()` requests 
 8. Generate a story with each key; verify `llmProvider` and `llmModel` save without any key.
 9. Delete a key (and test **Remove all keys** confirmation).
 10. Trigger a failure while signed in and check Admin Panel → Logs shows `provider` (and no key/label/URL).
+
+## Analytics & usage sharing
+
+**Settings → AI → API Keys** includes a **Keys | Analytics** segmented control (remembered in `sessionStorage`). Every request made on the device is recorded instantly in the local IndexedDB ledger (`jexra-ai-usage`), with hourly rollups shown as a `24 h: N requests · M % ok` line on each key card. Live credit/balance polling runs only for **OpenRouter** (`GET {baseUrl}/key`, 30 s) and **DeepSeek** (`GET https://api.deepseek.com/user/balance`, 60 s); other providers display an **Open provider dashboard** link. Anonymous aggregate usage sharing (no keys, labels, URLs, prompts, or story text) can be turned off under **Settings → Data & Storage → Share anonymous usage**. See `docs/USAGE.md` for retention, CSV export, and the `public.app_usage_events` contract.

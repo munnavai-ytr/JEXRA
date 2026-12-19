@@ -31,6 +31,7 @@ import {
 } from '@/services/supabase';
 import { useAppStore } from '@/store/useAppStore';
 import { useAiStore } from '@/lib/ai/useAiStore';
+import { isSharingEnabled, setSharingEnabled } from '@/lib/ai/usage/share';
 import { ThemePreference, VideoFps, VideoResolution } from '@/lib/types';
 import { PWAInstallButton } from '@/components/PWAInstallButton';
 import { Skeleton } from '@/components/Skeleton';
@@ -137,6 +138,12 @@ export function SettingsView() {
 
   // Confirm sheets
   const [confirmClearCacheOpen, setConfirmClearCacheOpen] = useState(false);
+  const [usageSharingOn, setUsageSharingOn] = useState(true);
+
+  useEffect(() => {
+    const initial = isSharingEnabled();
+    Promise.resolve().then(() => setUsageSharingOn(initial));
+  }, []);
 
   // Hidden Diagnostics 5-tap trigger + Image source test state
   const versionTapTimesRef = useRef<number[]>([]);
@@ -927,6 +934,24 @@ export function SettingsView() {
               </div>
               <PWAInstallButton showStatusFallback />
             </div>
+
+            <SettingsGroup label="Privacy">
+              <SettingsRow
+                icon={<Shield className="w-4 h-4 text-[var(--jx-accent)]" />}
+                title="Share anonymous usage"
+                subtitle="Helps improve reliability. No keys, prompts, or story text. · অ্যাপ উন্নত করতে সাহায্য করে। কোনো key বা গল্পের লেখা পাঠানো হয় না।"
+                rightSlot={
+                  <SpringSwitch
+                    checked={usageSharingOn}
+                    ariaLabel="Share anonymous usage"
+                    onChange={(next) => {
+                      setUsageSharingOn(next);
+                      setSharingEnabled(next);
+                    }}
+                  />
+                }
+              />
+            </SettingsGroup>
           </div>
         )}
 
@@ -1000,7 +1025,9 @@ export function SettingsView() {
           </div>
         )}
 
-        {renderedSubScreen === 'keys' && <ApiKeysScreen />}
+        {renderedSubScreen === 'keys' && (
+          <ApiKeysScreen onOpenSharingSetting={() => openSubScreen('storage')} />
+        )}
       </SubScreenShell>
 
       {/* Smooth Draggable Confirm Bottom Sheet */}

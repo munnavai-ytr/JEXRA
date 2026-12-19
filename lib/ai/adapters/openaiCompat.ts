@@ -49,6 +49,7 @@ interface AttemptResult {
   ok: true;
   content: string;
   finishReason?: string;
+  usage?: { promptTokens: number; completionTokens: number };
 }
 
 interface AttemptRetry {
@@ -306,7 +307,22 @@ async function chatOnce(
       };
     }
 
-    return { ok: true, content: cleaned, finishReason };
+    let usage: { promptTokens: number; completionTokens: number } | undefined;
+    const rawUsage = parsedBody?.usage;
+    if (rawUsage && typeof rawUsage === 'object') {
+      const u = rawUsage as Record<string, unknown>;
+      const pTok = typeof u.prompt_tokens === 'number' && Number.isFinite(u.prompt_tokens) && u.prompt_tokens >= 0
+        ? Math.round(u.prompt_tokens)
+        : undefined;
+      const cTok = typeof u.completion_tokens === 'number' && Number.isFinite(u.completion_tokens) && u.completion_tokens >= 0
+        ? Math.round(u.completion_tokens)
+        : undefined;
+      if (pTok !== undefined || cTok !== undefined) {
+        usage = { promptTokens: pTok ?? 0, completionTokens: cTok ?? 0 };
+      }
+    }
+
+    return { ok: true, content: cleaned, finishReason, ...(usage ? { usage } : {}) };
   } finally {
     t.cleanup();
   }
@@ -315,7 +331,12 @@ async function chatOnce(
 export async function openAiCompatChat(
   cfg: OpenAiCompatConfig,
   opts: ChatOpts
-): Promise<{ content: string; finishReason?: string }> {
+): Promise<{
+  content: string;
+  finishReason?: string;
+  usage?: { promptTokens: number; completionTokens: number };
+  attempt?: number;
+}> {
   const secret = cfg.secret.trim();
   const modelId = resolveModelId(cfg.providerId, opts.model);
   if (!secret) {
@@ -339,7 +360,12 @@ export async function openAiCompatChat(
   for (let i = 0; i < 5; i++) {
     const res = await chatOnce({ ...cfg, secret }, opts, state);
     if (res.ok) {
-      return { content: res.content, finishReason: res.finishReason };
+      return {
+        content: res.content,
+        finishReason: res.finishReason,
+        ...(res.usage ? { usage: res.usage } : {}),
+        attempt: i + 1,
+      };
     }
     if (!res.retry || tried.has(res.retry)) {
       throw res.err;

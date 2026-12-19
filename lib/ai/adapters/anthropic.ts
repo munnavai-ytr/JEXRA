@@ -35,7 +35,12 @@ function buildHeaders(secret: string): Record<string, string> {
 export async function anthropicChat(
   cfg: AnthropicConfig,
   opts: ChatOpts
-): Promise<{ content: string; finishReason?: string }> {
+): Promise<{
+  content: string;
+  finishReason?: string;
+  usage?: { promptTokens: number; completionTokens: number };
+  attempt?: number;
+}> {
   const secret = cfg.secret.trim();
   const modelId = opts.model.trim();
   if (!secret) {
@@ -178,7 +183,27 @@ export async function anthropicChat(
       throw new LlmError('model', `${cfg.providerName} returned empty content.`);
     }
 
-    return { content: cleaned, finishReason: stopReason };
+    let usage: { promptTokens: number; completionTokens: number } | undefined;
+    const rawUsage = parsedBody?.usage;
+    if (rawUsage && typeof rawUsage === 'object') {
+      const u = rawUsage as Record<string, unknown>;
+      const inTok = typeof u.input_tokens === 'number' && Number.isFinite(u.input_tokens) && u.input_tokens >= 0
+        ? Math.round(u.input_tokens)
+        : undefined;
+      const outTok = typeof u.output_tokens === 'number' && Number.isFinite(u.output_tokens) && u.output_tokens >= 0
+        ? Math.round(u.output_tokens)
+        : undefined;
+      if (inTok !== undefined || outTok !== undefined) {
+        usage = { promptTokens: inTok ?? 0, completionTokens: outTok ?? 0 };
+      }
+    }
+
+    return {
+      content: cleaned,
+      finishReason: stopReason,
+      ...(usage ? { usage } : {}),
+      attempt: 1,
+    };
   } finally {
     t.cleanup();
   }

@@ -14,6 +14,7 @@ import { defaultModelFor, getCachedModelEntry } from '@/lib/ai/models';
 import { getProvider } from '@/lib/ai/providers';
 import type { SavedKey } from '@/lib/ai/types';
 import { useAiStore } from '@/lib/ai/useAiStore';
+import { trackFunnel } from '@/lib/ai/usage/share';
 import { generateShortSpec, type GenerateStage } from '@/lib/shortkit/llm/generate';
 import { LlmError } from '@/lib/shortkit/llm/openrouter';
 import { withRetry } from '@/lib/shortkit/llm/resilience';
@@ -681,6 +682,11 @@ export function StoryWizard() {
 
       dispatch({ type: 'START_GEN' });
       try {
+        trackFunnel('idea', state.projectId ?? 'new-story');
+      } catch {
+        // ignore
+      }
+      try {
         const res = await withRetry(
           () =>
             generateShortSpec({
@@ -757,6 +763,12 @@ export function StoryWizard() {
           llmProvider: targetKey.providerId,
           llmModel: model,
         });
+        try {
+          trackFunnel('script_ok', state.projectId ?? 'new-story');
+          trackFunnel('review', state.projectId ?? 'new-story');
+        } catch {
+          // ignore
+        }
       } catch (err) {
         clearRetryTimer();
         const elapsedMs = Math.round(performance.now() - genStartMs);
@@ -960,6 +972,11 @@ export function StoryWizard() {
       }
       upsertStoreProject(res.record.id, prevId, res.record);
       dispatch({ type: 'SAVED_PROJECT', projectId: res.record.id });
+      try {
+        trackFunnel('saved', res.record.id);
+      } catch {
+        // ignore
+      }
       clearStoryDraft();
       void requestPersistOnce();
       if (!res.synced) {

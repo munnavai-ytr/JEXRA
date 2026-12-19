@@ -56,6 +56,7 @@ export const PROVIDERS: readonly ProviderDef[] = [
       en: 'Fast, generous free tier for stories',
       bn: 'দ্রুত এবং গল্পের জন্য ভালো ফ্রি প্ল্যান আছে',
     },
+    dashboardUrl: 'https://aistudio.google.com/usage',
   },
   {
     id: 'openai',
@@ -99,6 +100,7 @@ export const PROVIDERS: readonly ProviderDef[] = [
       en: 'Paid API credit required',
       bn: 'পেইড API ক্রেডিট প্রয়োজন',
     },
+    dashboardUrl: 'https://platform.openai.com/usage',
   },
   {
     id: 'anthropic',
@@ -132,6 +134,7 @@ export const PROVIDERS: readonly ProviderDef[] = [
       en: 'Great natural storytelling (paid API)',
       bn: 'স্বাভাবিক গল্প লেখায় দারুণ (পেইড API)',
     },
+    dashboardUrl: 'https://console.anthropic.com/settings/usage',
   },
   {
     id: 'openrouter',
@@ -165,6 +168,7 @@ export const PROVIDERS: readonly ProviderDef[] = [
       en: 'One key for hundreds of models & free options',
       bn: 'এক key তেই শত শত মডেল ও ফ্রি অপশন',
     },
+    dashboardUrl: 'https://openrouter.ai/activity',
   },
   {
     id: 'groq',
@@ -198,6 +202,7 @@ export const PROVIDERS: readonly ProviderDef[] = [
       en: 'Ultra-fast free tier with Llama models',
       bn: 'Llama মডেলসহ খুব দ্রুত ফ্রি প্ল্যান',
     },
+    dashboardUrl: 'https://console.groq.com/dashboard/usage',
   },
   {
     id: 'deepseek',
@@ -231,6 +236,7 @@ export const PROVIDERS: readonly ProviderDef[] = [
       en: 'Low-cost strong writing models',
       bn: 'কম খরচে শক্তিশালী লেখার মডেল',
     },
+    dashboardUrl: 'https://platform.deepseek.com/usage',
   },
   {
     id: 'mistral',
@@ -263,6 +269,7 @@ export const PROVIDERS: readonly ProviderDef[] = [
       en: 'European AI models with free experiment tier',
       bn: 'ফ্রি ট্রায়াল টিয়ারসহ ইউরোপিয়ান AI মডেল',
     },
+    dashboardUrl: 'https://console.mistral.ai/usage',
   },
   {
     id: 'xai',
@@ -296,6 +303,7 @@ export const PROVIDERS: readonly ProviderDef[] = [
       en: 'Grok models by xAI',
       bn: 'xAI-এর Grok মডেল',
     },
+    dashboardUrl: 'https://console.x.ai',
   },
   {
     id: 'together',
@@ -324,6 +332,7 @@ export const PROVIDERS: readonly ProviderDef[] = [
       en: 'Open-weight models (Llama, Qwen, DeepSeek)',
       bn: 'ওপেন মডেল (Llama, Qwen, DeepSeek)',
     },
+    dashboardUrl: 'https://api.together.ai/settings/billing',
   },
   {
     id: 'cerebras',

@@ -21,6 +21,7 @@ export interface ProviderDef {
   staticModels?: string[];
   recommended: RegExp[];
   notes?: { en: string; bn: string };
+  dashboardUrl?: string;
 }
 
 export interface SavedKey {
@@ -81,7 +82,12 @@ export type TestResult =
 export interface ChatClient {
   providerId: string;
   keyId: string;
-  chat(opts: ChatOpts): Promise<{ content: string; finishReason?: string }>;
+  chat(opts: ChatOpts): Promise<{
+    content: string;
+    finishReason?: string;
+    usage?: { promptTokens: number; completionTokens: number };
+    attempt?: number;
+  }>;
   listModels(opts?: {
     signal?: AbortSignal;
     force?: boolean;

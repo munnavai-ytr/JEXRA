@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import dynamic from 'next/dynamic';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -20,13 +21,29 @@ import { keyVault } from '@/lib/ai/keyVault';
 import { getPopularProviders, getProvider } from '@/lib/ai/providers';
 import type { SavedKey } from '@/lib/ai/types';
 import { useAiStore } from '@/lib/ai/useAiStore';
+import { HOUR_MS, queryUsageRollups, useUsageVersion } from '@/lib/ai/usage/ledger';
+import { trackKey } from '@/lib/ai/usage/share';
 import { useAppStore } from '@/store/useAppStore';
 import { ModelPickerSheet } from '@/components/new/ModelPickerSheet';
 import { ConfirmBottomSheet } from '@/components/settings/SettingsPrimitives';
 import { AddKeyFlow } from './AddKeyFlow';
 import { ProviderAvatar } from './ProviderAvatar';
 
+const ApiAnalytics = dynamic(
+  () => import('./analytics/ApiAnalytics').then((m) => m.ApiAnalytics),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="py-12 flex items-center justify-center gap-2 text-xs text-[var(--jx-text-2)]">
+        <Loader2 className="w-4 h-4 animate-spin text-[var(--jx-accent)]" />
+        <span>Loading analytics...</span>
+      </div>
+    ),
+  }
+);
+
 const INFO_BANNER_DISMISSED_KEY = 'jexra.ai.keysBannerDismissed.v1';
+const ACTIVE_TAB_SESSION_KEY = 'jexra.ai.keysTab.v1';
 
 function formatRelative(ts?: number): string {
   if (!ts) return '';
@@ -37,7 +54,11 @@ function formatRelative(ts?: number): string {
   return `${Math.floor(diffSec / 86400)}d ago`;
 }
 
-export function ApiKeysScreen() {
+export function ApiKeysScreen({
+  onOpenSharingSetting,
+}: {
+  onOpenSharingSetting?: () => void;
+} = {}) {
   const keys = useAiStore((s) => s.keys);
   const missingSecrets = useAiStore((s) => s.missingSecrets);
   const hydrated = useAiStore((s) => s.hydrated);
@@ -49,6 +70,10 @@ export function ApiKeysScreen() {
   const removeAllKeys = useAiStore((s) => s.removeAllKeys);
 
   const addToast = useAppStore((s) => s.addToast);
+  const usageVersion = useUsageVersion();
+
+  const [tab, setTabState] = useState<'keys' | 'analytics'>('keys');
+  const [rollup24h, setRollup24h] = useState<Record<string, { req: number; ok: number }>>({});
 
   const [bannerVisible, setBannerVisible] = useState(false);
   const [menuKeyId, setMenuKeyId] = useState<string | null>(null);
@@ -66,15 +91,51 @@ export function ApiKeysScreen() {
   const [deleteTarget, setDeleteTarget] = useState<SavedKey | null>(null);
   const [removeAllOpen, setRemoveAllOpen] = useState(false);
 
+  const setTab = (next: 'keys' | 'analytics') => {
+    setTabState(next);
+    try {
+      window.sessionStorage.setItem(ACTIVE_TAB_SESSION_KEY, next);
+    } catch {
+      // ignore
+    }
+  };
+
   useEffect(() => {
     void hydrate();
     try {
       const dismissed = window.localStorage.getItem(INFO_BANNER_DISMISSED_KEY) === '1';
-      Promise.resolve().then(() => setBannerVisible(!dismissed));
+      const savedTab = window.sessionStorage.getItem(ACTIVE_TAB_SESSION_KEY);
+      Promise.resolve().then(() => {
+        setBannerVisible(!dismissed);
+        if (savedTab === 'analytics') setTabState('analytics');
+      });
     } catch {
       // ignore
     }
   }, [hydrate]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const from = Date.now() - 24 * HOUR_MS;
+    queryUsageRollups({ from })
+      .then((rows) => {
+        if (cancelled) return;
+        const map: Record<string, { req: number; ok: number }> = {};
+        for (const r of rows) {
+          const cur = map[r.keyId] ?? { req: 0, ok: 0 };
+          cur.req += r.requests;
+          cur.ok += r.okCount;
+          map[r.keyId] = cur;
+        }
+        setRollup24h(map);
+      })
+      .catch(() => {
+        // ignore
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [usageVersion]);
 
   const dismissBanner = () => {
     setBannerVisible(false);
@@ -130,6 +191,56 @@ export function ApiKeysScreen() {
 
   return (
     <div className="space-y-4 pb-24">
+      {/* Segmented control: Keys | Analytics */}
+      <div
+        role="tablist"
+        aria-label="API Keys sections"
+        className="grid grid-cols-2 p-1 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)]"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'keys'}
+          onClick={() => setTab('keys')}
+          className={`min-h-[40px] rounded-lg text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+            tab === 'keys'
+              ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
+              : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
+          }`}
+        >
+          Keys
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'analytics'}
+          onClick={() => setTab('analytics')}
+          className={`min-h-[40px] rounded-lg text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+            tab === 'analytics'
+              ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
+              : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
+          }`}
+        >
+          Analytics
+        </button>
+      </div>
+
+      {tab === 'analytics' ? (
+        <ApiAnalytics
+          keys={keys}
+          missingSecrets={missingSecrets}
+          active={tab === 'analytics'}
+          onReplaceKey={(k) => {
+            setReplaceTarget(k);
+            setEditTarget(null);
+            setAddProviderId(undefined);
+            setAddOpen(true);
+          }}
+          onAddKey={() => openAdd(undefined)}
+          onOpenSharingSetting={onOpenSharingSetting}
+        />
+      ) : (
+        <>
       {bannerVisible && (
         <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 flex items-start gap-3">
           <ShieldCheck className="w-5 h-5 text-[var(--jx-accent)] shrink-0 mt-0.5" />
@@ -231,6 +342,13 @@ export function ApiKeysScreen() {
                     {k.modelCount ? <span>{k.modelCount} models</span> : null}
                     {k.lastUsedAt ? <span>Used {formatRelative(k.lastUsedAt)}</span> : null}
                   </div>
+
+                  {rollup24h[k.id] && rollup24h[k.id].req > 0 && (
+                    <p className="text-[10px] font-mono text-[var(--jx-text-3)]">
+                      24 h: {rollup24h[k.id].req} requests ·{' '}
+                      {Math.round((rollup24h[k.id].ok / rollup24h[k.id].req) * 100)} % ok
+                    </p>
+                  )}
 
                   <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px]">
                     {isTesting ? (
@@ -384,6 +502,8 @@ export function ApiKeysScreen() {
           </button>
         )}
       </div>
+        </>
+      )}
 
       {/* Rename dialog */}
       {renameTarget && (
@@ -466,6 +586,7 @@ export function ApiKeysScreen() {
           const target = deleteTarget;
           setDeleteTarget(null);
           if (target) {
+            trackKey('deleted', target.providerId);
             void deleteKey(target.id).then(() => addToast({ type: 'info', title: 'Key deleted' }));
           }
         }}

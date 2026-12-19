@@ -36,6 +36,7 @@ import type { DeviceTier } from '@/lib/story/deviceTier';
 import { recordPerfEntry, type PerfFailureReason } from '@/lib/story/perfHistory';
 import { buildSceneConfigFromStory } from '@/lib/story/sceneConfig';
 import { logStoryEvent } from '@/lib/story/telemetry';
+import { trackExport, trackFunnel } from '@/lib/ai/usage/share';
 
 const DEFAULT_PREVIEW_SCALE = 0.5;
 const IDLE_AUTO_STOP_MS = 90_000;
@@ -311,6 +312,11 @@ export function useStoryEngine(
 
     engineRunningRef.current = true;
     setEngineRunning(true);
+    try {
+      trackFunnel('preview', storyRef.current.id);
+    } catch {
+      // ignore
+    }
     setLoading(true);
     setError(null);
     setNotice(null);
@@ -639,6 +645,11 @@ export function useStoryEngine(
       setExportProgress(null);
       setError(null);
       setCoolingSec(0);
+      try {
+        trackFunnel('export_start', storyRef.current.id, { res_id: opts.resId, tier: tierName });
+      } catch {
+        // ignore
+      }
 
       // Tear down preview first so only 1 WebGL context exists
       engineRunningRef.current = false;
@@ -788,6 +799,18 @@ export function useStoryEngine(
           tier: tierName,
           heat: heatRef.current,
         });
+        try {
+          trackFunnel('export_ok', curStory.id, { res_id: opts.resId, tier: tierName });
+          trackExport({
+            ok: true,
+            ms: elapsedMs,
+            resId: opts.resId,
+            tier: tierName,
+            setId: curStory.setId,
+          });
+        } catch {
+          // ignore
+        }
         await opts.onFinished({
           blob: result.blob,
           width: result.width,
@@ -847,6 +870,18 @@ export function useStoryEngine(
             },
             e?.message || reason
           );
+          try {
+            trackExport({
+              ok: false,
+              ms: elapsedMs,
+              resId: opts.resId,
+              tier: tierName,
+              setId: curStory.setId,
+              reason,
+            });
+          } catch {
+            // ignore
+          }
         }
       } finally {
         skyRes.v = prevSky;
