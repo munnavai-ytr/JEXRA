@@ -25,6 +25,7 @@ export interface StorySceneData {
   version: 1;
   spec: ShortSpec;
   prompt?: StoryPromptMeta;
+  llmProvider?: string; // provider id only, never an API key
   llmModel?: string; // model id only, never an API key
   video?: StoryVideoMeta; // metadata only; the MP4 blob lives in IndexedDB
 }

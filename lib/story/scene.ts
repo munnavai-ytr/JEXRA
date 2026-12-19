@@ -108,6 +108,10 @@ export function parseStoryScene(
     const prompt = sanitizePrompt(raw.prompt);
     if (prompt) data.prompt = prompt;
 
+    if (typeof raw.llmProvider === 'string' && raw.llmProvider.trim().length > 0) {
+      data.llmProvider = raw.llmProvider.trim();
+    }
+
     if (typeof raw.llmModel === 'string' && raw.llmModel.trim().length > 0) {
       data.llmModel = raw.llmModel.trim();
     }
@@ -133,6 +137,7 @@ export function parseStoryScene(
 export function buildStoryScene(input: {
   spec: ShortSpec;
   prompt?: StoryPromptMeta;
+  llmProvider?: string;
   llmModel?: string;
   video?: StoryVideoMeta;
 }): StorySceneData {
@@ -151,6 +156,9 @@ export function buildStoryScene(input: {
         ? { note: input.prompt.note.trim() }
         : {}),
     };
+  }
+  if (input.llmProvider && input.llmProvider.trim().length > 0) {
+    data.llmProvider = input.llmProvider.trim();
   }
   if (input.llmModel && input.llmModel.trim().length > 0) {
     data.llmModel = input.llmModel.trim();
@@ -173,6 +181,7 @@ export function toProjectPayload(args: {
   id?: string;
   spec: ShortSpec;
   prompt?: StoryPromptMeta;
+  llmProvider?: string;
   llmModel?: string;
   video?: StoryVideoMeta;
   status: ProjectStatus;
@@ -180,6 +189,7 @@ export function toProjectPayload(args: {
   const scene = buildStoryScene({
     spec: args.spec,
     prompt: args.prompt,
+    llmProvider: args.llmProvider,
     llmModel: args.llmModel,
     video: args.video,
   });

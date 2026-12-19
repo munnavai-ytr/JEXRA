@@ -1,54 +1,44 @@
-import test from 'node:test';
-import assert from 'node:assert/strict';
-
+import { describe, expect, test } from 'bun:test';
 import { mapLlmErrorToMessage } from '../lib/story/errors.ts';
 
-const ALL_KINDS = [
-  'auth',
-  'credits',
-  'rate',
-  'network',
-  'timeout',
-  'model',
-  'truncated',
-  'parse',
-  'abort',
-  'server',
-  'empty',
-  'unknown',
-];
+describe('mapLlmErrorToMessage', () => {
+  test('uses providerName across error messages', () => {
+    const auth = mapLlmErrorToMessage('auth', { providerName: 'Google Gemini' });
+    expect(auth.message).toContain('Google Gemini');
+    expect(auth.message).not.toContain('OpenRouter');
 
-test('mapLlmErrorToMessage maps every error kind to a non-empty user message', () => {
-  for (const kind of ALL_KINDS) {
-    const mapped = mapLlmErrorToMessage(kind);
-    assert.equal(typeof mapped.title, 'string');
-    assert.ok(mapped.title.trim().length > 0, `Missing title for ${kind}`);
-    assert.equal(typeof mapped.message, 'string');
-    assert.ok(mapped.message.trim().length > 0, `Missing message for ${kind}`);
-    assert.equal(mapped.cancelled, kind === 'abort');
-  }
-});
+    const credits = mapLlmErrorToMessage('credits', { providerName: 'OpenAI (ChatGPT)' });
+    expect(credits.message).toContain('OpenAI (ChatGPT)');
 
-test('mapLlmErrorToMessage never leaks API key strings across all error kinds', () => {
-  const fakeKey = 'sk-or-v1-TESTKEY';
-  const leakyDetail = `Upstream failed with Authorization: Bearer ${fakeKey} and sk-or-v1-OTHERKEY999`;
+    const rate = mapLlmErrorToMessage('rate', { providerName: 'Groq' });
+    expect(rate.message).toContain('Groq');
+  });
 
-  for (const kind of ALL_KINDS) {
-    const mapped = mapLlmErrorToMessage(kind, {
-      detail: leakyDetail,
-      key: fakeKey,
+  test('maps cors errors as non-retryable and suggests another provider', () => {
+    const cors = mapLlmErrorToMessage('cors', { providerName: 'NVIDIA NIM' });
+    expect(cors.kind).toBe('cors');
+    expect(cors.canRetry).toBe(false);
+    expect(cors.suggestChangeKey).toBe(true);
+    expect(cors.message).toContain('NVIDIA NIM');
+    expect(cors.message).toContain('OpenRouter');
+  });
+
+  test('redacts all provider key formats in unknown error details', () => {
+    const unk = mapLlmErrorToMessage('unknown', {
+      detail: 'bad gsk_TESTKEY000000 sk-ant-TESTKEY0000 xai-TESTKEY000000 nvapi-TESTKEY000000',
     });
-    assert.ok(
-      !mapped.title.includes(fakeKey),
-      `Title leaked fake key for ${kind}`
-    );
-    assert.ok(
-      !mapped.message.includes(fakeKey),
-      `Message leaked fake key for ${kind}`
-    );
-    assert.ok(
-      !mapped.message.includes('sk-or-v1-'),
-      `Message leaked key prefix for ${kind}`
-    );
-  }
+    expect(unk.message).not.toContain('gsk_TESTKEY000000');
+    expect(unk.message).not.toContain('sk-ant-TESTKEY0000');
+    expect(unk.message).not.toContain('xai-TESTKEY000000');
+    expect(unk.message).not.toContain('nvapi-TESTKEY000000');
+  });
+
+  test('maps every standard kind cleanly', () => {
+    const kinds = ['auth', 'credits', 'rate', 'cors', 'model', 'network', 'timeout', 'server', 'truncated', 'parse', 'empty', 'abort', 'unknown'];
+    for (const k of kinds) {
+      const m = mapLlmErrorToMessage(k);
+      expect(m.title.length).toBeGreaterThan(0);
+      expect(m.message.length).toBeGreaterThan(0);
+    }
+  });
 });

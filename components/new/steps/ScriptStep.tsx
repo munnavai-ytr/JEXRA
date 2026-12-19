@@ -24,6 +24,11 @@ export interface RetryStatusInfo {
   remainingSec: number;
 }
 
+export interface SwitchKeyOption {
+  id: string;
+  label: string;
+}
+
 export function ScriptStep({
   busy,
   stage,
@@ -32,10 +37,12 @@ export function ScriptStep({
   retryStatus,
   cooldownSec = 0,
   fallbackModels = [],
+  otherKeys = [],
   onCancel,
   onRetry,
   onChangeKey,
   onPickFallbackModel,
+  onSwitchKey,
   onUseSample,
   onBackToIdea,
 }: {
@@ -46,10 +53,12 @@ export function ScriptStep({
   retryStatus?: RetryStatusInfo | null;
   cooldownSec?: number;
   fallbackModels?: readonly string[];
+  otherKeys?: readonly SwitchKeyOption[];
   onCancel: () => void;
   onRetry: () => void;
   onChangeKey: () => void;
   onPickFallbackModel?: (modelId: string) => void;
+  onSwitchKey?: (keyId: string) => void;
   onUseSample: () => void;
   onBackToIdea: () => void;
 }) {
@@ -153,6 +162,26 @@ export function ScriptStep({
                 className="min-h-[44px] max-w-full px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[11px] font-medium text-[var(--jx-text)] hover:border-[var(--jx-accent)]/60 truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
               >
                 Try with {modelId}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {otherKeys.length > 0 && onSwitchKey && (
+        <div className="space-y-2 pt-2 border-t border-[var(--jx-border)]">
+          <p className="text-[11px] font-medium text-[var(--jx-text-2)]">
+            Or switch to another saved key:
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {otherKeys.slice(0, 3).map((k) => (
+              <button
+                key={k.id}
+                type="button"
+                onClick={() => onSwitchKey(k.id)}
+                className="min-h-[44px] max-w-full px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-accent)]/40 text-[11px] font-medium text-[var(--jx-text)] hover:border-[var(--jx-accent)] truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              >
+                Switch to {k.label}
               </button>
             ))}
           </div>

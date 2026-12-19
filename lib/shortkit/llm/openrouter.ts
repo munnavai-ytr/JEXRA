@@ -4,6 +4,7 @@ export type LlmErrorKind =
   | 'rate'
   | 'server'
   | 'network'
+  | 'cors'
   | 'timeout'
   | 'model'
   | 'truncated'

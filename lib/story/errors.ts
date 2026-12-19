@@ -1,4 +1,5 @@
-import { redactSecret, type LlmErrorKind } from '../shortkit/llm/openrouter.ts';
+import { redactAllSecrets } from '../ai/adapters/shared.ts';
+import type { LlmErrorKind } from '../shortkit/llm/openrouter.ts';
 
 export type StoryLlmErrorKind = LlmErrorKind | 'server' | 'empty' | 'unknown';
 
@@ -13,16 +14,17 @@ export interface MappedStoryError {
 
 export function mapLlmErrorToMessage(
   kind: StoryLlmErrorKind,
-  opts?: { detail?: string; key?: string }
+  opts?: { detail?: string; key?: string; providerName?: string }
 ): MappedStoryError {
-  const safeDetail = opts?.detail ? redactSecret(opts.detail, opts.key).slice(0, 140) : '';
+  const provider = opts?.providerName?.trim() || 'your AI provider';
+  const safeDetail = opts?.detail ? redactAllSecrets(opts.detail, opts.key).slice(0, 140) : '';
 
   switch (kind) {
     case 'auth':
       return {
         kind,
         title: 'Key was rejected',
-        message: 'Key was rejected — check your OpenRouter key and try again.',
+        message: `${provider} rejected your API key — check your key and try again.`,
         suggestChangeKey: true,
         canRetry: true,
         cancelled: false,
@@ -31,7 +33,7 @@ export function mapLlmErrorToMessage(
       return {
         kind,
         title: 'Not enough credits',
-        message: 'Not enough OpenRouter credits — try a free model or add credits.',
+        message: `Not enough ${provider} credits or quota — switch model, switch API key, or add credits.`,
         suggestChangeKey: true,
         canRetry: true,
         cancelled: false,
@@ -40,16 +42,25 @@ export function mapLlmErrorToMessage(
       return {
         kind,
         title: 'Rate limited',
-        message: 'This model is busy right now — wait a moment or try another model.',
+        message: `${provider} is busy right now — wait a moment, try another model, or switch API key.`,
         suggestChangeKey: true,
         canRetry: true,
+        cancelled: false,
+      };
+    case 'cors':
+      return {
+        kind,
+        title: 'Blocked by browser',
+        message: `${provider} doesn't allow direct use from a browser. Use OpenRouter, Gemini or Groq instead.`,
+        suggestChangeKey: true,
+        canRetry: false,
         cancelled: false,
       };
     case 'model':
       return {
         kind,
         title: 'Model not available',
-        message: 'Model not available — choose another model.',
+        message: `Model not available on ${provider} — choose another model.`,
         suggestChangeKey: true,
         canRetry: true,
         cancelled: false,
@@ -58,7 +69,7 @@ export function mapLlmErrorToMessage(
       return {
         kind,
         title: 'Connection problem',
-        message: 'Could not reach OpenRouter. Check your internet connection and try again.',
+        message: `Could not reach ${provider}. Check your internet connection and try again.`,
         suggestChangeKey: false,
         canRetry: true,
         cancelled: false,
@@ -67,7 +78,7 @@ export function mapLlmErrorToMessage(
       return {
         kind,
         title: 'Took too long',
-        message: 'The model timed out before finishing. Try again or pick a faster model.',
+        message: `${provider} timed out before finishing. Try again or pick a faster model.`,
         suggestChangeKey: true,
         canRetry: true,
         cancelled: false,
@@ -76,7 +87,7 @@ export function mapLlmErrorToMessage(
       return {
         kind,
         title: 'Service busy',
-        message: 'OpenRouter is temporarily busy. Please try again in a moment.',
+        message: `${provider} is temporarily busy. Please try again in a moment.`,
         suggestChangeKey: false,
         canRetry: true,
         cancelled: false,

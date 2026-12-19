@@ -1,9 +1,9 @@
 'use client';
 
 import React, { useState } from 'react';
-import { BookOpen, HardDrive, KeyRound, Sparkles, WifiOff } from 'lucide-react';
+import { AlertTriangle, BookOpen, ChevronRight, Cpu, HardDrive, KeyRound, Plus, Sparkles, WifiOff } from 'lucide-react';
+import { ProviderAvatar } from '@/components/settings/keys/ProviderAvatar';
 import { SET_LIST } from '@/lib/shortkit/engine/sets/registry';
-import { maskKey } from '@/lib/shortkit/llm/keyStore';
 import { SAMPLE_SPECS } from '@/lib/shortkit/spec/samples';
 import { LIMITS, type ShortSpec } from '@/lib/shortkit/spec/schema';
 
@@ -22,13 +22,18 @@ export interface IdeaFormValues {
 export function IdeaStep({
   values,
   hasKey,
-  maskedKey,
+  providerId,
+  apiLabel,
+  apiLast4,
+  keyNeedsReentry = false,
   modelId,
   busy,
   isOnline = true,
   hasDraft = false,
   onChange,
-  onOpenKeySheet,
+  onOpenApiPicker,
+  onOpenModelPicker,
+  onAddKey,
   onSubmit,
   onPickSample,
   onOpenVideos,
@@ -36,13 +41,18 @@ export function IdeaStep({
 }: {
   values: IdeaFormValues;
   hasKey: boolean;
-  maskedKey: string;
+  providerId?: string;
+  apiLabel?: string;
+  apiLast4?: string;
+  keyNeedsReentry?: boolean;
   modelId: string;
   busy: boolean;
   isOnline?: boolean;
   hasDraft?: boolean;
   onChange: (patch: Partial<IdeaFormValues>) => void;
-  onOpenKeySheet: () => void;
+  onOpenApiPicker: () => void;
+  onOpenModelPicker: () => void;
+  onAddKey: () => void;
   onSubmit: () => void;
   onPickSample: (spec: ShortSpec) => void;
   onOpenVideos?: () => void;
@@ -67,31 +77,93 @@ export function IdeaStep({
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
       <div className="rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 sm:p-5 space-y-4">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <h1 className="text-lg sm:text-xl font-display font-bold text-[var(--jx-text)] leading-[1.35]">
-              What&apos;s your story idea?
-            </h1>
-            <p className="text-xs text-[var(--jx-text-2)] leading-[1.45] mt-0.5 break-words">
-              আপনার গল্পের আইডিয়া লিখুন — আমরা শর্ট ভিডিওর স্ক্রিপ্ট বানিয়ে দেব।
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onOpenKeySheet}
-            aria-label="OpenRouter key and model settings"
-            className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 shrink-0 hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-          >
-            <KeyRound className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />
-            <span>Key &amp; model</span>
-          </button>
+        <div className="min-w-0">
+          <h1 className="text-lg sm:text-xl font-display font-bold text-[var(--jx-text)] leading-[1.35]">
+            What&apos;s your story idea?
+          </h1>
+          <p className="text-xs text-[var(--jx-text-2)] leading-[1.45] mt-0.5 break-words">
+            আপনার গল্পের আইডিয়া লিখুন — আমরা শর্ট ভিডিওর স্ক্রিপ্ট বানিয়ে দেব।
+          </p>
         </div>
 
-        <div className="text-[11px] font-mono text-[var(--jx-text-2)] truncate">
-          {hasKey
-            ? `Key ${maskedKey || maskKey('connected')} · ${modelId || 'Select model'}`
-            : 'No OpenRouter key yet — we will ask when you tap Write my story'}
-        </div>
+        {/* Compact AI API + Model card */}
+        {hasKey ? (
+          <div className="rounded-2xl bg-[var(--jx-surface-2)]/70 border border-[var(--jx-border)] overflow-hidden divide-y divide-[var(--jx-border)]">
+            <button
+              type="button"
+              onClick={onOpenApiPicker}
+              className="w-full min-h-[48px] px-3 py-2 flex items-center gap-2.5 text-left hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)]"
+            >
+              {providerId ? (
+                <ProviderAvatar providerId={providerId} size="sm" />
+              ) : (
+                <KeyRound className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--jx-text-3)]">
+                  API
+                </div>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-xs font-semibold text-[var(--jx-text)] truncate">
+                    {apiLabel || 'Saved API key'}
+                  </span>
+                  {apiLast4 && (
+                    <span className="text-[11px] font-mono text-[var(--jx-text-3)] shrink-0">
+                      ••••{apiLast4}
+                    </span>
+                  )}
+                  {keyNeedsReentry && (
+                    <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-400 shrink-0">
+                      <AlertTriangle className="w-3 h-3" />
+                      Key needed
+                    </span>
+                  )}
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-[var(--jx-text-3)] shrink-0" />
+            </button>
+
+            <button
+              type="button"
+              onClick={keyNeedsReentry ? onOpenApiPicker : onOpenModelPicker}
+              className="w-full min-h-[48px] px-3 py-2 flex items-center gap-2.5 text-left hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)]"
+            >
+              <div className="w-7 h-7 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] flex items-center justify-center shrink-0">
+                <Cpu className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--jx-text-3)]">
+                  Model
+                </div>
+                <div className="text-xs font-mono font-medium text-[var(--jx-text)] truncate">
+                  {modelId || 'Select model'}
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-[var(--jx-text-3)] shrink-0" />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={onAddKey}
+            className="w-full min-h-[48px] px-3.5 rounded-2xl bg-[var(--jx-surface-2)] border border-dashed border-[var(--jx-accent)]/60 flex items-center justify-between gap-2 text-left hover:bg-[var(--jx-surface-2)]/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          >
+            <span className="inline-flex items-center gap-2.5 min-w-0">
+              <span className="w-8 h-8 rounded-xl bg-[var(--jx-accent)]/15 text-[var(--jx-accent)] flex items-center justify-center shrink-0">
+                <Plus className="w-4 h-4" />
+              </span>
+              <span className="min-w-0">
+                <span className="block text-xs font-semibold text-[var(--jx-text)]">
+                  Add API key to start
+                </span>
+                <span className="block text-[11px] text-[var(--jx-text-2)] truncate">
+                  Gemini, ChatGPT, Claude, OpenRouter, Groq &amp; more
+                </span>
+              </span>
+            </span>
+            <ChevronRight className="w-4 h-4 text-[var(--jx-text-3)] shrink-0" />
+          </button>
+        )}
 
         {!isOnline && (
           <div

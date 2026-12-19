@@ -8,10 +8,15 @@ import {
   readInterruptedJob,
   type ActiveJobRecord,
 } from '@/lib/shortkit/engine/jobStorage';
+import { createChatClient } from '@/lib/ai/client';
+import { keyVault } from '@/lib/ai/keyVault';
+import { defaultModelFor, getCachedModelEntry } from '@/lib/ai/models';
+import { getProvider } from '@/lib/ai/providers';
+import type { SavedKey } from '@/lib/ai/types';
+import { useAiStore } from '@/lib/ai/useAiStore';
 import { generateShortSpec, type GenerateStage } from '@/lib/shortkit/llm/generate';
-import { getKey, getModel, maskKey, setModel } from '@/lib/shortkit/llm/keyStore';
-import { getCachedModels, LlmError } from '@/lib/shortkit/llm/openrouter';
-import { getFallbackModels, withRetry } from '@/lib/shortkit/llm/resilience';
+import { LlmError } from '@/lib/shortkit/llm/openrouter';
+import { withRetry } from '@/lib/shortkit/llm/resilience';
 import { SpecError } from '@/lib/shortkit/spec/issues';
 import { SAMPLE_SPECS } from '@/lib/shortkit/spec/samples';
 import { LIMITS, type ShortSpec } from '@/lib/shortkit/spec/schema';
@@ -46,8 +51,10 @@ import {
   saveProjectWithLocalMirror,
 } from '@/services/supabase';
 import { useAppStore } from '@/store/useAppStore';
-import { KeySetupSheet } from './KeySetupSheet';
+import { AddKeyFlow } from '@/components/settings/keys/AddKeyFlow';
+import { KeyPickerSheet } from './KeyPickerSheet';
 import { LeaveConfirmSheet } from './LeaveConfirmSheet';
+import { ModelPickerSheet } from './ModelPickerSheet';
 import { StoryErrorBoundary } from './StoryErrorBoundary';
 import { StoryStage } from './StoryStage';
 import { StoryStepper, type WizardStep } from './StoryStepper';
@@ -73,6 +80,7 @@ interface WizardState {
   ideaForm: IdeaFormValues;
   spec: ShortSpec | null;
   evaluation: SpecEvaluation | null;
+  llmProvider: string | null;
   llmModel: string | null;
   dirty: boolean;
   genBusy: boolean;
@@ -100,6 +108,7 @@ const INITIAL_STATE: WizardState = {
   ideaForm: DEFAULT_IDEA_FORM,
   spec: null,
   evaluation: null,
+  llmProvider: null,
   llmModel: null,
   dirty: false,
   genBusy: false,
@@ -117,7 +126,13 @@ type WizardAction =
   | { type: 'SET_STEP'; step: WizardStep }
   | { type: 'START_GEN' }
   | { type: 'GEN_PROGRESS'; stage: GenerateStage }
-  | { type: 'GEN_SUCCESS'; spec: ShortSpec; evaluation: SpecEvaluation; llmModel: string }
+  | {
+      type: 'GEN_SUCCESS';
+      spec: ShortSpec;
+      evaluation: SpecEvaluation;
+      llmProvider: string;
+      llmModel: string;
+    }
   | { type: 'GEN_ERROR'; error: MappedStoryError }
   | { type: 'LOAD_SAMPLE'; spec: ShortSpec; evaluation: SpecEvaluation }
   | {
@@ -126,6 +141,7 @@ type WizardAction =
       spec: ShortSpec;
       evaluation: SpecEvaluation;
       prompt?: StoryPromptMeta;
+      llmProvider?: string;
       llmModel?: string;
       videoMeta?: StoryVideoMeta;
       videoBlob: Blob | null;
@@ -182,6 +198,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
         genError: null,
         spec: action.spec,
         evaluation: action.evaluation,
+        llmProvider: action.llmProvider,
         llmModel: action.llmModel,
         dirty: true,
         videoBlob: null,
@@ -198,6 +215,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
         projectId: null,
         spec: action.spec,
         evaluation: action.evaluation,
+        llmProvider: null,
         llmModel: null,
         dirty: true,
         videoBlob: null,
@@ -221,6 +239,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
               note: action.prompt.note ?? '',
             }
           : state.ideaForm,
+        llmProvider: action.llmProvider ?? null,
         llmModel: action.llmModel ?? null,
         videoMeta: action.videoMeta ?? null,
         videoBlob: action.videoBlob,
@@ -277,9 +296,21 @@ export function StoryWizard() {
   const setProjects = useAppStore((s) => s.setProjects);
   const addToast = useAppStore((s) => s.addToast);
 
+  const aiKeys = useAiStore((s) => s.keys);
+  const aiMissingSecrets = useAiStore((s) => s.missingSecrets);
+  const activeKeyId = useAiStore((s) => s.activeKeyId);
+  const lastModelId = useAiStore((s) => s.lastModelId);
+  const hydrateAi = useAiStore((s) => s.hydrate);
+  const setActiveKey = useAiStore((s) => s.setActiveKey);
+  const setActiveModel = useAiStore((s) => s.setActiveModel);
+  const recordTest = useAiStore((s) => s.recordTest);
+  const touchKeyUsed = useAiStore((s) => s.touchKeyUsed);
+
   const [state, dispatch] = useReducer(reducer, INITIAL_STATE);
-  const [keyVersion, setKeyVersion] = useState(0);
-  const [keySheetOpen, setKeySheetOpen] = useState(false);
+  const [keyPickerOpen, setKeyPickerOpen] = useState(false);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [addKeyOpen, setAddKeyOpen] = useState(false);
+  const [replaceKeyTarget, setReplaceKeyTarget] = useState<SavedKey | null>(null);
   const [videosOpen, setVideosOpen] = useState(false);
   const [autoGenerateAfterKey, setAutoGenerateAfterKey] = useState(false);
   const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
@@ -339,14 +370,36 @@ export function StoryWizard() {
     setCooldownSec(0);
   }, []);
 
-  const currentKey = useMemo(() => {
-    void keyVersion;
-    return typeof window === 'undefined' ? '' : getKey();
-  }, [keyVersion]);
+  useEffect(() => {
+    void hydrateAi();
+  }, [hydrateAi]);
+
+  const activeSavedKey = useMemo(
+    () => (activeKeyId ? aiKeys.find((k) => k.id === activeKeyId) ?? null : null),
+    [activeKeyId, aiKeys]
+  );
+  const activeKeyMissingSecret = Boolean(activeSavedKey && aiMissingSecrets[activeSavedKey.id]);
   const currentModel = useMemo(() => {
-    void keyVersion;
-    return typeof window === 'undefined' ? '' : getModel();
-  }, [keyVersion]);
+    if (lastModelId && lastModelId.trim()) return lastModelId.trim();
+    if (activeSavedKey?.lastModelId) return activeSavedKey.lastModelId;
+    if (activeSavedKey?.manualModelId) return activeSavedKey.manualModelId;
+    if (activeSavedKey) {
+      const cached = getCachedModelEntry(activeSavedKey.id);
+      if (cached && cached.models.length > 0) {
+        return defaultModelFor(activeSavedKey.providerId, cached.models);
+      }
+      const stat = getProvider(activeSavedKey.providerId).staticModels?.[0];
+      if (stat) return stat;
+    }
+    return '';
+  }, [activeSavedKey, lastModelId]);
+  const otherReadyKeys = useMemo(
+    () =>
+      aiKeys
+        .filter((k) => k.id !== activeSavedKey?.id && !aiMissingSecrets[k.id])
+        .map((k) => ({ id: k.id, label: k.label })),
+    [activeSavedKey?.id, aiKeys, aiMissingSecrets]
+  );
 
   // Track browser online/offline state
   useEffect(() => {
@@ -540,6 +593,7 @@ export function StoryWizard() {
           story: parsed.story,
         },
         prompt: parsed.data.prompt,
+        llmProvider: parsed.data.llmProvider,
         llmModel: parsed.data.llmModel,
         videoMeta: parsed.data.video,
         videoBlob: blob,
@@ -565,7 +619,7 @@ export function StoryWizard() {
   }, [state.spec, state.step]);
 
   const runGeneration = useCallback(
-    async (keyOverride?: string, modelOverride?: string) => {
+    async (keyOverride?: SavedKey | null, modelOverride?: string) => {
       if (genInFlightRef.current) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         setFallbackModels([]);
@@ -578,11 +632,39 @@ export function StoryWizard() {
         return;
       }
 
-      const key = (keyOverride ?? getKey()).trim();
-      const model = (modelOverride ?? getModel()).trim();
-      if (!key || !model) {
+      const targetKey = keyOverride ?? activeSavedKey;
+      if (!targetKey) {
         setAutoGenerateAfterKey(true);
-        setKeySheetOpen(true);
+        setReplaceKeyTarget(null);
+        setAddKeyOpen(true);
+        return;
+      }
+
+      const providerDef = getProvider(targetKey.providerId);
+      const providerLabel =
+        targetKey.providerId === 'custom' ? targetKey.label || 'Custom provider' : providerDef.name;
+
+      const secret = await keyVault.getSecret(targetKey.id);
+      if (!secret) {
+        setAutoGenerateAfterKey(true);
+        setReplaceKeyTarget(targetKey);
+        setAddKeyOpen(true);
+        return;
+      }
+
+      let model = (modelOverride ?? currentModel).trim();
+      if (!model) {
+        const cached = getCachedModelEntry(targetKey.id);
+        if (cached && cached.models.length > 0) {
+          model = defaultModelFor(targetKey.providerId, cached.models);
+        } else if (targetKey.manualModelId) {
+          model = targetKey.manualModelId.trim();
+        } else if (providerDef.staticModels?.[0]) {
+          model = providerDef.staticModels[0];
+        }
+      }
+      if (!model) {
+        setModelPickerOpen(true);
         return;
       }
 
@@ -593,6 +675,7 @@ export function StoryWizard() {
       const controller = new AbortController();
       abortRef.current = controller;
 
+      const client = createChatClient(targetKey, secret);
       const genStartMs = performance.now();
       let retryAttemptsMade = 0;
 
@@ -601,7 +684,7 @@ export function StoryWizard() {
         const res = await withRetry(
           () =>
             generateShortSpec({
-              key,
+              client,
               model,
               idea: state.ideaForm.idea.trim(),
               seconds: state.ideaForm.seconds,
@@ -623,6 +706,7 @@ export function StoryWizard() {
             onRetry: (info) => {
               retryAttemptsMade = info.attempt;
               logStoryEvent('story_llm', 'LLM_RETRY', 'info', {
+                provider: targetKey.providerId,
                 model,
                 kind: info.kind,
                 status: info.status,
@@ -648,8 +732,11 @@ export function StoryWizard() {
         );
         clearRetryTimer();
         clearCooldown();
+        void touchKeyUsed(targetKey.id, model);
+        void recordTest(targetKey.id, { ok: true });
         if (res.attempts > 1) {
           logStoryEvent('story_llm', 'LLM_REPAIR_USED', 'info', {
+            provider: targetKey.providerId,
             model,
             attempts: res.attempts,
             ms: Math.round(performance.now() - genStartMs),
@@ -667,6 +754,7 @@ export function StoryWizard() {
             report: res.report,
             story: res.story,
           },
+          llmProvider: targetKey.providerId,
           llmModel: model,
         });
       } catch (err) {
@@ -680,25 +768,50 @@ export function StoryWizard() {
           if (err.kind === 'rate') {
             startCooldown(err.retryAfterSec ?? 15);
           }
-          if (err.kind === 'rate' || err.kind === 'model' || err.kind === 'credits') {
-            setFallbackModels(getFallbackModels(model, getCachedModels(), 3));
+          if (err.kind === 'auth' || err.kind === 'cors') {
+            void recordTest(targetKey.id, { ok: false, error: err.message });
           }
-          logStoryEvent('story_llm', 'LLM_FAILED', 'error', {
-            model,
-            kind: err.kind,
-            status: err.status,
-            attempts: retryAttemptsMade + 1,
-            ms: elapsedMs,
-            retryAfterSec: err.retryAfterSec,
-          });
+          if (err.kind === 'rate' || err.kind === 'model' || err.kind === 'credits') {
+            const cached = getCachedModelEntry(targetKey.id)?.models ?? [];
+            const alternatives = [
+              ...cached.filter((m) => m.chat && m.recommended && m.id !== model),
+              ...cached.filter((m) => m.chat && m.free && !m.recommended && m.id !== model),
+              ...cached.filter((m) => m.chat && !m.free && !m.recommended && m.id !== model),
+            ];
+            const uniq: string[] = [];
+            for (const m of alternatives) {
+              if (uniq.length >= 3) break;
+              if (!uniq.includes(m.id)) uniq.push(m.id);
+            }
+            setFallbackModels(uniq);
+          }
+          logStoryEvent(
+            'story_llm',
+            err.kind === 'cors' ? 'CORS_BLOCKED' : 'LLM_FAILED',
+            err.kind === 'cors' ? 'warn' : 'error',
+            {
+              provider: targetKey.providerId,
+              model,
+              kind: err.kind,
+              status: err.status,
+              attempts: retryAttemptsMade + 1,
+              ms: elapsedMs,
+              retryAfterSec: err.retryAfterSec,
+            }
+          );
           dispatch({
             type: 'GEN_ERROR',
-            error: mapLlmErrorToMessage(err.kind, { detail: err.message, key }),
+            error: mapLlmErrorToMessage(err.kind, {
+              detail: err.message,
+              key: secret,
+              providerName: providerLabel,
+            }),
           });
           return;
         }
         if (err instanceof SpecError) {
           logStoryEvent('story_llm', 'LLM_FAILED', 'error', {
+            provider: targetKey.providerId,
             model,
             kind: 'parse',
             attempts: retryAttemptsMade + 1,
@@ -706,11 +819,16 @@ export function StoryWizard() {
           });
           dispatch({
             type: 'GEN_ERROR',
-            error: mapLlmErrorToMessage('parse', { detail: err.message, key }),
+            error: mapLlmErrorToMessage('parse', {
+              detail: err.message,
+              key: secret,
+              providerName: providerLabel,
+            }),
           });
           return;
         }
         logStoryEvent('story_llm', 'LLM_FAILED', 'error', {
+          provider: targetKey.providerId,
           model,
           kind: 'unknown',
           attempts: retryAttemptsMade + 1,
@@ -720,22 +838,47 @@ export function StoryWizard() {
           type: 'GEN_ERROR',
           error: mapLlmErrorToMessage('unknown', {
             detail: err instanceof Error ? err.message : undefined,
-            key,
+            key: secret,
+            providerName: providerLabel,
           }),
         });
       } finally {
         genInFlightRef.current = false;
       }
     },
-    [clearCooldown, clearRetryTimer, startCooldown, state.ideaForm]
+    [
+      activeSavedKey,
+      clearCooldown,
+      clearRetryTimer,
+      currentModel,
+      recordTest,
+      startCooldown,
+      state.ideaForm,
+      touchKeyUsed,
+    ]
   );
 
   const handlePickFallbackModel = (nextModel: string) => {
-    setModel(nextModel);
-    setKeyVersion((v) => v + 1);
+    setActiveModel(nextModel);
     clearCooldown();
     setFallbackModels([]);
-    void runGeneration(undefined, nextModel);
+    void runGeneration(activeSavedKey, nextModel);
+  };
+
+  const handleSwitchKey = (nextKeyId: string) => {
+    const nextKey = aiKeys.find((k) => k.id === nextKeyId);
+    if (!nextKey) return;
+    const cached = getCachedModelEntry(nextKey.id);
+    const nextModel =
+      nextKey.lastModelId ??
+      nextKey.manualModelId ??
+      (cached && cached.models.length > 0
+        ? defaultModelFor(nextKey.providerId, cached.models)
+        : getProvider(nextKey.providerId).staticModels?.[0] ?? '');
+    setActiveKey(nextKey.id, nextModel || null);
+    clearCooldown();
+    setFallbackModels([]);
+    void runGeneration(nextKey, nextModel || undefined);
   };
 
   const handleIdeaSubmit = () => {
@@ -743,20 +886,29 @@ export function StoryWizard() {
       addToast({ type: 'warning', title: "You're offline — try a sample story or reconnect." });
       return;
     }
-    if (!getKey().trim() || !getModel().trim()) {
+    if (!activeSavedKey) {
       setAutoGenerateAfterKey(true);
-      setKeySheetOpen(true);
+      setReplaceKeyTarget(null);
+      setAddKeyOpen(true);
+      return;
+    }
+    if (activeKeyMissingSecret) {
+      setAutoGenerateAfterKey(true);
+      setReplaceKeyTarget(activeSavedKey);
+      setAddKeyOpen(true);
       return;
     }
     void runGeneration();
   };
 
-  const handleKeySaved = (args: { key: string; model: string }) => {
-    setKeyVersion((v) => v + 1);
-    setKeySheetOpen(false);
+  const handleKeyFlowSaved = (savedKey: SavedKey, suggestedModelId?: string) => {
+    const chosenModel = suggestedModelId || savedKey.lastModelId || savedKey.manualModelId || '';
+    setActiveKey(savedKey.id, chosenModel || null);
+    setAddKeyOpen(false);
+    setReplaceKeyTarget(null);
     if (autoGenerateAfterKey) {
       setAutoGenerateAfterKey(false);
-      void runGeneration(args.key, args.model);
+      void runGeneration(savedKey, chosenModel || undefined);
     }
   };
 
@@ -797,6 +949,7 @@ export function StoryWizard() {
               ...(state.ideaForm.note.trim() ? { note: state.ideaForm.note.trim() } : {}),
             }
           : undefined,
+        llmProvider: state.llmProvider ?? undefined,
         llmModel: state.llmModel ?? undefined,
         video: state.videoMeta ?? undefined,
         status: state.videoMeta ? 'ready' : 'draft',
@@ -826,7 +979,7 @@ export function StoryWizard() {
         message: err instanceof Error ? err.message : 'Could not save draft.',
       });
     }
-  }, [addToast, state.ideaForm, state.llmModel, state.projectId, state.spec, state.videoMeta, upsertStoreProject, user]);
+  }, [addToast, state.ideaForm, state.llmModel, state.llmProvider, state.projectId, state.spec, state.videoMeta, upsertStoreProject, user]);
 
   const handleExportFinished = useCallback(
     async (res: ExportFinishedPayload) => {
@@ -858,6 +1011,7 @@ export function StoryWizard() {
                   ...(state.ideaForm.note.trim() ? { note: state.ideaForm.note.trim() } : {}),
                 }
               : undefined,
+            llmProvider: state.llmProvider ?? undefined,
             llmModel: state.llmModel ?? undefined,
             video: meta,
             status: 'ready',
@@ -919,7 +1073,7 @@ export function StoryWizard() {
         projectId: finalId,
       });
     },
-    [addToast, state.ideaForm, state.llmModel, state.projectId, state.spec, upsertStoreProject, user]
+    [addToast, state.ideaForm, state.llmModel, state.llmProvider, state.projectId, state.spec, upsertStoreProject, user]
   );
 
   const handleTitleChange = (title: string) => {
@@ -1118,16 +1272,28 @@ export function StoryWizard() {
       {state.step === 'idea' && (
         <IdeaStep
           values={state.ideaForm}
-          hasKey={Boolean(currentKey)}
-          maskedKey={maskKey(currentKey)}
+          hasKey={Boolean(activeSavedKey)}
+          providerId={activeSavedKey?.providerId}
+          apiLabel={activeSavedKey?.label}
+          apiLast4={activeSavedKey?.last4}
+          keyNeedsReentry={activeKeyMissingSecret}
           modelId={currentModel}
           busy={state.genBusy}
           isOnline={isOnline}
           hasDraft={Boolean(state.ideaForm.idea.trim() || state.spec)}
           onChange={(patch) => dispatch({ type: 'PATCH_IDEA', patch })}
-          onOpenKeySheet={() => {
+          onOpenApiPicker={() => {
             setAutoGenerateAfterKey(false);
-            setKeySheetOpen(true);
+            setKeyPickerOpen(true);
+          }}
+          onOpenModelPicker={() => {
+            setAutoGenerateAfterKey(false);
+            setModelPickerOpen(true);
+          }}
+          onAddKey={() => {
+            setAutoGenerateAfterKey(false);
+            setReplaceKeyTarget(null);
+            setAddKeyOpen(true);
           }}
           onSubmit={handleIdeaSubmit}
           onPickSample={handlePickSample}
@@ -1150,16 +1316,18 @@ export function StoryWizard() {
           retryStatus={retryStatus}
           cooldownSec={cooldownSec}
           fallbackModels={fallbackModels}
+          otherKeys={otherReadyKeys}
           onCancel={() => {
             clearRetryTimer();
             abortRef.current?.abort();
           }}
           onRetry={() => void runGeneration()}
           onChangeKey={() => {
-            setAutoGenerateAfterKey(true);
-            setKeySheetOpen(true);
+            setAutoGenerateAfterKey(false);
+            setKeyPickerOpen(true);
           }}
           onPickFallbackModel={handlePickFallbackModel}
+          onSwitchKey={handleSwitchKey}
           onUseSample={() => handlePickSample(SAMPLE_SPECS[0])}
           onBackToIdea={() => dispatch({ type: 'SET_STEP', step: 'idea' })}
         />
@@ -1229,14 +1397,55 @@ export function StoryWizard() {
 
       <VideosSheet open={videosOpen} onClose={() => setVideosOpen(false)} />
 
-      <KeySetupSheet
-        open={keySheetOpen}
+      <KeyPickerSheet
+        open={keyPickerOpen}
+        keys={aiKeys}
+        missingSecrets={aiMissingSecrets}
+        activeKeyId={activeKeyId}
+        onSelect={(k) => {
+          const cached = getCachedModelEntry(k.id);
+          const nextModel =
+            k.lastModelId ??
+            k.manualModelId ??
+            (cached && cached.models.length > 0
+              ? defaultModelFor(k.providerId, cached.models)
+              : getProvider(k.providerId).staticModels?.[0] ?? null);
+          setActiveKey(k.id, nextModel);
+          if (aiMissingSecrets[k.id]) {
+            setReplaceKeyTarget(k);
+            setAddKeyOpen(true);
+          }
+        }}
+        onAddKey={() => {
+          setReplaceKeyTarget(null);
+          setAddKeyOpen(true);
+        }}
+        onClose={() => setKeyPickerOpen(false)}
+      />
+
+      <ModelPickerSheet
+        open={modelPickerOpen}
+        savedKey={activeSavedKey}
+        selectedModelId={currentModel}
+        onSelect={(modelId) => {
+          setActiveModel(modelId);
+        }}
+        onRequestReplaceKey={(k) => {
+          setReplaceKeyTarget(k);
+          setAddKeyOpen(true);
+        }}
+        onClose={() => setModelPickerOpen(false)}
+      />
+
+      <AddKeyFlow
+        open={addKeyOpen}
+        replaceKey={replaceKeyTarget}
+        onSaved={handleKeyFlowSaved}
         onClose={() => {
-          setKeySheetOpen(false);
+          setAddKeyOpen(false);
+          setReplaceKeyTarget(null);
           setAutoGenerateAfterKey(false);
         }}
-        onSaved={handleKeySaved}
-        submitLabel={autoGenerateAfterKey ? 'Save & write story' : 'Save key & model'}
       />
 
       <LeaveConfirmSheet

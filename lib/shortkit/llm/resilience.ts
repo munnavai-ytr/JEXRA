@@ -87,7 +87,7 @@ export function computeRetryDelayMs(
 
 /**
  * Runs an async LLM task with bounded retries for transient errors only:
- * 'rate', 'server', 'network', 'timeout'. Never retries auth/credits/model/truncated/parse/abort.
+ * 'rate', 'server', 'network', 'timeout'. Never retries auth/credits/cors/model/truncated/parse/abort.
  */
 export async function withRetry<T>(
   fn: (attemptIndex: number) => Promise<T>,

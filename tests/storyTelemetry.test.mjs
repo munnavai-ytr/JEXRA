@@ -150,3 +150,34 @@ test('redaction strips OpenRouter, generic sk-, Bearer, and Gemini keys in telem
   assert.equal(detail.nested.orKey, '[REDACTED_KEY]');
   assert.equal(detail.nested.authHeader, '[REDACTED_KEY]');
 });
+
+test('telemetry whitelists provider and redacts all multi-provider key prefixes', () => {
+  const cleaned = sanitizeTelemetryDetail({
+    provider: 'groq',
+    model: 'llama-3.3-70b',
+    label: 'My private nickname',
+    baseUrl: 'https://private.example.com/v1',
+  });
+  assert.equal(cleaned.provider, 'groq');
+  assert.equal('label' in cleaned, false);
+  assert.equal('baseUrl' in cleaned, false);
+
+  const sample =
+    'gsk_TESTKEY000000 xai-TESTKEY000000 sk-ant-TESTKEY0000 pplx-TESTKEY000000 hf_TESTKEY000000 csk-TESTKEY000000 fw_TESTKEY000000 nvapi-TESTKEY000000';
+  const tele = sanitizeTelemetryString(sample, 400);
+  const log = sanitizeErrorDetail({ msg: sample });
+
+  for (const fake of [
+    'gsk_TESTKEY000000',
+    'xai-TESTKEY000000',
+    'sk-ant-TESTKEY0000',
+    'pplx-TESTKEY000000',
+    'hf_TESTKEY000000',
+    'csk-TESTKEY000000',
+    'fw_TESTKEY000000',
+    'nvapi-TESTKEY000000',
+  ]) {
+    assert.ok(!tele.includes(fake), `telemetry leaked ${fake}`);
+    assert.ok(!String(log?.msg ?? '').includes(fake), `errorLogger leaked ${fake}`);
+  }
+});

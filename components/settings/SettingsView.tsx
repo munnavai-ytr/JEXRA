@@ -12,6 +12,7 @@ import {
   Copy,
   Film,
   HardDrive,
+  KeyRound,
   Loader2,
   LogOut,
   Palette,
@@ -29,6 +30,7 @@ import {
   updateUserProfile,
 } from '@/services/supabase';
 import { useAppStore } from '@/store/useAppStore';
+import { useAiStore } from '@/lib/ai/useAiStore';
 import { ThemePreference, VideoFps, VideoResolution } from '@/lib/types';
 import { PWAInstallButton } from '@/components/PWAInstallButton';
 import { Skeleton } from '@/components/Skeleton';
@@ -55,10 +57,24 @@ const SettingsDeveloperSection = dynamic(
   }
 );
 
+const ApiKeysScreen = dynamic(
+  () => import('./keys/ApiKeysScreen').then((mod) => mod.ApiKeysScreen),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="space-y-3">
+        <Skeleton className="h-20 w-full rounded-[18px]" />
+        <Skeleton className="h-16 w-full rounded-[18px]" />
+      </div>
+    ),
+  }
+);
+
 type SubScreenId =
   | 'account'
   | 'video'
   | 'appearance'
+  | 'keys'
   | 'storage'
   | 'diagnostics';
 
@@ -72,6 +88,7 @@ const SUB_SCREEN_META: Record<SubScreenId, { title: string; subtitle?: string }>
   account: { title: 'Account & Profile', subtitle: 'Profile details and connected accounts' },
   video: { title: 'Video defaults', subtitle: 'Resolution, frame rate, and device mode' },
   appearance: { title: 'Appearance', subtitle: 'Theme on this device' },
+  keys: { title: 'API Keys', subtitle: 'Saved providers stored encrypted on this device' },
   storage: { title: 'Data & Storage', subtitle: 'Local cache, sync, and app install' },
   diagnostics: { title: 'Diagnostics', subtitle: 'Image source test' },
 };
@@ -89,6 +106,14 @@ export function SettingsView() {
   const setProfile = useAppStore((s) => s.setProfile);
   const clearLocalCaches = useAppStore((s) => s.clearLocalCaches);
   const addToast = useAppStore((s) => s.addToast);
+
+  const aiKeys = useAiStore((s) => s.keys);
+  const aiMissingSecrets = useAiStore((s) => s.missingSecrets);
+  const hydrateAi = useAiStore((s) => s.hydrate);
+  useEffect(() => {
+    void hydrateAi();
+  }, [hydrateAi]);
+  const aiHasWarning = aiKeys.some((k) => Boolean(aiMissingSecrets[k.id]) || k.status === 'bad');
 
   // Telegram-style sub-screen stack + browser/Android back button integration
   const [activeSubScreen, setActiveSubScreen] = useState<SubScreenId | null>(null);
@@ -483,6 +508,25 @@ export function SettingsView() {
             icon={<Palette className="w-4 h-4 text-[var(--jx-accent)]" />}
             title="Appearance"
             value={themeLabel}
+          />
+        </SettingsGroup>
+
+        {/* AI Group */}
+        <SettingsGroup label="AI">
+          <SettingsRow
+            onClick={() => openSubScreen('keys')}
+            icon={<KeyRound className="w-4 h-4 text-[var(--jx-accent)]" />}
+            title="API Keys"
+            subtitle="Gemini, OpenAI, Claude, OpenRouter, Groq & more"
+            value={aiKeys.length === 0 ? 'Add key' : `${aiKeys.length} saved`}
+            badge={
+              aiHasWarning ? (
+                <span
+                  aria-label="Key needs attention"
+                  className="w-2 h-2 rounded-full bg-amber-500 shrink-0"
+                />
+              ) : undefined
+            }
           />
         </SettingsGroup>
 
@@ -955,6 +999,8 @@ export function SettingsView() {
             </div>
           </div>
         )}
+
+        {renderedSubScreen === 'keys' && <ApiKeysScreen />}
       </SubScreenShell>
 
       {/* Smooth Draggable Confirm Bottom Sheet */}

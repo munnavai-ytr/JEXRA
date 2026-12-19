@@ -6,6 +6,8 @@ export type StoryTelemetryCode =
   | 'LLM_FAILED'
   | 'LLM_RETRY'
   | 'LLM_REPAIR_USED'
+  | 'CORS_BLOCKED'
+  | 'KEY_TEST_FAILED'
   | 'ENGINE_START_FAILED'
   | 'ENGINE_WATCHDOG'
   | 'CONTEXT_LOST'
@@ -19,6 +21,7 @@ export type StoryTelemetryCode =
   | 'UI_CRASH';
 
 export interface StoryTelemetryDetail {
+  provider?: string;
   model?: string;
   status?: number;
   kind?: string;
@@ -44,6 +47,7 @@ export interface StoryTelemetryEvent {
 }
 
 const WHITELIST_KEYS = new Set<string>([
+  'provider',
   'model',
   'status',
   'kind',
@@ -66,14 +70,18 @@ export const DUPLICATE_WINDOW_MS = 60_000;
 
 const GEMINI_KEY_RE = /\bAIza[0-9A-Za-z_-]{16,}\b/g;
 const OPENROUTER_KEY_RE = /\bsk-or-v1-[A-Za-z0-9_-]{8,}\b/g;
+const ANTHROPIC_KEY_RE = /\bsk-ant-[A-Za-z0-9_-]{8,}\b/g;
 const GENERIC_SK_KEY_RE = /\bsk-[A-Za-z0-9_-]{20,}\b/g;
+const PROVIDER_PREFIX_KEY_RE = /\b(?:gsk_|xai-|pplx-|hf_|csk-|fw_|nvapi-)[A-Za-z0-9_-]{12,}\b/g;
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 
 export function sanitizeTelemetryString(value: string, maxLen = MAX_STR_LEN): string {
   const redacted = value
     .replace(GEMINI_KEY_RE, '[REDACTED_KEY]')
     .replace(OPENROUTER_KEY_RE, '[REDACTED_KEY]')
+    .replace(ANTHROPIC_KEY_RE, '[REDACTED_KEY]')
     .replace(GENERIC_SK_KEY_RE, '[REDACTED_KEY]')
+    .replace(PROVIDER_PREFIX_KEY_RE, '[REDACTED_KEY]')
     .replace(BEARER_RE, '[REDACTED_KEY]');
   return redacted.length > maxLen ? `${redacted.slice(0, maxLen - 3)}...` : redacted;
 }

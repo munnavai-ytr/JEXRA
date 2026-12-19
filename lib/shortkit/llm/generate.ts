@@ -4,6 +4,7 @@ import { SpecError, type SpecIssue } from '../spec/issues';
 import { normalizeSpec } from '../spec/normalize';
 import { parseSpec, type ShortSpec } from '../spec/schema';
 import { validateSpec } from '../spec/validate';
+import type { ChatClient } from '../../ai/types';
 import { extractJson } from './extractJson';
 import { chat, LlmError, type ChatMessage } from './openrouter';
 import { buildMessages } from './prompt';
@@ -11,7 +12,9 @@ import { buildMessages } from './prompt';
 export type GenerateStage = 'generating' | 'repairing' | 'compiling' | 'done';
 
 export interface GenerateInput {
-  key: string;
+  /** Multi-provider ChatClient (preferred). When omitted, falls back to legacy OpenRouter `key`. */
+  client?: ChatClient;
+  key?: string;
   model: string;
   idea: string;
   seconds: number;
@@ -62,13 +65,20 @@ export async function generateShortSpec(input: GenerateInput): Promise<GenerateR
       attempt === 1 ? 'Asking model for ShortSpec JSON…' : `Repair attempt ${attempt - 1}/2…`
     );
 
-    const { content } = await chat({
-      key: input.key,
-      model: input.model,
-      messages,
-      signal: input.signal,
-      fetchImpl: input.fetchImpl,
-    });
+    const { content } = input.client
+      ? await input.client.chat({
+          model: input.model,
+          messages,
+          signal: input.signal,
+          fetchImpl: input.fetchImpl,
+        })
+      : await chat({
+          key: input.key ?? '',
+          model: input.model,
+          messages,
+          signal: input.signal,
+          fetchImpl: input.fetchImpl,
+        });
     lastRaw = content;
 
     const extracted = extractJson(content);

@@ -10,9 +10,9 @@ This document describes the user-facing Story Video create flow mounted at `/new
      │  └─ "Try a sample story" ──────────────────────────┐
      ▼                                                    │
   [2. Script]                                             │
-     │  Calls OpenRouter with the user's local key        │
+     │  Calls the selected AI provider with local key     │
      │  (validate → normalize → compile ShortSpec)        │
-     │  Error? Retry / Change key / Use sample / Edit     │
+     │  Error? Retry / Switch model / Switch key / Sample │
      ▼                                                    ▼
   [3. Review]  ◄─────────────────────────── Opened from /profile (?project=<id>)
      │  Edit title, compatible place, time of day, lines
@@ -47,7 +47,8 @@ Story projects use the existing `projects` table / local mirror without any sche
     "preferredSetId": "auto | <setId>",
     "note": "optional string (dropped first if serialized scene >= 100 KB)"
   },
-  "llmModel": "optional OpenRouter model id",
+  "llmProvider": "optional provider id (e.g. gemini, openai, openrouter)",
+  "llmModel": "optional model id",
   "video": {
     "exportedAt": "ISO timestamp",
     "width": 360,
@@ -66,7 +67,7 @@ Story projects use the existing `projects` table / local mirror without any sche
 - `duration` is `"${spec.seconds}s"`.
 - `model` is `llmModel || null`.
 - `status` is `'draft'` before export, `'ready'` after a full-story MP4 export succeeds (never promoted to `'ready'` by a 2 s quick test).
-- OpenRouter API keys are **never** stored in `scene`, project rows, URLs, logs, errors, toasts, or Supabase. Keys live only via `lib/shortkit/llm/keyStore.ts`.
+- API keys are **never** stored in `scene`, project rows, URLs, logs, errors, toasts, or Supabase. Keys live encrypted on the device via `lib/ai/keyVault.ts` (see `docs/API_KEYS.md`). Lab pages (`/studio-test`) keep using `lib/shortkit/llm/keyStore.ts`.
 - Serialized `scene` size guard: strictly `< 100 KB` (`prompt.note` is dropped first if over budget; still over throws an error before saving).
 - Duplicating a `story-v1` project resets `status` to `'draft'` and strips `scene.video`.
 
@@ -119,13 +120,14 @@ All errors pass through `mapLlmErrorToMessage` in `lib/story/errors.ts` and reda
 
 | Error kind | Title | User message | Retry / Action |
 | --- | --- | --- | --- |
-| `auth` | Key was rejected | Key was rejected — check your OpenRouter key and try again. | No auto-retry · Change key |
-| `credits` | Not enough credits | Not enough OpenRouter credits — try a free model or add credits. | No auto-retry · Suggest up to 3 fallback models |
-| `rate` | Rate limited | This model is busy right now — wait a moment or try another model. | Auto-retry (2×) · Cooldown countdown (`Retry-After` or 15s) · Fallback model chips |
-| `model` | Model not available | Model not available — choose another model. | No auto-retry · Suggest up to 3 fallback models |
-| `network` | Connection problem | Could not reach OpenRouter. Check your internet connection and try again. | Auto-retry (2×) · Offline banner blocks call |
-| `timeout` | Took too long | The model timed out before finishing. Try again or pick a faster model. | Auto-retry (2×) · Change model |
-| `server` | Service busy | OpenRouter is temporarily busy. Please try again in a moment. | Auto-retry (2×) for HTTP `408/425/500/502/503/504` |
+| `auth` | Key was rejected | `<Provider>` rejected your API key — check your key and try again. | No auto-retry · Change key |
+| `credits` | Not enough credits | Not enough `<Provider>` credits or quota — switch model, switch API key, or add credits. | No auto-retry · Fallback models + other saved keys |
+| `rate` | Rate limited | `<Provider>` is busy right now — wait a moment, try another model, or switch API key. | Auto-retry (2×) · Cooldown countdown · Fallback models + other saved keys |
+| `cors` | Blocked by browser | `<Provider>` doesn't allow direct use from a browser. Use OpenRouter, Gemini or Groq instead. | No auto-retry · Switch provider / key |
+| `model` | Model not available | Model not available on `<Provider>` — choose another model. | No auto-retry · Fallback models + other saved keys |
+| `network` | Connection problem | Could not reach `<Provider>`. Check your internet connection and try again. | Auto-retry (2×) · Offline banner blocks call |
+| `timeout` | Took too long | `<Provider>` timed out before finishing. Try again or pick a faster model. | Auto-retry (2×) · Change model |
+| `server` | Service busy | `<Provider>` is temporarily busy. Please try again in a moment. | Auto-retry (2×) for HTTP `408/425/500/502/503/504/529` |
 | `truncated` | Stopped early | The model stopped early — try again or pick a different model. | No auto-retry · Retry / Change model |
 | `parse` | Script format issue | The model returned an incomplete script. Try again or switch to another model. | No auto-retry · Retry / Change model |
 | `empty` | Empty response | The model sent back nothing. Try again or pick another model. | No auto-retry · Retry / Change model |
@@ -164,7 +166,7 @@ Device tiers are computed purely in `lib/story/deviceTier.ts` (`detectTier` + `s
 `lib/story/telemetry.ts` sends fire-and-forget events under 3 Admin Log sources: `story_llm`, `story_engine`, and `story_export` (filterable in Admin Panel → Logs).
 
 - **Limits**: max **20 events/session**, **60 s duplicate `(source, code)` suppression** (emits a single `info` `"suppressed N duplicates"` summary after the window), **no-op when offline**, string clamp **200 chars**.
-- **Codes**: `LLM_FAILED`, `LLM_RETRY`, `LLM_REPAIR_USED`, `ENGINE_START_FAILED`, `ENGINE_WATCHDOG`, `CONTEXT_LOST`, `BUDGET_EXCEEDED`, `HEAT_BLOCKED` (once/session), `EXPORT_FAILED`, `EXPORT_CANCELLED`, `EXPORT_INTERRUPTED`, `EXPORT_OK`, `STORAGE_QUOTA`, `UI_CRASH`.
-- **Allowed detail keys (strict whitelist)**: `model`, `status`, `kind`, `attempts`, `ms`, `setId`, `frames`, `resId`, `tier`, `heat`, `textures`, `geometries`, `segment`, `retryAfterSec`.
-- **NEVER logged**: OpenRouter/Gemini/Bearer keys (also redacted globally in `lib/logging/errorLogger.ts` as `[REDACTED_KEY]`), story idea text, spoken dialogue lines, ShortSpec JSON, React `componentStack`, or video file contents.
+- **Codes**: `LLM_FAILED`, `LLM_RETRY`, `LLM_REPAIR_USED`, `CORS_BLOCKED`, `KEY_TEST_FAILED`, `ENGINE_START_FAILED`, `ENGINE_WATCHDOG`, `CONTEXT_LOST`, `BUDGET_EXCEEDED`, `HEAT_BLOCKED` (once/session), `EXPORT_FAILED`, `EXPORT_CANCELLED`, `EXPORT_INTERRUPTED`, `EXPORT_OK`, `STORAGE_QUOTA`, `UI_CRASH`.
+- **Allowed detail keys (strict whitelist)**: `provider`, `model`, `status`, `kind`, `attempts`, `ms`, `setId`, `frames`, `resId`, `tier`, `heat`, `textures`, `geometries`, `segment`, `retryAfterSec`.
+- **NEVER logged**: API keys of any provider (`AIza`, `sk-or-v1-`, `sk-ant-`, `sk-`, `gsk_`, `xai-`, `pplx-`, `hf_`, `csk-`, `fw_`, `nvapi-`, `Bearer`, redacted globally as `[REDACTED_KEY]`), custom base URLs, key labels, story idea text, spoken dialogue lines, ShortSpec JSON, React `componentStack`, or video file contents.
 
