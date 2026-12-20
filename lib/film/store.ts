@@ -213,7 +213,7 @@ const scenePlanMetaSchema = z.object({
   sceneId: z.string().min(1).max(40),
   start: z.number().finite().min(0).max(3600),
   end: z.number().finite().min(0).max(3600),
-  seconds: z.number().finite().min(0.1).max(30),
+  seconds: z.number().finite().min(0.1).max(31),
   status: z.enum(['pending', 'ready', 'basic', 'error']).catch('pending'),
   directedBy: z.enum(['llm', 'basic']).catch('basic'),
   model: z.string().max(160).optional(),
@@ -226,6 +226,8 @@ const scenePlanMetaSchema = z.object({
   issues: z.array(z.string().max(200)).max(12).optional(),
   edited: z.boolean().catch(false),
   planHash: z.string().max(160).catch(''),
+  sourceHash: z.string().max(160).optional(),
+  sourceSceneIds: z.array(z.string().max(40)).max(FILM_PLAN_LIMITS.maxScenes).optional(),
 });
 
 function parseScenePlan(raw: unknown): ScenePlan | null {
@@ -249,14 +251,31 @@ function parseScenePlan(raw: unknown): ScenePlan | null {
     : undefined;
   const safeNote =
     typeof obj.note === 'string' ? obj.note.slice(0, FILM_PLAN_LIMITS.maxNoteChars) : undefined;
+  const safeWords = Array.isArray(obj.words)
+    ? obj.words.slice(0, 400).map((w) =>
+        w && typeof w === 'object' && typeof (w as { t?: unknown }).t === 'string'
+          ? {
+              ...(w as Record<string, unknown>),
+              t: (w as { t: string }).t.slice(0, 120),
+            }
+          : w
+      )
+    : [];
+  const safeSourceSceneIds = Array.isArray(obj.sourceSceneIds)
+    ? obj.sourceSceneIds
+        .filter((x): x is string => typeof x === 'string')
+        .slice(0, FILM_PLAN_LIMITS.maxScenes)
+        .map((x) => x.slice(0, 40))
+    : undefined;
 
   const base = scenePlanMetaSchema.safeParse({
     ...obj,
     skeleton: safeSkeleton,
     cast: Array.isArray(obj.cast) ? obj.cast.slice(0, FILM_PLAN_LIMITS.maxCastPerScene) : [],
-    words: Array.isArray(obj.words) ? obj.words.slice(0, 400) : [],
+    words: safeWords,
     issues: safeIssues,
     note: safeNote,
+    sourceSceneIds: safeSourceSceneIds,
   });
   if (!base.success) return null;
 

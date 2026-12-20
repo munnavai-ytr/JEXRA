@@ -7,6 +7,7 @@ import {
   formatTimestamp,
   type CastSlot,
   type FilmCharacter,
+  type Lang,
   type PlannedShot,
   type ScenePlan,
 } from '@/lib/film/types';
@@ -56,6 +57,7 @@ export interface ShotSheetProps {
   scenePlan: ScenePlan | null;
   shotIndex: number | null;
   characters: FilmCharacter[];
+  language?: Lang;
   onEdit: (sceneId: string, shotIndex: number, patch: ShotEditPatch) => string | null;
   onClose: () => void;
 }
@@ -64,10 +66,12 @@ export function ShotSheet({
   scenePlan,
   shotIndex,
   characters,
+  language,
   onEdit,
   onClose,
 }: ShotSheetProps) {
   const [error, setError] = useState<string | null>(null);
+  const bnLang = language === 'bn' ? 'bn' : undefined;
 
   const charById = useMemo(
     () => new Map(characters.map((c) => [c.id, c])),
@@ -107,11 +111,11 @@ export function ShotSheet({
             <span className="font-semibold text-[var(--jx-text)] tabular-nums">
               {formatTimestamp(skelShot.start)}–{formatTimestamp(skelShot.end)}
             </span>
-            <span className="text-[var(--jx-text-2)] font-medium truncate">
+            <span lang={bnLang} className="text-[var(--jx-text-2)] font-medium leading-[1.65] py-0.5 line-clamp-2 break-words text-right">
               {speakerChar ? speakerChar.name : 'Narration'}
             </span>
           </div>
-          <p className="text-sm text-[var(--jx-text)] leading-[1.65] py-0.5 break-words">
+          <p lang={bnLang} className="text-sm text-[var(--jx-text)] leading-[1.65] py-0.5 break-words">
             {skelShot.text || '—'}
           </p>
           <p className="text-[11px] text-[var(--jx-text-2)] inline-flex items-center gap-1.5">
@@ -165,6 +169,7 @@ export function ShotSheet({
             {focusOptions.map((opt) => (
               <OptionButton
                 key={opt.id}
+                lang={bnLang}
                 active={specShot.focus === opt.id}
                 onClick={() => apply({ focus: opt.id })}
               >
@@ -239,12 +244,14 @@ function OptionButton({
   active,
   disabled,
   compact,
+  lang,
   onClick,
   children,
 }: {
   active: boolean;
   disabled?: boolean;
   compact?: boolean;
+  lang?: string;
   onClick: () => void;
   children: React.ReactNode;
 }) {
@@ -252,10 +259,11 @@ function OptionButton({
     <button
       type="button"
       disabled={disabled}
+      lang={lang}
       onClick={onClick}
       className={`min-h-[44px] ${
         compact ? 'px-2' : 'px-3'
-      } rounded-xl border text-xs font-semibold truncate leading-[1.5] transition-colors disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+      } rounded-xl border text-xs font-semibold leading-[1.65] py-0.5 break-words transition-colors disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
         active
           ? 'bg-[var(--jx-accent)]/12 border-[var(--jx-accent)] text-[var(--jx-accent)]'
           : 'bg-[var(--jx-surface-2)] border-[var(--jx-border)] text-[var(--jx-text)] hover:border-[var(--jx-accent)]/40'

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { planAll, planScene } from '../lib/film/plan/index.ts';
+import { planAll, planScene, sentencesForTimelineScene } from '../lib/film/plan/index.ts';
 import { buildDirectorMessages } from '../lib/film/plan/prompt.ts';
 import { buildSkeleton } from '../lib/film/plan/skeleton.ts';
 import { buildTimeline } from '../lib/film/plan/timeline.ts';
@@ -310,3 +310,179 @@ test('planAll stops cleanly on abort and buildDirectorMessages leaks no voice/fi
   assert.ok(!joined.includes('town-street')); // only chosen set catalog is sent
   assert.ok(joined.includes('pirate-deck'));
 });
+
+test('planScene escalates maxTokens on truncated output and falls back cleanly on truncated x3 or empty model error', async () => {
+  const draft = makeDraft(1);
+  const tl = buildTimeline(draft.timing, draft.analysis, draft.analysis.scenes, {
+    speechStart: 0,
+    speechEnd: 6,
+    voiceDurationSec: 6,
+  });
+
+  // Case 1: truncated once -> retries with allowTruncated:false and maxTokens:9000 -> succeeds
+  const seenTokens = [];
+  const seenAllowTruncated = [];
+  const repaired = await planScene({
+    client: {
+      providerId: 'openrouter',
+      async chat(req) {
+        seenTokens.push(req.maxTokens);
+        seenAllowTruncated.push(req.allowTruncated);
+        if (seenTokens.length === 1) {
+          throw new LlmError('truncated', 'Response hit max tokens');
+        }
+        return { content: validDirectorJson(3), model: 'think-model', latencyMs: 5 };
+      },
+    },
+    model: 'think-model',
+    timelineScene: tl.scenes[0],
+    sceneIndex: 0,
+    allScenes: draft.analysis.scenes,
+    analysis: draft.analysis,
+    timing: draft.timing,
+    characters: draft.analysis.characters,
+    timeline: tl,
+    language: 'en',
+  });
+  assert.deepEqual(seenTokens, [6000, 9000]);
+  assert.deepEqual(seenAllowTruncated, [false, false]);
+  assert.equal(repaired.status, 'ready');
+
+  // Case 2: truncated x3 -> escalates 6000 -> 9000 -> 12000, then falls back to basic with cut-short message
+  const truncTokens = [];
+  const truncFallback = await planScene({
+    client: {
+      async chat(req) {
+        truncTokens.push(req.maxTokens);
+        throw new LlmError('truncated', 'Cut off again');
+      },
+    },
+    model: 'think-model',
+    timelineScene: tl.scenes[0],
+    sceneIndex: 0,
+    allScenes: draft.analysis.scenes,
+    analysis: draft.analysis,
+    timing: draft.timing,
+    characters: draft.analysis.characters,
+    timeline: tl,
+    language: 'en',
+  });
+  assert.deepEqual(truncTokens, [6000, 9000, 12000]);
+  assert.equal(truncFallback.status, 'basic');
+  assert.equal(truncFallback.issues?.[0], 'The AI plan was cut short — used a basic camera plan');
+
+  // Case 3: statusless LlmError('model') (empty output) retries & falls back to basic
+  let emptyCalls = 0;
+  const emptyFallback = await planScene({
+    client: {
+      async chat() {
+        emptyCalls += 1;
+        throw new LlmError('model', 'Empty content');
+      },
+    },
+    model: 'think-model',
+    timelineScene: tl.scenes[0],
+    sceneIndex: 0,
+    allScenes: draft.analysis.scenes,
+    analysis: draft.analysis,
+    timing: draft.timing,
+    characters: draft.analysis.characters,
+    timeline: tl,
+    language: 'en',
+  });
+  assert.equal(emptyCalls, 3);
+  assert.equal(emptyFallback.status, 'basic');
+
+  // Case 4: HTTP statusful LlmError('model', ..., 404) throws immediately
+  let statusCalls = 0;
+  await assert.rejects(
+    () =>
+      planScene({
+        client: {
+          async chat() {
+            statusCalls += 1;
+            throw new LlmError('model', 'Model not found', 404);
+          },
+        },
+        model: 'bad-model',
+        timelineScene: tl.scenes[0],
+        sceneIndex: 0,
+        allScenes: draft.analysis.scenes,
+        analysis: draft.analysis,
+        timing: draft.timing,
+        characters: draft.analysis.characters,
+        timeline: tl,
+        language: 'en',
+      }),
+    (err) => err instanceof LlmError && err.kind === 'model' && err.status === 404
+  );
+  assert.equal(statusCalls, 1);
+});
+
+test('planAll preserves edited basic scenes on resume and handles oversized or unmatched scenes as error', async () => {
+  const draft = makeDraft(2);
+  const firstRun = await planAll({
+    draft,
+    model: 'm1',
+    basicOnly: true,
+  });
+  // Mark scene 1 as basic + edited
+  const existingPlan = {
+    ...firstRun,
+    edited: true,
+    scenes: firstRun.scenes.map((sc, i) => (i === 0 ? { ...sc, edited: true } : sc)),
+  };
+
+  let calledFor = 0;
+  const resumed = await planAll({
+    draft,
+    model: 'm1',
+    existingPlan,
+    client: {
+      async chat() {
+        calledFor += 1;
+        return { content: validDirectorJson(3), model: 'm1', latencyMs: 5 };
+      },
+    },
+  });
+  assert.equal(calledFor, 1); // only scene 2 re-planned
+  assert.equal(resumed.scenes[0].status, 'basic');
+  assert.equal(resumed.scenes[0].edited, true);
+  assert.equal(resumed.scenes[1].status, 'ready');
+
+  // Oversized scene (>30 s) returns error instead of clamping/crashing
+  const tl = buildTimeline(draft.timing, draft.analysis, draft.analysis.scenes, {
+    speechStart: 0,
+    speechEnd: 12,
+    voiceDurationSec: 12,
+  });
+  const oversized = await planScene({
+    timelineScene: { ...tl.scenes[0], start: 0, end: 31, seconds: 31 },
+    sceneIndex: 0,
+    allScenes: draft.analysis.scenes,
+    analysis: draft.analysis,
+    timing: draft.timing,
+    characters: draft.analysis.characters,
+    timeline: tl,
+    language: 'en',
+  });
+  assert.equal(oversized.status, 'error');
+  assert.equal(oversized.issues?.[0], 'Scene too long — split your script');
+
+  // Unmatched sentenceIds never leak all sentences and yield an error scene
+  const unmatchedScene = { ...tl.scenes[0], sentenceIds: ['missing-id'] };
+  assert.deepEqual(sentencesForTimelineScene(draft.timing, unmatchedScene), []);
+  const unmatched = await planScene({
+    timelineScene: unmatchedScene,
+    sceneIndex: 0,
+    allScenes: draft.analysis.scenes,
+    analysis: draft.analysis,
+    timing: draft.timing,
+    characters: draft.analysis.characters,
+    timeline: tl,
+    language: 'en',
+  });
+  assert.equal(unmatched.status, 'error');
+  assert.match(unmatched.issues?.[0] ?? '', /No script lines matched/);
+});
+

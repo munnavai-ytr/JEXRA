@@ -39,10 +39,12 @@ import {
 import { detectLanguage } from '@/lib/film/text/lang';
 import { splitSentences } from '@/lib/film/text/sentences';
 import {
-  computePlanBasedOn,
+  computeDraftPlanBasedOn,
   createInitialPlan,
+  evaluateAutoPlan,
   isPlanStale as checkPlanStale,
   mapPlanErrorMessage,
+  mergeScenePlanInto,
   planAll,
   rebuildBasicScene,
   replanScene,
@@ -100,6 +102,7 @@ type WizardAction =
   | { type: 'ACCEPT_STALE_ANALYSIS'; hash: string; bounds?: Array<[number, number]>; now: number }
   | { type: 'CONFIRM_CHARACTERS'; now: number }
   | { type: 'SET_PLAN'; plan: FilmPlan; now: number }
+  | { type: 'MERGE_SCENE_PLAN'; scenePlan: ScenePlan; preserveEdited?: boolean; now: number }
   | { type: 'PATCH_SCENE_PLAN'; scenePlan: ScenePlan; editedPlan?: boolean; now: number }
   | { type: 'SET_PLAN_CONFIRMED'; confirmed: boolean; step?: FilmStep; now: number }
   | { type: 'SET_BUSY'; busy: boolean }
@@ -197,7 +200,12 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
       if (res.error) return state;
       return {
         ...state,
-        draft: { ...state.draft, analysis: res.analysis, updatedAt: action.now },
+        draft: {
+          ...state.draft,
+          analysis: res.analysis,
+          planConfirmed: undefined,
+          updatedAt: action.now,
+        },
       };
     }
     case 'ADD_CHARACTER_INPUT': {
@@ -211,7 +219,12 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
       if (res.error) return state;
       return {
         ...state,
-        draft: { ...state.draft, analysis: res.analysis, updatedAt: action.now },
+        draft: {
+          ...state.draft,
+          analysis: res.analysis,
+          planConfirmed: undefined,
+          updatedAt: action.now,
+        },
       };
     }
     case 'REMOVE_CHARACTER': {
@@ -219,7 +232,12 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
       const next = applyRemoveCharacter(state.draft.analysis, action.characterId);
       return {
         ...state,
-        draft: { ...state.draft, analysis: next, updatedAt: action.now },
+        draft: {
+          ...state.draft,
+          analysis: next,
+          planConfirmed: undefined,
+          updatedAt: action.now,
+        },
       };
     }
     case 'SET_AUTO_AI': {
@@ -286,6 +304,22 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
         },
         error: null,
       };
+    case 'MERGE_SCENE_PLAN': {
+      if (!state.draft.plan) return state;
+      const mergedPlan = mergeScenePlanInto(state.draft.plan, action.scenePlan, {
+        preserveEdited: action.preserveEdited ?? true,
+      });
+      if (mergedPlan === state.draft.plan) return state;
+      return {
+        ...state,
+        draft: {
+          ...state.draft,
+          plan: mergedPlan,
+          planConfirmed: undefined,
+          updatedAt: action.now,
+        },
+      };
+    }
     case 'PATCH_SCENE_PLAN': {
       if (!state.draft.plan) return state;
       const nextScenes = state.draft.plan.scenes.map((sc) =>
@@ -368,8 +402,13 @@ export function FilmWizard() {
   const [activeSceneIds, setActiveSceneIds] = useState<string[]>([]);
   const [replanningSceneId, setReplanningSceneId] = useState<string | null>(null);
   const [planProgress, setPlanProgress] = useState<ChatProgress | null>(null);
-  const [planError, setPlanError] = useState<string | null>(null);
+  const [planErrorState, setPlanErrorState] = useState<{
+    message: string;
+    step: FilmStep;
+    basedOn: string | null;
+  } | null>(null);
   const [replanConfirmOpen, setReplanConfirmOpen] = useState(false);
+  const [replanConfirmMode, setReplanConfirmMode] = useState<'ai' | 'basic'>('ai');
 
   // K1 sheets
   const [keyPickerOpen, setKeyPickerOpen] = useState(false);
@@ -730,6 +769,18 @@ export function FilmWizard() {
     executeAnalysis,
   ]);
 
+  const currentPlanBasedOn = useMemo(
+    () => computeDraftPlanBasedOn(state.draft),
+    [state.draft]
+  );
+
+  const visiblePlanError = useMemo(() => {
+    if (!planErrorState) return null;
+    if (planErrorState.step !== state.draft.step) return null;
+    if (planErrorState.basedOn !== currentPlanBasedOn) return null;
+    return planErrorState.message;
+  }, [planErrorState, state.draft.step, currentPlanBasedOn]);
+
   const isPlanStale = useMemo(
     () => checkPlanStale(state.draft.plan, state.draft),
     [state.draft]
@@ -772,9 +823,12 @@ export function FilmWizard() {
       planAbortRef.current = controller;
       inFlightPlanRef.current = true;
       setPlanning(true);
-      setPlanError(null);
+      setReplanningSceneId(null);
+      setPlanErrorState(null);
       setPlanProgress(null);
       setActiveSceneIds([]);
+
+      const targetBasedOn = computeDraftPlanBasedOn(targetDraft);
 
       // Ensure skeleton placeholder exists immediately so UI shows scene list right away
       const basePlan =
@@ -782,7 +836,14 @@ export function FilmWizard() {
           ? targetDraft.plan
           : createInitialPlan(targetDraft);
       if (basePlan) {
-        dispatch({ type: 'SET_PLAN', plan: basePlan, now: Date.now() });
+        const nowInit = Date.now();
+        draftRef.current = {
+          ...draftRef.current,
+          plan: basePlan,
+          planConfirmed: undefined,
+          updatedAt: nowInit,
+        };
+        dispatch({ type: 'SET_PLAN', plan: basePlan, now: nowInit });
       }
 
       try {
@@ -808,37 +869,68 @@ export function FilmWizard() {
           concurrency: 2,
           signal: controller.signal,
           onSceneStart: (sceneId) => {
+            if (controller.signal.aborted) return;
             setActiveSceneIds((prev) => (prev.includes(sceneId) ? prev : [...prev, sceneId]));
           },
-          onSceneDone: (scenePlan, _idx, partialPlan) => {
+          onSceneDone: (scenePlan) => {
+            if (controller.signal.aborted) return;
             setActiveSceneIds((prev) => prev.filter((id) => id !== scenePlan.sceneId));
             const now = Date.now();
-            dispatch({ type: 'SET_PLAN', plan: partialPlan, now });
-            // Throttle intermediate IndexedDB saves to <= 1 per 1.5 s
-            if (now - lastPlanSaveAtRef.current >= 1500) {
-              lastPlanSaveAtRef.current = now;
-              void flushSaveNow({
+            dispatch({
+              type: 'MERGE_SCENE_PLAN',
+              scenePlan,
+              preserveEdited: !opts?.forceFresh,
+              now,
+            });
+            // Keep draftRef merged cleanly and throttle intermediate IndexedDB saves to <= 1 per 1.5 s
+            const currentPlan = draftRef.current.plan;
+            const merged = currentPlan
+              ? mergeScenePlanInto(currentPlan, scenePlan, { preserveEdited: !opts?.forceFresh })
+              : null;
+            if (merged) {
+              draftRef.current = {
                 ...draftRef.current,
-                plan: partialPlan,
+                plan: merged,
                 planConfirmed: undefined,
                 updatedAt: now,
-              });
+              };
+              if (now - lastPlanSaveAtRef.current >= 1500) {
+                lastPlanSaveAtRef.current = now;
+                void flushSaveNow(draftRef.current);
+              }
             }
           },
-          onProgress: (_sceneId, p) => setPlanProgress(p),
+          onProgress: (_sceneId, p) => {
+            if (controller.signal.aborted) return;
+            setPlanProgress(p);
+          },
         });
 
         if (controller.signal.aborted) return;
         autoPlannedBasedOnRef.current = finalPlan.basedOn;
+        const mergedFinal: FilmPlan =
+          !opts?.forceFresh && draftRef.current.plan
+            ? finalPlan.scenes.reduce(
+                (acc, sc) => mergeScenePlanInto(acc, sc, { preserveEdited: true }),
+                {
+                  ...finalPlan,
+                  scenes: draftRef.current.plan.scenes.map((s) =>
+                    s.edited ? s : finalPlan.scenes.find((f) => f.sceneId === s.sceneId) ?? s
+                  ),
+                  edited: draftRef.current.plan.scenes.some((s) => s.edited) || finalPlan.edited,
+                }
+              )
+            : finalPlan;
         const now = Date.now();
-        dispatch({ type: 'SET_PLAN', plan: finalPlan, now });
-        lastPlanSaveAtRef.current = now;
-        void flushSaveNow({
+        draftRef.current = {
           ...draftRef.current,
-          plan: finalPlan,
+          plan: mergedFinal,
           planConfirmed: undefined,
           updatedAt: now,
-        });
+        };
+        dispatch({ type: 'SET_PLAN', plan: mergedFinal, now });
+        lastPlanSaveAtRef.current = now;
+        void flushSaveNow(draftRef.current);
 
         if (!basicOnly && key && modelId) {
           void curAi.touchKeyUsed(key.id, modelId);
@@ -846,7 +938,7 @@ export function FilmWizard() {
         }
         if (
           !planFunnelSentRef.current &&
-          finalPlan.scenes.every((s) => s.status === 'ready' || s.status === 'basic')
+          mergedFinal.scenes.every((s) => s.status === 'ready' || s.status === 'basic')
         ) {
           planFunnelSentRef.current = true;
           try {
@@ -857,7 +949,14 @@ export function FilmWizard() {
         }
       } catch (err) {
         if (controller.signal.aborted) return;
-        setPlanError(mapPlanErrorMessage(err));
+        setPlanErrorState({
+          message: mapPlanErrorMessage(err),
+          step: draftRef.current.step,
+          basedOn: targetBasedOn,
+        });
+        // Flush draft immediately on error so completed scenes survive reload
+        lastPlanSaveAtRef.current = Date.now();
+        void flushSaveNow(draftRef.current);
       } finally {
         if (planAbortRef.current === controller) {
           planAbortRef.current = null;
@@ -866,6 +965,7 @@ export function FilmWizard() {
           setActiveSceneIds([]);
           setPlanProgress(null);
         }
+        setReplanningSceneId(null);
       }
     },
     [flushSaveNow]
@@ -876,6 +976,7 @@ export function FilmWizard() {
     planAbortRef.current = null;
     inFlightPlanRef.current = false;
     setPlanning(false);
+    setReplanningSceneId(null);
     setActiveSceneIds([]);
     setPlanProgress(null);
   }, []);
@@ -915,7 +1016,9 @@ export function FilmWizard() {
       planAbortRef.current = controller;
       inFlightPlanRef.current = true;
       setReplanningSceneId(sceneId);
-      setPlanError(null);
+      setPlanErrorState(null);
+
+      const targetBasedOn = computeDraftPlanBasedOn(cur);
 
       try {
         const secret = await keyVault.getSecret(key.id);
@@ -945,20 +1048,26 @@ export function FilmWizard() {
         dispatch({ type: 'PATCH_SCENE_PLAN', scenePlan: updated, now: Date.now() });
       } catch (err) {
         if (!controller.signal.aborted) {
-          setPlanError(mapPlanErrorMessage(err));
+          setPlanErrorState({
+            message: mapPlanErrorMessage(err),
+            step: draftRef.current.step,
+            basedOn: targetBasedOn,
+          });
+          void flushSaveNow(draftRef.current);
         }
       } finally {
         if (planAbortRef.current === controller) {
           planAbortRef.current = null;
           inFlightPlanRef.current = false;
-          setReplanningSceneId(null);
         }
+        setReplanningSceneId(null);
       }
     },
-    []
+    [flushSaveNow]
   );
 
   const handleUseBasicScene = useCallback((sceneId: string) => {
+    if (inFlightPlanRef.current) return;
     const cur = draftRef.current;
     if (!cur.analysis || !cur.timing || !cur.plan) return;
     const timeline = buildTimeline(cur.timing, cur.analysis, cur.analysis.scenes, {
@@ -983,6 +1092,7 @@ export function FilmWizard() {
 
   const handleEditShot = useCallback(
     (sceneId: string, shotIndex: number, patch: ShotEditPatch): string | null => {
+      if (inFlightPlanRef.current) return 'Wait until planning finishes.';
       const curPlan = draftRef.current.plan;
       const target = curPlan?.scenes.find((s) => s.sceneId === sceneId);
       if (!target) return 'Scene plan not found.';
@@ -994,20 +1104,32 @@ export function FilmWizard() {
     []
   );
 
+  const hasEditedScenes = useCallback(() => {
+    const p = draftRef.current.plan;
+    return Boolean(p && (p.edited || p.scenes.some((s) => s.edited)));
+  }, []);
+
   const handleRequestReplanAll = useCallback(() => {
-    if (draftRef.current.plan?.edited) {
+    if (inFlightPlanRef.current) return;
+    if (hasEditedScenes()) {
+      setReplanConfirmMode('ai');
       setReplanConfirmOpen(true);
       return;
     }
     autoPlannedBasedOnRef.current = null;
     void executePlan({ forceFresh: true });
-  }, [executePlan]);
+  }, [executePlan, hasEditedScenes]);
 
   const handleUseBasicAll = useCallback(() => {
+    if (hasEditedScenes()) {
+      setReplanConfirmMode('basic');
+      setReplanConfirmOpen(true);
+      return;
+    }
     handleCancelPlanning();
-    setPlanError(null);
+    setPlanErrorState(null);
     void executePlan({ forceFresh: true, basicOnly: true });
-  }, [executePlan, handleCancelPlanning]);
+  }, [executePlan, handleCancelPlanning, hasEditedScenes]);
 
   const handleCreateVideo = useCallback(async () => {
     const cur = draftRef.current;
@@ -1025,44 +1147,42 @@ export function FilmWizard() {
     });
   }, [flushSaveNow]);
 
-  // Auto-plan once on entering Plan when missing or stale (never restarts a canceled partial plan)
+  // Auto-plan once on entering Plan when missing or stale (StrictMode-safe: ref set inside microtask)
   useEffect(() => {
-    if (state.draft.step !== 'plan') return;
-    if (!hydratedRef.current || !ai.hydrated) return;
-    if (planning || inFlightPlanRef.current || planError || replanConfirmOpen) return;
-    if (!state.draft.analysis || !state.draft.timing) return;
-
-    const expected = computePlanBasedOn(
-      state.draft.analysis,
-      state.draft.analysis.scenes,
-      state.draft.analysis.characters
-    );
-    const existing = state.draft.plan;
-    if (existing && existing.basedOn === expected) {
-      // Either already complete OR partially finished/canceled -> don't auto-restart
-      return;
-    }
-    if (autoPlannedBasedOnRef.current === expected) {
-      return;
-    }
-    if (existing && existing.edited) {
-      let openCancelled = false;
-      queueMicrotask(() => {
-        if (!openCancelled) setReplanConfirmOpen(true);
-      });
-      return () => {
-        openCancelled = true;
-      };
-    }
-    if (!ai.isReady) return;
-
-    autoPlannedBasedOnRef.current = expected;
-    let cancelled = false;
-    queueMicrotask(() => {
-      if (!cancelled) {
-        void executePlan({ forceFresh: Boolean(existing) });
-      }
+    const decision = evaluateAutoPlan({
+      step: state.draft.step,
+      hydrated: hydratedRef.current,
+      aiHydrated: ai.hydrated,
+      aiReady: ai.isReady,
+      planning,
+      inFlight: inFlightPlanRef.current,
+      hasPlanError: Boolean(visiblePlanError),
+      replanConfirmOpen,
+      hasAnalysis: Boolean(state.draft.analysis),
+      hasTiming: Boolean(state.draft.timing),
+      expectedBasedOn: currentPlanBasedOn,
+      existingPlan: state.draft.plan,
+      lastAutoPlannedBasedOn: autoPlannedBasedOnRef.current,
     });
+    if (decision === 'skip' || !currentPlanBasedOn) return;
+
+    let cancelled = false;
+    const expected = currentPlanBasedOn;
+    const hasExisting = Boolean(state.draft.plan);
+
+    queueMicrotask(() => {
+      if (cancelled || inFlightPlanRef.current) return;
+      if (autoPlannedBasedOnRef.current === expected) return;
+      if (decision === 'confirm') {
+        autoPlannedBasedOnRef.current = expected;
+        setReplanConfirmMode('ai');
+        setReplanConfirmOpen(true);
+        return;
+      }
+      autoPlannedBasedOnRef.current = expected;
+      void executePlan({ forceFresh: hasExisting });
+    });
+
     return () => {
       cancelled = true;
     };
@@ -1070,11 +1190,14 @@ export function FilmWizard() {
     state.draft.step,
     state.draft.analysis,
     state.draft.timing,
+    state.draft.voiceAnalysis,
+    state.draft.voice?.durationSec,
     state.draft.plan,
+    currentPlanBasedOn,
     ai.hydrated,
     ai.isReady,
     planning,
-    planError,
+    visiblePlanError,
     replanConfirmOpen,
     executePlan,
   ]);
@@ -1403,14 +1526,21 @@ export function FilmWizard() {
         />
       ) : state.draft.step === 'plan' ? (
         <PlanStep
+          language={state.draft.language}
           analysis={state.draft.analysis}
+          timing={state.draft.timing}
+          voiceBounds={{
+            speechStart: state.draft.voiceAnalysis?.speechStart,
+            speechEnd: state.draft.voiceAnalysis?.speechEnd,
+            voiceDurationSec: state.draft.voiceAnalysis?.durationSec ?? state.draft.voice?.durationSec,
+          }}
           plan={state.draft.plan}
           isPlanStale={isPlanStale}
           planning={planning}
           activeSceneIds={activeSceneIds}
           replanningSceneId={replanningSceneId}
           progress={planProgress}
-          planError={planError}
+          planError={visiblePlanError}
           activeKey={ai.activeKey}
           activeModelId={ai.activeModelId}
           needsSecret={ai.needsSecret}
@@ -1421,7 +1551,7 @@ export function FilmWizard() {
             setAddKeyOpen(true);
           }}
           onStartPlanning={() => {
-            setPlanError(null);
+            setPlanErrorState(null);
             void executePlan();
           }}
           onReplanAll={handleRequestReplanAll}
@@ -1571,23 +1701,34 @@ export function FilmWizard() {
 
       <LeaveConfirmSheet
         open={replanConfirmOpen}
-        title="Update your shot plan?"
-        message="Your characters or script changed. Updating the plan will replace your shot camera edits."
-        confirmLabel="Update plan"
+        title={
+          replanConfirmMode === 'basic'
+            ? 'Replace with basic plan?'
+            : 'Update your shot plan?'
+        }
+        message={
+          replanConfirmMode === 'basic'
+            ? 'Using the basic camera plan for all scenes will replace your shot camera edits.'
+            : 'Your characters, script, or voice timing changed. Updating the plan will replace your shot camera edits.'
+        }
+        confirmLabel={replanConfirmMode === 'basic' ? 'Use basic plan' : 'Update plan'}
         cancelLabel="Keep current"
         onConfirm={() => {
+          const mode = replanConfirmMode;
           setReplanConfirmOpen(false);
           autoPlannedBasedOnRef.current = null;
-          void executePlan({ forceFresh: true });
+          setPlanErrorState(null);
+          if (mode === 'basic') {
+            handleCancelPlanning();
+            void executePlan({ forceFresh: true, basicOnly: true });
+          } else {
+            void executePlan({ forceFresh: true });
+          }
         }}
         onCancel={() => {
           setReplanConfirmOpen(false);
-          if (state.draft.analysis) {
-            autoPlannedBasedOnRef.current = computePlanBasedOn(
-              state.draft.analysis,
-              state.draft.analysis.scenes,
-              state.draft.analysis.characters
-            );
+          if (currentPlanBasedOn) {
+            autoPlannedBasedOnRef.current = currentPlanBasedOn;
           }
         }}
       />

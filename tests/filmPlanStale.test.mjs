@@ -2,8 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { applyShotEdit } from '../lib/film/plan/edit.ts';
-import { computePlanBasedOn, isPlanStale, rebuildBasicScene } from '../lib/film/plan/index.ts';
+import {
+  computeDraftPlanBasedOn,
+  computePlanBasedOn,
+  computeSourceSceneHash,
+  evaluateAutoPlan,
+  isPlanStale,
+  mergeScenePlanInto,
+  rebuildBasicScene,
+} from '../lib/film/plan/index.ts';
 import { buildTimeline } from '../lib/film/plan/timeline.ts';
+import { effectiveScriptHash } from '../lib/film/castLooks.ts';
+import { clampStepForDraft } from '../lib/film/reducerHelpers.ts';
 
 function makeFixture() {
   const analysis = {
@@ -122,3 +132,173 @@ test('applyShotEdit edits camera only, locks shot 0 transition to cut, and prese
   assert.equal(bad.ok, false);
   assert.ok(bad.error);
 });
+
+test('isPlanStale detects 0.3 s sentence nudge and offsetSec change while staying fresh on identical timing', () => {
+  const { analysis, timing } = makeFixture();
+  const draft = {
+    v: 1,
+    id: 'd-stale',
+    createdAt: 1000,
+    updatedAt: 1000,
+    step: 'create',
+    scriptText: 'We sail at sunrise and hope the weather holds steady for us.',
+    language: 'en',
+    languageAuto: true,
+    voice: {
+      fileName: 'a.m4a',
+      mime: 'audio/mp4',
+      sizeBytes: 1000,
+      durationSec: 10,
+      sampleRate: 16000,
+      channels: 1,
+      assetKey: 'k1',
+    },
+    voiceAnalysis: {
+      durationSec: 10,
+      speechStart: 0.4,
+      speechEnd: 6.0,
+      pauses: [],
+      peaks: [0.2],
+      noiseFloorDb: -40,
+      speechDb: -12,
+    },
+    timing,
+    analysis,
+    characterStepConfirmed: true,
+    planConfirmed: true,
+  };
+  draft.analysis = {
+    ...analysis,
+    analyzedBounds: [[0, 6]],
+    scriptHash: effectiveScriptHash(draft.scriptText, draft.timing, analysis),
+  };
+
+  const basedOn = computeDraftPlanBasedOn(draft);
+  const plan = {
+    version: 1,
+    createdAt: 1000,
+    timeline: { offsetSec: 0, totalSec: 6.6 },
+    scenes: [
+      {
+        sceneId: 'sc1',
+        start: 0,
+        end: 6,
+        seconds: 6,
+        status: 'ready',
+        directedBy: 'basic',
+        skeleton: [],
+        cast: [],
+        words: [],
+        warnings: 0,
+        edited: false,
+        planHash: 'ph-1',
+      },
+    ],
+    basedOn,
+    edited: false,
+  };
+
+  assert.equal(isPlanStale(plan, draft), false);
+  assert.equal(clampStepForDraft({ ...draft, plan }), 'create');
+
+  // 0.3 s nudge marks plan stale and clamps 'create' back to 'plan'
+  const nudgedDraft = {
+    ...draft,
+    timing: {
+      ...timing,
+      sentences: [{ ...timing.sentences[0], start: 0.3 }],
+    },
+  };
+  assert.equal(isPlanStale(plan, nudgedDraft), true);
+  assert.equal(clampStepForDraft({ ...nudgedDraft, plan }), 'plan');
+
+  // Different offsetSec (speechStart changed) marks plan stale
+  const shiftedOffset = {
+    ...draft,
+    voiceAnalysis: { ...draft.voiceAnalysis, speechStart: 2.0 },
+  };
+  assert.equal(isPlanStale(plan, shiftedOffset), true);
+});
+
+test('evaluateAutoPlan guards StrictMode double-run, confirms edited stale plans, and starts fresh', () => {
+  const base = {
+    step: 'plan',
+    hydrated: true,
+    aiHydrated: true,
+    aiReady: true,
+    planning: false,
+    inFlight: false,
+    hasPlanError: false,
+    replanConfirmOpen: false,
+    hasAnalysis: true,
+    hasTiming: true,
+    expectedBasedOn: 'sig-2',
+    lastAutoPlannedBasedOn: null,
+  };
+
+  assert.equal(evaluateAutoPlan(base), 'start');
+  assert.equal(evaluateAutoPlan({ ...base, lastAutoPlannedBasedOn: 'sig-2' }), 'skip');
+  assert.equal(
+    evaluateAutoPlan({ ...base, existingPlan: { basedOn: 'sig-2', edited: false } }),
+    'skip'
+  );
+  assert.equal(
+    evaluateAutoPlan({ ...base, existingPlan: { basedOn: 'sig-1', edited: true } }),
+    'confirm'
+  );
+  assert.equal(evaluateAutoPlan({ ...base, aiReady: false }), 'skip');
+  assert.equal(evaluateAutoPlan({ ...base, hasPlanError: true }), 'skip');
+});
+
+test('mergeScenePlanInto preserves edited scenes and computeSourceSceneHash supports merged IDs', () => {
+  const { analysis } = makeFixture();
+  const multiAnalysis = {
+    ...analysis,
+    scenes: [
+      { ...analysis.scenes[0], id: 'sc1', start: 0, end: 3 },
+      { ...analysis.scenes[0], id: 'sc2', start: 3, end: 6, setId: 'town-street' },
+    ],
+  };
+
+  const baseScene = {
+    sceneId: 'sc1',
+    start: 0,
+    end: 6,
+    seconds: 6,
+    status: 'ready',
+    directedBy: 'llm',
+    skeleton: [],
+    cast: [],
+    words: [],
+    warnings: 0,
+    edited: true,
+    planHash: 'ph-old',
+  };
+  const currentPlan = {
+    version: 1,
+    createdAt: 1000,
+    timeline: { offsetSec: 0, totalSec: 6 },
+    scenes: [baseScene, { ...baseScene, sceneId: 'sc2', edited: false, planHash: 'ph-2' }],
+    basedOn: 'b1',
+    edited: true,
+  };
+
+  const incomingEdited = { ...baseScene, planHash: 'ph-new', edited: false };
+  const after1 = mergeScenePlanInto(currentPlan, incomingEdited, { preserveEdited: true });
+  assert.equal(after1.scenes[0].planHash, 'ph-old'); // preserved!
+
+  const incomingUnedited = { ...baseScene, sceneId: 'sc2', planHash: 'ph-2-new', edited: false };
+  const after2 = mergeScenePlanInto(after1, incomingUnedited, { preserveEdited: true });
+  assert.equal(after2.scenes[1].planHash, 'ph-2-new');
+
+  // Merged sourceSceneIds hash matches regardless of order and detects changes to either source scene
+  const hA = computeSourceSceneHash(['sc2', 'sc1'], multiAnalysis);
+  const hB = computeSourceSceneHash(['sc1', 'sc2'], multiAnalysis);
+  assert.equal(hA, hB);
+  const changed = {
+    ...multiAnalysis,
+    scenes: [multiAnalysis.scenes[0], { ...multiAnalysis.scenes[1], setId: 'canyon-railway' }],
+  };
+  assert.notEqual(computeSourceSceneHash(['sc1', 'sc2'], changed), hA);
+});
+

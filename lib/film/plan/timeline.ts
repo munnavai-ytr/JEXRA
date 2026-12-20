@@ -13,6 +13,7 @@ export interface TimelineScene {
   seconds: number; // end - start (multiple of 0.1, 4.5..30.0)
   sentenceIds: string[];
   source: FilmScene;
+  sourceSceneIds: string[];
 }
 
 export interface TimelineResult {
@@ -101,6 +102,7 @@ export function buildTimeline(
         seconds: totalSec,
         sentenceIds: fallbackScene.sentenceIds,
         source: fallbackScene,
+        sourceSceneIds: [],
       }, sentById, offsetSec, notes),
       notes,
     };
@@ -129,6 +131,7 @@ export function buildTimeline(
       seconds: round1(end - start),
       sentenceIds: [...sc.sentenceIds],
       source: sc,
+      sourceSceneIds: [sc.id],
     };
   });
 
@@ -179,6 +182,7 @@ export function buildTimeline(
         end: offsetSec + b.end,
         sentenceIds: Array.from(new Set([...a.sentenceIds, ...b.sentenceIds])),
       },
+      sourceSceneIds: Array.from(new Set([...a.sourceSceneIds, ...b.sourceSceneIds])),
     };
     notes.push(`Merged short scene (${a.sceneId}/${b.sceneId}) to stay above ${FILM_PLAN_LIMITS.minSceneSec} s.`);
     items.splice(mergeA, 2, merged);
@@ -192,13 +196,13 @@ export function buildTimeline(
   }
   items = expanded;
 
-  // 3. Cap total scene count at maxScenes by merging shortest adjacent pair
+  // 3. Cap total scene count at maxScenes by merging the adjacent pair with the minimum sum
   while (items.length > FILM_PLAN_LIMITS.maxScenes) {
     let bestIdx = 0;
     let bestSum = Infinity;
     for (let i = 0; i < items.length - 1; i += 1) {
       const s = items[i].seconds + items[i + 1].seconds;
-      if (s < bestSum && s <= FILM_PLAN_LIMITS.maxSceneSec + 0.01) {
+      if (s < bestSum) {
         bestSum = s;
         bestIdx = i;
       }
@@ -217,6 +221,7 @@ export function buildTimeline(
         end: offsetSec + b.end,
         sentenceIds: Array.from(new Set([...a.sentenceIds, ...b.sentenceIds])),
       },
+      sourceSceneIds: Array.from(new Set([...a.sourceSceneIds, ...b.sourceSceneIds])),
     };
     notes.push(`Merged scenes to stay within ${FILM_PLAN_LIMITS.maxScenes} scenes max.`);
     items.splice(bestIdx, 2, merged);
@@ -300,6 +305,7 @@ function splitLongScene(
       end: offsetSec + splitBoundary,
       sentenceIds: firstIds,
     },
+    sourceSceneIds: [...sc.sourceSceneIds],
   };
   const second: TimelineScene = {
     sceneId: `${sc.sceneId}b`,
@@ -314,6 +320,7 @@ function splitLongScene(
       end: offsetSec + sc.end,
       sentenceIds: secondIds,
     },
+    sourceSceneIds: [...sc.sourceSceneIds],
   };
 
   notes.push(`Split scene ${sc.sceneId} (${sc.seconds.toFixed(1)} s) to stay under ${FILM_PLAN_LIMITS.maxSceneSec} s.`);

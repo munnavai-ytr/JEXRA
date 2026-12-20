@@ -279,4 +279,53 @@ test('parseFilmDraft roundtrips valid FilmPlan and resets corrupt scene spec to 
   assert.equal(parsed.plan.scenes[1].spec, undefined);
 });
 
+test('parseFilmDraft accepts scene seconds up to 31 and slices oversized wordCue tokens before validation', () => {
+  const longWord = 'আ'.repeat(160);
+  const parsed = parseFilmDraft({
+    id: 'draft-n31',
+    createdAt: 1000,
+    updatedAt: 2000,
+    step: 'plan',
+    scriptText: 'Testing parser limits for N3.1 fixes on scene seconds and word cues.',
+    language: 'bn',
+    languageAuto: true,
+    plan: {
+      version: 1,
+      createdAt: 1500,
+      timeline: { offsetSec: 0, totalSec: 30.5 },
+      basedOn: 'sig-n31',
+      edited: false,
+      scenes: [
+        {
+          sceneId: 'sc1',
+          start: 0,
+          end: 30.5,
+          seconds: 30.5,
+          status: 'error',
+          directedBy: 'basic',
+          skeleton: [],
+          cast: [],
+          words: [
+            { t: longWord, f0: 0, f1: 12 },
+            { t: 'ঠিক', f0: 12, f1: 24 },
+          ],
+          warnings: 0,
+          issues: ['Scene too long — split your script'],
+          edited: false,
+          planHash: 'ph-305',
+          sourceHash: 'sh-305',
+          sourceSceneIds: ['sc1'],
+        },
+      ],
+    },
+  });
 
+  assert.ok(parsed?.plan);
+  assert.equal(parsed.plan.scenes.length, 1);
+  assert.equal(parsed.plan.scenes[0].seconds, 30.5);
+  assert.equal(parsed.plan.scenes[0].sourceHash, 'sh-305');
+  assert.deepEqual(parsed.plan.scenes[0].sourceSceneIds, ['sc1']);
+  assert.equal(parsed.plan.scenes[0].words.length, 2);
+  assert.equal(parsed.plan.scenes[0].words[0].t.length, 120);
+  assert.equal(parsed.plan.scenes[0].words[1].t, 'ঠিক');
+});

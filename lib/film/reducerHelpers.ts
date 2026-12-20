@@ -12,6 +12,7 @@ import {
   isCastLookId,
   isFilmSetId,
 } from './castLooks.ts';
+import { isPlanStale } from './plan/signature.ts';
 import {
   FILM_ANALYSIS_LIMITS,
   FILM_LIMITS,
@@ -329,7 +330,8 @@ export function clampStepForDraft(draft: FilmDraft): FilmStep {
     draft.plan &&
       draft.plan.scenes.length >= 1 &&
       draft.plan.scenes.every((s) => s.status === 'ready' || s.status === 'basic') &&
-      draft.planConfirmed
+      draft.planConfirmed &&
+      !isPlanStale(draft.plan, draft)
   );
 
   return planReady ? draft.step : 'plan';

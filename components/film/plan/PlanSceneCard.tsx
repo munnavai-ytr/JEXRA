@@ -17,6 +17,7 @@ import {
   formatTimestamp,
   type FilmCharacter,
   type FilmScene,
+  type Lang,
   type PlannedShot,
   type ScenePlan,
 } from '@/lib/film/types';
@@ -48,23 +49,29 @@ const ShotRow = memo(function ShotRow({
   shot,
   specShot,
   speakerChar,
+  disabled,
+  language,
   onOpenShot,
 }: {
   shot: PlannedShot;
   specShot?: ShotSpec;
   speakerChar?: FilmCharacter;
+  disabled?: boolean;
+  language?: Lang;
   onOpenShot: (index: number) => void;
 }) {
   const [expandedText, setExpandedText] = useState(false);
   const framing = specShot?.framing ?? 'medium';
   const move = specShot?.move ?? 'drift';
+  const bnLang = language === 'bn' ? 'bn' : undefined;
 
   return (
     <div className="rounded-xl bg-[var(--jx-surface-2)]/55 border border-[var(--jx-border)] px-3 py-2.5 flex items-start gap-2.5">
       <button
         type="button"
+        disabled={disabled}
         onClick={() => onOpenShot(shot.i)}
-        className="flex items-start gap-2.5 min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-lg"
+        className="flex items-start gap-2.5 min-w-0 flex-1 text-left disabled:opacity-65 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-lg"
       >
         <div className="shrink-0 w-10 text-center space-y-0.5 pt-0.5">
           <p className="text-xs font-display font-bold text-[var(--jx-text)] tabular-nums leading-none">
@@ -83,9 +90,11 @@ const ShotRow = memo(function ShotRow({
             </span>
 
             {speakerChar ? (
-              <span className="inline-flex items-center gap-1 rounded-md bg-[var(--jx-surface)] border border-[var(--jx-border)] px-1.5 py-0.5 font-medium text-[var(--jx-text)] max-w-[140px]">
-                <CastAvatar lookId={speakerChar.lookId} size="sm" className="w-4 h-4 rounded-sm" />
-                <span className="truncate leading-[1.4]">{speakerChar.name}</span>
+              <span className="inline-flex items-center gap-1 rounded-md bg-[var(--jx-surface)] border border-[var(--jx-border)] px-1.5 py-0.5 font-medium text-[var(--jx-text)] max-w-[160px]">
+                <CastAvatar lookId={speakerChar.lookId} size="sm" className="w-4 h-4 rounded-sm shrink-0" />
+                <span lang={bnLang} className="leading-[1.65] py-0.5 line-clamp-2 break-words">
+                  {speakerChar.name}
+                </span>
               </span>
             ) : (
               <span className="inline-flex items-center rounded-md bg-[var(--jx-surface)] border border-[var(--jx-border)] px-1.5 py-0.5 font-medium text-[var(--jx-text-2)]">
@@ -100,6 +109,7 @@ const ShotRow = memo(function ShotRow({
           </div>
 
           <p
+            lang={bnLang}
             onClick={(e) => {
               if (shot.text.length > 60) {
                 e.stopPropagation();
@@ -123,8 +133,10 @@ export interface PlanSceneCardProps {
   scenePlan: ScenePlan;
   sceneMeta?: FilmScene;
   characters: FilmCharacter[];
+  language?: Lang;
   expanded: boolean;
   replanning: boolean;
+  busyAny: boolean;
   staleForScene: boolean;
   canAiReplan: boolean;
   onToggleExpand: (sceneId: string) => void;
@@ -139,8 +151,10 @@ export const PlanSceneCard = memo(function PlanSceneCard({
   scenePlan,
   sceneMeta,
   characters,
+  language,
   expanded,
   replanning,
+  busyAny,
   staleForScene,
   canAiReplan,
   onToggleExpand,
@@ -152,6 +166,7 @@ export const PlanSceneCard = memo(function PlanSceneCard({
   const [noteOpen, setNoteOpen] = useState(false);
   const [note, setNote] = useState(scenePlan.note ?? '');
 
+  const bnLang = language === 'bn' ? 'bn' : undefined;
   const charById = new Map(characters.map((c) => [c.id, c]));
   const setMeta = getFilmSet(sceneMeta?.setId ?? 'town-street');
   const namedSlots = scenePlan.cast.filter((s) => !s.extra);
@@ -178,7 +193,7 @@ export const PlanSceneCard = memo(function PlanSceneCard({
               className="w-2.5 h-2.5 rounded-full shrink-0"
               style={{ backgroundColor: setMeta.accentColor }}
             />
-            <h3 className="text-sm font-display font-semibold text-[var(--jx-text)] leading-[1.65] py-0.5 break-words">
+            <h3 lang={bnLang} className="text-sm font-display font-semibold text-[var(--jx-text)] leading-[1.65] py-0.5 break-words">
               {sceneIndex + 1}. {sceneMeta?.title || `Scene ${sceneIndex + 1}`}
             </h3>
             {scenePlan.status === 'basic' && (
@@ -222,8 +237,10 @@ export const PlanSceneCard = memo(function PlanSceneCard({
                   key={slot.localId}
                   className="inline-flex items-center gap-1.5 text-xs text-[var(--jx-text)]"
                 >
-                  <CastAvatar lookId={slot.castId} size="sm" className="w-5 h-5 rounded-md" />
-                  <span className="leading-[1.5] truncate max-w-[110px]">{label}</span>
+                  <CastAvatar lookId={slot.castId} size="sm" className="w-5 h-5 rounded-md shrink-0" />
+                  <span lang={bnLang} className="leading-[1.65] py-0.5 line-clamp-2 break-words max-w-[130px]">
+                    {label}
+                  </span>
                 </span>
               );
             })}
@@ -255,7 +272,7 @@ export const PlanSceneCard = memo(function PlanSceneCard({
               </div>
             ) : (
               <>
-                {scenePlan.issues && scenePlan.issues.length > 0 && scenePlan.status === 'basic' && (
+                {scenePlan.issues && scenePlan.issues.length > 0 && (scenePlan.status === 'basic' || scenePlan.status === 'error') && (
                   <p className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-xs text-amber-800 dark:text-amber-300 leading-[1.5]">
                     {scenePlan.issues[0]}
                   </p>
@@ -268,6 +285,8 @@ export const PlanSceneCard = memo(function PlanSceneCard({
                       shot={sh}
                       specShot={scenePlan.spec?.shots[sh.i]}
                       speakerChar={sh.speakerId ? charById.get(sh.speakerId) : undefined}
+                      disabled={busyAny}
+                      language={language}
                       onOpenShot={(idx) => onOpenShot(scenePlan.sceneId, idx)}
                     />
                   ))}
@@ -296,14 +315,14 @@ export const PlanSceneCard = memo(function PlanSceneCard({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    disabled={replanning || !canAiReplan}
+                    disabled={busyAny || !canAiReplan}
                     onClick={() => {
                       setNoteOpen(false);
                       onReplanScene(scenePlan.sceneId, note.trim());
                     }}
                     className="flex-1 min-h-[44px] px-3 rounded-xl jexra-gradient text-xs font-semibold disabled:opacity-45"
                   >
-                    Re-plan scene
+                    {staleForScene ? 'Update scene' : 'Re-plan scene'}
                   </button>
                   <button
                     type="button"
@@ -317,38 +336,39 @@ export const PlanSceneCard = memo(function PlanSceneCard({
             )}
 
             {/* Card action row */}
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <button
-                type="button"
-                disabled={replanning}
-                onClick={() => {
-                  if (staleForScene && canAiReplan) {
-                    onReplanScene(scenePlan.sceneId, note.trim());
-                  } else {
-                    setNoteOpen((v) => !v);
-                  }
-                }}
-                className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${replanning ? 'animate-spin' : ''}`} />
-                Re-plan this scene
-              </button>
-              <button
-                type="button"
-                disabled={replanning}
-                onClick={() => onUseBasicScene(scenePlan.sceneId)}
-                className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-              >
-                Basic plan
-              </button>
-              <button
-                type="button"
-                disabled={replanning}
-                onClick={() => onOpenChangeLocation(scenePlan.sceneId)}
-                className="min-h-[44px] px-3 rounded-xl text-xs font-semibold text-[var(--jx-accent)] hover:underline disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-              >
-                Change location
-              </button>
+            <div className="space-y-1.5 pt-1">
+              {busyAny && !replanning && (
+                <p className="text-[11px] text-[var(--jx-text-2)]">
+                  Wait until planning finishes to edit shots or change locations.
+                </p>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busyAny}
+                  onClick={() => setNoteOpen((v) => !v)}
+                  className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${replanning ? 'animate-spin' : ''}`} />
+                  {staleForScene ? 'Update scene' : 'Re-plan this scene'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAny}
+                  onClick={() => onUseBasicScene(scenePlan.sceneId)}
+                  className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                >
+                  Basic plan
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAny}
+                  onClick={() => onOpenChangeLocation(scenePlan.sceneId)}
+                  className="min-h-[44px] px-3 rounded-xl text-xs font-semibold text-[var(--jx-accent)] hover:underline disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                >
+                  Change location
+                </button>
+              </div>
             </div>
           </div>
         </div>

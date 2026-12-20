@@ -128,3 +128,49 @@ test('buildSkeleton merges narration/short pieces and caps pause extension at <=
   assert.ok(oneCue.f1 <= 13, `pause extension exceeded 7 frames: f1=${oneCue.f1}`);
   assert.ok(oneCue.f1 - oneCue.f0 >= 4);
 });
+
+test('buildSkeleton avoids splitting Bangla two-word character names like রহিম চাচা and prefers conjunction cuts', () => {
+  const chars = [
+    {
+      id: 'c1',
+      name: 'রহিম চাচা',
+      role: 'main',
+      summary: '',
+      ageHint: 'elder',
+      lookId: 'elder',
+      lookLocked: false,
+      mentions: 2,
+      sceneIds: ['sc1'],
+      origin: 'ai',
+      inScript: true,
+    },
+  ];
+  // Put "রহিম চাচা" straddling the 2.0 s ideal cut in a 3-shot 6.0 s scene right next to conjunction "এবং"
+  // 12 words over 6.0 s = 0.5 s/word -> index 3 ("রহিম") ends at 2.0 s, index 4 ("চাচা") starts at 2.0 s!
+  const text = 'আজ সকালে এবং রহিম চাচা ধীরে বাজারে গিয়ে সুন্দর বই কিনলেন';
+  const sentences = [sentWithWords('s1', 0, 6.0, text)];
+
+  const { shots } = buildSkeleton({
+    sceneStart: 0,
+    sceneEnd: 6.0,
+    sentences,
+    tags: [{ sentenceId: 's1', characterIds: ['c1'] }],
+    characters: chars,
+    offsetSec: 0,
+  });
+
+  assert.equal(shots.length, 3);
+  // No shot boundary may split "রহিম" from "চাচা"
+  for (let i = 0; i < shots.length - 1; i += 1) {
+    const leftWords = shots[i].text.trim().split(/\s+/).filter(Boolean);
+    const rightWords = shots[i + 1].text.trim().split(/\s+/).filter(Boolean);
+    assert.ok(
+      !(leftWords[leftWords.length - 1] === 'রহিম' && rightWords[0] === 'চাচা'),
+      `Split character name across shots ${i}|${i + 1}: [${leftWords.join(' ')}] | [${rightWords.join(' ')}]`
+    );
+  }
+  // Verify exact duration sum and bounds
+  const sumTenths = shots.reduce((s, sh) => s + Math.round(sh.seconds * 10), 0);
+  assert.equal(sumTenths, 60);
+});
+

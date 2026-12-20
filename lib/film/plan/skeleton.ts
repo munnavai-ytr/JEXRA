@@ -15,6 +15,48 @@ const MIN_SHOT_TENTHS = Math.round(FILM_PLAN_LIMITS.minShotSec * 10); // 15
 const MAX_SHOT_TENTHS = Math.round(FILM_PLAN_LIMITS.maxShotSec * 10); // 40
 
 const PUNCT_PREF_RE = /[,;—–।?!.]['"’”)]*$/;
+const CONJUNCTIONS = new Set([
+  'and', 'but', 'or', 'so', 'because', 'while', 'when', 'then', 'yet', 'nor', 'if', 'although', 'though',
+  'এবং', 'কিন্তু', 'তবে', 'আর', 'অথবা', 'কারণ', 'তাই', 'যখন', 'যদি', 'যেন', 'নাকি', 'তবু', 'ফলে',
+]);
+
+function normWordToken(raw: string): string {
+  return raw
+    .normalize('NFC')
+    .replace(/^['"“‘(\[]+|['"”’),.;:!?।—–\]]+$/g, '')
+    .toLowerCase();
+}
+
+function buildNamePairs(characters: FilmCharacter[]): Set<string> {
+  const pairs = new Set<string>();
+  for (const ch of characters) {
+    const parts = ch.name
+      .trim()
+      .split(/\s+/)
+      .map(normWordToken)
+      .filter(Boolean);
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      pairs.add(`${parts[i]}|${parts[i + 1]}`);
+    }
+  }
+  return pairs;
+}
+
+function splitsCharacterNamePair(leftRaw: string, rightRaw: string, namePairs: Set<string>): boolean {
+  if (namePairs.size === 0) return false;
+  const l = normWordToken(leftRaw);
+  const r = normWordToken(rightRaw);
+  if (!l || !r) return false;
+  if (namePairs.has(`${l}|${r}`)) return true;
+  // Also tolerate common Bangla/English possessive/case suffixes on the second token (e.g., চাচার, চাচাকে)
+  for (const pair of namePairs) {
+    const [p1, p2] = pair.split('|');
+    if (l === p1 && r.startsWith(p2) && r.length - p2.length <= 3) {
+      return true;
+    }
+  }
+  return false;
+}
 
 interface VideoWord {
   text: string;
@@ -90,7 +132,7 @@ function mergeTwoUnits(a: SpeechUnit, b: SpeechUnit): SpeechUnit {
   };
 }
 
-function splitUnitInto(unit: SpeechUnit, n: number): SpeechUnit[] {
+function splitUnitInto(unit: SpeechUnit, n: number, namePairs: Set<string> = new Set()): SpeechUnit[] {
   if (n <= 1) return [unit];
   const dur = unit.end - unit.start;
   const words = unit.words;
@@ -118,23 +160,46 @@ function splitUnitInto(unit: SpeechUnit, n: number): SpeechUnit[] {
     return out;
   }
 
-  // Pick n - 1 cut indices among words (gap after word[idx])
+  // Pick n - 1 cut indices among words (gap before words[idx])
   const cutIndices: number[] = [];
   let prevCut = 0;
   for (let p = 1; p < n; p += 1) {
     const idealTime = unit.start + (dur * p) / n;
     const minIdx = prevCut + 1;
     const maxIdx = words.length - (n - p);
+
+    // Check whether any non-splitting candidate exists within +-0.6 s of idealTime
+    let hasSafeNearCandidate = false;
+    for (let i = minIdx; i <= maxIdx; i += 1) {
+      const gapTime = (words[i - 1].end + words[i].start) * 0.5;
+      if (Math.abs(gapTime - idealTime) <= 0.6) {
+        if (!splitsCharacterNamePair(words[i - 1].text, words[i].text, namePairs)) {
+          hasSafeNearCandidate = true;
+          break;
+        }
+      }
+    }
+
     let bestIdx = minIdx;
     let bestScore = Infinity;
 
     for (let i = minIdx; i <= maxIdx; i += 1) {
       const gapTime = (words[i - 1].end + words[i].start) * 0.5;
       const dist = Math.abs(gapTime - idealTime);
+      const splitsName = splitsCharacterNamePair(words[i - 1].text, words[i].text, namePairs);
+      // Never split a two-word character name pair if another cut exists within +-0.6 s
+      if (splitsName && hasSafeNearCandidate) continue;
+
       const hasPunct = PUNCT_PREF_RE.test(words[i - 1].text);
+      const beforeConj = CONJUNCTIONS.has(normWordToken(words[i].text));
       const pauseBonus = Math.max(0, words[i].start - words[i - 1].end);
-      // Prefer punctuation and longer gaps while staying close to ideal position
-      const score = dist - (hasPunct ? 0.35 : 0) - Math.min(0.3, pauseBonus);
+      // Prefer punctuation, conjunction starts, and longer gaps while staying close to ideal position
+      const score =
+        dist -
+        (hasPunct ? 0.35 : 0) -
+        (beforeConj ? 0.3 : 0) -
+        Math.min(0.3, pauseBonus) +
+        (splitsName ? 0.9 : 0);
       if (score < bestScore) {
         bestScore = score;
         bestIdx = i;
@@ -306,6 +371,7 @@ export function buildSkeleton(input: BuildSkeletonInput): {
   const adjSceneEnd = round1(sceneStart + sceneSec);
 
   const validCharIds = new Set(characters.map((c) => c.id));
+  const namePairs = buildNamePairs(characters);
   const tagBySent = new Map(tags.map((t) => [t.sentenceId, t]));
 
   const minShotsAllowed = Math.max(3, Math.ceil(sceneSec / FILM_PLAN_LIMITS.maxShotSec - 1e-9));
@@ -373,7 +439,7 @@ export function buildSkeleton(input: BuildSkeletonInput): {
     const dur = u.end - u.start;
     if (dur > FILM_PLAN_LIMITS.maxShotSec + 1e-6) {
       const chunks = Math.ceil(dur / 3.6);
-      afterSplitLong.push(...splitUnitInto(u, chunks));
+      afterSplitLong.push(...splitUnitInto(u, chunks, namePairs));
     } else {
       afterSplitLong.push(u);
     }
@@ -428,7 +494,7 @@ export function buildSkeleton(input: BuildSkeletonInput): {
   for (const u of units) {
     const dur = u.end - u.start;
     if (dur > FILM_PLAN_LIMITS.maxShotSec + 1e-6) {
-      reSplit.push(...splitUnitInto(u, Math.ceil(dur / 3.6)));
+      reSplit.push(...splitUnitInto(u, Math.ceil(dur / 3.6), namePairs));
     } else {
       reSplit.push(u);
     }
@@ -489,7 +555,7 @@ export function buildSkeleton(input: BuildSkeletonInput): {
         longestIdx = i;
       }
     }
-    const split = splitUnitInto(units[longestIdx], 2);
+    const split = splitUnitInto(units[longestIdx], 2, namePairs);
     units.splice(longestIdx, 1, ...split);
   }
 

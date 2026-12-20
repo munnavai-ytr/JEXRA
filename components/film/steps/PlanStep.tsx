@@ -15,15 +15,18 @@ import {
   Sparkles,
 } from 'lucide-react';
 import type { ChatProgress, SavedKey } from '@/lib/ai/types';
-import { computeScenePlanHash } from '@/lib/film/plan';
+import { computeScenePlanHash, computeSourceSceneHash } from '@/lib/film/plan';
 import type { ShotEditPatch } from '@/lib/film/plan/edit';
+import { buildTimeline, type TimelineBounds } from '@/lib/film/plan/timeline';
 import {
   formatMmSs,
   type FilmHour,
   type FilmPlan,
   type FilmScene,
   type FilmSetId,
+  type Lang,
   type ScriptAnalysis,
+  type TimingResult,
 } from '@/lib/film/types';
 import { FilmActionBar, FilmActionBarSpacer } from '../FilmActionBar';
 import { SceneDetailSheet } from '../characters/CharacterSheets';
@@ -33,7 +36,10 @@ import { PlanTimelineBar } from '../plan/PlanTimelineBar';
 import { ShotSheet } from '../plan/ShotSheet';
 
 export interface PlanStepProps {
+  language?: Lang;
   analysis?: ScriptAnalysis;
+  timing?: TimingResult;
+  voiceBounds?: TimelineBounds;
   plan?: FilmPlan;
   isPlanStale: boolean;
   planning: boolean;
@@ -60,7 +66,10 @@ export interface PlanStepProps {
 }
 
 export function PlanStep({
+  language,
   analysis,
+  timing,
+  voiceBounds,
   plan,
   isPlanStale,
   planning,
@@ -148,18 +157,39 @@ export function PlanStep({
   const staleSceneIds = useMemo(() => {
     const out = new Set<string>();
     if (!plan || !analysis) return out;
+    const needsFallbackTimeline = plan.scenes.some((sp) => !sp.sourceHash);
+    const fallbackTimelineById =
+      needsFallbackTimeline && timing
+        ? new Map(
+            buildTimeline(timing, analysis, analysis.scenes, voiceBounds).scenes.map((ts) => [
+              ts.sceneId,
+              ts.source,
+            ])
+          )
+        : null;
+
     for (const sp of plan.scenes) {
-      const meta = metaById.get(sp.sceneId);
-      if (!meta) continue;
-      const expected = computeScenePlanHash(meta, analysis.characters, analysis.scriptHash);
-      if (expected !== sp.planHash) out.add(sp.sceneId);
+      if (sp.sourceHash) {
+        const srcIds = sp.sourceSceneIds && sp.sourceSceneIds.length > 0 ? sp.sourceSceneIds : [sp.sceneId];
+        const expected = computeSourceSceneHash(srcIds, analysis);
+        if (expected !== sp.sourceHash) out.add(sp.sceneId);
+      } else {
+        const tlSource = fallbackTimelineById?.get(sp.sceneId) ?? metaById.get(sp.sceneId);
+        if (!tlSource) continue;
+        const expected = computeScenePlanHash(tlSource, analysis.characters, analysis.scriptHash);
+        if (expected !== sp.planHash) out.add(sp.sceneId);
+      }
     }
     return out;
-  }, [plan, analysis, metaById]);
+  }, [plan, analysis, timing, voiceBounds, metaById]);
+
+  const busyAny = planning || Boolean(replanningSceneId);
 
   const shotTargetScene = shotTarget
     ? plan?.scenes.find((s) => s.sceneId === shotTarget.sceneId) ?? null
     : null;
+  // Never keep ShotSheet open/queued when its target scene no longer has a spec
+  const validShotTarget = shotTarget && shotTargetScene?.spec ? shotTarget : null;
   const locationTarget: FilmScene | null = locationTargetId
     ? metaById.get(locationTargetId) ?? null
     : null;
@@ -168,7 +198,7 @@ export function PlanStep({
     ? activeModelId.split('/').pop() ?? activeModelId
     : 'Pick model';
   const canAi = Boolean(activeKey && !needsSecret && activeModelId);
-  const canCreate = Boolean(allScenesReady && !isPlanStale && !planning && !replanningSceneId);
+  const canCreate = Boolean(allScenesReady && !isPlanStale && !busyAny);
 
   const disabledReason = useMemo(() => {
     if (planning) {
@@ -222,9 +252,10 @@ export function PlanStep({
                 <button
                   type="button"
                   role="menuitem"
-                  disabled={planning}
+                  disabled={busyAny}
                   onClick={() => {
                     setMenuOpen(false);
+                    setShotTarget(null);
                     onReplanAll();
                   }}
                   className="w-full min-h-[44px] px-3 rounded-xl text-left text-xs font-semibold text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] disabled:opacity-45"
@@ -234,9 +265,10 @@ export function PlanStep({
                 <button
                   type="button"
                   role="menuitem"
-                  disabled={planning}
+                  disabled={busyAny}
                   onClick={() => {
                     setMenuOpen(false);
+                    setShotTarget(null);
                     onUseBasicAll();
                   }}
                   className="w-full min-h-[44px] px-3 rounded-xl text-left text-xs font-semibold text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] disabled:opacity-45"
@@ -458,17 +490,33 @@ export function PlanStep({
                 scenePlan={sc}
                 sceneMeta={metaById.get(sc.sceneId)}
                 characters={characters}
+                language={language}
                 expanded={effectiveExpandedId === sc.sceneId}
                 replanning={replanningSceneId === sc.sceneId}
+                busyAny={busyAny}
                 staleForScene={staleSceneIds.has(sc.sceneId)}
                 canAiReplan={canAi}
                 onToggleExpand={(id) =>
                   setExpandedSceneId((prev) => (prev === id ? null : id))
                 }
-                onOpenShot={(sceneId, shotIndex) => setShotTarget({ sceneId, shotIndex })}
-                onReplanScene={onReplanScene}
-                onUseBasicScene={onUseBasicScene}
-                onOpenChangeLocation={(id) => setLocationTargetId(id)}
+                onOpenShot={(sceneId, shotIndex) => {
+                  if (busyAny) return;
+                  setShotTarget({ sceneId, shotIndex });
+                }}
+                onReplanScene={(id, note) => {
+                  if (busyAny) return;
+                  if (shotTarget?.sceneId === id) setShotTarget(null);
+                  onReplanScene(id, note);
+                }}
+                onUseBasicScene={(id) => {
+                  if (busyAny) return;
+                  if (shotTarget?.sceneId === id) setShotTarget(null);
+                  onUseBasicScene(id);
+                }}
+                onOpenChangeLocation={(id) => {
+                  if (busyAny) return;
+                  setLocationTargetId(id);
+                }}
               />
             ))}
           </section>
@@ -526,9 +574,11 @@ export function PlanStep({
 
       {/* Camera-only shot edit sheet */}
       <ShotSheet
-        scenePlan={shotTargetScene}
-        shotIndex={shotTarget?.shotIndex ?? null}
+        key={validShotTarget ? `${validShotTarget.sceneId}:${validShotTarget.shotIndex}` : 'closed'}
+        scenePlan={validShotTarget ? shotTargetScene : null}
+        shotIndex={validShotTarget?.shotIndex ?? null}
         characters={characters}
+        language={language}
         onEdit={onEditShot}
         onClose={() => setShotTarget(null)}
       />

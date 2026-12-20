@@ -19,26 +19,81 @@ import { basicDirect } from './basic.ts';
 import { buildSceneCast } from './cast.ts';
 import { buildDirectorMessages } from './prompt.ts';
 import { parseDirectorOutput } from './schema.ts';
+import {
+  computeDraftPlanBasedOn,
+  computePlanBasedOn,
+  computeScenePlanHash,
+  computeSourceSceneHash,
+  computeTimelineWindow,
+  evaluateAutoPlan,
+  isPlanStale,
+  type AutoPlanDecisionInput,
+} from './signature.ts';
 import { buildSkeleton } from './skeleton.ts';
 import { buildTimeline, type TimelineResult, type TimelineScene } from './timeline.ts';
 
+export {
+  computeDraftPlanBasedOn,
+  computePlanBasedOn,
+  computeScenePlanHash,
+  computeSourceSceneHash,
+  computeTimelineWindow,
+  evaluateAutoPlan,
+  isPlanStale,
+  type AutoPlanDecisionInput,
+};
+
 export const PLAN_MAX_TOKENS = 6_000;
+const TRUNCATED_TOKEN_STEPS = [6_000, 9_000, 12_000] as const;
 const MAX_REPAIR_ROUNDS = 2;
 
-const TRANSPORT_ERROR_KINDS = new Set<LlmErrorKind>([
-  'timeout',
-  'network',
+const FATAL_ERROR_KINDS = new Set<LlmErrorKind>([
   'auth',
   'credits',
   'rate',
+  'timeout',
+  'network',
   'cors',
   'server',
   'abort',
-  'model',
 ]);
 
+/** Fatal transport/account errors fail fast without entering repair loops. */
 export function isTransportPlanError(err: unknown): err is LlmError {
-  return err instanceof LlmError && TRANSPORT_ERROR_KINDS.has(err.kind);
+  if (!(err instanceof LlmError)) return false;
+  if (FATAL_ERROR_KINDS.has(err.kind)) return true;
+  // Real HTTP model-unavailable errors are fatal; statusless 'model' means empty model output (repairable).
+  if (err.kind === 'model' && err.status !== undefined) return true;
+  return false;
+}
+
+/** Repairable output errors (truncated, parse, empty-content model error) retry & fall back to basic. */
+export function isRepairablePlanError(err: unknown): err is LlmError {
+  if (!(err instanceof LlmError)) return false;
+  if (err.kind === 'truncated' || err.kind === 'parse') return true;
+  if (err.kind === 'model' && err.status === undefined) return true;
+  return false;
+}
+
+/** Merges a single completed ScenePlan into the current plan, preserving edited scenes when requested. */
+export function mergeScenePlanInto(
+  currentPlan: FilmPlan,
+  incomingScene: ScenePlan,
+  opts?: { preserveEdited?: boolean }
+): FilmPlan {
+  const preserveEdited = opts?.preserveEdited ?? true;
+  const exists = currentPlan.scenes.some((s) => s.sceneId === incomingScene.sceneId);
+  if (!exists) return currentPlan;
+  const nextScenes = currentPlan.scenes.map((sc) => {
+    if (sc.sceneId !== incomingScene.sceneId) return sc;
+    if (preserveEdited && sc.edited) return sc;
+    return incomingScene;
+  });
+  return {
+    ...currentPlan,
+    scenes: nextScenes,
+    edited: nextScenes.some((s) => s.edited),
+  };
 }
 
 export function mapPlanErrorMessage(err: unknown): string {
@@ -69,69 +124,6 @@ export function mapPlanErrorMessage(err: unknown): string {
   return 'Could not finish planning. Try again or use a basic camera plan.';
 }
 
-function hashString(input: string): string {
-  let h1 = 0x811c9dc5;
-  for (let i = 0; i < input.length; i += 1) {
-    h1 ^= input.charCodeAt(i);
-    h1 = Math.imul(h1, 0x01000193);
-  }
-  let h2 = 0x9e3779b9;
-  for (let i = input.length - 1; i >= 0; i -= 1) {
-    h2 ^= input.charCodeAt(i);
-    h2 = Math.imul(h2, 0x85ebca6b);
-  }
-  const combined = (h1 & 0x1fffff) * 0x100000000 + (h2 >>> 0);
-  return `${combined.toString(36)}-${input.length.toString(36)}`;
-}
-
-/** Computes a deterministic signature of script hash, scene bounds/set/hour, and character looks/roles. */
-export function computePlanBasedOn(
-  analysis: Pick<ScriptAnalysis, 'scriptHash'>,
-  scenes: ReadonlyArray<Pick<FilmScene, 'id' | 'start' | 'end' | 'setId' | 'hour' | 'characterIds' | 'extras'>>,
-  characters: ReadonlyArray<Pick<FilmCharacter, 'id' | 'lookId' | 'role'>>
-): string {
-  const scSig = scenes
-    .map(
-      (s) =>
-        `${s.id}:${s.start.toFixed(1)}-${s.end.toFixed(1)}:${s.setId}:${s.hour}:${s.characterIds.join(',')}:${s.extras
-          .map((e) => `${e.label}x${e.count}`)
-          .join(',')}`
-    )
-    .join('|');
-  const chSig = characters
-    .map((c) => `${c.id}:${c.lookId}:${c.role}`)
-    .sort()
-    .join('|');
-  return hashString(`${analysis.scriptHash}::${scSig}::${chSig}`);
-}
-
-/** Per-scene hash used to detect single-scene location/hour edits. */
-export function computeScenePlanHash(
-  scene: Pick<FilmScene, 'id' | 'start' | 'end' | 'setId' | 'hour' | 'characterIds' | 'extras'>,
-  characters: ReadonlyArray<Pick<FilmCharacter, 'id' | 'lookId' | 'role'>>,
-  scriptHash: string
-): string {
-  const chSig = characters
-    .filter((c) => scene.characterIds.includes(c.id))
-    .map((c) => `${c.id}:${c.lookId}:${c.role}`)
-    .sort()
-    .join(',');
-  return hashString(
-    `${scriptHash}:${scene.id}:${scene.start.toFixed(1)}-${scene.end.toFixed(1)}:${scene.setId}:${scene.hour}:${chSig}`
-  );
-}
-
-/** True when script, timing, scene set/hour/bounds, or character looks/roles changed since plan creation. */
-export function isPlanStale(plan: FilmPlan | undefined, draft: Pick<FilmDraft, 'analysis'>): boolean {
-  if (!plan || !draft.analysis) return false;
-  const expected = computePlanBasedOn(
-    draft.analysis,
-    draft.analysis.scenes,
-    draft.analysis.characters
-  );
-  return plan.basedOn !== expected;
-}
-
 export interface PlanSceneInput {
   client?: Pick<ChatClient, 'chat'> & { providerId?: string };
   model?: string;
@@ -149,6 +141,37 @@ export interface PlanSceneInput {
   onProgress?: (p: ChatProgress) => void;
 }
 
+function makeErrorScenePlan(params: {
+  timelineScene: TimelineScene;
+  planHash: string;
+  sourceHash: string;
+  sourceSceneIds: string[];
+  issue: string;
+  skeleton?: ReturnType<typeof buildSkeleton>['shots'];
+  words?: ReturnType<typeof buildSkeleton>['words'];
+  cast?: ReturnType<typeof buildSceneCast>['cast'];
+  note?: string;
+}): ScenePlan {
+  return {
+    sceneId: params.timelineScene.sceneId,
+    start: params.timelineScene.start,
+    end: params.timelineScene.end,
+    seconds: params.timelineScene.seconds,
+    status: 'error',
+    directedBy: 'basic',
+    ...(params.note ? { note: params.note.slice(0, FILM_PLAN_LIMITS.maxNoteChars) } : {}),
+    skeleton: params.skeleton ?? [],
+    cast: params.cast ?? [],
+    words: params.words ?? [],
+    warnings: 0,
+    issues: [params.issue],
+    edited: false,
+    planHash: params.planHash,
+    sourceHash: params.sourceHash,
+    sourceSceneIds: params.sourceSceneIds,
+  };
+}
+
 function buildBasicScenePlan(params: {
   timelineScene: TimelineScene;
   skeleton: ReturnType<typeof buildSkeleton>['shots'];
@@ -156,13 +179,27 @@ function buildBasicScenePlan(params: {
   cast: ReturnType<typeof buildSceneCast>['cast'];
   language: Lang;
   planHash: string;
+  sourceHash: string;
+  sourceSceneIds: string[];
   note?: string;
   issues?: string[];
   model?: string;
   providerId?: string;
 }): ScenePlan {
-  const { timelineScene, skeleton, words, cast, language, planHash, note, issues, model, providerId } =
-    params;
+  const {
+    timelineScene,
+    skeleton,
+    words,
+    cast,
+    language,
+    planHash,
+    sourceHash,
+    sourceSceneIds,
+    note,
+    issues,
+    model,
+    providerId,
+  } = params;
   const spec = basicDirect({
     sceneId: timelineScene.sceneId,
     title: timelineScene.source.title,
@@ -212,14 +249,34 @@ function buildBasicScenePlan(params: {
     ...(finalIssues.length > 0 ? { issues: finalIssues } : {}),
     edited: false,
     planHash,
+    sourceHash,
+    sourceSceneIds,
   };
 }
 
-function sentencesForTimelineScene(timing: TimingResult, scene: TimelineScene) {
+/** Returns ONLY matching sentences for this scene; returns [] if none match (never leaks all sentences). */
+export function sentencesForTimelineScene(timing: TimingResult, scene: TimelineScene) {
   const idSet = new Set(scene.sentenceIds);
-  const picked = timing.sentences.filter((s) => idSet.has(s.id));
-  if (picked.length > 0) return picked;
-  return timing.sentences;
+  if (idSet.size === 0) return [];
+  return timing.sentences.filter((s) => idSet.has(s.id));
+}
+
+function sceneHashesForTimeline(
+  timelineScene: TimelineScene,
+  analysis: ScriptAnalysis,
+  characters: FilmCharacter[]
+) {
+  const planHash = computeScenePlanHash(timelineScene.source, characters, analysis.scriptHash);
+  const sourceSceneIds =
+    timelineScene.sourceSceneIds.length > 0
+      ? timelineScene.sourceSceneIds
+      : [timelineScene.sceneId];
+  const sourceHash = computeSourceSceneHash(sourceSceneIds, {
+    scriptHash: analysis.scriptHash,
+    scenes: analysis.scenes,
+    characters,
+  });
+  return { planHash, sourceHash, sourceSceneIds };
 }
 
 /** Rebuilds a single scene using the offline deterministic basic director. */
@@ -228,7 +285,35 @@ export function rebuildBasicScene(
 ): ScenePlan {
   const { timelineScene, sceneIndex, allScenes, analysis, timing, characters, timeline, language, note } =
     input;
+  const { planHash, sourceHash, sourceSceneIds } = sceneHashesForTimeline(
+    timelineScene,
+    analysis,
+    characters
+  );
+
+  if (timelineScene.seconds > FILM_PLAN_LIMITS.maxSceneSec) {
+    return makeErrorScenePlan({
+      timelineScene,
+      planHash,
+      sourceHash,
+      sourceSceneIds,
+      note,
+      issue: 'Scene too long — split your script',
+    });
+  }
+
   const sents = sentencesForTimelineScene(timing, timelineScene);
+  if (sents.length === 0) {
+    return makeErrorScenePlan({
+      timelineScene,
+      planHash,
+      sourceHash,
+      sourceSceneIds,
+      note,
+      issue: 'No script lines matched this scene — update your script or scenes.',
+    });
+  }
+
   const { shots: skeleton, words } = buildSkeleton({
     sceneStart: timelineScene.start,
     sceneEnd: timelineScene.end,
@@ -238,7 +323,6 @@ export function rebuildBasicScene(
     offsetSec: timeline.offsetSec,
   });
   const { cast } = buildSceneCast(timelineScene.source, characters, allScenes, sceneIndex);
-  const planHash = computeScenePlanHash(timelineScene.source, characters, analysis.scriptHash);
 
   return buildBasicScenePlan({
     timelineScene,
@@ -247,15 +331,17 @@ export function rebuildBasicScene(
     cast,
     language,
     planHash,
+    sourceHash,
+    sourceSceneIds,
     note,
   });
 }
 
 /**
  * Plans one scene with the LLM director:
- * - streams via client.chat({ stream: true, maxTokens: 6000 })
- * - transport errors throw immediately (no repair loop)
- * - JSON/schema/validation/compile failures get up to 2 repair rounds, then fall back to basicDirect
+ * - streams via client.chat({ stream: true, allowTruncated: false, maxTokens: 6000 -> 9000 -> 12000 on truncation })
+ * - fatal transport errors (auth, credits, rate, timeout, network, cors, server, abort, model w/ HTTP status) throw immediately
+ * - truncated, parse, empty-content model errors, and schema/validation/compile failures get up to 2 repair rounds, then fall back to basicDirect
  */
 export async function planScene(input: PlanSceneInput): Promise<ScenePlan> {
   const {
@@ -279,7 +365,35 @@ export async function planScene(input: PlanSceneInput): Promise<ScenePlan> {
     throw new LlmError('abort', 'Planning canceled.');
   }
 
+  const { planHash, sourceHash, sourceSceneIds } = sceneHashesForTimeline(
+    timelineScene,
+    analysis,
+    characters
+  );
+
+  if (timelineScene.seconds > FILM_PLAN_LIMITS.maxSceneSec) {
+    return makeErrorScenePlan({
+      timelineScene,
+      planHash,
+      sourceHash,
+      sourceSceneIds,
+      note,
+      issue: 'Scene too long — split your script',
+    });
+  }
+
   const sents = sentencesForTimelineScene(timing, timelineScene);
+  if (sents.length === 0) {
+    return makeErrorScenePlan({
+      timelineScene,
+      planHash,
+      sourceHash,
+      sourceSceneIds,
+      note,
+      issue: 'No script lines matched this scene — update your script or scenes.',
+    });
+  }
+
   const { shots: skeleton, words } = buildSkeleton({
     sceneStart: timelineScene.start,
     sceneEnd: timelineScene.end,
@@ -289,7 +403,6 @@ export async function planScene(input: PlanSceneInput): Promise<ScenePlan> {
     offsetSec: timeline.offsetSec,
   });
   const { cast } = buildSceneCast(timelineScene.source, characters, allScenes, sceneIndex);
-  const planHash = computeScenePlanHash(timelineScene.source, characters, analysis.scriptHash);
 
   if (!client || !model) {
     return buildBasicScenePlan({
@@ -299,6 +412,8 @@ export async function planScene(input: PlanSceneInput): Promise<ScenePlan> {
       cast,
       language,
       planHash,
+      sourceHash,
+      sourceSceneIds,
       note,
     });
   }
@@ -306,6 +421,8 @@ export async function planScene(input: PlanSceneInput): Promise<ScenePlan> {
   const cleanNote = note?.trim().slice(0, FILM_PLAN_LIMITS.maxNoteChars);
   let repair: { previousRaw: string; issues: string[] } | undefined;
   let lastReason = 'AI plan had problems — used a basic camera plan.';
+  let lastErrorKind: LlmErrorKind | null = null;
+  let maxTokens: number = PLAN_MAX_TOKENS;
 
   for (let attempt = 0; attempt <= MAX_REPAIR_ROUNDS; attempt += 1) {
     if (signal?.aborted) {
@@ -331,24 +448,45 @@ export async function planScene(input: PlanSceneInput): Promise<ScenePlan> {
         model,
         messages,
         stream: true,
-        maxTokens: PLAN_MAX_TOKENS,
+        allowTruncated: false,
+        maxTokens,
         temperature: attempt === 0 ? 0.3 : 0,
         signal,
         onProgress,
       });
       rawContent = res.content;
     } catch (err) {
-      // Transport errors MUST throw unchanged without entering repair loop
+      // Fatal transport errors MUST throw unchanged without entering repair loop
       if (isTransportPlanError(err)) throw err;
       const msg = err instanceof Error ? err.message : String(err);
       if (/abort/i.test(msg)) {
         throw new LlmError('abort', 'Planning canceled.');
+      }
+      if (isRepairablePlanError(err)) {
+        lastErrorKind = err.kind;
+        if (err.kind === 'truncated') {
+          const nextStep = TRUNCATED_TOKEN_STEPS[Math.min(attempt + 1, TRUNCATED_TOKEN_STEPS.length - 1)];
+          maxTokens = Math.max(maxTokens, nextStep);
+          lastReason = 'The AI plan was cut short';
+          repair = {
+            previousRaw: '',
+            issues: ['Previous response was cut short. Return ONLY a compact JSON object with no extra commentary.'],
+          };
+        } else {
+          lastReason = err.kind === 'model' ? 'The AI returned an empty response' : err.message;
+          repair = {
+            previousRaw: '',
+            issues: ['Previous response was empty or malformed. Return ONLY the valid JSON object.'],
+          };
+        }
+        continue;
       }
       throw err;
     }
 
     const parsed = parseDirectorOutput(rawContent);
     if (!parsed.ok) {
+      lastErrorKind = 'parse';
       lastReason = parsed.error;
       repair = { previousRaw: rawContent, issues: [parsed.error] };
       continue;
@@ -371,6 +509,7 @@ export async function planScene(input: PlanSceneInput): Promise<ScenePlan> {
     const warnings = valIssues.filter((i) => i.severity === 'warning').length;
 
     if (errors.length > 0) {
+      lastErrorKind = null;
       const msgs = errors.slice(0, 8).map((e) => `${e.path}: ${e.message}`);
       lastReason = msgs[0];
       repair = { previousRaw: rawContent, issues: msgs };
@@ -380,6 +519,7 @@ export async function planScene(input: PlanSceneInput): Promise<ScenePlan> {
     try {
       compileSpec(assembled.spec, { voice: { words } });
     } catch (err) {
+      lastErrorKind = null;
       const msg = err instanceof Error ? err.message : 'Compiled camera check failed.';
       lastReason = msg;
       repair = { previousRaw: rawContent, issues: [msg] };
@@ -404,8 +544,15 @@ export async function planScene(input: PlanSceneInput): Promise<ScenePlan> {
       ...(assembled.fixed.length > 0 ? { issues: assembled.fixed.slice(0, 6) } : {}),
       edited: false,
       planHash,
+      sourceHash,
+      sourceSceneIds,
     };
   }
+
+  const fallbackIssue =
+    lastErrorKind === 'truncated'
+      ? 'The AI plan was cut short — used a basic camera plan'
+      : `AI plan had problems — used a basic camera plan (${lastReason.slice(0, 120)}).`;
 
   return buildBasicScenePlan({
     timelineScene,
@@ -414,10 +561,12 @@ export async function planScene(input: PlanSceneInput): Promise<ScenePlan> {
     cast,
     language,
     planHash,
+    sourceHash,
+    sourceSceneIds,
     note: cleanNote,
     model,
     providerId: providerId ?? client.providerId,
-    issues: [`AI plan had problems — used a basic camera plan (${lastReason.slice(0, 120)}).`],
+    issues: [fallbackIssue],
   });
 }
 
@@ -427,28 +576,48 @@ export async function replanScene(input: PlanSceneInput): Promise<ScenePlan> {
 
 export function createInitialPlan(draft: FilmDraft): FilmPlan | null {
   if (!draft.analysis || !draft.timing) return null;
-  const timeline = buildTimeline(draft.timing, draft.analysis, draft.analysis.scenes, {
+  const analysis = draft.analysis;
+  const timing = draft.timing;
+  const timeline = buildTimeline(timing, analysis, analysis.scenes, {
     speechStart: draft.voiceAnalysis?.speechStart,
     speechEnd: draft.voiceAnalysis?.speechEnd,
     voiceDurationSec: draft.voiceAnalysis?.durationSec ?? draft.voice?.durationSec,
   });
 
   const scenes: ScenePlan[] = timeline.scenes.map((ts, idx) => {
-    const sents = sentencesForTimelineScene(draft.timing!, ts);
+    const { planHash, sourceHash, sourceSceneIds } = sceneHashesForTimeline(
+      ts,
+      analysis,
+      analysis.characters
+    );
+    if (ts.seconds > FILM_PLAN_LIMITS.maxSceneSec) {
+      return makeErrorScenePlan({
+        timelineScene: ts,
+        planHash,
+        sourceHash,
+        sourceSceneIds,
+        issue: 'Scene too long — split your script',
+      });
+    }
+    const sents = sentencesForTimelineScene(timing, ts);
+    if (sents.length === 0) {
+      return makeErrorScenePlan({
+        timelineScene: ts,
+        planHash,
+        sourceHash,
+        sourceSceneIds,
+        issue: 'No script lines matched this scene — update your script or scenes.',
+      });
+    }
     const { shots: skeleton, words } = buildSkeleton({
       sceneStart: ts.start,
       sceneEnd: ts.end,
       sentences: sents,
-      tags: draft.analysis!.sentenceTags,
-      characters: draft.analysis!.characters,
+      tags: analysis.sentenceTags,
+      characters: analysis.characters,
       offsetSec: timeline.offsetSec,
     });
-    const { cast } = buildSceneCast(
-      ts.source,
-      draft.analysis!.characters,
-      draft.analysis!.scenes,
-      idx
-    );
+    const { cast } = buildSceneCast(ts.source, analysis.characters, analysis.scenes, idx);
     return {
       sceneId: ts.sceneId,
       start: ts.start,
@@ -461,7 +630,9 @@ export function createInitialPlan(draft: FilmDraft): FilmPlan | null {
       words,
       warnings: 0,
       edited: false,
-      planHash: computeScenePlanHash(ts.source, draft.analysis!.characters, draft.analysis!.scriptHash),
+      planHash,
+      sourceHash,
+      sourceSceneIds,
     };
   });
 
@@ -470,7 +641,10 @@ export function createInitialPlan(draft: FilmDraft): FilmPlan | null {
     createdAt: Date.now(),
     timeline: { offsetSec: timeline.offsetSec, totalSec: timeline.totalSec },
     scenes,
-    basedOn: computePlanBasedOn(draft.analysis, draft.analysis.scenes, draft.analysis.characters),
+    basedOn: computePlanBasedOn(analysis, analysis.scenes, analysis.characters, timing, {
+      offsetSec: timeline.offsetSec,
+      totalSec: timeline.totalSec,
+    }),
     edited: false,
   };
 }
@@ -510,10 +684,10 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 /**
  * Plans all scenes in a FilmDraft using a small pool (default concurrency = 2).
- * - Keeps already-'ready' scenes from existingPlan when their hash still matches (unless basicOnly).
+ * - Keeps already-'ready' scenes (and edited 'basic' scenes) from existingPlan when their hash still matches (unless basicOnly).
  * - On a 'rate' error, drops concurrency to 1 and retries that scene once after retryAfter (capped 20 s).
  * - Emits partial progress after each scene finishes so work survives cancellation or errors.
- * - Any transport error stops scheduling new scenes and throws upward cleanly.
+ * - Any fatal transport error stops scheduling new scenes and throws upward cleanly.
  */
 export async function planAll(input: PlanAllInput): Promise<FilmPlan> {
   const {
@@ -542,17 +716,55 @@ export async function planAll(input: PlanAllInput): Promise<FilmPlan> {
     voiceDurationSec: draft.voiceAnalysis?.durationSec ?? draft.voice?.durationSec,
   });
 
-  const basedOn = computePlanBasedOn(analysis, analysis.scenes, analysis.characters);
+  const basedOn = computePlanBasedOn(analysis, analysis.scenes, analysis.characters, timing, {
+    offsetSec: timeline.offsetSec,
+    totalSec: timeline.totalSec,
+  });
   const existingById = new Map((existingPlan?.scenes ?? []).map((s) => [s.sceneId, s]));
 
-  // Prepare result slots, preserving already-ready matching scenes
+  // Prepare result slots, preserving already-ready scenes and user-edited basic scenes
   const results: ScenePlan[] = timeline.scenes.map((ts, idx) => {
-    const hash = computeScenePlanHash(ts.source, analysis.characters, analysis.scriptHash);
+    const { planHash, sourceHash, sourceSceneIds } = sceneHashesForTimeline(
+      ts,
+      analysis,
+      analysis.characters
+    );
     const prev = existingById.get(ts.sceneId);
-    if (!basicOnly && prev && prev.status === 'ready' && prev.planHash === hash && prev.spec) {
-      return prev;
+    const canPreserve =
+      !basicOnly &&
+      prev &&
+      prev.spec &&
+      prev.planHash === planHash &&
+      (prev.status === 'ready' || (prev.status === 'basic' && prev.edited));
+    if (canPreserve) {
+      return {
+        ...prev,
+        sourceHash: prev.sourceHash ?? sourceHash,
+        sourceSceneIds: prev.sourceSceneIds ?? sourceSceneIds,
+      };
     }
+
+    if (ts.seconds > FILM_PLAN_LIMITS.maxSceneSec) {
+      return makeErrorScenePlan({
+        timelineScene: ts,
+        planHash,
+        sourceHash,
+        sourceSceneIds,
+        issue: 'Scene too long — split your script',
+      });
+    }
+
     const sents = sentencesForTimelineScene(timing, ts);
+    if (sents.length === 0) {
+      return makeErrorScenePlan({
+        timelineScene: ts,
+        planHash,
+        sourceHash,
+        sourceSceneIds,
+        issue: 'No script lines matched this scene — update your script or scenes.',
+      });
+    }
+
     const { shots: skeleton, words } = buildSkeleton({
       sceneStart: ts.start,
       sceneEnd: ts.end,
@@ -574,7 +786,9 @@ export async function planAll(input: PlanAllInput): Promise<FilmPlan> {
       words,
       warnings: 0,
       edited: false,
-      planHash: hash,
+      planHash,
+      sourceHash,
+      sourceSceneIds,
     };
   });
 

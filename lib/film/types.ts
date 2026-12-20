@@ -156,6 +156,8 @@ export interface ScenePlan {
   issues?: string[]; // short human strings
   edited: boolean; // user tweaked shots
   planHash: string;
+  sourceHash?: string; // hash of the underlying analysis scene(s) incl. merged/split IDs
+  sourceSceneIds?: string[]; // original analysis scene IDs mapped to this plan scene
 }
 
 export interface FilmPlan {
