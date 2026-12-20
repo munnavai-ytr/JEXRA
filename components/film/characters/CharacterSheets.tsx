@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { ArrowLeftRight, Check, Lock, Sparkles, Trash2, UserPen, X } from 'lucide-react';
 import {
   CAST_LOOKS,
@@ -19,6 +19,67 @@ import type {
 } from '@/lib/film/types';
 import { CastAvatar } from './CastAvatar';
 
+function useSheetBehavior(
+  panelRef: React.RefObject<HTMLDivElement | null>,
+  onClose: () => void
+) {
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const prevOverflow = document.body.style.overflow;
+    const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    document.body.style.overflow = 'hidden';
+
+    const panel = panelRef.current;
+    panel?.focus();
+
+    const getFocusables = (): HTMLElement[] => {
+      if (!panel) return [];
+      return Array.from(
+        panel.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      ).filter((el) => el.offsetParent !== null);
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (e.key === 'Tab' && panel) {
+        const list = getFocusables();
+        if (list.length === 0) {
+          e.preventDefault();
+          panel.focus();
+          return;
+        }
+        const first = list[0];
+        const last = list[list.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.body.style.overflow = prevOverflow;
+      prevFocused?.focus();
+    };
+  }, [panelRef]);
+}
+
 function SheetBackdrop({
   title,
   onClose,
@@ -28,33 +89,42 @@ function SheetBackdrop({
   onClose: () => void;
   children: React.ReactNode;
 }) {
+  const titleId = useId();
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useSheetBehavior(panelRef, onClose);
+
   return (
     <div
       className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-black/60 p-0 sm:p-4 jx-backdrop-enter"
-      onClick={onClose}
-      role="dialog"
-      aria-modal="true"
-      aria-label={title}
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
       <div
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md max-h-[86vh] rounded-t-[24px] sm:rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] flex flex-col overflow-hidden jx-sheet-enter"
-        style={{ paddingBottom: 'max(1rem, env(safe-area-inset-bottom))' }}
+        ref={panelRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="w-full max-w-md max-h-[86dvh] overscroll-contain rounded-t-[24px] sm:rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] flex flex-col overflow-hidden outline-none jx-sheet-enter"
       >
         <div className="px-5 py-3.5 border-b border-[var(--jx-border)] flex items-center justify-between gap-2 shrink-0">
-          <h2 className="text-base font-display font-semibold text-[var(--jx-text)] truncate">
+          <h2
+            id={titleId}
+            className="text-base font-display font-semibold text-[var(--jx-text)] truncate leading-[1.65] py-0.5"
+          >
             {title}
           </h2>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close"
-            className="w-10 h-10 -mr-2 rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="min-w-[44px] min-h-[44px] -mr-2 rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
-        <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
+        <div className="flex-1 overflow-y-auto overscroll-contain px-5 py-4">{children}</div>
       </div>
     </div>
   );
@@ -113,8 +183,7 @@ function AddCharacterForm({
             setError(null);
           }}
           placeholder="e.g. Rahim or রহিম"
-          autoFocus
-          className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm text-[var(--jx-text)] placeholder:text-[var(--jx-text-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
         />
       </div>
 
@@ -126,7 +195,10 @@ function AddCharacterForm({
               key={r}
               type="button"
               aria-pressed={role === r}
-              onClick={() => setRole(r)}
+              onClick={() => {
+                setRole(r);
+                setError(null);
+              }}
               className={`min-h-[44px] px-3 rounded-xl border text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
                 role === r
                   ? 'bg-[var(--jx-accent)]/15 border-[var(--jx-accent)] text-[var(--jx-text)]'
@@ -159,7 +231,7 @@ function AddCharacterForm({
               <span className="block text-xs font-semibold text-[var(--jx-text)] truncate">
                 Let AI choose
               </span>
-              <span className="block text-[11px] text-[var(--jx-text-3)] truncate">
+              <span className="block text-xs text-[var(--jx-text-2)] truncate">
                 Best free look
               </span>
             </div>
@@ -187,7 +259,7 @@ function AddCharacterForm({
                     {look.label}
                   </span>
                   {owner && (
-                    <span className="block text-[10px] text-[var(--jx-text-3)] truncate">
+                    <span className="block text-[11px] text-[var(--jx-text-2)] truncate leading-[1.5]">
                       Used by {owner}
                     </span>
                   )}
@@ -204,12 +276,14 @@ function AddCharacterForm({
         </p>
       )}
 
-      <button
-        type="submit"
-        className="w-full min-h-[46px] rounded-xl jexra-gradient text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-      >
-        Add character
-      </button>
+      <div className="sticky bottom-0 -mx-5 px-5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-[var(--jx-surface)] border-t border-[var(--jx-border)]">
+        <button
+          type="submit"
+          className="w-full min-h-[46px] rounded-xl jexra-gradient text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+        >
+          Add character
+        </button>
+      </div>
     </form>
   );
 }
@@ -252,7 +326,7 @@ export function ChangeLookSheet({
 
   return (
     <SheetBackdrop title={`Look for ${character.name}`} onClose={onClose}>
-      <div className="space-y-2.5">
+      <div className="space-y-2.5 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
         <p className="text-xs text-[var(--jx-text-2)] leading-[1.5]">
           Each character keeps a distinct look. Picking a look used by someone else swaps both looks cleanly.
         </p>
@@ -287,14 +361,14 @@ export function ChangeLookSheet({
                       <Lock className="w-3 h-3 text-[var(--jx-accent)] shrink-0" />
                     )}
                   </div>
-                  <p className="text-[11px] text-[var(--jx-text-2)] truncate">
+                  <p className="text-xs text-[var(--jx-text-2)] truncate leading-[1.5]">
                     {holder ? `Swap with ${holder.name}` : look.blurb}
                   </p>
                 </div>
                 {isCurrent ? (
                   <Check className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />
                 ) : holder ? (
-                  <ArrowLeftRight className="w-4 h-4 text-[var(--jx-text-3)] shrink-0" />
+                  <ArrowLeftRight className="w-4 h-4 text-[var(--jx-text-2)] shrink-0" />
                 ) : null}
               </button>
             );
@@ -318,27 +392,37 @@ function CharacterActionsInner({
   character: FilmCharacter;
   canRemove: boolean;
   onOpenChangeLook: (char: FilmCharacter) => void;
-  onPatch: (id: string, patch: { name?: string; role?: CharRole }) => void;
+  onPatch: (id: string, patch: { name?: string; role?: CharRole }) => string | null;
   onRemove: (id: string) => void;
   onClose: () => void;
 }) {
   const [nameInput, setNameInput] = useState(character.name);
+  const [error, setError] = useState<string | null>(null);
   const look = getCastLook(character.lookId);
 
   const handleRename = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = nameInput.trim();
-    if (!trimmed) return;
-    onPatch(character.id, { name: trimmed });
+    if (!trimmed) {
+      setError('Enter a character name.');
+      return;
+    }
+    const err = onPatch(character.id, { name: trimmed });
+    if (err) {
+      setError(err);
+      return;
+    }
     onClose();
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
       <div className="flex items-center gap-3 p-3 rounded-2xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)]">
         <CastAvatar lookId={character.lookId} size="md" />
         <div className="min-w-0 flex-1">
-          <p className="text-sm font-semibold text-[var(--jx-text)] truncate">{character.name}</p>
+          <p className="text-sm font-semibold text-[var(--jx-text)] truncate leading-[1.65] py-0.5">
+            {character.name}
+          </p>
           <p className="text-xs text-[var(--jx-text-2)] truncate">
             {look.label} · {character.role === 'main' ? 'Main' : 'Supporting'}
           </p>
@@ -355,18 +439,27 @@ function CharacterActionsInner({
             type="text"
             maxLength={40}
             value={nameInput}
-            onChange={(e) => setNameInput(e.target.value)}
+            onChange={(e) => {
+              setNameInput(e.target.value);
+              setError(null);
+            }}
             className="flex-1 min-w-0 min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           />
           <button
             type="submit"
             disabled={!nameInput.trim() || nameInput.trim() === character.name}
-            className="min-h-[44px] px-4 rounded-xl jexra-gradient text-xs font-semibold disabled:opacity-45"
+            className="min-h-[44px] px-4 rounded-xl jexra-gradient text-xs font-semibold disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
             Save
           </button>
         </div>
       </form>
+
+      {error && (
+        <p role="alert" className="text-xs text-rose-500 leading-[1.45]">
+          {error}
+        </p>
+      )}
 
       <div className="space-y-2">
         <button
@@ -384,9 +477,13 @@ function CharacterActionsInner({
         <button
           type="button"
           onClick={() => {
-            onPatch(character.id, {
+            const err = onPatch(character.id, {
               role: character.role === 'main' ? 'supporting' : 'main',
             });
+            if (err) {
+              setError(err);
+              return;
+            }
             onClose();
           }}
           className="w-full min-h-[46px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-medium text-[var(--jx-text)] flex items-center gap-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
@@ -423,7 +520,7 @@ export function CharacterActionsSheet({
   character: FilmCharacter | null;
   canRemove: boolean;
   onOpenChangeLook: (char: FilmCharacter) => void;
-  onPatch: (id: string, patch: { name?: string; role?: CharRole }) => void;
+  onPatch: (id: string, patch: { name?: string; role?: CharRole }) => string | null;
   onRemove: (id: string) => void;
   onClose: () => void;
 }) {
@@ -485,7 +582,7 @@ function SceneDetailInner({
                   <span className="text-sm font-semibold text-[var(--jx-text)]">{s.name}</span>
                   {active && <Check className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />}
                 </div>
-                <p className="text-[11px] text-[var(--jx-text-2)] mt-0.5 leading-[1.4]">
+                <p className="text-xs text-[var(--jx-text-2)] mt-0.5 leading-[1.45]">
                   {s.blurb}
                 </p>
               </button>
@@ -503,7 +600,7 @@ function SceneDetailInner({
               type="button"
               aria-pressed={hour === h}
               onClick={() => setHour(h)}
-              className={`min-h-[42px] px-2 rounded-xl border text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+              className={`min-h-[44px] px-2 rounded-xl border text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
                 hour === h
                   ? 'bg-[var(--jx-accent)]/15 border-[var(--jx-accent)] text-[var(--jx-text)]'
                   : 'bg-[var(--jx-surface-2)] border-[var(--jx-border)] text-[var(--jx-text-2)]'
@@ -515,16 +612,18 @@ function SceneDetailInner({
         </div>
       </div>
 
-      <button
-        type="button"
-        onClick={() => {
-          onChangeLocation(scene.id, setId, clampHourForSet(setId, hour));
-          onClose();
-        }}
-        className="w-full min-h-[46px] rounded-xl jexra-gradient text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-      >
-        Save scene location
-      </button>
+      <div className="sticky bottom-0 -mx-5 px-5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-[var(--jx-surface)] border-t border-[var(--jx-border)]">
+        <button
+          type="button"
+          onClick={() => {
+            onChangeLocation(scene.id, setId, clampHourForSet(setId, hour));
+            onClose();
+          }}
+          className="w-full min-h-[46px] rounded-xl jexra-gradient text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+        >
+          Save scene location
+        </button>
+      </div>
     </div>
   );
 }

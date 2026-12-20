@@ -115,10 +115,15 @@ export function fallbackAnalysis(input: FallbackAnalysisInput): ScriptAnalysis {
       ? 'মৌলিক অফলাইন বিশ্লেষণ তৈরি হয়েছে — চাইলে চরিত্র ও দৃশ্য বদলে নিন।'
       : 'Basic offline breakdown created — add or rename characters anytime.';
 
+  const analyzedBounds: Array<[number, number]> = sentences.map((s) => [
+    Math.round(s.start * 10) / 10,
+    Math.round(s.end * 10) / 10,
+  ]);
+
   return {
     v: 1,
     analyzedAt: now,
-    scriptHash: computeScriptHash(scriptText, timing),
+    scriptHash: computeScriptHash(scriptText, timing, analyzedBounds),
     modelId: 'fallback',
     logline,
     characters: [hero],
@@ -126,6 +131,8 @@ export function fallbackAnalysis(input: FallbackAnalysisInput): ScriptAnalysis {
     sentenceTags,
     autoAi: true,
     source: 'fallback',
+    edited: false,
+    analyzedBounds,
     notes: [
       language === 'bn'
         ? 'এটি অফলাইন মৌলিক বিশ্লেষণ। পরে AI দিয়ে আবার বিশ্লেষণ করতে পারবেন।'

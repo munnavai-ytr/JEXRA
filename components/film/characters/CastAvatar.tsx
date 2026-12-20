@@ -143,7 +143,6 @@ function AvatarArtwork({ lookId }: { lookId: string }) {
         </>
       );
     case 'elder':
-    default:
       return (
         <>
           <rect width="64" height="64" rx="16" fill="#3B2D44" />
@@ -161,6 +160,14 @@ function AvatarArtwork({ lookId }: { lookId: string }) {
           <path d="M25.5 32.5c1.3 1.4 3.2 1.4 4.5 0" fill="none" stroke="#2D2624" strokeWidth="2" strokeLinecap="round" />
           <path d="M34 32.5c1.3 1.4 3.2 1.4 4.5 0" fill="none" stroke="#2D2624" strokeWidth="2" strokeLinecap="round" />
           <path d="M28 38c2 1.6 6 1.6 8 0" fill="none" stroke="#2D2624" strokeWidth="1.9" strokeLinecap="round" />
+        </>
+      );
+    default:
+      return (
+        <>
+          <rect width="64" height="64" rx="16" fill="#1E293B" />
+          <path d="M12 64c2-13 10-19 20-19s18 6 20 19H12z" fill="#64748B" />
+          <circle cx="32" cy="29" r="11" fill="#CBD5E1" />
         </>
       );
   }

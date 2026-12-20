@@ -6,14 +6,22 @@ import {
   slugifyCharacterId,
   stripControlChars,
 } from './analysis/textMatch.ts';
-import { clampHourForSet, isCastLookId, isFilmSetId } from './castLooks.ts';
+import {
+  clampHourForSet,
+  effectiveScriptHash,
+  isCastLookId,
+  isFilmSetId,
+} from './castLooks.ts';
 import {
   FILM_ANALYSIS_LIMITS,
+  FILM_LIMITS,
   type AgeHint,
   type CharRole,
   type FilmCharacter,
+  type FilmDraft,
   type FilmHour,
   type FilmSetId,
+  type FilmStep,
   type ScriptAnalysis,
   type TimingResult,
 } from './types.ts';
@@ -33,23 +41,51 @@ export function applyPatchCharacter(
   patch: PatchCharacterInput,
   scriptText: string,
   timing?: TimingResult
-): ScriptAnalysis {
+): { analysis: ScriptAnalysis; error?: string } {
   let characters = analysis.characters.map((c) => ({ ...c }));
   const target = characters.find((c) => c.id === characterId);
-  if (!target) return analysis;
+  if (!target) return { analysis };
 
   if (patch.name !== undefined) {
     const cleaned = stripControlChars(patch.name).slice(0, FILM_ANALYSIS_LIMITS.maxNameChars);
-    if (cleaned) {
-      target.name = cleaned;
-      const scan = scanCharacterMentions(cleaned, scriptText, timing?.sentences ?? []);
-      target.mentions = scan.mentions;
-      target.inScript = scan.inScript;
+    if (!cleaned) {
+      return { analysis, error: 'Enter a character name.' };
     }
+    const nextKey = normalizeNameKey(cleaned);
+    if (
+      nextKey &&
+      characters.some((c) => c.id !== characterId && normalizeNameKey(c.name) === nextKey)
+    ) {
+      return { analysis, error: `A character named "${cleaned}" already exists.` };
+    }
+    target.name = cleaned;
+    const scan = scanCharacterMentions(cleaned, scriptText, timing?.sentences ?? []);
+    target.mentions = scan.mentions;
+    target.inScript = scan.inScript;
   }
-  if (patch.role !== undefined) {
+
+  if (patch.role !== undefined && patch.role !== target.role) {
+    const targetRoleCount = characters.filter(
+      (c) => c.id !== characterId && c.role === patch.role
+    ).length;
+    if (patch.role === 'main' && targetRoleCount >= FILM_ANALYSIS_LIMITS.maxMainCharacters) {
+      return {
+        analysis,
+        error: `You can have up to ${FILM_ANALYSIS_LIMITS.maxMainCharacters} main characters.`,
+      };
+    }
+    if (
+      patch.role === 'supporting' &&
+      targetRoleCount >= FILM_ANALYSIS_LIMITS.maxSupportingCharacters
+    ) {
+      return {
+        analysis,
+        error: `You can have up to ${FILM_ANALYSIS_LIMITS.maxSupportingCharacters} supporting characters.`,
+      };
+    }
     target.role = patch.role;
   }
+
   if (patch.summary !== undefined) {
     target.summary = stripControlChars(patch.summary).slice(0, FILM_ANALYSIS_LIMITS.maxSummaryChars);
   }
@@ -64,8 +100,11 @@ export function applyPatchCharacter(
   }
 
   return {
-    ...analysis,
-    characters,
+    analysis: {
+      ...analysis,
+      characters,
+      edited: true,
+    },
   };
 }
 
@@ -102,6 +141,23 @@ export function applyAddCharacter(
     return { analysis, addedId: null, error: 'A character with that name already exists.' };
   }
 
+  // Enforce role caps gracefully if user picks main/supporting when full
+  const roleCount = analysis.characters.filter((c) => c.role === input.role).length;
+  if (input.role === 'main' && roleCount >= FILM_ANALYSIS_LIMITS.maxMainCharacters) {
+    return {
+      analysis,
+      addedId: null,
+      error: `You can have up to ${FILM_ANALYSIS_LIMITS.maxMainCharacters} main characters. Switch role to Supporting.`,
+    };
+  }
+  if (input.role === 'supporting' && roleCount >= FILM_ANALYSIS_LIMITS.maxSupportingCharacters) {
+    return {
+      analysis,
+      addedId: null,
+      error: `You can have up to ${FILM_ANALYSIS_LIMITS.maxSupportingCharacters} supporting characters. Switch role to Main.`,
+    };
+  }
+
   let idx = analysis.characters.length + 1;
   while (analysis.characters.some((c) => c.id === slugifyCharacterId(idx, 'u'))) {
     idx += 1;
@@ -112,7 +168,7 @@ export function applyAddCharacter(
   const wantsAuto = !input.lookId || input.lookId === 'auto' || !isCastLookId(input.lookId);
   const usedLooks = new Set(analysis.characters.map((c) => c.lookId));
 
-  let chosenLook = wantsAuto ? '' : input.lookId!;
+  const chosenLook = wantsAuto ? '' : input.lookId!;
   if (!wantsAuto && usedLooks.has(chosenLook)) {
     return {
       analysis,
@@ -137,10 +193,8 @@ export function applyAddCharacter(
 
   let nextChars: FilmCharacter[];
   if (wantsAuto) {
-    // Keep existing characters untouched by temporarily locking them during auto-pick for the new char.
     const lockedExisting = analysis.characters.map((c) => ({ ...c, lookLocked: true }));
     const assigned = assignCast([...lockedExisting, newChar]);
-    // Restore original lock flags on existing characters.
     const origLockMap = new Map(analysis.characters.map((c) => [c.id, c.lookLocked]));
     nextChars = assigned.characters.map((c) =>
       c.id === id ? c : { ...c, lookLocked: origLockMap.get(c.id) ?? false }
@@ -149,7 +203,6 @@ export function applyAddCharacter(
     nextChars = [...analysis.characters.map((c) => ({ ...c })), newChar];
   }
 
-  // Attach new character to scenes containing mentioned sentences (respecting max 3 per scene).
   const mentionSet = new Set(scan.sentenceIds);
   const scenes = analysis.scenes.map((sc) => {
     if (
@@ -172,6 +225,7 @@ export function applyAddCharacter(
       ...analysis,
       characters: finalChars,
       scenes,
+      edited: true,
     },
     addedId: id,
   };
@@ -202,19 +256,20 @@ export function applyRemoveCharacter(
     characters: nextChars,
     scenes: nextScenes,
     sentenceTags: nextTags,
+    edited: true,
   };
 }
 
 export function applySetAutoAi(analysis: ScriptAnalysis, autoAi: boolean): ScriptAnalysis {
   if (!autoAi) {
-    return { ...analysis, autoAi: false };
+    return { ...analysis, autoAi: false, edited: true };
   }
-  // When turning Auto AI ON, re-assign unlocked looks deterministically while preserving lookLocked.
   const assigned = assignCast(analysis.characters);
   return {
     ...analysis,
     autoAi: true,
     characters: assigned.characters,
+    edited: true,
   };
 }
 
@@ -231,11 +286,41 @@ export function applySceneLocation(
     scenes: analysis.scenes.map((sc) =>
       sc.id === sceneId ? { ...sc, setId, hour: clampedHour } : sc
     ),
+    edited: true,
   };
 }
 
-/** True if the user manually added a character, locked a look, or customized a scene location. */
+/** True if the user manually edited characters, roles, looks, or scene locations. */
 export function hasManualCharacterEdits(analysis: ScriptAnalysis | undefined): boolean {
   if (!analysis) return false;
-  return analysis.characters.some((c) => c.origin === 'user' || c.lookLocked);
+  return Boolean(
+    analysis.edited || analysis.characters.some((c) => c.origin === 'user' || c.lookLocked)
+  );
+}
+
+/**
+ * Clamps a persisted draft's `step` so corrupt/partial drafts never land on a
+ * later step whose prerequisites are missing or stale.
+ */
+export function clampStepForDraft(draft: FilmDraft): FilmStep {
+  const voiceReady = Boolean(
+    draft.voice &&
+      draft.voiceAnalysis &&
+      draft.timing &&
+      draft.timing.sentences.length >= 1 &&
+      draft.scriptText.trim().length >= FILM_LIMITS.minScriptChars
+  );
+
+  if (!voiceReady) return 'voice';
+  if (draft.step === 'voice' || draft.step === 'characters') return draft.step;
+
+  const currentHash = effectiveScriptHash(draft.scriptText, draft.timing, draft.analysis);
+  const analysisReady = Boolean(
+    draft.analysis &&
+      draft.analysis.characters.length >= 1 &&
+      draft.characterStepConfirmed &&
+      draft.analysis.scriptHash === currentHash
+  );
+
+  return analysisReady ? draft.step : 'characters';
 }

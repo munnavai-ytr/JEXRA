@@ -3,6 +3,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   ChevronDown,
@@ -19,17 +20,18 @@ import {
 } from 'lucide-react';
 import type { AnalysisError } from '@/lib/film/analysis';
 import { HOUR_LABELS, getCastLook, getFilmSet } from '@/lib/film/castLooks';
+import type { PatchCharacterInput } from '@/lib/film/reducerHelpers';
 import {
   FILM_ANALYSIS_LIMITS,
   formatMmSs,
   type CharRole,
-  type FilmCharacter,
   type FilmHour,
   type FilmScene,
   type FilmSetId,
   type ScriptAnalysis,
 } from '@/lib/film/types';
 import type { ChatProgress, SavedKey } from '@/lib/ai/types';
+import { FilmActionBar, FilmActionBarSpacer } from '../FilmActionBar';
 import { AnalysisLoader } from '../characters/AnalysisLoader';
 import { CastAvatar } from '../characters/CastAvatar';
 import {
@@ -41,6 +43,7 @@ import {
 
 export interface CharactersStepProps {
   analysis?: ScriptAnalysis;
+  isAnalysisStale: boolean;
   analyzing: boolean;
   progress: ChatProgress | null;
   analysisError: AnalysisError | null;
@@ -51,10 +54,12 @@ export interface CharactersStepProps {
   onOpenModelPicker: () => void;
   onAddKey: () => void;
   onRunAnalysis: () => void;
+  onRefreshAnalysisDirect: () => void;
+  onAcceptStaleAnalysis: () => void;
   onCancelAnalysis: () => void;
   onUseFallback: () => void;
   onAddCharacter: (input: { name: string; role: CharRole; lookId?: string }) => string | null;
-  onPatchCharacter: (id: string, patch: { name?: string; role?: CharRole; lookId?: string; lookLocked?: boolean }) => void;
+  onPatchCharacter: (id: string, patch: PatchCharacterInput) => string | null;
   onRemoveCharacter: (id: string) => void;
   onToggleAutoAi: (next: boolean) => void;
   onChangeSceneLocation: (sceneId: string, setId: FilmSetId, hour: FilmHour) => void;
@@ -64,6 +69,7 @@ export interface CharactersStepProps {
 
 export function CharactersStep({
   analysis,
+  isAnalysisStale,
   analyzing,
   progress,
   analysisError,
@@ -74,6 +80,8 @@ export function CharactersStep({
   onOpenModelPicker,
   onAddKey,
   onRunAnalysis,
+  onRefreshAnalysisDirect,
+  onAcceptStaleAnalysis,
   onCancelAnalysis,
   onUseFallback,
   onAddCharacter,
@@ -85,10 +93,24 @@ export function CharactersStep({
   onNext,
 }: CharactersStepProps) {
   const [addOpen, setAddOpen] = useState(false);
-  const [lookTarget, setLookTarget] = useState<FilmCharacter | null>(null);
-  const [actionTarget, setActionTarget] = useState<FilmCharacter | null>(null);
-  const [sceneTarget, setSceneTarget] = useState<FilmScene | null>(null);
+  const [lookTargetId, setLookTargetId] = useState<string | null>(null);
+  const [actionTargetId, setActionTargetId] = useState<string | null>(null);
+  const [sceneTargetId, setSceneTargetId] = useState<string | null>(null);
   const [extrasExpanded, setExtrasExpanded] = useState(false);
+
+  const lookTarget = useMemo(
+    () => (lookTargetId ? analysis?.characters.find((c) => c.id === lookTargetId) ?? null : null),
+    [analysis, lookTargetId]
+  );
+  const actionTarget = useMemo(
+    () =>
+      actionTargetId ? analysis?.characters.find((c) => c.id === actionTargetId) ?? null : null,
+    [analysis, actionTargetId]
+  );
+  const sceneTarget = useMemo(
+    () => (sceneTargetId ? analysis?.scenes.find((s) => s.id === sceneTargetId) ?? null : null),
+    [analysis, sceneTargetId]
+  );
 
   const mainChars = useMemo(
     () => (analysis?.characters ?? []).filter((c) => c.role === 'main'),
@@ -100,10 +122,10 @@ export function CharactersStep({
   );
 
   const extrasByScene = useMemo(() => {
-    const out: Array<{ sceneTitle: string; extras: FilmScene['extras'] }> = [];
+    const out: Array<{ sceneId: string; sceneTitle: string; extras: FilmScene['extras'] }> = [];
     for (const sc of analysis?.scenes ?? []) {
       if (sc.extras.length > 0) {
-        out.push({ sceneTitle: sc.title, extras: sc.extras });
+        out.push({ sceneId: sc.id, sceneTitle: sc.title, extras: sc.extras });
       }
     }
     return out;
@@ -111,14 +133,30 @@ export function CharactersStep({
 
   const totalExtraGroups = extrasByScene.reduce((sum, g) => sum + g.extras.length, 0);
   const atCharCap = (analysis?.characters.length ?? 0) >= FILM_ANALYSIS_LIMITS.maxTotalCharacters;
-  const canContinue = Boolean(analysis && analysis.characters.length >= 1 && !analyzing);
+  const canContinue = Boolean(
+    analysis && analysis.characters.length >= 1 && !analyzing && !isAnalysisStale
+  );
+
+  const disabledReason = useMemo(() => {
+    if (analyzing) return 'Analyzing script characters…';
+    if (analysis && isAnalysisStale) {
+      return 'Script or timing changed — update characters or keep current cast.';
+    }
+    if (!analysis) {
+      if (!activeKey) return 'Add an API key or use basic analysis.';
+      if (needsSecret) return 'Re-enter your API key or use basic analysis.';
+      if (!activeModelId) return 'Choose a model or use basic analysis.';
+      return 'Run analysis or choose basic analysis.';
+    }
+    return null;
+  }, [analyzing, analysis, isAnalysisStale, activeKey, needsSecret, activeModelId]);
 
   const shortModelLabel = activeModelId
     ? activeModelId.split('/').pop() ?? activeModelId
     : 'Pick model';
 
   return (
-    <div className="space-y-4 pb-24">
+    <div className="space-y-4">
       {/* Header + AI selector row */}
       <div className="space-y-2.5">
         <div className="flex items-start justify-between gap-2">
@@ -135,7 +173,7 @@ export function CharactersStep({
               type="button"
               onClick={onRunAnalysis}
               aria-label="Re-analyze script"
-              className="min-h-[38px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1.5 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               Re-analyze
@@ -148,7 +186,7 @@ export function CharactersStep({
           <button
             type="button"
             onClick={activeKey ? onOpenKeyPicker : onAddKey}
-            className="min-h-[36px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 max-w-[48%] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 max-w-[48%] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
             <KeyRound className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />
             <span className="truncate">{activeKey ? activeKey.label : 'Add API key'}</span>
@@ -158,10 +196,10 @@ export function CharactersStep({
             <button
               type="button"
               onClick={onOpenModelPicker}
-              className="min-h-[36px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)] inline-flex items-center gap-1.5 max-w-[50%] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)] inline-flex items-center gap-1.5 max-w-[50%] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
               <Sparkles className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />
-              <span className="truncate font-mono text-[11px]">{shortModelLabel}</span>
+              <span className="truncate font-mono text-xs">{shortModelLabel}</span>
             </button>
           )}
         </div>
@@ -176,7 +214,7 @@ export function CharactersStep({
         />
       )}
 
-      {/* State 2: Missing API key (when no analysis yet) */}
+      {/* State 2A: Missing API key / missing session secret (when no analysis yet) */}
       {!analyzing && !analysis && (!activeKey || needsSecret) && !analysisError && (
         <div className="rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-5 space-y-4">
           <div className="flex items-start gap-3">
@@ -213,6 +251,62 @@ export function CharactersStep({
         </div>
       )}
 
+      {/* State 2B: Idle ready state (key exists, not yet analyzed or user canceled) */}
+      {!analyzing && !analysis && activeKey && !needsSecret && !analysisError && (
+        <div className="rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-5 space-y-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0">
+              <Sparkles className="w-5 h-5 text-[var(--jx-accent)]" />
+            </div>
+            <div className="space-y-1 min-w-0">
+              <h2 className="text-base font-display font-semibold text-[var(--jx-text)]">
+                Ready to read your script
+              </h2>
+              <p className="text-xs text-[var(--jx-text-2)] leading-[1.5]">
+                {activeModelId
+                  ? `Model: ${shortModelLabel}. Tap Start analysis or switch models anytime.`
+                  : 'Choose a model for this key, or use basic offline analysis.'}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2">
+            {activeModelId ? (
+              <button
+                type="button"
+                onClick={onRunAnalysis}
+                className="flex-1 min-h-[44px] px-4 rounded-xl jexra-gradient text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              >
+                Start analysis
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onOpenModelPicker}
+                className="flex-1 min-h-[44px] px-4 rounded-xl jexra-gradient text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              >
+                Choose model
+              </button>
+            )}
+            {activeModelId && (
+              <button
+                type="button"
+                onClick={onOpenModelPicker}
+                className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-semibold text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              >
+                Change model
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onUseFallback}
+              className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-semibold text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            >
+              Use basic analysis
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* State 3: Error card */}
       {!analyzing && analysisError && !analysis && (
         <div
@@ -234,21 +328,21 @@ export function CharactersStep({
             <button
               type="button"
               onClick={onRunAnalysis}
-              className="min-h-[44px] px-3 rounded-xl jexra-gradient text-xs font-semibold"
+              className="min-h-[44px] px-3 rounded-xl jexra-gradient text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
               Try again
             </button>
             <button
               type="button"
               onClick={onOpenModelPicker}
-              className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)]"
+              className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
               Change model
             </button>
             <button
               type="button"
               onClick={onUseFallback}
-              className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)]"
+              className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
               Use basic analysis
             </button>
@@ -259,6 +353,38 @@ export function CharactersStep({
       {/* State 4: Loaded Analysis */}
       {!analyzing && analysis && (
         <>
+          {/* Stale-analysis banner */}
+          {isAnalysisStale && (
+            <div
+              role="status"
+              className="rounded-2xl bg-amber-500/12 border border-amber-500/35 p-4 space-y-3"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                <p className="text-xs font-medium text-amber-900 dark:text-amber-200 leading-[1.5]">
+                  Your script or timing changed since these characters were detected. Update characters or keep your current cast.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={onRefreshAnalysisDirect}
+                  className="min-h-[44px] px-3.5 rounded-xl jexra-gradient text-xs font-semibold inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Update characters
+                </button>
+                <button
+                  type="button"
+                  onClick={onAcceptStaleAnalysis}
+                  className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                >
+                  Use current cast
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Inline error toast if a re-analysis attempt failed while keeping old data */}
           {analysisError && (
             <div
@@ -269,7 +395,7 @@ export function CharactersStep({
               <button
                 type="button"
                 onClick={onRunAnalysis}
-                className="font-semibold underline shrink-0"
+                className="min-h-[44px] px-2 font-semibold underline shrink-0"
               >
                 Retry
               </button>
@@ -280,14 +406,14 @@ export function CharactersStep({
           {analysis.logline && (
             <div className="rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-4 py-3 space-y-1">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--jx-text-3)]">
+                <span className="text-xs font-semibold uppercase tracking-wider text-[var(--jx-text-2)]">
                   {analysis.source === 'fallback' ? 'Basic breakdown' : 'Story summary'}
                 </span>
-                <span className="text-[11px] text-[var(--jx-text-3)] tabular-nums">
+                <span className="text-xs text-[var(--jx-text-2)] tabular-nums">
                   {analysis.characters.length} cast · {analysis.scenes.length} scenes
                 </span>
               </div>
-              <p className="text-sm text-[var(--jx-text)] leading-[1.5] break-words">
+              <p className="text-sm text-[var(--jx-text)] leading-[1.65] py-0.5 break-words">
                 {analysis.logline}
               </p>
             </div>
@@ -299,11 +425,11 @@ export function CharactersStep({
               type="button"
               disabled={atCharCap}
               onClick={() => setAddOpen(true)}
-              className="min-h-[68px] p-2.5 rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] flex flex-col items-center justify-center gap-1.5 text-center hover:border-[var(--jx-accent)]/50 disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              className="min-h-[72px] p-2.5 rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] flex flex-col items-center justify-center gap-1 text-center hover:border-[var(--jx-accent)]/50 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
               <Plus className="w-4 h-4 text-[var(--jx-accent)]" />
               <span className="text-xs font-semibold text-[var(--jx-text)] leading-tight">
-                Add character
+                {atCharCap ? 'Max 7 looks used' : 'Add character'}
               </span>
             </button>
 
@@ -311,13 +437,13 @@ export function CharactersStep({
               type="button"
               disabled
               aria-disabled="true"
-              className="min-h-[68px] p-2.5 rounded-2xl bg-[var(--jx-surface-2)]/70 border border-[var(--jx-border)] flex flex-col items-center justify-center gap-1 text-center opacity-70 cursor-not-allowed"
+              className="min-h-[72px] p-2.5 rounded-2xl bg-[var(--jx-surface-2)]/70 border border-[var(--jx-border)] flex flex-col items-center justify-center gap-1 text-center opacity-75 cursor-not-allowed"
             >
-              <Lock className="w-4 h-4 text-[var(--jx-text-3)]" />
+              <Lock className="w-4 h-4 text-[var(--jx-text-2)]" />
               <span className="text-xs font-semibold text-[var(--jx-text-2)] leading-tight">
                 Create character
               </span>
-              <span className="text-[10px] font-medium text-[var(--jx-text-3)]">Coming soon</span>
+              <span className="text-xs font-medium text-[var(--jx-text-2)]">Coming soon</span>
             </button>
 
             <button
@@ -325,7 +451,7 @@ export function CharactersStep({
               role="switch"
               aria-checked={analysis.autoAi}
               onClick={() => onToggleAutoAi(!analysis.autoAi)}
-              className={`min-h-[68px] p-2.5 rounded-2xl border flex flex-col items-center justify-center gap-1 text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+              className={`min-h-[72px] p-2.5 rounded-2xl border flex flex-col items-center justify-center gap-1 text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
                 analysis.autoAi
                   ? 'bg-[var(--jx-accent)]/12 border-[var(--jx-accent)]'
                   : 'bg-[var(--jx-surface)] border-[var(--jx-border)]'
@@ -333,13 +459,13 @@ export function CharactersStep({
             >
               <Wand2
                 className={`w-4 h-4 ${
-                  analysis.autoAi ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-3)]'
+                  analysis.autoAi ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-2)]'
                 }`}
               />
               <span className="text-xs font-semibold text-[var(--jx-text)] leading-tight">
                 Auto AI
               </span>
-              <span className="text-[10px] font-medium text-[var(--jx-text-2)]">
+              <span className="text-xs font-medium text-[var(--jx-text-2)]">
                 {analysis.autoAi ? 'On' : 'Off'}
               </span>
             </button>
@@ -352,7 +478,7 @@ export function CharactersStep({
                 Main characters ({mainChars.length})
               </h2>
               {atCharCap && (
-                <span className="text-[11px] text-[var(--jx-text-3)]">
+                <span className="text-xs text-[var(--jx-text-2)]">
                   Max {FILM_ANALYSIS_LIMITS.maxTotalCharacters} looks
                 </span>
               )}
@@ -369,29 +495,29 @@ export function CharactersStep({
                   return (
                     <article
                       key={c.id}
-                      className="snap-start shrink-0 w-[160px] rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-3 flex flex-col gap-2.5"
+                      className="snap-start shrink-0 w-[166px] rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-3 flex flex-col gap-2.5"
                     >
                       <div className="flex items-start justify-between gap-1">
                         <CastAvatar lookId={c.lookId} size="md" />
                         <button
                           type="button"
-                          onClick={() => setActionTarget(c)}
+                          onClick={() => setActionTargetId(c.id)}
                           aria-label={`Edit ${c.name}`}
-                          className="w-8 h-8 -mr-1 -mt-1 rounded-lg flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                          className="min-w-[44px] min-h-[44px] -mr-2 -mt-2 rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                         >
                           <MoreHorizontal className="w-4 h-4" />
                         </button>
                       </div>
 
                       <div className="min-w-0 space-y-0.5 flex-1">
-                        <h3 className="text-sm font-display font-semibold text-[var(--jx-text)] truncate">
+                        <h3 className="text-sm font-display font-semibold text-[var(--jx-text)] truncate leading-[1.65] py-0.5">
                           {c.name}
                         </h3>
-                        <p className="text-[11px] text-[var(--jx-text-2)] line-clamp-2 leading-[1.4]">
+                        <p className="text-xs text-[var(--jx-text-2)] line-clamp-2 leading-[1.5]">
                           {c.summary || look.label}
                         </p>
                         {!c.inScript && c.origin === 'user' && (
-                          <p className="text-[10px] text-amber-600 dark:text-amber-400">
+                          <p className="text-xs text-amber-600 dark:text-amber-400">
                             Not found in script
                           </p>
                         )}
@@ -399,8 +525,8 @@ export function CharactersStep({
 
                       <button
                         type="button"
-                        onClick={() => setLookTarget(c)}
-                        className="w-full min-h-[36px] px-2.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[11px] font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-1 hover:border-[var(--jx-accent)]/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                        onClick={() => setLookTargetId(c.id)}
+                        className="w-full min-h-[44px] px-2.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-1 hover:border-[var(--jx-accent)]/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                       >
                         {c.lookLocked && <Lock className="w-3 h-3 text-[var(--jx-accent)]" />}
                         <span className="truncate">{look.label}</span>
@@ -412,7 +538,7 @@ export function CharactersStep({
             )}
           </section>
 
-          {/* Supporting Characters — compact list */}
+          {/* Supporting Characters — interactive list */}
           {supportingChars.length > 0 && (
             <section className="space-y-2">
               <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--jx-text-2)] px-0.5">
@@ -424,37 +550,44 @@ export function CharactersStep({
                   return (
                     <div
                       key={c.id}
-                      className="rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3 py-2.5 flex items-center gap-3"
+                      className="rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3 py-2 flex items-center gap-2"
                     >
-                      <CastAvatar lookId={c.lookId} size="sm" />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="text-sm font-semibold text-[var(--jx-text)] truncate">
-                            {c.name}
-                          </span>
-                          {!c.inScript && c.origin === 'user' && (
-                            <span className="text-[10px] text-amber-600 dark:text-amber-400 shrink-0">
-                              Not in script
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-[11px] text-[var(--jx-text-2)] truncate">
-                          {c.summary || look.label}
-                        </p>
-                      </div>
                       <button
                         type="button"
-                        onClick={() => setLookTarget(c)}
-                        className="min-h-[34px] px-2.5 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[11px] font-medium text-[var(--jx-text)] shrink-0 inline-flex items-center gap-1"
+                        onClick={() => setActionTargetId(c.id)}
+                        className="min-w-0 flex-1 min-h-[44px] flex items-center gap-3 text-left rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                       >
-                        {c.lookLocked && <Lock className="w-2.5 h-2.5 text-[var(--jx-accent)]" />}
+                        <CastAvatar lookId={c.lookId} size="sm" />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-sm font-semibold text-[var(--jx-text)] truncate leading-[1.65] py-0.5">
+                              {c.name}
+                            </span>
+                            {!c.inScript && c.origin === 'user' && (
+                              <span className="text-xs text-amber-600 dark:text-amber-400 shrink-0">
+                                Not in script
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-[var(--jx-text-2)] truncate">
+                            {c.summary || look.label}
+                          </p>
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setLookTargetId(c.id)}
+                        className="min-h-[44px] px-2.5 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] shrink-0 inline-flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                      >
+                        {c.lookLocked && <Lock className="w-3 h-3 text-[var(--jx-accent)]" />}
                         {look.label}
                       </button>
                       <button
                         type="button"
-                        onClick={() => setActionTarget(c)}
+                        onClick={() => setActionTargetId(c.id)}
                         aria-label={`Edit ${c.name}`}
-                        className="w-9 h-9 rounded-lg flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] shrink-0"
+                        className="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                       >
                         <MoreHorizontal className="w-4 h-4" />
                       </button>
@@ -471,23 +604,24 @@ export function CharactersStep({
               <button
                 type="button"
                 onClick={() => setExtrasExpanded((v) => !v)}
-                className="w-full min-h-[48px] px-4 flex items-center justify-between gap-2 text-left"
+                aria-expanded={extrasExpanded}
+                className="w-full min-h-[48px] px-4 flex items-center justify-between gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
               >
                 <span className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--jx-text)]">
                   <Users className="w-4 h-4 text-[var(--jx-text-2)]" />
                   Background extras ({totalExtraGroups})
                 </span>
                 {extrasExpanded ? (
-                  <ChevronDown className="w-4 h-4 text-[var(--jx-text-3)]" />
+                  <ChevronDown className="w-4 h-4 text-[var(--jx-text-2)]" />
                 ) : (
-                  <ChevronRight className="w-4 h-4 text-[var(--jx-text-3)]" />
+                  <ChevronRight className="w-4 h-4 text-[var(--jx-text-2)]" />
                 )}
               </button>
               {extrasExpanded && (
                 <div className="px-4 pb-3.5 pt-1 border-t border-[var(--jx-border)] space-y-2.5">
                   {extrasByScene.map((group) => (
-                    <div key={group.sceneTitle} className="space-y-1">
-                      <p className="text-[11px] font-semibold text-[var(--jx-text-2)]">
+                    <div key={group.sceneId} className="space-y-1">
+                      <p className="text-xs font-semibold text-[var(--jx-text-2)] leading-[1.65]">
                         {group.sceneTitle}
                       </p>
                       <ul className="space-y-1">
@@ -496,8 +630,8 @@ export function CharactersStep({
                             key={`${ex.label}-${i}`}
                             className="text-xs text-[var(--jx-text)] flex items-center justify-between gap-2"
                           >
-                            <span className="truncate">{ex.label}</span>
-                            <span className="text-[11px] text-[var(--jx-text-3)] tabular-nums shrink-0">
+                            <span className="truncate leading-[1.65] py-0.5">{ex.label}</span>
+                            <span className="text-xs text-[var(--jx-text-2)] tabular-nums shrink-0">
                               ~{ex.count} people
                             </span>
                           </li>
@@ -523,11 +657,11 @@ export function CharactersStep({
                     <button
                       key={sc.id}
                       type="button"
-                      onClick={() => setSceneTarget(sc)}
-                      className="w-full rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3.5 py-3 text-left flex items-center justify-between gap-3 hover:border-[var(--jx-accent)]/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                      onClick={() => setSceneTargetId(sc.id)}
+                      className="w-full min-h-[56px] rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3.5 py-3 text-left flex items-center justify-between gap-3 hover:border-[var(--jx-accent)]/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                     >
                       <div className="min-w-0 space-y-0.5">
-                        <p className="text-sm font-semibold text-[var(--jx-text)] truncate">
+                        <p className="text-sm font-semibold text-[var(--jx-text)] truncate leading-[1.65] py-0.5">
                           {idx + 1}. {sc.title}
                         </p>
                         <p className="text-xs text-[var(--jx-text-2)] inline-flex items-center gap-1.5 flex-wrap">
@@ -541,7 +675,7 @@ export function CharactersStep({
                           </span>
                         </p>
                       </div>
-                      <ChevronRight className="w-4 h-4 text-[var(--jx-text-3)] shrink-0" />
+                      <ChevronRight className="w-4 h-4 text-[var(--jx-text-2)] shrink-0" />
                     </button>
                   );
                 })}
@@ -555,7 +689,7 @@ export function CharactersStep({
               {analysis.notes.map((note, idx) => (
                 <p
                   key={idx}
-                  className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5 text-xs text-[var(--jx-text-2)] leading-[1.45]"
+                  className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5 text-xs text-[var(--jx-text-2)] leading-[1.55]"
                 >
                   {note}
                 </p>
@@ -563,39 +697,36 @@ export function CharactersStep({
             </div>
           )}
 
-          <p className="text-[11px] text-[var(--jx-text-3)] leading-[1.45] px-0.5">
+          <p className="text-xs text-[var(--jx-text-2)] leading-[1.5] px-0.5">
             Currently 7 distinct character looks and 3 locations are available; each scene displays up to 3 characters at once.
           </p>
         </>
       )}
 
-      {/* Sticky bottom bar */}
-      <div
-        className="fixed bottom-0 left-0 right-0 z-30 bg-[var(--jx-page)]/92 backdrop-blur-md border-t border-[var(--jx-border)] px-4 py-3"
-        style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}
-      >
-        <div className="max-w-xl mx-auto flex items-center gap-2.5">
-          <button
-            type="button"
-            onClick={onBack}
-            className="min-h-[46px] px-4 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-sm font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-          >
-            <ArrowLeft className="w-4 h-4" />
-            Back
-          </button>
-          <button
-            type="button"
-            disabled={!canContinue}
-            onClick={onNext}
-            className="flex-1 min-h-[46px] px-5 rounded-xl jexra-gradient text-sm font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-          >
-            Next
-            <ArrowRight className="w-4 h-4" />
-          </button>
-        </div>
-      </div>
+      <FilmActionBarSpacer />
 
-      {/* Bottom Sheets */}
+      {/* Unified bottom action bar */}
+      <FilmActionBar disabledReason={disabledReason}>
+        <button
+          type="button"
+          onClick={onBack}
+          className="min-h-[46px] px-4 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-sm font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          Back
+        </button>
+        <button
+          type="button"
+          disabled={!canContinue}
+          onClick={onNext}
+          className="flex-1 min-h-[46px] px-5 rounded-xl jexra-gradient text-sm font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+        >
+          Next
+          <ArrowRight className="w-4 h-4" />
+        </button>
+      </FilmActionBar>
+
+      {/* Bottom Sheets (ID-derived) */}
       <AddCharacterSheet
         open={addOpen}
         existing={analysis?.characters ?? []}
@@ -606,21 +737,23 @@ export function CharactersStep({
       <ChangeLookSheet
         character={lookTarget}
         allCharacters={analysis?.characters ?? []}
-        onPickLook={(id, lookId) => onPatchCharacter(id, { lookId, lookLocked: true })}
-        onClose={() => setLookTarget(null)}
+        onPickLook={(id, lookId) => {
+          onPatchCharacter(id, { lookId, lookLocked: true });
+        }}
+        onClose={() => setLookTargetId(null)}
       />
       <CharacterActionsSheet
         character={actionTarget}
         canRemove={(analysis?.characters.length ?? 0) > 1}
-        onOpenChangeLook={(c) => setLookTarget(c)}
-        onPatch={(id, patch) => onPatchCharacter(id, patch)}
+        onOpenChangeLook={(c) => setLookTargetId(c.id)}
+        onPatch={onPatchCharacter}
         onRemove={onRemoveCharacter}
-        onClose={() => setActionTarget(null)}
+        onClose={() => setActionTargetId(null)}
       />
       <SceneDetailSheet
         scene={sceneTarget}
         onChangeLocation={onChangeSceneLocation}
-        onClose={() => setSceneTarget(null)}
+        onClose={() => setSceneTargetId(null)}
       />
     </div>
   );

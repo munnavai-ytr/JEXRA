@@ -59,10 +59,7 @@ export function AnalysisLoader({
   const showBigModelHint = elapsedSec >= 8;
 
   return (
-    <div
-      className="rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-5 space-y-5"
-      aria-live="polite"
-    >
+    <div className="rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-5 space-y-5">
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
           <div className="w-10 h-10 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0">
@@ -80,7 +77,7 @@ export function AnalysisLoader({
         <button
           type="button"
           onClick={onCancel}
-          className="min-h-[40px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
         >
           <X className="w-3.5 h-3.5" />
           Cancel
@@ -88,7 +85,7 @@ export function AnalysisLoader({
       </div>
 
       {/* 4 ticking stages */}
-      <ol className="space-y-2.5">
+      <ol className="space-y-2.5" aria-live="polite">
         {STAGES.map((label, idx) => {
           const done = idx < activeStage;
           const active = idx === activeStage;
@@ -111,7 +108,7 @@ export function AnalysisLoader({
                     ? 'text-[var(--jx-text-2)]'
                     : active
                       ? 'font-medium text-[var(--jx-text)]'
-                      : 'text-[var(--jx-text-3)]'
+                      : 'text-[var(--jx-text-2)]'
                 }
               >
                 {label}

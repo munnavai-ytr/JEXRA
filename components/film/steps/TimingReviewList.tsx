@@ -1,14 +1,8 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { memo, useState } from 'react';
 import { ChevronDown, ChevronUp, Magnet, Minus, Play, Plus, Square } from 'lucide-react';
 import { formatTimestamp, type SentenceTime } from '@/lib/film/types';
-
-function truncateSentence(text: string, maxLen = 62): string {
-  const clean = text.replace(/\s+/g, ' ').trim();
-  if (clean.length <= maxLen) return clean;
-  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
-}
 
 function confidenceMeta(confidence: number): { color: string; label: string } {
   if (confidence >= 0.85) {
@@ -20,9 +14,10 @@ function confidenceMeta(confidence: number): { color: string; label: string } {
   return { color: 'bg-rose-500', label: 'Estimated' };
 }
 
-export function TimingReviewList({
+export const TimingReviewList = memo(function TimingReviewList({
   sentences,
   playingSentenceId,
+  playbackAvailable,
   onPlaySentence,
   onStopPlayback,
   onNudgeStart,
@@ -30,12 +25,18 @@ export function TimingReviewList({
 }: {
   sentences: SentenceTime[];
   playingSentenceId: string | null;
+  playbackAvailable: boolean;
   onPlaySentence: (s: SentenceTime) => void;
   onStopPlayback: () => void;
   onNudgeStart: (index: number, deltaSec: number) => void;
   onSnapStart: (index: number) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+
+  const toggleExpand = (id: string) => {
+    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
 
   return (
     <div className="border-t border-[var(--jx-border)] pt-3">
@@ -47,7 +48,7 @@ export function TimingReviewList({
       >
         <span>
           Review timing{' '}
-          <span className="font-normal text-[var(--jx-text-3)] tabular-nums">
+          <span className="font-normal text-[var(--jx-text-2)] tabular-nums">
             ({sentences.length})
           </span>
         </span>
@@ -64,11 +65,12 @@ export function TimingReviewList({
             const isPlaying = playingSentenceId === s.id;
             const conf = confidenceMeta(s.confidence);
             const canAdjustStart = idx > 0;
+            const isExpanded = Boolean(expandedIds[s.id]);
 
             return (
               <li key={s.id} className="py-3 space-y-2">
                 <div className="flex items-start gap-2.5">
-                  <span className="w-6 text-xs font-semibold tabular-nums text-[var(--jx-text-3)] pt-0.5 shrink-0">
+                  <span className="w-6 text-xs font-semibold tabular-nums text-[var(--jx-text-2)] pt-1 shrink-0">
                     {idx + 1}
                   </span>
 
@@ -86,19 +88,35 @@ export function TimingReviewList({
                         <span>{conf.label}</span>
                       </span>
                     </div>
-                    <p
-                      className="text-sm text-[var(--jx-text)] leading-[1.55] break-words"
-                      style={{ fontFamily: "var(--font-sans), 'Noto Sans Bengali', sans-serif" }}
+                    <button
+                      type="button"
+                      onClick={() => toggleExpand(s.id)}
+                      aria-expanded={isExpanded}
+                      className="w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-md"
                     >
-                      {truncateSentence(s.text)}
-                    </p>
+                      <p
+                        className={`text-sm text-[var(--jx-text)] leading-[1.65] py-0.5 break-words ${
+                          isExpanded ? '' : 'line-clamp-2'
+                        }`}
+                        style={{ fontFamily: "var(--font-sans), 'Noto Sans Bengali', sans-serif" }}
+                      >
+                        {s.text}
+                      </p>
+                    </button>
                   </div>
 
                   <button
                     type="button"
+                    disabled={!playbackAvailable && !isPlaying}
                     onClick={() => (isPlaying ? onStopPlayback() : onPlaySentence(s))}
-                    aria-label={isPlaying ? `Stop sentence ${idx + 1}` : `Play sentence ${idx + 1}`}
-                    className={`min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                    aria-label={
+                      !playbackAvailable
+                        ? `Audio unavailable for sentence ${idx + 1}`
+                        : isPlaying
+                          ? `Stop sentence ${idx + 1}`
+                          : `Play sentence ${idx + 1}`
+                    }
+                    className={`min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center shrink-0 transition-colors disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
                       isPlaying
                         ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
                         : 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] hover:opacity-85'
@@ -114,7 +132,7 @@ export function TimingReviewList({
 
                 {canAdjustStart && (
                   <div className="pl-8 flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] text-[var(--jx-text-3)] mr-1">Start:</span>
+                    <span className="text-xs text-[var(--jx-text-2)] mr-1">Start:</span>
                     <button
                       type="button"
                       onClick={() => onNudgeStart(idx, -0.1)}
@@ -151,4 +169,4 @@ export function TimingReviewList({
       )}
     </div>
   );
-}
+});

@@ -12,6 +12,7 @@ export function stripControlChars(raw: string): string {
 /** Normalizes a character name into a comparison key (lowercased, punctuation-light). */
 export function normalizeNameKey(raw: string): string {
   const cleaned = stripControlChars(raw)
+    .normalize('NFC')
     .toLowerCase()
     .replace(/['’`".,!?;:()\[\]{}।—–\-]+/g, ' ')
     .replace(/\s+/g, ' ')

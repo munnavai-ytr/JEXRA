@@ -124,7 +124,9 @@ describe('film cast assignment & reducer helpers', () => {
     expect(karim?.inScript).toBe(false);
     expect(new Set(a.characters.map((c) => c.lookId)).size).toBe(3);
 
-    a = applyPatchCharacter(a, 'c1', { lookId: 'detective', lookLocked: true }, 'Rahim met Mina.', timing);
+    const patchRes = applyPatchCharacter(a, 'c1', { lookId: 'detective', lookLocked: true }, 'Rahim met Mina.', timing);
+    expect(patchRes.error).toBeUndefined();
+    a = patchRes.analysis;
     expect(a.characters.find((c) => c.id === 'c1')?.lookId).toBe('detective');
 
     a = applySetAutoAi(a, false);

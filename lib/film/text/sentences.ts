@@ -1,4 +1,5 @@
 import { FILM_LIMITS, type FilmSentence, type Lang } from '../types.ts';
+import { endsWithQuotedUtterance, isSpeechTagFragment } from './tags.ts';
 
 const ABBREVIATIONS = new Set([
   'mr',
@@ -138,11 +139,7 @@ function rawSplit(text: string): string[] {
       continue;
     }
 
-    // Handle `"Wait!" he whispered.` where closing quote just finished and next char is lowercase
-    if (closedQuoteHere && /^[a-z]/.test(nextChar)) {
-      i = end - 1;
-      continue;
-    }
+    // Close quotes only stop inside dialogue; speech tags after closing quotes are handled cleanly by mergeDialogueSpeechTags.
 
     // Handle `,` or lowercase continuation right after ellipsis inside a single sentence
     if ((ch === '…' || (ch === '.' && text[i - 1] === '.')) && /^[a-z,]/.test(nextChar)) {
@@ -159,6 +156,22 @@ function rawSplit(text: string): string[] {
 
   const tail = text.slice(start).trim();
   if (tail) out.push(tail);
+  return out;
+}
+
+function mergeDialogueSpeechTags(pieces: string[]): string[] {
+  if (pieces.length <= 1) return pieces;
+  const out: string[] = [];
+  for (let i = 0; i < pieces.length; i += 1) {
+    const cur = pieces[i];
+    const next = i + 1 < pieces.length ? pieces[i + 1] : null;
+    if (next && endsWithQuotedUtterance(cur) && isSpeechTagFragment(next)) {
+      out.push(`${cur} ${next}`.trim());
+      i += 1;
+    } else {
+      out.push(cur);
+    }
+  }
   return out;
 }
 
@@ -287,12 +300,12 @@ export function splitSentences(rawText: string, _lang: Lang = 'en'): FilmSentenc
   const normalized = normalizeScriptText(rawText);
   if (!normalized) return [];
 
-  const initial = rawSplit(normalized);
+  const initial = mergeDialogueSpeechTags(rawSplit(normalized));
   const splitLong: string[] = [];
   for (const s of initial) {
     splitLong.push(...splitLongSentence(s, 160));
   }
-  const merged = mergeTinyFragments(splitLong, 12);
+  const merged = mergeTinyFragments(splitLong, 8);
   const capped = capSentenceCount(merged, FILM_LIMITS.maxSentences);
 
   return capped.map((text, idx) => ({

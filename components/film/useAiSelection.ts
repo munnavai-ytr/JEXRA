@@ -60,18 +60,34 @@ export function useAiSelection() {
   const needsSecret = Boolean(activeKey && missingSecrets[activeKey.id]);
   const isReady = Boolean(activeKey && !needsSecret && activeModelId);
 
-  return {
-    keys,
-    missingSecrets,
-    activeKeyId,
-    activeKey,
-    activeModelId,
-    hydrated,
-    needsSecret,
-    isReady,
-    setActiveKey,
-    setActiveModel,
-    touchKeyUsed,
-    recordTest,
-  };
+  return useMemo(
+    () => ({
+      keys,
+      missingSecrets,
+      activeKeyId,
+      activeKey,
+      activeModelId,
+      hydrated,
+      needsSecret,
+      isReady,
+      setActiveKey,
+      setActiveModel,
+      touchKeyUsed,
+      recordTest,
+    }),
+    [
+      keys,
+      missingSecrets,
+      activeKeyId,
+      activeKey,
+      activeModelId,
+      hydrated,
+      needsSecret,
+      isReady,
+      setActiveKey,
+      setActiveModel,
+      touchKeyUsed,
+      recordTest,
+    ]
+  );
 }

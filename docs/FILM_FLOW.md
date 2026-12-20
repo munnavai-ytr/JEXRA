@@ -37,7 +37,7 @@ export interface SentenceTime {
 export interface VoiceAnalysis {
   durationSec: number;
   speechStart: number; speechEnd: number;   // trimmed speech window
-  pauses: Pause[];                           // interior pauses >= 0.25 s
+  pauses: Pause[];                           // interior pauses >= 0.18 s with >= 0.25 s speech either side
   peaks: number[];                           // 0..1, <= 300 values for the waveform
   noiseFloorDb: number; speechDb: number;
 }
@@ -69,7 +69,10 @@ export interface SentenceTag { sentenceId: string; speakerId?: string; character
 export interface ScriptAnalysis {
   v: 1; analyzedAt: number; scriptHash: string; modelId: string; logline: string;
   characters: FilmCharacter[]; scenes: FilmScene[]; sentenceTags: SentenceTag[];
-  autoAi: boolean; source: 'ai' | 'fallback'; droppedCount?: number; notes?: string[];
+  autoAi: boolean; source: 'ai' | 'fallback';
+  edited?: boolean;
+  analyzedBounds?: Array<[number, number]>;  // 0.1 s rounded sentence bounds at analysis time
+  droppedCount?: number; notes?: string[];
 }
 
 export interface FilmDraft {                  // persisted draft (IndexedDB `jexra-film`, store `projects`)
@@ -77,6 +80,7 @@ export interface FilmDraft {                  // persisted draft (IndexedDB `jex
   step: FilmStep;
   scriptText: string; language: Lang; languageAuto: boolean;
   voice?: VoiceInfo; voiceAnalysis?: VoiceAnalysis; timing?: TimingResult;
+  timingNudged?: boolean;
   analysis?: ScriptAnalysis;
   characterStepConfirmed?: boolean;
   scriptHash?: string;
@@ -103,19 +107,20 @@ export interface FilmDraft {                  // persisted draft (IndexedDB `jex
 ### Pure Metadata Isolation
 `lib/film/castLooks.ts` mirrors the 7 cast IDs/blurbs and 3 set IDs/valid hours from `lib/shortkit/` without importing Three.js so pure analysis code and Bun unit tests run cleanly without WebGL.
 
-### Re-analysis & Draft Persistence
-- `computeScriptHash` (FNV-1a) fingerprints script text + sentence timings.
-- Returning to **Characters** after editing the script/voice triggers automatic re-analysis, or asks for confirmation when the user has manual character additions or locked looks.
-- `lib/film/store.ts` tolerantly validates `analysis`, `characterStepConfirmed`, and `scriptHash` inside IndexedDB `jexra-film`.
+### Re-analysis, Hash Tolerance & Draft Persistence
+- `computeScriptHash` computes a 53-bit dual-pass hash over NFC-normalized script text, sentence texts, and 0.1 s rounded timings; `effectiveScriptHash` keeps the analyzed baseline when sentence texts match and every boundary nudge is `< 0.5 s`.
+- Returning to **Characters** after editing the script/voice triggers automatic re-analysis, or shows an inline stale-analysis banner when the user has manual character edits (`edited`, user-added characters, or locked looks).
+- `clampStepForDraft` ensures loaded drafts never land on a later step whose voice, timing, or confirmed character prerequisites are missing or stale.
+- `lib/film/store.ts` tolerantly validates drafts inside IndexedDB `jexra-film`, clamps long filenames (`≤ 120` chars, preserving extension), repairs unknown/duplicate `lookId`s, and returns `{ saved, droppedSections }` from `saveDraft`.
 
 ---
 
 ## Limits (V1)
 
-- **Voice duration**: 5–60 seconds
-- **Voice file size**: ≤ 25 MB (MP3, M4A, WAV, OGG, AAC)
+- **Voice duration**: 5–60 seconds (`4.6–60.4 s` accepted tolerance; pre-probed before full decode)
+- **Voice file size**: ≤ 16 MB (`MP3, M4A, WAV, OGG, AAC, OPUS, WebM, FLAC, 3GP, AMR`; unprobed non-WAV files > 12 MB rejected pre-decode)
 - **Script length**: 20–1,200 characters for creation (parser keeps up to 6,000 chars)
-- **Sentences**: ≤ 40 per script
+- **Sentences**: ≤ 40 per script (English/Bangla speech tags merged; fragments `< 8` letters merged)
 - **Characters**: ≤ 7 total (≤ 4 main, ≤ 3 supporting), ≤ 3 shown per scene
 - **Sets**: 3 (`pirate-deck`, `town-street`, `canyon-railway`), ≤ 8 scenes per video
 - **Storage retention** (`jexra-film` IndexedDB): ≤ 5 drafts, ≤ 150 MB of voice blobs, drafts older than 21 days pruned automatically, orphan blobs removed, active draft never deleted.

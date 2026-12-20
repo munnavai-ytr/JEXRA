@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useReducer, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { ArrowLeft, FileAudio2 } from 'lucide-react';
 import { KeyPickerSheet } from '@/components/new/KeyPickerSheet';
@@ -13,18 +13,22 @@ import type { ChatProgress, SavedKey } from '@/lib/ai/types';
 import { trackFunnel } from '@/lib/ai/usage/share';
 import { mapAnalysisError, runAnalysis, type AnalysisError } from '@/lib/film/analysis';
 import { fallbackAnalysis } from '@/lib/film/analysis/fallback';
-import { computeScriptHash } from '@/lib/film/castLooks';
+import { alignScript } from '@/lib/film/audio/align';
+import { computeScriptHash, effectiveScriptHash } from '@/lib/film/castLooks';
 import {
   applyAddCharacter,
   applyPatchCharacter,
   applyRemoveCharacter,
   applySceneLocation,
   applySetAutoAi,
+  clampStepForDraft,
   hasManualCharacterEdits,
+  type AddCharacterInput,
   type PatchCharacterInput,
 } from '@/lib/film/reducerHelpers';
 import {
   createEmptyDraft,
+  deleteAsset,
   deleteDraft,
   isDraftMeaningful,
   isFilmStoragePersistent,
@@ -32,6 +36,8 @@ import {
   pruneFilmStorage,
   saveDraft,
 } from '@/lib/film/store';
+import { detectLanguage } from '@/lib/film/text/lang';
+import { splitSentences } from '@/lib/film/text/sentences';
 import {
   FILM_LIMITS,
   FILM_STEPS_ORDER,
@@ -50,7 +56,7 @@ import { ComingNextStep } from './ComingNextStep';
 import { FilmStepper } from './FilmStepper';
 import { CharactersStep } from './steps/CharactersStep';
 import { ScriptVoiceStep } from './steps/ScriptVoiceStep';
-import { useAiSelection } from './useAiSelection';
+import { resolveModelForKey, useAiSelection } from './useAiSelection';
 
 interface WizardState {
   draft: FilmDraft;
@@ -70,13 +76,14 @@ type WizardAction =
       timing: TimingResult | undefined;
       now: number;
     }
-  | { type: 'SET_TIMING'; timing: TimingResult | undefined; now: number }
+  | { type: 'SET_TIMING'; timing: TimingResult | undefined; nudged?: boolean; now: number }
   | { type: 'SET_ANALYSIS'; analysis: ScriptAnalysis; now: number }
   | { type: 'PATCH_CHARACTER'; characterId: string; patch: PatchCharacterInput; now: number }
-  | { type: 'ADD_CHARACTER'; analysis: ScriptAnalysis; now: number }
+  | { type: 'ADD_CHARACTER_INPUT'; input: AddCharacterInput; now: number }
   | { type: 'REMOVE_CHARACTER'; characterId: string; now: number }
   | { type: 'SET_AUTO_AI'; autoAi: boolean; now: number }
   | { type: 'SET_SCENE_LOCATION'; sceneId: string; setId: FilmSetId; hour: FilmHour; now: number }
+  | { type: 'ACCEPT_STALE_ANALYSIS'; hash: string; bounds?: Array<[number, number]>; now: number }
   | { type: 'CONFIRM_CHARACTERS'; now: number }
   | { type: 'SET_BUSY'; busy: boolean }
   | { type: 'SET_ERROR'; error: string | null }
@@ -85,19 +92,33 @@ type WizardAction =
 function reducer(state: WizardState, action: WizardAction): WizardState {
   switch (action.type) {
     case 'LOAD': {
-      const idx = Math.max(0, FILM_STEPS_ORDER.indexOf(action.draft.step));
+      const clampedStep = clampStepForDraft(action.draft);
+      const nextDraft: FilmDraft =
+        clampedStep === action.draft.step
+          ? action.draft
+          : { ...action.draft, step: clampedStep };
+      const idx = Math.max(0, FILM_STEPS_ORDER.indexOf(clampedStep));
       return {
-        draft: action.draft,
+        draft: nextDraft,
         maxReached: idx,
         busy: false,
         error: null,
       };
     }
-    case 'PATCH':
+    case 'PATCH': {
+      const scriptEdited =
+        action.patch.scriptText !== undefined &&
+        action.patch.scriptText !== state.draft.scriptText;
       return {
         ...state,
-        draft: { ...state.draft, ...action.patch, updatedAt: action.now },
+        draft: {
+          ...state.draft,
+          ...action.patch,
+          ...(scriptEdited ? { characterStepConfirmed: undefined } : {}),
+          updatedAt: action.now,
+        },
       };
+    }
     case 'SET_STEP': {
       const idx = Math.max(0, FILM_STEPS_ORDER.indexOf(action.step));
       return {
@@ -115,6 +136,8 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
           voice: action.voice,
           voiceAnalysis: action.voiceAnalysis,
           timing: action.timing,
+          timingNudged: false,
+          characterStepConfirmed: undefined,
           updatedAt: action.now,
         },
         error: null,
@@ -122,7 +145,13 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
     case 'SET_TIMING':
       return {
         ...state,
-        draft: { ...state.draft, timing: action.timing, updatedAt: action.now },
+        draft: {
+          ...state.draft,
+          timing: action.timing,
+          ...(action.nudged !== undefined ? { timingNudged: action.nudged } : {}),
+          characterStepConfirmed: undefined,
+          updatedAt: action.now,
+        },
       };
     case 'SET_ANALYSIS':
       return {
@@ -131,29 +160,40 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
           ...state.draft,
           analysis: action.analysis,
           scriptHash: action.analysis.scriptHash,
+          characterStepConfirmed: undefined,
           updatedAt: action.now,
         },
         error: null,
       };
     case 'PATCH_CHARACTER': {
       if (!state.draft.analysis) return state;
-      const next = applyPatchCharacter(
+      const res = applyPatchCharacter(
         state.draft.analysis,
         action.characterId,
         action.patch,
         state.draft.scriptText,
         state.draft.timing
       );
+      if (res.error) return state;
       return {
         ...state,
-        draft: { ...state.draft, analysis: next, updatedAt: action.now },
+        draft: { ...state.draft, analysis: res.analysis, updatedAt: action.now },
       };
     }
-    case 'ADD_CHARACTER':
+    case 'ADD_CHARACTER_INPUT': {
+      if (!state.draft.analysis) return state;
+      const res = applyAddCharacter(
+        state.draft.analysis,
+        action.input,
+        state.draft.scriptText,
+        state.draft.timing
+      );
+      if (res.error) return state;
       return {
         ...state,
-        draft: { ...state.draft, analysis: action.analysis, updatedAt: action.now },
+        draft: { ...state.draft, analysis: res.analysis, updatedAt: action.now },
       };
+    }
     case 'REMOVE_CHARACTER': {
       if (!state.draft.analysis) return state;
       const next = applyRemoveCharacter(state.draft.analysis, action.characterId);
@@ -181,6 +221,24 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
       return {
         ...state,
         draft: { ...state.draft, analysis: next, updatedAt: action.now },
+      };
+    }
+    case 'ACCEPT_STALE_ANALYSIS': {
+      if (!state.draft.analysis) return state;
+      const nextAnalysis: ScriptAnalysis = {
+        ...state.draft.analysis,
+        scriptHash: action.hash,
+        ...(action.bounds ? { analyzedBounds: action.bounds } : {}),
+      };
+      return {
+        ...state,
+        draft: {
+          ...state.draft,
+          analysis: nextAnalysis,
+          scriptHash: action.hash,
+          updatedAt: action.now,
+        },
+        error: null,
       };
     }
     case 'CONFIRM_CHARACTERS': {
@@ -216,6 +274,10 @@ function isVoiceStepValid(draft: FilmDraft): boolean {
 export function FilmWizard() {
   const router = useRouter();
   const ai = useAiSelection();
+  const aiRef = useRef(ai);
+  useEffect(() => {
+    aiRef.current = ai;
+  }, [ai]);
 
   const [state, dispatch] = useReducer(reducer, undefined, () => ({
     draft: createEmptyDraft(),
@@ -224,10 +286,11 @@ export function FilmWizard() {
     error: null,
   }));
 
+  const [draftHydrated, setDraftHydrated] = useState(false);
   const [pendingResume, setPendingResume] = useState<FilmDraft | null>(null);
   const [leaveOpen, setLeaveOpen] = useState(false);
   const [reanalyzeConfirmOpen, setReanalyzeConfirmOpen] = useState(false);
-  const [storageWarning, setStorageWarning] = useState(false);
+  const [storageWarning, setStorageWarning] = useState<string | null>(null);
 
   // N2 AI analysis transient state
   const [analyzing, setAnalyzing] = useState(false);
@@ -241,6 +304,7 @@ export function FilmWizard() {
   const [replaceKeyTarget, setReplaceKeyTarget] = useState<SavedKey | null>(null);
 
   const hydratedRef = useRef(false);
+  const persistedDraftRef = useRef(false);
   const draftRef = useRef<FilmDraft>(state.draft);
   const busyRef = useRef(state.busy);
   const dirtyRef = useRef(false);
@@ -248,6 +312,7 @@ export function FilmWizard() {
   const voiceFunnelSentRef = useRef(false);
   const charFunnelSentRef = useRef(false);
   const analysisAbortRef = useRef<AbortController | null>(null);
+  const inFlightAnalysisRef = useRef(false);
   const autoAnalyzedHashRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -265,48 +330,81 @@ export function FilmWizard() {
     };
   }, []);
 
-  // Initial load + storage pruning
+  // Initial load + storage pruning with 3 s timeout fallback
   useEffect(() => {
     let active = true;
-    (async () => {
-      try {
-        const latest = await loadLatestDraft();
-        if (!active) return;
-        await pruneFilmStorage({ currentDraftId: latest?.id });
-        if (!active) return;
-        if (!isFilmStoragePersistent()) {
-          setStorageWarning(true);
-        }
-        if (latest && isDraftMeaningful(latest)) {
-          setPendingResume(latest);
-        } else {
-          hydratedRef.current = true;
-        }
-      } catch {
-        if (active) {
-          hydratedRef.current = true;
-          setStorageWarning(true);
-        }
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    const loadTask = (async () => {
+      const latest = await loadLatestDraft();
+      if (!active) return;
+      await pruneFilmStorage({ currentDraftId: latest?.id });
+      if (!active) return;
+      if (!isFilmStoragePersistent()) {
+        setStorageWarning("Draft won't survive a reload on this browser.");
       }
+      if (latest && isDraftMeaningful(latest)) {
+        persistedDraftRef.current = true;
+        setPendingResume(latest);
+      } else {
+        hydratedRef.current = true;
+      }
+      setDraftHydrated(true);
     })();
+
+    const timeoutTask = new Promise<void>((_, reject) => {
+      timeoutId = setTimeout(() => reject(new Error('IDB timeout')), 3000);
+    });
+
+    Promise.race([loadTask, timeoutTask])
+      .catch(() => {
+        if (!active) return;
+        hydratedRef.current = true;
+        setDraftHydrated(true);
+        setStorageWarning("Couldn't read browser draft storage. Working in temporary session mode.");
+      })
+      .finally(() => {
+        if (timeoutId) clearTimeout(timeoutId);
+      });
+
     return () => {
       active = false;
+      if (timeoutId) clearTimeout(timeoutId);
     };
   }, []);
 
-  const flushSaveNow = useCallback(async (override?: FilmDraft) => {
+  const flushSaveNow = useCallback(async (override?: FilmDraft): Promise<boolean> => {
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
     const target = override ?? draftRef.current;
-    if (!isDraftMeaningful(target)) return;
+    if (!isDraftMeaningful(target)) {
+      dirtyRef.current = false;
+      if (persistedDraftRef.current) {
+        persistedDraftRef.current = false;
+        try {
+          await deleteDraft(target.id);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      return true;
+    }
+
     dirtyRef.current = false;
     try {
-      await saveDraft(target);
-      if (!isFilmStoragePersistent()) setStorageWarning(true);
+      const res = await saveDraft(target);
+      persistedDraftRef.current = res.saved;
+      if (res.droppedSections) {
+        setStorageWarning('Some draft details were trimmed to fit storage.');
+      } else if (!isFilmStoragePersistent()) {
+        setStorageWarning("Draft won't survive a reload on this browser.");
+      }
+      return res.saved;
     } catch {
-      setStorageWarning(true);
+      setStorageWarning("Couldn't save your draft right now.");
+      return false;
     }
   }, []);
 
@@ -325,44 +423,59 @@ export function FilmWizard() {
 
   useEffect(() => {
     if (!hydratedRef.current) return;
-    if (!isDraftMeaningful(state.draft)) return;
-    scheduleAutosave();
+    if (isDraftMeaningful(state.draft) || persistedDraftRef.current) {
+      scheduleAutosave();
+    }
   }, [state.draft, scheduleAutosave]);
 
+  // Flush pending autosave when busy finishes
   useEffect(() => {
-    const onVisibility = () => {
-      if (
-        document.visibilityState === 'hidden' &&
-        hydratedRef.current &&
-        dirtyRef.current &&
-        !busyRef.current
-      ) {
+    if (!state.busy && hydratedRef.current && dirtyRef.current) {
+      scheduleAutosave();
+    }
+  }, [state.busy, scheduleAutosave]);
+
+  // Flush on pagehide, visibilitychange (hidden), and unmount
+  useEffect(() => {
+    const flushIfDirty = () => {
+      if (hydratedRef.current && dirtyRef.current && !busyRef.current) {
         void flushSaveNow();
       }
     };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushIfDirty();
+    };
+    const onPageHide = () => {
+      flushIfDirty();
+    };
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
       if (saveTimerRef.current) {
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
+      flushIfDirty();
     };
   }, [flushSaveNow]);
 
   const executeAnalysis = useCallback(
     async (overrideKey?: SavedKey | null, overrideModelId?: string) => {
+      if (inFlightAnalysisRef.current) return;
       const targetDraft = draftRef.current;
       const timing = targetDraft.timing;
       if (!timing || timing.sentences.length === 0) return;
 
-      const key = overrideKey ?? ai.activeKey;
-      const modelId = overrideModelId ?? ai.activeModelId;
+      const curAi = aiRef.current;
+      const key = overrideKey ?? curAi.activeKey;
+      const modelId = overrideModelId ?? curAi.activeModelId;
       if (!key) {
         setAddKeyOpen(true);
         return;
       }
-      if (!overrideKey && ai.missingSecrets[key.id]) {
+      if (!overrideKey && curAi.missingSecrets[key.id]) {
         setReplaceKeyTarget(key);
         setAddKeyOpen(true);
         return;
@@ -372,22 +485,26 @@ export function FilmWizard() {
         return;
       }
 
-      const secret = await keyVault.getSecret(key.id);
-      if (!secret) {
-        setReplaceKeyTarget(key);
-        setAddKeyOpen(true);
-        return;
-      }
-
       analysisAbortRef.current?.abort();
       const controller = new AbortController();
       analysisAbortRef.current = controller;
-
+      inFlightAnalysisRef.current = true;
       setAnalyzing(true);
       setAnalysisProgress(null);
       setAnalysisError(null);
 
       try {
+        const secret = await keyVault.getSecret(key.id);
+        if (controller.signal.aborted) {
+          autoAnalyzedHashRef.current = null;
+          return;
+        }
+        if (!secret) {
+          setReplaceKeyTarget(key);
+          setAddKeyOpen(true);
+          return;
+        }
+
         const client = createChatClient(key, secret);
         const result = await runAnalysis({
           client,
@@ -399,7 +516,10 @@ export function FilmWizard() {
           signal: controller.signal,
           onProgress: (p) => setAnalysisProgress(p),
         });
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted) {
+          autoAnalyzedHashRef.current = null;
+          return;
+        }
 
         autoAnalyzedHashRef.current = result.scriptHash;
         const now = Date.now();
@@ -408,37 +528,47 @@ export function FilmWizard() {
           ...draftRef.current,
           analysis: result,
           scriptHash: result.scriptHash,
+          characterStepConfirmed: undefined,
           updatedAt: now,
         });
-        void ai.touchKeyUsed(key.id, modelId);
-        void ai.recordTest(key.id, { ok: true });
+        void curAi.touchKeyUsed(key.id, modelId);
+        void curAi.recordTest(key.id, { ok: true });
         try {
           trackFunnel('analysis_ok', targetDraft.id);
         } catch {
           // ignore telemetry errors
         }
       } catch (err) {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted) {
+          autoAnalyzedHashRef.current = null;
+          return;
+        }
         const mapped = mapAnalysisError(err);
-        if (mapped.kind === 'abort') return;
+        if (mapped.kind === 'abort') {
+          autoAnalyzedHashRef.current = null;
+          return;
+        }
         setAnalysisError(mapped);
         if (mapped.kind === 'auth') {
-          void ai.recordTest(key.id, { ok: false, error: mapped.friendlyMessage });
+          void curAi.recordTest(key.id, { ok: false, error: mapped.friendlyMessage });
         }
       } finally {
         if (analysisAbortRef.current === controller) {
           analysisAbortRef.current = null;
+          inFlightAnalysisRef.current = false;
           setAnalyzing(false);
           setAnalysisProgress(null);
         }
       }
     },
-    [ai, flushSaveNow]
+    [flushSaveNow]
   );
 
   const handleCancelAnalysis = useCallback(() => {
     analysisAbortRef.current?.abort();
     analysisAbortRef.current = null;
+    inFlightAnalysisRef.current = false;
+    autoAnalyzedHashRef.current = null;
     setAnalyzing(false);
     setAnalysisProgress(null);
   }, []);
@@ -461,46 +591,57 @@ export function FilmWizard() {
       ...draftRef.current,
       analysis: fb,
       scriptHash: fb.scriptHash,
+      characterStepConfirmed: undefined,
       updatedAt: now,
     });
   }, [flushSaveNow, handleCancelAnalysis]);
 
-  // Auto-run analysis when entering the Characters step if missing or hash changed
+  const currentScriptHash = useMemo(
+    () => effectiveScriptHash(state.draft.scriptText, state.draft.timing, state.draft.analysis),
+    [state.draft.scriptText, state.draft.timing, state.draft.analysis]
+  );
+
+  const isAnalysisStale = Boolean(
+    state.draft.analysis && state.draft.analysis.scriptHash !== currentScriptHash
+  );
+
+  // Auto-run analysis on entering Characters when no existing analysis exists (or unedited analysis is stale)
   useEffect(() => {
     if (state.draft.step !== 'characters') return;
     if (!hydratedRef.current || !ai.hydrated) return;
-    if (analyzing || reanalyzeConfirmOpen || analysisError) return;
+    if (analyzing || inFlightAnalysisRef.current || reanalyzeConfirmOpen || analysisError) return;
     if (!state.draft.timing || state.draft.timing.sentences.length === 0) return;
 
-    const currentHash = computeScriptHash(state.draft.scriptText, state.draft.timing);
     const existing = state.draft.analysis;
-
-    if (existing && existing.scriptHash === currentHash) {
+    if (existing && existing.scriptHash === currentScriptHash) {
       return;
     }
-    if (autoAnalyzedHashRef.current === currentHash) {
+    if (autoAnalyzedHashRef.current === currentScriptHash) {
       return;
     }
-
-    if (existing && existing.scriptHash !== currentHash && hasManualCharacterEdits(existing)) {
-      const t = setTimeout(() => setReanalyzeConfirmOpen(true), 0);
-      return () => clearTimeout(t);
+    // If user manually edited cast/scenes and it became stale, let the inline amber banner prompt them cleanly
+    if (existing && hasManualCharacterEdits(existing)) {
+      return;
     }
-
     if (!ai.isReady) {
       return;
     }
 
-    autoAnalyzedHashRef.current = currentHash;
-    const t = setTimeout(() => {
-      void executeAnalysis();
-    }, 0);
-    return () => clearTimeout(t);
+    autoAnalyzedHashRef.current = currentScriptHash;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) {
+        void executeAnalysis();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [
     state.draft.step,
-    state.draft.scriptText,
     state.draft.timing,
     state.draft.analysis,
+    currentScriptHash,
     ai.hydrated,
     ai.isReady,
     analyzing,
@@ -520,6 +661,7 @@ export function FilmWizard() {
     const oldId = pendingResume?.id;
     setPendingResume(null);
     hydratedRef.current = true;
+    persistedDraftRef.current = false;
     autoAnalyzedHashRef.current = null;
     const fresh = createEmptyDraft();
     dispatch({ type: 'RESET', draft: fresh });
@@ -542,27 +684,33 @@ export function FilmWizard() {
       voiceAnalysis: VoiceAnalysis | undefined,
       timing: TimingResult | undefined
     ) => {
+      const prevKey = draftRef.current.voice?.assetKey;
       const now = Date.now();
+      const merged: FilmDraft = {
+        ...draftRef.current,
+        voice,
+        voiceAnalysis,
+        timing,
+        timingNudged: false,
+        characterStepConfirmed: undefined,
+        updatedAt: now,
+      };
+      draftRef.current = merged;
       dispatch({ type: 'SET_VOICE', voice, voiceAnalysis, timing, now });
-      if (voice && voiceAnalysis) {
-        const merged: FilmDraft = {
-          ...draftRef.current,
-          voice,
-          voiceAnalysis,
-          timing,
-          updatedAt: now,
-        };
-        draftRef.current = merged;
-        if (hydratedRef.current) {
-          void flushSaveNow(merged);
-        }
+
+      if (hydratedRef.current) {
+        void flushSaveNow(merged).then((saved) => {
+          if (saved && prevKey && prevKey !== voice?.assetKey) {
+            void deleteAsset(prevKey).catch(() => undefined);
+          }
+        });
       }
     },
     [flushSaveNow]
   );
 
-  const handleSetTiming = useCallback((timing: TimingResult | undefined) => {
-    dispatch({ type: 'SET_TIMING', timing, now: Date.now() });
+  const handleSetTiming = useCallback((timing: TimingResult | undefined, nudged?: boolean) => {
+    dispatch({ type: 'SET_TIMING', timing, nudged, now: Date.now() });
   }, []);
 
   const handleSetBusy = useCallback((busy: boolean) => {
@@ -570,17 +718,43 @@ export function FilmWizard() {
   }, []);
 
   const handleContinueFromVoice = useCallback(() => {
-    if (!isVoiceStepValid(draftRef.current) || busyRef.current) return;
+    const cur = draftRef.current;
+    if (!isVoiceStepValid(cur) || busyRef.current || !cur.voiceAnalysis) return;
+
+    const now = Date.now();
+    const text = cur.scriptText.trim();
+    const lang = cur.languageAuto ? detectLanguage(text) : cur.language;
+    const splitNow = splitSentences(text, lang);
+    const matchesTiming =
+      Boolean(cur.timing && cur.timing.sentences.length > 0) &&
+      splitNow.length === cur.timing!.sentences.length &&
+      splitNow.every((s, idx) => s.text === cur.timing!.sentences[idx]?.text);
+
+    let ensuredTiming = cur.timing;
+    let ensuredNudged = cur.timingNudged;
+    if (!ensuredTiming || (!matchesTiming && !cur.timingNudged)) {
+      ensuredTiming = alignScript(splitNow, cur.voiceAnalysis, lang);
+      ensuredNudged = false;
+      dispatch({ type: 'SET_TIMING', timing: ensuredTiming, nudged: false, now });
+    }
+
     if (!voiceFunnelSentRef.current) {
       voiceFunnelSentRef.current = true;
       try {
-        trackFunnel('voice_ok', draftRef.current.id);
+        trackFunnel('voice_ok', cur.id);
       } catch {
         // never block flow
       }
     }
-    const now = Date.now();
-    const nextDraft: FilmDraft = { ...draftRef.current, step: 'characters', updatedAt: now };
+
+    const nextDraft: FilmDraft = {
+      ...cur,
+      timing: ensuredTiming,
+      timingNudged: ensuredNudged,
+      step: 'characters',
+      updatedAt: now,
+    };
+    draftRef.current = nextDraft;
     dispatch({ type: 'SET_STEP', step: 'characters', now });
     void flushSaveNow(nextDraft);
   }, [flushSaveNow]);
@@ -596,15 +770,26 @@ export function FilmWizard() {
         draftRef.current.timing
       );
       if (res.error) return res.error;
-      dispatch({ type: 'ADD_CHARACTER', analysis: res.analysis, now: Date.now() });
+      dispatch({ type: 'ADD_CHARACTER_INPUT', input, now: Date.now() });
       return null;
     },
     []
   );
 
   const handlePatchCharacter = useCallback(
-    (characterId: string, patch: PatchCharacterInput) => {
+    (characterId: string, patch: PatchCharacterInput): string | null => {
+      const cur = draftRef.current.analysis;
+      if (!cur) return 'No characters loaded.';
+      const res = applyPatchCharacter(
+        cur,
+        characterId,
+        patch,
+        draftRef.current.scriptText,
+        draftRef.current.timing
+      );
+      if (res.error) return res.error;
       dispatch({ type: 'PATCH_CHARACTER', characterId, patch, now: Date.now() });
+      return null;
     },
     []
   );
@@ -629,16 +814,44 @@ export function FilmWizard() {
       setReanalyzeConfirmOpen(true);
       return;
     }
+    autoAnalyzedHashRef.current = null;
     void executeAnalysis();
   }, [executeAnalysis]);
 
+  const handleRefreshAnalysisDirect = useCallback(() => {
+    if (hasManualCharacterEdits(draftRef.current.analysis)) {
+      setReanalyzeConfirmOpen(true);
+      return;
+    }
+    autoAnalyzedHashRef.current = null;
+    void executeAnalysis();
+  }, [executeAnalysis]);
+
+  const handleAcceptStaleAnalysis = useCallback(() => {
+    const cur = draftRef.current;
+    const timing = cur.timing;
+    if (!cur.analysis) return;
+    const bounds: Array<[number, number]> | undefined = timing
+      ? timing.sentences.map((s) => [Math.round(s.start * 10) / 10, Math.round(s.end * 10) / 10])
+      : cur.analysis.analyzedBounds;
+    const hash = computeScriptHash(cur.scriptText, timing, bounds);
+    autoAnalyzedHashRef.current = hash;
+    setAnalysisError(null);
+    dispatch({ type: 'ACCEPT_STALE_ANALYSIS', hash, bounds, now: Date.now() });
+  }, []);
+
   const handleConfirmCharacters = useCallback(() => {
-    const cur = draftRef.current.analysis;
-    if (!cur || cur.characters.length < 1 || analyzing) return;
+    const cur = draftRef.current;
+    const analysis = cur.analysis;
+    if (!analysis || analysis.characters.length < 1 || analyzing) return;
+    const hash = effectiveScriptHash(cur.scriptText, cur.timing, analysis);
+    if (analysis.scriptHash !== hash) {
+      return;
+    }
     if (!charFunnelSentRef.current) {
       charFunnelSentRef.current = true;
       try {
-        trackFunnel('characters_ok', draftRef.current.id);
+        trackFunnel('characters_ok', cur.id);
       } catch {
         // ignore telemetry errors
       }
@@ -646,25 +859,18 @@ export function FilmWizard() {
     const now = Date.now();
     dispatch({ type: 'CONFIRM_CHARACTERS', now });
     void flushSaveNow({
-      ...draftRef.current,
+      ...cur,
       characterStepConfirmed: true,
       step: 'plan',
       updatedAt: now,
     });
   }, [analyzing, flushSaveNow]);
 
+  // Stepper pills allow backward navigation only; forward progression goes through explicit Next/Continue buttons
   const handleSelectStep = useCallback((step: FilmStep) => {
     const targetIdx = FILM_STEPS_ORDER.indexOf(step);
     const currentIdx = FILM_STEPS_ORDER.indexOf(draftRef.current.step);
     if (targetIdx < currentIdx) {
-      dispatch({ type: 'SET_STEP', step, now: Date.now() });
-      return;
-    }
-    if (targetIdx === 1 && isVoiceStepValid(draftRef.current)) {
-      dispatch({ type: 'SET_STEP', step, now: Date.now() });
-      return;
-    }
-    if (targetIdx >= 2 && isVoiceStepValid(draftRef.current) && draftRef.current.analysis) {
       dispatch({ type: 'SET_STEP', step, now: Date.now() });
     }
   }, []);
@@ -688,7 +894,7 @@ export function FilmWizard() {
     : 0;
 
   return (
-    <div className="w-full max-w-xl mx-auto px-4 pt-2 space-y-4">
+    <div id="film-wizard-root" className="w-full max-w-xl mx-auto px-4 pt-2 space-y-4 -mb-24 md:mb-0">
       <header className="flex items-center gap-2 min-h-[48px]">
         <button
           type="button"
@@ -716,12 +922,18 @@ export function FilmWizard() {
           role="status"
           className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300 leading-[1.5]"
         >
-          Draft won&apos;t survive a reload on this browser.
+          {storageWarning}
         </p>
       )}
 
-      {state.draft.step === 'voice' ? (
+      {!draftHydrated ? (
+        <div className="space-y-4" aria-hidden="true">
+          <div className="h-48 rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] animate-pulse" />
+          <div className="h-36 rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] animate-pulse" />
+        </div>
+      ) : state.draft.step === 'voice' ? (
         <ScriptVoiceStep
+          key={state.draft.id}
           draft={state.draft}
           busy={state.busy}
           onPatch={handlePatch}
@@ -734,6 +946,7 @@ export function FilmWizard() {
       ) : state.draft.step === 'characters' ? (
         <CharactersStep
           analysis={state.draft.analysis}
+          isAnalysisStale={isAnalysisStale}
           analyzing={analyzing}
           progress={analysisProgress}
           analysisError={analysisError}
@@ -747,6 +960,8 @@ export function FilmWizard() {
             setAddKeyOpen(true);
           }}
           onRunAnalysis={handleRequestReanalyze}
+          onRefreshAnalysisDirect={handleRefreshAnalysisDirect}
+          onAcceptStaleAnalysis={handleAcceptStaleAnalysis}
           onCancelAnalysis={handleCancelAnalysis}
           onUseFallback={handleUseFallback}
           onAddCharacter={handleAddCharacter}
@@ -852,12 +1067,13 @@ export function FilmWizard() {
       <AddKeyFlow
         open={addKeyOpen}
         replaceKey={replaceKeyTarget}
-        onSaved={(savedKey, suggestedModelId) => {
-          ai.setActiveKey(savedKey.id, suggestedModelId ?? savedKey.lastModelId ?? undefined);
+        onSaved={(savedKey) => {
+          const resolvedModel = resolveModelForKey(savedKey, null);
+          ai.setActiveKey(savedKey.id, resolvedModel || undefined);
           setReplaceKeyTarget(null);
           setAnalysisError(null);
-          if (state.draft.step === 'characters' && !state.draft.analysis) {
-            void executeAnalysis(savedKey, suggestedModelId ?? savedKey.lastModelId ?? undefined);
+          if (state.draft.step === 'characters' && !state.draft.analysis && resolvedModel) {
+            void executeAnalysis(savedKey, resolvedModel);
           }
         }}
         onClose={() => {
@@ -874,14 +1090,12 @@ export function FilmWizard() {
         cancelLabel="Keep current"
         onConfirm={() => {
           setReanalyzeConfirmOpen(false);
+          autoAnalyzedHashRef.current = null;
           void executeAnalysis();
         }}
         onCancel={() => {
           setReanalyzeConfirmOpen(false);
-          autoAnalyzedHashRef.current = computeScriptHash(
-            draftRef.current.scriptText,
-            draftRef.current.timing
-          );
+          autoAnalyzedHashRef.current = currentScriptHash;
         }}
       />
 

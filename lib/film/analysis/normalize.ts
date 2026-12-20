@@ -475,10 +475,15 @@ export function normalizeAnalysis(input: NormalizeAnalysisInput): ScriptAnalysis
     sentences[0]?.text ? clampText(sentences[0].text, FILM_ANALYSIS_LIMITS.maxLoglineChars) : ''
   );
 
+  const analyzedBounds: Array<[number, number]> = sentences.map((s) => [
+    Math.round(s.start * 10) / 10,
+    Math.round(s.end * 10) / 10,
+  ]);
+
   return {
     v: 1,
     analyzedAt: now,
-    scriptHash: computeScriptHash(scriptText, timing),
+    scriptHash: computeScriptHash(scriptText, timing, analyzedBounds),
     modelId,
     logline,
     characters: finalCharacters,
@@ -486,6 +491,8 @@ export function normalizeAnalysis(input: NormalizeAnalysisInput): ScriptAnalysis
     sentenceTags,
     autoAi: true,
     source: 'ai',
+    edited: false,
+    analyzedBounds,
     ...(droppedCount > 0 ? { droppedCount } : {}),
     ...(notes.length > 0 ? { notes } : {}),
   };

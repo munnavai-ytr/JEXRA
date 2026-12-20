@@ -1,4 +1,7 @@
 import { z } from 'zod';
+import { assignCast } from './analysis/cast.ts';
+import { clampVoiceFileName } from './audio/decode.ts';
+import { isCastLookId } from './castLooks.ts';
 import {
   FILM_LIMITS,
   FILM_STEPS_ORDER,
@@ -63,7 +66,7 @@ const sentenceTimeSchema = z.object({
 });
 
 const voiceInfoSchema = z.object({
-  fileName: z.string().max(240),
+  fileName: z.string().max(120),
   mime: z.string().max(120),
   sizeBytes: z.number().finite().min(0).max(100 * 1024 * 1024),
   durationSec: z.number().finite().min(0).max(3600),
@@ -139,6 +142,11 @@ const scriptAnalysisSchema = z.object({
   sentenceTags: z.array(sentenceTagSchema).max(FILM_LIMITS.maxSentences).catch([]),
   autoAi: z.boolean().catch(true),
   source: z.enum(['ai', 'fallback']).catch('ai'),
+  edited: z.boolean().optional(),
+  analyzedBounds: z
+    .array(z.tuple([z.number().finite().min(0).max(3600), z.number().finite().min(0).max(3600)]))
+    .max(FILM_LIMITS.maxSentences)
+    .optional(),
   droppedCount: z.number().int().min(0).max(50).optional(),
   notes: z.array(z.string().max(200)).max(8).optional(),
 });
@@ -147,7 +155,28 @@ function parseScriptAnalysis(raw: unknown): ScriptAnalysis | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const res = scriptAnalysisSchema.safeParse(raw);
   if (!res.success) return undefined;
-  return res.data;
+  const data = res.data;
+
+  // Repair unknown or duplicate character lookIds deterministically
+  const used = new Set<string>();
+  let needsRepair = false;
+  for (const c of data.characters) {
+    if (!isCastLookId(c.lookId) || used.has(c.lookId)) {
+      needsRepair = true;
+      break;
+    }
+    used.add(c.lookId);
+  }
+  if (!needsRepair) return data;
+
+  const normalizedChars = data.characters.map((c) =>
+    isCastLookId(c.lookId) ? c : { ...c, lookId: 'captain', lookLocked: false }
+  );
+  const assigned = assignCast(normalizedChars);
+  return {
+    ...data,
+    characters: assigned.characters,
+  };
 }
 
 const KNOWN_KEYS = new Set([
@@ -162,6 +191,7 @@ const KNOWN_KEYS = new Set([
   'voice',
   'voiceAnalysis',
   'timing',
+  'timingNudged',
   'analysis',
   'characterStepConfirmed',
   'scriptHash',
@@ -185,7 +215,14 @@ function isLang(v: unknown): v is Lang {
 }
 
 function parseVoiceInfo(raw: unknown): VoiceInfo | undefined {
-  const res = voiceInfoSchema.safeParse(raw);
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const clampedName =
+    typeof obj.fileName === 'string' ? clampVoiceFileName(obj.fileName, 120) : obj.fileName;
+  const res = voiceInfoSchema.safeParse({
+    ...obj,
+    fileName: clampedName,
+  });
   if (!res.success) return undefined;
   return res.data;
 }
@@ -267,6 +304,7 @@ export function parseFilmDraft(raw: unknown): FilmDraft | null {
   const voice = parseVoiceInfo(obj.voice);
   const voiceAnalysis = voice ? parseVoiceAnalysis(obj.voiceAnalysis) : undefined;
   const timing = voiceAnalysis ? parseTimingResult(obj.timing) : undefined;
+  const timingNudged = typeof obj.timingNudged === 'boolean' ? obj.timingNudged : undefined;
   const analysis = parseScriptAnalysis(obj.analysis);
   const characterStepConfirmed =
     typeof obj.characterStepConfirmed === 'boolean' ? obj.characterStepConfirmed : undefined;
@@ -296,6 +334,7 @@ export function parseFilmDraft(raw: unknown): FilmDraft | null {
   if (voice) draft.voice = voice;
   if (voiceAnalysis) draft.voiceAnalysis = voiceAnalysis;
   if (timing) draft.timing = timing;
+  if (timingNudged !== undefined) draft.timingNudged = timingNudged;
   if (analysis) draft.analysis = analysis;
   if (characterStepConfirmed !== undefined) {
     draft.characterStepConfirmed = characterStepConfirmed;
@@ -448,9 +487,14 @@ export interface PruneReport {
   deletedAssets: number;
 }
 
+export interface SaveDraftResult {
+  saved: boolean;
+  droppedSections: boolean;
+}
+
 export interface FilmStore {
   readonly isPersistent: boolean;
-  saveDraft(draft: FilmDraft): Promise<void>;
+  saveDraft(draft: FilmDraft): Promise<SaveDraftResult>;
   loadLatestDraft(): Promise<FilmDraft | null>;
   deleteDraft(id: string): Promise<void>;
   putAsset(key: string, blob: Blob, mime?: string): Promise<void>;
@@ -467,11 +511,17 @@ export function createFilmStore(adapter: FilmStoreAdapter): FilmStore {
 
     async saveDraft(draft) {
       const parsed = parseFilmDraft(draft);
-      if (!parsed) return;
+      if (!parsed) return { saved: false, droppedSections: true };
+      const droppedSections =
+        (draft.voice !== undefined && parsed.voice === undefined) ||
+        (draft.voiceAnalysis !== undefined && parsed.voiceAnalysis === undefined) ||
+        (draft.timing !== undefined && parsed.timing === undefined) ||
+        (draft.analysis !== undefined && parsed.analysis === undefined);
       await adapter.putProject({
         ...parsed,
         scriptText: parsed.scriptText.slice(0, FILM_LIMITS.maxStoredScriptChars),
       });
+      return { saved: true, droppedSections };
     },
 
     async loadLatestDraft() {

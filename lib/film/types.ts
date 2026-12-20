@@ -108,6 +108,8 @@ export interface ScriptAnalysis {
   sentenceTags: SentenceTag[];
   autoAi: boolean; // default true: AI picks/updates looks automatically
   source: 'ai' | 'fallback';
+  edited?: boolean; // true once user edits characters, looks, or scenes
+  analyzedBounds?: Array<[number, number]>; // 0.1s rounded sentence bounds at analysis time
   droppedCount?: number; // characters dropped by the 7-look engine cap
   notes?: string[]; // gentle UI notes (e.g., max 3 per scene)
 }
@@ -125,6 +127,7 @@ export interface FilmDraft {
   voice?: VoiceInfo;
   voiceAnalysis?: VoiceAnalysis;
   timing?: TimingResult;
+  timingNudged?: boolean;
   // N2 fields
   analysis?: ScriptAnalysis;
   characterStepConfirmed?: boolean;
@@ -141,7 +144,8 @@ export interface FilmSentence {
 export const FILM_LIMITS = {
   minVoiceSec: 5,
   maxVoiceSec: 60,
-  maxVoiceBytes: 25 * 1024 * 1024, // 25 MB
+  voiceDurationToleranceSec: 0.4,
+  maxVoiceBytes: 16 * 1024 * 1024, // 16 MB
   minScriptChars: 20,
   maxScriptChars: 1200,
   maxStoredScriptChars: 6000,
@@ -150,9 +154,10 @@ export const FILM_LIMITS = {
   maxPeaks: 300,
   minSentenceSec: 0.6,
   minWordSec: 0.12,
-  minPauseSec: 0.25,
-  snapPauseMinSec: 0.3,
+  minPauseSec: 0.18,
+  snapPauseMinSec: 0.2,
   minSpeechBurstSec: 0.12,
+  minSurroundingSpeechSec: 0.25,
   mismatchWarnRatio: 0.45,
 } as const;
 

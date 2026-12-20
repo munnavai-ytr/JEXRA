@@ -25,7 +25,7 @@ function round3(n: number): number {
  * - Noise floor = 10th percentile, speech level = 90th percentile
  * - If gap < 12 dB: treated as continuous speech (no pauses)
  * - Threshold = max(-58, floor + 0.28 * (speech - floor)) with ±2 dB hysteresis
- * - Bridges silence shorter than 0.12 s; keeps interior pauses >= 0.25 s
+ * - Bridges silence shorter than 0.12 s; keeps interior pauses >= 0.18 s with >= 0.25 s surrounding speech
  */
 export function detectSpeech(
   envDb: Float32Array,
@@ -83,6 +83,10 @@ export function detectSpeech(
 
   const minBurstFrames = Math.max(1, Math.round(FILM_LIMITS.minSpeechBurstSec / hopSec));
   const minPauseFrames = Math.max(1, Math.round(FILM_LIMITS.minPauseSec / hopSec));
+  const minSurroundingFrames = Math.max(
+    1,
+    Math.round(FILM_LIMITS.minSurroundingSpeechSec / hopSec)
+  );
 
   // First remove very short noise blips (active runs < 0.12 s)
   let i = 0;
@@ -140,7 +144,7 @@ export function detectSpeech(
   const speechStart = round3(Math.max(0, firstSpeech * hopSec));
   const speechEnd = round3(Math.min(durationSec, (lastSpeech + 1) * hopSec));
 
-  // Collect interior pauses >= 0.25 s
+  // Collect interior pauses >= 0.18 s bounded by >= 0.25 s speech bursts on both sides
   const pauses: Pause[] = [];
   i = firstSpeech;
   while (i <= lastSpeech) {
@@ -148,10 +152,20 @@ export function detectSpeech(
       let j = i;
       while (j <= lastSpeech && active[j] === 0) j += 1;
       if (j - i >= minPauseFrames) {
-        const start = round3(Math.max(speechStart, i * hopSec));
-        const end = round3(Math.min(speechEnd, j * hopSec));
-        if (end - start >= FILM_LIMITS.minPauseSec - 0.005) {
-          pauses.push({ start, end });
+        let leftFrames = 0;
+        for (let l = i - 1; l >= firstSpeech && active[l] === 1; l -= 1) {
+          leftFrames += 1;
+        }
+        let rightFrames = 0;
+        for (let r = j; r <= lastSpeech && active[r] === 1; r += 1) {
+          rightFrames += 1;
+        }
+        if (leftFrames >= minSurroundingFrames && rightFrames >= minSurroundingFrames) {
+          const start = round3(Math.max(speechStart, i * hopSec));
+          const end = round3(Math.min(speechEnd, j * hopSec));
+          if (end - start >= FILM_LIMITS.minPauseSec - 0.005) {
+            pauses.push({ start, end });
+          }
         }
       }
       i = j;

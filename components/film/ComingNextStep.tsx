@@ -5,6 +5,7 @@ import { ArrowLeft, CheckCircle2, Clapperboard, LayoutList, Users } from 'lucide
 import { getCastLook } from '@/lib/film/castLooks';
 import { scriptStats } from '@/lib/film/text/stats';
 import { formatMmSs, type FilmDraft, type FilmStep } from '@/lib/film/types';
+import { FilmActionBar, FilmActionBarSpacer } from './FilmActionBar';
 
 const STEP_COPY: Record<
   Exclude<FilmStep, 'voice'>,
@@ -57,7 +58,7 @@ export function ComingNextStep({
   const scenesCount = draft.analysis?.scenes.length ?? 0;
 
   return (
-    <div className="max-w-xl mx-auto space-y-4 pb-8">
+    <div className="max-w-xl mx-auto space-y-4">
       <div className="rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-6 space-y-5">
         <div className="flex items-start gap-3.5">
           <div className="w-11 h-11 rounded-2xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0">
@@ -67,11 +68,11 @@ export function ComingNextStep({
             <h1 className="text-lg font-display font-semibold text-[var(--jx-text)] leading-tight">
               {meta.title}
             </h1>
-            <p className="text-xs font-medium text-[var(--jx-text-3)]">Next update</p>
+            <p className="text-xs font-medium text-[var(--jx-text-2)]">Next update</p>
           </div>
         </div>
 
-        <p className="text-sm text-[var(--jx-text-2)] leading-[1.6] break-words">
+        <p className="text-sm text-[var(--jx-text-2)] leading-[1.65] break-words">
           {meta.promise}
         </p>
 
@@ -81,37 +82,37 @@ export function ComingNextStep({
           </h2>
           <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm">
             <div>
-              <dt className="text-xs text-[var(--jx-text-3)]">Script words</dt>
+              <dt className="text-xs text-[var(--jx-text-2)]">Script words</dt>
               <dd className="font-semibold text-[var(--jx-text)] tabular-nums mt-0.5">
                 {stats.words}
               </dd>
             </div>
             <div>
-              <dt className="text-xs text-[var(--jx-text-3)]">Voice length</dt>
+              <dt className="text-xs text-[var(--jx-text-2)]">Voice length</dt>
               <dd className="font-semibold text-[var(--jx-text)] tabular-nums mt-0.5">
                 {durationLabel}
               </dd>
             </div>
             <div>
-              <dt className="text-xs text-[var(--jx-text-3)]">Sentences</dt>
+              <dt className="text-xs text-[var(--jx-text-2)]">Sentences</dt>
               <dd className="font-semibold text-[var(--jx-text)] tabular-nums mt-0.5">
                 {sentenceCount}
               </dd>
             </div>
             <div>
-              <dt className="text-xs text-[var(--jx-text-3)]">Timing quality</dt>
+              <dt className="text-xs text-[var(--jx-text-2)]">Timing quality</dt>
               <dd className="font-semibold text-[var(--jx-text)] mt-0.5">{qualityLabel}</dd>
             </div>
             {characters.length > 0 && (
               <>
                 <div>
-                  <dt className="text-xs text-[var(--jx-text-3)]">Characters</dt>
+                  <dt className="text-xs text-[var(--jx-text-2)]">Characters</dt>
                   <dd className="font-semibold text-[var(--jx-text)] tabular-nums mt-0.5">
                     {characters.length}
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-xs text-[var(--jx-text-3)]">Scenes</dt>
+                  <dt className="text-xs text-[var(--jx-text-2)]">Scenes</dt>
                   <dd className="font-semibold text-[var(--jx-text)] tabular-nums mt-0.5">
                     {scenesCount}
                   </dd>
@@ -122,15 +123,15 @@ export function ComingNextStep({
 
           {characters.length > 0 && (
             <div className="pt-2 space-y-1.5">
-              <p className="text-xs text-[var(--jx-text-3)]">Cast list</p>
-              <ul className="space-y-1">
+              <p className="text-xs text-[var(--jx-text-2)]">Cast list</p>
+              <ul className="space-y-1.5">
                 {characters.map((c) => (
                   <li
                     key={c.id}
                     className="text-xs text-[var(--jx-text)] flex items-center justify-between gap-2"
                   >
-                    <span className="font-medium truncate">{c.name}</span>
-                    <span className="text-[var(--jx-text-3)] shrink-0">
+                    <span className="font-medium truncate leading-[1.65] py-0.5">{c.name}</span>
+                    <span className="text-[var(--jx-text-2)] shrink-0">
                       {getCastLook(c.lookId).label}
                       {c.role === 'main' ? ' · Main' : ''}
                     </span>
@@ -140,18 +141,19 @@ export function ComingNextStep({
             </div>
           )}
         </div>
-
-        <div className="pt-2">
-          <button
-            type="button"
-            onClick={onBack}
-            className="min-h-[44px] w-full sm:w-auto px-5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-2 hover:opacity-90 active:scale-[0.98] transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-          >
-            <ArrowLeft className="w-4 h-4" />
-            Back to Characters
-          </button>
-        </div>
       </div>
+
+      <FilmActionBarSpacer />
+      <FilmActionBar>
+        <button
+          type="button"
+          onClick={onBack}
+          className="min-h-[44px] w-full px-5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-2 hover:opacity-90 active:scale-[0.98] transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          Back to Characters
+        </button>
+      </FilmActionBar>
     </div>
   );
 }

@@ -1,6 +1,6 @@
 // Pure read-only metadata mirroring lib/shortkit/spec/catalog.ts and engine sets.
 // Kept Three.js-free so pure analysis modules and Bun unit tests run cleanly without WebGL.
-import type { AgeHint, FilmHour, FilmSetId, TimingResult } from './types.ts';
+import type { AgeHint, FilmHour, FilmSetId, ScriptAnalysis, TimingResult } from './types.ts';
 
 export interface CastLookMeta {
   id: string;
@@ -101,8 +101,17 @@ export function isCastLookId(id: string): id is string {
   return Object.prototype.hasOwnProperty.call(CAST_LOOK_BY_ID, id);
 }
 
+export const NEUTRAL_CAST_LOOK: CastLookMeta = {
+  id: 'neutral',
+  label: 'Character',
+  blurb: 'Cast character',
+  ageHint: 'adult',
+  keywords: [],
+  accentColor: '#64748b',
+};
+
 export function getCastLook(id: string): CastLookMeta {
-  return CAST_LOOK_BY_ID[id] ?? CAST_LOOKS[0];
+  return CAST_LOOK_BY_ID[id] ?? NEUTRAL_CAST_LOOK;
 }
 
 export interface FilmSetMeta {
@@ -166,17 +175,27 @@ export function clampHourForSet(setId: FilmSetId, hour: unknown): FilmHour {
 }
 
 /**
- * Compact deterministic FNV-1a hash covering script text and sentence timings.
- * Used to detect when the script or voice changed so analysis can be re-run cleanly.
+ * Deterministic 53-bit dual-pass FNV/Murmur hash covering script text,
+ * sentence texts, and 0.1 s rounded sentence timings.
  */
-export function computeScriptHash(scriptText: string, timing?: TimingResult | null): string {
-  const normalizedScript = scriptText.trim().replace(/\s+/g, ' ');
+export function computeScriptHash(
+  scriptText: string,
+  timing?: TimingResult | null,
+  baselineBounds?: ReadonlyArray<readonly [number, number]> | null
+): string {
+  const normalizedScript = scriptText.normalize('NFC').trim().replace(/\s+/g, ' ');
   const timingSig = timing
     ? timing.sentences
-        .map((s) => `${s.id}:${s.start.toFixed(1)}-${s.end.toFixed(1)}`)
-        .join(',')
+        .map((s, idx) => {
+          const b = baselineBounds && baselineBounds[idx];
+          const start = b ? b[0] : s.start;
+          const end = b ? b[1] : s.end;
+          const normSent = s.text.normalize('NFC').trim().replace(/\s+/g, ' ');
+          return `${s.id}:${normSent}:${start.toFixed(1)}-${end.toFixed(1)}`;
+        })
+        .join('|')
     : '';
-  const payload = `${normalizedScript}|${timingSig}`;
+  const payload = `${normalizedScript}::${timingSig}`;
 
   let h1 = 0x811c9dc5;
   for (let i = 0; i < payload.length; i += 1) {
@@ -188,5 +207,33 @@ export function computeScriptHash(scriptText: string, timing?: TimingResult | nu
     h2 ^= payload.charCodeAt(i);
     h2 = Math.imul(h2, 0x85ebca6b);
   }
-  return `${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}-${payload.length.toString(36)}`;
+  const combined53 = (h1 & 0x1fffff) * 0x100000000 + (h2 >>> 0);
+  return `${combined53.toString(36)}-${payload.length.toString(36)}`;
+}
+
+/**
+ * Returns the effective script hash against an existing analysis:
+ * small timing nudges (< 0.5 s on every sentence boundary) with identical sentence texts
+ * keep the original analyzed bounds so minor voice adjustments don't invalidate characters.
+ */
+export function effectiveScriptHash(
+  scriptText: string,
+  timing?: TimingResult | null,
+  analysis?: Pick<ScriptAnalysis, 'analyzedBounds'> | null
+): string {
+  const bounds = analysis?.analyzedBounds;
+  if (
+    timing &&
+    bounds &&
+    bounds.length === timing.sentences.length &&
+    bounds.length > 0 &&
+    timing.sentences.every(
+      (s, i) =>
+        Math.abs(s.start - bounds[i][0]) < 0.5 &&
+        Math.abs(s.end - bounds[i][1]) < 0.5
+    )
+  ) {
+    return computeScriptHash(scriptText, timing, bounds);
+  }
+  return computeScriptHash(scriptText, timing);
 }

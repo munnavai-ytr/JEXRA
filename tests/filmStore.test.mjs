@@ -103,3 +103,103 @@ test('film store save/load and prune enforce 5 drafts, 21 days, orphan assets, 1
   assert.equal(await bigStore.getAsset('big-asset-1'), null);
   assert.ok(await bigStore.getAsset('big-asset-3'));
 });
+
+test('parseFilmDraft clamps >120-char filename preserving extension, preserves timingNudged, and repairs lookIds', async () => {
+  const longName = `${'my-voice-recording-'.repeat(8)}take1.m4a`;
+  assert.ok(longName.length > 120);
+
+  const parsed = parseFilmDraft({
+    id: 'draft-n12',
+    createdAt: 1000,
+    updatedAt: 2000,
+    step: 'characters',
+    scriptText: 'Rahim walked to the market and met Mina near the bridge.',
+    language: 'en',
+    languageAuto: true,
+    timingNudged: true,
+    voice: {
+      fileName: longName,
+      mime: 'audio/mp4',
+      sizeBytes: 2048,
+      durationSec: 12,
+      sampleRate: 16000,
+      channels: 1,
+      assetKey: 'a-n12',
+    },
+    analysis: {
+      v: 1,
+      analyzedAt: 1500,
+      scriptHash: 'abc',
+      modelId: 'gpt-test',
+      logline: 'Market walk',
+      characters: [
+        {
+          id: 'c1',
+          name: 'Rahim',
+          role: 'main',
+          summary: 'Lead',
+          ageHint: 'adult',
+          lookId: 'unknown-look',
+          lookLocked: true,
+          mentions: 1,
+          sceneIds: ['sc1'],
+          origin: 'ai',
+          inScript: true,
+        },
+        {
+          id: 'c2',
+          name: 'Mina',
+          role: 'main',
+          summary: 'Friend',
+          ageHint: 'adult',
+          lookId: 'captain',
+          lookLocked: false,
+          mentions: 1,
+          sceneIds: ['sc1'],
+          origin: 'ai',
+          inScript: true,
+        },
+        {
+          id: 'c3',
+          name: 'Karim',
+          role: 'supporting',
+          summary: 'Vendor',
+          ageHint: 'adult',
+          lookId: 'captain', // duplicate!
+          lookLocked: false,
+          mentions: 0,
+          sceneIds: ['sc1'],
+          origin: 'ai',
+          inScript: false,
+        },
+      ],
+      scenes: [],
+      sentenceTags: [],
+      autoAi: true,
+      source: 'ai',
+    },
+  });
+
+  assert.ok(parsed);
+  assert.equal(parsed.timingNudged, true);
+  assert.ok(parsed.voice);
+  assert.ok(parsed.voice.fileName.length <= 120);
+  assert.ok(parsed.voice.fileName.endsWith('.m4a'));
+  assert.ok(parsed.analysis);
+  const lookIds = parsed.analysis.characters.map((c) => c.lookId);
+  assert.equal(new Set(lookIds).size, 3);
+  assert.ok(!lookIds.includes('unknown-look'));
+
+  const store = createFilmStore(createMemoryFilmAdapter());
+  const badDraft = createEmptyDraft(nowMs());
+  // Inject invalid voice so saveDraft reports droppedSections: true
+  badDraft.voice = { broken: true };
+  const saveRes = await store.saveDraft(badDraft);
+  assert.equal(saveRes.saved, true);
+  assert.equal(saveRes.droppedSections, true);
+});
+
+function nowMs() {
+  return Date.UTC(2026, 11, 19, 12, 0, 0);
+}
+

@@ -1,9 +1,9 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { AlertTriangle, ClipboardPaste, Loader2, Trash2 } from 'lucide-react';
+import { AlertTriangle, ClipboardPaste, Loader2, RefreshCw, Trash2 } from 'lucide-react';
 import { alignScript } from '@/lib/film/audio/align';
-import { analyzeVoice, type AnalyzeProgress } from '@/lib/film/audio/decode';
+import { analyzeVoice, inferAudioMime, type AnalyzeProgress } from '@/lib/film/audio/decode';
 import { moveBoundary, snapBoundaryToNearestPause } from '@/lib/film/audio/nudge';
 import { deleteAsset, getAsset, putAsset } from '@/lib/film/store';
 import { detectLanguage } from '@/lib/film/text/lang';
@@ -20,6 +20,7 @@ import {
   type VoiceAnalysis,
   type VoiceInfo,
 } from '@/lib/film/types';
+import { FilmActionBar, FilmActionBarSpacer } from '../FilmActionBar';
 import { TimingReviewList } from './TimingReviewList';
 import { VoiceCard } from './VoiceCard';
 
@@ -27,6 +28,26 @@ const noopSubscribe = () => () => {};
 const getPasteSupportClient = () =>
   typeof navigator !== 'undefined' && typeof navigator.clipboard?.readText === 'function';
 const getPasteSupportServer = () => false;
+
+function sliceGraphemes(raw: string, maxChars: number): string {
+  if (raw.length <= maxChars) return raw;
+  if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+    const seg = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+    let out = '';
+    for (const part of seg.segment(raw)) {
+      if (out.length + part.segment.length > maxChars) break;
+      out += part.segment;
+    }
+    return out;
+  }
+  const points = Array.from(raw);
+  let out = '';
+  for (const ch of points) {
+    if (out.length + ch.length > maxChars) break;
+    out += ch;
+  }
+  return out;
+}
 
 const QUALITY_BADGE = {
   good: {
@@ -61,7 +82,7 @@ export function ScriptVoiceStep({
     voiceAnalysis: VoiceAnalysis | undefined,
     timing: TimingResult | undefined
   ) => void;
-  onSetTiming: (timing: TimingResult | undefined) => void;
+  onSetTiming: (timing: TimingResult | undefined, nudged?: boolean) => void;
   onSetBusy: (busy: boolean) => void;
   onContinue: () => void;
   onSaveExit: () => void;
@@ -73,7 +94,13 @@ export function ScriptVoiceStep({
   const analyzeAbortRef = useRef<AbortController | null>(null);
   const rafRef = useRef<number | null>(null);
   const playheadRef = useRef<HTMLDivElement | null>(null);
+  const timeTextRef = useRef<HTMLSpanElement | null>(null);
   const rangeEndRef = useRef<number | null>(null);
+  const durationRef = useRef<number>(draft.voiceAnalysis?.durationSec ?? 0);
+
+  useEffect(() => {
+    durationRef.current = draft.voiceAnalysis?.durationSec ?? 0;
+  }, [draft.voiceAnalysis?.durationSec]);
 
   const canPaste = useSyncExternalStore(
     noopSubscribe,
@@ -81,12 +108,17 @@ export function ScriptVoiceStep({
     getPasteSupportServer
   );
   const [confirmClear, setConfirmClear] = useState(false);
+  const [confirmPasteReplace, setConfirmPasteReplace] = useState(false);
+  const [pasteNotice, setPasteNotice] = useState<string | null>(null);
   const [capHit, setCapHit] = useState(false);
   const [debouncedScript, setDebouncedScript] = useState(draft.scriptText);
   const [progress, setProgress] = useState<AnalyzeProgress | null>(null);
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
+  const [playbackAvailable, setPlaybackAvailable] = useState(false);
+  const [storageNotice, setStorageNotice] = useState<string | null>(null);
+  const [resyncPromptOpen, setResyncPromptOpen] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [currentSec, setCurrentSec] = useState(0);
   const [playingSentenceId, setPlayingSentenceId] = useState<string | null>(null);
 
   // Debounce script stats & auto-alignment (250 ms)
@@ -95,14 +127,45 @@ export function ScriptVoiceStep({
     return () => clearTimeout(t);
   }, [draft.scriptText]);
 
-  // Auto-grow textarea between 6 rows and ~14 rows
+  // Border-aware, scroll-preserving textarea auto-grow (including ResizeObserver & fonts ready)
+  const resizeTextarea = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el || typeof window === 'undefined') return;
+    const prevScrollY = window.scrollY;
+    const prevScrollX = window.scrollX;
+    const cs = window.getComputedStyle(el);
+    const borderV =
+      parseFloat(cs.borderTopWidth || '0') + parseFloat(cs.borderBottomWidth || '0');
+    el.style.height = 'auto';
+    const next = Math.min(340, Math.max(150, el.scrollHeight + borderV));
+    el.style.height = `${next}px`;
+    if (window.scrollY !== prevScrollY) {
+      window.scrollTo(prevScrollX, prevScrollY);
+    }
+  }, []);
+
+  useEffect(() => {
+    resizeTextarea();
+  }, [draft.scriptText, resizeTextarea]);
+
   useEffect(() => {
     const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    const next = Math.min(340, Math.max(150, el.scrollHeight));
-    el.style.height = `${next}px`;
-  }, [draft.scriptText]);
+    let active = true;
+    let ro: ResizeObserver | null = null;
+    if (el && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => resizeTextarea());
+      ro.observe(el);
+    }
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (active) resizeTextarea();
+      });
+    }
+    return () => {
+      active = false;
+      ro?.disconnect();
+    };
+  }, [resizeTextarea]);
 
   const detectedLang: Lang = useMemo(() => detectLanguage(debouncedScript), [debouncedScript]);
   const effectiveLang: Lang = draft.languageAuto ? detectedLang : draft.language;
@@ -115,39 +178,75 @@ export function ScriptVoiceStep({
     }
   }, [draft.languageAuto, debouncedScript, draft.language, detectedLang, onPatch]);
 
-  // Auto-align whenever script or voice analysis changes (skip if user already has matching timing on resume)
+  // Auto-align whenever script or voice analysis changes while honoring timingNudged
   const alignKeyRef = useRef<string>('');
+  const dismissedResyncKeyRef = useRef<string>('');
   useEffect(() => {
     const text = debouncedScript.trim();
     const analysis = draft.voiceAnalysis;
     if (!analysis || text.length < FILM_LIMITS.minScriptChars) {
       alignKeyRef.current = '';
-      if (draft.timing) onSetTiming(undefined);
+      if (draft.timing) onSetTiming(undefined, false);
       return;
     }
     const key = `${draft.voice?.assetKey ?? ''}|${effectiveLang}|${text}`;
     if (alignKeyRef.current === key) return;
-    // On draft resume, keep already-adjusted user timing if sentences match text
-    if (
-      alignKeyRef.current === '' &&
-      draft.timing &&
-      draft.timing.sentences.length > 0 &&
-      draft.timing.sentences.map((s) => s.text).join(' ').length > 0
-    ) {
-      const splitNow = splitSentences(text, effectiveLang);
-      const sameShape =
-        splitNow.length === draft.timing.sentences.length &&
-        splitNow.every((s, idx) => s.text === draft.timing?.sentences[idx]?.text);
-      if (sameShape) {
-        alignKeyRef.current = key;
-        return;
-      }
+
+    const splitNow = splitSentences(text, effectiveLang);
+    const sameShape =
+      Boolean(draft.timing && draft.timing.sentences.length > 0) &&
+      splitNow.length === draft.timing!.sentences.length &&
+      splitNow.every((s, idx) => s.text === draft.timing!.sentences[idx]?.text);
+
+    // On resume or minor wording-neutral tweaks, preserve existing timing
+    if (sameShape) {
+      alignKeyRef.current = key;
+      return;
     }
+
+    // If the user manually nudged timing, ask before discarding their manual boundaries
+    if (draft.timingNudged && draft.timing && draft.timing.sentences.length > 0) {
+      if (dismissedResyncKeyRef.current !== key) {
+        const t = setTimeout(() => setResyncPromptOpen(true), 0);
+        return () => clearTimeout(t);
+      }
+      return;
+    }
+
     alignKeyRef.current = key;
-    const sentences = splitSentences(text, effectiveLang);
-    const nextTiming = alignScript(sentences, analysis, effectiveLang);
-    onSetTiming(nextTiming);
-  }, [debouncedScript, effectiveLang, draft.voice?.assetKey, draft.voiceAnalysis, draft.timing, onSetTiming]);
+    const nextTiming = alignScript(splitNow, analysis, effectiveLang);
+    onSetTiming(nextTiming, false);
+  }, [
+    debouncedScript,
+    effectiveLang,
+    draft.voice?.assetKey,
+    draft.voiceAnalysis,
+    draft.timing,
+    draft.timingNudged,
+    onSetTiming,
+  ]);
+
+  const handleConfirmResync = () => {
+    setResyncPromptOpen(false);
+    const text = draft.scriptText.trim();
+    const analysis = draft.voiceAnalysis;
+    if (!analysis || text.length < FILM_LIMITS.minScriptChars) return;
+    const lang = draft.languageAuto ? detectLanguage(text) : draft.language;
+    const key = `${draft.voice?.assetKey ?? ''}|${lang}|${text}`;
+    alignKeyRef.current = key;
+    dismissedResyncKeyRef.current = '';
+    const nextTiming = alignScript(splitSentences(text, lang), analysis, lang);
+    onSetTiming(nextTiming, false);
+  };
+
+  const handleKeepManualTiming = () => {
+    setResyncPromptOpen(false);
+    const text = draft.scriptText.trim();
+    const lang = draft.languageAuto ? detectLanguage(text) : draft.language;
+    const key = `${draft.voice?.assetKey ?? ''}|${lang}|${text}`;
+    dismissedResyncKeyRef.current = key;
+    alignKeyRef.current = key;
+  };
 
   const stopRaf = useCallback(() => {
     if (rafRef.current !== null) {
@@ -156,18 +255,18 @@ export function ScriptVoiceStep({
     }
   }, []);
 
-  const updatePlayheadVisual = useCallback(
-    (timeSec: number) => {
-      const el = playheadRef.current;
-      const dur = draft.voiceAnalysis?.durationSec ?? 0;
-      if (!el || dur <= 0) return;
-      const parent = el.parentElement;
-      if (!parent) return;
-      const x = Math.max(0, Math.min(parent.clientWidth - 2, (timeSec / dur) * parent.clientWidth));
-      el.style.transform = `translateX(${x}px)`;
-    },
-    [draft.voiceAnalysis?.durationSec]
-  );
+  const updatePlayheadVisual = useCallback((timeSec: number) => {
+    const dur = durationRef.current;
+    const el = playheadRef.current;
+    if (el && dur > 0) {
+      const pct = Math.max(0, Math.min(100, (timeSec / dur) * 100));
+      el.style.left = `${pct}%`;
+      el.parentElement?.setAttribute('aria-valuenow', timeSec.toFixed(1));
+    }
+    if (timeTextRef.current && dur > 0) {
+      timeTextRef.current.textContent = `${formatMmSs(timeSec)} / ${formatMmSs(dur)}`;
+    }
+  }, []);
 
   const stopPlayback = useCallback(() => {
     stopRaf();
@@ -191,13 +290,17 @@ export function ScriptVoiceStep({
       objectUrlRef.current = null;
     }
     loadedAssetKeyRef.current = null;
-    setCurrentSec(0);
+    setPlaybackAvailable(false);
     updatePlayheadVisual(0);
   }, [stopPlayback, updatePlayheadVisual]);
 
   const bindAudioBlob = useCallback(
     (assetKey: string, blob: Blob) => {
-      if (loadedAssetKeyRef.current === assetKey && objectUrlRef.current) return;
+      if (loadedAssetKeyRef.current === assetKey && objectUrlRef.current) {
+        setPlaybackAvailable(true);
+        setPlaybackError(null);
+        return;
+      }
       revokeAudioUrl();
       const url = URL.createObjectURL(blob);
       objectUrlRef.current = url;
@@ -205,6 +308,8 @@ export function ScriptVoiceStep({
       if (audioRef.current) {
         audioRef.current.src = url;
       }
+      setPlaybackAvailable(true);
+      setPlaybackError(null);
     },
     [revokeAudioUrl]
   );
@@ -216,16 +321,24 @@ export function ScriptVoiceStep({
       if (objectUrlRef.current) revokeAudioUrl();
       return;
     }
-    if (loadedAssetKeyRef.current === assetKey) return;
+    if (loadedAssetKeyRef.current === assetKey && objectUrlRef.current) return;
     let active = true;
     (async () => {
       try {
         const rec = await getAsset(assetKey);
-        if (active && rec?.blob) {
+        if (!active) return;
+        if (rec?.blob) {
           bindAudioBlob(assetKey, rec.blob);
+        } else {
+          setPlaybackAvailable(false);
+          setPlaybackError(
+            'Saved voice audio is missing from this browser. Timing still works, or replace the file to listen.'
+          );
         }
       } catch {
-        // leave silently
+        if (!active) return;
+        setPlaybackAvailable(false);
+        setPlaybackError('Could not load saved audio from browser storage.');
       }
     })();
     return () => {
@@ -266,14 +379,12 @@ export function ScriptVoiceStep({
         audio.pause();
         audio.currentTime = limit;
         updatePlayheadVisual(limit);
-        setCurrentSec(limit);
         setIsPlaying(false);
         setPlayingSentenceId(null);
         rangeEndRef.current = null;
         return;
       }
       updatePlayheadVisual(t);
-      setCurrentSec(t);
       rafRef.current = requestAnimationFrame(tick);
     };
     rafRef.current = requestAnimationFrame(tick);
@@ -281,7 +392,7 @@ export function ScriptVoiceStep({
 
   const handleTogglePlay = useCallback(() => {
     const audio = audioRef.current;
-    if (!audio || !objectUrlRef.current) return;
+    if (!audio || !objectUrlRef.current || !playbackAvailable) return;
     if (!audio.paused) {
       stopPlayback();
       return;
@@ -299,8 +410,9 @@ export function ScriptVoiceStep({
       })
       .catch(() => {
         setIsPlaying(false);
+        setPlaybackError("Couldn't start playback on this browser.");
       });
-  }, [draft.voiceAnalysis, startRaf, stopPlayback]);
+  }, [draft.voiceAnalysis, playbackAvailable, startRaf, stopPlayback]);
 
   const handleSeek = useCallback(
     (sec: number) => {
@@ -308,7 +420,6 @@ export function ScriptVoiceStep({
       if (!audio || !draft.voiceAnalysis) return;
       const clamped = Math.max(0, Math.min(draft.voiceAnalysis.durationSec, sec));
       audio.currentTime = clamped;
-      setCurrentSec(clamped);
       updatePlayheadVisual(clamped);
       rangeEndRef.current = null;
       setPlayingSentenceId(null);
@@ -319,11 +430,10 @@ export function ScriptVoiceStep({
   const handlePlaySentence = useCallback(
     (s: SentenceTime) => {
       const audio = audioRef.current;
-      if (!audio || !objectUrlRef.current) return;
+      if (!audio || !objectUrlRef.current || !playbackAvailable) return;
       stopRaf();
       audio.currentTime = Math.max(0, s.start);
       updatePlayheadVisual(s.start);
-      setCurrentSec(s.start);
       rangeEndRef.current = s.end;
       setPlayingSentenceId(s.id);
       void audio
@@ -336,16 +446,19 @@ export function ScriptVoiceStep({
           setIsPlaying(false);
           setPlayingSentenceId(null);
           rangeEndRef.current = null;
+          setPlaybackError("Couldn't play this audio segment.");
         });
     },
-    [startRaf, stopRaf, updatePlayheadVisual]
+    [playbackAvailable, startRaf, stopRaf, updatePlayheadVisual]
   );
 
   const handleScriptChange = (raw: string) => {
     setConfirmClear(false);
+    setConfirmPasteReplace(false);
+    setPasteNotice(null);
     if (raw.length > FILM_LIMITS.maxScriptChars) {
       setCapHit(true);
-      onPatch({ scriptText: raw.slice(0, FILM_LIMITS.maxScriptChars) });
+      onPatch({ scriptText: sliceGraphemes(raw, FILM_LIMITS.maxScriptChars) });
     } else {
       setCapHit(false);
       onPatch({ scriptText: raw });
@@ -353,16 +466,47 @@ export function ScriptVoiceStep({
   };
 
   const handlePaste = async () => {
+    setPasteNotice(null);
     try {
-      const text = await navigator.clipboard.readText();
-      if (!text) return;
-      handleScriptChange(text.trim());
+      const clip = (await navigator.clipboard.readText()).trim();
+      if (!clip) {
+        setPasteNotice('Clipboard is empty.');
+        return;
+      }
+      const el = textareaRef.current;
+      const cur = draft.scriptText;
+      const start = el ? el.selectionStart : cur.length;
+      const end = el ? el.selectionEnd : cur.length;
+      const replacedCount = end - start;
+
+      if (replacedCount > 80 && !confirmPasteReplace) {
+        setConfirmPasteReplace(true);
+        return;
+      }
+      setConfirmPasteReplace(false);
+
+      const nextRaw = `${cur.slice(0, start)}${clip}${cur.slice(end)}`;
+      handleScriptChange(nextRaw);
+
+      if (el) {
+        const nextCursor = Math.min(FILM_LIMITS.maxScriptChars, start + clip.length);
+        requestAnimationFrame(() => {
+          el.focus();
+          try {
+            el.setSelectionRange(nextCursor, nextCursor);
+          } catch {
+            // ignore on unsupported inputs
+          }
+        });
+      }
     } catch {
-      // ignore permission denial
+      setPasteNotice('Clipboard blocked — tap in the box and paste directly.');
     }
   };
 
   const handleClear = () => {
+    setConfirmPasteReplace(false);
+    setPasteNotice(null);
     if (draft.scriptText.length > 80 && !confirmClear) {
       setConfirmClear(true);
       return;
@@ -379,11 +523,14 @@ export function ScriptVoiceStep({
       analyzeAbortRef.current = ctrl;
       stopPlayback();
       setVoiceError(null);
+      setPlaybackError(null);
+      setStorageNotice(null);
+      setResyncPromptOpen(false);
       setProgress({ phase: 'decoding', percent: 10, label: 'Decoding audio…' });
       onSetBusy(true);
 
       const newKey = `voice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const prevKey = draft.voice?.assetKey;
+      const mime = inferAudioMime(file.name, file.type);
 
       try {
         const { info, analysis } = await analyzeVoice(file, {
@@ -394,14 +541,26 @@ export function ScriptVoiceStep({
         });
         if (ctrl.signal.aborted) return;
 
-        await putAsset(newKey, file, file.type || 'audio/mpeg');
-        if (prevKey && prevKey !== newKey) {
-          try {
-            await deleteAsset(prevKey);
-          } catch {
-            // ignore
+        try {
+          await putAsset(newKey, file, mime);
+        } catch {
+          if (!ctrl.signal.aborted) {
+            setStorageNotice(
+              "Couldn't save this voice file for reload (browser storage full). You can still continue."
+            );
           }
         }
+
+        if (ctrl.signal.aborted) {
+          try {
+            await deleteAsset(newKey);
+          } catch {
+            // ignore orphan cleanup error
+          }
+          return;
+        }
+
+        // Bind in-memory blob immediately so playback works even if IDB put failed
         bindAudioBlob(newKey, file);
 
         const text = draft.scriptText.trim();
@@ -432,7 +591,7 @@ export function ScriptVoiceStep({
         }
       }
     },
-    [bindAudioBlob, draft.language, draft.languageAuto, draft.scriptText, draft.voice?.assetKey, onSetBusy, onSetVoice, stopPlayback]
+    [bindAudioBlob, draft.language, draft.languageAuto, draft.scriptText, onSetBusy, onSetVoice, stopPlayback]
   );
 
   const handleCancelAnalyze = () => {
@@ -442,35 +601,37 @@ export function ScriptVoiceStep({
     setProgress(null);
   };
 
-  const handleRemoveVoice = async () => {
-    const oldKey = draft.voice?.assetKey;
+  const handleRemoveVoice = () => {
     revokeAudioUrl();
     setVoiceError(null);
+    setPlaybackError(null);
+    setStorageNotice(null);
+    setResyncPromptOpen(false);
     alignKeyRef.current = '';
     onSetVoice(undefined, undefined, undefined);
-    if (oldKey) {
-      try {
-        await deleteAsset(oldKey);
-      } catch {
-        // ignore
-      }
-    }
   };
 
-  const handleNudgeStart = (index: number, deltaSec: number) => {
-    if (!draft.timing || !draft.voiceAnalysis) return;
-    const cur = draft.timing.sentences[index];
-    if (!cur) return;
-    const next = moveBoundary(draft.timing, draft.voiceAnalysis, index, cur.start + deltaSec);
-    onSetTiming(next);
-  };
+  const handleNudgeStart = useCallback(
+    (index: number, deltaSec: number) => {
+      if (!draft.timing || !draft.voiceAnalysis) return;
+      const cur = draft.timing.sentences[index];
+      if (!cur) return;
+      const next = moveBoundary(draft.timing, draft.voiceAnalysis, index, cur.start + deltaSec);
+      onSetTiming(next, true);
+    },
+    [draft.timing, draft.voiceAnalysis, onSetTiming]
+  );
 
-  const handleSnapStart = (index: number) => {
-    if (!draft.timing || !draft.voiceAnalysis) return;
-    const next = snapBoundaryToNearestPause(draft.timing, draft.voiceAnalysis, index);
-    onSetTiming(next);
-  };
+  const handleSnapStart = useCallback(
+    (index: number) => {
+      if (!draft.timing || !draft.voiceAnalysis) return;
+      const next = snapBoundaryToNearestPause(draft.timing, draft.voiceAnalysis, index);
+      onSetTiming(next, true);
+    },
+    [draft.timing, draft.voiceAnalysis, onSetTiming]
+  );
 
+  const trimmedLen = draft.scriptText.trim().length;
   const charCount = draft.scriptText.length;
   const charRatio = charCount / FILM_LIMITS.maxScriptChars;
   const nearCap = charRatio >= 0.9;
@@ -485,25 +646,38 @@ export function ScriptVoiceStep({
       FILM_LIMITS.mismatchWarnRatio;
   const canContinue =
     !busy &&
-    draft.scriptText.trim().length >= FILM_LIMITS.minScriptChars &&
+    trimmedLen >= FILM_LIMITS.minScriptChars &&
     Boolean(draft.voice && draft.voiceAnalysis);
 
+  const disabledReason = useMemo(() => {
+    if (busy || canContinue) return null;
+    if (trimmedLen < FILM_LIMITS.minScriptChars && (!draft.voice || !draft.voiceAnalysis)) {
+      return `Write at least ${FILM_LIMITS.minScriptChars} characters and add a 5–60 s voice file.`;
+    }
+    if (trimmedLen < FILM_LIMITS.minScriptChars) {
+      return `Script needs at least ${FILM_LIMITS.minScriptChars} characters.`;
+    }
+    return 'Add a 5–60 s voice file to continue.';
+  }, [busy, canContinue, trimmedLen, draft.voice, draft.voiceAnalysis]);
+
   const autoLabel =
-    draft.scriptText.trim().length > 0
-      ? `Auto · ${detectedLang === 'bn' ? 'বাংলা' : 'English'}`
-      : 'Auto';
+    trimmedLen > 0 ? `Auto · ${detectedLang === 'bn' ? 'বাংলা' : 'English'}` : 'Auto';
 
   return (
-    <div className="space-y-4 pb-36">
+    <div className="space-y-4">
       <audio
         ref={audioRef}
         preload="metadata"
         onEnded={() => {
           stopPlayback();
           if (draft.voiceAnalysis) {
-            setCurrentSec(draft.voiceAnalysis.durationSec);
             updatePlayheadVisual(draft.voiceAnalysis.durationSec);
           }
+        }}
+        onError={() => {
+          stopPlayback();
+          setPlaybackAvailable(false);
+          setPlaybackError("Couldn't play this audio file on this browser.");
         }}
         className="hidden"
       />
@@ -536,17 +710,21 @@ export function ScriptVoiceStep({
               <button
                 type="button"
                 onClick={handlePaste}
-                className="min-h-[36px] px-2.5 rounded-lg text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] inline-flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                className={`min-h-[44px] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                  confirmPasteReplace
+                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold'
+                    : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)]'
+                }`}
               >
                 <ClipboardPaste className="w-3.5 h-3.5" />
-                Paste
+                {confirmPasteReplace ? 'Confirm replace' : 'Paste'}
               </button>
             )}
             {draft.scriptText.length > 0 && (
               <button
                 type="button"
                 onClick={handleClear}
-                className={`min-h-[36px] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                className={`min-h-[44px] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
                   confirmClear
                     ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 font-semibold'
                     : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)]'
@@ -563,14 +741,19 @@ export function ScriptVoiceStep({
           ref={textareaRef}
           id="film-script-input"
           rows={6}
+          maxLength={FILM_LIMITS.maxScriptChars}
           value={draft.scriptText}
           onChange={(e) => handleScriptChange(e.target.value)}
           placeholder={
             'একদিন সকালে রফিক বাজারে গেল। সেখানে তার পুরনো বন্ধুর সাথে দেখা হলো।\nOr write in English…'
           }
-          className="w-full min-h-[150px] max-h-[340px] resize-none overflow-y-auto rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-3 text-sm text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] leading-[1.6] break-words focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          className="w-full min-h-[150px] max-h-[340px] resize-none overflow-y-auto rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-3 text-sm text-[var(--jx-text)] placeholder:text-[var(--jx-text-2)] leading-[1.65] break-words focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           style={{ fontFamily: "var(--font-sans), 'Noto Sans Bengali', sans-serif" }}
         />
+
+        {pasteNotice && (
+          <p className="text-xs text-[var(--jx-text-2)] leading-[1.45]">{pasteNotice}</p>
+        )}
 
         {/* Character limit meter */}
         <div className="space-y-1.5">
@@ -582,7 +765,7 @@ export function ScriptVoiceStep({
               style={{ transform: `scaleX(${Math.min(1, charRatio)})` }}
             />
           </div>
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--jx-text-3)] tabular-nums">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--jx-text-2)] tabular-nums">
             <span>
               {stats.words} {stats.words === 1 ? 'word' : 'words'} · {stats.sentences}{' '}
               {stats.sentences === 1 ? 'sentence' : 'sentences'}
@@ -608,7 +791,7 @@ export function ScriptVoiceStep({
             type="button"
             aria-pressed={draft.languageAuto}
             onClick={() => onPatch({ languageAuto: true, language: detectedLang })}
-            className={`min-h-[36px] px-3 rounded-lg text-xs font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+            className={`min-h-[44px] px-3.5 rounded-lg text-xs font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
               draft.languageAuto
                 ? 'bg-[var(--jx-text)] text-[var(--jx-surface)] border-transparent'
                 : 'bg-[var(--jx-surface-2)] text-[var(--jx-text-2)] border-[var(--jx-border)] hover:text-[var(--jx-text)]'
@@ -620,7 +803,7 @@ export function ScriptVoiceStep({
             type="button"
             aria-pressed={!draft.languageAuto && draft.language === 'bn'}
             onClick={() => onPatch({ languageAuto: false, language: 'bn' })}
-            className={`min-h-[36px] px-3 rounded-lg text-xs font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+            className={`min-h-[44px] px-3.5 rounded-lg text-xs font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
               !draft.languageAuto && draft.language === 'bn'
                 ? 'bg-[var(--jx-text)] text-[var(--jx-surface)] border-transparent'
                 : 'bg-[var(--jx-surface-2)] text-[var(--jx-text-2)] border-[var(--jx-border)] hover:text-[var(--jx-text)]'
@@ -632,7 +815,7 @@ export function ScriptVoiceStep({
             type="button"
             aria-pressed={!draft.languageAuto && draft.language === 'en'}
             onClick={() => onPatch({ languageAuto: false, language: 'en' })}
-            className={`min-h-[36px] px-3 rounded-lg text-xs font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+            className={`min-h-[44px] px-3.5 rounded-lg text-xs font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
               !draft.languageAuto && draft.language === 'en'
                 ? 'bg-[var(--jx-text)] text-[var(--jx-surface)] border-transparent'
                 : 'bg-[var(--jx-surface-2)] text-[var(--jx-text-2)] border-[var(--jx-border)] hover:text-[var(--jx-text)]'
@@ -643,6 +826,15 @@ export function ScriptVoiceStep({
         </div>
       </section>
 
+      {storageNotice && (
+        <p
+          role="status"
+          className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300 leading-[1.5]"
+        >
+          {storageNotice}
+        </p>
+      )}
+
       {/* Voice Card */}
       <VoiceCard
         voice={draft.voice}
@@ -651,8 +843,10 @@ export function ScriptVoiceStep({
         analyzing={busy}
         progress={progress}
         voiceError={voiceError}
+        playbackError={playbackError}
+        playbackAvailable={playbackAvailable}
         isPlaying={isPlaying}
-        currentSec={currentSec}
+        timeTextRef={timeTextRef}
         playheadRef={playheadRef}
         onPickFile={handlePickFile}
         onCancelAnalyze={handleCancelAnalyze}
@@ -660,6 +854,35 @@ export function ScriptVoiceStep({
         onSeek={handleSeek}
         onRemove={handleRemoveVoice}
       />
+
+      {/* Re-sync prompt when manual timing existed before text/voice edits */}
+      {resyncPromptOpen && draft.timingNudged && (
+        <div
+          role="status"
+          className="rounded-2xl bg-amber-500/10 border border-amber-500/30 p-4 space-y-2.5"
+        >
+          <p className="text-xs font-medium text-amber-900 dark:text-amber-200 leading-[1.5]">
+            Re-sync timing? Your manual timing adjustments will be lost if you re-sync to the edited script.
+          </p>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleKeepManualTiming}
+              className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)]"
+            >
+              Keep manual
+            </button>
+            <button
+              type="button"
+              onClick={handleConfirmResync}
+              className="min-h-[44px] px-3.5 rounded-xl jexra-gradient text-xs font-semibold inline-flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Re-sync timing
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Sync / Timing Card */}
       {showSync && draft.timing && draft.voice && (
@@ -688,7 +911,7 @@ export function ScriptVoiceStep({
           </p>
 
           {draft.timing.quality === 'rough' && (
-            <p className="text-xs text-[var(--jx-text-3)] leading-[1.5]">
+            <p className="text-xs text-[var(--jx-text-2)] leading-[1.5]">
               Tip: leave a short pause between sentences when recording for the best match.
             </p>
           )}
@@ -709,6 +932,7 @@ export function ScriptVoiceStep({
           <TimingReviewList
             sentences={draft.timing.sentences}
             playingSentenceId={playingSentenceId}
+            playbackAvailable={playbackAvailable}
             onPlaySentence={handlePlaySentence}
             onStopPlayback={stopPlayback}
             onNudgeStart={handleNudgeStart}
@@ -717,12 +941,11 @@ export function ScriptVoiceStep({
         </section>
       )}
 
-      {/* Sticky bottom action bar */}
-      <div
-        className="fixed bottom-0 left-0 right-0 z-30 bg-[var(--jx-page)]/95 backdrop-blur-md border-t border-[var(--jx-border)] px-4 pt-3"
-        style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}
-      >
-        <div className="max-w-xl mx-auto flex flex-col items-center gap-1.5">
+      <FilmActionBarSpacer />
+
+      {/* Unified bottom action bar */}
+      <FilmActionBar disabledReason={disabledReason}>
+        <div className="w-full flex flex-col items-center gap-1">
           <button
             type="button"
             disabled={!canContinue}
@@ -744,12 +967,12 @@ export function ScriptVoiceStep({
           <button
             type="button"
             onClick={onSaveExit}
-            className="min-h-[36px] px-3 text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-lg"
+            className="min-h-[44px] px-3 text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-lg"
           >
             Save draft &amp; exit
           </button>
         </div>
-      </div>
+      </FilmActionBar>
     </div>
   );
 }

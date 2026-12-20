@@ -145,3 +145,9 @@
   animation: jx-backdrop-enter 200ms ease-out forwards;
   will-change: opacity;
 }
+
+:lang(bn),
+.bn-text {
+  line-height: 1.65;
+}
+

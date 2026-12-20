@@ -227,6 +227,10 @@ function snapBoundariesWithDp(
   const unmatchedPenalty = windowSec;
 
   const mids = candidatePauses.map((p) => (p.start + p.end) / 2);
+  const pauseLens = candidatePauses.map((p) => Math.max(0, p.end - p.start));
+  const placedTimes = candidatePauses.map((p, idx) =>
+    Math.max(p.start, Math.min(p.end, Math.max(mids[idx], p.end - 0.18)))
+  );
   const mCount = mids.length;
 
   // Fallback times for unsnapped boundaries
@@ -272,13 +276,15 @@ function snapBoundariesWithDp(
   dp[0][0] = unmatchedPenalty;
   for (let j = 0; j < mCount; j += 1) {
     const mid = mids[j];
+    const placed = placedTimes[j];
     const dist = Math.abs(mid - targets[0]);
+    const cost = dist - 0.6 * Math.min(pauseLens[j], 0.6);
     if (
       dist <= windowSec &&
-      mid >= speechStart + minGap &&
-      mid <= speechEnd - kCount * minGap
+      placed >= speechStart + minGap &&
+      placed <= speechEnd - kCount * minGap
     ) {
-      dp[0][j + 1] = dist;
+      dp[0][j + 1] = cost;
     }
   }
 
@@ -295,9 +301,9 @@ function snapBoundariesWithDp(
       bestPrevAll = dp[k - 1][0];
       bestPrevAllIdx = 0;
     }
-    // Or from any previous snapped pause j whose mid <= curUnmatchedTime - minGap
+    // Or from any previous snapped pause j whose placed time <= curUnmatchedTime - minGap
     for (let pj = 0; pj < mCount; pj += 1) {
-      if (dp[k - 1][pj + 1] < bestPrevAll && mids[pj] <= curUnmatchedTime - minGap) {
+      if (dp[k - 1][pj + 1] < bestPrevAll && placedTimes[pj] <= curUnmatchedTime - minGap) {
         bestPrevAll = dp[k - 1][pj + 1];
         bestPrevAllIdx = pj + 1;
       }
@@ -315,16 +321,18 @@ function snapBoundariesWithDp(
 
     for (let j = 0; j < mCount; j += 1) {
       const mid = mids[j];
+      const placed = placedTimes[j];
       const dist = Math.abs(mid - targets[k]);
+      const cost = dist - 0.6 * Math.min(pauseLens[j], 0.6);
       if (
         dist > windowSec ||
-        mid < speechStart + (k + 1) * minGap ||
-        mid > speechEnd - remainingAfter - minGap
+        placed < speechStart + (k + 1) * minGap ||
+        placed > speechEnd - remainingAfter - minGap
       ) {
         continue;
       }
 
-      while (ptr < j && mids[ptr] <= mid - minGap) {
+      while (ptr < j && placedTimes[ptr] <= placed - minGap) {
         const val = dp[k - 1][ptr + 1];
         if (val < prefixBestVal) {
           prefixBestVal = val;
@@ -337,13 +345,13 @@ function snapBoundariesWithDp(
       let bestIdx = prefixBestIdx;
 
       // Also consider transitioning from previous unmatched
-      if (dp[k - 1][0] < bestVal && prevUnmatchedTime <= mid - minGap) {
+      if (dp[k - 1][0] < bestVal && prevUnmatchedTime <= placed - minGap) {
         bestVal = dp[k - 1][0];
         bestIdx = 0;
       }
 
       if (bestIdx !== -1) {
-        dp[k][j + 1] = bestVal + dist;
+        dp[k][j + 1] = bestVal + cost;
         back[k][j + 1] = bestIdx;
       }
     }
@@ -391,7 +399,7 @@ function snapBoundariesWithDp(
       };
     } else {
       const pIdx = state - 1;
-      const time = mids[pIdx];
+      const time = placedTimes[pIdx];
       choices[k] = {
         time,
         snapped: true,

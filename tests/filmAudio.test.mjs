@@ -213,3 +213,78 @@ test('moveBoundary and snapBoundaryToNearestPause enforce invariants and confirm
   assert.equal(snapped.sentences[1].snapped, true);
   assert.equal(snapped.sentences[1].confidence, 1);
 });
+
+test('detectSpeech ignores 60 ms intra-word gaps while detecting 0.20 s pauses surrounded by speech', () => {
+  const sr = 8000;
+  // Sentence 1: 0.3..2.1 with a 60 ms micro-gap at 1.0..1.06; pause 2.1..2.32 (0.22 s); Sentence 2: 2.32..4.2 with 60 ms micro-gap at 3.2..3.26
+  const bursts = [
+    { start: 0.3, end: 1.0 },
+    { start: 1.06, end: 2.1 },
+    { start: 2.32, end: 3.2 },
+    { start: 3.26, end: 4.2 },
+  ];
+  const mono = synthSignal(sr, 4.5, bursts, 0.001);
+  const env = rmsEnvelopeDb(mono, sr, 20);
+  const det = detectSpeech(env, 20, 4.5);
+
+  assert.equal(det.pauses.length, 1);
+  assert.ok(Math.abs(det.pauses[0].start - 2.1) <= 0.06);
+  assert.ok(Math.abs(det.pauses[0].end - 2.32) <= 0.06);
+
+  // Word-gap-only signal (80 ms gaps between words) -> 0 false pauses
+  const wordGapBursts = [
+    { start: 0.2, end: 0.9 },
+    { start: 0.98, end: 1.7 },
+    { start: 1.78, end: 2.5 },
+    { start: 2.58, end: 3.4 },
+  ];
+  const monoWords = synthSignal(sr, 3.6, wordGapBursts, 0.001);
+  const detWords = detectSpeech(rmsEnvelopeDb(monoWords, sr, 20), 20, 3.6);
+  assert.equal(detWords.pauses.length, 0);
+});
+
+test('alignScript with 0.20-0.25 s pauses + word gaps achieves good/fair quality and tight boundary error', () => {
+  const sr = 8000;
+  const sentences = [
+    { id: 's1', text: 'One bright morning Rafiq walked slowly down the quiet village path.' },
+    { id: 's2', text: 'He carried a heavy basket filled with sweet mangoes and bananas.' },
+    { id: 's3', text: 'At the market his old friend greeted him with a warm smile.' },
+    { id: 's4', text: 'Together they shared hot tea before returning home before sunset.' },
+  ];
+  // 4 spoken blocks separated by 0.22 s pauses, with a 60 ms word gap inside each block
+  const blocks = [
+    { s: 0.3, e: 2.5 },
+    { s: 2.72, e: 4.9 },
+    { s: 5.12, e: 7.3 },
+    { s: 7.52, e: 9.7 },
+  ];
+  const bursts = [];
+  for (const b of blocks) {
+    const mid = (b.s + b.e) / 2;
+    bursts.push({ start: b.s, end: mid - 0.03 });
+    bursts.push({ start: mid + 0.03, end: b.e });
+  }
+  const mono = synthSignal(sr, 10.0, bursts, 0.001);
+  const env = rmsEnvelopeDb(mono, sr, 20);
+  const det = detectSpeech(env, 20, 10.0);
+
+  const analysis = {
+    durationSec: 10.0,
+    speechStart: det.speechStart,
+    speechEnd: det.speechEnd,
+    pauses: det.pauses,
+    peaks: buildPeaks(mono, 200),
+    noiseFloorDb: det.noiseFloorDb,
+    speechDb: det.speechDb,
+  };
+  const aligned = alignScript(sentences, analysis, 'en');
+  assert.ok(aligned.quality === 'good' || aligned.quality === 'fair', `quality=${aligned.quality}`);
+
+  const trueBounds = [2.61, 5.01, 7.41];
+  const errors = trueBounds.map((tb, idx) => Math.abs(aligned.sentences[idx + 1].start - tb));
+  const meanErr = errors.reduce((a, b) => a + b, 0) / errors.length;
+  const maxErr = Math.max(...errors);
+  assert.ok(meanErr <= 0.12, `meanErr=${meanErr}`);
+  assert.ok(maxErr <= 0.25, `maxErr=${maxErr}`);
+});
+

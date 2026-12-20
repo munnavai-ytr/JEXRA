@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { formatMmSs, type SentenceTime, type VoiceAnalysis } from '@/lib/film/types';
 
 function readCssVar(el: HTMLElement, name: string, fallback: string): string {
@@ -21,14 +21,15 @@ export function WaveformCanvas({
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const draggingRef = useRef(false);
+  const lastSeekSecRef = useRef(0);
   const [widthPx, setWidthPx] = useState(0);
   const [themeRev, setThemeRev] = useState(0);
 
-  // Track container width via ResizeObserver
+  // Track container width via ResizeObserver (callback only, no synchronous setState in effect body)
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    setWidthPx(Math.floor(el.clientWidth));
     if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver((entries) => {
       const next = Math.floor(entries[0]?.contentRect.width ?? el.clientWidth);
@@ -65,7 +66,7 @@ export function WaveformCanvas({
     ctx.clearRect(0, 0, widthPx, heightPx);
 
     const accent = readCssVar(container, '--jx-accent', '#9A5B0C');
-    const muted = readCssVar(container, '--jx-text-3', '#71717a');
+    const muted = readCssVar(container, '--jx-text-2', '#71717a');
     const border = readCssVar(container, '--jx-border', 'rgba(24,24,27,0.12)');
     const dur = Math.max(0.01, analysis.durationSec);
 
@@ -96,8 +97,15 @@ export function WaveformCanvas({
 
     for (let i = 0; i < maxBars; i += 1) {
       const t = ((i + 0.5) / maxBars) * dur;
-      const peakIdx = Math.min(peaks.length - 1, Math.floor((i / maxBars) * peaks.length));
-      const amp = peaks.length > 0 ? peaks[peakIdx] : 0;
+      let amp = 0;
+      if (peaks.length > 0) {
+        const startIdx = Math.floor((i / maxBars) * peaks.length);
+        const endIdx = Math.max(startIdx + 1, Math.floor(((i + 1) / maxBars) * peaks.length));
+        for (let p = startIdx; p < endIdx && p < peaks.length; p += 1) {
+          if (peaks[p] > amp) amp = peaks[p];
+        }
+      }
+
       const inSpeech = t >= analysis.speechStart && t <= analysis.speechEnd;
       const paused = inSpeech && isInPause(t);
 
@@ -139,33 +147,92 @@ export function WaveformCanvas({
     }
   }, [analysis, sentences, widthPx, themeRev]);
 
-  const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!onSeek || !containerRef.current) return;
-    const rect = containerRef.current.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    onSeek(ratio * analysis.durationSec);
+  const seekAtClientX = useCallback(
+    (clientX: number) => {
+      if (!onSeek || !containerRef.current) return;
+      const rect = containerRef.current.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const sec = ratio * analysis.durationSec;
+      lastSeekSecRef.current = sec;
+      onSeek(sec);
+    },
+    [analysis.durationSec, onSeek]
+  );
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!onSeek) return;
+    draggingRef.current = true;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if unsupported
+    }
+    seekAtClientX(e.clientX);
   };
 
-  const altText = `Voice waveform, ${Math.round(analysis.durationSec)} seconds, ${
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingRef.current) return;
+    seekAtClientX(e.clientX);
+  };
+
+  const handlePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!onSeek) return;
+    const dur = analysis.durationSec;
+    const currentFromDom = Number(e.currentTarget.getAttribute('aria-valuenow'));
+    const base = Number.isFinite(currentFromDom) ? currentFromDom : lastSeekSecRef.current;
+    const step = e.shiftKey ? 0.5 : 2;
+    let next: number | null = null;
+    if (e.key === 'ArrowLeft') next = Math.max(0, base - step);
+    else if (e.key === 'ArrowRight') next = Math.min(dur, base + step);
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = dur;
+    if (next !== null) {
+      e.preventDefault();
+      lastSeekSecRef.current = next;
+      onSeek(next);
+    }
+  };
+
+  const altText = `Voice waveform scrubber, ${Math.round(analysis.durationSec)} seconds, ${
     analysis.pauses.length
   } ${analysis.pauses.length === 1 ? 'pause' : 'pauses'} found`;
 
   return (
     <div
       ref={containerRef}
-      onClick={handleClick}
-      role="img"
+      tabIndex={0}
+      role="slider"
       aria-label={altText}
-      title={`Click to seek (${formatMmSs(analysis.durationSec)})`}
-      className="relative w-full h-[72px] rounded-xl bg-[var(--jx-surface-2)] overflow-hidden cursor-pointer select-none"
+      aria-valuemin={0}
+      aria-valuemax={Math.round(analysis.durationSec * 10) / 10}
+      aria-valuenow={0}
+      title={`Drag or click to seek (${formatMmSs(analysis.durationSec)})`}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerEnd}
+      onPointerCancel={handlePointerEnd}
+      onKeyDown={handleKeyDown}
+      className="relative w-full h-[72px] rounded-xl bg-[var(--jx-surface-2)] overflow-hidden cursor-pointer select-none touch-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
     >
       <canvas ref={canvasRef} className="block w-full h-[72px]" />
       <div
         ref={playheadRef}
         aria-hidden="true"
-        className="pointer-events-none absolute top-0 bottom-0 left-0 w-[2px] bg-[var(--jx-text)] opacity-85"
-        style={{ transform: 'translateX(0px)', willChange: 'transform' }}
+        className="pointer-events-none absolute top-0 bottom-0 w-[2px] -translate-x-1/2 bg-[var(--jx-text)] opacity-85"
+        style={{ left: '0%' }}
       />
     </div>
   );

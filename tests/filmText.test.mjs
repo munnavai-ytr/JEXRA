@@ -83,3 +83,30 @@ test('scriptStats computes expectedSec using language-specific speaking rate', (
   assert.ok(Math.abs(bnStats.expectedSec - bnStats.words / 2.6) <= 0.15);
   assert.ok(Math.abs(enStats.expectedSec - enStats.words / 2.7) <= 0.15);
 });
+
+test('splitSentences keeps Bangla and English dialogue speech tags merged while splitting next sentences', () => {
+  const bnSample =
+    'একদিন সকালে রফিক খুব তাড়াহুড়ো করে গ্রামের বাজারে গেল। সে তার ছোট ছেলে তুহিনকে সাথে নিয়েছিল। বাজারে গিয়ে রফিক দোকানদারের সাথে কথা বলতে লাগল। ঠিক তখন একটা কুকুর হঠাৎ দৌড়ে এল! "তুহিন, দৌড়ে এসো!" বলে চিৎকার করল সে। তুহিন ভয় পেয়ে বাবার পেছনে লুকিয়ে পড়ল। দোকানদার হাসিমুখে কুকুরটাকে সরিয়ে দিল। তারপর রফিক মিষ্টি আম আর কলা কিনে নিল। দুজনে হাত ধরে খুশি মনে বাড়ি ফিরে এল। মা তাদের জন্য গরম চা আর পিঠা রেখেছিলেন।';
+  const bnSentences = splitSentences(bnSample, 'bn');
+  assert.equal(bnSentences.length, 10);
+  assert.equal(bnSentences[4].text, '"তুহিন, দৌড়ে এসো!" বলে চিৎকার করল সে।');
+
+  const enTag = splitSentences('"Come here!" he shouted.', 'en');
+  assert.equal(enTag.length, 1);
+  assert.equal(enTag[0].text, '"Come here!" he shouted.');
+
+  const enTwo = splitSentences('"Come here!" The baker ran.', 'en');
+  assert.equal(enTwo.length, 2);
+  assert.equal(enTwo[0].text, '"Come here!"');
+  assert.equal(enTwo[1].text, 'The baker ran.');
+
+  const bnKeepDecimalsAndAbbr = splitSentences(
+    'Dr. Rahman measured 3.5 kg at St. Road! "Wait!" বলে দাঁড়াল রফিক।',
+    'bn'
+  );
+  assert.equal(bnKeepDecimalsAndAbbr.length, 2);
+  assert.ok(bnKeepDecimalsAndAbbr[0].text.includes('3.5'));
+  assert.ok(bnKeepDecimalsAndAbbr[0].text.includes('Dr.'));
+  assert.equal(bnKeepDecimalsAndAbbr[1].text, '"Wait!" বলে দাঁড়াল রফিক।');
+});
+

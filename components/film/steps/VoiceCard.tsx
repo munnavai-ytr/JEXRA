@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useRef, useState } from 'react';
+import React, { memo, useRef, useState } from 'react';
 import { AlertCircle, Pause, Play, RefreshCw, Trash2, UploadCloud } from 'lucide-react';
 import type { AnalyzeProgress } from '@/lib/film/audio/decode';
 import { formatMmSs, type SentenceTime, type VoiceAnalysis, type VoiceInfo } from '@/lib/film/types';
@@ -12,15 +12,17 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function VoiceCard({
+export const VoiceCard = memo(function VoiceCard({
   voice,
   analysis,
   sentences,
   analyzing,
   progress,
   voiceError,
+  playbackError,
+  playbackAvailable,
   isPlaying,
-  currentSec,
+  timeTextRef,
   playheadRef,
   onPickFile,
   onCancelAnalyze,
@@ -34,8 +36,10 @@ export function VoiceCard({
   analyzing: boolean;
   progress: AnalyzeProgress | null;
   voiceError: string | null;
+  playbackError: string | null;
+  playbackAvailable: boolean;
   isPlaying: boolean;
-  currentSec: number;
+  timeTextRef: React.RefObject<HTMLSpanElement | null>;
   playheadRef: React.RefObject<HTMLDivElement | null>;
   onPickFile: (file: File) => void;
   onCancelAnalyze: () => void;
@@ -83,8 +87,11 @@ export function VoiceCard({
           Voice
         </h2>
         {voice && analysis && !analyzing && (
-          <span className="text-xs text-[var(--jx-text-3)] tabular-nums">
-            {formatMmSs(currentSec)} / {formatMmSs(voice.durationSec)}
+          <span
+            ref={timeTextRef}
+            className="text-xs text-[var(--jx-text-2)] tabular-nums"
+          >
+            0:00 / {formatMmSs(voice.durationSec)}
           </span>
         )}
       </div>
@@ -92,7 +99,7 @@ export function VoiceCard({
       <input
         ref={inputRef}
         type="file"
-        accept="audio/*,.mp3,.m4a,.wav,.ogg,.aac"
+        accept="audio/*,.mp3,.m4a,.mp4,.wav,.wave,.ogg,.oga,.opus,.aac,.webm,.flac,.3gp,.amr"
         onChange={handleFileChange}
         className="sr-only"
         aria-label="Choose voice audio file"
@@ -128,7 +135,7 @@ export function VoiceCard({
             <p className="text-sm font-medium text-[var(--jx-text)]">
               Reading your voice…
             </p>
-            <span className="text-xs text-[var(--jx-text-3)] tabular-nums">
+            <span className="text-xs text-[var(--jx-text-2)] tabular-nums">
               {progress?.percent ?? 0}%
             </span>
           </div>
@@ -145,7 +152,7 @@ export function VoiceCard({
             <button
               type="button"
               onClick={onCancelAnalyze}
-              className="min-h-[40px] px-3 rounded-lg text-xs font-semibold text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              className="min-h-[44px] px-3.5 rounded-lg text-xs font-semibold text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
               Cancel
             </button>
@@ -156,12 +163,29 @@ export function VoiceCard({
       {/* Loaded voice card */}
       {!analyzing && voice && analysis && (
         <div className="space-y-3">
+          {playbackError && (
+            <div
+              role="status"
+              className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-3 py-2 flex items-start gap-2 text-xs text-amber-800 dark:text-amber-300 leading-[1.45]"
+            >
+              <AlertCircle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+              <span>{playbackError}</span>
+            </div>
+          )}
+
           <div className="flex items-center gap-3">
             <button
               type="button"
+              disabled={!playbackAvailable}
               onClick={onTogglePlay}
-              aria-label={isPlaying ? 'Pause voice preview' : 'Play voice preview'}
-              className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-[var(--jx-accent)] text-[var(--jx-on-accent)] flex items-center justify-center shrink-0 active:scale-[0.96] transition-transform focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--jx-surface)]"
+              aria-label={
+                !playbackAvailable
+                  ? 'Voice preview unavailable'
+                  : isPlaying
+                    ? 'Pause voice preview'
+                    : 'Play voice preview'
+              }
+              className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-[var(--jx-accent)] text-[var(--jx-on-accent)] flex items-center justify-center shrink-0 disabled:opacity-40 disabled:cursor-not-allowed active:scale-[0.96] transition-transform focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--jx-surface)]"
             >
               {isPlaying ? (
                 <Pause className="w-4 h-4 fill-current" />
@@ -173,7 +197,7 @@ export function VoiceCard({
               <p className="text-sm font-medium text-[var(--jx-text)] truncate">
                 {voice.fileName}
               </p>
-              <p className="text-xs text-[var(--jx-text-3)] tabular-nums">
+              <p className="text-xs text-[var(--jx-text-2)] tabular-nums">
                 {formatMmSs(voice.durationSec)} · {formatBytes(voice.sizeBytes)} ·{' '}
                 {analysis.pauses.length} {analysis.pauses.length === 1 ? 'pause' : 'pauses'}
               </p>
@@ -184,7 +208,7 @@ export function VoiceCard({
             analysis={analysis}
             sentences={sentences}
             playheadRef={playheadRef}
-            onSeek={onSeek}
+            onSeek={playbackAvailable ? onSeek : undefined}
           />
 
           <div className="flex items-center gap-2 pt-0.5">
@@ -217,11 +241,11 @@ export function VoiceCard({
         >
           <UploadCloud className="w-6 h-6 text-[var(--jx-accent)]" />
           <span className="text-sm font-semibold text-[var(--jx-text)]">Add your voice</span>
-          <span className="text-xs text-[var(--jx-text-3)] leading-[1.45]">
+          <span className="text-xs text-[var(--jx-text-2)] leading-[1.45]">
             MP3, M4A, WAV · 5–60 seconds · stays on your phone
           </span>
         </button>
       )}
     </section>
   );
-}
+});
