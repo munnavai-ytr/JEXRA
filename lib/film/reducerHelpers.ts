@@ -322,5 +322,15 @@ export function clampStepForDraft(draft: FilmDraft): FilmStep {
       draft.analysis.scriptHash === currentHash
   );
 
-  return analysisReady ? draft.step : 'characters';
+  if (!analysisReady) return 'characters';
+  if (draft.step === 'plan') return 'plan';
+
+  const planReady = Boolean(
+    draft.plan &&
+      draft.plan.scenes.length >= 1 &&
+      draft.plan.scenes.every((s) => s.status === 'ready' || s.status === 'basic') &&
+      draft.planConfirmed
+  );
+
+  return planReady ? draft.step : 'plan';
 }

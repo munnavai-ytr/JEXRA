@@ -55,7 +55,9 @@ export function ComingNextStep({
   const durationLabel = draft.voice ? formatMmSs(draft.voice.durationSec) : '—';
   const qualityLabel = draft.timing ? QUALITY_LABEL[draft.timing.quality] : '—';
   const characters = draft.analysis?.characters ?? [];
-  const scenesCount = draft.analysis?.scenes.length ?? 0;
+  const scenesCount = draft.plan?.scenes.length ?? draft.analysis?.scenes.length ?? 0;
+  const totalPlanShots = (draft.plan?.scenes ?? []).reduce((s, sc) => s + sc.skeleton.length, 0);
+  const sceneMetaById = new Map((draft.analysis?.scenes ?? []).map((s) => [s.id, s]));
 
   return (
     <div className="max-w-xl mx-auto space-y-4">
@@ -68,7 +70,9 @@ export function ComingNextStep({
             <h1 className="text-lg font-display font-semibold text-[var(--jx-text)] leading-tight">
               {meta.title}
             </h1>
-            <p className="text-xs font-medium text-[var(--jx-text-2)]">Next update</p>
+            <p className="text-xs font-medium text-[var(--jx-text-2)]">
+              {step === 'create' ? 'Video building comes in the next update' : 'Next update'}
+            </p>
           </div>
         </div>
 
@@ -78,50 +82,75 @@ export function ComingNextStep({
 
         <div className="border-t border-[var(--jx-border)] pt-4 space-y-3">
           <h2 className="text-xs font-semibold text-[var(--jx-text-2)]">
-            Saved from Script &amp; Cast
+            {draft.plan ? 'Saved Video Plan' : 'Saved from Script & Cast'}
           </h2>
           <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm">
             <div>
-              <dt className="text-xs text-[var(--jx-text-2)]">Script words</dt>
+              <dt className="text-xs text-[var(--jx-text-2)]">
+                {draft.plan ? 'Video length' : 'Voice length'}
+              </dt>
               <dd className="font-semibold text-[var(--jx-text)] tabular-nums mt-0.5">
-                {stats.words}
+                {draft.plan ? formatMmSs(draft.plan.timeline.totalSec) : durationLabel}
               </dd>
             </div>
             <div>
-              <dt className="text-xs text-[var(--jx-text-2)]">Voice length</dt>
+              <dt className="text-xs text-[var(--jx-text-2)]">
+                {draft.plan ? 'Camera shots' : 'Script words'}
+              </dt>
               <dd className="font-semibold text-[var(--jx-text)] tabular-nums mt-0.5">
-                {durationLabel}
+                {draft.plan ? totalPlanShots : stats.words}
               </dd>
             </div>
             <div>
-              <dt className="text-xs text-[var(--jx-text-2)]">Sentences</dt>
+              <dt className="text-xs text-[var(--jx-text-2)]">Scenes</dt>
               <dd className="font-semibold text-[var(--jx-text)] tabular-nums mt-0.5">
-                {sentenceCount}
+                {scenesCount}
               </dd>
             </div>
             <div>
-              <dt className="text-xs text-[var(--jx-text-2)]">Timing quality</dt>
-              <dd className="font-semibold text-[var(--jx-text)] mt-0.5">{qualityLabel}</dd>
+              <dt className="text-xs text-[var(--jx-text-2)]">
+                {draft.plan ? 'Characters' : 'Timing quality'}
+              </dt>
+              <dd className="font-semibold text-[var(--jx-text)] tabular-nums mt-0.5">
+                {draft.plan ? characters.length : qualityLabel}
+              </dd>
             </div>
-            {characters.length > 0 && (
-              <>
-                <div>
-                  <dt className="text-xs text-[var(--jx-text-2)]">Characters</dt>
-                  <dd className="font-semibold text-[var(--jx-text)] tabular-nums mt-0.5">
-                    {characters.length}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-xs text-[var(--jx-text-2)]">Scenes</dt>
-                  <dd className="font-semibold text-[var(--jx-text)] tabular-nums mt-0.5">
-                    {scenesCount}
-                  </dd>
-                </div>
-              </>
+            {!draft.plan && (
+              <div>
+                <dt className="text-xs text-[var(--jx-text-2)]">Sentences</dt>
+                <dd className="font-semibold text-[var(--jx-text)] tabular-nums mt-0.5">
+                  {sentenceCount}
+                </dd>
+              </div>
             )}
           </dl>
 
-          {characters.length > 0 && (
+          {draft.plan && draft.plan.scenes.length > 0 && (
+            <div className="pt-2 space-y-1.5">
+              <p className="text-xs text-[var(--jx-text-2)]">Scene plan</p>
+              <ul className="space-y-1.5">
+                {draft.plan.scenes.map((sc, idx) => {
+                  const scMeta = sceneMetaById.get(sc.sceneId);
+                  return (
+                    <li
+                      key={sc.sceneId}
+                      className="rounded-xl bg-[var(--jx-surface-2)]/70 border border-[var(--jx-border)] px-3 py-2 text-xs text-[var(--jx-text)] flex items-center justify-between gap-2"
+                    >
+                      <span className="font-medium truncate leading-[1.65]">
+                        {idx + 1}. {scMeta?.title || `Scene ${idx + 1}`}
+                      </span>
+                      <span className="text-[var(--jx-text-2)] tabular-nums shrink-0">
+                        {sc.skeleton.length} shots · {sc.seconds.toFixed(1)}s
+                        {sc.directedBy === 'basic' ? ' · Basic' : ''}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+
+          {!draft.plan && characters.length > 0 && (
             <div className="pt-2 space-y-1.5">
               <p className="text-xs text-[var(--jx-text-2)]">Cast list</p>
               <ul className="space-y-1.5">
@@ -151,7 +180,7 @@ export function ComingNextStep({
           className="min-h-[44px] w-full px-5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-2 hover:opacity-90 active:scale-[0.98] transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
         >
           <ArrowLeft className="w-4 h-4" />
-          Back to Characters
+          {step === 'create' ? 'Back to Plan' : 'Back to Characters'}
         </button>
       </FilmActionBar>
     </div>

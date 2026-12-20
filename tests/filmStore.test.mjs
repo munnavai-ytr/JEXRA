@@ -203,3 +203,80 @@ function nowMs() {
   return Date.UTC(2026, 11, 19, 12, 0, 0);
 }
 
+test('parseFilmDraft roundtrips valid FilmPlan and resets corrupt scene spec to pending', () => {
+  const validSpec = {
+    version: 1,
+    title: 'Scene 1',
+    language: 'en',
+    setId: 'town-street',
+    hour: 'afternoon',
+    seconds: 6,
+    cast: [{ id: 'a', castId: 'captain', start: 'center' }],
+    shots: [
+      { seconds: 2, framing: 'medium', focus: 'a', side: 'center', height: 'eye', move: 'push', transition: 'cut', acts: [] },
+      { seconds: 2, framing: 'wide', focus: 'a', side: 'left', height: 'eye', move: 'drift', transition: 'cut', acts: [] },
+      { seconds: 2, framing: 'close', focus: 'a', side: 'right', height: 'eye', move: 'pull', transition: 'cut', acts: [] },
+    ],
+  };
+
+  const parsed = parseFilmDraft({
+    id: 'draft-plan',
+    createdAt: 1000,
+    updatedAt: 2000,
+    step: 'plan',
+    scriptText: 'A valid script text for testing plan persistence.',
+    language: 'en',
+    languageAuto: true,
+    planConfirmed: true,
+    plan: {
+      version: 1,
+      createdAt: 1500,
+      timeline: { offsetSec: 0, totalSec: 6 },
+      basedOn: 'sig-1',
+      edited: false,
+      scenes: [
+        {
+          sceneId: 'sc1',
+          start: 0,
+          end: 6,
+          seconds: 6,
+          status: 'ready',
+          directedBy: 'llm',
+          skeleton: [],
+          cast: [{ localId: 'a', characterId: 'c1', castId: 'captain' }],
+          spec: validSpec,
+          words: [{ t: 'Hi', f0: 0, f1: 10 }],
+          warnings: 0,
+          edited: false,
+          planHash: 'ph-1',
+        },
+        {
+          sceneId: 'sc2',
+          start: 6,
+          end: 12,
+          seconds: 6,
+          status: 'ready',
+          directedBy: 'llm',
+          skeleton: [],
+          cast: [{ localId: 'a', characterId: 'c1', castId: 'captain' }],
+          spec: { totallyInvalid: true },
+          words: [],
+          warnings: 0,
+          edited: false,
+          planHash: 'ph-2',
+        },
+      ],
+    },
+  });
+
+  assert.ok(parsed);
+  assert.equal(parsed.planConfirmed, true);
+  assert.ok(parsed.plan);
+  assert.equal(parsed.plan.scenes.length, 2);
+  assert.equal(parsed.plan.scenes[0].status, 'ready');
+  assert.ok(parsed.plan.scenes[0].spec);
+  assert.equal(parsed.plan.scenes[1].status, 'pending');
+  assert.equal(parsed.plan.scenes[1].spec, undefined);
+});
+
+

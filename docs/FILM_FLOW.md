@@ -4,7 +4,7 @@ JEXRA's primary creation flow starts from a user's **written script** and **reco
 
 1. **Script & Voice** *(built in N1)* — paste/write a Bangla, English, or mixed script, upload the matching voice file, inspect waveform + pause-based sentence timing, and nudge any break if needed.
 2. **Characters** *(built in N2)* — AI reads the timed script sentences, extracts main/supporting characters, groups scenes by voice timing, suggests sets & background extras, and lets the user edit looks, rename, add characters, toggle Auto AI, or change scene locations.
-3. **Plan** *(N3)* — AI generates a timed scene/shot plan matched to the voice boundaries; user reviews and taps Create.
+3. **Plan** *(built in N3)* — code computes exact voice-synced shot durations and subtitles while the AI directs camera framing/moves/acting; user reviews/tweaks shots and taps **Create video**.
 4. **Video** *(N4)* — renders the full video from the plan, mixes in the voice track, adds subtitles, and exports an MP4.
 5. **Done** *(N4)* — watch, save, and share the exported video.
 
@@ -84,6 +84,9 @@ export interface FilmDraft {                  // persisted draft (IndexedDB `jex
   analysis?: ScriptAnalysis;
   characterStepConfirmed?: boolean;
   scriptHash?: string;
+  // N3 additions
+  plan?: FilmPlan;
+  planConfirmed?: boolean;
 }
 ```
 
@@ -115,14 +118,33 @@ export interface FilmDraft {                  // persisted draft (IndexedDB `jex
 
 ---
 
+## N3: Plan Step ("Code is the Editor, LLM is the Director")
+
+### Architecture (`lib/film/plan/`)
+- **Timeline (`timeline.ts`)**: maps voice-time scenes to a 0.1 s quantized video timeline starting at `offsetSec = max(0, speechStart - 0.4)` with `totalSec = min(voiceDuration, speechEnd + 0.6) - offsetSec` rounded up to 0.1 (`4.5–61.0 s`). Merges scenes `< 4.5 s`, splits scenes `> 30.0 s`, and caps at `≤ 8` scenes.
+- **Shot skeleton & subtitles (`skeleton.ts`)**: builds contiguous shot windows from voice sentences (`1.5–4.0 s` each, `3–14` shots/scene), splits `> 4.0 s` sentences at punctuation/pause word boundaries, merges `< 1.5 s` pieces without mixing two different speakers, solves integer-tenths durations so shot sum equals scene length exactly, and produces monotonic 30 fps scene-relative `WordCue[]` (`≥ 4` frames per word, pause extension `≤ 7` frames / `0.25 s`).
+- **Scene cast & extras (`cast.ts`)**: caps `≤ 3` actors per scene (main before supporting, then mentions), adds up to `2` background extras using unused looks rotated deterministically by scene index, and always returns `≥ 1` slot.
+- **Director LLM (`prompt.ts`, `schema.ts`, `index.ts`)**: sends ONLY the chosen set's catalog + anchor XZ coords, scene cast table, summary/mood, and fixed shot list (no voice blobs, filenames, device info, or API keys). Streams with `maxTokens: 6000`. Transport errors (`timeout|network|auth|credits|rate|cors|server|abort|model`) throw immediately without entering repair loops. JSON/schema/validation/compile errors get up to 2 repair rounds, then fall back cleanly to the deterministic offline `basicDirect` camera plan.
+- **Assembly & shot editing (`assemble.ts`, `basic.ts`, `edit.ts`)**: code owns `seconds`, shot durations, dialogue `line` (`at: 0.04`, grapheme-sliced `≤ 80` code units so Bangla marks never tear), and narration silence. Fixes overlapping start anchors, framing runs, extra whips (`≤ 4`), and dialogue focus. Shot editing (`ShotSheet`) is camera-only (`framing`, `move`, `focus`, `side`, `height`, `transition`; shot 0 transition locked to `cut`) and re-validates/compiles before accepting.
+- **Concurrency & persistence**: `planAll` runs up to 2 scenes concurrently, drops to 1 on `rate` error (retrying once with `retryAfterSec` capped at 20 s), saves partial progress throttled to `≤ 1 / 1.5 s`, and preserves already-`ready` scenes on resume. Draft parser validates each scene's `ShortSpec` (resetting invalid specs to `pending`) and keeps whole plan `≤ 120 KB`.
+
+### Backward-Compatible Voice-Synced Engine Mode (4 files only)
+1. `lib/shortkit/spec/schema.ts`: allows decimal `seconds` in `4.5..30` at the schema level (`LIMITS` unchanged).
+2. `lib/shortkit/spec/words.ts`: adds `cuesInRange(words, f0, f1)` selecting word cues whose midpoint falls in `[f0, f1)`.
+3. `lib/shortkit/spec/validate.ts`: adds `ValidateSpecOptions { voiceSynced?: boolean }`. Classic mode keeps byte-for-byte rules plus explicit `SECONDS_RANGE` error for `< 6 s` or non-integer seconds; voice-synced mode checks `4.5..30` (≤ 1 decimal), shot bounds `ceil(s/4)..floor(s/1.5)` clamped to `3..14`, and skips `LONG_FIRST_SHOT`, `OPENING_TOO_LONG`, `PACING_SLOW`, and `LINE_TOO_LONG`.
+4. `lib/shortkit/spec/compile.ts`: adds `CompileSpecOptions { voice?: { words: WordCue[] } }`. When supplied, uses voice `WordCue[]` directly instead of `wordsForLine` and drives `talk` timing from `cuesInRange`. Classic path is untouched.
+
+---
+
 ## Limits (V1)
 
 - **Voice duration**: 5–60 seconds (`4.6–60.4 s` accepted tolerance; pre-probed before full decode)
 - **Voice file size**: ≤ 16 MB (`MP3, M4A, WAV, OGG, AAC, OPUS, WebM, FLAC, 3GP, AMR`; unprobed non-WAV files > 12 MB rejected pre-decode)
 - **Script length**: 20–1,200 characters for creation (parser keeps up to 6,000 chars)
 - **Sentences**: ≤ 40 per script (English/Bangla speech tags merged; fragments `< 8` letters merged)
-- **Characters**: ≤ 7 total (≤ 4 main, ≤ 3 supporting), ≤ 3 shown per scene
+- **Characters**: ≤ 7 total (≤ 4 main, ≤ 3 supporting), ≤ 3 shown per scene (≤ 2 extras filling free slots)
 - **Sets**: 3 (`pirate-deck`, `town-street`, `canyon-railway`), ≤ 8 scenes per video
+- **Plan**: `4.5–30.0 s` per scene, `≤ 61.0 s` total, `3–14` shots/scene (`1.5–4.0 s` each), serialized plan `≤ 120 KB`, user re-plan note `≤ 160` chars
 - **Storage retention** (`jexra-film` IndexedDB): ≤ 5 drafts, ≤ 150 MB of voice blobs, drafts older than 21 days pruned automatically, orphan blobs removed, active draft never deleted.
 
 ---
@@ -131,7 +153,8 @@ export interface FilmDraft {                  // persisted draft (IndexedDB `jex
 
 - In **N1**, script text and voice file never leave the phone.
 - In **N2**, only timed sentence IDs/timestamps/text and the read-only catalog are sent directly to the user's chosen BYOK AI provider. Voice blobs, filenames, and device info are never sent.
-- Anonymous usage sharing records only funnel step names (`voice_ok`, `analysis_ok`, `characters_ok`) — never scripts, names, prompts, or audio data.
+- In **N3**, only the chosen set's catalog/anchor coordinates, scene cast table, summary/mood, and fixed shot list reach the user's BYOK AI provider.
+- Anonymous usage sharing records only funnel step names (`voice_ok`, `analysis_ok`, `characters_ok`, `plan_ok`) — never scripts, names, prompts, plan contents, or audio data.
 - API keys are never logged, serialized into drafts, or included in error messages.
 
 ---
@@ -145,5 +168,4 @@ export interface FilmDraft {                  // persisted draft (IndexedDB `jex
 
 ## How Later Builds Plug In
 
-- **N3 (Plan)**: reads `draft.timing`, `draft.analysis.characters`, and `draft.analysis.scenes`; writes optional `draft.plan`. Fires `trackFunnel('plan_ok')`.
-- **N4 (Video & Done)**: loads the original voice Blob via `getAsset(draft.voice.assetKey)` from IndexedDB, renders shots synchronized to `draft.timing`, mixes audio + subtitles, and exports an MP4.
+- **N4 (Video & Done)**: reads `draft.plan` (already validated and `compileSpec`-ready with `voice: { words }`), loads the original voice Blob via `getAsset(draft.voice.assetKey)` from IndexedDB, renders shots synchronized to `draft.plan.timeline.offsetSec`, mixes audio + subtitles, and exports an MP4.

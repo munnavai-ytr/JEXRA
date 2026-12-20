@@ -77,7 +77,7 @@ export const ShortSpecSchema = z.object({
   language: z.enum(['en', 'bn']),
   setId: z.string().min(1).max(24),
   hour: z.enum(['afternoon', 'night', 'dawn']),
-  seconds: z.number().int().min(LIMITS.minSeconds).max(LIMITS.maxSeconds),
+  seconds: z.number().min(4.5).max(LIMITS.maxSeconds),
   cast: z.array(CastEntrySchema).min(1).max(LIMITS.maxActors),
   shots: z.array(ShotSchema).min(LIMITS.minShots).max(LIMITS.maxShots),
   note: z.string().max(LIMITS.maxNote).optional(),

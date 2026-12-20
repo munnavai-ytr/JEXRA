@@ -12,7 +12,7 @@ import { getCameraLimits, isPointInCameraBox } from './limits';
 import { normalizeSpec } from './normalize';
 import type { ActSpec, ShortSpec } from './schema';
 import { validateSpec } from './validate';
-import { lineWindowForShot, wordsForLine } from './words';
+import { cuesInRange, lineWindowForShot, wordsForLine } from './words';
 
 export interface CompileReport {
   fixed: SpecIssue[];
@@ -36,12 +36,22 @@ function slugId(title: string): string {
   return `spec-${slug || 'story'}`;
 }
 
-export function compileSpec(rawSpec: ShortSpec): {
+export interface CompileSpecOptions {
+  voice?: {
+    words: WordCue[];
+  };
+}
+
+export function compileSpec(
+  rawSpec: ShortSpec,
+  opts?: CompileSpecOptions
+): {
   story: DemoStory;
   report: CompileReport;
 } {
+  const voiceMode = Boolean(opts?.voice);
   const { spec, fixed } = normalizeSpec(rawSpec);
-  const allIssues = validateSpec(spec);
+  const allIssues = validateSpec(spec, voiceMode ? { voiceSynced: true } : undefined);
   const errors = allIssues.filter((i) => i.severity === 'error');
   const warnings = allIssues.filter((i) => i.severity === 'warning');
 
@@ -216,27 +226,39 @@ export function compileSpec(rawSpec: ShortSpec): {
 
     // Dialogue -> talk action + global subtitles
     if (shot.line) {
-      const win = lineWindowForShot(span.f0, span.f1, shot.line.at ?? 0.08);
-      const cues = wordsForLine(shot.line.text, win.f0, win.f1);
-      if (cues === null) {
-        throw new SpecError([
-          {
-            code: 'LINE_TOO_LONG',
-            severity: 'error',
-            path: `shots[${sIdx}].line.text`,
-            message: 'Line could not fit inside shot at >= 8 frames per word.',
-          },
-        ]);
-      }
-      if (cues.length > 0) {
-        actionsByActor.get(shot.line.actor)?.push({
-          type: 'talk',
-          f0: win.f0,
-          f1: win.f1,
-          words: cues,
-        });
-        for (const c of cues) {
-          allWords.push(c);
+      if (opts?.voice) {
+        const cues = cuesInRange(opts.voice.words, span.f0, span.f1);
+        if (cues.length > 0) {
+          actionsByActor.get(shot.line.actor)?.push({
+            type: 'talk',
+            f0: cues[0].f0,
+            f1: cues[cues.length - 1].f1,
+            words: cues,
+          });
+        }
+      } else {
+        const win = lineWindowForShot(span.f0, span.f1, shot.line.at ?? 0.08);
+        const cues = wordsForLine(shot.line.text, win.f0, win.f1);
+        if (cues === null) {
+          throw new SpecError([
+            {
+              code: 'LINE_TOO_LONG',
+              severity: 'error',
+              path: `shots[${sIdx}].line.text`,
+              message: 'Line could not fit inside shot at >= 8 frames per word.',
+            },
+          ]);
+        }
+        if (cues.length > 0) {
+          actionsByActor.get(shot.line.actor)?.push({
+            type: 'talk',
+            f0: win.f0,
+            f1: win.f1,
+            words: cues,
+          });
+          for (const c of cues) {
+            allWords.push(c);
+          }
         }
       }
 
@@ -258,7 +280,9 @@ export function compileSpec(rawSpec: ShortSpec): {
     }
   }
 
-  allWords.sort((a, b) => a.f0 - b.f0);
+  const finalWords = opts?.voice
+    ? opts.voice.words
+    : allWords.sort((a, b) => a.f0 - b.f0);
 
   const actors: ActorTrack[] = spec.cast.map((entry) => {
     const member = CAST[entry.castId];
@@ -313,7 +337,7 @@ export function compileSpec(rawSpec: ShortSpec): {
     frames: totalFrames,
     track: directed.track,
     camMid,
-    words: allWords,
+    words: finalWords,
     actors,
     lang: spec.language,
     generated: true,

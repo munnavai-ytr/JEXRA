@@ -1,0 +1,267 @@
+'use client';
+
+import React, { useMemo, useState } from 'react';
+import { Lock } from 'lucide-react';
+import type { ShotEditPatch } from '@/lib/film/plan/edit';
+import {
+  formatTimestamp,
+  type CastSlot,
+  type FilmCharacter,
+  type PlannedShot,
+  type ScenePlan,
+} from '@/lib/film/types';
+import {
+  FRAMING,
+  HEIGHT,
+  MOVE,
+  SIDE,
+  TRANSITION,
+  type ShotSpec,
+} from '@/lib/shortkit/spec/schema';
+import { SheetBackdrop } from '../characters/CharacterSheets';
+
+const FRAMING_LABEL: Record<ShotSpec['framing'], string> = {
+  wide: 'Wide',
+  medium: 'Medium',
+  close: 'Close',
+};
+
+const MOVE_LABEL: Record<ShotSpec['move'], string> = {
+  push: 'Push in',
+  pull: 'Pull out',
+  arcL: 'Arc left',
+  arcR: 'Arc right',
+  drift: 'Drift',
+  shake: 'Shake',
+};
+
+const SIDE_LABEL: Record<ShotSpec['side'], string> = {
+  left: 'Left',
+  center: 'Center',
+  right: 'Right',
+};
+
+const HEIGHT_LABEL: Record<ShotSpec['height'], string> = {
+  low: 'Low',
+  eye: 'Eye',
+  high: 'High',
+};
+
+const TRANSITION_LABEL: Record<ShotSpec['transition'], string> = {
+  cut: 'Cut',
+  whip: 'Whip',
+};
+
+export interface ShotSheetProps {
+  scenePlan: ScenePlan | null;
+  shotIndex: number | null;
+  characters: FilmCharacter[];
+  onEdit: (sceneId: string, shotIndex: number, patch: ShotEditPatch) => string | null;
+  onClose: () => void;
+}
+
+export function ShotSheet({
+  scenePlan,
+  shotIndex,
+  characters,
+  onEdit,
+  onClose,
+}: ShotSheetProps) {
+  const [error, setError] = useState<string | null>(null);
+
+  const charById = useMemo(
+    () => new Map(characters.map((c) => [c.id, c])),
+    [characters]
+  );
+
+  if (!scenePlan || shotIndex === null || !scenePlan.spec) return null;
+  const specShot = scenePlan.spec.shots[shotIndex];
+  const skelShot: PlannedShot | undefined = scenePlan.skeleton[shotIndex];
+  if (!specShot || !skelShot) return null;
+
+  const speakerChar =
+    skelShot.kind === 'dialogue' && skelShot.speakerId
+      ? charById.get(skelShot.speakerId)
+      : undefined;
+
+  const apply = (patch: ShotEditPatch) => {
+    const err = onEdit(scenePlan.sceneId, shotIndex, patch);
+    setError(err);
+  };
+
+  const focusOptions: Array<{ id: string; label: string }> = [
+    ...scenePlan.cast.map((slot: CastSlot) => {
+      if (slot.extra) return { id: slot.localId, label: `Extra (${slot.localId})` };
+      const ch = slot.characterId ? charById.get(slot.characterId) : undefined;
+      return { id: slot.localId, label: ch ? ch.name : slot.localId };
+    }),
+    { id: 'group', label: 'Group' },
+  ];
+
+  return (
+    <SheetBackdrop title={`Shot ${shotIndex + 1} · ${skelShot.seconds.toFixed(1)}s`} onClose={onClose}>
+      <div className="p-5 overflow-y-auto space-y-5">
+        {/* Read-only voice info */}
+        <div className="rounded-2xl bg-[var(--jx-surface-2)]/70 border border-[var(--jx-border)] p-3.5 space-y-2">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-[var(--jx-text)] tabular-nums">
+              {formatTimestamp(skelShot.start)}–{formatTimestamp(skelShot.end)}
+            </span>
+            <span className="text-[var(--jx-text-2)] font-medium truncate">
+              {speakerChar ? speakerChar.name : 'Narration'}
+            </span>
+          </div>
+          <p className="text-sm text-[var(--jx-text)] leading-[1.65] py-0.5 break-words">
+            {skelShot.text || '—'}
+          </p>
+          <p className="text-[11px] text-[var(--jx-text-2)] inline-flex items-center gap-1.5">
+            <Lock className="w-3 h-3 shrink-0" />
+            Timing and text come from your voice and can&apos;t be changed here.
+          </p>
+        </div>
+
+        {error && (
+          <p
+            role="alert"
+            className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-600 dark:text-rose-300 leading-[1.5]"
+          >
+            {error}
+          </p>
+        )}
+
+        {/* Framing */}
+        <FieldGroup label="Framing">
+          <div className="grid grid-cols-3 gap-2">
+            {FRAMING.map((f) => (
+              <OptionButton
+                key={f}
+                active={specShot.framing === f}
+                onClick={() => apply({ framing: f })}
+              >
+                {FRAMING_LABEL[f]}
+              </OptionButton>
+            ))}
+          </div>
+        </FieldGroup>
+
+        {/* Camera move */}
+        <FieldGroup label="Camera move">
+          <div className="grid grid-cols-3 gap-2">
+            {MOVE.map((m) => (
+              <OptionButton
+                key={m}
+                active={specShot.move === m}
+                onClick={() => apply({ move: m })}
+              >
+                {MOVE_LABEL[m]}
+              </OptionButton>
+            ))}
+          </div>
+        </FieldGroup>
+
+        {/* Focus */}
+        <FieldGroup label="Focus">
+          <div className="flex flex-wrap gap-2">
+            {focusOptions.map((opt) => (
+              <OptionButton
+                key={opt.id}
+                active={specShot.focus === opt.id}
+                onClick={() => apply({ focus: opt.id })}
+              >
+                {opt.label}
+              </OptionButton>
+            ))}
+          </div>
+        </FieldGroup>
+
+        {/* Side & Height */}
+        <div className="grid grid-cols-2 gap-3">
+          <FieldGroup label="Side">
+            <div className="grid grid-cols-3 gap-1.5">
+              {SIDE.map((s) => (
+                <OptionButton
+                  key={s}
+                  active={specShot.side === s}
+                  onClick={() => apply({ side: s })}
+                  compact
+                >
+                  {SIDE_LABEL[s]}
+                </OptionButton>
+              ))}
+            </div>
+          </FieldGroup>
+          <FieldGroup label="Height">
+            <div className="grid grid-cols-3 gap-1.5">
+              {HEIGHT.map((h) => (
+                <OptionButton
+                  key={h}
+                  active={specShot.height === h}
+                  onClick={() => apply({ height: h })}
+                  compact
+                >
+                  {HEIGHT_LABEL[h]}
+                </OptionButton>
+              ))}
+            </div>
+          </FieldGroup>
+        </div>
+
+        {/* Transition */}
+        <FieldGroup label={shotIndex === 0 ? 'Transition (first shot is always Cut)' : 'Transition'}>
+          <div className="grid grid-cols-2 gap-2">
+            {TRANSITION.map((t) => (
+              <OptionButton
+                key={t}
+                disabled={shotIndex === 0 && t === 'whip'}
+                active={specShot.transition === t}
+                onClick={() => apply({ transition: t })}
+              >
+                {TRANSITION_LABEL[t]}
+              </OptionButton>
+            ))}
+          </div>
+        </FieldGroup>
+      </div>
+    </SheetBackdrop>
+  );
+}
+
+function FieldGroup({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="space-y-2">
+      <p className="text-xs font-semibold text-[var(--jx-text-2)]">{label}</p>
+      {children}
+    </div>
+  );
+}
+
+function OptionButton({
+  active,
+  disabled,
+  compact,
+  onClick,
+  children,
+}: {
+  active: boolean;
+  disabled?: boolean;
+  compact?: boolean;
+  onClick: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      className={`min-h-[44px] ${
+        compact ? 'px-2' : 'px-3'
+      } rounded-xl border text-xs font-semibold truncate leading-[1.5] transition-colors disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+        active
+          ? 'bg-[var(--jx-accent)]/12 border-[var(--jx-accent)] text-[var(--jx-accent)]'
+          : 'bg-[var(--jx-surface-2)] border-[var(--jx-border)] text-[var(--jx-text)] hover:border-[var(--jx-accent)]/40'
+      }`}
+    >
+      {children}
+    </button>
+  );
+}

@@ -19,7 +19,7 @@ import type {
 } from '@/lib/film/types';
 import { CastAvatar } from './CastAvatar';
 
-function useSheetBehavior(
+export function useSheetBehavior(
   panelRef: React.RefObject<HTMLDivElement | null>,
   onClose: () => void
 ) {
@@ -80,7 +80,7 @@ function useSheetBehavior(
   }, [panelRef]);
 }
 
-function SheetBackdrop({
+export function SheetBackdrop({
   title,
   onClose,
   children,

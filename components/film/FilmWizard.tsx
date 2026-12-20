@@ -39,14 +39,27 @@ import {
 import { detectLanguage } from '@/lib/film/text/lang';
 import { splitSentences } from '@/lib/film/text/sentences';
 import {
+  computePlanBasedOn,
+  createInitialPlan,
+  isPlanStale as checkPlanStale,
+  mapPlanErrorMessage,
+  planAll,
+  rebuildBasicScene,
+  replanScene,
+} from '@/lib/film/plan';
+import { applyShotEdit, type ShotEditPatch } from '@/lib/film/plan/edit';
+import { buildTimeline } from '@/lib/film/plan/timeline';
+import {
   FILM_LIMITS,
   FILM_STEPS_ORDER,
   formatMmSs,
   type CharRole,
   type FilmDraft,
   type FilmHour,
+  type FilmPlan,
   type FilmSetId,
   type FilmStep,
+  type ScenePlan,
   type ScriptAnalysis,
   type TimingResult,
   type VoiceAnalysis,
@@ -55,6 +68,7 @@ import {
 import { ComingNextStep } from './ComingNextStep';
 import { FilmStepper } from './FilmStepper';
 import { CharactersStep } from './steps/CharactersStep';
+import { PlanStep } from './steps/PlanStep';
 import { ScriptVoiceStep } from './steps/ScriptVoiceStep';
 import { resolveModelForKey, useAiSelection } from './useAiSelection';
 
@@ -85,6 +99,9 @@ type WizardAction =
   | { type: 'SET_SCENE_LOCATION'; sceneId: string; setId: FilmSetId; hour: FilmHour; now: number }
   | { type: 'ACCEPT_STALE_ANALYSIS'; hash: string; bounds?: Array<[number, number]>; now: number }
   | { type: 'CONFIRM_CHARACTERS'; now: number }
+  | { type: 'SET_PLAN'; plan: FilmPlan; now: number }
+  | { type: 'PATCH_SCENE_PLAN'; scenePlan: ScenePlan; editedPlan?: boolean; now: number }
+  | { type: 'SET_PLAN_CONFIRMED'; confirmed: boolean; step?: FilmStep; now: number }
   | { type: 'SET_BUSY'; busy: boolean }
   | { type: 'SET_ERROR'; error: string | null }
   | { type: 'RESET'; draft: FilmDraft };
@@ -114,7 +131,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
         draft: {
           ...state.draft,
           ...action.patch,
-          ...(scriptEdited ? { characterStepConfirmed: undefined } : {}),
+          ...(scriptEdited ? { characterStepConfirmed: undefined, planConfirmed: undefined } : {}),
           updatedAt: action.now,
         },
       };
@@ -138,6 +155,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
           timing: action.timing,
           timingNudged: false,
           characterStepConfirmed: undefined,
+          planConfirmed: undefined,
           updatedAt: action.now,
         },
         error: null,
@@ -150,6 +168,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
           timing: action.timing,
           ...(action.nudged !== undefined ? { timingNudged: action.nudged } : {}),
           characterStepConfirmed: undefined,
+          planConfirmed: undefined,
           updatedAt: action.now,
         },
       };
@@ -161,6 +180,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
           analysis: action.analysis,
           scriptHash: action.analysis.scriptHash,
           characterStepConfirmed: undefined,
+          planConfirmed: undefined,
           updatedAt: action.now,
         },
         error: null,
@@ -207,7 +227,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
       const next = applySetAutoAi(state.draft.analysis, action.autoAi);
       return {
         ...state,
-        draft: { ...state.draft, analysis: next, updatedAt: action.now },
+        draft: { ...state.draft, analysis: next, planConfirmed: undefined, updatedAt: action.now },
       };
     }
     case 'SET_SCENE_LOCATION': {
@@ -220,7 +240,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
       );
       return {
         ...state,
-        draft: { ...state.draft, analysis: next, updatedAt: action.now },
+        draft: { ...state.draft, analysis: next, planConfirmed: undefined, updatedAt: action.now },
       };
     }
     case 'ACCEPT_STALE_ANALYSIS': {
@@ -252,6 +272,52 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
           updatedAt: action.now,
         },
         maxReached: Math.max(state.maxReached, planIdx),
+        error: null,
+      };
+    }
+    case 'SET_PLAN':
+      return {
+        ...state,
+        draft: {
+          ...state.draft,
+          plan: action.plan,
+          planConfirmed: undefined,
+          updatedAt: action.now,
+        },
+        error: null,
+      };
+    case 'PATCH_SCENE_PLAN': {
+      if (!state.draft.plan) return state;
+      const nextScenes = state.draft.plan.scenes.map((sc) =>
+        sc.sceneId === action.scenePlan.sceneId ? action.scenePlan : sc
+      );
+      const nextPlan: FilmPlan = {
+        ...state.draft.plan,
+        scenes: nextScenes,
+        edited: action.editedPlan ?? nextScenes.some((s) => s.edited),
+      };
+      return {
+        ...state,
+        draft: {
+          ...state.draft,
+          plan: nextPlan,
+          planConfirmed: undefined,
+          updatedAt: action.now,
+        },
+      };
+    }
+    case 'SET_PLAN_CONFIRMED': {
+      const nextStep = action.step ?? state.draft.step;
+      const stepIdx = FILM_STEPS_ORDER.indexOf(nextStep);
+      return {
+        ...state,
+        draft: {
+          ...state.draft,
+          planConfirmed: action.confirmed,
+          step: nextStep,
+          updatedAt: action.now,
+        },
+        maxReached: Math.max(state.maxReached, stepIdx),
         error: null,
       };
     }
@@ -297,6 +363,14 @@ export function FilmWizard() {
   const [analysisProgress, setAnalysisProgress] = useState<ChatProgress | null>(null);
   const [analysisError, setAnalysisError] = useState<AnalysisError | null>(null);
 
+  // N3 Plan transient state
+  const [planning, setPlanning] = useState(false);
+  const [activeSceneIds, setActiveSceneIds] = useState<string[]>([]);
+  const [replanningSceneId, setReplanningSceneId] = useState<string | null>(null);
+  const [planProgress, setPlanProgress] = useState<ChatProgress | null>(null);
+  const [planError, setPlanError] = useState<string | null>(null);
+  const [replanConfirmOpen, setReplanConfirmOpen] = useState(false);
+
   // K1 sheets
   const [keyPickerOpen, setKeyPickerOpen] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
@@ -311,9 +385,14 @@ export function FilmWizard() {
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceFunnelSentRef = useRef(false);
   const charFunnelSentRef = useRef(false);
+  const planFunnelSentRef = useRef(false);
   const analysisAbortRef = useRef<AbortController | null>(null);
   const inFlightAnalysisRef = useRef(false);
   const autoAnalyzedHashRef = useRef<string | null>(null);
+  const planAbortRef = useRef<AbortController | null>(null);
+  const inFlightPlanRef = useRef(false);
+  const autoPlannedBasedOnRef = useRef<string | null>(null);
+  const lastPlanSaveAtRef = useRef(0);
 
   useEffect(() => {
     draftRef.current = state.draft;
@@ -323,10 +402,11 @@ export function FilmWizard() {
     busyRef.current = state.busy;
   }, [state.busy]);
 
-  // Cleanup in-flight analysis on unmount
+  // Cleanup in-flight analysis & planning on unmount
   useEffect(() => {
     return () => {
       analysisAbortRef.current?.abort();
+      planAbortRef.current?.abort();
     };
   }, []);
 
@@ -648,6 +728,355 @@ export function FilmWizard() {
     reanalyzeConfirmOpen,
     analysisError,
     executeAnalysis,
+  ]);
+
+  const isPlanStale = useMemo(
+    () => checkPlanStale(state.draft.plan, state.draft),
+    [state.draft]
+  );
+
+  const executePlan = useCallback(
+    async (opts?: {
+      forceFresh?: boolean;
+      basicOnly?: boolean;
+      overrideKey?: SavedKey | null;
+      overrideModelId?: string;
+    }) => {
+      if (inFlightPlanRef.current) return;
+      const targetDraft = draftRef.current;
+      if (!targetDraft.analysis || !targetDraft.timing) return;
+
+      const curAi = aiRef.current;
+      const basicOnly = Boolean(opts?.basicOnly);
+      const key = opts?.overrideKey ?? curAi.activeKey;
+      const modelId = opts?.overrideModelId ?? curAi.activeModelId;
+
+      if (!basicOnly) {
+        if (!key) {
+          setAddKeyOpen(true);
+          return;
+        }
+        if (!opts?.overrideKey && curAi.missingSecrets[key.id]) {
+          setReplaceKeyTarget(key);
+          setAddKeyOpen(true);
+          return;
+        }
+        if (!modelId) {
+          setModelPickerOpen(true);
+          return;
+        }
+      }
+
+      planAbortRef.current?.abort();
+      const controller = new AbortController();
+      planAbortRef.current = controller;
+      inFlightPlanRef.current = true;
+      setPlanning(true);
+      setPlanError(null);
+      setPlanProgress(null);
+      setActiveSceneIds([]);
+
+      // Ensure skeleton placeholder exists immediately so UI shows scene list right away
+      const basePlan =
+        !opts?.forceFresh && targetDraft.plan && !checkPlanStale(targetDraft.plan, targetDraft)
+          ? targetDraft.plan
+          : createInitialPlan(targetDraft);
+      if (basePlan) {
+        dispatch({ type: 'SET_PLAN', plan: basePlan, now: Date.now() });
+      }
+
+      try {
+        let client: ReturnType<typeof createChatClient> | undefined;
+        if (!basicOnly && key) {
+          const secret = await keyVault.getSecret(key.id);
+          if (controller.signal.aborted) return;
+          if (!secret) {
+            setReplaceKeyTarget(key);
+            setAddKeyOpen(true);
+            return;
+          }
+          client = createChatClient(key, secret);
+        }
+
+        const finalPlan = await planAll({
+          draft: targetDraft,
+          client,
+          model: basicOnly ? undefined : modelId,
+          providerId: basicOnly ? undefined : key?.providerId,
+          existingPlan: opts?.forceFresh ? undefined : basePlan ?? undefined,
+          basicOnly,
+          concurrency: 2,
+          signal: controller.signal,
+          onSceneStart: (sceneId) => {
+            setActiveSceneIds((prev) => (prev.includes(sceneId) ? prev : [...prev, sceneId]));
+          },
+          onSceneDone: (scenePlan, _idx, partialPlan) => {
+            setActiveSceneIds((prev) => prev.filter((id) => id !== scenePlan.sceneId));
+            const now = Date.now();
+            dispatch({ type: 'SET_PLAN', plan: partialPlan, now });
+            // Throttle intermediate IndexedDB saves to <= 1 per 1.5 s
+            if (now - lastPlanSaveAtRef.current >= 1500) {
+              lastPlanSaveAtRef.current = now;
+              void flushSaveNow({
+                ...draftRef.current,
+                plan: partialPlan,
+                planConfirmed: undefined,
+                updatedAt: now,
+              });
+            }
+          },
+          onProgress: (_sceneId, p) => setPlanProgress(p),
+        });
+
+        if (controller.signal.aborted) return;
+        autoPlannedBasedOnRef.current = finalPlan.basedOn;
+        const now = Date.now();
+        dispatch({ type: 'SET_PLAN', plan: finalPlan, now });
+        lastPlanSaveAtRef.current = now;
+        void flushSaveNow({
+          ...draftRef.current,
+          plan: finalPlan,
+          planConfirmed: undefined,
+          updatedAt: now,
+        });
+
+        if (!basicOnly && key && modelId) {
+          void curAi.touchKeyUsed(key.id, modelId);
+          void curAi.recordTest(key.id, { ok: true });
+        }
+        if (
+          !planFunnelSentRef.current &&
+          finalPlan.scenes.every((s) => s.status === 'ready' || s.status === 'basic')
+        ) {
+          planFunnelSentRef.current = true;
+          try {
+            trackFunnel('plan_ok', targetDraft.id);
+          } catch {
+            // ignore telemetry errors
+          }
+        }
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setPlanError(mapPlanErrorMessage(err));
+      } finally {
+        if (planAbortRef.current === controller) {
+          planAbortRef.current = null;
+          inFlightPlanRef.current = false;
+          setPlanning(false);
+          setActiveSceneIds([]);
+          setPlanProgress(null);
+        }
+      }
+    },
+    [flushSaveNow]
+  );
+
+  const handleCancelPlanning = useCallback(() => {
+    planAbortRef.current?.abort();
+    planAbortRef.current = null;
+    inFlightPlanRef.current = false;
+    setPlanning(false);
+    setActiveSceneIds([]);
+    setPlanProgress(null);
+  }, []);
+
+  const handleReplanScene = useCallback(
+    async (sceneId: string, note: string) => {
+      if (inFlightPlanRef.current) return;
+      const cur = draftRef.current;
+      if (!cur.analysis || !cur.timing || !cur.plan) return;
+      const curAi = aiRef.current;
+      const key = curAi.activeKey;
+      const modelId = curAi.activeModelId;
+      if (!key) {
+        setAddKeyOpen(true);
+        return;
+      }
+      if (curAi.missingSecrets[key.id]) {
+        setReplaceKeyTarget(key);
+        setAddKeyOpen(true);
+        return;
+      }
+      if (!modelId) {
+        setModelPickerOpen(true);
+        return;
+      }
+
+      const timeline = buildTimeline(cur.timing, cur.analysis, cur.analysis.scenes, {
+        speechStart: cur.voiceAnalysis?.speechStart,
+        speechEnd: cur.voiceAnalysis?.speechEnd,
+        voiceDurationSec: cur.voiceAnalysis?.durationSec ?? cur.voice?.durationSec,
+      });
+      const idx = timeline.scenes.findIndex((s) => s.sceneId === sceneId);
+      if (idx < 0) return;
+
+      planAbortRef.current?.abort();
+      const controller = new AbortController();
+      planAbortRef.current = controller;
+      inFlightPlanRef.current = true;
+      setReplanningSceneId(sceneId);
+      setPlanError(null);
+
+      try {
+        const secret = await keyVault.getSecret(key.id);
+        if (controller.signal.aborted) return;
+        if (!secret) {
+          setReplaceKeyTarget(key);
+          setAddKeyOpen(true);
+          return;
+        }
+        const client = createChatClient(key, secret);
+        const updated = await replanScene({
+          client,
+          model: modelId,
+          providerId: key.providerId,
+          timelineScene: timeline.scenes[idx],
+          sceneIndex: idx,
+          allScenes: cur.analysis.scenes,
+          analysis: cur.analysis,
+          timing: cur.timing,
+          characters: cur.analysis.characters,
+          timeline,
+          language: cur.language,
+          note: note || undefined,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        dispatch({ type: 'PATCH_SCENE_PLAN', scenePlan: updated, now: Date.now() });
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setPlanError(mapPlanErrorMessage(err));
+        }
+      } finally {
+        if (planAbortRef.current === controller) {
+          planAbortRef.current = null;
+          inFlightPlanRef.current = false;
+          setReplanningSceneId(null);
+        }
+      }
+    },
+    []
+  );
+
+  const handleUseBasicScene = useCallback((sceneId: string) => {
+    const cur = draftRef.current;
+    if (!cur.analysis || !cur.timing || !cur.plan) return;
+    const timeline = buildTimeline(cur.timing, cur.analysis, cur.analysis.scenes, {
+      speechStart: cur.voiceAnalysis?.speechStart,
+      speechEnd: cur.voiceAnalysis?.speechEnd,
+      voiceDurationSec: cur.voiceAnalysis?.durationSec ?? cur.voice?.durationSec,
+    });
+    const idx = timeline.scenes.findIndex((s) => s.sceneId === sceneId);
+    if (idx < 0) return;
+    const sp = rebuildBasicScene({
+      timelineScene: timeline.scenes[idx],
+      sceneIndex: idx,
+      allScenes: cur.analysis.scenes,
+      analysis: cur.analysis,
+      timing: cur.timing,
+      characters: cur.analysis.characters,
+      timeline,
+      language: cur.language,
+    });
+    dispatch({ type: 'PATCH_SCENE_PLAN', scenePlan: sp, now: Date.now() });
+  }, []);
+
+  const handleEditShot = useCallback(
+    (sceneId: string, shotIndex: number, patch: ShotEditPatch): string | null => {
+      const curPlan = draftRef.current.plan;
+      const target = curPlan?.scenes.find((s) => s.sceneId === sceneId);
+      if (!target) return 'Scene plan not found.';
+      const res = applyShotEdit(target, shotIndex, patch);
+      if (!res.ok) return res.error ?? 'Could not apply camera edit.';
+      dispatch({ type: 'PATCH_SCENE_PLAN', scenePlan: res.scenePlan, editedPlan: true, now: Date.now() });
+      return null;
+    },
+    []
+  );
+
+  const handleRequestReplanAll = useCallback(() => {
+    if (draftRef.current.plan?.edited) {
+      setReplanConfirmOpen(true);
+      return;
+    }
+    autoPlannedBasedOnRef.current = null;
+    void executePlan({ forceFresh: true });
+  }, [executePlan]);
+
+  const handleUseBasicAll = useCallback(() => {
+    handleCancelPlanning();
+    setPlanError(null);
+    void executePlan({ forceFresh: true, basicOnly: true });
+  }, [executePlan, handleCancelPlanning]);
+
+  const handleCreateVideo = useCallback(async () => {
+    const cur = draftRef.current;
+    if (!cur.plan || cur.plan.scenes.length === 0) return;
+    if (!cur.plan.scenes.every((s) => s.status === 'ready' || s.status === 'basic')) return;
+    if (checkPlanStale(cur.plan, cur)) return;
+
+    const now = Date.now();
+    dispatch({ type: 'SET_PLAN_CONFIRMED', confirmed: true, step: 'create', now });
+    await flushSaveNow({
+      ...cur,
+      planConfirmed: true,
+      step: 'create',
+      updatedAt: now,
+    });
+  }, [flushSaveNow]);
+
+  // Auto-plan once on entering Plan when missing or stale (never restarts a canceled partial plan)
+  useEffect(() => {
+    if (state.draft.step !== 'plan') return;
+    if (!hydratedRef.current || !ai.hydrated) return;
+    if (planning || inFlightPlanRef.current || planError || replanConfirmOpen) return;
+    if (!state.draft.analysis || !state.draft.timing) return;
+
+    const expected = computePlanBasedOn(
+      state.draft.analysis,
+      state.draft.analysis.scenes,
+      state.draft.analysis.characters
+    );
+    const existing = state.draft.plan;
+    if (existing && existing.basedOn === expected) {
+      // Either already complete OR partially finished/canceled -> don't auto-restart
+      return;
+    }
+    if (autoPlannedBasedOnRef.current === expected) {
+      return;
+    }
+    if (existing && existing.edited) {
+      let openCancelled = false;
+      queueMicrotask(() => {
+        if (!openCancelled) setReplanConfirmOpen(true);
+      });
+      return () => {
+        openCancelled = true;
+      };
+    }
+    if (!ai.isReady) return;
+
+    autoPlannedBasedOnRef.current = expected;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) {
+        void executePlan({ forceFresh: Boolean(existing) });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    state.draft.step,
+    state.draft.analysis,
+    state.draft.timing,
+    state.draft.plan,
+    ai.hydrated,
+    ai.isReady,
+    planning,
+    planError,
+    replanConfirmOpen,
+    executePlan,
   ]);
 
   const handleResumeDraft = useCallback(() => {
@@ -972,11 +1401,50 @@ export function FilmWizard() {
           onBack={() => dispatch({ type: 'SET_STEP', step: 'voice', now: Date.now() })}
           onNext={handleConfirmCharacters}
         />
+      ) : state.draft.step === 'plan' ? (
+        <PlanStep
+          analysis={state.draft.analysis}
+          plan={state.draft.plan}
+          isPlanStale={isPlanStale}
+          planning={planning}
+          activeSceneIds={activeSceneIds}
+          replanningSceneId={replanningSceneId}
+          progress={planProgress}
+          planError={planError}
+          activeKey={ai.activeKey}
+          activeModelId={ai.activeModelId}
+          needsSecret={ai.needsSecret}
+          onOpenKeyPicker={() => setKeyPickerOpen(true)}
+          onOpenModelPicker={() => setModelPickerOpen(true)}
+          onAddKey={() => {
+            setReplaceKeyTarget(null);
+            setAddKeyOpen(true);
+          }}
+          onStartPlanning={() => {
+            setPlanError(null);
+            void executePlan();
+          }}
+          onReplanAll={handleRequestReplanAll}
+          onUseBasicAll={handleUseBasicAll}
+          onCancelPlanning={handleCancelPlanning}
+          onReplanScene={handleReplanScene}
+          onUseBasicScene={handleUseBasicScene}
+          onEditShot={handleEditShot}
+          onChangeSceneLocation={handleChangeSceneLocation}
+          onBack={() => dispatch({ type: 'SET_STEP', step: 'characters', now: Date.now() })}
+          onCreate={handleCreateVideo}
+        />
       ) : (
         <ComingNextStep
           step={state.draft.step}
           draft={state.draft}
-          onBack={() => dispatch({ type: 'SET_STEP', step: 'characters', now: Date.now() })}
+          onBack={() =>
+            dispatch({
+              type: 'SET_STEP',
+              step: state.draft.step === 'create' ? 'plan' : 'characters',
+              now: Date.now(),
+            })
+          }
         />
       )}
 
@@ -1074,6 +1542,8 @@ export function FilmWizard() {
           setAnalysisError(null);
           if (state.draft.step === 'characters' && !state.draft.analysis && resolvedModel) {
             void executeAnalysis(savedKey, resolvedModel);
+          } else if (state.draft.step === 'plan' && !state.draft.plan && resolvedModel) {
+            void executePlan({ overrideKey: savedKey, overrideModelId: resolvedModel });
           }
         }}
         onClose={() => {
@@ -1096,6 +1566,29 @@ export function FilmWizard() {
         onCancel={() => {
           setReanalyzeConfirmOpen(false);
           autoAnalyzedHashRef.current = currentScriptHash;
+        }}
+      />
+
+      <LeaveConfirmSheet
+        open={replanConfirmOpen}
+        title="Update your shot plan?"
+        message="Your characters or script changed. Updating the plan will replace your shot camera edits."
+        confirmLabel="Update plan"
+        cancelLabel="Keep current"
+        onConfirm={() => {
+          setReplanConfirmOpen(false);
+          autoPlannedBasedOnRef.current = null;
+          void executePlan({ forceFresh: true });
+        }}
+        onCancel={() => {
+          setReplanConfirmOpen(false);
+          if (state.draft.analysis) {
+            autoPlannedBasedOnRef.current = computePlanBasedOn(
+              state.draft.analysis,
+              state.draft.analysis.scenes,
+              state.draft.analysis.characters
+            );
+          }
         }}
       />
 

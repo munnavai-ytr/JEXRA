@@ -1,4 +1,6 @@
 // Shared data contract for JEXRA Script + Voice -> Video flow (N1–N4).
+import type { WordCue } from '../shortkit/engine/types.ts';
+import type { ShortSpec } from '../shortkit/spec/schema.ts';
 
 export type Lang = 'en' | 'bn';
 export type FilmStep = 'voice' | 'characters' | 'plan' | 'create' | 'done';
@@ -114,6 +116,71 @@ export interface ScriptAnalysis {
   notes?: string[]; // gentle UI notes (e.g., max 3 per scene)
 }
 
+// ── N3: Plan contract (code owns timing & subtitles; LLM owns direction) ────
+
+export interface PlannedShot {
+  i: number;
+  start: number;
+  end: number; // seconds on the VIDEO timeline (= voice time - timeline.offsetSec)
+  seconds: number; // multiple of 0.1, 1.5..4.0
+  kind: 'narration' | 'dialogue';
+  speakerId?: string; // FilmCharacter.id when dialogue
+  sentenceIds: string[];
+  text: string; // words spoken in this shot (display only)
+}
+
+export type PlanStatus = 'pending' | 'ready' | 'basic' | 'error';
+
+export interface CastSlot {
+  localId: string;
+  characterId: string | null;
+  castId: string;
+  extra?: boolean;
+}
+
+export interface ScenePlan {
+  sceneId: string;
+  start: number;
+  end: number;
+  seconds: number; // video timeline; multiple of 0.1
+  status: PlanStatus;
+  directedBy: 'llm' | 'basic';
+  model?: string;
+  providerId?: string; // ids only
+  note?: string; // optional user direction for re-plan (<= 160 chars)
+  skeleton: PlannedShot[];
+  cast: CastSlot[]; // <= 3
+  spec?: ShortSpec; // present when status is ready/basic
+  words: WordCue[]; // scene-relative frames (30 fps)
+  warnings: number;
+  issues?: string[]; // short human strings
+  edited: boolean; // user tweaked shots
+  planHash: string;
+}
+
+export interface FilmPlan {
+  version: 1;
+  createdAt: number;
+  timeline: { offsetSec: number; totalSec: number };
+  scenes: ScenePlan[];
+  basedOn: string; // analysis.scriptHash + scene/character signature
+  edited: boolean;
+}
+
+export const FILM_PLAN_LIMITS = {
+  maxScenes: 8,
+  maxShotsPerScene: 14,
+  minSceneSec: 4.5,
+  maxSceneSec: 30,
+  minShotSec: 1.5,
+  maxShotSec: 4.0,
+  maxTotalSec: 61,
+  maxCastPerScene: 3,
+  maxExtrasPerScene: 2,
+  maxNoteChars: 160,
+  maxPlanBytes: 120 * 1024,
+} as const;
+
 export interface FilmDraft {
   // persisted draft (IndexedDB `jexra-film`, store `projects`)
   v: 1;
@@ -132,7 +199,10 @@ export interface FilmDraft {
   analysis?: ScriptAnalysis;
   characterStepConfirmed?: boolean;
   scriptHash?: string;
-  // N3+ will add: plan, video (optional fields; keep parser tolerant)
+  // N3 fields
+  plan?: FilmPlan;
+  planConfirmed?: boolean;
+  // N4+ will add: video (optional fields; keep parser tolerant)
   [extra: string]: unknown;
 }
 

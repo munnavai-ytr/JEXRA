@@ -21,8 +21,36 @@ const DEFAULT_ACT_WINDOW: Record<ActSpec['do'], { at: number; span: number }> = 
   carry: { at: 0.1, span: 0.7 },
 };
 
-export function validateSpec(spec: ShortSpec): SpecIssue[] {
+export interface ValidateSpecOptions {
+  voiceSynced?: boolean;
+}
+
+export function validateSpec(spec: ShortSpec, opts?: ValidateSpecOptions): SpecIssue[] {
+  const voiceSynced = Boolean(opts?.voiceSynced);
   const issues: SpecIssue[] = [];
+
+  if (!voiceSynced) {
+    if (spec.seconds < LIMITS.minSeconds || !Number.isInteger(spec.seconds)) {
+      issues.push({
+        code: 'SECONDS_RANGE',
+        severity: 'error',
+        path: 'seconds',
+        message: `Scene seconds ${spec.seconds} must be an integer between ${LIMITS.minSeconds} and ${LIMITS.maxSeconds}.`,
+        hint: `Use an integer from ${LIMITS.minSeconds} to ${LIMITS.maxSeconds}.`,
+      });
+    }
+  } else {
+    const oneDecimal = Math.abs(Math.round(spec.seconds * 10) - spec.seconds * 10) <= 1e-6;
+    if (spec.seconds < 4.5 || spec.seconds > LIMITS.maxSeconds || !oneDecimal) {
+      issues.push({
+        code: 'SECONDS_RANGE',
+        severity: 'error',
+        path: 'seconds',
+        message: `Voice-synced scene seconds ${spec.seconds} must be 4.5..${LIMITS.maxSeconds} with at most one decimal.`,
+        hint: `Round scene duration to 0.1s inside 4.5..${LIMITS.maxSeconds}.`,
+      });
+    }
+  }
 
   // 1. Set & hour checks
   const setDef = SETS[spec.setId];
@@ -93,8 +121,12 @@ export function validateSpec(spec: ShortSpec): SpecIssue[] {
   }
 
   // 3. Shot count vs total seconds
-  const minShotsAllowed = Math.max(LIMITS.minShots, Math.floor(spec.seconds / LIMITS.maxShotSec));
-  const maxShotsAllowed = Math.min(LIMITS.maxShots, Math.ceil(spec.seconds / LIMITS.minShotSec));
+  const minShotsAllowed = voiceSynced
+    ? Math.max(LIMITS.minShots, Math.ceil(spec.seconds / LIMITS.maxShotSec - 1e-9))
+    : Math.max(LIMITS.minShots, Math.floor(spec.seconds / LIMITS.maxShotSec));
+  const maxShotsAllowed = voiceSynced
+    ? Math.min(LIMITS.maxShots, Math.floor(spec.seconds / LIMITS.minShotSec + 1e-9))
+    : Math.min(LIMITS.maxShots, Math.ceil(spec.seconds / LIMITS.minShotSec));
   if (spec.shots.length < minShotsAllowed || spec.shots.length > maxShotsAllowed) {
     issues.push({
       code: 'SHOT_COUNT_FOR_DURATION',
@@ -124,34 +156,36 @@ export function validateSpec(spec: ShortSpec): SpecIssue[] {
   let anyBengaliLine = false;
   let anyNonEmptyLine = false;
 
-  if (spec.shots.length > 0 && spec.shots[0].seconds > 3.2) {
-    issues.push({
-      code: 'LONG_FIRST_SHOT',
-      severity: 'warning',
-      path: 'shots[0].seconds',
-      message: `Opening shot is ${spec.shots[0].seconds}s (> 3.2s hook guideline).`,
-      hint: 'Shorten the first shot to 1.8–3.0s for a stronger opening hook.',
-    });
-  } else if (spec.shots.length > 0 && spec.shots[0].seconds > 2.2) {
-    issues.push({
-      code: 'OPENING_TOO_LONG',
-      severity: 'warning',
-      path: 'shots[0].seconds',
-      message: `Opening shot is ${spec.shots[0].seconds}s (> 2.2s fast-hook target).`,
-      hint: 'Keep shot 0 at 2.0s or shorter for fast short-form retention.',
-    });
-  }
-
-  if (spec.shots.length > 0) {
-    const avgShotSec = sumSec / spec.shots.length;
-    if (avgShotSec > 2.4) {
+  if (!voiceSynced) {
+    if (spec.shots.length > 0 && spec.shots[0].seconds > 3.2) {
       issues.push({
-        code: 'PACING_SLOW',
+        code: 'LONG_FIRST_SHOT',
         severity: 'warning',
-        path: 'shots',
-        message: `Average shot length is ${avgShotSec.toFixed(2)}s (> 2.4s fast-pacing target).`,
-        hint: 'Aim for 1.6–2.2s per shot (about 9–12 shots for 20s).',
+        path: 'shots[0].seconds',
+        message: `Opening shot is ${spec.shots[0].seconds}s (> 3.2s hook guideline).`,
+        hint: 'Shorten the first shot to 1.8–3.0s for a stronger opening hook.',
       });
+    } else if (spec.shots.length > 0 && spec.shots[0].seconds > 2.2) {
+      issues.push({
+        code: 'OPENING_TOO_LONG',
+        severity: 'warning',
+        path: 'shots[0].seconds',
+        message: `Opening shot is ${spec.shots[0].seconds}s (> 2.2s fast-hook target).`,
+        hint: 'Keep shot 0 at 2.0s or shorter for fast short-form retention.',
+      });
+    }
+
+    if (spec.shots.length > 0) {
+      const avgShotSec = sumSec / spec.shots.length;
+      if (avgShotSec > 2.4) {
+        issues.push({
+          code: 'PACING_SLOW',
+          severity: 'warning',
+          path: 'shots',
+          message: `Average shot length is ${avgShotSec.toFixed(2)}s (> 2.4s fast-pacing target).`,
+          hint: 'Aim for 1.6–2.2s per shot (about 9–12 shots for 20s).',
+        });
+      }
     }
   }
 
@@ -372,18 +406,20 @@ export function validateSpec(spec: ShortSpec): SpecIssue[] {
         });
       }
 
-      const win = lineWindowForShot(shotStart, shotEnd, shot.line.at ?? 0.08);
-      const cues = wordsForLine(trimmed, win.f0, win.f1);
-      const winSec = Math.max(0.1, (win.f1 - win.f0) / 30);
-      const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
-      if (cues === null || wordCount / winSec > LIMITS.maxWordsPerSecond) {
-        issues.push({
-          code: 'LINE_TOO_LONG',
-          severity: 'error',
-          path: `${shotPath}.line.text`,
-          message: `Line has too many words (${wordCount}) for ${shot.seconds}s shot (max ${LIMITS.maxWordsPerSecond} words/s and >= 8f/word).`,
-          hint: 'Shorten the line or lengthen the shot.',
-        });
+      if (!voiceSynced) {
+        const win = lineWindowForShot(shotStart, shotEnd, shot.line.at ?? 0.08);
+        const cues = wordsForLine(trimmed, win.f0, win.f1);
+        const winSec = Math.max(0.1, (win.f1 - win.f0) / 30);
+        const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
+        if (cues === null || wordCount / winSec > LIMITS.maxWordsPerSecond) {
+          issues.push({
+            code: 'LINE_TOO_LONG',
+            severity: 'error',
+            path: `${shotPath}.line.text`,
+            message: `Line has too many words (${wordCount}) for ${shot.seconds}s shot (max ${LIMITS.maxWordsPerSecond} words/s and >= 8f/word).`,
+            hint: 'Shorten the line or lengthen the shot.',
+          });
+        }
       }
 
       // Speaker visibility warning

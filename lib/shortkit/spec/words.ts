@@ -67,3 +67,14 @@ export function wordsForLine(
 
   return cues;
 }
+
+/**
+ * Returns voice-synced WordCues whose midpoint falls inside `[f0, f1)`.
+ */
+export function cuesInRange(words: WordCue[], f0: number, f1: number): WordCue[] {
+  return words.filter((w) => {
+    const mid = (w.f0 + w.f1) * 0.5;
+    return mid >= f0 && mid < f1;
+  });
+}
+

@@ -2,13 +2,19 @@ import { z } from 'zod';
 import { assignCast } from './analysis/cast.ts';
 import { clampVoiceFileName } from './audio/decode.ts';
 import { isCastLookId } from './castLooks.ts';
+import { ShortSpecSchema } from '../shortkit/spec/schema.ts';
 import {
   FILM_LIMITS,
+  FILM_PLAN_LIMITS,
   FILM_STEPS_ORDER,
+  type CastSlot,
   type FilmDraft,
+  type FilmPlan,
   type FilmStep,
   type Lang,
   type Pause,
+  type PlannedShot,
+  type ScenePlan,
   type ScriptAnalysis,
   type SentenceTime,
   type TimingResult,
@@ -179,6 +185,160 @@ function parseScriptAnalysis(raw: unknown): ScriptAnalysis | undefined {
   };
 }
 
+const wordCueSchema = z.object({
+  t: z.string().max(120),
+  f0: z.number().int().min(0).max(3600 * 30),
+  f1: z.number().int().min(0).max(3600 * 30),
+});
+
+const plannedShotSchema = z.object({
+  i: z.number().int().min(0).max(FILM_PLAN_LIMITS.maxShotsPerScene - 1),
+  start: z.number().finite().min(0).max(3600),
+  end: z.number().finite().min(0).max(3600),
+  seconds: z.number().finite().min(0.1).max(30),
+  kind: z.enum(['narration', 'dialogue']).catch('narration'),
+  speakerId: z.string().max(40).optional(),
+  sentenceIds: z.array(z.string().max(32)).max(FILM_LIMITS.maxSentences).catch([]),
+  text: z.string().max(200).catch(''),
+});
+
+const castSlotSchema = z.object({
+  localId: z.string().regex(/^[a-z][a-z0-9_]{0,15}$/),
+  characterId: z.string().max(40).nullable(),
+  castId: z.string().min(1).max(40),
+  extra: z.boolean().optional(),
+});
+
+const scenePlanMetaSchema = z.object({
+  sceneId: z.string().min(1).max(40),
+  start: z.number().finite().min(0).max(3600),
+  end: z.number().finite().min(0).max(3600),
+  seconds: z.number().finite().min(0.1).max(30),
+  status: z.enum(['pending', 'ready', 'basic', 'error']).catch('pending'),
+  directedBy: z.enum(['llm', 'basic']).catch('basic'),
+  model: z.string().max(160).optional(),
+  providerId: z.string().max(80).optional(),
+  note: z.string().max(FILM_PLAN_LIMITS.maxNoteChars).optional(),
+  skeleton: z.array(plannedShotSchema).max(FILM_PLAN_LIMITS.maxShotsPerScene).catch([]),
+  cast: z.array(castSlotSchema).max(FILM_PLAN_LIMITS.maxCastPerScene).catch([]),
+  words: z.array(wordCueSchema).max(400).catch([]),
+  warnings: z.number().int().min(0).max(200).catch(0),
+  issues: z.array(z.string().max(200)).max(12).optional(),
+  edited: z.boolean().catch(false),
+  planHash: z.string().max(160).catch(''),
+});
+
+function parseScenePlan(raw: unknown): ScenePlan | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const safeSkeleton = Array.isArray(obj.skeleton)
+    ? obj.skeleton.slice(0, FILM_PLAN_LIMITS.maxShotsPerScene).map((s) =>
+        s && typeof s === 'object' && typeof (s as { text?: unknown }).text === 'string'
+          ? {
+              ...(s as Record<string, unknown>),
+              text: ((s as { text: string }).text).slice(0, 200),
+            }
+          : s
+      )
+    : [];
+  const safeIssues = Array.isArray(obj.issues)
+    ? obj.issues
+        .filter((x): x is string => typeof x === 'string')
+        .slice(0, 12)
+        .map((x) => x.slice(0, 200))
+    : undefined;
+  const safeNote =
+    typeof obj.note === 'string' ? obj.note.slice(0, FILM_PLAN_LIMITS.maxNoteChars) : undefined;
+
+  const base = scenePlanMetaSchema.safeParse({
+    ...obj,
+    skeleton: safeSkeleton,
+    cast: Array.isArray(obj.cast) ? obj.cast.slice(0, FILM_PLAN_LIMITS.maxCastPerScene) : [],
+    words: Array.isArray(obj.words) ? obj.words.slice(0, 400) : [],
+    issues: safeIssues,
+    note: safeNote,
+  });
+  if (!base.success) return null;
+
+  const skeleton: PlannedShot[] = base.data.skeleton.map((sh) => ({
+    ...sh,
+    end: Math.max(sh.start, sh.end),
+  }));
+  const cast: CastSlot[] = base.data.cast;
+
+  let spec: ScenePlan['spec'];
+  let status = base.data.status;
+  if (obj.spec !== undefined) {
+    const parsedSpec = ShortSpecSchema.safeParse(obj.spec);
+    if (parsedSpec.success) {
+      spec = parsedSpec.data;
+    } else if (status === 'ready' || status === 'basic') {
+      // Tolerant: keep scene metadata, reset invalid spec to pending
+      status = 'pending';
+    }
+  }
+
+  return {
+    ...base.data,
+    status,
+    skeleton,
+    cast,
+    ...(spec ? { spec } : {}),
+  };
+}
+
+function parseFilmPlan(raw: unknown): FilmPlan | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const timelineRaw = obj.timeline;
+  if (!timelineRaw || typeof timelineRaw !== 'object') return undefined;
+  const tl = timelineRaw as Record<string, unknown>;
+  const offsetSec =
+    typeof tl.offsetSec === 'number' && Number.isFinite(tl.offsetSec) && tl.offsetSec >= 0
+      ? Math.min(3600, tl.offsetSec)
+      : -1;
+  const totalSec =
+    typeof tl.totalSec === 'number' && Number.isFinite(tl.totalSec) && tl.totalSec >= 0
+      ? Math.min(3600, tl.totalSec)
+      : -1;
+  if (offsetSec < 0 || totalSec < 0) return undefined;
+
+  const rawScenes = Array.isArray(obj.scenes) ? obj.scenes.slice(0, FILM_PLAN_LIMITS.maxScenes) : [];
+  const scenes: ScenePlan[] = [];
+  for (const sc of rawScenes) {
+    const parsed = parseScenePlan(sc);
+    if (parsed) scenes.push(parsed);
+  }
+
+  const plan: FilmPlan = {
+    version: 1,
+    createdAt: safeTimestamp(obj.createdAt, Date.now()),
+    timeline: { offsetSec, totalSec },
+    scenes,
+    basedOn: clampString(obj.basedOn, 200, ''),
+    edited: typeof obj.edited === 'boolean' ? obj.edited : false,
+  };
+
+  try {
+    const bytes = JSON.stringify(plan).length;
+    if (bytes > FILM_PLAN_LIMITS.maxPlanBytes) {
+      // Drop verbose per-scene issues first if over budget
+      const trimmed: FilmPlan = {
+        ...plan,
+        scenes: plan.scenes.map((s) => ({ ...s, issues: undefined })),
+      };
+      if (JSON.stringify(trimmed).length > FILM_PLAN_LIMITS.maxPlanBytes) {
+        return undefined;
+      }
+      return trimmed;
+    }
+  } catch {
+    return undefined;
+  }
+
+  return plan;
+}
+
 const KNOWN_KEYS = new Set([
   'v',
   'id',
@@ -195,6 +355,8 @@ const KNOWN_KEYS = new Set([
   'analysis',
   'characterStepConfirmed',
   'scriptHash',
+  'plan',
+  'planConfirmed',
 ]);
 
 function clampString(raw: unknown, maxLen: number, fallback = ''): string {
@@ -312,6 +474,9 @@ export function parseFilmDraft(raw: unknown): FilmDraft | null {
     typeof obj.scriptHash === 'string' && obj.scriptHash.length <= 120
       ? obj.scriptHash
       : undefined;
+  const plan = parseFilmPlan(obj.plan);
+  const planConfirmed =
+    typeof obj.planConfirmed === 'boolean' ? obj.planConfirmed : undefined;
 
   const extras: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(obj)) {
@@ -340,6 +505,8 @@ export function parseFilmDraft(raw: unknown): FilmDraft | null {
     draft.characterStepConfirmed = characterStepConfirmed;
   }
   if (scriptHash) draft.scriptHash = scriptHash;
+  if (plan) draft.plan = plan;
+  if (planConfirmed !== undefined) draft.planConfirmed = planConfirmed;
 
   return draft;
 }
@@ -516,7 +683,8 @@ export function createFilmStore(adapter: FilmStoreAdapter): FilmStore {
         (draft.voice !== undefined && parsed.voice === undefined) ||
         (draft.voiceAnalysis !== undefined && parsed.voiceAnalysis === undefined) ||
         (draft.timing !== undefined && parsed.timing === undefined) ||
-        (draft.analysis !== undefined && parsed.analysis === undefined);
+        (draft.analysis !== undefined && parsed.analysis === undefined) ||
+        (draft.plan !== undefined && parsed.plan === undefined);
       await adapter.putProject({
         ...parsed,
         scriptText: parsed.scriptText.slice(0, FILM_LIMITS.maxStoredScriptChars),
