@@ -136,16 +136,38 @@ export interface FilmDraft {                  // persisted draft (IndexedDB `jex
 
 ---
 
+## N4: Create Video & MP4 Export with User Voice
+
+### Steps
+4. **Create (`components/film/steps/CreateStep.tsx` + `components/film/create/FilmPlayer.tsx`)** — entered only when the plan is confirmed, fresh (`!isPlanStale`), all scenes have a compiled spec, and the voice Blob exists in IndexedDB.
+   - **Single-WebGL-context preview player**: renders scene-by-scene using the user's `<audio>` element as the master clock. Keeps the last drawn frame visible with a `"Loading scene…"` shimmer while disposing the previous scene and building the next (pausing audio across the switch gap). Pure CPU pre-compilation warms the next scene within `1.5 s` of the boundary on mid/high tiers only.
+   - **Export controls**: resolution chooser (`360p` default / `540p` / `720p` / `1080p`; tier-unsupported presets disabled with reason), ETA from `perfHistory` (with safe tier defaults), Gentle mode toggle (default ON for low/mid tier), wake-lock notice, cooling/hot-pause prompts from `SafetyGuard`, cancel, and resume prompt on reload.
+5. **Done (`components/film/steps/FilmDoneStep.tsx`)** — `<video controls playsInline>` playback of the finished MP4, **Download MP4** (sanitized filename `Jexra video YYYY-MM-DD.mp4`, never script text), **Share** (Web Share Level 2 with files when supported), **Make another** (new draft, keeps keys/settings), and **Back to edit** (returns to Plan). The MP4 Blob is saved to IndexedDB `jexra-story-videos` (`source: 'film'`, local-only title from the first words of the script); `FilmDraft.export` stores metadata + `videoId` only.
+
+### Exporter Architecture (`lib/film/export/`)
+- **Sequential single-context encoding**: `sceneRunner.ts` compiles one scene at a time (`compileSpec(scene.spec, { voice: { words } })`), renders frames `0..frameCount-1` through `createSetScene` + `createCompositor`, encodes H.264 via WebCodecs `VideoEncoder` (backpressure `encodeQueueSize > 4`, key frames at scene start & every 60 frames) using **global** 30 fps microsecond timestamps (`frames.ts`), and disposes the scene + compositor canvas before starting the next scene.
+- **Audio preparation & encoding**: `audio.ts` decodes the voice Blob, rejects > 75 s, slices `[offsetSec, offsetSec+totalSec]` (padding trailing silence if short), caps to 2 channels, resamples to `48 000 Hz` via `OfflineAudioContext`, applies 20 ms linear fades, and chunks into 1024-sample `f32-planar` frames. `audioEncode.ts` encodes at `96 kbps` with drift-free microsecond timestamps.
+- **Muxing & resume**: `exportFilm.ts` writes all encoded video and audio chunks into a single `mp4-muxer` instance (`fastStart: 'in-memory'`, `firstTimestampBehavior: 'strict'`). Finished scenes persist in IndexedDB `jexra-export` under `filmJob:<draftId>:<basedOnHash>:<resolution>` (24 h TTL) so locked screens or closed tabs resume from the next unfinished scene. Explicit cancel clears the job; storage errors degrade cleanly to in-memory with a warning.
+
+### Codecs Fallback Table
+
+| Track | Preferred | Fallback | When Neither Works |
+| --- | --- | --- | --- |
+| Video | H.264 (`avc1.42E01F` → `4D4028` → `640028` → `64002A`, hardware preferred) | Same profiles with `no-preference` | Preview still works; export disabled with friendly browser notice |
+| Audio | AAC-LC (`mp4a.40.2`, 96 kbps, 48 kHz) | Opus (`opus`, 96 kbps, 48 kHz) | Video-only MP4 export + warning + **Download voice** button |
+
+---
+
 ## Limits (V1)
 
-- **Voice duration**: 5–60 seconds (`4.6–60.4 s` accepted tolerance; pre-probed before full decode)
+- **Voice duration**: 5–60 seconds (`4.6–60.4 s` accepted tolerance; pre-probed before full decode; exporter rejects > 75 s)
 - **Voice file size**: ≤ 16 MB (`MP3, M4A, WAV, OGG, AAC, OPUS, WebM, FLAC, 3GP, AMR`; unprobed non-WAV files > 12 MB rejected pre-decode)
 - **Script length**: 20–1,200 characters for creation (parser keeps up to 6,000 chars)
 - **Sentences**: ≤ 40 per script (English/Bangla speech tags merged; fragments `< 8` letters merged)
 - **Characters**: ≤ 7 total (≤ 4 main, ≤ 3 supporting), ≤ 3 shown per scene (≤ 2 extras filling free slots)
-- **Sets**: 3 (`pirate-deck`, `town-street`, `canyon-railway`), ≤ 8 scenes per video
+- **Sets**: 3 (`pirate-deck`, `town-street`, `canyon-railway`), ≤ 8 scenes per video, hard cuts between scenes
 - **Plan**: `4.5–30.0 s` per scene, `≤ 61.0 s` total, `3–14` shots/scene (`1.5–4.0 s` each), serialized plan `≤ 120 KB`, user re-plan note `≤ 160` chars
-- **Storage retention** (`jexra-film` IndexedDB): ≤ 5 drafts, ≤ 150 MB of voice blobs, drafts older than 21 days pruned automatically, orphan blobs removed, active draft never deleted.
+- **Storage retention** (`jexra-film` IndexedDB): ≤ 5 drafts, ≤ 150 MB of voice blobs, drafts older than 21 days pruned automatically, orphan blobs removed, active draft never deleted. Export resume jobs (`jexra-export`) expire after 24 h.
 
 ---
 
@@ -154,7 +176,8 @@ export interface FilmDraft {                  // persisted draft (IndexedDB `jex
 - In **N1**, script text and voice file never leave the phone.
 - In **N2**, only timed sentence IDs/timestamps/text and the read-only catalog are sent directly to the user's chosen BYOK AI provider. Voice blobs, filenames, and device info are never sent.
 - In **N3**, only the chosen set's catalog/anchor coordinates, scene cast table, summary/mood, and fixed shot list reach the user's BYOK AI provider.
-- Anonymous usage sharing records only funnel step names (`voice_ok`, `analysis_ok`, `characters_ok`, `plan_ok`) — never scripts, names, prompts, plan contents, or audio data.
+- In **N4**, preview, audio encoding, H.264 encoding, MP4 muxing, and saving all run 100% locally on the phone.
+- Anonymous usage sharing records only funnel step names (`voice_ok`, `analysis_ok`, `characters_ok`, `plan_ok`, `export_start`, `export_ok`, `saved`) — never scripts, names, prompts, plan contents, filenames, voice durations, or audio data.
 - API keys are never logged, serialized into drafts, or included in error messages.
 
 ---
@@ -162,10 +185,6 @@ export interface FilmDraft {                  // persisted draft (IndexedDB `jex
 ## Known Limitations
 
 - Timing is estimated from **real pauses**, not speech recognition. If a recording has very few pauses or heavy noise (< 12 dB SNR), JEXRA marks quality as **Rough** so users can nudge breaks manually.
-- The 3D engine currently ships **7 distinct character looks** and **3 locations**; **Create character** is shown locked as `"Coming soon"`.
+- The 3D engine currently ships **7 distinct character looks** and **3 locations** (up to 3 characters on screen at once, 1–2 background extras, hard cuts between scenes, up to 1 minute); **Create character** is shown locked as `"Coming soon"`.
+- No engine files in `lib/shortkit/**` were modified for N4 — `createSetScene().dispose()` already frees all WebGL resources cleanly.
 
----
-
-## How Later Builds Plug In
-
-- **N4 (Video & Done)**: reads `draft.plan` (already validated and `compileSpec`-ready with `voice: { words }`), loads the original voice Blob via `getAsset(draft.voice.assetKey)` from IndexedDB, renders shots synchronized to `draft.plan.timeline.offsetSec`, mixes audio + subtitles, and exports an MP4.

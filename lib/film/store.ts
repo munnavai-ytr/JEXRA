@@ -9,6 +9,7 @@ import {
   FILM_STEPS_ORDER,
   type CastSlot,
   type FilmDraft,
+  type FilmExportState,
   type FilmPlan,
   type FilmStep,
   type Lang,
@@ -358,6 +359,25 @@ function parseFilmPlan(raw: unknown): FilmPlan | undefined {
   return plan;
 }
 
+const filmExportSchema = z.object({
+  status: z.enum(['idle', 'running', 'done', 'error']),
+  resolution: z.enum(['360p', '540p', '720p', '1080p']).catch('360p'),
+  finishedAt: z.number().finite().min(0).optional(),
+  videoId: z.string().min(1).max(160).optional(),
+  errorKind: z
+    .enum(['unsupported', 'cancelled', 'memory', 'encoder', 'audio', 'contextLost', 'storage'])
+    .optional(),
+  hasAudio: z.boolean().optional(),
+  audioCodec: z.enum(['aac', 'opus']).nullable().optional(),
+});
+
+function parseFilmExportState(raw: unknown): FilmExportState | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const res = filmExportSchema.safeParse(raw);
+  if (!res.success) return undefined;
+  return res.data;
+}
+
 const KNOWN_KEYS = new Set([
   'v',
   'id',
@@ -376,6 +396,7 @@ const KNOWN_KEYS = new Set([
   'scriptHash',
   'plan',
   'planConfirmed',
+  'export',
 ]);
 
 function clampString(raw: unknown, maxLen: number, fallback = ''): string {
@@ -496,6 +517,7 @@ export function parseFilmDraft(raw: unknown): FilmDraft | null {
   const plan = parseFilmPlan(obj.plan);
   const planConfirmed =
     typeof obj.planConfirmed === 'boolean' ? obj.planConfirmed : undefined;
+  const exportState = parseFilmExportState(obj.export);
 
   const extras: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(obj)) {
@@ -526,6 +548,7 @@ export function parseFilmDraft(raw: unknown): FilmDraft | null {
   if (scriptHash) draft.scriptHash = scriptHash;
   if (plan) draft.plan = plan;
   if (planConfirmed !== undefined) draft.planConfirmed = planConfirmed;
+  if (exportState) draft.export = exportState;
 
   return draft;
 }

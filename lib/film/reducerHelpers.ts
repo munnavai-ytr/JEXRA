@@ -20,6 +20,7 @@ import {
   type CharRole,
   type FilmCharacter,
   type FilmDraft,
+  type FilmExportState,
   type FilmHour,
   type FilmSetId,
   type FilmStep,
@@ -334,5 +335,74 @@ export function clampStepForDraft(draft: FilmDraft): FilmStep {
       !isPlanStale(draft.plan, draft)
   );
 
-  return planReady ? draft.step : 'plan';
+  if (!planReady) return 'plan';
+  if (draft.step === 'create') return 'create';
+
+  const doneReady = draft.export?.status === 'done' && Boolean(draft.export.videoId);
+  return doneReady ? 'done' : 'create';
+}
+
+export function applyExportStart(
+  draft: FilmDraft,
+  resolution: FilmExportState['resolution'],
+  now = Date.now()
+): FilmDraft {
+  return {
+    ...draft,
+    export: {
+      status: 'running',
+      resolution,
+    },
+    updatedAt: now,
+  };
+}
+
+export function applyExportDone(
+  draft: FilmDraft,
+  params: {
+    resolution: FilmExportState['resolution'];
+    videoId: string;
+    hasAudio?: boolean;
+    audioCodec?: 'aac' | 'opus' | null;
+  },
+  now = Date.now()
+): FilmDraft {
+  return {
+    ...draft,
+    step: 'done',
+    export: {
+      status: 'done',
+      resolution: params.resolution,
+      finishedAt: now,
+      videoId: params.videoId,
+      ...(params.hasAudio !== undefined ? { hasAudio: params.hasAudio } : {}),
+      ...(params.audioCodec !== undefined ? { audioCodec: params.audioCodec } : {}),
+    },
+    updatedAt: now,
+  };
+}
+
+export function applyExportError(
+  draft: FilmDraft,
+  resolution: FilmExportState['resolution'],
+  errorKind: NonNullable<FilmExportState['errorKind']>,
+  now = Date.now()
+): FilmDraft {
+  return {
+    ...draft,
+    export: {
+      status: errorKind === 'cancelled' ? 'idle' : 'error',
+      resolution,
+      ...(errorKind === 'cancelled' ? {} : { errorKind }),
+    },
+    updatedAt: now,
+  };
+}
+
+export function applyExportReset(draft: FilmDraft, now = Date.now()): FilmDraft {
+  return {
+    ...draft,
+    export: undefined,
+    updatedAt: now,
+  };
 }

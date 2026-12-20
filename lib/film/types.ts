@@ -204,8 +204,21 @@ export interface FilmDraft {
   // N3 fields
   plan?: FilmPlan;
   planConfirmed?: boolean;
-  // N4+ will add: video (optional fields; keep parser tolerant)
+  // N4 fields (MP4 blob lives in videoStore; draft stores metadata + videoId only)
+  export?: FilmExportState;
   [extra: string]: unknown;
+}
+
+export type FilmExportStatus = 'idle' | 'running' | 'done' | 'error';
+
+export interface FilmExportState {
+  status: FilmExportStatus;
+  resolution: '360p' | '540p' | '720p' | '1080p';
+  finishedAt?: number;
+  videoId?: string;
+  errorKind?: 'unsupported' | 'cancelled' | 'memory' | 'encoder' | 'audio' | 'contextLost' | 'storage';
+  hasAudio?: boolean;
+  audioCodec?: 'aac' | 'opus' | null;
 }
 
 export interface FilmSentence {

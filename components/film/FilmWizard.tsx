@@ -17,6 +17,10 @@ import { alignScript } from '@/lib/film/audio/align';
 import { computeScriptHash, effectiveScriptHash } from '@/lib/film/castLooks';
 import {
   applyAddCharacter,
+  applyExportDone,
+  applyExportError,
+  applyExportReset,
+  applyExportStart,
   applyPatchCharacter,
   applyRemoveCharacter,
   applySceneLocation,
@@ -30,6 +34,7 @@ import {
   createEmptyDraft,
   deleteAsset,
   deleteDraft,
+  getAsset,
   isDraftMeaningful,
   isFilmStoragePersistent,
   loadLatestDraft,
@@ -52,6 +57,19 @@ import {
 import { applyShotEdit, type ShotEditPatch } from '@/lib/film/plan/edit';
 import { buildTimeline } from '@/lib/film/plan/timeline';
 import {
+  FilmExportError,
+  buildLocalFilmTitle,
+  buildSafeVoiceDownloadName,
+  canEnterCreateStep,
+  canExportFilm,
+  clearFilmExportJob,
+  exportFilm,
+  getSavedFilmResumeInfo,
+  resolutionSupportForTier,
+  type FilmExportErrorKind,
+  type FilmExportProgress,
+} from '@/lib/film/export';
+import {
   FILM_LIMITS,
   FILM_STEPS_ORDER,
   formatMmSs,
@@ -67,9 +85,18 @@ import {
   type VoiceAnalysis,
   type VoiceInfo,
 } from '@/lib/film/types';
-import { ComingNextStep } from './ComingNextStep';
+import type { ExportResolutionId } from '@/lib/shortkit/engine/export/mp4Helpers';
+import {
+  detectTier,
+  readBrowserTierInput,
+  settingsForTier,
+} from '@/lib/story/deviceTier';
+import { loadPerfHistory, type PerfEntry } from '@/lib/story/perfHistory';
+import { getStoryVideo, putStoryVideo } from '@/lib/story/videoStore';
 import { FilmStepper } from './FilmStepper';
 import { CharactersStep } from './steps/CharactersStep';
+import { CreateStep } from './steps/CreateStep';
+import { FilmDoneStep } from './steps/FilmDoneStep';
 import { PlanStep } from './steps/PlanStep';
 import { ScriptVoiceStep } from './steps/ScriptVoiceStep';
 import { resolveModelForKey, useAiSelection } from './useAiSelection';
@@ -105,6 +132,22 @@ type WizardAction =
   | { type: 'MERGE_SCENE_PLAN'; scenePlan: ScenePlan; preserveEdited?: boolean; now: number }
   | { type: 'PATCH_SCENE_PLAN'; scenePlan: ScenePlan; editedPlan?: boolean; now: number }
   | { type: 'SET_PLAN_CONFIRMED'; confirmed: boolean; step?: FilmStep; now: number }
+  | { type: 'EXPORT_START'; resolution: ExportResolutionId; now: number }
+  | {
+      type: 'EXPORT_DONE';
+      resolution: ExportResolutionId;
+      videoId: string;
+      hasAudio?: boolean;
+      audioCodec?: 'aac' | 'opus' | null;
+      now: number;
+    }
+  | {
+      type: 'EXPORT_ERROR';
+      resolution: ExportResolutionId;
+      errorKind: FilmExportErrorKind;
+      now: number;
+    }
+  | { type: 'EXPORT_RESET'; now: number }
   | { type: 'SET_BUSY'; busy: boolean }
   | { type: 'SET_ERROR'; error: string | null }
   | { type: 'RESET'; draft: FilmDraft };
@@ -134,7 +177,9 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
         draft: {
           ...state.draft,
           ...action.patch,
-          ...(scriptEdited ? { characterStepConfirmed: undefined, planConfirmed: undefined } : {}),
+          ...(scriptEdited
+            ? { characterStepConfirmed: undefined, planConfirmed: undefined, export: undefined }
+            : {}),
           updatedAt: action.now,
         },
       };
@@ -159,6 +204,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
           timingNudged: false,
           characterStepConfirmed: undefined,
           planConfirmed: undefined,
+          export: undefined,
           updatedAt: action.now,
         },
         error: null,
@@ -172,6 +218,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
           ...(action.nudged !== undefined ? { timingNudged: action.nudged } : {}),
           characterStepConfirmed: undefined,
           planConfirmed: undefined,
+          export: undefined,
           updatedAt: action.now,
         },
       };
@@ -184,6 +231,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
           scriptHash: action.analysis.scriptHash,
           characterStepConfirmed: undefined,
           planConfirmed: undefined,
+          export: undefined,
           updatedAt: action.now,
         },
         error: null,
@@ -204,6 +252,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
           ...state.draft,
           analysis: res.analysis,
           planConfirmed: undefined,
+          export: undefined,
           updatedAt: action.now,
         },
       };
@@ -223,6 +272,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
           ...state.draft,
           analysis: res.analysis,
           planConfirmed: undefined,
+          export: undefined,
           updatedAt: action.now,
         },
       };
@@ -236,6 +286,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
           ...state.draft,
           analysis: next,
           planConfirmed: undefined,
+          export: undefined,
           updatedAt: action.now,
         },
       };
@@ -245,7 +296,13 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
       const next = applySetAutoAi(state.draft.analysis, action.autoAi);
       return {
         ...state,
-        draft: { ...state.draft, analysis: next, planConfirmed: undefined, updatedAt: action.now },
+        draft: {
+          ...state.draft,
+          analysis: next,
+          planConfirmed: undefined,
+          export: undefined,
+          updatedAt: action.now,
+        },
       };
     }
     case 'SET_SCENE_LOCATION': {
@@ -258,7 +315,13 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
       );
       return {
         ...state,
-        draft: { ...state.draft, analysis: next, planConfirmed: undefined, updatedAt: action.now },
+        draft: {
+          ...state.draft,
+          analysis: next,
+          planConfirmed: undefined,
+          export: undefined,
+          updatedAt: action.now,
+        },
       };
     }
     case 'ACCEPT_STALE_ANALYSIS': {
@@ -300,6 +363,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
           ...state.draft,
           plan: action.plan,
           planConfirmed: undefined,
+          export: undefined,
           updatedAt: action.now,
         },
         error: null,
@@ -316,6 +380,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
           ...state.draft,
           plan: mergedPlan,
           planConfirmed: undefined,
+          export: undefined,
           updatedAt: action.now,
         },
       };
@@ -336,6 +401,7 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
           ...state.draft,
           plan: nextPlan,
           planConfirmed: undefined,
+          export: undefined,
           updatedAt: action.now,
         },
       };
@@ -355,6 +421,40 @@ function reducer(state: WizardState, action: WizardAction): WizardState {
         error: null,
       };
     }
+    case 'EXPORT_START':
+      return {
+        ...state,
+        draft: applyExportStart(state.draft, action.resolution, action.now),
+        error: null,
+      };
+    case 'EXPORT_DONE': {
+      const doneIdx = FILM_STEPS_ORDER.indexOf('done');
+      return {
+        ...state,
+        draft: applyExportDone(
+          state.draft,
+          {
+            resolution: action.resolution,
+            videoId: action.videoId,
+            hasAudio: action.hasAudio,
+            audioCodec: action.audioCodec,
+          },
+          action.now
+        ),
+        maxReached: Math.max(state.maxReached, doneIdx),
+        error: null,
+      };
+    }
+    case 'EXPORT_ERROR':
+      return {
+        ...state,
+        draft: applyExportError(state.draft, action.resolution, action.errorKind, action.now),
+      };
+    case 'EXPORT_RESET':
+      return {
+        ...state,
+        draft: applyExportReset(state.draft, action.now),
+      };
     case 'SET_BUSY':
       return { ...state, busy: action.busy };
     case 'SET_ERROR':
@@ -410,6 +510,38 @@ export function FilmWizard() {
   const [replanConfirmOpen, setReplanConfirmOpen] = useState(false);
   const [replanConfirmMode, setReplanConfirmMode] = useState<'ai' | 'basic'>('ai');
 
+  // N4 Create / Export / Done transient state (progress is never persisted in draft)
+  const [voiceBlob, setVoiceBlob] = useState<Blob | null>(null);
+  const [finishedVideoBlob, setFinishedVideoBlob] = useState<Blob | null>(null);
+  const [loadingDoneVideo, setLoadingDoneVideo] = useState(false);
+  const [savedVideoToList, setSavedVideoToList] = useState(false);
+  const [videoSaveWarning, setVideoSaveWarning] = useState<string | null>(null);
+  const [perfHistory, setPerfHistory] = useState<PerfEntry[]>(() => loadPerfHistory());
+  const deviceTier = useMemo(
+    () => detectTier(readBrowserTierInput(false, perfHistory)),
+    [perfHistory]
+  );
+  const webCodecsSupported = useMemo(() => canExportFilm(), []);
+  const [exportResolution, setExportResolution] = useState<ExportResolutionId>('360p');
+  const [gentleMode, setGentleMode] = useState<boolean>(() => {
+    const t = detectTier(readBrowserTierInput(false, loadPerfHistory()));
+    return settingsForTier(t).gentle;
+  });
+  const [exporting, setExporting] = useState(false);
+  const [previewWebGLActive, setPreviewWebGLActive] = useState(false);
+  const [exportProgress, setExportProgress] = useState<FilmExportProgress | null>(null);
+  const [coolingSeconds, setCoolingSeconds] = useState<number | null>(null);
+  const [hotPaused, setHotPaused] = useState(false);
+  const [exportWarnings, setExportWarnings] = useState<string[]>([]);
+  const [exportError, setExportError] = useState<{
+    kind: FilmExportErrorKind;
+    message: string;
+  } | null>(null);
+  const [resumeInfo, setResumeInfo] = useState<{ doneCount: number; totalScenes: number } | null>(
+    null
+  );
+  const [pendingLeaveStep, setPendingLeaveStep] = useState<FilmStep | 'exit' | null>(null);
+
   // K1 sheets
   const [keyPickerOpen, setKeyPickerOpen] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
@@ -432,6 +564,8 @@ export function FilmWizard() {
   const inFlightPlanRef = useRef(false);
   const autoPlannedBasedOnRef = useRef<string | null>(null);
   const lastPlanSaveAtRef = useRef(0);
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const hotPauseResolverRef = useRef<((decision: 'resume' | 'cancel') => void) | null>(null);
 
   useEffect(() => {
     draftRef.current = state.draft;
@@ -441,11 +575,13 @@ export function FilmWizard() {
     busyRef.current = state.busy;
   }, [state.busy]);
 
-  // Cleanup in-flight analysis & planning on unmount
+  // Cleanup in-flight analysis, planning & export on unmount
   useEffect(() => {
     return () => {
       analysisAbortRef.current?.abort();
       planAbortRef.current?.abort();
+      exportAbortRef.current?.abort();
+      hotPauseResolverRef.current?.('cancel');
     };
   }, []);
 
@@ -1133,10 +1269,29 @@ export function FilmWizard() {
 
   const handleCreateVideo = useCallback(async () => {
     const cur = draftRef.current;
-    if (!cur.plan || cur.plan.scenes.length === 0) return;
-    if (!cur.plan.scenes.every((s) => s.status === 'ready' || s.status === 'basic')) return;
-    if (checkPlanStale(cur.plan, cur)) return;
+    const gate = canEnterCreateStep(cur);
+    if (!gate.ok || !cur.voice?.assetKey) {
+      setPlanErrorState({
+        message: gate.reason ?? 'Finish your plan before creating the video.',
+        step: 'plan',
+        basedOn: currentPlanBasedOn,
+      });
+      return;
+    }
 
+    const record = await getAsset(cur.voice.assetKey).catch(() => null);
+    if (!record?.blob) {
+      setPlanErrorState({
+        message: 'Your voice recording could not be found on this phone. Re-upload it on step 1.',
+        step: 'plan',
+        basedOn: currentPlanBasedOn,
+      });
+      return;
+    }
+
+    setVoiceBlob(record.blob);
+    setExportError(null);
+    setExportWarnings([]);
     const now = Date.now();
     dispatch({ type: 'SET_PLAN_CONFIRMED', confirmed: true, step: 'create', now });
     await flushSaveNow({
@@ -1145,7 +1300,313 @@ export function FilmWizard() {
       step: 'create',
       updatedAt: now,
     });
-  }, [flushSaveNow]);
+  }, [currentPlanBasedOn, flushSaveNow]);
+
+  // Load voice blob when entering Create or Done
+  useEffect(() => {
+    const step = state.draft.step;
+    const assetKey = state.draft.voice?.assetKey;
+    if ((step !== 'create' && step !== 'done') || !assetKey) return;
+    let active = true;
+    void getAsset(assetKey)
+      .then((record) => {
+        if (!active) return;
+        setVoiceBlob(record?.blob ?? null);
+      })
+      .catch(() => {
+        if (!active) return;
+        setVoiceBlob(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [state.draft.step, state.draft.voice?.assetKey]);
+
+  // Load finished MP4 from videoStore when landing on Done (e.g. after reload)
+  useEffect(() => {
+    if (state.draft.step !== 'done') return;
+    const videoId = state.draft.export?.videoId;
+    if (!videoId) return;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) setLoadingDoneVideo(true);
+    });
+    void getStoryVideo(videoId)
+      .then((blob) => {
+        if (!active) return;
+        if (blob) {
+          setFinishedVideoBlob(blob);
+          setSavedVideoToList(true);
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingDoneVideo(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [state.draft.step, state.draft.export?.videoId]);
+
+  // Check IndexedDB resume job when on Create step
+  useEffect(() => {
+    if (state.draft.step !== 'create' || !state.draft.plan || exporting) return;
+    let active = true;
+    void getSavedFilmResumeInfo(
+      state.draft.id,
+      state.draft.plan.basedOn,
+      exportResolution,
+      state.draft.plan.scenes.length
+    )
+      .then((info) => {
+        if (!active) return;
+        setResumeInfo(info ? { doneCount: info.doneCount, totalScenes: info.totalScenes } : null);
+      })
+      .catch(() => {
+        if (active) setResumeInfo(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [state.draft.step, state.draft.id, state.draft.plan, exportResolution, exporting]);
+
+  const handleDownloadVoice = useCallback(() => {
+    if (!voiceBlob) return;
+    const url = URL.createObjectURL(voiceBlob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = buildSafeVoiceDownloadName(draftRef.current.voice?.fileName);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }, [voiceBlob]);
+
+  const handleStartExport = useCallback(
+    async (opts?: { videoOnly?: boolean }) => {
+      const cur = draftRef.current;
+      if (!cur.plan || exporting) return;
+      const support = resolutionSupportForTier(exportResolution, deviceTier);
+      if (!support.supported) {
+        setExportError({
+          kind: 'unsupported',
+          message: support.reason ?? 'Resolution is not supported on this device.',
+        });
+        return;
+      }
+
+      const ac = new AbortController();
+      exportAbortRef.current = ac;
+      setExporting(true);
+      setExportError(null);
+      setExportWarnings([]);
+      setCoolingSeconds(null);
+      setHotPaused(false);
+      setExportProgress(null);
+
+      // Persist running flag so reload surfaces resume prompt
+      const startNow = Date.now();
+      dispatch({ type: 'EXPORT_START', resolution: exportResolution, now: startNow });
+      void flushSaveNow({
+        ...cur,
+        export: { status: 'running', resolution: exportResolution },
+        updatedAt: startNow,
+      });
+
+      try {
+        trackFunnel('export_start', cur.id);
+      } catch {
+        // never block export
+      }
+
+      // Yield briefly so FilmPlayer fully unmounts & frees its WebGL context before export opens one
+      await new Promise<void>((resolve) => {
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => resolve());
+        } else {
+          window.setTimeout(resolve, 16);
+        }
+      });
+
+      try {
+        const res = await exportFilm({
+          draft: cur,
+          voiceBlob,
+          plan: cur.plan,
+          resolution: exportResolution,
+          gentle: gentleMode,
+          videoOnly: opts?.videoOnly,
+          signal: ac.signal,
+          onProgress: (p) => {
+            if (!ac.signal.aborted) setExportProgress(p);
+          },
+          onWarning: (msg) => {
+            setExportWarnings((prev) => (prev.includes(msg) ? prev : [...prev, msg]));
+          },
+          onCooling: (secs) => {
+            setCoolingSeconds(secs > 0 ? secs : null);
+          },
+          onHotPause: () =>
+            new Promise<'resume' | 'cancel'>((resolve) => {
+              hotPauseResolverRef.current = resolve;
+              setHotPaused(true);
+            }),
+          onSceneSaved: (doneCount, totalScenes) => {
+            setResumeInfo({ doneCount, totalScenes });
+          },
+        });
+
+        setExportProgress({
+          phase: 'saving',
+          frame: res.totalFrames,
+          totalFrames: res.totalFrames,
+          percent: 99,
+          sceneIndex: cur.plan.scenes.length - 1,
+          totalScenes: cur.plan.scenes.length,
+          etaSec: 1,
+          msPerFrame: 0,
+          estimatedSizeMb: res.blob.size / (1024 * 1024),
+          hasAudio: res.hasAudio,
+          audioCodec: res.audioCodec,
+        });
+
+        // Save MP4 to user's videos list (title is strictly local)
+        const videoId = `film:${cur.id}`;
+        const localTitle = buildLocalFilmTitle(cur.scriptText);
+        const stored = await putStoryVideo({
+          projectId: videoId,
+          blob: res.blob,
+          resId: res.resolution,
+          source: 'film',
+          title: localTitle,
+        });
+
+        if (stored.ok) {
+          setSavedVideoToList(true);
+          setVideoSaveWarning(null);
+          try {
+            trackFunnel('saved', cur.id);
+          } catch {
+            // ignore
+          }
+        } else {
+          setSavedVideoToList(false);
+          setVideoSaveWarning(
+            stored.reason === 'quota'
+              ? 'Device storage is full — download your MP4 now so you keep a copy.'
+              : 'Could not save this MP4 to your videos list — download it now to keep a copy.'
+          );
+        }
+
+        try {
+          trackFunnel('export_ok', cur.id);
+        } catch {
+          // ignore
+        }
+
+        setFinishedVideoBlob(res.blob);
+        setResumeInfo(null);
+        setPerfHistory(loadPerfHistory());
+        const doneNow = Date.now();
+        dispatch({
+          type: 'EXPORT_DONE',
+          resolution: res.resolution,
+          videoId,
+          hasAudio: res.hasAudio,
+          audioCodec: res.audioCodec,
+          now: doneNow,
+        });
+        await flushSaveNow({
+          ...draftRef.current,
+          step: 'done',
+          export: {
+            status: 'done',
+            resolution: res.resolution,
+            finishedAt: doneNow,
+            videoId,
+            hasAudio: res.hasAudio,
+            audioCodec: res.audioCodec,
+          },
+          updatedAt: doneNow,
+        });
+      } catch (err) {
+        const filmErr =
+          err instanceof FilmExportError
+            ? err
+            : new FilmExportError('encoder', 'Could not finish making the MP4. Please retry.');
+        const errNow = Date.now();
+        dispatch({
+          type: 'EXPORT_ERROR',
+          resolution: exportResolution,
+          errorKind: filmErr.kind,
+          now: errNow,
+        });
+        setPerfHistory(loadPerfHistory());
+        if (filmErr.kind === 'cancelled') {
+          setResumeInfo(null);
+          setExportError(null);
+          await flushSaveNow({
+            ...draftRef.current,
+            export: { status: 'idle', resolution: exportResolution },
+            updatedAt: errNow,
+          });
+        } else {
+          setExportError({ kind: filmErr.kind, message: filmErr.message });
+          await flushSaveNow({
+            ...draftRef.current,
+            export: {
+              status: 'error',
+              resolution: exportResolution,
+              errorKind: filmErr.kind,
+            },
+            updatedAt: errNow,
+          });
+        }
+      } finally {
+        exportAbortRef.current = null;
+        hotPauseResolverRef.current = null;
+        setHotPaused(false);
+        setCoolingSeconds(null);
+        setExporting(false);
+      }
+    },
+    [exporting, exportResolution, deviceTier, flushSaveNow, voiceBlob, gentleMode]
+  );
+
+  const handleCancelExport = useCallback(() => {
+    hotPauseResolverRef.current?.('cancel');
+    hotPauseResolverRef.current = null;
+    setHotPaused(false);
+    exportAbortRef.current?.abort();
+  }, []);
+
+  const handleHotPauseDecision = useCallback((decision: 'resume' | 'cancel') => {
+    setHotPaused(false);
+    const resolve = hotPauseResolverRef.current;
+    hotPauseResolverRef.current = null;
+    resolve?.(decision);
+  }, []);
+
+  const handleMakeAnother = useCallback(() => {
+    const cur = draftRef.current;
+    if (cur.plan) {
+      void clearFilmExportJob(cur.id, cur.plan.basedOn, exportResolution);
+    }
+    setVoiceBlob(null);
+    setFinishedVideoBlob(null);
+    setSavedVideoToList(false);
+    setVideoSaveWarning(null);
+    setExportWarnings([]);
+    setExportError(null);
+    setResumeInfo(null);
+    autoAnalyzedHashRef.current = null;
+    autoPlannedBasedOnRef.current = null;
+    voiceFunnelSentRef.current = false;
+    charFunnelSentRef.current = false;
+    planFunnelSentRef.current = false;
+    persistedDraftRef.current = false;
+    const fresh = createEmptyDraft();
+    dispatch({ type: 'RESET', draft: fresh });
+  }, [exportResolution]);
 
   // Auto-plan once on entering Plan when missing or stale (StrictMode-safe: ref set inside microtask)
   useEffect(() => {
@@ -1418,22 +1879,33 @@ export function FilmWizard() {
     });
   }, [analyzing, flushSaveNow]);
 
-  // Stepper pills allow backward navigation only; forward progression goes through explicit Next/Continue buttons
-  const handleSelectStep = useCallback((step: FilmStep) => {
-    const targetIdx = FILM_STEPS_ORDER.indexOf(step);
-    const currentIdx = FILM_STEPS_ORDER.indexOf(draftRef.current.step);
-    if (targetIdx < currentIdx) {
-      dispatch({ type: 'SET_STEP', step, now: Date.now() });
-    }
-  }, []);
+  // Stepper pills allow backward navigation only; guard leaving mid-export with confirmation
+  const handleSelectStep = useCallback(
+    (step: FilmStep) => {
+      const targetIdx = FILM_STEPS_ORDER.indexOf(step);
+      const currentIdx = FILM_STEPS_ORDER.indexOf(draftRef.current.step);
+      if (targetIdx < currentIdx) {
+        if (exporting) {
+          setPendingLeaveStep(step);
+          return;
+        }
+        dispatch({ type: 'SET_STEP', step, now: Date.now() });
+      }
+    },
+    [exporting]
+  );
 
   const handleRequestExit = useCallback(() => {
+    if (exporting) {
+      setPendingLeaveStep('exit');
+      return;
+    }
     if (isDraftMeaningful(draftRef.current)) {
       setLeaveOpen(true);
     } else {
       router.push('/');
     }
-  }, [router]);
+  }, [exporting, router]);
 
   const handleSaveAndExit = useCallback(async () => {
     await flushSaveNow();
@@ -1564,17 +2036,50 @@ export function FilmWizard() {
           onBack={() => dispatch({ type: 'SET_STEP', step: 'characters', now: Date.now() })}
           onCreate={handleCreateVideo}
         />
+      ) : state.draft.step === 'create' && state.draft.plan ? (
+        <CreateStep
+          plan={state.draft.plan}
+          voiceBlob={voiceBlob}
+          voiceFileName={state.draft.voice?.fileName}
+          language={state.draft.language}
+          deviceTier={deviceTier}
+          perfHistory={perfHistory}
+          webCodecsSupported={webCodecsSupported}
+          resolution={exportResolution}
+          gentle={gentleMode}
+          exporting={exporting}
+          previewActive={previewWebGLActive}
+          progress={exportProgress}
+          coolingSeconds={coolingSeconds}
+          hotPaused={hotPaused}
+          warnings={exportWarnings}
+          exportError={exportError}
+          resumeInfo={resumeInfo}
+          onChangeResolution={(res) => {
+            setExportResolution(res);
+            setExportError(null);
+          }}
+          onToggleGentle={setGentleMode}
+          onPreviewWebGLChange={setPreviewWebGLActive}
+          onStartExport={handleStartExport}
+          onCancelExport={handleCancelExport}
+          onHotPauseDecision={handleHotPauseDecision}
+          onDownloadVoice={handleDownloadVoice}
+          onBack={() => handleSelectStep('plan')}
+        />
       ) : (
-        <ComingNextStep
-          step={state.draft.step}
-          draft={state.draft}
-          onBack={() =>
-            dispatch({
-              type: 'SET_STEP',
-              step: state.draft.step === 'create' ? 'plan' : 'characters',
-              now: Date.now(),
-            })
-          }
+        <FilmDoneStep
+          videoBlob={finishedVideoBlob}
+          loadingVideo={loadingDoneVideo}
+          savedToList={savedVideoToList}
+          saveWarning={videoSaveWarning}
+          hasAudio={state.draft.export?.hasAudio}
+          audioCodec={state.draft.export?.audioCodec}
+          hasVoiceDownload={Boolean(voiceBlob)}
+          language={state.draft.language}
+          onDownloadVoice={handleDownloadVoice}
+          onMakeAnother={handleMakeAnother}
+          onBackToEdit={() => dispatch({ type: 'SET_STEP', step: 'plan', now: Date.now() })}
         />
       )}
 
@@ -1741,6 +2246,25 @@ export function FilmWizard() {
         cancelLabel="Stay here"
         onConfirm={handleSaveAndExit}
         onCancel={() => setLeaveOpen(false)}
+      />
+
+      <LeaveConfirmSheet
+        open={pendingLeaveStep !== null}
+        title="Stop exporting?"
+        message="Your MP4 export is still running. Leaving now will cancel this export."
+        confirmLabel="Stop export"
+        cancelLabel="Keep exporting"
+        onConfirm={() => {
+          const target = pendingLeaveStep;
+          setPendingLeaveStep(null);
+          handleCancelExport();
+          if (target === 'exit') {
+            void handleSaveAndExit();
+          } else if (target) {
+            dispatch({ type: 'SET_STEP', step: target, now: Date.now() });
+          }
+        }}
+        onCancel={() => setPendingLeaveStep(null)}
       />
     </div>
   );

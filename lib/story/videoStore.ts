@@ -11,6 +11,8 @@ export interface StoryVideoRecord {
   createdAt: string;
   sizeBytes: number;
   resId: string;
+  source?: 'story' | 'film';
+  title?: string;
 }
 
 export type PutStoryVideoResult =
@@ -54,6 +56,8 @@ export async function putStoryVideo(args: {
   blob: Blob;
   resId: string;
   createdAt?: string;
+  source?: 'story' | 'film';
+  title?: string;
 }): Promise<PutStoryVideoResult> {
   if (!args.projectId) return { ok: false, reason: 'error' };
   if (typeof indexedDB === 'undefined') {
@@ -70,6 +74,8 @@ export async function putStoryVideo(args: {
       createdAt: args.createdAt ?? new Date().toISOString(),
       sizeBytes: args.blob.size,
       resId: args.resId,
+      ...(args.source ? { source: args.source } : {}),
+      ...(args.title ? { title: args.title.slice(0, 80) } : {}),
     };
 
     await new Promise<void>((resolve, reject) => {
@@ -213,6 +219,8 @@ export interface StoryVideoMetaItem {
   sizeBytes: number;
   resId: string;
   mime: 'video/mp4';
+  source?: 'story' | 'film';
+  title?: string;
 }
 
 /**
@@ -245,6 +253,8 @@ export async function listStoryVideos(): Promise<StoryVideoMetaItem[]> {
                 : 0,
             resId: typeof rec.resId === 'string' ? rec.resId : '',
             mime: 'video/mp4',
+            ...(rec.source === 'story' || rec.source === 'film' ? { source: rec.source } : {}),
+            ...(typeof rec.title === 'string' && rec.title.trim() ? { title: rec.title } : {}),
           });
         }
         cursor.continue();
