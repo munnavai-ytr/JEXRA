@@ -15,7 +15,7 @@ import {
   Users,
   Wand2,
 } from 'lucide-react';
-import { hydrateLabCharacters } from '@/lib/lab/hydrate';
+import { hydrateLabAnimations, hydrateLabCharacters } from '@/lib/lab/hydrate';
 import { getLabSections, type LabSectionId } from '@/lib/lab/sections';
 import { LabOwnerGate } from './LabOwnerGate';
 import { LabTopBar } from './LabTopBar';
@@ -36,16 +36,18 @@ function LabHomeInner() {
   const searchParams = useSearchParams();
   const sectionParam = searchParams.get('section') as LabSectionId | null;
   const [charCount, setCharCount] = useState(7);
+  const [animCount, setAnimCount] = useState(38);
 
   const reload = useCallback(() => {
     void hydrateLabCharacters().then((list) => setCharCount(list.length));
+    void hydrateLabAnimations().then((list) => setAnimCount(list.length));
   }, []);
 
   useEffect(() => {
     reload();
   }, [reload]);
 
-  const sections = getLabSections(charCount);
+  const sections = getLabSections(charCount, animCount);
   const selectedPlaceholder = sectionParam
     ? sections.find((s) => s.id === sectionParam && !s.active)
     : undefined;
@@ -53,7 +55,7 @@ function LabHomeInner() {
   if (selectedPlaceholder) {
     const Icon = SECTION_ICONS[selectedPlaceholder.id];
     return (
-      <div className="max-w-3xl mx-auto space-y-5 pb-12">
+      <div className="max-w-3xl mx-auto space-y-5 pb-[calc(7rem+env(safe-area-inset-bottom))] sm:pb-12">
         <LabTopBar
           title={selectedPlaceholder.title}
           subtitle="Coming in the next update"
@@ -106,7 +108,7 @@ function LabHomeInner() {
   }
 
   return (
-    <div className="max-w-4xl mx-auto space-y-5 pb-12">
+    <div className="max-w-4xl mx-auto space-y-5 pb-[calc(7rem+env(safe-area-inset-bottom))] sm:pb-12">
       <LabTopBar
         title="Engine Lab"
         subtitle="Owner-only library foundation"

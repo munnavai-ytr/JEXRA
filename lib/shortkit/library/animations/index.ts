@@ -1,0 +1,45 @@
+export {
+  ANIM_CATEGORIES,
+  ANIM_CLIP_VERSION,
+  ANIM_EASES,
+  ANIM_FPS,
+  ANIM_ID_RE,
+  ANIM_NEUTRAL_BASE,
+  ANIM_PROPS,
+  AnimClipDefSchema,
+  applyClip,
+  easeValue,
+  parseAnimClip,
+  sampleClip,
+  type AnimCategory,
+  type AnimClipDef,
+  type AnimClipIssue,
+  type AnimEase,
+  type AnimFootTarget,
+  type AnimHeadOffset,
+  type AnimHipOffset,
+  type AnimKey,
+  type AnimPropHint,
+  type ClipPose,
+} from './clip';
+
+export {
+  RIG_PROFILES,
+  checkClip,
+  checkClipAllRigs,
+  type CheckIssue,
+  type CheckResult,
+  type RigProfile,
+} from './check';
+
+export {
+  BUILTIN_ANIM_CLIPS,
+  clearCustomAnimClips,
+  getAnimClip,
+  getAnimClipsByCategory,
+  isBuiltinAnimClip,
+  listAnimClips,
+  registerAnimClip,
+  unregisterAnimClip,
+  type RegisterAnimClipResult,
+} from './registry';

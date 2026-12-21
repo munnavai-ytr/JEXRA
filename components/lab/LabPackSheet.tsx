@@ -10,45 +10,78 @@ import {
   X,
 } from 'lucide-react';
 import {
+  ANIM_PACK_EXPORT_FILENAME,
   PACK_EXPORT_FILENAME,
+  exportAnimationsPack,
   exportCharactersPack,
+  parseAndValidateAnimationsPack,
   parseAndValidateCharactersPack,
+  serializeAnimationsPack,
   serializeCharactersPack,
-  type PackImportResult,
+  type PackItemError,
 } from '@/lib/lab/pack';
-import { importCustomCharactersToStore } from '@/lib/lab/hydrate';
-import { listCharacters } from '@/lib/shortkit/library';
+import { importCustomAnimClipsToStore, importCustomCharactersToStore } from '@/lib/lab/hydrate';
+import { listAnimClips, listCharacters } from '@/lib/shortkit/library';
 
 export interface LabPackSheetProps {
   open: boolean;
   onClose: () => void;
   onChanged?: () => void;
+  defaultKind?: 'characters' | 'animations';
 }
 
-export function LabPackSheet({ open, onClose, onChanged }: LabPackSheetProps) {
+interface UnifiedImportSummary {
+  ok: boolean;
+  fatalError?: string;
+  total: number;
+  skipped: PackItemError[];
+}
+
+export function LabPackSheet({
+  open,
+  onClose,
+  onChanged,
+  defaultKind = 'characters',
+}: LabPackSheetProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [kind, setKind] = useState<'characters' | 'animations'>(defaultKind);
   const [includeBuiltin, setIncludeBuiltin] = useState(false);
   const [exportNote, setExportNote] = useState<string | null>(null);
-  const [importResult, setImportResult] = useState<PackImportResult | null>(null);
+  const [importResult, setImportResult] = useState<UnifiedImportSummary | null>(null);
   const [importedCount, setImportedCount] = useState<number>(0);
   const [busy, setBusy] = useState(false);
 
   if (!open) return null;
 
+  const isAnim = kind === 'animations';
+  const filename = isAnim ? ANIM_PACK_EXPORT_FILENAME : PACK_EXPORT_FILENAME;
+
+  const switchKind = (next: 'characters' | 'animations') => {
+    setKind(next);
+    setExportNote(null);
+    setImportResult(null);
+    setImportedCount(0);
+  };
+
   const handleExport = () => {
-    const all = listCharacters();
-    const pack = exportCharactersPack(all, { includeBuiltin });
-    const json = serializeCharactersPack(pack);
+    const json = isAnim
+      ? serializeAnimationsPack(exportAnimationsPack(listAnimClips(), { includeBuiltin }))
+      : serializeCharactersPack(exportCharactersPack(listCharacters(), { includeBuiltin }));
+    const count = isAnim
+      ? exportAnimationsPack(listAnimClips(), { includeBuiltin }).items.length
+      : exportCharactersPack(listCharacters(), { includeBuiltin }).items.length;
+
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = PACK_EXPORT_FILENAME;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    setExportNote(`Exported ${pack.items.length} character${pack.items.length === 1 ? '' : 's'}.`);
+    const noun = isAnim ? 'clip' : 'character';
+    setExportNote(`Exported ${count} ${noun}${count === 1 ? '' : 's'}.`);
   };
 
   const handleFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -63,30 +96,56 @@ export function LabPackSheet({ open, onClose, onChanged }: LabPackSheetProps) {
 
     try {
       const text = await file.text();
-      const current = listCharacters();
-      const builtinIds = new Set(current.filter((c) => c.source === 'builtin').map((c) => c.id));
-      const existingCustomIds = new Set(
-        current.filter((c) => c.source === 'custom').map((c) => c.id)
-      );
-
-      const res = parseAndValidateCharactersPack(text, {
-        builtinIds,
-        existingCustomIds,
-        fileSizeBytes: file.size,
-      });
-      setImportResult(res);
-
-      if (res.ok && res.valid.length > 0) {
-        const added = await importCustomCharactersToStore(res.valid);
-        setImportedCount(added.length);
-        onChanged?.();
+      if (isAnim) {
+        const current = listAnimClips();
+        const builtinIds = new Set(current.filter((c) => c.source === 'builtin').map((c) => c.id));
+        const existingCustomIds = new Set(
+          current.filter((c) => c.source === 'custom').map((c) => c.id)
+        );
+        const res = parseAndValidateAnimationsPack(text, {
+          builtinIds,
+          existingCustomIds,
+          fileSizeBytes: file.size,
+        });
+        setImportResult({
+          ok: res.ok,
+          fatalError: res.fatalError,
+          total: res.total,
+          skipped: res.skipped,
+        });
+        if (res.ok && res.valid.length > 0) {
+          const added = await importCustomAnimClipsToStore(res.valid);
+          setImportedCount(added.length);
+          onChanged?.();
+        }
+      } else {
+        const current = listCharacters();
+        const builtinIds = new Set(current.filter((c) => c.source === 'builtin').map((c) => c.id));
+        const existingCustomIds = new Set(
+          current.filter((c) => c.source === 'custom').map((c) => c.id)
+        );
+        const res = parseAndValidateCharactersPack(text, {
+          builtinIds,
+          existingCustomIds,
+          fileSizeBytes: file.size,
+        });
+        setImportResult({
+          ok: res.ok,
+          fatalError: res.fatalError,
+          total: res.total,
+          skipped: res.skipped,
+        });
+        if (res.ok && res.valid.length > 0) {
+          const added = await importCustomCharactersToStore(res.valid);
+          setImportedCount(added.length);
+          onChanged?.();
+        }
       }
     } catch {
       setImportResult({
         ok: false,
         fatalError: 'Could not read the selected file.',
         total: 0,
-        valid: [],
         skipped: [],
       });
     } finally {
@@ -103,7 +162,7 @@ export function LabPackSheet({ open, onClose, onChanged }: LabPackSheetProps) {
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md rounded-t-[24px] sm:rounded-[24px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-5 space-y-5 max-h-[85vh] overflow-y-auto"
+        className="w-full max-w-md rounded-t-[24px] sm:rounded-[24px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-5 space-y-4 max-h-[85vh] overflow-y-auto pb-[calc(1.25rem+env(safe-area-inset-bottom))]"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3">
@@ -116,7 +175,7 @@ export function LabPackSheet({ open, onClose, onChanged }: LabPackSheetProps) {
                 Library pack
               </h2>
               <p className="text-xs text-[var(--jx-text-2)]">
-                Export or import characters as JSON (max 2 MB, 200 items).
+                Export or import JSON packs (max 2 MB, 200 items).
               </p>
             </div>
           </div>
@@ -130,12 +189,29 @@ export function LabPackSheet({ open, onClose, onChanged }: LabPackSheetProps) {
           </button>
         </div>
 
+        <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[var(--jx-surface-2)] p-1 border border-[var(--jx-border)]">
+          {(['characters', 'animations'] as const).map((k) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => switchKind(k)}
+              className={`min-h-[40px] rounded-lg text-xs font-semibold capitalize transition-colors ${
+                kind === k
+                  ? 'jexra-gradient'
+                  : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
+              }`}
+            >
+              {k}
+            </button>
+          ))}
+        </div>
+
         {/* Export */}
         <section className="rounded-2xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-4 space-y-3">
           <div className="space-y-0.5">
             <h3 className="text-sm font-semibold text-[var(--jx-text)]">Export pack</h3>
             <p className="text-xs text-[var(--jx-text-2)] leading-[1.5]">
-              Downloads <span className="font-mono text-[11px]">{PACK_EXPORT_FILENAME}</span>.
+              Downloads <span className="font-mono text-[11px]">{filename}</span>.
             </p>
           </div>
           <label className="flex items-center gap-2.5 min-h-[44px] cursor-pointer text-xs text-[var(--jx-text)]">
@@ -145,7 +221,7 @@ export function LabPackSheet({ open, onClose, onChanged }: LabPackSheetProps) {
               onChange={(e) => setIncludeBuiltin(e.target.checked)}
               className="w-4 h-4 rounded accent-[var(--jx-accent)]"
             />
-            <span>Include built-in characters</span>
+            <span>Include built-in {isAnim ? 'clips' : 'characters'}</span>
           </label>
           <button
             type="button"
@@ -168,7 +244,7 @@ export function LabPackSheet({ open, onClose, onChanged }: LabPackSheetProps) {
           <div className="space-y-0.5">
             <h3 className="text-sm font-semibold text-[var(--jx-text)]">Import pack</h3>
             <p className="text-xs text-[var(--jx-text-2)] leading-[1.5]">
-              Validates every character. Built-in and duplicate IDs are skipped safely.
+              Validates every {isAnim ? 'clip' : 'character'}. Built-in and duplicate IDs are skipped safely.
             </p>
           </div>
           <input

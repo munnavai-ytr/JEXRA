@@ -18,6 +18,8 @@ import {
   talk,
 } from '../../kit/character/motion';
 import type { WordCue } from '../types';
+import { applyClip, sampleClip, type AnimClipDef } from '../../library/animations/clip';
+import { getAnimClip } from '../../library/animations/registry';
 
 export type Action =
   | { type: 'stand'; f0: number; f1: number; at: V3; face?: number }
@@ -41,7 +43,19 @@ export type Action =
   | { type: 'idle'; f0: number; f1: number }
   | { type: 'blink'; f0: number; f1?: number }
   | { type: 'talk'; f0: number; f1: number; words: WordCue[] }
-  | { type: 'face'; f0: number; f1: number; to: Face };
+  | { type: 'face'; f0: number; f1: number; to: Face }
+  | {
+      type: 'clip';
+      f0: number;
+      f1: number;
+      id: string;
+      loop?: boolean;
+      speed?: number;
+      from?: V3;
+      to?: V3;
+      at?: V3;
+      face?: number;
+    };
 
 export interface ActorTrack {
   id: string;
@@ -117,6 +131,17 @@ export function actorGroundD(track: ActorTrack, F: number): number {
       }
     } else if (act.type === 'sit' && f >= act.f0) {
       groundM = act.seat[1];
+    } else if (act.type === 'clip') {
+      if (act.from && act.to) {
+        if (f >= act.f0 && f <= act.f1) {
+          const u = clamp((f - act.f0) / Math.max(1, act.f1 - act.f0));
+          groundM = mix(act.from[1], act.to[1], u);
+        } else if (f > act.f1) {
+          groundM = act.to[1];
+        }
+      } else if (act.at && f >= act.f0) {
+        groundM = act.at[1];
+      }
     }
   }
   return groundM / dScale;
@@ -207,6 +232,11 @@ export function actorPose(track: ActorTrack, F: number, camMid: V3): Pose3 {
 
   let activeWalk: ReturnType<typeof computeWalkAt> | null = null;
   let activeSit: Extract<Action, { type: 'sit' }> | null = null;
+  let activeClip: {
+    act: Extract<Action, { type: 'clip' }>;
+    def: AnimClipDef;
+    heldAtEnd: boolean;
+  } | null = null;
 
   for (const act of sorted) {
     if (act.type === 'stand') {
@@ -239,6 +269,34 @@ export function actorPose(track: ActorTrack, F: number, camMid: V3): Pose3 {
       if (f >= act.f0) {
         const k = ramp(f, act.f0, Math.max(act.f0 + 1, act.f1));
         baseTurn = mixAngle(baseTurn, act.toFace, k);
+      }
+    } else if (act.type === 'clip') {
+      const def = getAnimClip(act.id);
+      if (def) {
+        if (f >= act.f0 && f <= act.f1) {
+          if (def.travel && act.from && act.to) {
+            const u = clamp((f - act.f0) / Math.max(1, act.f1 - act.f0));
+            posM = mix3(act.from, act.to, u);
+            const heading = towardsXZ([act.from[0], act.from[2]], [act.to[0], act.to[2]]);
+            const turnIn = ramp(f, act.f0, act.f0 + Math.min(8, (act.f1 - act.f0) * 0.2));
+            baseTurn = mixAngle(baseTurn, heading, turnIn);
+          } else if (act.at) {
+            posM = [...act.at];
+          }
+          if (act.face !== undefined) baseTurn = act.face;
+          activeClip = { act, def, heldAtEnd: false };
+        } else if (f > act.f1) {
+          if (def.travel && act.from && act.to) {
+            posM = [...act.to];
+            baseTurn = towardsXZ([act.from[0], act.from[2]], [act.to[0], act.to[2]]);
+          } else if (act.at) {
+            posM = [...act.at];
+          }
+          if (act.face !== undefined) baseTurn = act.face;
+          if (!def.loop && !def.endsNeutral) {
+            activeClip = { act, def, heldAtEnd: true };
+          }
+        }
       }
     }
   }
@@ -407,7 +465,7 @@ export function actorPose(track: ActorTrack, F: number, camMid: V3): Pose3 {
   const dl = (r: number, u: number, fr: number): V3 =>
     local([0, 0, 0], baseTurn, r, u, fr);
 
-  return {
+  const pose: Pose3 = {
     hips,
     turn: baseTurn,
     lean,
@@ -429,4 +487,26 @@ export function actorPose(track: ActorTrack, F: number, camMid: V3): Pose3 {
     kneePoleL: dl(-0.25, 0, 1),
     face,
   };
+
+  if (activeClip) {
+    const { act, def, heldAtEnd } = activeClip;
+    const speed = act.speed ?? 1;
+    const loop = heldAtEnd ? false : (act.loop ?? def.loop);
+    const localF = heldAtEnd ? def.frames : (f - act.f0) * speed;
+    const clipPose = sampleClip(def, localF, { loop });
+    const atD: [number, number] = [m2d(posM[0]), m2d(posM[2])];
+    const groundD = m2d(posM[1]);
+    const applied = applyClip(pose, clipPose, {
+      turn0: baseTurn,
+      hips0: [atD[0], groundD + 1.21, atD[1]],
+      floorY: groundD,
+      baseFace: face,
+    });
+    return {
+      ...applied,
+      face: { ...applied.face, blink: Math.max(applied.face.blink ?? 0, blinkVal) },
+    };
+  }
+
+  return pose;
 }

@@ -7,6 +7,9 @@ import { buildCharacter, disposeCharacter, clearCharacterCaches } from '../short
 import { clearHatCaches } from '../shortkit/kit/character/hats';
 import type { Face, Pose3, V3 } from '../shortkit/kit/character/skeleton';
 import type { CharacterDef } from '../shortkit/library/character';
+import type { AnimPropHint } from '../shortkit/library/animations/clip';
+
+export type LabCameraPreset = 'front' | 'threeQuarter' | 'side' | 'close';
 
 export const LAB_STUDIO_BG = '#E9E5DF';
 export const LAB_STUDIO_LIGHT: V3 = [0.65, 0.85, 0.72];
@@ -57,6 +60,13 @@ export function detectWebGLAvailable(): boolean {
   }
 }
 
+export interface RenderPoseOptions {
+  poseOverride?: Pose3;
+  cameraPreset?: LabCameraPreset;
+  cameraYaw?: number;
+  propHint?: AnimPropHint | null;
+}
+
 export interface StudioStageHandle {
   canvas: HTMLCanvasElement;
   renderer: THREE.WebGLRenderer;
@@ -68,7 +78,8 @@ export interface StudioStageHandle {
     face: Face,
     turn: number,
     sway?: number,
-    pitch?: number
+    pitch?: number,
+    opts?: RenderPoseOptions
   ) => void;
   dispose: () => void;
 }
@@ -130,6 +141,20 @@ export function createLabStudioStage(opts: {
   canvas.addEventListener('webglcontextlost', handleContextLost, false);
 
   let currentChar: THREE.Object3D | null = null;
+  let currentProp: THREE.Object3D | null = null;
+
+  const disposeObject = (obj: THREE.Object3D) => {
+    obj.traverse((child) => {
+      if (child instanceof THREE.Mesh) {
+        child.geometry.dispose();
+        if (Array.isArray(child.material)) {
+          for (const m of child.material) m.dispose();
+        } else {
+          child.material.dispose();
+        }
+      }
+    });
+  };
 
   const clearCurrentChar = () => {
     if (currentChar) {
@@ -137,6 +162,82 @@ export function createLabStudioStage(opts: {
       disposeCharacter(currentChar);
       currentChar = null;
     }
+    if (currentProp) {
+      scene.remove(currentProp);
+      disposeObject(currentProp);
+      currentProp = null;
+    }
+  };
+
+  const buildPlaceholderProp = (hint: AnimPropHint, pose: Pose3): THREE.Object3D => {
+    const mid: V3 = [
+      (pose.handR[0] + pose.handL[0]) * 0.5,
+      (pose.handR[1] + pose.handL[1]) * 0.5,
+      (pose.handR[2] + pose.handL[2]) * 0.5,
+    ];
+    const mat = (hex: string) => new THREE.MeshBasicMaterial({ color: hex });
+    const g = new THREE.Group();
+
+    if (hint === 'box' || hint === 'bag') {
+      const mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(0.56, hint === 'box' ? 0.44 : 0.52, 0.42),
+        mat(hint === 'box' ? '#B98756' : '#C84B31')
+      );
+      g.position.set(mid[0], mid[1], mid[2] + 0.08);
+      g.add(mesh);
+    } else if (hint === 'ball') {
+      const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.2, 16, 12), mat('#E76F51'));
+      g.position.set(pose.handR[0], pose.handR[1] + 0.04, pose.handR[2]);
+      g.add(mesh);
+    } else if (hint === 'hammer') {
+      const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.04, 0.72, 10), mat('#7C5A3B'));
+      handle.position.y = 0.28;
+      const head = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.14, 0.14), mat('#64748B'));
+      head.position.y = 0.62;
+      g.add(handle, head);
+      g.position.set(pose.handR[0], pose.handR[1], pose.handR[2]);
+      g.rotation.x = 0.35;
+    } else if (hint === 'pot' || hint === 'bucket') {
+      const cyl = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.28, 0.22, 0.36, 16),
+        mat(hint === 'pot' ? '#475569' : '#3B82F6')
+      );
+      g.position.set(mid[0], mid[1] - 0.06, mid[2] + 0.06);
+      g.add(cyl);
+    } else if (hint === 'phone') {
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.28, 0.04), mat('#1E293B'));
+      g.position.set(mid[0], mid[1] + 0.04, mid[2]);
+      g.rotation.x = -0.5;
+      g.add(mesh);
+    } else if (hint === 'binoculars') {
+      const tubeL = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.075, 0.24, 12).rotateX(Math.PI / 2), mat('#334155'));
+      tubeL.position.x = -0.09;
+      const tubeR = tubeL.clone();
+      tubeR.position.x = 0.09;
+      g.add(tubeL, tubeR);
+      g.position.set(mid[0], mid[1], mid[2] + 0.08);
+    } else if (hint === 'ladder') {
+      const railL = new THREE.Mesh(new THREE.BoxGeometry(0.07, 3.8, 0.07), mat('#9A6B3F'));
+      railL.position.set(-0.38, 1.9, 0.78);
+      const railR = railL.clone();
+      railR.position.x = 0.38;
+      g.add(railL, railR);
+      for (let i = 0; i < 6; i++) {
+        const rung = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.06, 0.06), mat('#B58352'));
+        rung.position.set(0, 0.45 + i * 0.6, 0.78);
+        g.add(rung);
+      }
+    } else if (hint === 'steeringWheel') {
+      const wheel = new THREE.Mesh(new THREE.TorusGeometry(0.26, 0.04, 10, 20), mat('#334155'));
+      g.position.set(mid[0], mid[1], mid[2] + 0.08);
+      g.add(wheel);
+    } else if (hint === 'chair') {
+      const seat = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.1, 0.85), mat('#9A6B3F'));
+      seat.position.set(0, 0.88, -0.05);
+      g.add(seat);
+    }
+
+    return g;
   };
 
   return {
@@ -145,17 +246,42 @@ export function createLabStudioStage(opts: {
     scene,
     camera,
     ctxId,
-    renderCharacterFrame(def, face, turn, sway = 0, pitch = 0.08) {
+    renderCharacterFrame(def, face, turn, sway = 0, pitch = 0.08, opts) {
       clearCurrentChar();
       const sizeScale = def.style.size ?? 1;
-      const targetY = 1.62 * sizeScale;
-      const dist = 5.65 * Math.max(0.86, Math.min(1.18, sizeScale));
+      const preset = opts?.cameraPreset;
+      let targetY = 1.76 * sizeScale;
+      let dist = 6.55 * Math.max(0.86, Math.min(1.22, sizeScale));
+      let camYaw = opts?.cameraYaw ?? 0;
+
+      if (preset === 'front') {
+        camYaw = 0;
+        targetY = 1.74 * sizeScale;
+        dist = 6.7 * Math.max(0.86, Math.min(1.22, sizeScale));
+      } else if (preset === 'threeQuarter') {
+        camYaw = 0.68;
+        targetY = 1.74 * sizeScale;
+        dist = 6.85 * Math.max(0.86, Math.min(1.22, sizeScale));
+      } else if (preset === 'side') {
+        camYaw = Math.PI / 2;
+        targetY = 1.74 * sizeScale;
+        dist = 6.85 * Math.max(0.86, Math.min(1.22, sizeScale));
+      } else if (preset === 'close') {
+        camYaw = opts?.cameraYaw ?? 0.25;
+        targetY = 2.02 * sizeScale;
+        dist = 4.65 * Math.max(0.88, Math.min(1.2, sizeScale));
+      }
+
       const cp = Math.cos(pitch);
       const sp = Math.sin(pitch);
-      camera.position.set(0, targetY + dist * sp, dist * cp);
+      camera.position.set(
+        dist * cp * Math.sin(camYaw),
+        targetY + dist * sp,
+        dist * cp * Math.cos(camYaw)
+      );
       camera.lookAt(0, targetY, 0);
 
-      const pose = buildIdlePose(face, turn, sway);
+      const pose = opts?.poseOverride ?? buildIdlePose(face, turn, sway);
       const charGroup = buildCharacter(pose, def.style, {
         cam: [camera.position.x, camera.position.y, camera.position.z],
         light: LAB_STUDIO_LIGHT,
@@ -165,6 +291,13 @@ export function createLabStudioStage(opts: {
       });
       scene.add(charGroup);
       currentChar = charGroup;
+
+      if (opts?.propHint) {
+        const propObj = buildPlaceholderProp(opts.propHint, pose);
+        scene.add(propObj);
+        currentProp = propObj;
+      }
+
       renderer.render(scene, camera);
     },
     dispose() {

@@ -38,3 +38,39 @@ export async function removeCustomCharacterFromStore(id: string): Promise<void> 
   const { unregisterCharacter } = await import('../shortkit/library');
   unregisterCharacter(id);
 }
+
+export async function hydrateLabAnimations() {
+  const { clearCustomAnimClips, listAnimClips, registerAnimClip } = await import(
+    '../shortkit/library/animations'
+  );
+  const { loadStoredCustomAnims } = await import('./db');
+  const stored = await loadStoredCustomAnims();
+  clearCustomAnimClips();
+  for (const raw of stored) {
+    registerAnimClip(raw);
+  }
+  return listAnimClips();
+}
+
+export async function importCustomAnimClipsToStore(
+  clips: readonly import('../shortkit/library/animations').AnimClipDef[]
+) {
+  const { registerAnimClip } = await import('../shortkit/library/animations');
+  const { saveStoredCustomAnim } = await import('./db');
+  const added: import('../shortkit/library/animations').AnimClipDef[] = [];
+  for (const clip of clips) {
+    const res = registerAnimClip({ ...clip, source: 'custom' });
+    if (res.ok) {
+      await saveStoredCustomAnim(res.clip);
+      added.push(res.clip);
+    }
+  }
+  return added;
+}
+
+export async function removeCustomAnimClipFromStore(id: string): Promise<void> {
+  const { deleteStoredCustomAnim } = await import('./db');
+  await deleteStoredCustomAnim(id);
+  const { unregisterAnimClip } = await import('../shortkit/library/animations');
+  unregisterAnimClip(id);
+}

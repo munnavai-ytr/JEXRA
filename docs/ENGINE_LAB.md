@@ -6,7 +6,7 @@ Owner-only library workbench inside JEXRA (`/lab`), gated by the exact same `isA
 | Section | Route | Status in E1 |
 | --- | --- | --- |
 | **Characters** | `/lab/characters`, `/lab/characters/[id]` | **Active** — 7 built-in characters + local custom pack import/export |
-| **Animations** | `/lab?section=animations` | Placeholder (read-only count of `ACT`) |
+| **Animations** | `/lab/animations`, `/lab/animations/[id]` | **Active (E2)** — 38 built-in clips, checker, player, local notes & pack import/export |
 | **Camera** | `/lab?section=camera` | Placeholder (read-only count of `MOVE`) |
 | **Effects** | `/lab?section=effects` | Placeholder |
 | **Props** | `/lab?section=props` | Placeholder |
@@ -79,7 +79,8 @@ What the reference style needs vs. what `lib/shortkit/kit/character/**` currentl
 - **True body proportions** (`wide`, `tall`, `strong`, `elder` posture) — `skeleton.ts` only scales uniformly via `style.size` and bean width via `style.width`.
 
 ## Roadmap
-- **E2**: Animations library (reusable poses, walks, acts, reactions)
+- **E2**: Animations library (reusable poses, walks, acts, reactions) — **Done (see `docs/ANIMATION_LIBRARY.md`)**
+- **E2.5**: Hook reviewed animation clips into ShortSpec & film flow
 - **E3**: Camera moves & comic/atmosphere effects
 - **E4**: Hero props & explainer inserts (diagrams, counters, signs, HUD)
 - **E5**: Modular 3D locations kit & lighting moods

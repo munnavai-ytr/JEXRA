@@ -171,7 +171,7 @@ function CharacterViewerInner({ characterId }: { characterId: string }) {
 
   if (loading) {
     return (
-      <div className="max-w-3xl mx-auto space-y-4 pb-12">
+      <div className="max-w-3xl mx-auto space-y-4 pb-[calc(7rem+env(safe-area-inset-bottom))] sm:pb-12">
         <LabTopBar title="Character" backHref="/lab/characters" backLabel="Back to Characters" />
         <div className="rounded-[22px] bg-[var(--jx-surface)] border border-[var(--jx-border)] h-80 animate-pulse" />
       </div>
@@ -180,7 +180,7 @@ function CharacterViewerInner({ characterId }: { characterId: string }) {
 
   if (!def) {
     return (
-      <div className="max-w-3xl mx-auto space-y-4 pb-12">
+      <div className="max-w-3xl mx-auto space-y-4 pb-[calc(7rem+env(safe-area-inset-bottom))] sm:pb-12">
         <LabTopBar title="Not found" backHref="/lab/characters" backLabel="Back to Characters" />
         <div className="rounded-[22px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-8 text-center space-y-2">
           <p className="text-sm font-semibold text-[var(--jx-text)]">
@@ -197,7 +197,7 @@ function CharacterViewerInner({ characterId }: { characterId: string }) {
   const bodySpec = BODY_PRESETS[def.body];
 
   return (
-    <div className="max-w-3xl mx-auto space-y-4 pb-12">
+    <div className="max-w-3xl mx-auto space-y-4 pb-[calc(7rem+env(safe-area-inset-bottom))] sm:pb-12">
       <LabTopBar
         title={def.name}
         subtitle={`${def.id} · ${def.source}`}

@@ -11,6 +11,8 @@ export interface LabTopBarProps {
   backHref: string;
   backLabel?: string;
   onPackChanged?: () => void;
+  defaultPackKind?: 'characters' | 'animations';
+  extraAction?: React.ReactNode;
 }
 
 export function LabTopBar({
@@ -19,13 +21,15 @@ export function LabTopBar({
   backHref,
   backLabel = 'Back',
   onPackChanged,
+  defaultPackKind = 'characters',
+  extraAction,
 }: LabTopBarProps) {
   const [packOpen, setPackOpen] = useState(false);
 
   return (
     <>
-      <header className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
+      <header className="flex items-center justify-between gap-2 sm:gap-3">
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
           <Link
             href={backHref}
             aria-label={backLabel}
@@ -45,21 +49,25 @@ export function LabTopBar({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setPackOpen(true)}
-          className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] hover:border-[var(--jx-accent)]/50 inline-flex items-center gap-1.5 shrink-0"
-        >
-          <Package className="w-4 h-4 text-[var(--jx-accent)]" />
-          <span className="hidden sm:inline">Library pack</span>
-          <span className="sm:hidden">Pack</span>
-        </button>
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {extraAction}
+          <button
+            type="button"
+            onClick={() => setPackOpen(true)}
+            className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] hover:border-[var(--jx-accent)]/50 inline-flex items-center gap-1.5 shrink-0"
+          >
+            <Package className="w-4 h-4 text-[var(--jx-accent)]" />
+            <span className="hidden sm:inline">Library pack</span>
+            <span className="sm:hidden">Pack</span>
+          </button>
+        </div>
       </header>
 
       <LabPackSheet
         open={packOpen}
         onClose={() => setPackOpen(false)}
         onChanged={onPackChanged}
+        defaultKind={defaultPackKind}
       />
     </>
   );

@@ -84,7 +84,7 @@ function CharactersLibraryInner() {
   }, [characters, query, tagFilter, bodyFilter]);
 
   return (
-    <div className="max-w-5xl mx-auto space-y-4 pb-12">
+    <div className="max-w-5xl mx-auto space-y-4 pb-[calc(7rem+env(safe-area-inset-bottom))] sm:pb-12">
       <LabTopBar
         title="Characters"
         subtitle={`${characters.length} character${characters.length === 1 ? '' : 's'}`}
@@ -179,7 +179,7 @@ function CharactersLibraryInner() {
                   webglUnavailable={webglUnavailable}
                 />
                 <span
-                  className={`absolute top-2 right-2 rounded-lg px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                  className={`absolute bottom-2 left-2 rounded-lg px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
                     def.source === 'builtin'
                       ? 'bg-black/60 text-white'
                       : 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'

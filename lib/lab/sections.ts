@@ -1,6 +1,6 @@
 import { SET_LIST } from '../shortkit/engine/sets/registry';
-import { EXPRESSION_IDS, listCharacters } from '../shortkit/library';
-import { ACT, MOVE, TRANSITION } from '../shortkit/spec/schema';
+import { EXPRESSION_IDS, listAnimClips, listCharacters } from '../shortkit/library';
+import { MOVE, TRANSITION } from '../shortkit/spec/schema';
 
 export type LabSectionId =
   | 'characters'
@@ -23,8 +23,9 @@ export interface LabSectionInfo {
   readOnlyItems?: readonly string[];
 }
 
-export function getLabSections(characterCount?: number): LabSectionInfo[] {
+export function getLabSections(characterCount?: number, animCount?: number): LabSectionInfo[] {
   const chars = characterCount ?? listCharacters().length;
+  const anims = animCount ?? listAnimClips().length;
   const setNames = SET_LIST.map((s) => s.id);
 
   return [
@@ -39,11 +40,10 @@ export function getLabSections(characterCount?: number): LabSectionInfo[] {
     {
       id: 'animations',
       title: 'Animations',
-      description: 'Reusable body acts, walks, and reactions.',
-      href: '/lab?section=animations',
-      active: false,
-      countLabel: `${ACT.length} engine acts`,
-      readOnlyItems: ACT,
+      description: 'Data-driven character clips, quality checks, and review player.',
+      href: '/lab/animations',
+      active: true,
+      countLabel: `${anims} clips`,
     },
     {
       id: 'camera',
