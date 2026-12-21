@@ -8,6 +8,7 @@ import {
   Activity,
   ArrowLeft,
   CheckCheck,
+  FlaskConical,
   LayoutDashboard,
   Loader2,
   LogOut,
@@ -350,6 +351,14 @@ export function AdminDashboard() {
           <div className="hidden sm:block mr-1">
             <BrandMark size="sm" />
           </div>
+
+          <Link
+            href="/lab"
+            className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] hover:border-[var(--jx-accent)]/50 inline-flex items-center gap-1.5"
+          >
+            <FlaskConical className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+            <span>Engine Lab</span>
+          </Link>
 
           <button
             type="button"

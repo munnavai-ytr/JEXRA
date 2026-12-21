@@ -1,0 +1,203 @@
+import { parseCharacterDef, type CharacterDef } from '../shortkit/library/character';
+
+export const PACK_FORMAT = 'jexra-library-pack' as const;
+export const PACK_VERSION = 1 as const;
+export const PACK_KIND_CHARACTERS = 'characters' as const;
+export const PACK_MAX_BYTES = 2 * 1024 * 1024; // 2 MB
+export const PACK_MAX_ITEMS = 200;
+export const PACK_EXPORT_FILENAME = 'Jexra characters pack.json';
+
+export interface CharacterPack {
+  format: typeof PACK_FORMAT;
+  version: typeof PACK_VERSION;
+  kind: typeof PACK_KIND_CHARACTERS;
+  createdAt: string;
+  items: CharacterDef[];
+}
+
+export interface PackItemError {
+  index: number;
+  id?: string;
+  reason: 'invalid' | 'builtin_collision' | 'duplicate';
+  message: string;
+}
+
+export interface PackImportResult {
+  ok: boolean;
+  fatalError?: string;
+  total: number;
+  valid: CharacterDef[];
+  skipped: PackItemError[];
+}
+
+export function exportCharactersPack(
+  allItems: readonly CharacterDef[],
+  opts?: { includeBuiltin?: boolean; now?: Date }
+): CharacterPack {
+  const includeBuiltin = opts?.includeBuiltin ?? false;
+  const items = allItems
+    .filter((item) => includeBuiltin || item.source === 'custom')
+    .map((item) => JSON.parse(JSON.stringify(item)) as CharacterDef);
+
+  return {
+    format: PACK_FORMAT,
+    version: PACK_VERSION,
+    kind: PACK_KIND_CHARACTERS,
+    createdAt: (opts?.now ?? new Date()).toISOString(),
+    items,
+  };
+}
+
+export function serializeCharactersPack(pack: CharacterPack): string {
+  return JSON.stringify(pack, null, 2);
+}
+
+function byteLengthUtf8(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).byteLength;
+  }
+  return text.length * 2;
+}
+
+export function parseAndValidateCharactersPack(
+  rawText: string,
+  opts: {
+    builtinIds: ReadonlySet<string>;
+    existingCustomIds: ReadonlySet<string>;
+    fileSizeBytes?: number;
+  }
+): PackImportResult {
+  const size = opts.fileSizeBytes ?? byteLengthUtf8(rawText);
+  if (size > PACK_MAX_BYTES) {
+    return {
+      ok: false,
+      fatalError: 'Pack file exceeds the 2 MB limit.',
+      total: 0,
+      valid: [],
+      skipped: [],
+    };
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawText);
+  } catch {
+    return {
+      ok: false,
+      fatalError: 'File is not valid JSON.',
+      total: 0,
+      valid: [],
+      skipped: [],
+    };
+  }
+
+  if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+    return {
+      ok: false,
+      fatalError: 'Pack file must be a JSON object.',
+      total: 0,
+      valid: [],
+      skipped: [],
+    };
+  }
+
+  const obj = parsedJson as Record<string, unknown>;
+  if (obj.format !== PACK_FORMAT) {
+    return {
+      ok: false,
+      fatalError: `Expected format "${PACK_FORMAT}".`,
+      total: 0,
+      valid: [],
+      skipped: [],
+    };
+  }
+  if (obj.version !== PACK_VERSION) {
+    return {
+      ok: false,
+      fatalError: `Unsupported pack version (expected ${PACK_VERSION}).`,
+      total: 0,
+      valid: [],
+      skipped: [],
+    };
+  }
+  if (obj.kind !== PACK_KIND_CHARACTERS) {
+    return {
+      ok: false,
+      fatalError: `Unsupported pack kind (expected "${PACK_KIND_CHARACTERS}").`,
+      total: 0,
+      valid: [],
+      skipped: [],
+    };
+  }
+  if (!Array.isArray(obj.items)) {
+    return {
+      ok: false,
+      fatalError: 'Pack "items" field must be an array.',
+      total: 0,
+      valid: [],
+      skipped: [],
+    };
+  }
+  if (obj.items.length > PACK_MAX_ITEMS) {
+    return {
+      ok: false,
+      fatalError: `Pack has ${obj.items.length} items (maximum is ${PACK_MAX_ITEMS}).`,
+      total: obj.items.length,
+      valid: [],
+      skipped: [],
+    };
+  }
+
+  const valid: CharacterDef[] = [];
+  const skipped: PackItemError[] = [];
+  const seenInPack = new Set<string>();
+
+  for (let i = 0; i < obj.items.length; i++) {
+    const rawItem = obj.items[i];
+    const parsed = parseCharacterDef(rawItem);
+    if (!parsed.ok) {
+      const first = parsed.issues[0];
+      const maybeId =
+        rawItem && typeof rawItem === 'object' && typeof (rawItem as Record<string, unknown>).id === 'string'
+          ? ((rawItem as Record<string, unknown>).id as string)
+          : undefined;
+      skipped.push({
+        index: i,
+        id: maybeId,
+        reason: 'invalid',
+        message: first ? `${first.path}: ${first.message}` : 'Invalid character data.',
+      });
+      continue;
+    }
+
+    const def: CharacterDef = { ...parsed.def, source: 'custom' };
+    if (opts.builtinIds.has(def.id)) {
+      skipped.push({
+        index: i,
+        id: def.id,
+        reason: 'builtin_collision',
+        message: `Skipped "${def.id}" because it matches a built-in character.`,
+      });
+      continue;
+    }
+    if (opts.existingCustomIds.has(def.id) || seenInPack.has(def.id)) {
+      skipped.push({
+        index: i,
+        id: def.id,
+        reason: 'duplicate',
+        message: `Skipped "${def.id}" because a custom character with this id already exists.`,
+      });
+      continue;
+    }
+
+    seenInPack.add(def.id);
+    valid.push(def);
+  }
+
+  return {
+    ok: true,
+    total: obj.items.length,
+    valid,
+    skipped,
+  };
+}

@@ -1,0 +1,108 @@
+import { SET_LIST } from '../shortkit/engine/sets/registry';
+import { EXPRESSION_IDS, listCharacters } from '../shortkit/library';
+import { ACT, MOVE, TRANSITION } from '../shortkit/spec/schema';
+
+export type LabSectionId =
+  | 'characters'
+  | 'animations'
+  | 'camera'
+  | 'effects'
+  | 'props'
+  | 'locations'
+  | 'transitions'
+  | 'ai-studio'
+  | 'test-bench';
+
+export interface LabSectionInfo {
+  id: LabSectionId;
+  title: string;
+  description: string;
+  href: string;
+  active: boolean;
+  countLabel?: string;
+  readOnlyItems?: readonly string[];
+}
+
+export function getLabSections(characterCount?: number): LabSectionInfo[] {
+  const chars = characterCount ?? listCharacters().length;
+  const setNames = SET_LIST.map((s) => s.id);
+
+  return [
+    {
+      id: 'characters',
+      title: 'Characters',
+      description: 'Browse, inspect expressions, and manage character packs.',
+      href: '/lab/characters',
+      active: true,
+      countLabel: `${chars} items · ${EXPRESSION_IDS.length} expressions`,
+    },
+    {
+      id: 'animations',
+      title: 'Animations',
+      description: 'Reusable body acts, walks, and reactions.',
+      href: '/lab?section=animations',
+      active: false,
+      countLabel: `${ACT.length} engine acts`,
+      readOnlyItems: ACT,
+    },
+    {
+      id: 'camera',
+      title: 'Camera',
+      description: 'Shot framing, moves, and hero angles.',
+      href: '/lab?section=camera',
+      active: false,
+      countLabel: `${MOVE.length} engine moves`,
+      readOnlyItems: MOVE,
+    },
+    {
+      id: 'effects',
+      title: 'Effects',
+      description: 'Smear, impact, smoke, weather, and comic overlays.',
+      href: '/lab?section=effects',
+      active: false,
+      countLabel: 'Coming soon',
+    },
+    {
+      id: 'props',
+      title: 'Props',
+      description: 'Hero objects and explainer inserts (charts, signs, counters).',
+      href: '/lab?section=props',
+      active: false,
+      countLabel: 'Coming soon',
+    },
+    {
+      id: 'locations',
+      title: 'Locations',
+      description: 'Modular 3D environments and time-of-day moods.',
+      href: '/lab?section=locations',
+      active: false,
+      countLabel: `${SET_LIST.length} engine sets`,
+      readOnlyItems: setNames,
+    },
+    {
+      id: 'transitions',
+      title: 'Transitions',
+      description: 'Hard cuts, whips, and match transitions.',
+      href: '/lab?section=transitions',
+      active: false,
+      countLabel: `${TRANSITION.length} engine transitions`,
+      readOnlyItems: TRANSITION,
+    },
+    {
+      id: 'ai-studio',
+      title: 'AI Studio',
+      description: 'Generate new library items as validated JSON data.',
+      href: '/lab?section=ai-studio',
+      active: false,
+      countLabel: 'Coming soon',
+    },
+    {
+      id: 'test-bench',
+      title: 'Test Bench',
+      description: 'Open the existing engine & script playback harness.',
+      href: '/studio-test',
+      active: true,
+      countLabel: 'Open harness',
+    },
+  ];
+}

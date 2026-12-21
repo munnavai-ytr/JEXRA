@@ -1,0 +1,24 @@
+import { describe, expect, test } from 'bun:test';
+import { CAST_LIST, getCastMember } from '../lib/shortkit/engine/cast/cast';
+import { BUILTIN_CHARACTER_DEFS, toCastMember } from '../lib/shortkit/library';
+import { renderCatalogText } from '../lib/shortkit/spec/catalog';
+
+const EXPECTED_CATALOG_TEXT =
+  'SETS:\n- pirate-deck ["Pirate Deck", hours: afternoon/night/dawn]: Wooden ship deck at sea with mast, barrel, bow, and stern. Anchors: captain (Captain spot), deckhandFrom (Deckhand aft), deckhandTo (Deckhand mark), barrel (Deck barrel), barrelLid (Barrel lid), mast (Main mast), bow (Bow deck), stern (Stern quarter)\n- town-street ["Town Street", hours: afternoon/night]: Old cobbled street with bakery stoop, awning, bench, crates, and lanterns. Anchors: alleyStart (Alley entrance), shopLeft (Bakery stoop), center (Cobble center), cafeTable (Awning corner), bench (Lantern bench), crate (Market crates), crosswalk (Down street)\n- canyon-railway ["Canyon Railway", hours: afternoon/dawn]: Desert canyon station with platform, tracks, water tower, and signal post. Anchors: platform (Station platform), tracksLeft (Tracks west), tracksCenter (Tracks center), tracksRight (Tracks east), waterTower (Water tower), signalPost (Signal post), crateStack (Cargo stack)\n\nCAST:\n- captain: Navy coat, gold buttons, red sash, tricorn hat, big mustache\n- deckhand: Blue striped sailor shirt, yellow polka-dot bandana, bright smile\n- merchant: Olive tunic, cream apron, straw sun hat, mustache, warm smile\n- mechanic: Denim overalls over amber shirt, bandana, spiky hair, cheek smudge\n- detective: Camel trench coat, charcoal tricorn hat, calm half-lidded eyes\n- child: Smaller stature, yellow striped tee, red scarf, spiky chestnut hair\n- elder: Plum cardigan over cream tunic, teal sash, silver hair ponytail\n\nENUMS: framing=wide|medium|close; side=left|center|right; height=low|eye|high; move=push|pull|arcL|arcR|drift|shake; transition=cut|whip; acts=walk|point|look|turn|wave|nod|shakeHead|carry';
+
+describe('labBuiltinParity', () => {
+  test('every builtin CharacterDef converts cleanly to deep-equal original CastMember', () => {
+    expect(BUILTIN_CHARACTER_DEFS.map((d) => d.id)).toEqual(CAST_LIST.map((c) => c.id));
+    for (const def of BUILTIN_CHARACTER_DEFS) {
+      const orig = getCastMember(def.id);
+      const converted = toCastMember(def);
+      expect(converted).toEqual(orig);
+      expect(def.style).toBe(orig.style);
+      expect(def.face).toBe(orig.face);
+    }
+  });
+
+  test('renderCatalogText() output remains byte-identical', () => {
+    expect(renderCatalogText()).toBe(EXPECTED_CATALOG_TEXT);
+  });
+});

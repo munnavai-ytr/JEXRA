@@ -1,0 +1,88 @@
+# JEXRA Engine Lab (E1)
+
+Owner-only library workbench inside JEXRA (`/lab`), gated by the exact same `isAdminSessionActive` + `supabase.rpc('is_current_user_admin')` verification used by `/admin`. Linked exclusively from the Admin dashboard.
+
+## Sections
+| Section | Route | Status in E1 |
+| --- | --- | --- |
+| **Characters** | `/lab/characters`, `/lab/characters/[id]` | **Active** — 7 built-in characters + local custom pack import/export |
+| **Animations** | `/lab?section=animations` | Placeholder (read-only count of `ACT`) |
+| **Camera** | `/lab?section=camera` | Placeholder (read-only count of `MOVE`) |
+| **Effects** | `/lab?section=effects` | Placeholder |
+| **Props** | `/lab?section=props` | Placeholder |
+| **Locations** | `/lab?section=locations` | Placeholder (read-only count of `SET_LIST`) |
+| **Transitions** | `/lab?section=transitions` | Placeholder (read-only count of `TRANSITION`) |
+| **AI Studio** | `/lab?section=ai-studio` | Placeholder (future validated JSON generator) |
+| **Test Bench** | `/studio-test` | Link to existing engine test harness |
+
+## Character Format v1 (`lib/shortkit/library/character.ts`)
+Serializable, versioned JSON data validated with a strict Zod schema (`CharacterDefSchema`, unknown keys rejected, `#RRGGBB` hex colors, finite safe numeric ranges):
+- `version`: `1`
+- `id`: `/^[a-z][a-z0-9_]{1,23}$/`
+- `name`: display name (max 40)
+- `blurb`: one-line catalog description (max 120, English)
+- `tags`: up to 8 tags (`hero`, `villain`, `kid`, `elder`, `worker`, `official`, `military`, `pirate`, `comic`, ...)
+- `body`: `'average' | 'tall' | 'short' | 'wide' | 'kid' | 'elder' | 'strong'` (labels + default scale values only in E1; `skeleton.ts` is unchanged)
+- `style`: JSON-safe `Style3`
+- `face`: default/resting `Face`
+- `expressions`: optional per-character `Partial<Face>` overrides keyed by `ExpressionId`
+- `source`: `'builtin' | 'custom'`
+
+Built-in characters (`builtinCharacters.ts`) wrap the existing 7 `CastMember` objects **by reference** so `toCastMember(def)` deep-equals `getCastMember(id)` and the LLM catalog text remains byte-identical.
+
+## Expressions v1 (`lib/shortkit/library/expressions.ts`)
+Pure `applyExpression(face, id, overrides?)` maps only to existing `Face` fields and clamps numeric values:
+
+| Expression | Eyes | Mouth | Brows / Notes |
+| --- | --- | --- | --- |
+| `neutral` | resting | resting | Unmodified resting face |
+| `smirk` | `moon` (lid 0.45) | `smirk` (tilt 0.14) | Slightly lowered inner brow |
+| `grin` | `arc` | `laugh` (open 0.9) | Raised happy brows |
+| `shocked` | `O` | `o` (scale 1.15) | High raised brows |
+| `angry` | `moon` (lid 0.65) | `line` (tilt -0.06) | Steeply angled down brows |
+| `worried` | `O` | `wavy` | Upturned inner brows |
+| `happyClosed` | `arc` | `smile` | Gentle raised brows |
+| `sleepy` | `moon` (lid 0.24, blink 0.35) | `line` (scale 0.85) | Slightly dropped brows |
+| `cool` | `line` | `smirk` (tilt 0.12) | Calm flat brows |
+| `talk` | `O` | `talk` (teeth + tongue) | Slight raised brows |
+
+## Library Pack Format (`lib/lab/pack.ts`)
+```json
+{
+  "format": "jexra-library-pack",
+  "version": 1,
+  "kind": "characters",
+  "createdAt": "ISO-8601 timestamp",
+  "items": [ ...CharacterDef ]
+}
+```
+- **Limits**: file ≤ 2 MB, ≤ 200 items.
+- **Export**: downloads `Jexra characters pack.json` (excludes built-in items unless checked).
+- **Import**: validates each item against `CharacterDefSchema`; skips invalid items, built-in collisions, and duplicate IDs with readable per-item messages.
+- **Persistence**: stored locally in IndexedDB `jexra-lab` (`characters` and `thumbs` stores). Thumbnail cache keys include a deterministic visual hash (`${id}:${hash}`) so edits invalidate stale previews automatically.
+- **Single WebGL context**: thumbnails render sequentially on one temporary stage and dispose immediately; the viewer disposes on unmount and supports `webglcontextlost` retry.
+- Custom characters are **not yet selectable in the film flow**.
+
+## Boundary Rule
+Nothing under `lib/shortkit/**` may import from `app/`, `components/`, `store/`, `lib/ai/`, `lib/film/`, `lib/story/`, `lib/lab/`, or Supabase modules. Enforced by `tests/shortkitBoundary.test.mjs`.
+
+- **Pre-existing exception (untouched in E1)**: `lib/shortkit/llm/generate.ts:7` has a type-only import `import type { ChatClient, ChatProgress } from '../../ai/types'`. Tracked for removal in E8.
+
+## Gaps found
+What the reference style needs vs. what `lib/shortkit/kit/character/**` currently supports:
+- **Sweat drop** (for `worried` / nervous beats) — `Face` and `drawFace` have no sweat-drop overlay.
+- **Sunglasses** (for `cool` expression / character accessories) — `Face` and `build.ts` have no eyewear slot.
+- **Glasses / spectacles** — no eyewear accessory exists on `Style3` or `Face`.
+- **Stubble / beard** — `Mark` only has `mustache`, scars, patch, `noEye`, and `stitched`.
+- **Blush / cheek flush** — `drawFace` has no blush layer for embarrassed or warm expressions.
+- **Additional hat silhouettes** (cap, fedora, bowler, helmet, beanie) — `Hat` only supports `straw` and `tricorn` (plus default polka-dot bandana).
+- **True body proportions** (`wide`, `tall`, `strong`, `elder` posture) — `skeleton.ts` only scales uniformly via `style.size` and bean width via `style.width`.
+
+## Roadmap
+- **E2**: Animations library (reusable poses, walks, acts, reactions)
+- **E3**: Camera moves & comic/atmosphere effects
+- **E4**: Hero props & explainer inserts (diagrams, counters, signs, HUD)
+- **E5**: Modular 3D locations kit & lighting moods
+- **E6**: AI Studio (generate new library items as validated JSON data)
+- **E7**: Connect Engine Lab library into JEXRA Plan / Film flow & LLM catalog
+- **E8**: Optional extraction of `lib/shortkit/**` into its own standalone repository
