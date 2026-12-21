@@ -75,16 +75,35 @@ OUTPUT SHAPE:
   "shots": [
     {
       "i": 0,
-      "framing": "wide" | "medium" | "close",
+      "framing": "wide" | "medium" | "close" | "extreme" | "drone" | "ots",
       "focus": "<localId>" | "<anchorId>" | "group",
+      "from"?: "<localId>",
       "side": "left" | "center" | "right",
       "height": "low" | "eye" | "high",
-      "move": "push" | "pull" | "arcL" | "arcR" | "drift" | "shake",
+      "move": "push" | "pull" | "arcL" | "arcR" | "drift" | "shake" | "truckL" | "truckR" | "craneUp" | "craneDown" | "zoomIn" | "zoomOut" | "dutch" | "handheld" | "orbit" | "punch" | "dollyZoom",
       "transition": "cut" | "whip",
-      "acts": [{ "actor": "<localId>", "do": "<act>", "to"?: "<anchorId|localId>", "at"?: 0..0.9, "span"?: 0.1..1, "side"?: "L"|"R", "style"?: "run"|"sneak"|"crawl" }]
+      "acts": [{ "actor": "<localId>", "do": "<act>", "to"?: "<anchorId|localId>", "at"?: 0..0.9, "span"?: 0.1..1, "side"?: "L"|"R", "style"?: "run"|"sneak"|"crawl" }],
+      "fx"?: [{ "id": "<fxId>", "on"?: "<localId|anchorId>", "at"?: 0..0.95, "span"?: 0.05..1, "intensity"?: 0.2..1.5 }]
     }
   ]
 }
+
+CINEMATOGRAPHY GUIDE:
+- Vary shot sizes and moves; never repeat the same framing twice in a row.
+- Open scenes with "drone" or "wide" using "push", "orbit", or "craneDown" (avoid frantic moves on drone shots).
+- Two-character conversations: use "ots" with "from" set to the listener and "focus" set to the speaker.
+- Big reactions/reveals: use "extreme" or "close" paired with "punch" (max 2 per scene) or "dollyZoom".
+- Tension/unease: try "dutch" or "handheld" (at most 2 shots in a row).
+- Motion/energy: use "truckL"/"truckR", "craneUp"/"craneDown", or "orbit" to keep the camera alive.
+- Calm narration: prefer "drift", "push", "pull", "zoomIn", or "zoomOut".
+
+EFFECTS GUIDE:
+- Use effects selectively: at most ~40% of shots should have "fx", and max 2 effects per shot.
+- Impacts/surprises: "flash" or "impact" (with "on" actor/anchor); motion bursts: "speedLines" or "focusVignette".
+- Physical beats: "dust" (running/fall), "sparks" (metal/hit), "splash" (water), "smoke", "confetti" (win).
+- Rare big beats: max 1 "explosion" and max 1 "rain" per scene.
+- Mood grades ("gradeWarm", "gradeCold", "gradeDanger", "gradeNight"): at most 1 grade per shot.
+- Put "on" only on an actor id or anchor id when the effect belongs at a point in the world.
 
 ACTING GUIDE:
 - Aim for 1–2 expressive acts per shot (max 4); put reactions on the listening or reacting character.
@@ -102,10 +121,10 @@ DIRECTOR & ENGINE RULES:
 - Never give two actors the same "walk" destination anchor or the same "starts" anchor (keep actors at least 1 m apart).
 - Never use the same framing twice in a row. When there are 6+ shots include at least one "close" and one "wide".
 - Use "shake" sparingly for impact/surprise beats. Max 4 "whip" transitions per scene (ignored on shot 0).
-- Pacing here is voice-driven (shots are 1.5–4 s), so prefer smooth "drift" / "push" / "pull" moves and gentle framing changes over frantic cuts.
+- Pacing here is voice-driven (shots are 1.5–4 s), so prefer smooth moves and gentle framing changes over frantic cuts.
 - Dialogue shots: set "focus" to the speaking actor's localId (or "group"). Narration shots: focus the character the narration is about, a relevant anchor, or "group".
 - Extras (marked extra=true) are background people: they may walk, look, or wave, never speak.
-${isFirstSceneOfVideo ? '- This is the opening scene of the video: shot 0 should be an establishing "medium" or "wide" shot.\n' : ''}- Do not invent anchor IDs, actor IDs, or act names. Return every shot index i from 0 to ${Math.max(0, skeleton.length - 1)}.`;
+${isFirstSceneOfVideo ? '- This is the opening scene of the video: shot 0 should be an establishing "medium" or "wide" shot.\n' : ''}- Do not invent anchor IDs, actor IDs, act names, or fx names. Return every shot index i from 0 to ${Math.max(0, skeleton.length - 1)}.`;
 
   const castLines = cast.map((slot) => {
     const look = getCastLook(slot.castId);

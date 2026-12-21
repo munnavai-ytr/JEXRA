@@ -28,6 +28,9 @@ const FRAMING_WORD: Record<ShotSpec['framing'], string> = {
   wide: 'Wide',
   medium: 'Medium',
   close: 'Close',
+  extreme: 'Extreme',
+  drone: 'Drone',
+  ots: 'Over shoulder',
 };
 
 const MOVE_WORD: Record<ShotSpec['move'], string> = {
@@ -37,11 +40,22 @@ const MOVE_WORD: Record<ShotSpec['move'], string> = {
   arcR: 'Arc right',
   drift: 'Drift',
   shake: 'Shake',
+  truckL: 'Truck left',
+  truckR: 'Truck right',
+  craneUp: 'Crane up',
+  craneDown: 'Crane down',
+  zoomIn: 'Zoom in',
+  zoomOut: 'Zoom out',
+  dutch: 'Dutch tilt',
+  handheld: 'Handheld',
+  orbit: 'Orbit',
+  punch: 'Punch in',
+  dollyZoom: 'Dolly zoom',
 };
 
 function FramingIcon({ framing }: { framing: ShotSpec['framing'] }) {
-  if (framing === 'wide') return <Maximize2 className="w-3.5 h-3.5 shrink-0" />;
-  if (framing === 'close') return <Focus className="w-3.5 h-3.5 shrink-0" />;
+  if (framing === 'wide' || framing === 'drone') return <Maximize2 className="w-3.5 h-3.5 shrink-0" />;
+  if (framing === 'close' || framing === 'extreme') return <Focus className="w-3.5 h-3.5 shrink-0" />;
   return <Square className="w-3.5 h-3.5 shrink-0" />;
 }
 

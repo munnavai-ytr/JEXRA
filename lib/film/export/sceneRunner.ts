@@ -25,6 +25,7 @@ export interface RunSceneEncodeInput {
   hardwareAcceleration: 'prefer-hardware' | 'no-preference';
   shadowRes: 1024 | 2048;
   gentle: boolean;
+  deviceTier?: 'low' | 'mid' | 'high';
   guard?: SafetyGuard;
   signal?: AbortSignal;
   onFrameEncoded?: (localFrame: number, frameElapsedMs: number) => void;
@@ -95,7 +96,10 @@ export async function runSceneEncode(input: RunSceneEncodeInput): Promise<RunSce
     await scene.load();
     throwIfAborted(input.signal);
 
-    const comp = createCompositor(scene, scale);
+    const comp = createCompositor(scene, scale, {
+      fx: story.fx,
+      tier: input.deviceTier ?? 'mid',
+    });
     compCanvas = comp.canvas;
 
     if (comp.canvas.width !== width || comp.canvas.height !== height) {

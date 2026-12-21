@@ -206,7 +206,10 @@ export function FilmPlayer({
           return null;
         }
 
-        const comp = createCompositor(scene, previewScale);
+        const comp = createCompositor(scene, previewScale, {
+          fx: story.fx,
+          tier: deviceTier,
+        });
         const handle: LoadedSceneHandle = {
           sceneIndex: targetIdx,
           scene,
@@ -246,6 +249,7 @@ export function FilmPlayer({
       ranges,
       previewScale,
       previewShadow,
+      deviceTier,
       disposeActiveScene,
       drawHandleFrame,
       offsetSec,

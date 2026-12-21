@@ -331,6 +331,7 @@ export async function exportFilm(opts: FilmExportOptions): Promise<FilmExportRes
         hardwareAcceleration: selectedVideo.hardwareAcceleration,
         shadowRes,
         gentle: opts.gentle,
+        deviceTier: tier,
         guard,
         signal: opts.signal,
         onFrameEncoded: (localFrame, elapsedMs) => {

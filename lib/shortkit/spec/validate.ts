@@ -1,4 +1,5 @@
 import { getAnimClip } from '../library/animations/registry';
+import { isGradeFx } from '../library/fx/registry';
 import { CAST } from '../engine/cast/cast';
 import { SETS } from '../engine/sets/registry';
 import type { SetHour } from '../engine/sets/types';
@@ -168,6 +169,11 @@ export function validateSpec(spec: ShortSpec, opts?: ValidateSpecOptions): SpecI
 
   // 5. Whip transitions & framing runs & dialogue checks
   let whipCount = 0;
+  let punchCount = 0;
+  let tiringRun = 0;
+  let fxShotCount = 0;
+  let explosionCount = 0;
+  let rainCount = 0;
   let lineCount = 0;
   let sameFramingRun = 1;
   let anyBengaliLine = false;
@@ -273,6 +279,123 @@ export function validateSpec(spec: ShortSpec, opts?: ValidateSpecOptions): SpecI
           message: `More than ${LIMITS.maxWhips} whip transitions in one short.`,
           hint: 'Switch extra transitions to "cut".',
         });
+      }
+    }
+
+    // Over-the-shoulder "from" actor validation
+    if (shot.from !== undefined && !actorIds.has(shot.from)) {
+      issues.push({
+        code: 'UNKNOWN_ACTOR',
+        severity: 'error',
+        path: `${shotPath}.from`,
+        message: `Over-the-shoulder "from" references unknown actor "${shot.from}".`,
+        hint: 'Pick one of the cast actor ids or omit "from".',
+      });
+    }
+
+    // Drone move compatibility warning
+    if (
+      shot.framing === 'drone' &&
+      shot.move !== 'push' &&
+      shot.move !== 'pull' &&
+      shot.move !== 'orbit' &&
+      shot.move !== 'craneDown' &&
+      shot.move !== 'drift'
+    ) {
+      issues.push({
+        code: 'DRONE_MOVE',
+        severity: 'warning',
+        path: `${shotPath}.move`,
+        message: `Drone shot uses "${shot.move}" which may feel unnatural from high altitude.`,
+        hint: 'Prefer push, pull, orbit, craneDown, or drift on drone shots.',
+      });
+    }
+
+    // Handheld/dutch run warning (> 2 consecutive)
+    if (shot.move === 'handheld' || shot.move === 'dutch') {
+      tiringRun++;
+      if (tiringRun === 3) {
+        issues.push({
+          code: 'CAMERA_TIRING_RUN',
+          severity: 'warning',
+          path: `${shotPath}.move`,
+          message: '3+ consecutive shots use handheld or dutch camera moves.',
+          hint: 'Mix in a calmer push, pull, or drift shot.',
+        });
+      }
+    } else {
+      tiringRun = 0;
+    }
+
+    // Punch-in count warning (> 2 per spec)
+    if (shot.move === 'punch') {
+      punchCount++;
+      if (punchCount === 3) {
+        issues.push({
+          code: 'TOO_MANY_PUNCHES',
+          severity: 'warning',
+          path: `${shotPath}.move`,
+          message: 'More than 2 "punch" moves in one short.',
+          hint: 'Save punch-in for the sharpest surprise or reveal beats.',
+        });
+      }
+    }
+
+    // FX validation
+    if (shot.fx && shot.fx.length > 0) {
+      fxShotCount++;
+      let gradeCount = 0;
+      for (let fxIdx = 0; fxIdx < shot.fx.length; fxIdx++) {
+        const fx = shot.fx[fxIdx];
+        const fxPath = `${shotPath}.fx[${fxIdx}]`;
+        if (fx.on !== undefined) {
+          const validOn = actorIds.has(fx.on) || Boolean(setDef && anchors[fx.on]);
+          if (!validOn) {
+            issues.push({
+              code: 'UNKNOWN_FX_TARGET',
+              severity: 'error',
+              path: `${fxPath}.on`,
+              message: `FX "${fx.id}" target "${fx.on}" is neither a cast actor id nor a set anchor.`,
+              hint: 'Use an actor id, an anchor id, or omit "on".',
+            });
+          }
+        }
+        if (isGradeFx(fx.id)) {
+          gradeCount++;
+          if (gradeCount === 2) {
+            issues.push({
+              code: 'DUPLICATE_GRADE_FX',
+              severity: 'warning',
+              path: fxPath,
+              message: `Shot ${sIdx} stacks multiple colour grades.`,
+              hint: 'Keep at most one grade* effect per shot.',
+            });
+          }
+        }
+        if (fx.id === 'explosion') {
+          explosionCount++;
+          if (explosionCount === 2) {
+            issues.push({
+              code: 'TOO_MANY_EXPLOSIONS',
+              severity: 'warning',
+              path: fxPath,
+              message: 'More than 1 "explosion" effect in one short.',
+              hint: 'Keep explosions to the single biggest moment.',
+            });
+          }
+        }
+        if (fx.id === 'rain') {
+          rainCount++;
+          if (rainCount === 2) {
+            issues.push({
+              code: 'TOO_MANY_RAIN',
+              severity: 'warning',
+              path: fxPath,
+              message: 'More than 1 "rain" effect in one short.',
+              hint: 'Use rain once for the stormy beat.',
+            });
+          }
+        }
       }
     }
 
@@ -558,6 +681,16 @@ export function validateSpec(spec: ShortSpec, opts?: ValidateSpecOptions): SpecI
         hint: 'Add a closing reaction, wave, nod, or final line.',
       });
     }
+  }
+
+  if (spec.shots.length > 0 && fxShotCount / spec.shots.length > 0.4) {
+    issues.push({
+      code: 'FX_TOO_MANY',
+      severity: 'warning',
+      path: 'shots',
+      message: `${fxShotCount}/${spec.shots.length} shots use effects (> 40% guideline).`,
+      hint: 'Keep effects selective so key beats stand out.',
+    });
   }
 
   return issues;

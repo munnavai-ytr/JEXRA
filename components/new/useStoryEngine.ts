@@ -393,7 +393,10 @@ export function useStoryEngine(
         }
 
         step = 'player';
-        const comp = createCompositor(scene, previewScale);
+        const comp = createCompositor(scene, previewScale, {
+          fx: curStory.fx,
+          tier: tierName,
+        });
         comp.canvas.className = 'block w-full h-full';
         container.replaceChildren(comp.canvas);
 
@@ -411,6 +414,7 @@ export function useStoryEngine(
               cam: evalTrack(s.track, currentF) as CamFrame,
               subtitles: true,
               words: s.words,
+              fx: s.fx,
             };
           },
           {
@@ -718,6 +722,7 @@ export function useStoryEngine(
             cam: evalTrack(curStory.track, F) as CamFrame,
             subtitles: true,
             words: curStory.words,
+            fx: curStory.fx,
           }),
           onJobCreated: (jid) => {
             activeJobId = jid;

@@ -19,17 +19,19 @@
 ## Shot Fields
 
 - `seconds`: `1.5..4.0` (rounded to `0.1s` during normalization). Opening shot `> 3.2s` raises `LONG_FIRST_SHOT` warning.
-- `framing`: `'wide' | 'medium' | 'close'`
+- `framing`: `'wide' | 'medium' | 'close' | 'extreme' | 'drone' | 'ots'` (see `docs/CAMERA_AND_FX.md`)
 - `focus`: a local actor `id`, a set anchor `id`, or `'group'` (centroid of cast)
+- `from` (optional): local actor `id` whose shoulder `'ots'` looks over (must differ from `focus`; auto-falls back to `'medium'` if invalid)
 - `side`: `'left' | 'center' | 'right'` (camera azimuth offset around focus: `-40° / 0° / +40°`)
 - `height`: `'low' | 'eye' | 'high'` (`0.75× / 1.0× / 1.25×` framing Y)
-- `move`: `'push' | 'pull' | 'arcL' | 'arcR' | 'drift' | 'shake'`
+- `move`: classic 6 (`'push' | 'pull' | 'arcL' | 'arcR' | 'drift' | 'shake'`) + E3 11 (`'truckL' | 'truckR' | 'craneUp' | 'craneDown' | 'zoomIn' | 'zoomOut' | 'dutch' | 'handheld' | 'orbit' | 'punch' | 'dollyZoom'`)
 - `transition`: `'cut' | 'whip'` (ignored on shot 0; max `4` whips per short)
 - `acts`: `0..4` objects `{ actor, do, to?, at?, span?, side?, style? }`
   - `do` enum (**35 acts**): classic 8 (`walk`, `point`, `look`, `turn`, `wave`, `nod`, `shakeHead`, `carry`) + 27 stationary story-ready clips (`shrug`, `thinking`, `handsOnHips`, `armsCrossed`, `clap`, `cheer`, `salute`, `bow`, `pointForward`, `beckon`, `facepalm`, `panic`, `jumpBack`, `laugh`, `angryFist`, `cry`, `freezeShock`, `dizzy`, `push`, `pull`, `pressButton`, `crouch`, `duck`, `fallBack`, `trip`, `diveCover`, `getUp`). Prop-dependent clips remain excluded until props land.
   - `style` (for `walk` only): `'run' | 'sneak' | 'crawl'` — compiles to a looping traveling `clip` action while preserving walk layout, anchors, and post-walk turn.
   - `'talk'` is **never** listed in `acts` — any shot with `line` automatically triggers the speaker's `talk` action (preserving talking mouth while a clip plays) and reaction `look` actions from idle castmates.
 - `line` (optional): `{ actor, text (max 80 chars), at? (0..0.6, default 0.08) }`
+- `fx` (optional): `0..2` objects `{ id, on?, at? (0..0.95), span? (0.05..1), intensity? (0.2..1.5) }` — 16 deterministic 2D canvas effects (`flash`, `impact`, `speedLines`, `focusVignette`, `glow`, `dust`, `sparks`, `splash`, `smoke`, `confetti`, `explosion`, `rain`, `gradeWarm`, `gradeCold`, `gradeDanger`, `gradeNight`).
 
 ## Catalog Summary (`lib/shortkit/spec/catalog.ts`)
 

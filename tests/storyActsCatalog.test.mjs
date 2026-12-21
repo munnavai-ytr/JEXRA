@@ -49,7 +49,8 @@ describe('storyActsCatalog', () => {
 
     const extraStart = txt.indexOf('ACTS EXPRESSIVE:');
     expect(extraStart).toBeGreaterThan(-1);
-    const extraGuidance = txt.slice(extraStart);
+    const camStart = txt.indexOf('\nCAMERA NOTES:', extraStart);
+    const extraGuidance = camStart > -1 ? txt.slice(extraStart, camStart) : txt.slice(extraStart);
     expect(extraGuidance.length).toBeLessThan(900);
   });
 });

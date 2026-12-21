@@ -3,6 +3,7 @@ import { z } from 'zod';
 import {
   ACT,
   FRAMING,
+  FX_IDS,
   HEIGHT,
   LIMITS,
   MOVE,
@@ -10,6 +11,7 @@ import {
   TRANSITION,
   WALK_STYLE,
   type ActSpec,
+  type FxRef,
 } from '../../shortkit/spec/schema.ts';
 import { extractJson } from '../../shortkit/llm/extractJson.ts';
 
@@ -35,10 +37,28 @@ const lenientActSchema = z
     return out;
   });
 
+const lenientFxSchema = z
+  .object({
+    id: z.enum(FX_IDS),
+    on: z.string().min(1).max(24).optional(),
+    at: z.coerce.number().finite().min(0).max(0.95).optional(),
+    span: z.coerce.number().finite().min(0.05).max(1).optional(),
+    intensity: z.coerce.number().finite().min(0.2).max(1.5).optional(),
+  })
+  .transform((f): FxRef => {
+    const out: FxRef = { id: f.id };
+    if (f.on !== undefined) out.on = f.on;
+    if (f.at !== undefined) out.at = f.at;
+    if (f.span !== undefined) out.span = f.span;
+    if (f.intensity !== undefined) out.intensity = f.intensity;
+    return out;
+  });
+
 export const DirectorShotSchema = z.object({
   i: z.coerce.number().int().min(0).max(LIMITS.maxShots - 1),
   framing: z.enum(FRAMING).catch('medium'),
   focus: z.string().min(1).max(24).catch('group'),
+  from: safeLocalId.optional().catch(undefined),
   side: z.enum(SIDE).optional(),
   height: z.enum(HEIGHT).optional(),
   move: z.enum(MOVE).catch('drift'),
@@ -54,6 +74,18 @@ export const DirectorShotSchema = z.object({
         if (res.success) valid.push(res.data);
       }
       return valid;
+    }),
+  fx: z
+    .array(z.unknown())
+    .optional()
+    .transform((arr): FxRef[] | undefined => {
+      if (!Array.isArray(arr)) return undefined;
+      const valid: FxRef[] = [];
+      for (const item of arr.slice(0, LIMITS.maxFxPerShot)) {
+        const res = lenientFxSchema.safeParse(item);
+        if (res.success) valid.push(res.data);
+      }
+      return valid.length > 0 ? valid : undefined;
     }),
 });
 

@@ -7,8 +7,8 @@ Owner-only library workbench inside JEXRA (`/lab`), gated by the exact same `isA
 | --- | --- | --- |
 | **Characters** | `/lab/characters`, `/lab/characters/[id]` | **Active** — 7 built-in characters + local custom pack import/export |
 | **Animations** | `/lab/animations`, `/lab/animations/[id]` | **Active (E2)** — 38 built-in clips, checker, player, local notes & pack import/export |
-| **Camera** | `/lab?section=camera` | Placeholder (read-only count of `MOVE`) |
-| **Effects** | `/lab?section=effects` | Placeholder |
+| **Camera** | `/lab/camera` | **Active (E3)** — 6 framings, 17 moves, `checkCameraTrack` badges, single-WebGL preview, local notes |
+| **Effects** | `/lab/effects` | **Active (E3)** — 16 pure 2D effects (zero WebGL), tier/intensity/anchor controls, local notes |
 | **Props** | `/lab?section=props` | Placeholder |
 | **Locations** | `/lab?section=locations` | Placeholder (read-only count of `SET_LIST`) |
 | **Transitions** | `/lab?section=transitions` | Placeholder (read-only count of `TRANSITION`) |
@@ -81,7 +81,7 @@ What the reference style needs vs. what `lib/shortkit/kit/character/**` currentl
 ## Roadmap
 - **E2**: Animations library (reusable poses, walks, acts, reactions) — **Done (see `docs/ANIMATION_LIBRARY.md`)**
 - **E2.5**: Hook non-prop animation clips into ShortSpec & film flow — **Done**
-- **E3**: Camera moves & comic/atmosphere effects
+- **E3**: Camera moves & comic/atmosphere effects — **Done (see `docs/CAMERA_AND_FX.md`)**
 - **E4**: Props & explainer inserts (diagrams, counters, signs, HUD)
 - **E5**: Locations kit & lighting moods
 - **E6**: AI Studio (generate new library items as validated JSON data)

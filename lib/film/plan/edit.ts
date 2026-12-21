@@ -15,6 +15,7 @@ export interface ShotEditPatch {
   framing?: ShotSpec['framing'];
   move?: ShotSpec['move'];
   focus?: string;
+  from?: string;
   side?: ShotSpec['side'];
   height?: ShotSpec['height'];
   transition?: ShotSpec['transition'];
@@ -60,7 +61,14 @@ export function applyShotEdit(
     ...(typeof patch.focus === 'string' && patch.focus.trim().length > 0
       ? { focus: patch.focus.trim().slice(0, 24) }
       : {}),
+    ...(patch.from !== undefined
+      ? { from: patch.from.trim().slice(0, 16) || undefined }
+      : {}),
   };
+
+  if (nextShot.framing !== 'ots') {
+    delete nextShot.from;
+  }
 
   // Enforce immutability of timing/lines/acts
   nextShot.seconds = current.seconds;

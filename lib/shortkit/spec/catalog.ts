@@ -1,4 +1,5 @@
 import { listStoryActClips } from '../library/animations/registry';
+import { listFx } from '../library/fx/registry';
 import { CAST_LIST } from '../engine/cast/cast';
 import { SET_LIST } from '../engine/sets/registry';
 import type { SetHour } from '../engine/sets/types';
@@ -6,6 +7,7 @@ import type { V3 } from '../engine/types';
 import {
   ACT,
   FRAMING,
+  FX_IDS,
   HEIGHT,
   LIMITS,
   MOVE,
@@ -44,6 +46,7 @@ export interface ShortCatalog {
     transition: readonly string[];
     act: readonly string[];
     walkStyle: readonly string[];
+    fx: readonly string[];
   };
   limits: typeof LIMITS;
 }
@@ -93,6 +96,7 @@ export function getCatalog(): ShortCatalog {
       transition: TRANSITION,
       act: ACT,
       walkStyle: WALK_STYLE,
+      fx: FX_IDS,
     },
     limits: LIMITS,
   };
@@ -134,6 +138,24 @@ function compactClipLabel(blurb: string): string {
   return picked.join(' ');
 }
 
+export const CAMERA_NOTE_ITEMS: ReadonlyArray<readonly [string, string]> = [
+  ['extreme', 'tight face reaction'],
+  ['drone', 'high wide opener'],
+  ['ots', 'over-shoulder convo (needs from)'],
+  ['truckL/R', 'sideways slide'],
+  ['craneUp/Down', 'rise/drop'],
+  ['zoomIn/Out', 'lens tighten/widen'],
+  ['dutch', 'tilted unease'],
+  ['handheld', 'subtle raw sway'],
+  ['orbit', 'wide sweep'],
+  ['punch', 'fast snap-in'],
+  ['dollyZoom', 'vertigo shock'],
+];
+
+function clip500(s: string): string {
+  return s.length <= 500 ? s : `${s.slice(0, 497)}...`;
+}
+
 export function renderCatalogText(catalog: ShortCatalog = getCatalog()): string {
   const setLines = catalog.sets.map((s) => {
     const anchors = s.anchors.map((a) => `${a.id} (${a.label})`).join(', ');
@@ -152,6 +174,13 @@ export function renderCatalogText(catalog: ShortCatalog = getCatalog()): string 
     .map((c) => `${c.id} (${compactClipLabel(c.blurb)})`)
     .join(', ');
   const walkStyles = catalog.enums.walkStyle.join('|');
+  const cameraNotes = clip500(
+    `CAMERA NOTES: ${CAMERA_NOTE_ITEMS.map(([k, v]) => `${k} (${v})`).join(', ')}.`
+  );
+  const fxSummary = listFx()
+    .map((f) => `${f.id} (${compactClipLabel(f.blurb)})`)
+    .join(', ');
+  const fxNotes = clip500(`FX NOTES: ${fxSummary}.`);
 
   return [
     'SETS:',
@@ -160,9 +189,11 @@ export function renderCatalogText(catalog: ShortCatalog = getCatalog()): string 
     'CAST:',
     ...castLines,
     '',
-    `ENUMS: framing=${catalog.enums.framing.join('|')}; side=${catalog.enums.side.join('|')}; height=${catalog.enums.height.join('|')}; move=${catalog.enums.move.join('|')}; transition=${catalog.enums.transition.join('|')}; acts=${catalog.enums.act.join('|')}`,
+    `ENUMS: framing=${catalog.enums.framing.join('|')}; side=${catalog.enums.side.join('|')}; height=${catalog.enums.height.join('|')}; move=${catalog.enums.move.join('|')}; transition=${catalog.enums.transition.join('|')}; acts=${catalog.enums.act.join('|')}; fx=${catalog.enums.fx.join('|')}`,
     `ACTS EXPRESSIVE: ${expressive}`,
     `ACTS BODY: ${body}`,
     `walk can take "style": ${walkStyles}.`,
+    cameraNotes,
+    fxNotes,
   ].join('\n');
 }

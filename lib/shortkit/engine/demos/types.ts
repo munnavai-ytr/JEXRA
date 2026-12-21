@@ -1,3 +1,4 @@
+import type { FxEvent } from '../../library/fx/types';
 import type { ActorTrack } from '../acting/actions';
 import type { CameraTrack } from '../camera/moves';
 import type { SetHour } from '../sets/types';
@@ -14,6 +15,7 @@ export interface DemoStory {
   camMid: V3;
   words: WordCue[];
   actors: ActorTrack[];
+  fx?: FxEvent[];
   lang?: 'en' | 'bn';
   generated?: true;
 }

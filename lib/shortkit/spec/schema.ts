@@ -1,5 +1,8 @@
+import { FX_IDS } from '../library/fx/types';
 import { z } from 'zod';
 import type { SpecIssue } from './issues';
+
+export { FX_IDS };
 
 export const SPEC_VERSION = 1 as const;
 
@@ -17,12 +20,31 @@ export const LIMITS = {
   maxActsPerShot: 4,
   maxNote: 160,
   maxWhips: 4,
+  maxFxPerShot: 2,
 } as const;
 
-export const FRAMING = ['wide', 'medium', 'close'] as const;
+export const FRAMING = ['wide', 'medium', 'close', 'extreme', 'drone', 'ots'] as const;
 export const SIDE = ['left', 'center', 'right'] as const;
 export const HEIGHT = ['low', 'eye', 'high'] as const;
-export const MOVE = ['push', 'pull', 'arcL', 'arcR', 'drift', 'shake'] as const;
+export const MOVE = [
+  'push',
+  'pull',
+  'arcL',
+  'arcR',
+  'drift',
+  'shake',
+  'truckL',
+  'truckR',
+  'craneUp',
+  'craneDown',
+  'zoomIn',
+  'zoomOut',
+  'dutch',
+  'handheld',
+  'orbit',
+  'punch',
+  'dollyZoom',
+] as const;
 export const TRANSITION = ['cut', 'whip'] as const;
 export const WALK_STYLE = ['run', 'sneak', 'crawl'] as const;
 export type WalkStyle = (typeof WALK_STYLE)[number];
@@ -74,6 +96,14 @@ export const ACT = [
 
 const localId = z.string().regex(/^[a-z][a-z0-9_]{0,15}$/);
 
+export const FxRefSchema = z.object({
+  id: z.enum(FX_IDS),
+  on: z.string().min(1).max(24).optional(),
+  at: z.number().min(0).max(0.95).optional(),
+  span: z.number().min(0.05).max(1).optional(),
+  intensity: z.number().min(0.2).max(1.5).optional(),
+});
+
 export const ActSchema = z.object({
   actor: localId,
   do: z.enum(ACT),
@@ -94,12 +124,14 @@ export const ShotSchema = z.object({
   seconds: z.number().min(LIMITS.minShotSec).max(LIMITS.maxShotSec),
   framing: z.enum(FRAMING),
   focus: z.string().min(1).max(24), // an actor id, an anchor id, or "group"
+  from: localId.optional(), // actor id whose shoulder "ots" looks over
   side: z.enum(SIDE).default('center'),
   height: z.enum(HEIGHT).default('eye'),
   move: z.enum(MOVE),
   transition: z.enum(TRANSITION).default('cut'), // how this shot is entered (ignored for shot 0)
   acts: z.array(ActSchema).max(LIMITS.maxActsPerShot).default([]),
   line: LineSchema.optional(),
+  fx: z.array(FxRefSchema).max(LIMITS.maxFxPerShot).optional(),
 });
 
 export const CastEntrySchema = z.object({
@@ -120,6 +152,7 @@ export const ShortSpecSchema = z.object({
   note: z.string().max(LIMITS.maxNote).optional(),
 });
 
+export type FxRef = z.infer<typeof FxRefSchema>;
 export type ActSpec = z.infer<typeof ActSchema>;
 export type LineSpec = z.infer<typeof LineSchema>;
 export type ShotSpec = z.infer<typeof ShotSchema>;

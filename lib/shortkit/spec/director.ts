@@ -28,6 +28,9 @@ const FRAMING_PRESETS: Record<
   wide: { dist: 5.4, y: 1.9, fov: 50 },
   medium: { dist: 3.8, y: 1.55, fov: 46 },
   close: { dist: 2.5, y: 1.3, fov: 42 },
+  extreme: { dist: 1.5, y: 1.25, fov: 34 },
+  drone: { dist: 8.5, y: 7.0, fov: 55 },
+  ots: { dist: 2.2, y: 1.4, fov: 40 },
 };
 
 const HEIGHT_FACTORS: Record<ShotSpec['height'], number> = {
@@ -234,18 +237,20 @@ function movesStayInBox(
     base: cam,
     moves: candidateMoves,
   };
-  const step = Math.max(1, Math.floor((fEnd - fStart) / 10));
-  for (let f = fStart; f <= fEnd; f += step) {
-    const c = evalTrack(simTrack, f);
+  const checkSample = (c: CamFrame): boolean => {
     if (!isPointInCameraBox(c.pos, box, 1e-3)) return false;
+    if (c.pos[1] < 0.35) return false;
+    if (c.fov < 28 - 1e-3 || c.fov > 70 + 1e-3) return false;
+    if (Math.abs(c.roll ?? 0) > 12 + 1e-3) return false;
     if (horizDist(c.pos, c.target) < box.minDist - 0.05) return false;
     if (dist3(c.pos, c.target) > box.maxDist + 0.05) return false;
+    return true;
+  };
+  const step = Math.max(1, Math.floor((fEnd - fStart) / 10));
+  for (let f = fStart; f <= fEnd; f += step) {
+    if (!checkSample(evalTrack(simTrack, f))) return false;
   }
-  const last = evalTrack(simTrack, fEnd);
-  if (!isPointInCameraBox(last.pos, box, 1e-3)) return false;
-  if (horizDist(last.pos, last.target) < box.minDist - 0.05) return false;
-  if (dist3(last.pos, last.target) > box.maxDist + 0.05) return false;
-  return true;
+  return checkSample(evalTrack(simTrack, fEnd));
 }
 
 function landOnPresetBase(
@@ -285,7 +290,9 @@ function clampMoveToBox(
   moveEnd: number,
   visibleEnd: number,
   box: SetCameraLimits,
-  landScale = 1.0
+  landScale = 1.0,
+  side: ShotSpec['side'] = 'center',
+  framing: ShotSpec['framing'] = 'medium'
 ): Move[] {
   const fits = (ms: Move[]) => movesStayInBox(cam, ms, moveStart, visibleEnd, box);
 
@@ -404,6 +411,102 @@ function clampMoveToBox(
     if (pullComp) return pullComp;
     const altArc = tryArcList([26, -26, 18, -18, 12, -12, 8, -8]);
     return altArc ? [altArc] : [{ type: 'hold', f0: moveStart, f1: moveEnd }];
+  }
+
+  if (type === 'truckL' || type === 'truckR') {
+    const sgn = type === 'truckL' ? -1 : 1;
+    for (const mag of [0.9, 0.7, 0.5, 0.35, 0.2]) {
+      const m: Move = { type: 'truck', f0: moveStart, f1: moveEnd, dx: round3(sgn * mag), ease: 'inOut' };
+      if (fits([m])) return [m];
+    }
+    const flip = tryArcList([sgn * 18, sgn * 12, -sgn * 12, sgn * 8]);
+    return flip ? [flip] : [{ type: 'hold', f0: moveStart, f1: moveEnd }];
+  }
+
+  if (type === 'craneUp' || type === 'craneDown') {
+    const sgn = type === 'craneUp' ? 1 : -1;
+    for (const mag of [0.8, 0.6, 0.45, 0.3, 0.2]) {
+      const m: Move = { type: 'crane', f0: moveStart, f1: moveEnd, dy: round3(sgn * mag), ease: 'inOut' };
+      if (fits([m])) return [m];
+    }
+    const altPush = tryScaleList(sgn > 0 ? 'pull' : 'push', sgn > 0 ? [1.2, 1.12] : [0.86, 0.92], 'out');
+    return altPush ? [altPush] : [{ type: 'hold', f0: moveStart, f1: moveEnd }];
+  }
+
+  if (type === 'zoomIn') {
+    for (const to of [0.78, 0.84, 0.88, 0.92]) {
+      const m: Move = { type: 'zoom', f0: moveStart, f1: moveEnd, to, ease: 'inOut' };
+      if (fits([m])) return [m];
+    }
+    return [{ type: 'hold', f0: moveStart, f1: moveEnd }];
+  }
+
+  if (type === 'zoomOut') {
+    for (const to of [1.25, 1.18, 1.12, 1.06]) {
+      const m: Move = { type: 'zoom', f0: moveStart, f1: moveEnd, to, ease: 'inOut' };
+      if (fits([m])) return [m];
+    }
+    return [{ type: 'hold', f0: moveStart, f1: moveEnd }];
+  }
+
+  if (type === 'dutch') {
+    const deg = side === 'left' ? -7 : side === 'right' ? 7 : 6;
+    const rollMove: Move = { type: 'roll', f0: moveStart, f1: moveEnd, deg, ease: 'inOut' };
+    const driftArc = tryArcList([side === 'left' ? 14 : -14, 10, -10]);
+    if (driftArc && fits([rollMove, driftArc])) return [rollMove, driftArc];
+    if (fits([rollMove])) return [rollMove];
+    return [{ type: 'hold', f0: moveStart, f1: moveEnd }];
+  }
+
+  if (type === 'handheld') {
+    const amp = framing === 'close' || framing === 'extreme' ? 0.02 : 0.015;
+    for (const a of [amp, 0.012, 0.008, 0.005]) {
+      const hh: Move = { type: 'handheld', f0: moveStart, f1: moveEnd, amp: a };
+      if (fits([hh])) return [hh];
+    }
+    return [{ type: 'hold', f0: moveStart, f1: moveEnd }];
+  }
+
+  if (type === 'orbit') {
+    const dir = side === 'left' ? -1 : 1;
+    const m = tryArcList([
+      dir * 70,
+      dir * 56,
+      dir * 44,
+      dir * 34,
+      dir * 26,
+      dir * 18,
+      dir * 12,
+      -dir * 56,
+      -dir * 44,
+      -dir * 34,
+      -dir * 24,
+      -dir * 16,
+      -dir * 10,
+      6,
+      -6,
+    ]);
+    if (m) return [m];
+    const inward = tryComposedList('push', [0.85, 0.9], [dir * 22, -dir * 22, dir * 12], 'out');
+    return inward ?? [{ type: 'hold', f0: moveStart, f1: moveEnd }];
+  }
+
+  if (type === 'punch') {
+    for (const to of [0.7, 0.76, 0.82, 0.85]) {
+      const m: Move = { type: 'punch', f0: moveStart, f1: moveEnd, to };
+      if (fits([m])) return [m];
+    }
+    const altPush = tryScaleList('push', [0.8, 0.86, 0.92], 'out');
+    return altPush ? [altPush] : [{ type: 'hold', f0: moveStart, f1: moveEnd }];
+  }
+
+  if (type === 'dollyZoom') {
+    for (const k of [0.3, 0.24, 0.18, 0.15, -0.25, -0.18, -0.15]) {
+      const m: Move = { type: 'dollyZoom', f0: moveStart, f1: moveEnd, k };
+      if (fits([m])) return [m];
+    }
+    const altZoom = tryScaleList('push', [0.86, 0.92], 'out');
+    return altZoom ? [altZoom] : [{ type: 'hold', f0: moveStart, f1: moveEnd }];
   }
 
   // 'shake': decaying shake amp 0.07 over 12 frames + linear arc (or pull/push fallback)
@@ -555,14 +658,41 @@ export function buildCameraTrack(
     const desiredAz = baseAz + SIDE_AZIMUTH_RAD[shot.side];
     const preset = FRAMING_PRESETS[shot.framing];
 
-    let pos = positionForShotAngle(
-      focus,
-      shot.framing,
-      shot.height,
-      desiredAz,
-      box,
-      nonFocusAnchors
-    );
+    let pos: V3;
+    if (
+      shot.framing === 'ots' &&
+      shot.from &&
+      actorIds.has(shot.from) &&
+      shot.from !== focusId
+    ) {
+      const fromPos = actorPosAt(shot.from, sampleF);
+      const backDx = fromPos[0] - focus[0];
+      const backDz = fromPos[2] - focus[2];
+      const backLen = Math.hypot(backDx, backDz) || 1;
+      const bx = backDx / backLen;
+      const bz = backDz / backLen;
+      // Perpendicular shoulder offset based on side
+      const shoulderSide = shot.side === 'left' ? -1 : 1;
+      const px = -bz * shoulderSide;
+      const pz = bx * shoulderSide;
+      const rawOts: V3 = [
+        fromPos[0] + bx * 0.9 + px * 0.45,
+        preset.y * HEIGHT_FACTORS[shot.height],
+        fromPos[2] + bz * 0.9 + pz * 0.45,
+      ];
+      const cleared = enforceMinMaxAndClearance(rawOts, focus, box, nonFocusAnchors);
+      const margined = clampInsideWithMargin(cleared, box);
+      pos = horizDist(margined, focus) >= box.minDist ? margined : cleared;
+    } else {
+      pos = positionForShotAngle(
+        focus,
+        shot.framing,
+        shot.height,
+        desiredAz,
+        box,
+        nonFocusAnchors
+      );
+    }
 
     const landed = landOnPresetBase(
       { pos, target: focus, fov: preset.fov, roll: 0 },
@@ -729,7 +859,17 @@ export function buildCameraTrack(
 
     const directMovesFor = (cam: CamFrame, s0: number): Move[] =>
       visibleEnd > span.f0
-        ? clampMoveToBox(cam, shot.move, moveStart, moveEnd, visibleEnd, box, s0)
+        ? clampMoveToBox(
+            cam,
+            shot.move,
+            moveStart,
+            moveEnd,
+            visibleEnd,
+            box,
+            s0,
+            shot.side,
+            shot.framing
+          )
         : [];
 
     let shotMoves = directMovesFor(shotCam, shotS0);

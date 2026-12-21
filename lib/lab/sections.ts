@@ -1,6 +1,6 @@
 import { SET_LIST } from '../shortkit/engine/sets/registry';
 import { EXPRESSION_IDS, listAnimClips, listCharacters } from '../shortkit/library';
-import { MOVE, TRANSITION } from '../shortkit/spec/schema';
+import { FRAMING, FX_IDS, MOVE, TRANSITION } from '../shortkit/spec/schema';
 
 export type LabSectionId =
   | 'characters'
@@ -48,19 +48,18 @@ export function getLabSections(characterCount?: number, animCount?: number): Lab
     {
       id: 'camera',
       title: 'Camera',
-      description: 'Shot framing, moves, and hero angles.',
-      href: '/lab?section=camera',
-      active: false,
-      countLabel: `${MOVE.length} engine moves`,
-      readOnlyItems: MOVE,
+      description: 'Shot framing presets, moves, and track safety preview.',
+      href: '/lab/camera',
+      active: true,
+      countLabel: `${FRAMING.length} framings · ${MOVE.length} moves`,
     },
     {
       id: 'effects',
       title: 'Effects',
-      description: 'Smear, impact, smoke, weather, and comic overlays.',
-      href: '/lab?section=effects',
-      active: false,
-      countLabel: 'Coming soon',
+      description: '2D screen bursts, analytic particles, and color mood grades.',
+      href: '/lab/effects',
+      active: true,
+      countLabel: `${FX_IDS.length} effects`,
     },
     {
       id: 'props',

@@ -1,4 +1,7 @@
 import { getAnimClip } from '../library/animations/registry';
+import { fxSeed } from '../library/fx/rand';
+import { getFxDef } from '../library/fx/registry';
+import type { FxEvent } from '../library/fx/types';
 import { checkTrack } from '../engine/camera/check';
 import type { Action, ActorTrack } from '../engine/acting/actions';
 import { CAST } from '../engine/cast/cast';
@@ -134,6 +137,8 @@ export function compileSpec(
   }
 
   const allWords: WordCue[] = [];
+  const storyFx: FxEvent[] = [];
+  const actorIds = new Set(spec.cast.map((c) => c.id));
 
   for (let sIdx = 0; sIdx < spec.shots.length; sIdx++) {
     const shot = spec.shots[sIdx];
@@ -372,6 +377,70 @@ export function compileSpec(
         }
       }
     }
+
+    // Compile optional shot.fx -> deterministic FxEvent[]
+    if (shot.fx && shot.fx.length > 0) {
+      for (let fxIdx = 0; fxIdx < shot.fx.length; fxIdx++) {
+        const fxRef = shot.fx[fxIdx];
+        const def = getFxDef(fxRef.id);
+        let f0: number;
+        let f1: number;
+        if (def.kind === 'grade' && fxRef.at === undefined && fxRef.span === undefined) {
+          f0 = span.f0;
+          f1 = Math.max(span.f0, span.f1 - 1);
+        } else {
+          const atFrac = fxRef.at ?? 0;
+          f0 = Math.min(Math.max(span.f0, span.f1 - 1), span.f0 + Math.round(atFrac * shotLen));
+          const spanFrames =
+            fxRef.span !== undefined ? Math.max(1, Math.round(fxRef.span * shotLen)) : def.defaultFrames;
+          f1 = Math.min(Math.max(span.f0, span.f1 - 1), f0 + spanFrames - 1);
+        }
+
+        const groundFx = fxRef.id === 'dust' || fxRef.id === 'splash';
+        let atPos: V3 | undefined;
+
+        if (fxRef.on !== undefined) {
+          if (actorIds.has(fxRef.on)) {
+            const p = layout.posAt(fxRef.on, f0);
+            atPos = [p[0], p[1] + (groundFx ? 0.1 : 1.0), p[2]];
+          } else if (anchors[fxRef.on]) {
+            const a = anchors[fxRef.on];
+            atPos = [a.pos[0], (a.ground ?? 0) + (groundFx ? 0.1 : 0.9), a.pos[2]];
+          } else {
+            warnings.push({
+              code: 'UNKNOWN_FX_TARGET',
+              severity: 'warning',
+              path: `shots[${sIdx}].fx[${fxIdx}].on`,
+              message: `Skipped fx "${fxRef.id}" because target "${fxRef.on}" does not exist.`,
+            });
+            continue;
+          }
+        } else if (def.needsAnchor) {
+          if (actorIds.has(shot.focus)) {
+            const p = layout.posAt(shot.focus, f0);
+            atPos = [p[0], p[1] + (groundFx ? 0.1 : 1.0), p[2]];
+          } else if (anchors[shot.focus]) {
+            const a = anchors[shot.focus];
+            atPos = [a.pos[0], (a.ground ?? 0) + (groundFx ? 0.1 : 0.9), a.pos[2]];
+          } else {
+            const fallbackActor = spec.cast[0]?.id;
+            if (fallbackActor) {
+              const p = layout.posAt(fallbackActor, f0);
+              atPos = [p[0], p[1] + (groundFx ? 0.1 : 1.0), p[2]];
+            }
+          }
+        }
+
+        storyFx.push({
+          id: fxRef.id,
+          f0,
+          f1,
+          seed: fxSeed(sIdx, fxIdx, fxRef.id),
+          ...(atPos ? { at: atPos } : {}),
+          ...(fxRef.intensity !== undefined ? { intensity: fxRef.intensity } : {}),
+        });
+      }
+    }
   }
 
   const finalWords = opts?.voice
@@ -442,6 +511,7 @@ export function compileSpec(
     camMid,
     words: finalWords,
     actors,
+    ...(storyFx.length > 0 ? { fx: storyFx } : {}),
     lang: spec.language,
     generated: true,
   };

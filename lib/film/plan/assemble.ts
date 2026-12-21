@@ -10,6 +10,9 @@ const NEXT_FRAMING: Record<ShotSpec['framing'], ShotSpec['framing']> = {
   wide: 'medium',
   medium: 'close',
   close: 'wide',
+  extreme: 'medium',
+  drone: 'wide',
+  ots: 'medium',
 };
 
 export interface AssembleSpecInput {
@@ -150,11 +153,43 @@ export function assembleSpec(input: AssembleSpecInput): {
     // Acts: keep only acts referencing cast members in this scene
     const acts = (dir?.acts ?? fb.acts).filter((a) => castLocalIds.has(a.actor)).slice(0, LIMITS.maxActsPerShot);
 
+    // Validate optional OTS "from"
+    let from: string | undefined;
+    if (framing === 'ots') {
+      if (
+        cast.length >= 2 &&
+        dir?.from &&
+        castLocalIds.has(dir.from) &&
+        dir.from !== focus
+      ) {
+        from = dir.from;
+      } else {
+        framing = 'medium';
+        fixed.push(`Shot ${idx}: switched invalid ots framing to medium.`);
+      }
+    }
+
+    // Sanitize optional fx (max 2, strip invalid "on" refs)
+    let fx: ShotSpec['fx'];
+    if (dir?.fx && dir.fx.length > 0) {
+      const cleaned = dir.fx.slice(0, LIMITS.maxFxPerShot).map((item) => {
+        if (item.on !== undefined && !castLocalIds.has(item.on) && !validAnchorIds.has(item.on)) {
+          fixed.push(`Shot ${idx}: removed unknown fx target "${item.on}" on ${item.id}.`);
+          const { on: _dropped, ...rest } = item;
+          void _dropped;
+          return rest;
+        }
+        return item;
+      });
+      if (cleaned.length > 0) fx = cleaned;
+    }
+
     // Avoid repeating framing twice in a row
     if (idx > 0) {
       const prevFraming = dirShotByIndex.get(idx - 1)?.framing ?? basicFallback.shots[idx - 1]?.framing;
       if (prevFraming && framing === prevFraming) {
         framing = NEXT_FRAMING[framing];
+        if (framing !== 'ots') from = undefined;
         fixed.push(`Shot ${idx}: varied consecutive framing to ${framing}.`);
       }
     }
@@ -164,12 +199,14 @@ export function assembleSpec(input: AssembleSpecInput): {
       seconds: sh.seconds,
       framing,
       focus,
+      ...(from ? { from } : {}),
       side,
       height,
       move,
       transition,
       acts,
       ...(line ? { line } : {}),
+      ...(fx ? { fx } : {}),
     };
   });
 

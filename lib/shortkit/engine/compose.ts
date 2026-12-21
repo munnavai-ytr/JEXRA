@@ -1,3 +1,5 @@
+import { drawFx } from '../library/fx/draw';
+import type { FxEvent, FxTier } from '../library/fx/types';
 import { activeWord } from './subtitles';
 import { drawSubtitle } from './subtitleDraw';
 import type { CamFrame, RenderOpts, ShortScene, WordCue } from './types';
@@ -7,6 +9,12 @@ export interface ComposeDrawOpts {
   cam?: CamFrame;
   subtitles?: boolean;
   words?: WordCue[];
+  fx?: FxEvent[];
+}
+
+export interface CompositorOpts {
+  fx?: FxEvent[];
+  tier?: FxTier;
 }
 
 export interface Compositor {
@@ -16,7 +24,11 @@ export interface Compositor {
   draw: (F: number, o?: ComposeDrawOpts) => { ms: number };
 }
 
-export function createCompositor(scene: ShortScene, scale: number): Compositor {
+export function createCompositor(
+  scene: ShortScene,
+  scale: number,
+  opts?: CompositorOpts
+): Compositor {
   const width = Math.round(scene.width * scale);
   const height = Math.round(scene.height * scale);
   const canvas = document.createElement('canvas');
@@ -51,6 +63,16 @@ export function createCompositor(scene: ShortScene, scale: number): Compositor {
     ctx.clearRect(0, 0, width, height);
     ctx.drawImage(scene.canvas, 0, 0, width, height);
     drawVignette();
+
+    const fxEvents = o?.fx ?? opts?.fx;
+    if (fxEvents && fxEvents.length > 0) {
+      drawFx(ctx, fxEvents, F, {
+        width,
+        height,
+        cam: o?.cam ?? scene.defaultCam(F),
+        tier: opts?.tier ?? 'mid',
+      });
+    }
 
     if (o?.subtitles !== false) {
       const cue = activeWord(o?.words ?? scene.words, F);

@@ -188,3 +188,11 @@ export interface FilmDraft {                  // persisted draft (IndexedDB `jex
 - The 3D engine currently ships **7 distinct character looks** and **3 locations** (up to 3 characters on screen at once, 1–2 background extras, hard cuts between scenes, up to 1 minute); **Create character** is shown locked as `"Coming soon"`.
 - No engine files in `lib/shortkit/**` were modified for N4 — `createSetScene().dispose()` already frees all WebGL resources cleanly.
 
+---
+
+## E3: Camera Library & 2D Effects Integration
+
+- The director prompt now includes concise `CINEMATOGRAPHY GUIDE` and `EFFECTS GUIDE` blocks covering the 6 framings, 17 moves, `ots` `from`, and 16 deterministic 2D effects (see `docs/CAMERA_AND_FX.md`).
+- `basicDirect` offline fallback rotates `wide/medium/close/extreme` and 8 safe moves with no `ots`, no `drone`, and no effects.
+- `ShotSheet` exposes all 6 framings, 17 moves (with hint labels), and an `Over shoulder of` (`from`) picker when `ots` is active.
+- `FilmPlayer` and `sceneRunner` pass `{ fx: story.fx, tier: deviceTier }` into `createCompositor` so effects render identically in preview and exported MP4 (after vignette, before subtitles).

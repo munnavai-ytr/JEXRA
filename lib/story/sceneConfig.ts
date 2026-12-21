@@ -4,10 +4,12 @@ import { getCastMember } from '@/lib/shortkit/engine/cast/cast';
 import type { DemoStory } from '@/lib/shortkit/engine/demos/types';
 import type { SetSceneActor } from '@/lib/shortkit/engine/scenes/setScene';
 import type { CamFrame, WordCue } from '@/lib/shortkit/engine/types';
+import type { FxEvent } from '@/lib/shortkit/library/fx/types';
 
 export interface StorySceneRuntimeConfig {
   actors: SetSceneActor[];
   words: WordCue[];
+  fx: FxEvent[];
   defaultCam: (F: number) => CamFrame;
   frames: number;
 }
@@ -30,6 +32,7 @@ export function buildSceneConfigFromStory(story: DemoStory): StorySceneRuntimeCo
   return {
     actors,
     words: story.words,
+    fx: story.fx ?? [],
     defaultCam: (F: number) => evalTrack(story.track, F) as CamFrame,
     frames: story.frames,
   };

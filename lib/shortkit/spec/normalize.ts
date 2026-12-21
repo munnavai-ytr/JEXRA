@@ -46,6 +46,7 @@ function cloneSpec(spec: ShortSpec): ShortSpec {
       ...s,
       acts: s.acts.map((a) => ({ ...a })),
       line: s.line ? { ...s.line } : undefined,
+      ...(s.fx ? { fx: s.fx.map((f) => ({ ...f })) } : {}),
     })),
   };
 }
@@ -157,11 +158,33 @@ export function normalizeSpec(input: ShortSpec): { spec: ShortSpec; fixed: SpecI
     }
   }
 
+  // 3b. Auto-fix invalid "ots" shots to "medium"
+  for (let sIdx = 0; sIdx < spec.shots.length; sIdx++) {
+    const shot = spec.shots[sIdx];
+    if (shot.framing === 'ots') {
+      const invalid =
+        spec.cast.length < 2 || !shot.from || shot.from === shot.focus;
+      if (invalid) {
+        shot.framing = 'medium';
+        delete shot.from;
+        fixed.push({
+          code: 'OTS_FALLBACK',
+          severity: 'fixed',
+          path: `shots[${sIdx}].framing`,
+          message: 'Switched "ots" framing to "medium" because it needs 2+ cast actors and a distinct "from" actor.',
+        });
+      }
+    }
+  }
+
   // 4. Pacing guard: consecutive shots must not share the same (framing, side) pair
   const NEXT_FRAMING: Record<ShotSpec['framing'], ShotSpec['framing']> = {
     wide: 'medium',
     medium: 'close',
     close: 'wide',
+    extreme: 'medium',
+    drone: 'wide',
+    ots: 'medium',
   };
   for (let sIdx = 1; sIdx < spec.shots.length; sIdx++) {
     const prev = spec.shots[sIdx - 1];

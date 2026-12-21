@@ -9,8 +9,17 @@ import type {
   PlannedShot,
 } from '../types.ts';
 
-const FRAMING_CYCLE: readonly ShotSpec['framing'][] = ['medium', 'wide', 'close'];
-const MOVE_CYCLE: readonly ShotSpec['move'][] = ['push', 'drift', 'pull', 'arcL', 'drift', 'arcR'];
+const FRAMING_CYCLE: readonly ShotSpec['framing'][] = ['wide', 'medium', 'close', 'extreme'];
+const MOVE_CYCLE: readonly ShotSpec['move'][] = [
+  'push',
+  'arcL',
+  'drift',
+  'truckR',
+  'craneUp',
+  'zoomIn',
+  'pull',
+  'arcR',
+];
 const SIDE_CYCLE: readonly ShotSpec['side'][] = ['center', 'left', 'right'];
 
 export function pickSpacedStartAnchors(

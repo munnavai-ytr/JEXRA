@@ -2,11 +2,12 @@ import { hashCharacterVisual, type CharacterDef } from '../shortkit/library/char
 import type { AnimClipDef } from '../shortkit/library/animations/clip';
 
 export const LAB_DB_NAME = 'jexra-lab';
-export const LAB_DB_VERSION = 2;
+export const LAB_DB_VERSION = 3;
 export const LAB_CHARS_STORE = 'characters';
 export const LAB_THUMBS_STORE = 'thumbs';
 export const LAB_ANIMS_STORE = 'animations';
 export const LAB_ANIM_NOTES_STORE = 'animNotes';
+export const LAB_NOTES_STORE = 'labNotes';
 
 interface ThumbRecord {
   key: string;
@@ -24,6 +25,7 @@ const memChars = new Map<string, CharacterDef>();
 const memThumbs = new Map<string, Blob>();
 const memAnims = new Map<string, AnimClipDef>();
 const memAnimNotes = new Map<string, AnimNoteRecord>();
+const memLabNotes = new Map<string, AnimNoteRecord>();
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -49,6 +51,9 @@ function openLabDb(): Promise<IDBDatabase | null> {
         }
         if (!db.objectStoreNames.contains(LAB_ANIM_NOTES_STORE)) {
           db.createObjectStore(LAB_ANIM_NOTES_STORE, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(LAB_NOTES_STORE)) {
+          db.createObjectStore(LAB_NOTES_STORE, { keyPath: 'id' });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -243,5 +248,69 @@ export async function getAllAnimNotes(): Promise<AnimNoteRecord[]> {
       .sort((a, b) => a.id.localeCompare(b.id));
   } catch {
     return [...memAnimNotes.values()].filter((r) => r.note.trim().length > 0);
+  }
+}
+
+export type LabNoteRecord = AnimNoteRecord;
+
+export async function getLabNote(key: string): Promise<string> {
+  const mem = memLabNotes.get(key);
+  if (mem) return mem.note;
+  const db = await openLabDb();
+  if (!db) return '';
+  try {
+    const tx = db.transaction(LAB_NOTES_STORE, 'readonly');
+    const rec = await idbReq<LabNoteRecord | undefined>(
+      tx.objectStore(LAB_NOTES_STORE).get(key)
+    );
+    if (rec) {
+      memLabNotes.set(key, rec);
+      return rec.note;
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+export async function saveLabNote(key: string, note: string): Promise<void> {
+  const rec: LabNoteRecord = { id: key, note, updatedAt: Date.now() };
+  if (note.trim().length === 0) {
+    memLabNotes.delete(key);
+  } else {
+    memLabNotes.set(key, rec);
+  }
+  const db = await openLabDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction(LAB_NOTES_STORE, 'readwrite');
+    if (note.trim().length === 0) {
+      await idbReq(tx.objectStore(LAB_NOTES_STORE).delete(key));
+    } else {
+      await idbReq(tx.objectStore(LAB_NOTES_STORE).put(rec));
+    }
+  } catch {
+    // keep in-memory fallback
+  }
+}
+
+export async function getAllLabNotes(prefix?: string): Promise<LabNoteRecord[]> {
+  const match = (r: LabNoteRecord) =>
+    r &&
+    typeof r.id === 'string' &&
+    typeof r.note === 'string' &&
+    r.note.trim().length > 0 &&
+    (!prefix || r.id.startsWith(prefix));
+  const db = await openLabDb();
+  if (!db) {
+    return [...memLabNotes.values()].filter(match).sort((a, b) => a.id.localeCompare(b.id));
+  }
+  try {
+    const tx = db.transaction(LAB_NOTES_STORE, 'readonly');
+    const all = await idbReq<LabNoteRecord[]>(tx.objectStore(LAB_NOTES_STORE).getAll());
+    if (!Array.isArray(all)) return [];
+    return all.filter(match).sort((a, b) => a.id.localeCompare(b.id));
+  } catch {
+    return [...memLabNotes.values()].filter(match).sort((a, b) => a.id.localeCompare(b.id));
   }
 }

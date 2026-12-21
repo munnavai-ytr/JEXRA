@@ -25,6 +25,18 @@ const FRAMING_LABEL: Record<ShotSpec['framing'], string> = {
   wide: 'Wide',
   medium: 'Medium',
   close: 'Close',
+  extreme: 'Extreme',
+  drone: 'Drone',
+  ots: 'Over shoulder',
+};
+
+const FRAMING_HINT: Record<ShotSpec['framing'], string> = {
+  wide: 'Full scene',
+  medium: 'Waist up',
+  close: 'Head & face',
+  extreme: 'Tight eyes',
+  drone: 'High view',
+  ots: 'Behind other',
 };
 
 const MOVE_LABEL: Record<ShotSpec['move'], string> = {
@@ -34,6 +46,37 @@ const MOVE_LABEL: Record<ShotSpec['move'], string> = {
   arcR: 'Arc right',
   drift: 'Drift',
   shake: 'Shake',
+  truckL: 'Truck left',
+  truckR: 'Truck right',
+  craneUp: 'Crane up',
+  craneDown: 'Crane down',
+  zoomIn: 'Zoom in',
+  zoomOut: 'Zoom out',
+  dutch: 'Dutch tilt',
+  handheld: 'Handheld',
+  orbit: 'Orbit',
+  punch: 'Punch in',
+  dollyZoom: 'Dolly zoom',
+};
+
+const MOVE_HINT: Record<ShotSpec['move'], string> = {
+  push: 'Move closer',
+  pull: 'Pull back',
+  arcL: 'Curve left',
+  arcR: 'Curve right',
+  drift: 'Gentle glide',
+  shake: 'Impact jolt',
+  truckL: 'Slide left',
+  truckR: 'Slide right',
+  craneUp: 'Rise high',
+  craneDown: 'Drop low',
+  zoomIn: 'Tight lens',
+  zoomOut: 'Wider lens',
+  dutch: 'Uneasy tilt',
+  handheld: 'Raw sway',
+  orbit: 'Wide sweep',
+  punch: 'Fast snap',
+  dollyZoom: 'Vertigo',
 };
 
 const SIDE_LABEL: Record<ShotSpec['side'], string> = {
@@ -140,13 +183,49 @@ export function ShotSheet({
               <OptionButton
                 key={f}
                 active={specShot.framing === f}
-                onClick={() => apply({ framing: f })}
+                hint={FRAMING_HINT[f]}
+                onClick={() => {
+                  if (f === 'ots') {
+                    const fallbackFrom = scenePlan.cast.find((c) => c.localId !== specShot.focus)?.localId;
+                    apply({ framing: f, ...(fallbackFrom ? { from: specShot.from ?? fallbackFrom } : {}) });
+                  } else {
+                    apply({ framing: f });
+                  }
+                }}
               >
                 {FRAMING_LABEL[f]}
               </OptionButton>
             ))}
           </div>
         </FieldGroup>
+
+        {/* Over-the-shoulder "from" actor picker */}
+        {specShot.framing === 'ots' && scenePlan.cast.length >= 2 && (
+          <FieldGroup label="Over shoulder of">
+            <div className="flex flex-wrap gap-2">
+              {scenePlan.cast.map((slot: CastSlot) => {
+                const ch = slot.characterId ? charById.get(slot.characterId) : undefined;
+                const label = slot.extra
+                  ? `Extra (${slot.localId})`
+                  : ch
+                    ? ch.name
+                    : slot.localId;
+                const sameAsFocus = slot.localId === specShot.focus;
+                return (
+                  <OptionButton
+                    key={slot.localId}
+                    lang={bnLang}
+                    disabled={sameAsFocus}
+                    active={specShot.from === slot.localId}
+                    onClick={() => apply({ from: slot.localId })}
+                  >
+                    {label}
+                  </OptionButton>
+                );
+              })}
+            </div>
+          </FieldGroup>
+        )}
 
         {/* Camera move */}
         <FieldGroup label="Camera move">
@@ -155,6 +234,7 @@ export function ShotSheet({
               <OptionButton
                 key={m}
                 active={specShot.move === m}
+                hint={MOVE_HINT[m]}
                 onClick={() => apply({ move: m })}
               >
                 {MOVE_LABEL[m]}
@@ -244,6 +324,7 @@ function OptionButton({
   active,
   disabled,
   compact,
+  hint,
   lang,
   onClick,
   children,
@@ -251,6 +332,7 @@ function OptionButton({
   active: boolean;
   disabled?: boolean;
   compact?: boolean;
+  hint?: string;
   lang?: string;
   onClick: () => void;
   children: React.ReactNode;
@@ -262,14 +344,19 @@ function OptionButton({
       lang={lang}
       onClick={onClick}
       className={`min-h-[44px] ${
-        compact ? 'px-2' : 'px-3'
-      } rounded-xl border text-xs font-semibold leading-[1.65] py-0.5 break-words transition-colors disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+        compact ? 'px-2' : 'px-2.5'
+      } rounded-xl border text-xs font-semibold leading-[1.4] py-1.5 break-words transition-colors flex flex-col items-center justify-center text-center disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
         active
           ? 'bg-[var(--jx-accent)]/12 border-[var(--jx-accent)] text-[var(--jx-accent)]'
           : 'bg-[var(--jx-surface-2)] border-[var(--jx-border)] text-[var(--jx-text)] hover:border-[var(--jx-accent)]/40'
       }`}
     >
-      {children}
+      <span>{children}</span>
+      {hint && (
+        <span className="text-[10px] font-normal opacity-75 leading-tight mt-0.5">
+          {hint}
+        </span>
+      )}
     </button>
   );
 }
