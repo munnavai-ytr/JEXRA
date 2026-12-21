@@ -25,9 +25,10 @@
 - `height`: `'low' | 'eye' | 'high'` (`0.75× / 1.0× / 1.25×` framing Y)
 - `move`: `'push' | 'pull' | 'arcL' | 'arcR' | 'drift' | 'shake'`
 - `transition`: `'cut' | 'whip'` (ignored on shot 0; max `4` whips per short)
-- `acts`: `0..4` objects `{ actor, do, to?, at?, span?, side? }`
-  - `do` enum: `'walk' | 'point' | 'look' | 'turn' | 'wave' | 'nod' | 'shakeHead' | 'carry'`
-  - `'talk'` is **never** listed in `acts` — any shot with `line` automatically triggers the speaker's `talk` action and reaction `look` actions from idle castmates.
+- `acts`: `0..4` objects `{ actor, do, to?, at?, span?, side?, style? }`
+  - `do` enum (**35 acts**): classic 8 (`walk`, `point`, `look`, `turn`, `wave`, `nod`, `shakeHead`, `carry`) + 27 stationary story-ready clips (`shrug`, `thinking`, `handsOnHips`, `armsCrossed`, `clap`, `cheer`, `salute`, `bow`, `pointForward`, `beckon`, `facepalm`, `panic`, `jumpBack`, `laugh`, `angryFist`, `cry`, `freezeShock`, `dizzy`, `push`, `pull`, `pressButton`, `crouch`, `duck`, `fallBack`, `trip`, `diveCover`, `getUp`). Prop-dependent clips remain excluded until props land.
+  - `style` (for `walk` only): `'run' | 'sneak' | 'crawl'` — compiles to a looping traveling `clip` action while preserving walk layout, anchors, and post-walk turn.
+  - `'talk'` is **never** listed in `acts` — any shot with `line` automatically triggers the speaker's `talk` action (preserving talking mouth while a clip plays) and reaction `look` actions from idle castmates.
 - `line` (optional): `{ actor, text (max 80 chars), at? (0..0.6, default 0.08) }`
 
 ## Catalog Summary (`lib/shortkit/spec/catalog.ts`)
@@ -43,12 +44,15 @@
 1. **`normalizeSpec` (`lib/shortkit/spec/normalize.ts`)**:
    - Rounds `shot.seconds` to `0.1s`.
    - Auto-absorbs `<= 0.5s` total difference into the last shot (`SECONDS_ADJUSTED`).
-   - Fills act defaults (`at`, `span`, `side`), trims dialogue whitespace, clamps act intervals inside `[0, 1]` (`ACT_CLAMPED`), and stretches tight walk spans up to the shot end so speed stays `<= 1.8 m/s` (`WALK_STRETCHED`).
+   - Fills act defaults (`at`, `span`, `side`; new clip acts default to `at = 0.05` and `span = min(1, clipFrames/30 / shot.seconds)`), trims dialogue whitespace, clamps act intervals inside `[0, 1]` (`ACT_CLAMPED`), and stretches tight walk spans up to the shot end so speed stays `<= 1.8 m/s` (`WALK_STRETCHED`).
    - Rotates framing (`wide → medium → close → wide`) if consecutive shots repeat the exact same `(framing, side)` pair (`FRAMING_VARIED`).
 2. **`validateSpec` (`lib/shortkit/spec/validate.ts`)**:
-   - Rejects unknown sets/hours/cast/actors/anchors, duplicate actor IDs, invalid shot counts, duration mismatches, `> 4` whips, missing act targets, non-anchor walk targets, overlapping actor walks, walk speed `> 1.8 m/s`, and dialogue lines exceeding `3.0 words/s` or `8 frames/word`.
-   - Emits non-blocking style warnings (`LONG_FIRST_SHOT`, `OPENING_TOO_LONG`, `PACING_SLOW`, `SAME_FRAMING_RUN`, `SPEAKER_NOT_VISIBLE`, `NO_DIALOGUE`, `LANGUAGE_MISMATCH`, `STATIC_ENDING`). Warnings never trigger the LLM repair loop.
-3. **`wordsForLine` (`lib/shortkit/spec/words.ts`)**:
+   - Rejects unknown sets/hours/cast/actors/anchors, duplicate actor IDs, invalid shot counts, duration mismatches, `> 4` whips, missing act targets, non-anchor walk targets, `style` on non-`walk` acts (`ACT_STYLE_ONLY_WALK`), overlapping actor walks, walk speed `> 1.8 m/s`, and dialogue lines exceeding `3.0 words/s` or `8 frames/word`.
+   - Emits non-blocking style warnings (`LONG_FIRST_SHOT`, `OPENING_TOO_LONG`, `PACING_SLOW`, `SAME_FRAMING_RUN`, `SPEAKER_NOT_VISIBLE`, `NO_DIALOGUE`, `LANGUAGE_MISMATCH`, `STATIC_ENDING`, `ACT_CLIP_OVERLAP`, `ACT_NEEDS_GET_UP`). Warnings never trigger the LLM repair loop.
+3. **`compileSpec` (`lib/shortkit/spec/compile.ts`)**:
+   - Classic 8 acts compile identically to prior versions.
+   - Stationary story clips emit `{ type: 'clip', id, f0, f1, at, loop, speed }` (`speed` clamped `[0.6, 1.8]` when shortened, `1` otherwise). Non-looping terminal clips (`fallBack`, `diveCover`) auto-insert `getUp` at the start of the actor's next shot when no clip is placed there. Overlapping `clip` actions per actor are trimmed cleanly.
+4. **`wordsForLine` (`lib/shortkit/spec/words.ts`)**:
    - Allocates `[shotStart + at * shotLen, shotEnd - 4)` proportionally by `(letters + 2)` with a hard floor of `8 frames` per word (returning `null` if the line cannot fit).
 
 ## Shared Actor Layout (`lib/shortkit/spec/layout.ts`)

@@ -1,3 +1,4 @@
+import { getAnimClip } from '../library/animations/registry';
 import { checkTrack } from '../engine/camera/check';
 import type { Action, ActorTrack } from '../engine/acting/actions';
 import { CAST } from '../engine/cast/cast';
@@ -13,6 +14,17 @@ import { normalizeSpec } from './normalize';
 import type { ActSpec, ShortSpec } from './schema';
 import { validateSpec } from './validate';
 import { cuesInRange, lineWindowForShot, wordsForLine } from './words';
+
+const CLASSIC_ACTS = new Set<ActSpec['do']>([
+  'walk',
+  'point',
+  'look',
+  'turn',
+  'wave',
+  'nod',
+  'shakeHead',
+  'carry',
+]);
 
 export interface CompileReport {
   fixed: SpecIssue[];
@@ -114,6 +126,8 @@ export function compileSpec(
   // Per-actor action construction backed by ActorLayout
   const actionsByActor = new Map<string, Action[]>();
   const walkCursorByActor = new Map<string, number>();
+  // Track actors whose previous non-looping clip ended non-neutral (e.g. fallBack, diveCover)
+  const needsAutoGetUp = new Set<string>();
   for (const c of spec.cast) {
     actionsByActor.set(c.id, []);
     walkCursorByActor.set(c.id, 0);
@@ -143,6 +157,31 @@ export function compileSpec(
       }
     }
 
+    // Auto-insert getUp at shot start if actor ended previous shot lying down / non-neutral
+    // and this shot places no clip act for them.
+    if (needsAutoGetUp.size > 0) {
+      const getUpDef = getAnimClip('getUp');
+      const getUpFrames = getUpDef ? getUpDef.frames : 42;
+      for (const actorId of [...needsAutoGetUp]) {
+        const hasClipActInShot = shot.acts.some(
+          (a) => a.actor === actorId && (!CLASSIC_ACTS.has(a.do) || a.style !== undefined)
+        );
+        if (!hasClipActInShot) {
+          const autoEnd = Math.max(span.f0 + 1, Math.min(span.f1, span.f0 + getUpFrames));
+          actionsByActor.get(actorId)?.push({
+            type: 'clip',
+            id: 'getUp',
+            f0: span.f0,
+            f1: autoEnd,
+            at: layout.posAt(actorId, span.f0),
+            loop: false,
+            speed: 1,
+          });
+          needsAutoGetUp.delete(actorId);
+        }
+      }
+    }
+
     for (const act of shot.acts as ActSpec[]) {
       const at = act.at ?? 0;
       const aSpan = act.span ?? 0.7;
@@ -157,13 +196,25 @@ export function compileSpec(
         walkCursorByActor.set(act.actor, cursor + 1);
         if (!resolved) continue;
 
-        actorActions.push({
-          type: 'walk',
-          f0: resolved.f0,
-          f1: resolved.f1,
-          from: [...resolved.from] as V3,
-          to: [...resolved.to] as V3,
-        });
+        if (act.style) {
+          actorActions.push({
+            type: 'clip',
+            id: act.style,
+            f0: resolved.f0,
+            f1: resolved.f1,
+            from: [...resolved.from] as V3,
+            to: [...resolved.to] as V3,
+            loop: true,
+          });
+        } else {
+          actorActions.push({
+            type: 'walk',
+            f0: resolved.f0,
+            f1: resolved.f1,
+            from: [...resolved.from] as V3,
+            to: [...resolved.to] as V3,
+          });
+        }
 
         // Unless actor has an explicit turn/point within 15 frames after f1, add turn toward camMid
         const nextExplicit = explicitTurnOrPointStartByActor.get(act.actor) ?? [];
@@ -221,6 +272,49 @@ export function compileSpec(
           f1,
           side: act.side ?? 'R',
         });
+      } else if (!CLASSIC_ACTS.has(act.do)) {
+        const def = getAnimClip(act.do);
+        if (!def) continue;
+        const windowFrames = Math.max(1, f1 - f0);
+        if (def.loop) {
+          actorActions.push({
+            type: 'clip',
+            id: act.do,
+            f0,
+            f1,
+            at: layout.posAt(act.actor, f0),
+            loop: true,
+            speed: 1,
+          });
+        } else {
+          const speed =
+            windowFrames < def.frames
+              ? Math.min(1.8, Math.max(0.6, def.frames / windowFrames))
+              : 1;
+          actorActions.push({
+            type: 'clip',
+            id: act.do,
+            f0,
+            f1,
+            at: layout.posAt(act.actor, f0),
+            loop: false,
+            speed,
+          });
+        }
+      }
+    }
+
+    // Track non-looping terminal clips (fallBack, diveCover) for next-shot auto getUp
+    const orderedShotClips = [...shot.acts]
+      .filter((a) => !CLASSIC_ACTS.has(a.do))
+      .sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
+    for (const act of orderedShotClips) {
+      const def = getAnimClip(act.do);
+      if (!def) continue;
+      if (!def.loop && !def.endsNeutral) {
+        needsAutoGetUp.add(act.actor);
+      } else if (def.endsNeutral) {
+        needsAutoGetUp.delete(act.actor);
       }
     }
 
@@ -288,6 +382,15 @@ export function compileSpec(
     const member = CAST[entry.castId];
     const startAt = layout.start.get(entry.id) ?? anchors[entry.start].pos;
     const acts = [...(actionsByActor.get(entry.id) ?? [])].sort((a, b) => a.f0 - b.f0);
+    // Guarantee no two clip actions for the same actor overlap (classic actions untouched).
+    let prevClip: Extract<Action, { type: 'clip' }> | null = null;
+    for (const action of acts) {
+      if (action.type !== 'clip') continue;
+      if (prevClip && prevClip.f1 > action.f0) {
+        prevClip.f1 = Math.max(prevClip.f0 + 1, action.f0);
+      }
+      prevClip = action;
+    }
     return {
       id: entry.id,
       castId: entry.castId,

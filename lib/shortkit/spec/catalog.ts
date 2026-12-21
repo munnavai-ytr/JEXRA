@@ -1,3 +1,4 @@
+import { listStoryActClips } from '../library/animations/registry';
 import { CAST_LIST } from '../engine/cast/cast';
 import { SET_LIST } from '../engine/sets/registry';
 import type { SetHour } from '../engine/sets/types';
@@ -10,6 +11,7 @@ import {
   MOVE,
   SIDE,
   TRANSITION,
+  WALK_STYLE,
 } from './schema';
 
 export interface CatalogAnchor {
@@ -41,6 +43,7 @@ export interface ShortCatalog {
     move: readonly string[];
     transition: readonly string[];
     act: readonly string[];
+    walkStyle: readonly string[];
   };
   limits: typeof LIMITS;
 }
@@ -89,9 +92,46 @@ export function getCatalog(): ShortCatalog {
       move: MOVE,
       transition: TRANSITION,
       act: ACT,
+      walkStyle: WALK_STYLE,
     },
     limits: LIMITS,
   };
+}
+
+const TRAILING_STOP_WORDS = new Set([
+  'a',
+  'an',
+  'and',
+  'across',
+  'at',
+  'by',
+  'for',
+  'from',
+  'in',
+  'into',
+  'of',
+  'on',
+  'onto',
+  'or',
+  'the',
+  'to',
+  'with',
+]);
+
+function compactClipLabel(blurb: string): string {
+  const firstClause = blurb.split(/[.,(]/)[0]?.trim() ?? blurb;
+  const words = firstClause.split(/\s+/);
+  const picked: string[] = [];
+  let len = 0;
+  for (const w of words) {
+    if (picked.length >= 3 || (picked.length >= 2 && len + w.length + 1 > 18)) break;
+    picked.push(w.toLowerCase());
+    len += (picked.length > 1 ? 1 : 0) + w.length;
+  }
+  while (picked.length > 1 && TRAILING_STOP_WORDS.has(picked[picked.length - 1])) {
+    picked.pop();
+  }
+  return picked.join(' ');
 }
 
 export function renderCatalogText(catalog: ShortCatalog = getCatalog()): string {
@@ -102,6 +142,17 @@ export function renderCatalogText(catalog: ShortCatalog = getCatalog()): string 
 
   const castLines = catalog.cast.map((c) => `- ${c.id}: ${c.blurb}`);
 
+  const storyClips = listStoryActClips();
+  const expressive = storyClips
+    .filter((c) => c.category === 'gesture' || c.category === 'reaction')
+    .map((c) => `${c.id} (${compactClipLabel(c.blurb)})`)
+    .join(', ');
+  const body = storyClips
+    .filter((c) => c.category === 'interaction' || c.category === 'posture' || c.category === 'fall')
+    .map((c) => `${c.id} (${compactClipLabel(c.blurb)})`)
+    .join(', ');
+  const walkStyles = catalog.enums.walkStyle.join('|');
+
   return [
     'SETS:',
     ...setLines,
@@ -110,5 +161,8 @@ export function renderCatalogText(catalog: ShortCatalog = getCatalog()): string 
     ...castLines,
     '',
     `ENUMS: framing=${catalog.enums.framing.join('|')}; side=${catalog.enums.side.join('|')}; height=${catalog.enums.height.join('|')}; move=${catalog.enums.move.join('|')}; transition=${catalog.enums.transition.join('|')}; acts=${catalog.enums.act.join('|')}`,
+    `ACTS EXPRESSIVE: ${expressive}`,
+    `ACTS BODY: ${body}`,
+    `walk can take "style": ${walkStyles}.`,
   ].join('\n');
 }

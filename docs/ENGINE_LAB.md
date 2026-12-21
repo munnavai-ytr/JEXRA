@@ -80,10 +80,10 @@ What the reference style needs vs. what `lib/shortkit/kit/character/**` currentl
 
 ## Roadmap
 - **E2**: Animations library (reusable poses, walks, acts, reactions) — **Done (see `docs/ANIMATION_LIBRARY.md`)**
-- **E2.5**: Hook reviewed animation clips into ShortSpec & film flow
+- **E2.5**: Hook non-prop animation clips into ShortSpec & film flow — **Done**
 - **E3**: Camera moves & comic/atmosphere effects
-- **E4**: Hero props & explainer inserts (diagrams, counters, signs, HUD)
-- **E5**: Modular 3D locations kit & lighting moods
+- **E4**: Props & explainer inserts (diagrams, counters, signs, HUD)
+- **E5**: Locations kit & lighting moods
 - **E6**: AI Studio (generate new library items as validated JSON data)
-- **E7**: Connect Engine Lab library into JEXRA Plan / Film flow & LLM catalog
-- **E8**: Optional extraction of `lib/shortkit/**` into its own standalone repository
+- **E7**: Director / Story Bible integration
+- **E8**: Polish & optional standalone extraction of `lib/shortkit/**`

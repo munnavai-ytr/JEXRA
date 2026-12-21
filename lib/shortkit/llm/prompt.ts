@@ -25,7 +25,7 @@ SCHEMA & HARD RULES:
     - "height": "low" | "eye" | "high"
     - "move": "push" | "pull" | "arcL" | "arcR" | "drift" | "shake"
     - "transition": "cut" | "whip" (max 4 "whip" transitions in the whole short)
-    - "acts": array of 0..4 objects { "actor": cast id, "do": act enum, "to"?: anchor id or actor id, "at"?: 0..0.9, "span"?: 0.1..1, "side"?: "L"|"R" }
+    - "acts": array of 0..4 objects { "actor": cast id, "do": act enum, "to"?: anchor id or actor id, "at"?: 0..0.9, "span"?: 0.1..1, "side"?: "L"|"R", "style"?: "run"|"sneak"|"crawl" }
     - "line"?: { "actor": cast id, "text": string (max 80 chars, <= 3 words/second in that shot), "at"?: 0..0.6 }
 
 IMPORTANT STORYTELLING & ENGINE RULES:

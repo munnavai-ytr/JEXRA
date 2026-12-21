@@ -24,7 +24,11 @@ export const SIDE = ['left', 'center', 'right'] as const;
 export const HEIGHT = ['low', 'eye', 'high'] as const;
 export const MOVE = ['push', 'pull', 'arcL', 'arcR', 'drift', 'shake'] as const;
 export const TRANSITION = ['cut', 'whip'] as const;
+export const WALK_STYLE = ['run', 'sneak', 'crawl'] as const;
+export type WalkStyle = (typeof WALK_STYLE)[number];
+
 // "talk" is NOT an act: the speaker of a shot's line talks automatically.
+// Keep the classic 8 acts FIRST in exact order for backward compatibility.
 export const ACT = [
   'walk',
   'point',
@@ -34,6 +38,38 @@ export const ACT = [
   'nod',
   'shakeHead',
   'carry',
+  // Gesture clips (11)
+  'shrug',
+  'thinking',
+  'handsOnHips',
+  'armsCrossed',
+  'clap',
+  'cheer',
+  'salute',
+  'bow',
+  'pointForward',
+  'beckon',
+  'facepalm',
+  // Reaction clips (7)
+  'panic',
+  'jumpBack',
+  'laugh',
+  'angryFist',
+  'cry',
+  'freezeShock',
+  'dizzy',
+  // Interaction clips without props (3)
+  'push',
+  'pull',
+  'pressButton',
+  // Posture clips (2)
+  'crouch',
+  'duck',
+  // Fall & recovery clips (4)
+  'fallBack',
+  'trip',
+  'diveCover',
+  'getUp',
 ] as const;
 
 const localId = z.string().regex(/^[a-z][a-z0-9_]{0,15}$/);
@@ -45,6 +81,7 @@ export const ActSchema = z.object({
   at: z.number().min(0).max(0.9).optional(), // start, fraction of the shot
   span: z.number().min(0.1).max(1).optional(), // length, fraction of the shot
   side: z.enum(['L', 'R']).optional(), // for point/wave/carry
+  style: z.enum(WALK_STYLE).optional(), // for walk: run | sneak | crawl
 });
 
 export const LineSchema = z.object({

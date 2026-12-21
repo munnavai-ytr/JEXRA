@@ -38,8 +38,11 @@ export {
   getAnimClip,
   getAnimClipsByCategory,
   isBuiltinAnimClip,
+  isStoryReadyAnimClip,
   listAnimClips,
+  listStoryActClips,
   registerAnimClip,
   unregisterAnimClip,
+  type AnimRegistryEntry,
   type RegisterAnimClipResult,
 } from './registry';

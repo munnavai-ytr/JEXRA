@@ -44,5 +44,8 @@ Additive `{ type: 'clip', f0, f1, id, loop?, speed?, from?, to?, at?, face? }` a
 - Thumbnail cache keys now use prefix `v2:` to invalidate E1 crops after adding ~12% hat headroom.
 - Copy all notes exports `clipId — note` lines for non-empty saved notes.
 
-## Engine Integration Status
-Clips are previewable and reviewable in `/lab/animations` and `/lab/animations/[id]`, and playable via the additive `clip` action in `actions.ts`. ShortSpec, LLM catalog text, Plan step, and the film flow are intentionally **unchanged** until E2.5.
+## Engine Integration Status (E2.5)
+- All **30 non-prop built-in clips** (`storyReady: true` in `registry.ts`) are wired into ShortSpec and the film planner: **27 stationary clips** appended to `ACT` (35 total acts) plus **3 locomotion styles** (`run`, `sneak`, `crawl`) on `walk` via `style`.
+- All **8 prop-dependent clips** (`pickUp`, `holdUp`, `throw`, `hitDown`, `pour`, `lookThrough`, `usePhone`, `climbLadder`) remain Lab-only until props land.
+- `actions.ts` preserves an active `talk` mouth (`mouth: 'talk'`, `talk` aperture) while clip expressions update eyes and brows.
+- `crawl` (5-key hands-and-knees loop) and `diveCover` (short forward dive with `endsNeutral: false`) were polished and pass `checkClipAllRigs` across all 3 rigs with 0 errors and 0 warnings.

@@ -8,6 +8,7 @@ import {
   MOVE,
   SIDE,
   TRANSITION,
+  WALK_STYLE,
   type ActSpec,
 } from '../../shortkit/spec/schema.ts';
 import { extractJson } from '../../shortkit/llm/extractJson.ts';
@@ -22,6 +23,7 @@ const lenientActSchema = z
     at: z.coerce.number().finite().min(0).max(0.9).optional(),
     span: z.coerce.number().finite().min(0.1).max(1).optional(),
     side: z.enum(['L', 'R']).optional(),
+    style: z.enum(WALK_STYLE).optional(),
   })
   .transform((a): ActSpec => {
     const out: ActSpec = { actor: a.actor, do: a.do };
@@ -29,6 +31,7 @@ const lenientActSchema = z
     if (a.at !== undefined) out.at = a.at;
     if (a.span !== undefined) out.span = a.span;
     if (a.side !== undefined) out.side = a.side;
+    if (a.style !== undefined && a.do === 'walk') out.style = a.style;
     return out;
   });
 

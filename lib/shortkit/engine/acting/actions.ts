@@ -502,9 +502,13 @@ export function actorPose(track: ActorTrack, F: number, camMid: V3): Pose3 {
       floorY: groundD,
       baseFace: face,
     });
+    const mergedFace =
+      face.mouth === 'talk'
+        ? { ...applied.face, mouth: 'talk' as const, talk: face.talk }
+        : applied.face;
     return {
       ...applied,
-      face: { ...applied.face, blink: Math.max(applied.face.blink ?? 0, blinkVal) },
+      face: { ...mergedFace, blink: Math.max(mergedFace.blink ?? 0, blinkVal) },
     };
   }
 

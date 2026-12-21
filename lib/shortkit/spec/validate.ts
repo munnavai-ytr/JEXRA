@@ -1,3 +1,4 @@
+import { getAnimClip } from '../library/animations/registry';
 import { CAST } from '../engine/cast/cast';
 import { SETS } from '../engine/sets/registry';
 import type { SetHour } from '../engine/sets/types';
@@ -9,8 +10,9 @@ const BENGALI_CHAR_RE = /[\u0980-\u09FF]/;
 const WALK_SPEED_LIMIT_M_PER_S = 1.8;
 
 const NEEDS_TARGET_ACTS = new Set<ActSpec['do']>(['walk', 'point', 'look', 'turn']);
+const FALL_ACTS = new Set<ActSpec['do']>(['fallBack', 'trip', 'diveCover']);
 
-const DEFAULT_ACT_WINDOW: Record<ActSpec['do'], { at: number; span: number }> = {
+const CLASSIC_DEFAULT_ACT_WINDOW: Partial<Record<ActSpec['do'], { at: number; span: number }>> = {
   walk: { at: 0, span: 0.9 },
   turn: { at: 0, span: 0.25 },
   point: { at: 0.1, span: 0.7 },
@@ -20,6 +22,21 @@ const DEFAULT_ACT_WINDOW: Record<ActSpec['do'], { at: number; span: number }> = 
   shakeHead: { at: 0.1, span: 0.7 },
   carry: { at: 0.1, span: 0.7 },
 };
+
+function isStationaryClipAct(actDo: ActSpec['do']): boolean {
+  return CLASSIC_DEFAULT_ACT_WINDOW[actDo] === undefined;
+}
+
+function getDefaultActWindow(actDo: ActSpec['do'], shotSeconds: number): { at: number; span: number } {
+  const classic = CLASSIC_DEFAULT_ACT_WINDOW[actDo];
+  if (classic) return classic;
+  const clip = getAnimClip(actDo);
+  const clipSec = clip ? clip.frames / 30 : 1.0;
+  return {
+    at: 0.05,
+    span: Math.min(1, Math.max(0.1, clipSec / Math.max(0.1, shotSeconds))),
+  };
+}
 
 export interface ValidateSpecOptions {
   voiceSynced?: boolean;
@@ -196,6 +213,8 @@ export function validateSpec(spec: ShortSpec, opts?: ValidateSpecOptions): SpecI
 
   // Per-actor walk frame intervals for locomotion overlap across shots
   const actorWalkFrames = new Map<string, Array<{ f0: number; f1: number; path: string }>>();
+  // Actors who performed a fall/dive in an earlier shot and have not done getUp yet
+  const pendingGetUp = new Set<string>();
 
   for (let sIdx = 0; sIdx < spec.shots.length; sIdx++) {
     const shot = spec.shots[sIdx];
@@ -257,8 +276,36 @@ export function validateSpec(spec: ShortSpec, opts?: ValidateSpecOptions): SpecI
       }
     }
 
-    // Per-shot walk normalized ranges for intra-shot overlap check
+    // Per-shot walk & stationary clip normalized ranges for intra-shot overlap check
     const shotWalkRanges = new Map<string, Array<{ a0: number; a1: number; path: string }>>();
+    const shotClipRanges = new Map<string, Array<{ a0: number; a1: number; path: string }>>();
+
+    // Check pending getUp warning for actors who fell in an earlier shot
+    if (pendingGetUp.size > 0) {
+      for (const actorId of [...pendingGetUp]) {
+        const hasGetUp = shot.acts.some((a) => a.actor === actorId && a.do === 'getUp');
+        if (hasGetUp) {
+          pendingGetUp.delete(actorId);
+          continue;
+        }
+        const isActive =
+          shot.acts.some((a) => a.actor === actorId) ||
+          shot.line?.actor === actorId ||
+          shot.focus === actorId ||
+          shot.focus === 'group' ||
+          shot.framing === 'wide';
+        if (isActive) {
+          issues.push({
+            code: 'ACT_NEEDS_GET_UP',
+            severity: 'warning',
+            path: shotPath,
+            message: `Actor "${actorId}" fell in an earlier shot and appears here without "getUp".`,
+            hint: `Add a "getUp" act for "${actorId}" before resuming standing action.`,
+          });
+          pendingGetUp.delete(actorId);
+        }
+      }
+    }
 
     for (let aIdx = 0; aIdx < shot.acts.length; aIdx++) {
       const act = shot.acts[aIdx];
@@ -313,11 +360,39 @@ export function validateSpec(spec: ShortSpec, opts?: ValidateSpecOptions): SpecI
         }
       }
 
-      const defWin = DEFAULT_ACT_WINDOW[act.do];
+      if (act.style !== undefined && act.do !== 'walk') {
+        issues.push({
+          code: 'ACT_STYLE_ONLY_WALK',
+          severity: 'error',
+          path: `${actPath}.style`,
+          message: `Act "${act.do}" cannot use "style"; only "walk" accepts style ("run", "sneak", "crawl").`,
+          hint: 'Remove "style" or change "do" to "walk".',
+        });
+      }
+
+      const defWin = getDefaultActWindow(act.do, shot.seconds);
       const at = act.at ?? defWin.at;
       const span = act.span ?? defWin.span;
       const a0 = at;
       const a1 = Math.min(1, at + span);
+
+      if (isStationaryClipAct(act.do)) {
+        const existingClips = shotClipRanges.get(act.actor) ?? [];
+        for (const prev of existingClips) {
+          if (a0 < prev.a1 - 1e-6 && prev.a0 < a1 - 1e-6) {
+            issues.push({
+              code: 'ACT_CLIP_OVERLAP',
+              severity: 'warning',
+              path: actPath,
+              message: `Actor "${act.actor}" has overlapping clip acts in shot ${sIdx}.`,
+              hint: 'Stagger "at" / "span" so clips play one after another.',
+            });
+            break;
+          }
+        }
+        existingClips.push({ a0, a1, path: actPath });
+        shotClipRanges.set(act.actor, existingClips);
+      }
 
       if (act.do === 'walk') {
         // Overlap within shot
@@ -375,6 +450,21 @@ export function validateSpec(spec: ShortSpec, opts?: ValidateSpecOptions): SpecI
           actorPosXZ.set(act.actor, [dest[0], dest[2]]);
           actorAnchor.set(act.actor, target);
         }
+      }
+    }
+
+    // Update fall / getUp recovery state after scanning this shot's acts
+    const sortedShotActs = [...shot.acts].sort(
+      (x, y) =>
+        (x.at ?? getDefaultActWindow(x.do, shot.seconds).at) -
+        (y.at ?? getDefaultActWindow(y.do, shot.seconds).at)
+    );
+    for (const act of sortedShotActs) {
+      if (!actorIds.has(act.actor)) continue;
+      if (FALL_ACTS.has(act.do)) {
+        pendingGetUp.add(act.actor);
+      } else if (act.do === 'getUp') {
+        pendingGetUp.delete(act.actor);
       }
     }
 

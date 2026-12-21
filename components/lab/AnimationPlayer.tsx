@@ -37,6 +37,7 @@ import {
   applyExpression,
   checkClipAllRigs,
   getAnimClip,
+  isStoryReadyAnimClip,
   sampleClip,
   type AnimClipDef,
   type CharacterDef,
@@ -365,6 +366,18 @@ function AnimationPlayerInner({ clipId }: { clipId: string }) {
           className="w-full h-full block"
           aria-label={`Animation preview of ${clip.name}`}
         />
+
+        <span
+          className={`pointer-events-none absolute top-2.5 right-2.5 rounded-lg px-2.5 py-1 text-[10px] font-semibold ${
+            isStoryReadyAnimClip(clip.id)
+              ? 'bg-emerald-600/85 text-white'
+              : 'bg-amber-600/85 text-white'
+          }`}
+        >
+          {isStoryReadyAnimClip(clip.id)
+            ? 'Story-ready'
+            : 'Needs props (not in stories yet)'}
+        </span>
 
         {clip.needsProp && (
           <span className="pointer-events-none absolute top-2.5 left-2.5 rounded-lg bg-black/55 px-2.5 py-1 text-[10px] font-medium text-white/95">

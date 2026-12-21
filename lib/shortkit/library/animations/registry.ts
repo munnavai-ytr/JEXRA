@@ -13,8 +13,21 @@ export const BUILTIN_ANIM_CLIPS: readonly AnimClipDef[] = [
   ...POSTURE_FALL_CLIPS,
 ];
 
+export interface AnimRegistryEntry {
+  clip: AnimClipDef;
+  storyReady: boolean;
+}
+
+const BUILTIN_ENTRIES: readonly AnimRegistryEntry[] = BUILTIN_ANIM_CLIPS.map((clip) => ({
+  clip,
+  storyReady: !clip.needsProp,
+}));
+
 const builtinMap = new Map<string, AnimClipDef>(
-  BUILTIN_ANIM_CLIPS.map((c) => [c.id, c])
+  BUILTIN_ENTRIES.map((e) => [e.clip.id, e.clip])
+);
+const storyReadyMap = new Map<string, boolean>(
+  BUILTIN_ENTRIES.map((e) => [e.clip.id, e.storyReady])
 );
 const customMap = new Map<string, AnimClipDef>();
 
@@ -24,6 +37,16 @@ export type RegisterAnimClipResult =
 
 export function isBuiltinAnimClip(id: string): boolean {
   return builtinMap.has(id);
+}
+
+/** True when a built-in clip is allowed inside stories/ShortSpec (no prop dependency). */
+export function isStoryReadyAnimClip(id: string): boolean {
+  return storyReadyMap.get(id) === true;
+}
+
+/** Built-in clips approved for story acts & walk styles (all built-ins without needsProp). */
+export function listStoryActClips(): AnimClipDef[] {
+  return BUILTIN_ENTRIES.filter((e) => e.storyReady).map((e) => e.clip);
 }
 
 export function listAnimClips(opts?: { includeCustom?: boolean }): AnimClipDef[] {

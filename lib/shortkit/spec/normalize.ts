@@ -1,10 +1,13 @@
+import { getAnimClip } from '../library/animations/registry';
 import { SET_LIST, SETS } from '../engine/sets/registry';
 import type { SpecIssue } from './issues';
 import type { ActSpec, ShortSpec, ShotSpec } from './schema';
 
 const WALK_SPEED_LIMIT_M_PER_S = 1.8;
 
-const DEFAULTS_BY_ACT: Record<ActSpec['do'], { at: number; span: number; side?: 'R' }> = {
+const CLASSIC_DEFAULTS_BY_ACT: Partial<
+  Record<ActSpec['do'], { at: number; span: number; side?: 'R' }>
+> = {
   walk: { at: 0, span: 0.9 },
   turn: { at: 0, span: 0.25 },
   point: { at: 0.1, span: 0.7, side: 'R' },
@@ -14,6 +17,18 @@ const DEFAULTS_BY_ACT: Record<ActSpec['do'], { at: number; span: number; side?: 
   shakeHead: { at: 0.1, span: 0.7 },
   carry: { at: 0.1, span: 0.7, side: 'R' },
 };
+
+function getActDefaults(
+  actDo: ActSpec['do'],
+  shotSeconds: number
+): { at: number; span: number; side?: 'R' } {
+  const classic = CLASSIC_DEFAULTS_BY_ACT[actDo];
+  if (classic) return classic;
+  const clip = getAnimClip(actDo);
+  const clipSec = clip ? clip.frames / 30 : 1.0;
+  const span = Math.min(1, Math.max(0.1, round3(clipSec / Math.max(0.1, shotSeconds))));
+  return { at: 0.05, span };
+}
 
 function round1(n: number): number {
   return Math.round(n * 10) / 10;
@@ -88,7 +103,7 @@ export function normalizeSpec(input: ShortSpec): { spec: ShortSpec; fixed: SpecI
 
     for (let aIdx = 0; aIdx < shot.acts.length; aIdx++) {
       const act = shot.acts[aIdx];
-      const def = DEFAULTS_BY_ACT[act.do];
+      const def = getActDefaults(act.do, shot.seconds);
       const actPath = `shots[${sIdx}].acts[${aIdx}]`;
 
       let at = act.at ?? def.at;

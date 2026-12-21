@@ -81,10 +81,19 @@ OUTPUT SHAPE:
       "height": "low" | "eye" | "high",
       "move": "push" | "pull" | "arcL" | "arcR" | "drift" | "shake",
       "transition": "cut" | "whip",
-      "acts": [{ "actor": "<localId>", "do": "<act>", "to"?: "<anchorId|localId>", "at"?: 0..0.9, "span"?: 0.1..1, "side"?: "L"|"R" }]
+      "acts": [{ "actor": "<localId>", "do": "<act>", "to"?: "<anchorId|localId>", "at"?: 0..0.9, "span"?: 0.1..1, "side"?: "L"|"R", "style"?: "run"|"sneak"|"crawl" }]
     }
   ]
 }
+
+ACTING GUIDE:
+- Aim for 1–2 expressive acts per shot (max 4); put reactions on the listening or reacting character.
+- Confusion/question: shrug, thinking. Confidence/attitude: handsOnHips, armsCrossed, salute, bow.
+- Praise/joy: clap, cheer, laugh. Frustration/fail: facepalm, angryFist, cry, dizzy.
+- Shock/danger: jumpBack, freezeShock, panic, duck, diveCover. Urgency/stealth: walk with style "run", "sneak", or "crawl".
+- Interaction/action: pointForward, beckon, push, pull, pressButton, crouch, trip.
+- Use "at" (0..0.9) to hit the right beat in the sentence. Avoid repeating the same act back-to-back in one scene.
+- Use "fallBack" / "diveCover" sparingly; if a character falls, follow with "getUp" in a later shot (never start on the ground).
 
 DIRECTOR & ENGINE RULES:
 - "talk" is NOT an act: dialogue speakers talk automatically.

@@ -78,6 +78,8 @@ export function basicDirect(input: BasicDirectInput): ShortSpec {
   const primaryLocal = cast.find((c) => !c.extra)?.localId ?? cast[0]?.localId ?? 'a';
   const namedLocals = cast.filter((c) => !c.extra).map((c) => c.localId);
 
+  let addedExpressiveAct = false;
+
   const shots: ShotSpec[] = skeleton.map((sh, idx) => {
     const framing = FRAMING_CYCLE[idx % FRAMING_CYCLE.length];
     const move = MOVE_CYCLE[idx % MOVE_CYCLE.length];
@@ -95,8 +97,23 @@ export function basicDirect(input: BasicDirectInput): ShortSpec {
     }
 
     const acts: ShotSpec['acts'] = [];
-    // Add gentle look reaction for a non-speaking named actor during dialogue
-    if (speakerLocal && namedLocals.length > 1) {
+    const isMiddleShot = idx > 0 && idx < skeleton.length - 1;
+    const text = sh.text.trim();
+    const hasExclaim = text.includes('!');
+    const hasQuestion = text.includes('?');
+
+    if (!addedExpressiveAct && isMiddleShot && (hasExclaim || hasQuestion)) {
+      if (hasExclaim) {
+        const reactor =
+          (speakerLocal && namedLocals.find((id) => id !== speakerLocal)) || primaryLocal;
+        acts.push({ actor: reactor, do: 'jumpBack', at: 0.12 });
+      } else {
+        const thinker = speakerLocal ?? primaryLocal;
+        acts.push({ actor: thinker, do: 'thinking', at: 0.12 });
+      }
+      addedExpressiveAct = true;
+    } else if (speakerLocal && namedLocals.length > 1) {
+      // Add gentle look reaction for a non-speaking named actor during dialogue
       const listener = namedLocals.find((id) => id !== speakerLocal);
       if (listener) {
         acts.push({ actor: listener, do: 'look', to: speakerLocal, at: 0.1, span: 0.7 });
