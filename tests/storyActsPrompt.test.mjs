@@ -4,14 +4,16 @@ import { buildDirectorMessages } from '../lib/film/plan/prompt';
 import { parseDirectorOutput } from '../lib/film/plan/schema';
 
 describe('storyActsPrompt', () => {
-  test('ShortSpec SYSTEM_PROMPT mentions optional walk style and excludes prop clips', () => {
+  test('ShortSpec SYSTEM_PROMPT mentions walk style, props, and explainer inserts', () => {
     expect(SYSTEM_PROMPT).toContain('"style"?: "run"|"sneak"|"crawl"');
     expect(SYSTEM_PROMPT).toContain('ACTS EXPRESSIVE:');
-    expect(SYSTEM_PROMPT).not.toContain('usePhone');
-    expect(SYSTEM_PROMPT).not.toContain('climbLadder');
+    expect(SYSTEM_PROMPT).toContain('PROPS GUIDE:');
+    expect(SYSTEM_PROMPT).toContain('EXPLAINER GUIDE:');
+    expect(SYSTEM_PROMPT).toContain('usePhone');
+    expect(SYSTEM_PROMPT).toContain('climbLadder');
   });
 
-  test('film director prompt includes concise ACTING GUIDE and optional walk style', () => {
+  test('film director prompt includes concise ACTING GUIDE, PROPS GUIDE, and EXPLAINER GUIDE', () => {
     const messages = buildDirectorMessages({
       scene: { id: 's1', title: 'Shock', setId: 'pirate-deck', hour: 'afternoon' },
       skeleton: [
@@ -27,15 +29,20 @@ describe('storyActsPrompt', () => {
     });
     const sys = messages[0].content;
     expect(sys).toContain('ACTING GUIDE:');
+    expect(sys).toContain('PROPS GUIDE:');
+    expect(sys).toContain('EXPLAINER GUIDE:');
     expect(sys).toContain('"style"?: "run"|"sneak"|"crawl"');
     expect(sys).toContain('fallBack');
-    expect(sys).not.toContain('pickUp');
-    expect(sys).not.toContain('binoculars');
+    expect(sys).toContain('pickUp');
+    expect(sys).toContain('binoculars');
 
     const guideStart = sys.indexOf('ACTING GUIDE:');
-    const guideEnd = sys.indexOf('DIRECTOR & ENGINE RULES:');
-    const guideLines = sys.slice(guideStart, guideEnd).trim().split('\n');
-    expect(guideLines.length).toBeLessThanOrEqual(12);
+    const propsStart = sys.indexOf('PROPS GUIDE:');
+    const explainerStart = sys.indexOf('EXPLAINER GUIDE:');
+    const rulesStart = sys.indexOf('DIRECTOR & ENGINE RULES:');
+    expect(sys.slice(guideStart, propsStart).trim().split('\n').length).toBeLessThanOrEqual(12);
+    expect(sys.slice(propsStart, explainerStart).trim().split('\n').length).toBeLessThanOrEqual(12);
+    expect(sys.slice(explainerStart, rulesStart).trim().split('\n').length).toBeLessThanOrEqual(12);
   });
 
   test('parseDirectorOutput preserves style on walk and strips style on non-walk', () => {

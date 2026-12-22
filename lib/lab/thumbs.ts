@@ -1,6 +1,7 @@
 import type { CharacterDef } from '../shortkit/library/character';
+import type { PropDef } from '../shortkit/library/props/types';
 import { createLabStudioStage, detectWebGLAvailable } from './characterRender';
-import { getCachedThumb, putCachedThumb, thumbCacheKey } from './db';
+import { getCachedThumb, propThumbCacheKey, putCachedThumb, thumbCacheKey } from './db';
 
 const THUMB_W = 240;
 const THUMB_H = 280;
@@ -68,6 +69,63 @@ export async function hydrateCharacterThumbs(
         // Skip single failed thumbnail gracefully; UI keeps flat color placeholder
       }
       // Yield to event loop so scrolling & taps stay responsive
+      await new Promise<void>((r) => setTimeout(r, 12));
+    }
+  } catch {
+    opts.onWebGLUnavailable?.();
+  } finally {
+    stage?.dispose();
+  }
+}
+
+export async function hydratePropThumbs(
+  props: readonly PropDef[],
+  opts: {
+    signal?: AbortSignal;
+    onThumb: (id: string, blob: Blob) => void;
+    onWebGLUnavailable?: () => void;
+  }
+): Promise<void> {
+  const missing: Array<{ def: PropDef; key: string }> = [];
+
+  for (const def of props) {
+    if (opts.signal?.aborted) return;
+    const key = propThumbCacheKey(def);
+    const cached = await getCachedThumb(key);
+    if (opts.signal?.aborted) return;
+    if (cached) {
+      opts.onThumb(def.id, cached);
+    } else {
+      missing.push({ def, key });
+    }
+  }
+
+  if (missing.length === 0 || opts.signal?.aborted) return;
+  if (!detectWebGLAvailable()) {
+    opts.onWebGLUnavailable?.();
+    return;
+  }
+
+  let stage: ReturnType<typeof createLabStudioStage> | null = null;
+  try {
+    stage = createLabStudioStage({
+      width: 220,
+      height: 220,
+      label: 'lab-prop-thumbs@220x220',
+    });
+
+    for (const item of missing) {
+      if (opts.signal?.aborted) break;
+      try {
+        stage.renderPropFrame(item.def, 0.55, 0.32);
+        const blob = await canvasToPngBlob(stage.canvas);
+        if (blob && !opts.signal?.aborted) {
+          await putCachedThumb(item.key, blob);
+          opts.onThumb(item.def.id, blob);
+        }
+      } catch {
+        // Skip single failed thumbnail gracefully
+      }
       await new Promise<void>((r) => setTimeout(r, 12));
     }
   } catch {

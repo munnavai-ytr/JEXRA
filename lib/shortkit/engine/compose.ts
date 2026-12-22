@@ -1,5 +1,7 @@
 import { drawFx } from '../library/fx/draw';
 import type { FxEvent, FxTier } from '../library/fx/types';
+import { drawInserts } from '../library/inserts/draw';
+import type { InsertEvent } from '../library/inserts/types';
 import { activeWord } from './subtitles';
 import { drawSubtitle } from './subtitleDraw';
 import type { CamFrame, RenderOpts, ShortScene, WordCue } from './types';
@@ -10,11 +12,15 @@ export interface ComposeDrawOpts {
   subtitles?: boolean;
   words?: WordCue[];
   fx?: FxEvent[];
+  inserts?: InsertEvent[];
+  language?: 'en' | 'bn';
 }
 
 export interface CompositorOpts {
   fx?: FxEvent[];
   tier?: FxTier;
+  inserts?: InsertEvent[];
+  language?: 'en' | 'bn';
 }
 
 export interface Compositor {
@@ -65,12 +71,25 @@ export function createCompositor(
     drawVignette();
 
     const fxEvents = o?.fx ?? opts?.fx;
+    const cam = o?.cam ?? scene.defaultCam(F);
     if (fxEvents && fxEvents.length > 0) {
       drawFx(ctx, fxEvents, F, {
         width,
         height,
-        cam: o?.cam ?? scene.defaultCam(F),
+        cam,
         tier: opts?.tier ?? 'mid',
+      });
+    }
+
+    const insertEvents = o?.inserts ?? opts?.inserts;
+    if (insertEvents && insertEvents.length > 0) {
+      drawInserts(ctx, insertEvents, F, {
+        width,
+        height,
+        cam,
+        aspect: width / Math.max(1, height),
+        tier: opts?.tier ?? 'mid',
+        language: o?.language ?? opts?.language,
       });
     }
 

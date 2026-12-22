@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
-import { Lock } from 'lucide-react';
+import { Layers, Lock, Package } from 'lucide-react';
 import type { ShotEditPatch } from '@/lib/film/plan/edit';
 import {
   formatTimestamp,
@@ -126,6 +126,20 @@ export function ShotSheet({
   const skelShot: PlannedShot | undefined = scenePlan.skeleton[shotIndex];
   if (!specShot || !skelShot) return null;
 
+  const propById = new Map((scenePlan.spec.props ?? []).map((p) => [p.id, p]));
+  const shotPropTags: string[] = [];
+  for (const act of specShot.acts) {
+    if (act.to && propById.has(act.to)) {
+      const pr = propById.get(act.to)!;
+      const tag = `${act.do}: ${pr.prop}`;
+      if (!shotPropTags.includes(tag)) shotPropTags.push(tag);
+    }
+  }
+  const scenePropSummary =
+    shotPropTags.length > 0
+      ? shotPropTags
+      : (scenePlan.spec.props ?? []).map((p) => p.prop);
+
   const speakerChar =
     skelShot.kind === 'dialogue' && skelShot.speakerId
       ? charById.get(skelShot.speakerId)
@@ -161,6 +175,32 @@ export function ShotSheet({
           <p lang={bnLang} className="text-sm text-[var(--jx-text)] leading-[1.65] py-0.5 break-words">
             {skelShot.text || '—'}
           </p>
+          {(scenePropSummary.length > 0 || (specShot.insert && specShot.insert.length > 0)) && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+              {scenePropSummary.map((label, idx) => (
+                <span
+                  key={`${label}-${idx}`}
+                  className="inline-flex items-center gap-1 rounded-md bg-[var(--jx-surface)] border border-[var(--jx-border)] px-2 py-0.5 text-[11px] font-medium text-[var(--jx-text-2)]"
+                >
+                  <Package className="w-3 h-3 text-[var(--jx-accent)] shrink-0" />
+                  <span>{label}</span>
+                </span>
+              ))}
+              {specShot.insert?.map((ins, idx) => (
+                <span
+                  key={`${ins.id}-${idx}`}
+                  lang={bnLang}
+                  className="inline-flex items-center gap-1 rounded-md bg-[var(--jx-surface)] border border-[var(--jx-border)] px-2 py-0.5 text-[11px] font-medium text-[var(--jx-text)] leading-[1.65]"
+                >
+                  <Layers className="w-3 h-3 text-[var(--jx-accent)] shrink-0" />
+                  <span>
+                    {ins.id}
+                    {ins.text ? `: ${ins.text}` : ''}
+                  </span>
+                </span>
+              ))}
+            </div>
+          )}
           <p className="text-[11px] text-[var(--jx-text-2)] inline-flex items-center gap-1.5">
             <Lock className="w-3 h-3 shrink-0" />
             Timing and text come from your voice and can&apos;t be changed here.

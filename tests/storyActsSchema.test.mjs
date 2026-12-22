@@ -16,17 +16,18 @@ const PROP_CLIPS = [
 ];
 
 describe('storyActsSchema', () => {
-  test('keeps the classic 8 acts first in exact order and totals 35 acts', () => {
+  test('keeps the classic 8 acts first in exact order and totals 44 acts', () => {
     expect(ACT.slice(0, 8)).toEqual(CLASSIC_8);
-    expect(ACT.length).toBe(35);
+    expect(ACT.length).toBe(44);
+    expect(ACT).toContain('drop');
     expect(WALK_STYLE).toEqual(['run', 'sneak', 'crawl']);
   });
 
-  test('accepts every story-ready stationary clip and walk style', () => {
+  test('accepts every story-ready stationary/prop clip and walk style', () => {
     const storyClips = listStoryActClips();
     for (const clip of storyClips) {
       expect(isStoryReadyAnimClip(clip.id)).toBe(true);
-      if (clip.category === 'locomotion') {
+      if (clip.category === 'locomotion' && !clip.needsProp) {
         expect(WALK_STYLE).toContain(clip.id);
         expect(
           ActSchema.safeParse({ actor: 'a', do: 'walk', to: 'barrel', style: clip.id }).success
@@ -38,11 +39,11 @@ describe('storyActsSchema', () => {
     }
   });
 
-  test('rejects every prop-dependent clip ID and unknown walk style', () => {
+  test('unlocks all prop clips in E4 while still rejecting unknown walk style', () => {
     for (const propId of PROP_CLIPS) {
-      expect(isStoryReadyAnimClip(propId)).toBe(false);
-      expect(ACT).not.toContain(propId);
-      expect(ActSchema.safeParse({ actor: 'a', do: propId }).success).toBe(false);
+      expect(isStoryReadyAnimClip(propId)).toBe(true);
+      expect(ACT).toContain(propId);
+      expect(ActSchema.safeParse({ actor: 'a', do: propId }).success).toBe(true);
     }
     expect(
       ActSchema.safeParse({ actor: 'a', do: 'walk', to: 'barrel', style: 'climbLadder' }).success

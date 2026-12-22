@@ -1,5 +1,11 @@
 import { SET_LIST } from '../shortkit/engine/sets/registry';
-import { EXPRESSION_IDS, listAnimClips, listCharacters } from '../shortkit/library';
+import {
+  EXPRESSION_IDS,
+  INSERT_DEFS,
+  listAnimClips,
+  listCharacters,
+  listProps,
+} from '../shortkit/library';
 import { FRAMING, FX_IDS, MOVE, TRANSITION } from '../shortkit/spec/schema';
 
 export type LabSectionId =
@@ -8,6 +14,7 @@ export type LabSectionId =
   | 'camera'
   | 'effects'
   | 'props'
+  | 'inserts'
   | 'locations'
   | 'transitions'
   | 'ai-studio'
@@ -23,9 +30,14 @@ export interface LabSectionInfo {
   readOnlyItems?: readonly string[];
 }
 
-export function getLabSections(characterCount?: number, animCount?: number): LabSectionInfo[] {
+export function getLabSections(
+  characterCount?: number,
+  animCount?: number,
+  propCount?: number
+): LabSectionInfo[] {
   const chars = characterCount ?? listCharacters().length;
   const anims = animCount ?? listAnimClips().length;
+  const props = propCount ?? listProps().length;
   const setNames = SET_LIST.map((s) => s.id);
 
   return [
@@ -64,10 +76,18 @@ export function getLabSections(characterCount?: number, animCount?: number): Lab
     {
       id: 'props',
       title: 'Props',
-      description: 'Hero objects and explainer inserts (charts, signs, counters).',
-      href: '/lab?section=props',
-      active: false,
-      countLabel: 'Coming soon',
+      description: 'Procedural 3D hero objects, hand grips, and prop-act tests.',
+      href: '/lab/props',
+      active: true,
+      countLabel: `${props} props`,
+    },
+    {
+      id: 'inserts',
+      title: 'Inserts',
+      description: '2D explainer cards, counters, bars, flowcharts, and stamps.',
+      href: '/lab/inserts',
+      active: true,
+      countLabel: `${INSERT_DEFS.length} templates`,
     },
     {
       id: 'locations',

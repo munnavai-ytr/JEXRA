@@ -6,6 +6,7 @@ import type { SafetyGuard } from '../../shortkit/engine/safetyBrowser';
 import { createSetScene } from '../../shortkit/engine/scenes/setScene';
 import type { ShortScene } from '../../shortkit/engine/types';
 import { compileSpec } from '../../shortkit/spec/compile';
+import { buildSetSceneProps } from '../../shortkit/spec/propTimeline';
 import { buildSceneConfigFromStory } from '../../story/sceneConfig';
 import type { ScenePlan } from '../types';
 import { FILM_FPS, globalFrameDurationUs, globalFrameTimestampUs } from './frames';
@@ -86,6 +87,7 @@ export async function runSceneEncode(input: RunSceneEncodeInput): Promise<RunSce
       frames: range.frameCount,
       words: scenePlan.words,
       actors: cfg.actors,
+      props: buildSetSceneProps(story.props),
       defaultCam: cfg.defaultCam,
       includeDefaultActors: false,
       onContextLost: () => {
@@ -98,6 +100,8 @@ export async function runSceneEncode(input: RunSceneEncodeInput): Promise<RunSce
 
     const comp = createCompositor(scene, scale, {
       fx: story.fx,
+      inserts: story.inserts,
+      language: story.lang,
       tier: input.deviceTier ?? 'mid',
     });
     compCanvas = comp.canvas;

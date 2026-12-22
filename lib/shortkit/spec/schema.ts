@@ -1,8 +1,9 @@
 import { FX_IDS } from '../library/fx/types';
+import { INSERT_IDS } from '../library/inserts/types';
 import { z } from 'zod';
 import type { SpecIssue } from './issues';
 
-export { FX_IDS };
+export { FX_IDS, INSERT_IDS };
 
 export const SPEC_VERSION = 1 as const;
 
@@ -21,6 +22,9 @@ export const LIMITS = {
   maxNote: 160,
   maxWhips: 4,
   maxFxPerShot: 2,
+  maxProps: 4,
+  maxInsertsPerShot: 1,
+  maxInserts: 5,
 } as const;
 
 export const FRAMING = ['wide', 'medium', 'close', 'extreme', 'drone', 'ots'] as const;
@@ -92,6 +96,16 @@ export const ACT = [
   'trip',
   'diveCover',
   'getUp',
+  // Prop-aware acts (9)
+  'pickUp',
+  'holdUp',
+  'throw',
+  'hitDown',
+  'pour',
+  'lookThrough',
+  'usePhone',
+  'climbLadder',
+  'drop',
 ] as const;
 
 const localId = z.string().regex(/^[a-z][a-z0-9_]{0,15}$/);
@@ -102,6 +116,36 @@ export const FxRefSchema = z.object({
   at: z.number().min(0).max(0.95).optional(),
   span: z.number().min(0.05).max(1).optional(),
   intensity: z.number().min(0.2).max(1.5).optional(),
+});
+
+export const PropRefSchema = z.object({
+  id: localId,
+  prop: z.string().min(1).max(24),
+  at: z.string().min(1).max(24).optional(),
+  heldBy: localId.optional(),
+  hand: z.enum(['R', 'L']).optional(),
+  yaw: z.number().finite().min(-360).max(360).optional(),
+  scale: z.number().finite().min(0.7).max(1.6).optional(),
+});
+
+export const InsertValueSchema = z.object({
+  from: z.number().finite(),
+  to: z.number().finite(),
+  prefix: z.string().max(6).optional(),
+  suffix: z.string().max(6).optional(),
+});
+
+export const InsertRefSchema = z.object({
+  id: localId.pipe(z.enum(INSERT_IDS)),
+  text: z.string().max(80).optional(),
+  lines: z.array(z.string().max(80)).max(6).optional(),
+  nodes: z.array(z.string().max(40)).max(6).optional(),
+  value: InsertValueSchema.optional(),
+  on: z.string().min(1).max(24).optional(),
+  at: z.number().finite().min(0).max(0.9).optional(),
+  span: z.number().finite().min(0.1).max(1).optional(),
+  pos: z.enum(['top', 'center', 'bottom']).optional(),
+  tone: z.enum(['info', 'warn', 'good']).optional(),
 });
 
 export const ActSchema = z.object({
@@ -132,6 +176,7 @@ export const ShotSchema = z.object({
   acts: z.array(ActSchema).max(LIMITS.maxActsPerShot).default([]),
   line: LineSchema.optional(),
   fx: z.array(FxRefSchema).max(LIMITS.maxFxPerShot).optional(),
+  insert: z.array(InsertRefSchema).max(LIMITS.maxInsertsPerShot).optional(),
 });
 
 export const CastEntrySchema = z.object({
@@ -148,11 +193,14 @@ export const ShortSpecSchema = z.object({
   hour: z.enum(['afternoon', 'night', 'dawn']),
   seconds: z.number().min(4.5).max(LIMITS.maxSeconds),
   cast: z.array(CastEntrySchema).min(1).max(LIMITS.maxActors),
+  props: z.array(PropRefSchema).max(LIMITS.maxProps).optional(),
   shots: z.array(ShotSchema).min(LIMITS.minShots).max(LIMITS.maxShots),
   note: z.string().max(LIMITS.maxNote).optional(),
 });
 
 export type FxRef = z.infer<typeof FxRefSchema>;
+export type PropRef = z.infer<typeof PropRefSchema>;
+export type InsertRef = z.infer<typeof InsertRefSchema>;
 export type ActSpec = z.infer<typeof ActSchema>;
 export type LineSpec = z.infer<typeof LineSchema>;
 export type ShotSpec = z.infer<typeof ShotSchema>;

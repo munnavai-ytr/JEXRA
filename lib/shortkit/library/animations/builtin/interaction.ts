@@ -13,6 +13,7 @@ export const INTERACTION_CLIPS: readonly AnimClipDef[] = [
     startsNeutral: true,
     endsNeutral: true,
     needsProp: 'box',
+    propEvents: { grab: 0.48 },
     priority: 'A',
     source: 'builtin',
     keys: [
@@ -108,6 +109,7 @@ export const INTERACTION_CLIPS: readonly AnimClipDef[] = [
     startsNeutral: true,
     endsNeutral: true,
     needsProp: 'ball',
+    propEvents: { release: 0.52 },
     priority: 'A',
     source: 'builtin',
     keys: [

@@ -74,3 +74,39 @@ export async function removeCustomAnimClipFromStore(id: string): Promise<void> {
   const { unregisterAnimClip } = await import('../shortkit/library/animations');
   unregisterAnimClip(id);
 }
+
+export async function hydrateLabProps() {
+  const { clearCustomProps, listProps, registerProp } = await import(
+    '../shortkit/library/props'
+  );
+  const { listUserProps } = await import('./db');
+  const stored = await listUserProps();
+  clearCustomProps();
+  for (const raw of stored) {
+    registerProp(raw, 'user');
+  }
+  return listProps();
+}
+
+export async function importUserPropsToStore(
+  props: readonly import('../shortkit/library/props/types').PropDef[]
+) {
+  const { registerProp } = await import('../shortkit/library/props');
+  const { putUserProp } = await import('./db');
+  const added: import('../shortkit/library/props/types').PropDef[] = [];
+  for (const def of props) {
+    const res = registerProp({ ...def, source: 'user' }, 'user');
+    if (res.ok) {
+      await putUserProp(res.prop);
+      added.push(res.prop);
+    }
+  }
+  return added;
+}
+
+export async function removeUserPropFromStore(id: string): Promise<void> {
+  const { deleteUserProp } = await import('./db');
+  await deleteUserProp(id);
+  const { unregisterProp } = await import('../shortkit/library/props');
+  unregisterProp(id);
+}

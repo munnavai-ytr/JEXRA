@@ -1,5 +1,7 @@
 import { listStoryActClips } from '../library/animations/registry';
 import { listFx } from '../library/fx/registry';
+import { renderInsertCatalogText } from '../library/inserts/registry';
+import { renderPropCatalogText } from '../library/props/registry';
 import { CAST_LIST } from '../engine/cast/cast';
 import { SET_LIST } from '../engine/sets/registry';
 import type { SetHour } from '../engine/sets/types';
@@ -9,6 +11,7 @@ import {
   FRAMING,
   FX_IDS,
   HEIGHT,
+  INSERT_IDS,
   LIMITS,
   MOVE,
   SIDE,
@@ -47,6 +50,7 @@ export interface ShortCatalog {
     act: readonly string[];
     walkStyle: readonly string[];
     fx: readonly string[];
+    insert: readonly string[];
   };
   limits: typeof LIMITS;
 }
@@ -97,6 +101,7 @@ export function getCatalog(): ShortCatalog {
       act: ACT,
       walkStyle: WALK_STYLE,
       fx: FX_IDS,
+      insert: INSERT_IDS,
     },
     limits: LIMITS,
   };
@@ -181,6 +186,10 @@ export function renderCatalogText(catalog: ShortCatalog = getCatalog()): string 
     .map((f) => `${f.id} (${compactClipLabel(f.blurb)})`)
     .join(', ');
   const fxNotes = clip500(`FX NOTES: ${fxSummary}.`);
+  const propCatalog = renderPropCatalogText();
+  const insertCatalog = renderInsertCatalogText();
+  const propRules =
+    'PROP RULES: declare props in "props" ({id,prop,at|heldBy}); pickUp/holdUp/hitDown/pour/lookThrough/usePhone/climbLadder take prop instance id in "to"; throw takes target actor/anchor in "to"; drop takes nothing.';
 
   return [
     'SETS:',
@@ -189,11 +198,14 @@ export function renderCatalogText(catalog: ShortCatalog = getCatalog()): string 
     'CAST:',
     ...castLines,
     '',
-    `ENUMS: framing=${catalog.enums.framing.join('|')}; side=${catalog.enums.side.join('|')}; height=${catalog.enums.height.join('|')}; move=${catalog.enums.move.join('|')}; transition=${catalog.enums.transition.join('|')}; acts=${catalog.enums.act.join('|')}; fx=${catalog.enums.fx.join('|')}`,
+    `ENUMS: framing=${catalog.enums.framing.join('|')}; side=${catalog.enums.side.join('|')}; height=${catalog.enums.height.join('|')}; move=${catalog.enums.move.join('|')}; transition=${catalog.enums.transition.join('|')}; acts=${catalog.enums.act.join('|')}; fx=${catalog.enums.fx.join('|')}; insert=${catalog.enums.insert.join('|')}`,
     `ACTS EXPRESSIVE: ${expressive}`,
     `ACTS BODY: ${body}`,
     `walk can take "style": ${walkStyles}.`,
     cameraNotes,
     fxNotes,
+    `PROPS: ${propCatalog}`,
+    `INSERTS: ${insertCatalog}`,
+    propRules,
   ].join('\n');
 }

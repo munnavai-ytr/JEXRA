@@ -6,6 +6,7 @@ import {
   type Style3,
 } from '../../kit/character/build';
 import type { Pose3 } from '../../kit/character/skeleton';
+import { buildProp, disposeProp, type PropDef } from '../../library/props';
 import { POSES } from '../../examples/pirate_ship/acting';
 import {
   CAPTAIN_WORDS,
@@ -46,6 +47,18 @@ export interface SetSceneActor {
   ground?: (F: number) => number;
 }
 
+export interface SetSceneProp {
+  id: string;
+  def: PropDef;
+  state: (F: number) => {
+    visible: boolean;
+    pos: [number, number, number];
+    yaw: number;
+    tilt?: number;
+    scale?: number;
+  };
+}
+
 export interface CreateSetSceneOpts {
   setId: string;
   scale?: number;
@@ -56,6 +69,7 @@ export interface CreateSetSceneOpts {
   words?: WordCue[];
   defaultCam?: (F: number) => CamFrame;
   actors?: SetSceneActor[];
+  props?: SetSceneProp[];
   includeDefaultActors?: boolean;
   onContextLost?: () => void;
 }
@@ -159,7 +173,10 @@ export async function createSetScene(
     return loadPromise;
   };
 
+  const activeProps: SetSceneProp[] = opts.props ? opts.props.slice(0, 4) : [];
+
   let currentChars: THREE.Group[] = [];
+  let currentProps: THREE.Object3D[] = [];
   let timingOn = false;
   let lastTiming: FrameTimings | null = null;
   const syncPixel = new Uint8Array(4);
@@ -200,8 +217,13 @@ export async function createSetScene(
       mounted.chars.remove(g);
       disposeCharacter(g);
     }
+    for (const p of currentProps) {
+      mounted.chars.remove(p);
+      disposeProp(p);
+    }
     mounted.chars.clear();
     currentChars = [];
+    currentProps = [];
   };
 
   const renderFrame = (F: number, renderOpts?: RenderOpts) => {
@@ -280,9 +302,40 @@ export async function createSetScene(
       for (const g of currentChars) {
         mounted.chars.add(g);
       }
+      if (activeProps.length > 0) {
+        for (const sp of activeProps) {
+          const st = sp.state(F);
+          if (!st.visible) continue;
+          const obj = buildProp(sp.def, buildEnv.light);
+          obj.position.set(st.pos[0], st.pos[1], st.pos[2]);
+          obj.rotation.set(st.tilt ?? 0, st.yaw, 0, 'YXZ');
+          if (st.scale && st.scale !== 1) obj.scale.setScalar(st.scale);
+          mounted.chars.add(obj);
+          currentProps.push(obj);
+        }
+      }
       mounted.siteLight(mounted.chars, lightInfo);
       applyCharacterLight(mounted.chars, exactLightEnv);
       mounted.setLayers?.({});
+    } else if (activeProps.length > 0) {
+      mounted.chars.updateMatrixWorld(true);
+      mounted.chars.getWorldQuaternion(_qInv).invert();
+      _keyD
+        .set(lightInfo.keyDir[0], lightInfo.keyDir[1], lightInfo.keyDir[2])
+        .applyQuaternion(_qInv);
+      const qLight = quantizeLight(_keyD);
+      for (const sp of activeProps) {
+        const st = sp.state(F);
+        if (!st.visible) continue;
+        const obj = buildProp(sp.def, qLight);
+        obj.position.set(st.pos[0], st.pos[1], st.pos[2]);
+        obj.rotation.set(st.tilt ?? 0, st.yaw, 0, 'YXZ');
+        if (st.scale && st.scale !== 1) obj.scale.setScalar(st.scale);
+        mounted.chars.add(obj);
+        currentProps.push(obj);
+      }
+      mounted.siteLight(mounted.chars, lightInfo);
+      applyCharacterLight(mounted.chars, { light: [_keyD.x, _keyD.y, _keyD.z] as const });
     }
 
     const tChars1 = performance.now();

@@ -5,6 +5,7 @@ import {
   FRAMING,
   FX_IDS,
   HEIGHT,
+  INSERT_IDS,
   LIMITS,
   MOVE,
   SIDE,
@@ -12,6 +13,8 @@ import {
   WALK_STYLE,
   type ActSpec,
   type FxRef,
+  type InsertRef,
+  type PropRef,
 } from '../../shortkit/spec/schema.ts';
 import { extractJson } from '../../shortkit/llm/extractJson.ts';
 
@@ -54,6 +57,60 @@ const lenientFxSchema = z
     return out;
   });
 
+const lenientPropSchema = z
+  .object({
+    id: safeLocalId,
+    prop: z.string().min(1).max(24),
+    at: z.string().min(1).max(24).optional(),
+    heldBy: safeLocalId.optional(),
+    hand: z.enum(['R', 'L']).optional(),
+    yaw: z.coerce.number().finite().min(-360).max(360).optional(),
+    scale: z.coerce.number().finite().min(0.7).max(1.6).optional(),
+  })
+  .transform((p): PropRef => {
+    const out: PropRef = { id: p.id, prop: p.prop };
+    if (p.at !== undefined) out.at = p.at;
+    if (p.heldBy !== undefined) out.heldBy = p.heldBy;
+    if (p.hand !== undefined) out.hand = p.hand;
+    if (p.yaw !== undefined) out.yaw = p.yaw;
+    if (p.scale !== undefined) out.scale = p.scale;
+    return out;
+  });
+
+const lenientInsertValueSchema = z.object({
+  from: z.coerce.number().finite(),
+  to: z.coerce.number().finite(),
+  prefix: z.string().max(6).optional(),
+  suffix: z.string().max(6).optional(),
+});
+
+const lenientInsertSchema = z
+  .object({
+    id: z.enum(INSERT_IDS),
+    text: z.string().max(80).optional(),
+    lines: z.array(z.string().max(80)).max(6).optional(),
+    nodes: z.array(z.string().max(40)).max(6).optional(),
+    value: lenientInsertValueSchema.optional(),
+    on: z.string().min(1).max(24).optional(),
+    at: z.coerce.number().finite().min(0).max(0.9).optional(),
+    span: z.coerce.number().finite().min(0.1).max(1).optional(),
+    pos: z.enum(['top', 'center', 'bottom']).optional(),
+    tone: z.enum(['info', 'warn', 'good']).optional(),
+  })
+  .transform((ins): InsertRef => {
+    const out: InsertRef = { id: ins.id };
+    if (ins.text !== undefined) out.text = ins.text;
+    if (ins.lines !== undefined) out.lines = ins.lines;
+    if (ins.nodes !== undefined) out.nodes = ins.nodes;
+    if (ins.value !== undefined) out.value = ins.value;
+    if (ins.on !== undefined) out.on = ins.on;
+    if (ins.at !== undefined) out.at = ins.at;
+    if (ins.span !== undefined) out.span = ins.span;
+    if (ins.pos !== undefined) out.pos = ins.pos;
+    if (ins.tone !== undefined) out.tone = ins.tone;
+    return out;
+  });
+
 export const DirectorShotSchema = z.object({
   i: z.coerce.number().int().min(0).max(LIMITS.maxShots - 1),
   framing: z.enum(FRAMING).catch('medium'),
@@ -87,6 +144,18 @@ export const DirectorShotSchema = z.object({
       }
       return valid.length > 0 ? valid : undefined;
     }),
+  insert: z
+    .array(z.unknown())
+    .optional()
+    .transform((arr): InsertRef[] | undefined => {
+      if (!Array.isArray(arr)) return undefined;
+      const valid: InsertRef[] = [];
+      for (const item of arr.slice(0, LIMITS.maxInsertsPerShot)) {
+        const res = lenientInsertSchema.safeParse(item);
+        if (res.success) valid.push(res.data);
+      }
+      return valid.length > 0 ? valid : undefined;
+    }),
 });
 
 export const DirectorOutputSchema = z.object({
@@ -94,6 +163,18 @@ export const DirectorOutputSchema = z.object({
     .record(z.string(), z.string().min(1).max(24))
     .optional()
     .default({}),
+  props: z
+    .array(z.unknown())
+    .optional()
+    .transform((arr): PropRef[] | undefined => {
+      if (!Array.isArray(arr)) return undefined;
+      const valid: PropRef[] = [];
+      for (const item of arr.slice(0, LIMITS.maxProps)) {
+        const res = lenientPropSchema.safeParse(item);
+        if (res.success) valid.push(res.data);
+      }
+      return valid.length > 0 ? valid : undefined;
+    }),
   shots: z.array(DirectorShotSchema).max(LIMITS.maxShots * 2),
 });
 
@@ -125,6 +206,7 @@ export function parseDirectorOutput(
 
   const parsed = DirectorOutputSchema.safeParse({
     starts: startsRaw,
+    ...(Array.isArray(rawRecord.props) ? { props: rawRecord.props } : {}),
     shots: Array.isArray(rawRecord.shots) ? rawRecord.shots : [],
   });
 

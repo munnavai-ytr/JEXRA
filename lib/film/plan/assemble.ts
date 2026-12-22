@@ -1,7 +1,13 @@
 // Assembles ShortSpec from editor-owned skeleton/cast and LLM director creative choices.
+import { isStoryProp } from '../../shortkit/library/props/registry.ts';
 import { getCatalog } from '../../shortkit/spec/catalog.ts';
 import { normalizeSpec } from '../../shortkit/spec/normalize.ts';
-import { LIMITS, type ShortSpec, type ShotSpec } from '../../shortkit/spec/schema.ts';
+import {
+  LIMITS,
+  type PropRef,
+  type ShortSpec,
+  type ShotSpec,
+} from '../../shortkit/spec/schema.ts';
 import { basicDirect, graphemeSlice, pickSpacedStartAnchors } from './basic.ts';
 import type { DirectorOutput } from './schema.ts';
 import type { CastSlot, FilmHour, FilmSetId, Lang, PlannedShot } from '../types.ts';
@@ -79,6 +85,34 @@ export function assembleSpec(input: AssembleSpecInput): {
       start: chosen,
     };
   });
+
+  // Sanitize optional scene props (max LIMITS.maxProps, valid storyReady prop + at/heldBy placement)
+  const props: PropRef[] = [];
+  const propIds = new Set<string>();
+  if (director.props && director.props.length > 0) {
+    for (const p of director.props) {
+      if (props.length >= LIMITS.maxProps) break;
+      if (propIds.has(p.id) || castLocalIds.has(p.id) || validAnchorIds.has(p.id)) {
+        fixed.push(`Dropped duplicate or conflicting prop id "${p.id}".`);
+        continue;
+      }
+      if (!isStoryProp(p.prop)) {
+        fixed.push(`Dropped unknown prop "${p.prop}" on "${p.id}".`);
+        continue;
+      }
+      const hasValidAt = p.at !== undefined && validAnchorIds.has(p.at);
+      const hasValidHeldBy = p.heldBy !== undefined && castLocalIds.has(p.heldBy);
+      if (hasValidHeldBy) {
+        props.push({ ...p, at: undefined });
+        propIds.add(p.id);
+      } else if (hasValidAt) {
+        props.push({ ...p, heldBy: undefined });
+        propIds.add(p.id);
+      } else {
+        fixed.push(`Dropped prop "${p.id}" with missing or invalid placement.`);
+      }
+    }
+  }
 
   // Fallback director spec for filling missing shots
   const basicFallback = basicDirect({
@@ -173,7 +207,12 @@ export function assembleSpec(input: AssembleSpecInput): {
     let fx: ShotSpec['fx'];
     if (dir?.fx && dir.fx.length > 0) {
       const cleaned = dir.fx.slice(0, LIMITS.maxFxPerShot).map((item) => {
-        if (item.on !== undefined && !castLocalIds.has(item.on) && !validAnchorIds.has(item.on)) {
+        if (
+          item.on !== undefined &&
+          !castLocalIds.has(item.on) &&
+          !validAnchorIds.has(item.on) &&
+          !propIds.has(item.on)
+        ) {
           fixed.push(`Shot ${idx}: removed unknown fx target "${item.on}" on ${item.id}.`);
           const { on: _dropped, ...rest } = item;
           void _dropped;
@@ -182,6 +221,26 @@ export function assembleSpec(input: AssembleSpecInput): {
         return item;
       });
       if (cleaned.length > 0) fx = cleaned;
+    }
+
+    // Sanitize optional explainer insert (max 1/shot, strip invalid "on" refs)
+    let insert: ShotSpec['insert'];
+    if (dir?.insert && dir.insert.length > 0) {
+      const cleaned = dir.insert.slice(0, LIMITS.maxInsertsPerShot).map((item) => {
+        if (
+          item.on !== undefined &&
+          !castLocalIds.has(item.on) &&
+          !validAnchorIds.has(item.on) &&
+          !propIds.has(item.on)
+        ) {
+          fixed.push(`Shot ${idx}: removed unknown insert target "${item.on}" on ${item.id}.`);
+          const { on: _dropped, ...rest } = item;
+          void _dropped;
+          return rest;
+        }
+        return item;
+      });
+      if (cleaned.length > 0) insert = cleaned;
     }
 
     // Avoid repeating framing twice in a row
@@ -207,6 +266,7 @@ export function assembleSpec(input: AssembleSpecInput): {
       acts,
       ...(line ? { line } : {}),
       ...(fx ? { fx } : {}),
+      ...(insert ? { insert } : {}),
     };
   });
 
@@ -225,6 +285,7 @@ export function assembleSpec(input: AssembleSpecInput): {
     hour,
     seconds,
     cast: castEntries,
+    ...(props.length > 0 ? { props } : {}),
     shots,
   };
 

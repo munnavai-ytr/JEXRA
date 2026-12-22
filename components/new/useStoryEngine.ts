@@ -31,6 +31,7 @@ import { createPlayer, type Player } from '@/lib/shortkit/engine/player';
 import type { Heat } from '@/lib/shortkit/engine/safety';
 import { createSafetyGuard, type SafetyGuard } from '@/lib/shortkit/engine/safetyBrowser';
 import { createSetScene } from '@/lib/shortkit/engine/scenes/setScene';
+import { buildSetSceneProps } from '@/lib/shortkit/spec/propTimeline';
 import type { CamFrame, ShadowRes, ShortScene } from '@/lib/shortkit/engine/types';
 import type { DeviceTier } from '@/lib/story/deviceTier';
 import { recordPerfEntry, type PerfFailureReason } from '@/lib/story/perfHistory';
@@ -363,6 +364,7 @@ export function useStoryEngine(
           shadow: shadowRes,
           frames: cfg.frames,
           actors: cfg.actors,
+          props: buildSetSceneProps(curStory.props),
           words: cfg.words,
           defaultCam: cfg.defaultCam,
           onContextLost: () => handleContextLost('story-preview'),
@@ -395,6 +397,8 @@ export function useStoryEngine(
         step = 'player';
         const comp = createCompositor(scene, previewScale, {
           fx: curStory.fx,
+          inserts: curStory.inserts,
+          language: curStory.lang,
           tier: tierName,
         });
         comp.canvas.className = 'block w-full h-full';
@@ -415,6 +419,8 @@ export function useStoryEngine(
               subtitles: true,
               words: s.words,
               fx: s.fx,
+              inserts: s.inserts,
+              language: s.lang,
             };
           },
           {
@@ -699,6 +705,7 @@ export function useStoryEngine(
               shadow: shadowRes,
               frames: cfg.frames,
               actors: cfg.actors,
+              props: buildSetSceneProps(curStory.props),
               words: cfg.words,
               defaultCam: cfg.defaultCam,
               onContextLost: () => handleContextLost('story-export'),
@@ -723,6 +730,8 @@ export function useStoryEngine(
             subtitles: true,
             words: curStory.words,
             fx: curStory.fx,
+            inserts: curStory.inserts,
+            language: curStory.lang,
           }),
           onJobCreated: (jid) => {
             activeJobId = jid;

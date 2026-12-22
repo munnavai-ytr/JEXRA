@@ -47,6 +47,8 @@ export interface Pose3 {
   /** RUBBER arm: that side's arm leaves the shoulder and passes through these points (D); the last one is the hand. When missing = normal IK arm. */
   rubber?: { R?: V3[]; L?: V3[]; /** fist scale at the end of the rubber arm (1 if missing) */ fist?: number; /** rubber stroke thickness (× normal; 1.12 if missing) */ r?: number };
   elbowPoleR?: V3; elbowPoleL?: V3; kneePoleR?: V3; kneePoleL?: V3;
+  /** Optional library props held in the character's hand(s) (max 2). */
+  held?: { prop: string; hand: "R" | "L" | "both"; scale?: number }[];
   face: Face;
 }
 

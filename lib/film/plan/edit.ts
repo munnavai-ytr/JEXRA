@@ -70,10 +70,12 @@ export function applyShotEdit(
     delete nextShot.from;
   }
 
-  // Enforce immutability of timing/lines/acts
+  // Enforce immutability of timing/lines/acts/fx/insert
   nextShot.seconds = current.seconds;
   nextShot.line = current.line;
   nextShot.acts = current.acts;
+  nextShot.fx = current.fx;
+  nextShot.insert = current.insert;
 
   const candidateSpec = {
     ...spec,

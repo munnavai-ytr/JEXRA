@@ -7,6 +7,7 @@ import { DIM, solvePose, type Joints, type Pose3, type V3 } from "./skeleton";
 import { HAND_INK, applySiteLight, paintMat, inkMat, cigarTip, faceTex, bandanaTex, stripesTex, clothesTex, blobTex, INK, type Layer, type SiteLight, type Mark } from "./paint";
 import { backness, edgeGeo, capGeo, makeHat, makeHair, type Hat, type Hair } from "./hats";
 import { sword, hook } from "./props3";
+import { buildProp, getProp, propAttachTransform } from "../../library/props";
 
 /** 3D object attached to the torso, which turns with it: s = height (D), ang = angle around (rad, + = the character's left), out = gap, el = grip elevation, az = outward opening. */
 export interface Hanging { t: "sword"; sheath: string; grip: string; s: number; ang: number; out: number; el: number; az?: number }
@@ -201,6 +202,25 @@ export function buildCharacter(pose: Pose3, sty: Style3, env: Env): THREE.Group 
   if (sty.hook) {   // hook: comes out of the forearm and its curve lies flat to the camera
     const o = hook(env.light, sty.hook.color), ey = jt.handL.clone().sub(jt.elbowL).normalize(), ez = toCam0.clone().addScaledVector(ey, -toCam0.dot(ey)).normalize(), ex = new THREE.Vector3().crossVectors(ey, ez);
     o.position.copy(jt.handL); o.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(ex, ey, ez)); o.rotateY(pose.hook ?? 0); g.add(o);
+  }
+  if (pose.held?.length) {
+    for (const h of pose.held.slice(0, 2)) {
+      const def = getProp(h.prop);
+      if (!def) continue;
+      const obj = buildProp(def, env.light);
+      const s = h.scale && Number.isFinite(h.scale) && h.scale > 0 ? h.scale : 1;
+      const tf = propAttachTransform(
+        { handR: jt.handR, handL: jt.handL, elbowR: jt.elbowR, elbowL: jt.elbowL, turn: pose.turn, toCam: toCam0 },
+        h.hand,
+        def.grip,
+        def.height,
+        s
+      );
+      obj.position.copy(tf.pos);
+      obj.quaternion.copy(tf.quaternion);
+      if (s !== 1) obj.scale.setScalar(s);
+      g.add(obj);
+    }
   }
   const flap = pose.coat ?? 0;
   if (sty.coatTail) {   // coat tail: half a bell open at the front, from the waist to mid-leg; the hem follows the knees and flies

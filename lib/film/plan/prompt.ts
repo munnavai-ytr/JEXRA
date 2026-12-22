@@ -72,6 +72,7 @@ ${catalogBlock}
 OUTPUT SHAPE:
 {
   "starts": { "<localId>": "<anchorId>", ... },
+  "props"?: [{ "id": "<propInstanceId>", "prop": "<propId>", "at"?: "<anchorId>", "heldBy"?: "<localId>", "hand"?: "R"|"L", "yaw"?: -360..360, "scale"?: 0.7..1.6 }],
   "shots": [
     {
       "i": 0,
@@ -82,8 +83,9 @@ OUTPUT SHAPE:
       "height": "low" | "eye" | "high",
       "move": "push" | "pull" | "arcL" | "arcR" | "drift" | "shake" | "truckL" | "truckR" | "craneUp" | "craneDown" | "zoomIn" | "zoomOut" | "dutch" | "handheld" | "orbit" | "punch" | "dollyZoom",
       "transition": "cut" | "whip",
-      "acts": [{ "actor": "<localId>", "do": "<act>", "to"?: "<anchorId|localId>", "at"?: 0..0.9, "span"?: 0.1..1, "side"?: "L"|"R", "style"?: "run"|"sneak"|"crawl" }],
-      "fx"?: [{ "id": "<fxId>", "on"?: "<localId|anchorId>", "at"?: 0..0.95, "span"?: 0.05..1, "intensity"?: 0.2..1.5 }]
+      "acts": [{ "actor": "<localId>", "do": "<act>", "to"?: "<anchorId|localId|propInstanceId>", "at"?: 0..0.9, "span"?: 0.1..1, "side"?: "L"|"R", "style"?: "run"|"sneak"|"crawl" }],
+      "fx"?: [{ "id": "<fxId>", "on"?: "<localId|anchorId|propInstanceId>", "at"?: 0..0.95, "span"?: 0.05..1, "intensity"?: 0.2..1.5 }],
+      "insert"?: [{ "id": "<insertId>", "text"?: "<short>", "lines"?: ["<short>"], "nodes"?: ["<step>"], "value"?: { "from": 0, "to": 100, "prefix"?: "", "suffix"?: "%" }, "on"?: "<localId|anchorId|propInstanceId>", "at"?: 0..0.9, "span"?: 0.1..1, "pos"?: "top"|"center"|"bottom", "tone"?: "info"|"warn"|"good" }]
     }
   ]
 }
@@ -103,16 +105,27 @@ EFFECTS GUIDE:
 - Physical beats: "dust" (running/fall), "sparks" (metal/hit), "splash" (water), "smoke", "confetti" (win).
 - Rare big beats: max 1 "explosion" and max 1 "rain" per scene.
 - Mood grades ("gradeWarm", "gradeCold", "gradeDanger", "gradeNight"): at most 1 grade per shot.
-- Put "on" only on an actor id or anchor id when the effect belongs at a point in the world.
+- Put "on" only on an actor id, anchor id, or prop instance id when the effect belongs at a point in the world.
 
 ACTING GUIDE:
 - Aim for 1–2 expressive acts per shot (max 4); put reactions on the listening or reacting character.
 - Confusion/question: shrug, thinking. Confidence/attitude: handsOnHips, armsCrossed, salute, bow.
 - Praise/joy: clap, cheer, laugh. Frustration/fail: facepalm, angryFist, cry, dizzy.
 - Shock/danger: jumpBack, freezeShock, panic, duck, diveCover. Urgency/stealth: walk with style "run", "sneak", or "crawl".
-- Interaction/action: pointForward, beckon, push, pull, pressButton, crouch, trip.
+- Interaction/action: pointForward, beckon, push, pull, pressButton, crouch, trip, pickUp, holdUp, throw, hitDown, pour, lookThrough, usePhone, climbLadder, drop.
 - Use "at" (0..0.9) to hit the right beat in the sentence. Avoid repeating the same act back-to-back in one scene.
 - Use "fallBack" / "diveCover" sparingly; if a character falls, follow with "getUp" in a later shot (never start on the ground).
+
+PROPS GUIDE:
+- Add 1–2 story props in "props" when the dialogue/narration centers on an object (loaf, bucket, phone, binoculars, hammer, moneyStack, etc.).
+- Set either "at" (anchor id) or "heldBy" (localId) on each prop. Give each prop a short lowercase "id" (e.g. "bread", "myphone").
+- Use prop acts (pickUp, holdUp, hitDown, pour, lookThrough, usePhone, climbLadder) with "to" = the prop's instance "id".
+- For "pickUp", place the character near that prop's anchor (or walk them there first). "throw" takes the target actor/anchor in "to"; "drop" takes nothing.
+
+EXPLAINER GUIDE:
+- Add at most 1–3 explainer inserts in a scene (max 1 per shot, max 5 total) for key explanations, stats, reveals, or comic beats.
+- Use "label"/"arrow" with "on" to call out a character/prop; "counter"/"bar" for numbers/progress; "board"/"sign" for 1–3 bullet facts; "flow" for 2–4 short steps; "stamp" for a big impact word.
+- Keep text ultra-short and distinct from the spoken subtitle; avoid overlapping subtitles (prefer "top" or "center"). Use ${language === 'bn' ? 'Bengali script (বাংলা)' : 'English'} for insert text.
 
 DIRECTOR & ENGINE RULES:
 - "talk" is NOT an act: dialogue speakers talk automatically.
@@ -124,7 +137,7 @@ DIRECTOR & ENGINE RULES:
 - Pacing here is voice-driven (shots are 1.5–4 s), so prefer smooth moves and gentle framing changes over frantic cuts.
 - Dialogue shots: set "focus" to the speaking actor's localId (or "group"). Narration shots: focus the character the narration is about, a relevant anchor, or "group".
 - Extras (marked extra=true) are background people: they may walk, look, or wave, never speak.
-${isFirstSceneOfVideo ? '- This is the opening scene of the video: shot 0 should be an establishing "medium" or "wide" shot.\n' : ''}- Do not invent anchor IDs, actor IDs, act names, or fx names. Return every shot index i from 0 to ${Math.max(0, skeleton.length - 1)}.`;
+${isFirstSceneOfVideo ? '- This is the opening scene of the video: shot 0 should be an establishing "medium" or "wide" shot.\n' : ''}- Do not invent anchor IDs, actor IDs, prop IDs, insert IDs, act names, or fx names. Return every shot index i from 0 to ${Math.max(0, skeleton.length - 1)}.`;
 
   const castLines = cast.map((slot) => {
     const look = getCastLook(slot.castId);

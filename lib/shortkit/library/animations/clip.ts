@@ -107,6 +107,7 @@ export interface AnimClipDef {
   endsNeutral: boolean;
   travel?: { perCycleD: number };
   needsProp?: AnimPropHint | null;
+  propEvents?: { grab?: number; release?: number };
   priority?: 'A' | 'B';
   keys: AnimKey[];
   source: 'builtin' | 'custom';
@@ -181,6 +182,13 @@ export const AnimClipDefSchema: z.ZodType<AnimClipDef> = z
     endsNeutral: z.boolean(),
     travel: z.object({ perCycleD: finiteNum(0, 12) }).strict().optional(),
     needsProp: z.enum(ANIM_PROPS).nullable().optional(),
+    propEvents: z
+      .object({
+        grab: finiteNum(0, 1).optional(),
+        release: finiteNum(0, 1).optional(),
+      })
+      .strict()
+      .optional(),
     priority: z.enum(['A', 'B']).optional(),
     keys: z
       .array(AnimKeySchema)

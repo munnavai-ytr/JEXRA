@@ -6,8 +6,10 @@ import {
   ChevronDown,
   ChevronRight,
   Focus,
+  Layers,
   MapPin,
   Maximize2,
+  Package,
   RefreshCw,
   Square,
 } from 'lucide-react';
@@ -62,6 +64,7 @@ function FramingIcon({ framing }: { framing: ShotSpec['framing'] }) {
 const ShotRow = memo(function ShotRow({
   shot,
   specShot,
+  propTypesById,
   speakerChar,
   disabled,
   language,
@@ -69,6 +72,7 @@ const ShotRow = memo(function ShotRow({
 }: {
   shot: PlannedShot;
   specShot?: ShotSpec;
+  propTypesById?: Map<string, string>;
   speakerChar?: FilmCharacter;
   disabled?: boolean;
   language?: Lang;
@@ -120,6 +124,24 @@ const ShotRow = memo(function ShotRow({
               <Camera className="w-3 h-3 shrink-0" />
               {MOVE_WORD[move]}
             </span>
+
+            {specShot?.acts.some((a) => a.to && propTypesById?.has(a.to)) && (
+              <span className="inline-flex items-center gap-1 rounded-md bg-[var(--jx-surface)] border border-[var(--jx-border)] px-1.5 py-0.5 font-medium text-[var(--jx-text-2)]">
+                <Package className="w-3 h-3 text-[var(--jx-accent)] shrink-0" />
+                {specShot.acts
+                  .filter((a) => a.to && propTypesById?.has(a.to))
+                  .map((a) => propTypesById!.get(a.to!)!)
+                  .slice(0, 1)
+                  .join(', ')}
+              </span>
+            )}
+
+            {specShot?.insert && specShot.insert.length > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-md bg-[var(--jx-surface)] border border-[var(--jx-border)] px-1.5 py-0.5 font-medium text-[var(--jx-text-2)]">
+                <Layers className="w-3 h-3 text-[var(--jx-accent)] shrink-0" />
+                {specShot.insert[0].id}
+              </span>
+            )}
           </div>
 
           <p
@@ -182,6 +204,7 @@ export const PlanSceneCard = memo(function PlanSceneCard({
 
   const bnLang = language === 'bn' ? 'bn' : undefined;
   const charById = new Map(characters.map((c) => [c.id, c]));
+  const propTypesById = new Map((scenePlan.spec?.props ?? []).map((p) => [p.id, p.prop]));
   const setMeta = getFilmSet(sceneMeta?.setId ?? 'town-street');
   const namedSlots = scenePlan.cast.filter((s) => !s.extra);
   const extraCount = scenePlan.cast.filter((s) => s.extra).length;
@@ -298,6 +321,7 @@ export const PlanSceneCard = memo(function PlanSceneCard({
                       key={sh.i}
                       shot={sh}
                       specShot={scenePlan.spec?.shots[sh.i]}
+                      propTypesById={propTypesById}
                       speakerChar={sh.speakerId ? charById.get(sh.speakerId) : undefined}
                       disabled={busyAny}
                       language={language}

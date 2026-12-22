@@ -2,6 +2,9 @@ import { getAnimClip } from '../library/animations/registry';
 import { fxSeed } from '../library/fx/rand';
 import { getFxDef } from '../library/fx/registry';
 import type { FxEvent } from '../library/fx/types';
+import { getInsertDef } from '../library/inserts/registry';
+import type { InsertEvent } from '../library/inserts/types';
+import { getProp } from '../library/props/registry';
 import { checkTrack } from '../engine/camera/check';
 import type { Action, ActorTrack } from '../engine/acting/actions';
 import { CAST } from '../engine/cast/cast';
@@ -14,6 +17,14 @@ import { SpecError, type SpecIssue } from './issues';
 import { resolveActorLayout, type ShotFrameSpan } from './layout';
 import { getCameraLimits, isPointInCameraBox } from './limits';
 import { normalizeSpec } from './normalize';
+import {
+  HELD_REQUIRED_ACTS,
+  defaultHandForProp,
+  propWorldPosDAt,
+  type PropHand,
+  type PropSegment,
+  type PropTimeline,
+} from './propTimeline';
 import type { ActSpec, ShortSpec } from './schema';
 import { validateSpec } from './validate';
 import { cuesInRange, lineWindowForShot, wordsForLine } from './words';
@@ -138,7 +149,85 @@ export function compileSpec(
 
   const allWords: WordCue[] = [];
   const storyFx: FxEvent[] = [];
+  const pendingInserts: Array<{
+    sIdx: number;
+    iIdx: number;
+    ins: NonNullable<ShortSpec['shots'][number]['insert']>[number];
+    f0: number;
+    f1: number;
+    midF: number;
+  }> = [];
   const actorIds = new Set(spec.cast.map((c) => c.id));
+  const dScale = setDef.dScale;
+  const toD = (mPos: V3): V3 => [mPos[0] / dScale, mPos[1] / dScale, mPos[2] / dScale];
+
+  // Prop timeline builder (single source of truth for free props and ActorTrack.held)
+  type OpenPropState =
+    | { kind: 'placed'; pos: V3; yaw: number; scale: number; startF: number }
+    | { kind: 'held'; actor: string; hand: PropHand; scale: number; startF: number }
+    | { kind: 'landed'; pos: V3; yaw: number; scale: number; startF: number };
+  const propOpen = new Map<string, OpenPropState>();
+  const propSegs = new Map<string, PropSegment[]>();
+  const propMeta = new Map<string, { id: string; prop: string; scale: number; preferredHand?: 'R' | 'L'; yaw: number }>();
+
+  const closeOpenProp = (pid: string, endF: number) => {
+    const st = propOpen.get(pid);
+    if (!st) return;
+    const list = propSegs.get(pid)!;
+    const f0 = Math.max(0, st.startF);
+    const f1 = Math.max(f0, endF);
+    if (f1 > f0) {
+      if (st.kind === 'placed') {
+        list.push({ f0, f1, kind: 'placed', pos: st.pos, yaw: st.yaw, scale: st.scale });
+      } else if (st.kind === 'held') {
+        list.push({ f0, f1, kind: 'held', actor: st.actor, hand: st.hand, scale: st.scale });
+      } else {
+        list.push({ f0, f1, kind: 'landed', pos: st.pos, yaw: st.yaw, scale: st.scale });
+      }
+    }
+  };
+
+  const findHeldPropId = (actorId: string): string | undefined => {
+    for (const [pid, st] of propOpen.entries()) {
+      if (st.kind === 'held' && st.actor === actorId) return pid;
+    }
+    return undefined;
+  };
+
+  if (spec.props && spec.props.length > 0) {
+    for (const pr of spec.props) {
+      const def = getProp(pr.prop);
+      const scale = pr.scale ?? 1;
+      const yaw = ((pr.yaw ?? 0) * Math.PI) / 180;
+      propSegs.set(pr.id, []);
+      propMeta.set(pr.id, {
+        id: pr.id,
+        prop: pr.prop,
+        scale,
+        preferredHand: pr.hand,
+        yaw,
+      });
+      if (pr.heldBy && !pr.at) {
+        propOpen.set(pr.id, {
+          kind: 'held',
+          actor: pr.heldBy,
+          hand: defaultHandForProp(def, pr.hand),
+          scale,
+          startF: 0,
+        });
+      } else {
+        const a = pr.at ? anchors[pr.at] : undefined;
+        const pos = a ? toD([...a.pos] as V3) : ([0, 0, 0] as V3);
+        propOpen.set(pr.id, {
+          kind: 'placed',
+          pos,
+          yaw,
+          scale,
+          startF: 0,
+        });
+      }
+    }
+  }
 
   for (let sIdx = 0; sIdx < spec.shots.length; sIdx++) {
     const shot = spec.shots[sIdx];
@@ -277,6 +366,34 @@ export function compileSpec(
           f1,
           side: act.side ?? 'R',
         });
+      } else if (act.do === 'drop') {
+        const heldId = findHeldPropId(act.actor);
+        if (heldId) {
+          const meta = propMeta.get(heldId)!;
+          const releaseF = Math.min(totalFrames - 1, Math.round((f0 + f1) * 0.5));
+          const dropEnd = Math.min(totalFrames, releaseF + 8);
+          closeOpenProp(heldId, releaseF);
+          const actorD = toD(layout.posAt(act.actor, releaseF));
+          const fromPos: V3 = [actorD[0], actorD[1] + 1.0, actorD[2]];
+          const toPos: V3 = [actorD[0], actorD[1], actorD[2]];
+          propSegs.get(heldId)!.push({
+            f0: releaseF,
+            f1: Math.max(releaseF + 1, dropEnd),
+            kind: 'flying',
+            from: fromPos,
+            to: toPos,
+            apex: 0,
+            yaw: meta.yaw,
+            scale: meta.scale,
+          });
+          propOpen.set(heldId, {
+            kind: 'landed',
+            pos: toPos,
+            yaw: meta.yaw,
+            scale: meta.scale,
+            startF: Math.max(releaseF + 1, dropEnd),
+          });
+        }
       } else if (!CLASSIC_ACTS.has(act.do)) {
         const def = getAnimClip(act.do);
         if (!def) continue;
@@ -305,6 +422,71 @@ export function compileSpec(
             loop: false,
             speed,
           });
+        }
+
+        // Apply prop timeline transitions for prop-aware clip acts
+        if (act.do === 'pickUp' && act.to && propOpen.has(act.to)) {
+          const meta = propMeta.get(act.to)!;
+          const propDef = getProp(meta.prop);
+          const grabFrac = def.propEvents?.grab ?? 0.48;
+          const grabF = Math.min(totalFrames, f0 + Math.round(grabFrac * windowFrames));
+          const hand = defaultHandForProp(propDef, act.side ?? meta.preferredHand);
+          closeOpenProp(act.to, grabF);
+          propOpen.set(act.to, {
+            kind: 'held',
+            actor: act.actor,
+            hand,
+            scale: meta.scale,
+            startF: grabF,
+          });
+        } else if (HELD_REQUIRED_ACTS.has(act.do) && act.to && propOpen.has(act.to)) {
+          const cur = propOpen.get(act.to)!;
+          if (cur.kind !== 'held') {
+            const meta = propMeta.get(act.to)!;
+            const propDef = getProp(meta.prop);
+            const hand = defaultHandForProp(propDef, act.side ?? meta.preferredHand);
+            closeOpenProp(act.to, span.f0);
+            propOpen.set(act.to, {
+              kind: 'held',
+              actor: act.actor,
+              hand,
+              scale: meta.scale,
+              startF: span.f0,
+            });
+          }
+        } else if (act.do === 'throw') {
+          const heldId = findHeldPropId(act.actor);
+          if (heldId) {
+            const meta = propMeta.get(heldId)!;
+            const relFrac = def.propEvents?.release ?? 0.52;
+            const releaseF = Math.min(totalFrames - 1, f0 + Math.round(relFrac * windowFrames));
+            const fromActorD = toD(layout.posAt(act.actor, releaseF));
+            const fromPos: V3 = [fromActorD[0], fromActorD[1] + 1.35, fromActorD[2]];
+            const targetM = act.to ? resolveTargetPos(act.to) : layout.posAt(act.actor, releaseF);
+            const toPos = toD(targetM);
+            const distXZ = Math.hypot(toPos[0] - fromPos[0], toPos[2] - fromPos[2]);
+            const flightFrames = Math.min(20, Math.max(14, Math.round(14 + distXZ * 1.2)));
+            const landF = Math.min(totalFrames, releaseF + flightFrames);
+            const apex = Math.min(1.6, 0.5 * distXZ);
+            closeOpenProp(heldId, releaseF);
+            propSegs.get(heldId)!.push({
+              f0: releaseF,
+              f1: Math.max(releaseF + 1, landF),
+              kind: 'flying',
+              from: fromPos,
+              to: toPos,
+              apex,
+              yaw: towardsXZ([fromPos[0], fromPos[2]], [toPos[0], toPos[2]]),
+              scale: meta.scale,
+            });
+            propOpen.set(heldId, {
+              kind: 'landed',
+              pos: toPos,
+              yaw: meta.yaw,
+              scale: meta.scale,
+              startF: Math.max(releaseF + 1, landF),
+            });
+          }
         }
       }
     }
@@ -441,11 +623,88 @@ export function compileSpec(
         });
       }
     }
+
+    // Queue optional shot.insert -> resolved after prop timelines are finalized
+    if (shot.insert && shot.insert.length > 0) {
+      for (let iIdx = 0; iIdx < shot.insert.length; iIdx++) {
+        const ins = shot.insert[iIdx];
+        const def = getInsertDef(ins.id);
+        const atFrac = ins.at ?? 0.08;
+        const f0 = Math.min(Math.max(span.f0, span.f1 - 1), span.f0 + Math.round(atFrac * shotLen));
+        const spanFrames =
+          ins.span !== undefined ? Math.max(6, Math.round(ins.span * shotLen)) : def.defaultFrames;
+        const f1 = Math.min(Math.max(f0 + 1, span.f1 - 1), f0 + spanFrames - 1);
+        pendingInserts.push({ sIdx, iIdx, ins, f0, f1, midF: Math.round((f0 + f1) * 0.5) });
+      }
+    }
   }
 
   const finalWords = opts?.voice
     ? opts.voice.words
     : allWords.sort((a, b) => a.f0 - b.f0);
+
+  // Finalize prop timelines & derive ActorTrack.held segments (guaranteed non-overlapping)
+  const propTimelines: PropTimeline[] = [];
+  const heldByActor = new Map<string, NonNullable<ActorTrack['held']>>();
+  for (const c of spec.cast) heldByActor.set(c.id, []);
+
+  for (const [pid, meta] of propMeta.entries()) {
+    closeOpenProp(pid, totalFrames);
+    const segs = (propSegs.get(pid) ?? []).sort((a, b) => a.f0 - b.f0);
+    propTimelines.push({
+      id: meta.id,
+      prop: meta.prop,
+      scale: meta.scale,
+      segments: segs,
+    });
+    for (const s of segs) {
+      if (s.kind === 'held') {
+        heldByActor.get(s.actor)?.push({
+          f0: s.f0,
+          f1: s.f1,
+          prop: meta.prop,
+          hand: s.hand,
+          ...(s.scale !== 1 ? { scale: s.scale } : {}),
+        });
+      }
+    }
+  }
+
+  // Resolve queued explainer inserts (prop anchor uses finalized propTimelines)
+  const storyInserts: InsertEvent[] = [];
+  const propTimelineById = new Map(propTimelines.map((pt) => [pt.id, pt]));
+  for (const item of pendingInserts) {
+    const { sIdx, iIdx, ins, f0, f1, midF } = item;
+    let anchor: V3 | undefined;
+    if (ins.on) {
+      if (actorIds.has(ins.on)) {
+        const p = layout.posAt(ins.on, midF);
+        anchor = [p[0], p[1] + 1.15 * dScale * 2, p[2]];
+      } else if (anchors[ins.on]) {
+        const a = anchors[ins.on];
+        anchor = [a.pos[0], a.pos[1] + 0.5, a.pos[2]];
+      } else {
+        const pt = propTimelineById.get(ins.on);
+        if (pt) {
+          const pD = propWorldPosDAt(pt, midF, (aid, fr) => toD(layout.posAt(aid, fr)));
+          anchor = [pD[0] * dScale, pD[1] * dScale + 0.25, pD[2] * dScale];
+        }
+      }
+    }
+    storyInserts.push({
+      id: ins.id,
+      f0,
+      f1,
+      ...(ins.text !== undefined ? { text: ins.text } : {}),
+      ...(ins.lines !== undefined ? { lines: ins.lines } : {}),
+      ...(ins.nodes !== undefined ? { nodes: ins.nodes } : {}),
+      ...(ins.value !== undefined ? { value: ins.value } : {}),
+      ...(anchor ? { anchor } : {}),
+      ...(ins.pos ? { pos: ins.pos } : {}),
+      ...(ins.tone ? { tone: ins.tone } : {}),
+      seed: fxSeed(sIdx, 100 + iIdx, ins.id),
+    });
+  }
 
   const actors: ActorTrack[] = spec.cast.map((entry) => {
     const member = CAST[entry.castId];
@@ -460,6 +719,7 @@ export function compileSpec(
       }
       prevClip = action;
     }
+    const actorHeld = (heldByActor.get(entry.id) ?? []).sort((a, b) => a.f0 - b.f0);
     return {
       id: entry.id,
       castId: entry.castId,
@@ -468,6 +728,7 @@ export function compileSpec(
       // Omit defaultTurn so actorPose aims cleanly toward camMid
       dScale: setDef.dScale,
       actions: acts,
+      ...(actorHeld.length > 0 ? { held: actorHeld } : {}),
     };
   });
 
@@ -511,7 +772,9 @@ export function compileSpec(
     camMid,
     words: finalWords,
     actors,
+    ...(propTimelines.length > 0 ? { props: propTimelines } : {}),
     ...(storyFx.length > 0 ? { fx: storyFx } : {}),
+    ...(storyInserts.length > 0 ? { inserts: storyInserts } : {}),
     lang: spec.language,
     generated: true,
   };

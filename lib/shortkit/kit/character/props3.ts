@@ -107,8 +107,16 @@ export function goldRing(light: V3): THREE.Object3D {
   cache.set(k, g); return g.clone();
 }
 
+const extraCaches: Array<{ size: () => number; clear: () => void }> = [];
+
+export function registerExtraPropCache(size: () => number, clear: () => void): void {
+  extraCaches.push({ size, clear });
+}
+
 export function propCacheSize(): number {
-  return cache.size;
+  let total = cache.size;
+  for (const extra of extraCaches) total += extra.size();
+  return total;
 }
 
 export function clearPropCaches(): void {
@@ -141,4 +149,5 @@ export function clearPropCaches(): void {
     });
   }
   cache.clear();
+  for (const extra of extraCaches) extra.clear();
 }

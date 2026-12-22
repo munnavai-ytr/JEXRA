@@ -1,3 +1,4 @@
+import { propsForHint } from '../props/registry';
 import { parseAnimClip, type AnimCategory, type AnimClipDef, type AnimClipIssue } from './clip';
 import { GESTURE_CLIPS } from './builtin/gesture';
 import { INTERACTION_CLIPS } from './builtin/interaction';
@@ -20,7 +21,7 @@ export interface AnimRegistryEntry {
 
 const BUILTIN_ENTRIES: readonly AnimRegistryEntry[] = BUILTIN_ANIM_CLIPS.map((clip) => ({
   clip,
-  storyReady: !clip.needsProp,
+  storyReady: !clip.needsProp || propsForHint(clip.needsProp).length > 0,
 }));
 
 const builtinMap = new Map<string, AnimClipDef>(

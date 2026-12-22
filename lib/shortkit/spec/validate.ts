@@ -1,9 +1,11 @@
 import { getAnimClip } from '../library/animations/registry';
 import { isGradeFx } from '../library/fx/registry';
+import { getProp } from '../library/props/registry';
 import { CAST } from '../engine/cast/cast';
 import { SETS } from '../engine/sets/registry';
 import type { SetHour } from '../engine/sets/types';
 import type { SpecIssue } from './issues';
+import { PROP_REF_ACTS, propMatchesAct } from './propTimeline';
 import { LIMITS, type ActSpec, type ShortSpec } from './schema';
 import { lineWindowForShot, wordsForLine } from './words';
 
@@ -135,6 +137,97 @@ export function validateSpec(spec: ShortSpec, opts?: ValidateSpecOptions): SpecI
     } else if (anchors[entry.start]) {
       const pos = anchors[entry.start].pos;
       actorPosXZ.set(entry.id, [pos[0], pos[2]]);
+    }
+  }
+
+  // 2b. Props validation
+  const propIds = new Map<string, string>(); // instance id -> library prop id
+  const propPosXZ = new Map<string, readonly [number, number]>();
+  const propPlacedAnchor = new Map<string, string>();
+  const usedPropAnchors = new Set<string>();
+  const dScale = setDef?.dScale ?? 0.5;
+
+  if (spec.props) {
+    for (let i = 0; i < spec.props.length; i++) {
+      const p = spec.props[i];
+      const basePath = `props[${i}]`;
+      if (propIds.has(p.id)) {
+        issues.push({
+          code: 'DUPLICATE_PROP_ID',
+          severity: 'error',
+          path: `${basePath}.id`,
+          message: `Duplicate prop instance id "${p.id}".`,
+        });
+      } else {
+        propIds.set(p.id, p.prop);
+      }
+
+      const hasAt = Boolean(p.at);
+      const hasHeld = Boolean(p.heldBy);
+      if (hasAt === hasHeld) {
+        issues.push({
+          code: 'PROP_PLACEMENT',
+          severity: 'error',
+          path: basePath,
+          message: `Prop "${p.id}" must specify exactly one of "at" or "heldBy".`,
+        });
+      }
+
+      const def = getProp(p.prop);
+      if (!def) {
+        issues.push({
+          code: 'UNKNOWN_PROP',
+          severity: 'error',
+          path: `${basePath}.prop`,
+          message: `Unknown prop library id "${p.prop}".`,
+        });
+      } else if (!def.storyReady) {
+        issues.push({
+          code: 'PROP_NOT_READY',
+          severity: 'error',
+          path: `${basePath}.prop`,
+          message: `Prop "${p.prop}" is not marked storyReady.`,
+        });
+      }
+
+      if (p.at) {
+        if (setDef && !anchors[p.at]) {
+          issues.push({
+            code: 'UNKNOWN_ANCHOR',
+            severity: 'error',
+            path: `${basePath}.at`,
+            message: `Prop "${p.id}" references unknown anchor "${p.at}" on set "${spec.setId}".`,
+          });
+        } else {
+          if (usedPropAnchors.has(p.at)) {
+            issues.push({
+              code: 'PROP_OVERLAP',
+              severity: 'warning',
+              path: `${basePath}.at`,
+              message: `Multiple props are placed at anchor "${p.at}".`,
+            });
+          }
+          usedPropAnchors.add(p.at);
+          propPlacedAnchor.set(p.id, p.at);
+          if (anchors[p.at]) {
+            propPosXZ.set(p.id, [anchors[p.at].pos[0], anchors[p.at].pos[2]]);
+          }
+        }
+      }
+
+      if (p.heldBy) {
+        if (!actorIds.has(p.heldBy)) {
+          issues.push({
+            code: 'UNKNOWN_ACTOR',
+            severity: 'error',
+            path: `${basePath}.heldBy`,
+            message: `Prop "${p.id}" heldBy references unknown actor "${p.heldBy}".`,
+          });
+        } else {
+          const ap = actorPosXZ.get(p.heldBy);
+          if (ap) propPosXZ.set(p.id, ap);
+        }
+      }
     }
   }
 
@@ -399,6 +492,27 @@ export function validateSpec(spec: ShortSpec, opts?: ValidateSpecOptions): SpecI
       }
     }
 
+    // Explainer insert target validation
+    if (shot.insert && shot.insert.length > 0) {
+      for (let iIdx = 0; iIdx < shot.insert.length; iIdx++) {
+        const ins = shot.insert[iIdx];
+        if (ins.on !== undefined) {
+          const validOn =
+            actorIds.has(ins.on) ||
+            propIds.has(ins.on) ||
+            Boolean(setDef && anchors[ins.on]);
+          if (!validOn) {
+            issues.push({
+              code: 'UNKNOWN_INSERT_TARGET',
+              severity: 'error',
+              path: `${shotPath}.insert[${iIdx}].on`,
+              message: `Insert "${ins.id}" target "${ins.on}" is not an actor, prop instance, or set anchor.`,
+            });
+          }
+        }
+      }
+    }
+
     // Per-shot walk & stationary clip normalized ranges for intra-shot overlap check
     const shotWalkRanges = new Map<string, Array<{ a0: number; a1: number; path: string }>>();
     const shotClipRanges = new Map<string, Array<{ a0: number; a1: number; path: string }>>();
@@ -491,6 +605,53 @@ export function validateSpec(spec: ShortSpec, opts?: ValidateSpecOptions): SpecI
           message: `Act "${act.do}" cannot use "style"; only "walk" accepts style ("run", "sneak", "crawl").`,
           hint: 'Remove "style" or change "do" to "walk".',
         });
+      }
+
+      // Prop-aware act checks
+      if (PROP_REF_ACTS.has(act.do)) {
+        const refId = act.to;
+        if (!refId || !propIds.has(refId)) {
+          issues.push({
+            code: 'UNKNOWN_PROP_REF',
+            severity: 'error',
+            path: `${actPath}.to`,
+            message: `Prop act "${act.do}" references unknown prop instance "${refId ?? ''}".`,
+            hint: 'Add the prop instance to top-level props[] and reference its id.',
+          });
+        } else {
+          const def = getProp(propIds.get(refId)!);
+          if (!propMatchesAct(def, act.do)) {
+            issues.push({
+              code: 'PROP_MISMATCH',
+              severity: 'warning',
+              path: `${actPath}.to`,
+              message: `Prop "${refId}" (${propIds.get(refId)}) may not match act "${act.do}".`,
+            });
+          }
+          if (act.do === 'pickUp') {
+            const actorP = actorPosXZ.get(act.actor);
+            const propP = propPosXZ.get(refId);
+            if (actorP && propP) {
+              const distD = Math.hypot(actorP[0] - propP[0], actorP[1] - propP[1]) / dScale;
+              if (distD > 1.4) {
+                issues.push({
+                  code: 'PROP_FAR',
+                  severity: 'warning',
+                  path: actPath,
+                  message: `Actor "${act.actor}" is ${distD.toFixed(1)} D from prop "${refId}" during pickUp (> 1.4 D).`,
+                });
+              }
+            }
+          }
+          if (act.do === 'climbLadder' && !propPlacedAnchor.has(refId)) {
+            issues.push({
+              code: 'PROP_NOT_AVAILABLE',
+              severity: 'warning',
+              path: actPath,
+              message: `climbLadder expects "${refId}" to be placed at an anchor.`,
+            });
+          }
+        }
       }
 
       const defWin = getDefaultActWindow(act.do, shot.seconds);

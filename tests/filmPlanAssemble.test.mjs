@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { assembleSpec } from '../lib/film/plan/assemble.ts';
+import { applyShotEdit } from '../lib/film/plan/edit.ts';
+import { parseDirectorOutput } from '../lib/film/plan/schema.ts';
 import { validateSpec } from '../lib/shortkit/spec/validate.ts';
 
 test('assembleSpec enforces editor timing/lines, separates overlapping starts, caps whips, and varies framing', () => {
@@ -102,4 +104,94 @@ test('assembleSpec grapheme-slices Bangla dialogue lines safely to <= 80 UTF-16 
   assert.ok(spec.shots[0].line);
   assert.ok(spec.shots[0].line.text.length <= 80);
   assert.ok(longBn.startsWith(spec.shots[0].line.text));
+});
+
+test('parseDirectorOutput + assembleSpec + applyShotEdit preserve valid props and explainer inserts', () => {
+  const raw = JSON.stringify({
+    starts: { a: 'barrel', b: 'bow' },
+    props: [
+      { id: 'bread', prop: 'loaf', at: 'barrel' },
+      { id: 'bogus', prop: 'laserSword', at: 'bow' },
+    ],
+    shots: [
+      {
+        i: 0,
+        framing: 'wide',
+        focus: 'a',
+        move: 'push',
+        acts: [{ actor: 'a', do: 'pickUp', to: 'bread', at: 0.1, span: 0.5 }],
+        insert: [{ id: 'label', text: 'Fresh Loaf', on: 'bread', pos: 'top', at: 0.2, span: 0.6 }],
+      },
+      {
+        i: 1,
+        framing: 'medium',
+        focus: 'a',
+        move: 'drift',
+        acts: [{ actor: 'a', do: 'holdUp', to: 'bread', at: 0.1, span: 0.6 }],
+        insert: [{ id: 'counter', text: 'Loaves', value: { from: 0, to: 5 }, at: 0.1, span: 0.7 }],
+      },
+      {
+        i: 2,
+        framing: 'close',
+        focus: 'b',
+        move: 'pull',
+        acts: [{ actor: 'b', do: 'cheer', at: 0.1, span: 0.6 }],
+        insert: [{ id: 'stamp', text: 'SOLD!', tone: 'good', at: 0.2, span: 0.5 }],
+      },
+    ],
+  });
+
+  const parsed = parseDirectorOutput(raw);
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+
+  const skeleton = [
+    { i: 0, start: 0, end: 2.2, seconds: 2.2, kind: 'dialogue', speakerId: 'c1', sentenceIds: ['s1'], text: 'Look at this bread!' },
+    { i: 1, start: 2.2, end: 4.4, seconds: 2.2, kind: 'narration', sentenceIds: ['s2'], text: 'Sales climbed fast.' },
+    { i: 2, start: 4.4, end: 6.6, seconds: 2.2, kind: 'dialogue', speakerId: 'c2', sentenceIds: ['s3'], text: 'Every last one!' },
+  ];
+  const cast = [
+    { localId: 'a', characterId: 'c1', castId: 'merchant' },
+    { localId: 'b', characterId: 'c2', castId: 'captain' },
+  ];
+
+  const { spec } = assembleSpec({
+    sceneId: 'sc1',
+    title: 'Bakery Boom',
+    seconds: 6.6,
+    skeleton,
+    cast,
+    director: parsed.data,
+    setId: 'pirate-deck',
+    hour: 'afternoon',
+    language: 'en',
+  });
+
+  assert.equal(spec.props?.length, 1);
+  assert.equal(spec.props?.[0].id, 'bread');
+  assert.equal(spec.shots[0].insert?.[0].id, 'label');
+  assert.equal(spec.shots[1].insert?.[0].id, 'counter');
+  assert.equal(spec.shots[2].insert?.[0].id, 'stamp');
+
+  const errors = validateSpec(spec, { voiceSynced: true }).filter((i) => i.severity === 'error');
+  assert.deepEqual(errors, []);
+
+  // Editing camera preserves props and inserts
+  const editRes = applyShotEdit(
+    {
+      sceneId: 'sc1',
+      status: 'ready',
+      cast,
+      skeleton,
+      words: [],
+      start: 0,
+      end: 6.6,
+      spec,
+    },
+    1,
+    { move: 'zoomIn', framing: 'close' }
+  );
+  assert.equal(editRes.ok, true);
+  assert.equal(editRes.scenePlan.spec?.props?.length, 1);
+  assert.equal(editRes.scenePlan.spec?.shots[1].insert?.[0].id, 'counter');
 });

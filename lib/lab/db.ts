@@ -1,13 +1,24 @@
 import { hashCharacterVisual, type CharacterDef } from '../shortkit/library/character';
 import type { AnimClipDef } from '../shortkit/library/animations/clip';
+import type { PropDef } from '../shortkit/library/props/types';
 
 export const LAB_DB_NAME = 'jexra-lab';
-export const LAB_DB_VERSION = 3;
+export const LAB_DB_VERSION = 4;
 export const LAB_CHARS_STORE = 'characters';
 export const LAB_THUMBS_STORE = 'thumbs';
 export const LAB_ANIMS_STORE = 'animations';
 export const LAB_ANIM_NOTES_STORE = 'animNotes';
 export const LAB_NOTES_STORE = 'labNotes';
+export const LAB_PROPS_STORE = 'props';
+
+export const LAB_DB_STORES = [
+  { name: LAB_CHARS_STORE, keyPath: 'id' },
+  { name: LAB_THUMBS_STORE, keyPath: 'key' },
+  { name: LAB_ANIMS_STORE, keyPath: 'id' },
+  { name: LAB_ANIM_NOTES_STORE, keyPath: 'id' },
+  { name: LAB_NOTES_STORE, keyPath: 'id' },
+  { name: LAB_PROPS_STORE, keyPath: 'id' },
+] as const;
 
 interface ThumbRecord {
   key: string;
@@ -24,6 +35,7 @@ export interface AnimNoteRecord {
 const memChars = new Map<string, CharacterDef>();
 const memThumbs = new Map<string, Blob>();
 const memAnims = new Map<string, AnimClipDef>();
+const memProps = new Map<string, PropDef>();
 const memAnimNotes = new Map<string, AnimNoteRecord>();
 const memLabNotes = new Map<string, AnimNoteRecord>();
 
@@ -40,20 +52,10 @@ function openLabDb(): Promise<IDBDatabase | null> {
       const req = indexedDB.open(LAB_DB_NAME, LAB_DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
-        if (!db.objectStoreNames.contains(LAB_CHARS_STORE)) {
-          db.createObjectStore(LAB_CHARS_STORE, { keyPath: 'id' });
-        }
-        if (!db.objectStoreNames.contains(LAB_THUMBS_STORE)) {
-          db.createObjectStore(LAB_THUMBS_STORE, { keyPath: 'key' });
-        }
-        if (!db.objectStoreNames.contains(LAB_ANIMS_STORE)) {
-          db.createObjectStore(LAB_ANIMS_STORE, { keyPath: 'id' });
-        }
-        if (!db.objectStoreNames.contains(LAB_ANIM_NOTES_STORE)) {
-          db.createObjectStore(LAB_ANIM_NOTES_STORE, { keyPath: 'id' });
-        }
-        if (!db.objectStoreNames.contains(LAB_NOTES_STORE)) {
-          db.createObjectStore(LAB_NOTES_STORE, { keyPath: 'id' });
+        for (const store of LAB_DB_STORES) {
+          if (!db.objectStoreNames.contains(store.name)) {
+            db.createObjectStore(store.name, { keyPath: store.keyPath });
+          }
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -77,6 +79,16 @@ function idbReq<T>(req: IDBRequest<T>): Promise<T> {
 export function thumbCacheKey(def: Pick<CharacterDef, 'id' | 'style' | 'face' | 'body'>): string {
   // v2 prefix invalidates E1 thumbnails that cropped tall hats before headroom fix
   return `v2:${def.id}:${hashCharacterVisual(def)}`;
+}
+
+export function propThumbCacheKey(def: Pick<PropDef, 'id' | 'parts' | 'height' | 'grip'>): string {
+  const sig = JSON.stringify([def.height, def.grip, def.parts]);
+  let h = 2166136261;
+  for (let i = 0; i < sig.length; i++) {
+    h ^= sig.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `prop:v1:${def.id}:${(h >>> 0).toString(36)}`;
 }
 
 export async function loadStoredCustomCharacters(): Promise<CharacterDef[]> {
@@ -312,5 +324,50 @@ export async function getAllLabNotes(prefix?: string): Promise<LabNoteRecord[]> 
     return all.filter(match).sort((a, b) => a.id.localeCompare(b.id));
   } catch {
     return [...memLabNotes.values()].filter(match).sort((a, b) => a.id.localeCompare(b.id));
+  }
+}
+
+export async function listUserProps(): Promise<PropDef[]> {
+  const db = await openLabDb();
+  if (!db) return [...memProps.values()];
+  try {
+    const tx = db.transaction(LAB_PROPS_STORE, 'readonly');
+    const all = await idbReq<PropDef[]>(tx.objectStore(LAB_PROPS_STORE).getAll());
+    return Array.isArray(all) ? all : [];
+  } catch {
+    return [...memProps.values()];
+  }
+}
+
+export async function putUserProp(def: PropDef): Promise<void> {
+  memProps.set(def.id, def);
+  const db = await openLabDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction(LAB_PROPS_STORE, 'readwrite');
+    await idbReq(tx.objectStore(LAB_PROPS_STORE).put(def));
+  } catch {
+    // keep in-memory fallback
+  }
+}
+
+export async function deleteUserProp(id: string): Promise<void> {
+  memProps.delete(id);
+  const db = await openLabDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction([LAB_PROPS_STORE, LAB_THUMBS_STORE], 'readwrite');
+    tx.objectStore(LAB_PROPS_STORE).delete(id);
+    const thumbStore = tx.objectStore(LAB_THUMBS_STORE);
+    const keys = await idbReq<IDBValidKey[]>(thumbStore.getAllKeys());
+    const prefix = `prop:v1:${id}:`;
+    for (const k of keys) {
+      if (typeof k === 'string' && k.startsWith(prefix)) {
+        thumbStore.delete(k);
+        memThumbs.delete(k);
+      }
+    }
+  } catch {
+    // ignore storage errors
   }
 }

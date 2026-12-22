@@ -69,6 +69,8 @@ export interface ActorTrack {
   dScale?: number;
   phaseSeed?: number;
   actions: Action[];
+  /** Optional library props held by this actor over frame intervals [f0, f1). */
+  held?: { f0: number; f1: number; prop: string; hand: 'R' | 'L' | 'both'; scale?: number }[];
 }
 
 const ANKLE_D = 0.034;
@@ -488,6 +490,17 @@ export function actorPose(track: ActorTrack, F: number, camMid: V3): Pose3 {
     face,
   };
 
+  const activeHeld = track.held?.length
+    ? track.held
+        .filter((h) => f >= h.f0 && f < h.f1)
+        .slice(0, 2)
+        .map((h) => ({
+          prop: h.prop,
+          hand: h.hand,
+          ...(h.scale !== undefined ? { scale: h.scale } : {}),
+        }))
+    : undefined;
+
   if (activeClip) {
     const { act, def, heldAtEnd } = activeClip;
     const speed = act.speed ?? 1;
@@ -508,9 +521,13 @@ export function actorPose(track: ActorTrack, F: number, camMid: V3): Pose3 {
         : applied.face;
     return {
       ...applied,
+      ...(activeHeld && activeHeld.length > 0 ? { held: activeHeld } : {}),
       face: { ...mergedFace, blink: Math.max(mergedFace.blink ?? 0, blinkVal) },
     };
   }
 
+  if (activeHeld && activeHeld.length > 0) {
+    return { ...pose, held: activeHeld };
+  }
   return pose;
 }

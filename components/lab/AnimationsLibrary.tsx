@@ -117,7 +117,7 @@ function AnimationsLibraryInner() {
       />
 
       <p className="text-xs text-[var(--jx-text-2)] leading-[1.6] rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3.5 py-2.5">
-        Tap any clip to watch it on any character, slow it down, check rig limits, and save review notes on this device. Non-prop clips are now active in ShortSpec and film plans; prop clips stay Lab-only until props land.
+        Tap any clip to watch it on any character, slow it down, check rig limits, and save review notes on this device. All story-ready clips (including prop acts) are active in ShortSpec and film plans.
       </p>
 
       {/* Search & Filters */}

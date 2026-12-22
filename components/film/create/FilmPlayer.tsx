@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Loader2, Pause, Play, RefreshCw, Volume2, VolumeX } from 'lucide-react';
 import { createCompositor, type Compositor } from '@/lib/shortkit/engine/compose';
 import { createSetScene } from '@/lib/shortkit/engine/scenes/setScene';
+import { buildSetSceneProps } from '@/lib/shortkit/spec/propTimeline';
 import type { ShortScene } from '@/lib/shortkit/engine/types';
 import { compileSpec } from '@/lib/shortkit/spec/compile';
 import { buildSceneConfigFromStory } from '@/lib/story/sceneConfig';
@@ -184,6 +185,7 @@ export function FilmPlayer({
           frames: range?.frameCount ?? story.frames,
           words: scenePlan.words,
           actors: cfg.actors,
+          props: buildSetSceneProps(story.props),
           defaultCam: cfg.defaultCam,
           includeDefaultActors: false,
           onContextLost: () => {
@@ -208,6 +210,8 @@ export function FilmPlayer({
 
         const comp = createCompositor(scene, previewScale, {
           fx: story.fx,
+          inserts: story.inserts,
+          language: story.lang,
           tier: deviceTier,
         });
         const handle: LoadedSceneHandle = {

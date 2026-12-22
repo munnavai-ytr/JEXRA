@@ -8,6 +8,12 @@ import { clearHatCaches } from '../shortkit/kit/character/hats';
 import type { Face, Pose3, V3 } from '../shortkit/kit/character/skeleton';
 import type { CharacterDef } from '../shortkit/library/character';
 import type { AnimPropHint } from '../shortkit/library/animations/clip';
+import {
+  buildProp,
+  clearLibraryPropCaches,
+  disposeProp,
+} from '../shortkit/library/props/build';
+import type { PropDef } from '../shortkit/library/props/types';
 
 export type LabCameraPreset = 'front' | 'threeQuarter' | 'side' | 'close';
 
@@ -80,6 +86,17 @@ export interface StudioStageHandle {
     sway?: number,
     pitch?: number,
     opts?: RenderPoseOptions
+  ) => void;
+  renderPropFrame: (
+    def: PropDef,
+    yaw: number,
+    pitch?: number,
+    opts?: {
+      character?: CharacterDef;
+      pose?: Pose3;
+      held?: boolean;
+      hand?: 'R' | 'L' | 'both';
+    }
   ) => void;
   dispose: () => void;
 }
@@ -164,7 +181,11 @@ export function createLabStudioStage(opts: {
     }
     if (currentProp) {
       scene.remove(currentProp);
-      disposeObject(currentProp);
+      if (currentProp.userData?.isLibraryProp) {
+        disposeProp(currentProp);
+      } else {
+        disposeObject(currentProp);
+      }
       currentProp = null;
     }
   };
@@ -300,6 +321,60 @@ export function createLabStudioStage(opts: {
 
       renderer.render(scene, camera);
     },
+    renderPropFrame(def, yaw, pitch = 0.28, opts) {
+      clearCurrentChar();
+      if (opts?.character) {
+        const sizeScale = opts.character.style.size ?? 1;
+        const dist = 6.7 * Math.max(0.86, Math.min(1.22, sizeScale));
+        const targetY = 1.68 * sizeScale;
+        const cp = Math.cos(pitch);
+        const sp = Math.sin(pitch);
+        camera.position.set(
+          dist * cp * Math.sin(yaw),
+          targetY + dist * sp,
+          dist * cp * Math.cos(yaw)
+        );
+        camera.lookAt(0, targetY, 0);
+
+        const basePose = opts.pose ?? buildIdlePose(opts.character.face, 0.24, 0);
+        const hand = opts.hand ?? (def.grip?.mode === 'two' ? 'both' : 'R');
+        const heldPose: Pose3 =
+          opts.held === false
+            ? basePose
+            : {
+                ...basePose,
+                held: [{ prop: def.id, hand, scale: 1 }],
+              };
+
+        const charGroup = buildCharacter(heldPose, opts.character.style, {
+          cam: [camera.position.x, camera.position.y, camera.position.z],
+          light: LAB_STUDIO_LIGHT,
+          ground: 0,
+          shadow: '#5D4F45',
+          shadowStrength: 0.28,
+        });
+        scene.add(charGroup);
+        currentChar = charGroup;
+      } else {
+        const propObj = buildProp(def, LAB_STUDIO_LIGHT);
+        propObj.userData.isLibraryProp = true;
+        scene.add(propObj);
+        currentProp = propObj;
+
+        const targetY = Math.max(0.18, def.height * 0.48);
+        const dist = Math.max(1.9, Math.min(8.5, def.height * 2.55));
+        const cp = Math.cos(pitch);
+        const sp = Math.sin(pitch);
+        camera.position.set(
+          dist * cp * Math.sin(yaw),
+          targetY + dist * sp,
+          dist * cp * Math.cos(yaw)
+        );
+        camera.lookAt(0, targetY, 0);
+      }
+
+      renderer.render(scene, camera);
+    },
     dispose() {
       canvas.removeEventListener('webglcontextlost', handleContextLost, false);
       clearCurrentChar();
@@ -308,6 +383,7 @@ export function createLabStudioStage(opts: {
       scene.clear();
       clearCharacterCaches();
       clearHatCaches();
+      clearLibraryPropCaches();
       try {
         renderer.renderLists?.dispose?.();
         renderer.dispose();

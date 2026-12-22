@@ -9,7 +9,8 @@ Owner-only library workbench inside JEXRA (`/lab`), gated by the exact same `isA
 | **Animations** | `/lab/animations`, `/lab/animations/[id]` | **Active (E2)** — 38 built-in clips, checker, player, local notes & pack import/export |
 | **Camera** | `/lab/camera` | **Active (E3)** — 6 framings, 17 moves, `checkCameraTrack` badges, single-WebGL preview, local notes |
 | **Effects** | `/lab/effects` | **Active (E3)** — 16 pure 2D effects (zero WebGL), tier/intensity/anchor controls, local notes |
-| **Props** | `/lab?section=props` | Placeholder |
+| **Props** | `/lab/props` | **Active (E4)** — 24 procedural 3D props, hand-attach hold test, prop-clip playback, `props` pack import/export, local notes |
+| **Inserts** | `/lab/inserts` | **Active (E4)** — 8 pure 2D explainer templates (zero WebGL), EN/BN toggle, subtitle safe-zone preview, local notes |
 | **Locations** | `/lab?section=locations` | Placeholder (read-only count of `SET_LIST`) |
 | **Transitions** | `/lab?section=transitions` | Placeholder (read-only count of `TRANSITION`) |
 | **AI Studio** | `/lab?section=ai-studio` | Placeholder (future validated JSON generator) |
@@ -51,16 +52,16 @@ Pure `applyExpression(face, id, overrides?)` maps only to existing `Face` fields
 {
   "format": "jexra-library-pack",
   "version": 1,
-  "kind": "characters",
+  "kind": "characters" | "animations" | "props",
   "createdAt": "ISO-8601 timestamp",
-  "items": [ ...CharacterDef ]
+  "items": [ ...CharacterDef | AnimClipDef | PropDef ]
 }
 ```
 - **Limits**: file ≤ 2 MB, ≤ 200 items.
-- **Export**: downloads `Jexra characters pack.json` (excludes built-in items unless checked).
-- **Import**: validates each item against `CharacterDefSchema`; skips invalid items, built-in collisions, and duplicate IDs with readable per-item messages.
-- **Persistence**: stored locally in IndexedDB `jexra-lab` (`characters` and `thumbs` stores). Thumbnail cache keys include a deterministic visual hash (`${id}:${hash}`) so edits invalidate stale previews automatically.
-- **Single WebGL context**: thumbnails render sequentially on one temporary stage and dispose immediately; the viewer disposes on unmount and supports `webglcontextlost` retry.
+- **Export**: downloads `Jexra characters pack.json`, `Jexra animations pack.json`, or `Jexra props pack.json` (excludes built-in items unless checked).
+- **Import**: validates each item (`CharacterDefSchema`, `AnimClipDefSchema`, or `PropDefSchema`); skips invalid items, built-in collisions, and duplicate IDs with readable per-item messages.
+- **Persistence**: stored locally in IndexedDB `jexra-lab` (v4: `characters`, `thumbs`, `animations`, `animNotes`, `labNotes`, `props`). Thumbnail cache keys include a deterministic visual hash (`${id}:${hash}`) so edits invalidate stale previews automatically.
+- **Single WebGL context**: thumbnails render sequentially on one temporary stage and dispose immediately; viewers dispose on unmount/close and support `webglcontextlost` retry.
 - Custom characters are **not yet selectable in the film flow**.
 
 ## Boundary Rule
@@ -82,7 +83,7 @@ What the reference style needs vs. what `lib/shortkit/kit/character/**` currentl
 - **E2**: Animations library (reusable poses, walks, acts, reactions) — **Done (see `docs/ANIMATION_LIBRARY.md`)**
 - **E2.5**: Hook non-prop animation clips into ShortSpec & film flow — **Done**
 - **E3**: Camera moves & comic/atmosphere effects — **Done (see `docs/CAMERA_AND_FX.md`)**
-- **E4**: Props & explainer inserts (diagrams, counters, signs, HUD)
+- **E4**: Props & explainer inserts (diagrams, counters, signs, HUD) — **Done (see `docs/PROPS_AND_INSERTS.md`)**
 - **E5**: Locations kit & lighting moods
 - **E6**: AI Studio (generate new library items as validated JSON data)
 - **E7**: Director / Story Bible integration

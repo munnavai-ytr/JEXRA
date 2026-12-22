@@ -17,6 +17,7 @@ SCHEMA & HARD RULES:
   - "hour": valid hour for that setId
   - "seconds": integer 10..30
   - "cast": array of 1..3 objects { "id": lowercase "[a-z][a-z0-9_]{0,15}", "castId": catalog cast ID, "start": set anchor ID }
+  - "props"?: array of 0..4 hero objects { "id": lowercase, "prop": PROPS id, "at"?: anchor id, "heldBy"?: cast id, "hand"?: "R"|"L", "yaw"?: -360..360, "scale"?: 0.7..1.6 } (provide "at" OR "heldBy")
   - "shots": array of 3..14 shot objects:
     - "seconds": number 1.5..4.0 (rounded to 0.1). The sum of all shots' seconds MUST equal top-level "seconds".
     - "framing": "wide" | "medium" | "close" | "extreme" | "drone" | "ots"
@@ -26,9 +27,20 @@ SCHEMA & HARD RULES:
     - "height": "low" | "eye" | "high"
     - "move": "push" | "pull" | "arcL" | "arcR" | "drift" | "shake" | "truckL" | "truckR" | "craneUp" | "craneDown" | "zoomIn" | "zoomOut" | "dutch" | "handheld" | "orbit" | "punch" | "dollyZoom"
     - "transition": "cut" | "whip" (max 4 "whip" transitions in the whole short)
-    - "acts": array of 0..4 objects { "actor": cast id, "do": act enum, "to"?: anchor id or actor id, "at"?: 0..0.9, "span"?: 0.1..1, "side"?: "L"|"R", "style"?: "run"|"sneak"|"crawl" }
+    - "acts": array of 0..4 objects { "actor": cast id, "do": act enum, "to"?: anchor id, actor id, or prop instance id, "at"?: 0..0.9, "span"?: 0.1..1, "side"?: "L"|"R", "style"?: "run"|"sneak"|"crawl" }
     - "line"?: { "actor": cast id, "text": string (max 80 chars, <= 3 words/second in that shot), "at"?: 0..0.6 }
-    - "fx"?: array of 0..2 objects { "id": fx enum, "on"?: actor id or anchor id, "at"?: 0..0.95, "span"?: 0.05..1, "intensity"?: 0.2..1.5 }
+    - "fx"?: array of 0..2 objects { "id": fx enum, "on"?: actor id, anchor id, or prop id, "at"?: 0..0.95, "span"?: 0.05..1, "intensity"?: 0.2..1.5 }
+    - "insert"?: array of 0..1 explainer overlays { "id": insert enum, "text"?: string (<=32 chars), "lines"?: string[] (max 3), "nodes"?: string[] (2..4), "value"?: { "from": number, "to": number, "prefix"?: string, "suffix"?: string }, "on"?: actor|anchor|prop id, "at"?: 0..0.9, "span"?: 0.1..1, "pos"?: "top"|"center"|"bottom", "tone"?: "info"|"warn"|"good" }
+
+PROPS GUIDE:
+- Use 1–2 story props when the plot revolves around an object (loaf, bucket, phone, binoculars, hammer, moneyStack, trophy…).
+- Start a held prop with "heldBy" or place it on an anchor with "at"; match prop-aware acts (pickUp, holdUp, hitDown, pour, lookThrough, usePhone, climbLadder) with "to" = the prop's instance "id".
+- For "pickUp", place the character near that prop's anchor first (walk to the anchor). "throw" takes the target actor/anchor in "to"; "drop" takes nothing.
+
+EXPLAINER GUIDE:
+- Use 1–3 explainer inserts across the whole short (max 5 total, max 1 per shot) on twist, reveal, or score beats ("You see…" moments).
+- "label"/"arrow" need "on" target (+ "text" on label); "counter"/"bar" need "value" (and short "text" label); "board"/"sign" explain facts; "flow" shows 2–4 short step nodes; "stamp" slams a short punch word.
+- Keep overlay text ultra-short and never repeat the subtitle word-for-word; keep bottom subtitle area clear (prefer "top" or "center"). If "language" is "bn", write insert strings in Bengali.
 
 IMPORTANT STORYTELLING & ENGINE RULES:
 - "talk" is NOT an act: whenever a shot has a "line", that speaker talks automatically.
@@ -38,8 +50,8 @@ IMPORTANT STORYTELLING & ENGINE RULES:
 - Use at least one "close" and one "wide" shot when there are 6+ shots. Use "shake" for surprise/impact beats and "whip" (max 4) for scene-change or reaction cuts.
 - Every shot MUST show at least one character: set "focus" to the speaking actor's id (or "group"). Never focus an empty anchor. The opening shot is <= 2.0 s, medium or close, on the main character, with a line starting at "at" <= 0.1 so the first subtitle appears immediately.
 - Two actors must never be given the same "walk" destination anchor, and must never start on the same anchor; choose different anchors (keep them at least 1 m apart). Actors who talk to each other should stand on different anchors, not the same one.
-- Do not invent setIds, castIds, anchor IDs, or act names.
-- If "language" is "bn", write "title" and every "line.text" in natural Bengali script (বাংলা).`;
+- Do not invent setIds, castIds, anchor IDs, prop IDs, insert IDs, or act names.
+- If "language" is "bn", write "title", every "line.text", and insert text in natural Bengali script (বাংলা).`;
 
 export function buildMessages(input: {
   idea: string;
