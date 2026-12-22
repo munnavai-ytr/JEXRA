@@ -28,6 +28,8 @@ import {
   Sparkles,
   Wrench,
   Layers,
+  LayoutTemplate,
+  Map as MapIcon,
 } from 'lucide-react';
 import { getLabNote, saveLabNote } from '@/lib/lab/db';
 import {
@@ -55,6 +57,9 @@ import {
   WORLD_LIMITS,
   WORLD_WEATHERS,
   checkWorld,
+  drawWorldMap,
+  expandWorld,
+  isBuiltinTemplate,
   sampleRoom,
   type WorldDef,
   type WorldHour,
@@ -71,6 +76,7 @@ import { LabTopBar } from './LabTopBar';
 import { WorldsGeneratorsTab } from './WorldsGeneratorsTab';
 import { WorldsPatchTab } from './WorldsPatchTab';
 import { WorldsQualityTab } from './WorldsQualityTab';
+import { WorldsTemplatesTab } from './WorldsTemplatesTab';
 
 interface OrbitState {
   target: V3;
@@ -180,7 +186,8 @@ function countWorldNodesByType(
 function WorldsLibraryInner() {
   const [worlds, setWorlds] = useState<WorldDef[]>(() => [...BUILTIN_WORLDS]);
   const [selectedId, setSelectedId] = useState<string>(sampleRoom.id);
-  const [activeTab, setActiveTab] = useState<'library' | 'generators' | 'quality' | 'patch'>('library');
+  const [activeTab, setActiveTab] = useState<'library' | 'templates' | 'generators' | 'quality' | 'patch'>('library');
+  const [viewMode, setViewMode] = useState<'3d' | 'map'>('3d');
   const [pastedWorld, setPastedWorld] = useState<WorldDef | null>(null);
   const [previewSeq, setPreviewSeq] = useState<number>(0);
   const [hour, setHour] = useState<WorldHour>('afternoon');
@@ -219,6 +226,7 @@ function WorldsLibraryInner() {
   const [noteSaved, setNoteSaved] = useState<boolean>(false);
 
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
+  const mapCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sceneRef = useRef<ShortScene | null>(null);
   const compositorRef = useRef<Compositor | null>(null);
   const setWeatherRef = useRef<((next: WorldWeather | null) => void) | null>(null);
@@ -274,6 +282,21 @@ function WorldsLibraryInner() {
   const activeStillCamIdx = stillCamIdx < setDef.stillCams.length ? stillCamIdx : 0;
   const previewKey = `${setDef.id}:${retrySeq}:${previewSeq}`;
   const loading = loadedKey !== previewKey && !contextLost && !loadError;
+
+  useEffect(() => {
+    if (viewMode !== 'map') return;
+    const canvas = mapCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const expanded = expandWorld(cleanWorld);
+    drawWorldMap(ctx as unknown as Parameters<typeof drawWorldMap>[0], expanded, cleanWorld, {
+      size: 512,
+      showAnchors,
+      showCams: true,
+      showGrid: true,
+    });
+  }, [viewMode, cleanWorld, showAnchors]);
 
   useEffect(() => {
     autoOrbitRef.current = autoOrbit;
@@ -532,7 +555,7 @@ function WorldsLibraryInner() {
 
   const handleSaveCustomWorld = useCallback(
     async (def: WorldDef) => {
-      const isBuiltin = BUILTIN_WORLDS.some((b) => b.id === def.id);
+      const isBuiltin = BUILTIN_WORLDS.some((b) => b.id === def.id) || isBuiltinTemplate(def.id);
       const saveId = isBuiltin ? `${def.id.slice(0, 18)}_user` : def.id;
       const toSave: WorldDef = { ...def, id: saveId, source: 'user' };
       const added = await importUserWorldsToStore([toSave]);
@@ -696,9 +719,21 @@ function WorldsLibraryInner() {
             onWheel={handleWheel}
             className="rounded-[22px] overflow-hidden bg-black/90 border border-[var(--jx-border)] relative aspect-[9/16] max-h-[540px] mx-auto w-full touch-none select-none cursor-grab active:cursor-grabbing"
           >
-            <div ref={canvasHostRef} className="w-full h-full pointer-events-none" />
+            <div ref={canvasHostRef} className={`w-full h-full pointer-events-none ${viewMode === 'map' ? 'invisible' : ''}`} />
 
-            {showAnchors && !loading && !contextLost && !loadError && (
+            {viewMode === 'map' && (
+              <div className="absolute inset-0 bg-[var(--jx-surface)] flex items-center justify-center p-2 pointer-events-auto">
+                <canvas
+                  ref={mapCanvasRef}
+                  width={512}
+                  height={512}
+                  className="w-full max-w-full aspect-square rounded-xl border border-[var(--jx-border)] block"
+                  aria-label={`Top-down map of ${cleanWorld.name}`}
+                />
+              </div>
+            )}
+
+            {viewMode === '3d' && showAnchors && !loading && !contextLost && !loadError && (
               <div className="absolute inset-0 pointer-events-none overflow-hidden">
                 {projectedAnchors.map(({ anchor, color, leftPct, topPct, visible }) =>
                   visible ? (
@@ -723,14 +758,14 @@ function WorldsLibraryInner() {
               </div>
             )}
 
-            {loading && (
+            {viewMode === '3d' && loading && (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/60 text-white text-xs">
                 <RefreshCw className="w-5 h-5 animate-spin" />
                 <span>Building world geometry…</span>
               </div>
             )}
 
-            {(contextLost || loadError) && (
+            {viewMode === '3d' && (contextLost || loadError) && (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-4 bg-black/80 text-white text-center">
                 <AlertTriangle className="w-6 h-6 text-amber-400" />
                 <p className="text-xs leading-[1.5]">
@@ -811,6 +846,18 @@ function WorldsLibraryInner() {
               >
                 <Orbit className="w-3.5 h-3.5" />
                 <span>Orbit</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode((v) => (v === '3d' ? 'map' : '3d'))}
+                className={`min-h-[36px] px-2.5 rounded-lg text-xs font-semibold border inline-flex items-center gap-1 ${
+                  viewMode === 'map'
+                    ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]/12 text-[var(--jx-accent)]'
+                    : 'bg-[var(--jx-surface-2)] border-[var(--jx-border)] text-[var(--jx-text-2)]'
+                }`}
+              >
+                <MapIcon className="w-3.5 h-3.5" />
+                <span>Map</span>
               </button>
               <button
                 type="button"
@@ -905,6 +952,7 @@ function WorldsLibraryInner() {
           <div className="flex flex-wrap gap-1.5 p-1.5 rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)]">
             {[
               { id: 'library', label: 'Library', Icon: Layers },
+              { id: 'templates', label: 'Templates', Icon: LayoutTemplate },
               { id: 'generators', label: 'Generators', Icon: Boxes },
               { id: 'quality', label: 'Quality', Icon: Sparkles },
               { id: 'patch', label: 'Patch', Icon: Wrench },
@@ -912,8 +960,8 @@ function WorldsLibraryInner() {
               <button
                 key={id}
                 type="button"
-                onClick={() => setActiveTab(id as 'library' | 'generators' | 'quality' | 'patch')}
-                className={`flex-1 min-w-[82px] min-h-[38px] px-3 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
+                onClick={() => setActiveTab(id as 'library' | 'templates' | 'generators' | 'quality' | 'patch')}
+                className={`flex-1 min-w-[78px] min-h-[38px] px-2.5 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
                   activeTab === id
                     ? 'jexra-gradient'
                     : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
@@ -924,6 +972,17 @@ function WorldsLibraryInner() {
               </button>
             ))}
           </div>
+
+          {activeTab === 'templates' && (
+            <WorldsTemplatesTab
+              onOpenIn3D={(def) => {
+                setViewMode('3d');
+                handlePreviewOverride(def);
+                setActiveTab('library');
+              }}
+              onDuplicateWorld={handleSaveCustomWorld}
+            />
+          )}
 
           {activeTab === 'generators' && (
             <WorldsGeneratorsTab

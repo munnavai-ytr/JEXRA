@@ -30,7 +30,7 @@ describe('worldStoryHookup', () => {
 
     registerBuiltinWorlds();
     const sets = listFilmSets();
-    expect(sets.length).toBe(6);
+    expect(sets.length).toBe(22); // updated in E6b (3 legacy + 3 samples + 16 templates)
     expect(isFilmSetId(sampleRoom.id)).toBe(true);
     expect(getFilmSet(sampleRoom.id).isWorld).toBe(true);
     expect(getFilmSet(sampleRoom.id).id).toBe(sampleRoom.id);
@@ -45,9 +45,36 @@ describe('worldStoryHookup', () => {
     expect(getFilmSet('hidden_user_world').id).toBe('hidden_user_world');
   });
 
-  test('buildAnalysisMessages lists story worlds and caps custom worlds at 12', () => {
+  test('buildAnalysisMessages lists all 19 story worlds compactly (<= 4500 chars) and caps custom worlds at 32', () => {
+    // updated in E6b
     registerBuiltinWorlds();
-    for (let i = 0; i < 15; i += 1) {
+
+    const baseMsgs = buildAnalysisMessages({
+      timing: {
+        sentences: [
+          { id: 's1', text: 'Maya walks into a quiet room and finds a glowing key.', start: 0, end: 6, words: [] },
+          { id: 's2', text: 'She smiles and holds it up.', start: 6, end: 12, words: [] },
+        ],
+        duration: 12,
+        words: [],
+      },
+      language: 'en',
+    });
+    const baseSys = baseMsgs[0].content;
+    const setsBlockStart = baseSys.indexOf('AVAILABLE SETS');
+    const setsBlockEnd = baseSys.indexOf('Exact JSON shape:');
+    const setsBlock = baseSys.slice(setsBlockStart, setsBlockEnd);
+    expect(setsBlock.length).toBeLessThanOrEqual(4500);
+    expect(setsBlock).toContain('town-street [hours:');
+    expect(setsBlock).toContain('home_living');
+    expect(setsBlock).toContain('park_playground');
+    for (const line of setsBlock.split('\n')) {
+      if (line.startsWith('- ') && !line.includes('[hours:')) {
+        expect(line.length).toBeLessThanOrEqual(110);
+      }
+    }
+
+    for (let i = 0; i < 20; i += 1) {
       const w = structuredClone(sampleRoom);
       w.id = `cap_world_${String(i).padStart(2, '0')}`;
       w.name = `Cap World ${i}`;
@@ -70,9 +97,10 @@ describe('worldStoryHookup', () => {
     const text = msgs.map((m) => m.content).join('\n');
     expect(text).toContain('town-street');
     expect(text).toContain(sampleRoom.id);
-    // At most 12 world entries emitted in prompt
+    // At most 32 world entries emitted in prompt (19 builtin + 13 custom)
     const worldLines = text.match(/cap_world_\d{2}/g) ?? [];
-    expect(worldLines.length).toBeLessThanOrEqual(12);
+    expect(worldLines.length).toBeLessThanOrEqual(32);
+    expect(worldLines.length).toBe(13); // 32 - 19 builtin story worlds
   });
 
   test('normalizeAnalysis falls back unknown setId to town-street with visible note', () => {

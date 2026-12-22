@@ -1,14 +1,17 @@
 import { shiftHexLightness } from '../color';
 import type { AnchorDef, RoofNode, WorldNode } from '../types';
 import {
+  blendHex,
   box,
   clampNum,
   cyl,
   doorUnit,
   flatMat,
+  microStud,
   patMat,
   rbox,
   round3,
+  varyHex,
   windowUnit,
 } from './helpers';
 import type { GeneratorDef } from './types';
@@ -67,16 +70,17 @@ export const houseGenerator: GeneratorDef<HouseParams> = {
 
     const wallMat =
       p.wallStyle === 'brick'
-        ? patMat(ctx, 'wall', pal.base2, 'bricks', { role: 'base2', scale: 2, rough: 0.9, seed: ctx.seed })
+        ? patMat(ctx, 'wall', varyHex(pal.base2, ctx, 21, 10, 0.06), 'bricks', { role: 'base2', scale: 2, rough: 0.9, seed: ctx.seed })
         : p.wallStyle === 'wood'
-          ? patMat(ctx, 'wall', pal.wood, 'planks', { role: 'wood', scale: 2, rough: 0.82, seed: ctx.seed })
-          : flatMat(ctx, 'wall', pal.base, { role: 'base', rough: 0.88 });
+          ? patMat(ctx, 'wall', varyHex(pal.wood, ctx, 22, 10, 0.06), 'planks', { role: 'wood', scale: 2, rough: 0.82, seed: ctx.seed })
+          : flatMat(ctx, 'wall', varyHex(pal.base, ctx, 23, 12, 0.06), { role: 'base', rough: 0.88 });
 
-    const trimMat = flatMat(ctx, 'trim', pal.trim, { role: 'trim', rough: 0.78 });
-    const plinthMat = flatMat(ctx, 'plinth', pal.ground2, { role: 'ground2', rough: 0.92 });
-    const roofMat = patMat(ctx, 'roof', pal.roof, 'tiles', { role: 'roof', scale: 1.8, rough: 0.84, seed: ctx.seed + 3 });
-    const accentMat = flatMat(ctx, 'accent', ctx.rand(4, 1) > 0.5 ? pal.accent : pal.accent2, { role: 'accent', rough: 0.65 });
-    const woodMat = flatMat(ctx, 'wood', pal.wood, { role: 'wood', rough: 0.78 });
+    const trimMat = flatMat(ctx, 'trim', varyHex(pal.trim, ctx, 24, 8, 0.04), { role: 'trim', rough: 0.78 });
+    const plinthMat = flatMat(ctx, 'plinth', varyHex(pal.ground2, ctx, 25, 10, 0.05), { role: 'ground2', rough: 0.92 });
+    const roofMat = patMat(ctx, 'roof', varyHex(pal.roof, ctx, 26, 12, 0.07), 'tiles', { role: 'roof', scale: 1.8, rough: 0.84, seed: ctx.seed + 3 });
+    const accentBase = ctx.rand(4, 1) > 0.5 ? pal.accent : pal.accent2;
+    const accentMat = flatMat(ctx, 'accent', varyHex(accentBase, ctx, 27, 16, 0.07), { role: 'accent', rough: 0.65 });
+    const woodMat = flatMat(ctx, 'wood', varyHex(pal.wood, ctx, 28, 10, 0.05), { role: 'wood', rough: 0.78 });
     const metalMat = flatMat(ctx, 'metal', pal.metal, { role: 'metal', rough: 0.45 });
     const glassMat = flatMat(ctx, 'glass', pal.glass, {
       role: 'glow',
@@ -266,20 +270,21 @@ export const shopFrontGenerator: GeneratorDef<ShopFrontParams> = {
     const upperH = 2.75 * Math.max(0, p.floors - 1);
     const totalH = shopH + upperH;
 
-    const wallMat = flatMat(ctx, 'wall', pal.base, { role: 'base', rough: 0.86 });
-    const baseMat = flatMat(ctx, 'base2', pal.base2, { role: 'base2', rough: 0.9 });
-    const trimMat = flatMat(ctx, 'trim', pal.trim, { role: 'trim', rough: 0.78 });
-    const awColor = p.awningColor === 'accent2' ? pal.accent2 : p.awningColor === 'roof' ? pal.roof : pal.accent;
+    const wallMat = flatMat(ctx, 'wall', varyHex(pal.base, ctx, 41, 14, 0.07), { role: 'base', rough: 0.86 });
+    const baseMat = flatMat(ctx, 'base2', varyHex(pal.base2, ctx, 42, 12, 0.06), { role: 'base2', rough: 0.9 });
+    const trimMat = flatMat(ctx, 'trim', varyHex(pal.trim, ctx, 43, 8, 0.04), { role: 'trim', rough: 0.78 });
+    const awColorRaw = p.awningColor === 'accent2' ? pal.accent2 : p.awningColor === 'roof' ? pal.roof : pal.accent;
+    const awColor = varyHex(awColorRaw, ctx, 44, 16, 0.07);
     const awMat = patMat(ctx, 'awning', awColor, 'stripes', { role: p.awningColor, color2: pal.trim, scale: 0.7, rough: 0.82 });
-    const woodMat = flatMat(ctx, 'wood', pal.wood, { role: 'wood', rough: 0.78 });
+    const woodMat = flatMat(ctx, 'wood', varyHex(pal.wood, ctx, 45, 10, 0.05), { role: 'wood', rough: 0.78 });
     const metalMat = flatMat(ctx, 'metal', pal.metal, { role: 'metal', rough: 0.45 });
     const glassMat = flatMat(ctx, 'glass', pal.glass, {
       role: 'glow',
       rough: 0.22,
       emissive: { color: pal.glow, intensity: 0.18, night: 1.6 },
     });
-    const foliageMat = flatMat(ctx, 'foliage', pal.foliage, { role: 'foliage', rough: 0.88 });
-    const signAccent = flatMat(ctx, 'signAcc', shiftHexLightness(pal.accent2, 0.05), { role: 'accent2', rough: 0.65 });
+    const foliageMat = flatMat(ctx, 'foliage', varyHex(pal.foliage, ctx, 46, 12, 0.06), { role: 'foliage', rough: 0.88 });
+    const signAccent = flatMat(ctx, 'signAcc', varyHex(shiftHexLightness(pal.accent2, 0.05), ctx, 47, 18, 0.08), { role: 'accent2', rough: 0.65 });
 
     const nodes: WorldNode[] = [];
     // Plinth & main block
@@ -328,14 +333,21 @@ export const shopFrontGenerator: GeneratorDef<ShopFrontParams> = {
     nodes.push(rbox(baseMat, [W + 0.16, 0.42, D + 0.16], [0, 0.24 + totalH + 0.34, 0], { round: 0.03, solid: false }));
     nodes.push(rbox(trimMat, [W + 0.28, 0.12, D + 0.28], [0, 0.24 + totalH + 0.56, 0], { round: 0.025, solid: false }));
 
-    // Side planters with bushes
+    // Side planters with bushes + seeded sidewalk crate/lantern clutter
     if (p.planters) {
       for (const sx of [-1, 1]) {
         const px = sx * (W * 0.5 - 0.55);
         const pz = D * 0.5 + 0.55;
-        nodes.push(rbox(woodMat, [0.68, 0.42, 0.58], [px, 0.21, pz], { round: 0.03, solid: false }));
-        nodes.push(rbox(foliageMat, [0.56, 0.46, 0.48], [px, 0.58, pz], { round: 0.18, tint: sx * 0.04, solid: false }));
+        const pH = 0.4 + ctx.rand(50 + sx, 1) * 0.14;
+        nodes.push(rbox(woodMat, [0.68, pH, 0.58], [px, pH * 0.5, pz], { round: 0.03, solid: false }));
+        nodes.push(rbox(foliageMat, [0.56, 0.42 + ctx.rand(51 + sx, 1) * 0.14, 0.48], [px, pH + 0.18, pz], { round: 0.18, tint: sx * 0.04, solid: false }));
+        nodes.push(microStud(signAccent, 0.11, [px + sx * 0.1, pH + 0.34, pz + 0.14]));
       }
+    }
+    if (ctx.rand(55, 1) > 0.35) {
+      const cx = (ctx.rand(56, 1) > 0.5 ? -1 : 1) * (W * 0.18);
+      nodes.push(rbox(woodMat, [0.46, 0.34, 0.38], [cx, 0.17, D * 0.5 + 0.56], { rot: [0, (ctx.rand(57, 1) - 0.5) * 0.4, 0], round: 0.02, solid: false }));
+      nodes.push(rbox(signAccent, [0.22, 0.16, 0.2], [cx + 0.06, 0.41, D * 0.5 + 0.56], { round: 0.03, solid: false, cast: false }));
     }
 
     return {
@@ -387,24 +399,29 @@ export const roomGenerator: GeneratorDef<RoomParams> = {
   },
   generate(p, ctx) {
     const pal = ctx.palette;
-    const W = round3(clampNum(p.width, 5, 11));
-    const D = round3(clampNum(p.depth, 4.5, 9));
-    const H = round3(clampNum(p.height, 2.8, 4.2));
+    const W = round3(clampNum(p.width + (ctx.rand(1, 2) - 0.5) * 0.45, 5, 11.2));
+    const D = round3(clampNum(p.depth + (ctx.rand(2, 2) - 0.5) * 0.35, 4.5, 9.2));
+    const H = round3(clampNum(p.height + (ctx.rand(3, 2) - 0.5) * 0.18, 2.8, 4.3));
     const th = 0.22;
 
     const floorMat =
       p.floorStyle === 'checker'
-        ? patMat(ctx, 'floor', pal.trim, 'checker', { role: 'trim', color2: pal.ground2, scale: 1.6, rough: 0.62 })
+        ? patMat(ctx, 'floor', varyHex(pal.trim, ctx, 61, 8, 0.04), 'checker', { role: 'trim', color2: varyHex(pal.ground2, ctx, 62, 10, 0.05), scale: 1.6, rough: 0.62 })
         : p.floorStyle === 'tile'
-          ? patMat(ctx, 'floor', pal.ground, 'tiles', { role: 'ground', scale: 1.8, rough: 0.58 })
-          : patMat(ctx, 'floor', pal.wood, 'planks', { role: 'wood', scale: 2.2, rough: 0.72 });
+          ? patMat(ctx, 'floor', varyHex(pal.ground, ctx, 63, 12, 0.06), 'tiles', { role: 'ground', scale: 1.8, rough: 0.58 })
+          : patMat(ctx, 'floor', varyHex(pal.wood, ctx, 64, 10, 0.06), 'planks', { role: 'wood', scale: 2.2, rough: 0.72, seed: ctx.seed });
 
-    const wallMat = flatMat(ctx, 'wall', pal.base, { role: 'base', rough: 0.9 });
-    const wainscotMat = flatMat(ctx, 'wainscot', pal.base2, { role: 'base2', rough: 0.85 });
-    const trimMat = flatMat(ctx, 'trim', pal.trim, { role: 'trim', rough: 0.75 });
-    const woodMat = flatMat(ctx, 'wood', pal.wood, { role: 'wood', rough: 0.78 });
+    const wallMat = flatMat(ctx, 'wall', varyHex(pal.base, ctx, 65, 14, 0.07), { role: 'base', rough: 0.9 });
+    const wainscotHex = ctx.rand(66, 1) > 0.5 ? pal.base2 : blendHex(pal.base2, pal.wood, 0.32);
+    const wainscotMat = flatMat(ctx, 'wainscot', varyHex(wainscotHex, ctx, 67, 12, 0.06), { role: 'base2', rough: 0.85 });
+    const trimHex = ctx.rand(68, 1) > 0.25 ? pal.trim : blendHex(pal.trim, pal.wood, 0.22);
+    const trimMat = flatMat(ctx, 'trim', varyHex(trimHex, ctx, 69, 8, 0.04), { role: 'trim', rough: 0.75 });
+    const woodMat = flatMat(ctx, 'wood', varyHex(pal.wood, ctx, 70, 10, 0.06), { role: 'wood', rough: 0.78 });
     const metalMat = flatMat(ctx, 'metal', pal.metal, { role: 'metal', rough: 0.45 });
-    const accentMat = flatMat(ctx, 'accent', ctx.rand(1, 1) > 0.5 ? pal.accent : pal.accent2, { role: 'accent', rough: 0.92 });
+    const accHex = ctx.rand(1, 1) > 0.5 ? pal.accent : pal.accent2;
+    const accentMat = flatMat(ctx, 'accent', varyHex(accHex, ctx, 71, 20, 0.08), { role: 'accent', rough: 0.92 });
+    const acc2Mat = flatMat(ctx, 'accent2', varyHex(ctx.rand(1, 1) > 0.5 ? pal.accent2 : pal.accent, ctx, 72, 18, 0.08), { role: 'accent2', rough: 0.88 });
+    const foliageMat = flatMat(ctx, 'foliage', varyHex(pal.foliage, ctx, 73, 12, 0.06), { role: 'foliage', rough: 0.88 });
     const glassMat = flatMat(ctx, 'glass', pal.sky, {
       role: 'sky',
       rough: 0.2,
@@ -445,37 +462,63 @@ export const roomGenerator: GeneratorDef<RoomParams> = {
       rbox(trimMat, [0.16, 0.14, D], [W * 0.5 - 0.06, H - 0.07, 0], { round: 0.02, solid: false }),
     ];
 
-    // Window on chosen wall
+    // Optional exposed ceiling beams (seed variant)
+    if (ctx.rand(74, 1) > 0.45) {
+      const beams = ctx.rand(75, 1) > 0.5 ? 2 : 3;
+      for (let i = 0; i < beams; i++) {
+        const bz = -D * 0.3 + (i / Math.max(1, beams - 1)) * (D * 0.55);
+        nodes.push(rbox(woodMat, [W, 0.14, 0.18], [0, H - 0.1, bz], { round: 0.02, tint: -0.05, solid: false, cast: false }));
+      }
+    }
+
+    // Window on chosen wall with seeded grid offset
+    const winJitter = (ctx.rand(76, 1) - 0.5) * 0.9;
+    const winW = 1.38 + ctx.rand(77, 1) * 0.36;
     if (p.windowWall === 'back') {
-      nodes.push(...windowUnit(trimMat, glassMat, 1.5, 1.25, [-W * 0.2, 1.75, -D * 0.5 + 0.06], 0));
+      nodes.push(...windowUnit(trimMat, glassMat, winW, 1.25, [-W * 0.22 + winJitter * 0.5, 1.75, -D * 0.5 + 0.06], 0));
     } else if (p.windowWall === 'left') {
-      nodes.push(...windowUnit(trimMat, glassMat, 1.4, 1.2, [-W * 0.5 + 0.06, 1.75, -0.2], Math.PI * 0.5));
+      nodes.push(...windowUnit(trimMat, glassMat, winW, 1.2, [-W * 0.5 + 0.06, 1.75, -0.2 + winJitter], Math.PI * 0.5));
     } else {
-      nodes.push(...windowUnit(trimMat, glassMat, 1.4, 1.2, [W * 0.5 - 0.06, 1.75, -0.2], -Math.PI * 0.5));
+      nodes.push(...windowUnit(trimMat, glassMat, winW, 1.2, [W * 0.5 - 0.06, 1.75, -0.2 + winJitter], -Math.PI * 0.5));
     }
 
-    // Interior door on opposite/back wall
+    // Interior door on opposite/back wall with seeded position
+    const doorShift = (ctx.rand(78, 1) - 0.5) * 0.65;
     if (p.windowWall === 'right') {
-      nodes.push(...doorUnit(woodMat, trimMat, metalMat, glassMat, [-W * 0.5 + 0.05, 0, 0.8], { rotY: Math.PI * 0.5, width: 0.92, height: 2.08 }));
+      nodes.push(...doorUnit(woodMat, trimMat, metalMat, glassMat, [-W * 0.5 + 0.05, 0, 0.7 + doorShift], { rotY: Math.PI * 0.5, width: 0.92, height: 2.08 }));
     } else {
-      nodes.push(...doorUnit(woodMat, trimMat, metalMat, glassMat, [W * 0.28, 0, -D * 0.5 + 0.05], { width: 0.92, height: 2.08 }));
+      nodes.push(...doorUnit(woodMat, trimMat, metalMat, glassMat, [W * 0.28 + doorShift * 0.4, 0, -D * 0.5 + 0.05], { width: 0.92, height: 2.08 }));
     }
 
-    // Framed wall art on back wall
-    const artX = p.windowWall === 'back' ? 0.25 : -W * 0.18;
-    nodes.push(rbox(woodMat, [1.1, 0.78, 0.06], [artX, 1.88, -D * 0.5 + 0.04], { round: 0.015, solid: false, cast: false }));
-    nodes.push(rbox(accentMat, [0.94, 0.62, 0.05], [artX, 1.88, -D * 0.5 + 0.065], { round: 0.01, solid: false, cast: false }));
-    nodes.push(rbox(trimMat, [0.42, 0.28, 0.04], [artX + 0.12, 1.92, -D * 0.5 + 0.085], { round: 0.01, solid: false, cast: false }));
+    // Framed wall art on back wall (seeded position/count)
+    const artX = p.windowWall === 'back' ? 0.25 + (ctx.rand(79, 1) - 0.5) * 0.45 : -W * 0.18 + (ctx.rand(79, 1) - 0.5) * 0.6;
+    nodes.push(rbox(woodMat, [1.05 + ctx.rand(80, 1) * 0.25, 0.76, 0.06], [artX, 1.88, -D * 0.5 + 0.04], { round: 0.015, solid: false, cast: false }));
+    nodes.push(rbox(accentMat, [0.9, 0.6, 0.05], [artX, 1.88, -D * 0.5 + 0.065], { round: 0.01, solid: false, cast: false }));
+    nodes.push(rbox(acc2Mat, [0.38, 0.26, 0.04], [artX + (ctx.rand(81, 1) - 0.5) * 0.26, 1.9, -D * 0.5 + 0.085], { round: 0.01, solid: false, cast: false }));
 
     // Center rug with border
     if (p.rug) {
-      nodes.push(rbox(accentMat, [Math.min(W * 0.58, 3.6), 0.03, Math.min(D * 0.52, 2.4)], [0, 0.015, 0.3], { round: 0.01, solid: false, cast: false }));
-      nodes.push(rbox(trimMat, [Math.min(W * 0.58, 3.6) - 0.34, 0.035, Math.min(D * 0.52, 2.4) - 0.34], [0, 0.018, 0.3], { round: 0.01, tint: -0.05, solid: false, cast: false }));
+      const rw = Math.min(W * 0.58, 3.3 + ctx.rand(82, 1) * 0.6);
+      const rd = Math.min(D * 0.52, 2.2 + ctx.rand(83, 1) * 0.5);
+      nodes.push(rbox(accentMat, [rw, 0.03, rd], [0, 0.015, 0.3], { round: 0.01, solid: false, cast: false }));
+      nodes.push(rbox(trimMat, [rw - 0.34, 0.035, rd - 0.34], [0, 0.018, 0.3], { round: 0.01, tint: -0.05, solid: false, cast: false }));
+      if (ctx.rand(84, 1) > 0.5) {
+        nodes.push(rbox(acc2Mat, [rw * 0.45, 0.038, rd * 0.42], [0, 0.02, 0.3], { round: 0.01, solid: false, cast: false }));
+      }
     }
 
-    // Ceiling pendant lamp + warm point light
+    // Small corner planter / shelf clutter (seed-driven)
+    const plantSide = ctx.rand(85, 1) > 0.5 ? -1 : 1;
+    const pX = plantSide * (W * 0.5 - 0.52);
+    nodes.push(cyl(acc2Mat, 0.16, 0.3, 0.2, [pX, 0.15, -D * 0.5 + 0.52], { solid: false, cast: false }));
+    nodes.push(rbox(foliageMat, [0.36, 0.38, 0.34], [pX, 0.46, -D * 0.5 + 0.52], { round: 0.14, solid: false, cast: false }));
+    nodes.push(microStud(metalMat, 0.08, [W * 0.5 - 0.12, 1.15, -D * 0.2], { tint: 0.05 }));
+    nodes.push(microStud(trimMat, 0.1, [-W * 0.5 + 0.12, 1.15, D * 0.15], { tint: -0.05 }));
+
+    // Ceiling pendant lamp + warm point light (style varies slightly)
+    const shadeMat = ctx.rand(86, 1) > 0.5 ? trimMat : acc2Mat;
     nodes.push(cyl(metalMat, 0.025, 0.52, 0.025, [0, H - 0.26, 0], { solid: false, cast: false }));
-    nodes.push(cyl(trimMat, 0.28, 0.22, 0.12, [0, H - 0.55, 0], { solid: false, cast: false }));
+    nodes.push(cyl(shadeMat, ctx.rand(87, 1) > 0.5 ? 0.3 : 0.24, 0.22, 0.12, [0, H - 0.55, 0], { solid: false, cast: false }));
     nodes.push(rbox(glowMat, [0.16, 0.16, 0.16], [0, H - 0.62, 0], { round: 0.07, solid: false, cast: false }));
     nodes.push({ t: 'light', kind: 'point', color: pal.glow, intensity: 1.5, reach: 10, pos: [0, H - 0.72, 0] });
 

@@ -270,7 +270,14 @@ export function checkWorld(raw: unknown): CheckWorldResult {
   const fixed: WorldIssue[] = [];
   const issues: WorldIssue[] = [];
 
-  // 0a. Resolve generator `ref` and static `prop` nodes first
+  // 0a. Resolve material presets + palette role recoloring on authored materials first
+  world = resolveMaterialPresets(world);
+  if (world.palette) {
+    world = recolorWithPalette(world);
+  }
+
+  // 0b. Resolve generator `ref` and static `prop` nodes (generators read ctx.palette
+  // and may intentionally apply seeded varyHex within palette roles without being clobbered)
   const hasRefOrProp = (nodes: readonly WorldNode[]): boolean =>
     nodes.some(
       (n) =>
@@ -284,12 +291,6 @@ export function checkWorld(raw: unknown): CheckWorldResult {
     world = resolved.world;
     fixed.push(...resolved.fixed);
     issues.push(...resolved.issues);
-  }
-
-  // 0b. Resolve material presets + palette role recoloring
-  world = resolveMaterialPresets(world);
-  if (world.palette) {
-    world = recolorWithPalette(world);
   }
 
   // 1. Material fallback repair

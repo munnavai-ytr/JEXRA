@@ -57,22 +57,32 @@ function wrapGeneratorWorld(genId, seed = 42, extraNodes = [], params = {}) {
 describe('worldGenerators', () => {
   ensureBuiltinGenerators();
 
-  test('registers all 14 E6a generators with compact descriptions (<= 500 chars)', () => {
+  test('registers all 39 E6a+E6b generators with compact descriptions (<= 500 chars, total <= 24000)', () => {
+    // updated in E6b
     const expected = [
       'house', 'shopFront', 'room',
       'livingSet', 'bedroomSet', 'kitchenSet',
       'tree', 'forest', 'rockCluster',
       'road', 'streetBlock', 'fence', 'lampPost', 'car',
+      'warehouse', 'barn', 'officeBlock', 'tent', 'gazebo',
+      'pond', 'landscape', 'cropField', 'campsite', 'beach',
+      'busStop', 'marketStall', 'plaza', 'parkingLot', 'bridge',
+      'rooftop', 'trainPlatform', 'dock', 'playground',
+      'officeSet', 'classroomSet', 'shopInterior',
+      'boat', 'bus', 'cart',
     ];
     const gens = listGenerators();
-    expect(gens.length).toBeGreaterThanOrEqual(14);
+    expect(gens.length).toBe(39);
     const ids = new Set(gens.map((g) => g.id));
+    let totalDesc = 0;
     for (const id of expected) {
       expect(ids.has(id)).toBe(true);
       const desc = describeGenerator(id);
       expect(desc.length).toBeGreaterThan(20);
       expect(desc.length).toBeLessThanOrEqual(500);
+      totalDesc += desc.length;
     }
+    expect(totalDesc).toBeLessThanOrEqual(24000);
   });
 
   test('generator source files stay strictly deterministic (no Math.random / Date / performance)', () => {
@@ -87,6 +97,7 @@ describe('worldGenerators', () => {
   });
 
   test('every generator passes 5 seeds under 160 pieces and 6,000 tris deterministically', () => {
+    // updated in E6b
     const seeds = [1, 7, 42, 108, 999];
     for (const gen of listGenerators()) {
       const outputs = new Set();
@@ -104,9 +115,35 @@ describe('worldGenerators', () => {
         expect(genTris).toBeLessThanOrEqual(6000);
         outputs.add(JSON.stringify(r1.world.nodes[1]));
       }
-      // At least 2-3 distinct seed variations where generators vary with seed
-      if (['house', 'shopFront', 'tree', 'forest', 'rockCluster', 'fence', 'streetBlock'].includes(gen.id)) {
-        expect(outputs.size).toBeGreaterThanOrEqual(3);
+      expect(outputs.size).toBeGreaterThanOrEqual(3);
+    }
+  });
+
+  test('every generator handles 5 deterministic random valid param sets cleanly', () => {
+    // updated in E6b
+    let s = 1337;
+    const rand = () => {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      return s / 0xffffffff;
+    };
+    for (const gen of listGenerators()) {
+      for (let k = 0; k < 5; k += 1) {
+        const params = {};
+        for (const [key, spec] of Object.entries(gen.params)) {
+          if (spec.type === 'number' || spec.type === 'int') {
+            const min = spec.min ?? 0;
+            const max = spec.max ?? 1;
+            const v = min + rand() * (max - min);
+            params[key] = spec.type === 'int' ? Math.round(v) : Math.round(v * 100) / 100;
+          } else if (spec.type === 'boolean') {
+            params[key] = rand() > 0.5;
+          } else if (spec.type === 'enum' && Array.isArray(spec.options) && spec.options.length > 0) {
+            params[key] = spec.options[Math.floor(rand() * spec.options.length)];
+          }
+        }
+        const checked = checkWorld(wrapGeneratorWorld(gen.id, 10 + k * 7, [], params));
+        expect(checked.ok).toBe(true);
+        expect(checked.world).toBeTruthy();
       }
     }
   });

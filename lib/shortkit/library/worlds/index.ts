@@ -197,3 +197,23 @@ export {
   unregisterWorld,
   type RegisterWorldResult,
 } from './registry';
+
+export {
+  BUILTIN_TEMPLATES,
+  WORLD_TAGS,
+  describeTemplates,
+  getTemplate,
+  instantiateTemplate,
+  isBuiltinTemplate,
+  listTemplates,
+  type WorldTag,
+} from './templates';
+
+export {
+  WORLD_MAP_FONT_FAMILY,
+  drawWorldMap,
+  renderWorldMapToCanvas,
+  type WorldMapCanvas2DLike,
+  type WorldMapOpts,
+} from './map';
+

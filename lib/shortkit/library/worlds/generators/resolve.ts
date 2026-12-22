@@ -233,6 +233,30 @@ export function resolveRefs(rawWorld: WorldDef): ResolveRefsResult {
     const sig = canonicalMatSignature(m);
     const hit = matSigToId.get(sig);
     if (hit) return hit;
+
+    const isPat = (m.pattern ?? 'none') !== 'none';
+    const keys = Object.keys(world.materials);
+    const patCount = isPat
+      ? keys.filter((k) => (world.materials[k].pattern ?? 'none') !== 'none').length
+      : 0;
+
+    // When a composed multi-generator world hits maxMaterials or maxPatterned,
+    // reuse an existing matching material (preferring same role & pattern) instead of overflowing.
+    if (isPat && patCount >= WORLD_LIMITS.maxPatterned) {
+      const samePat = keys.filter((k) => (world.materials[k].pattern ?? 'none') === m.pattern);
+      const pool = samePat.length > 0 ? samePat : keys.filter((k) => (world.materials[k].pattern ?? 'none') !== 'none');
+      const roleHit = pool.find((k) => m.role && world.materials[k].role === m.role);
+      if (roleHit) return roleHit;
+      if (pool.length > 0) return pool[0];
+    }
+
+    if (keys.length >= WORLD_LIMITS.maxMaterials) {
+      const rolePool = m.role ? keys.filter((k) => world.materials[k].role === m.role) : [];
+      const patPool = rolePool.length > 0 ? rolePool : keys.filter((k) => (world.materials[k].pattern ?? 'none') === (m.pattern ?? 'none'));
+      const pool = patPool.length > 0 ? patPool : keys;
+      if (pool.length > 0) return pool[0];
+    }
+
     const id = makeShortMatId(world.materials, matCounter++, preferred);
     world.materials[id] = { ...m };
     matSigToId.set(sig, id);
@@ -380,6 +404,7 @@ export function resolveRefs(rawWorld: WorldDef): ResolveRefsResult {
 
         const localMats: Record<string, MaterialDef> = {};
         const localToWorldMat = new Map<string, string>();
+        let callIdx = 0;
         const ctx: GenCtx = {
           seed: refSeed,
           palette: refPalette,
@@ -387,6 +412,27 @@ export function resolveRefs(rawWorld: WorldDef): ResolveRefsResult {
           mat: (localId, def) => {
             localMats[localId] = def;
             return localId;
+          },
+          call: (childGenId, childParams, opts) => {
+            const ci = callIdx++;
+            const rawSeed =
+              opts?.seed !== undefined
+                ? Math.abs(Math.floor(opts.seed)) % 999999
+                : Math.abs(hashSeedString(`${refSeed}:${groupId}:${ci}:${childGenId}`)) % 999999;
+            const node: RefNode = {
+              t: 'ref',
+              generator: childGenId,
+              seed: rawSeed,
+            };
+            if (childParams) node.params = childParams;
+            if (opts?.palette !== undefined) node.palette = opts.palette;
+            if (opts?.pos) node.pos = [...opts.pos];
+            if (opts?.rot) node.rot = [...opts.rot];
+            if (opts?.scale !== undefined) node.scale = opts.scale;
+            if (opts?.anchors !== undefined) node.anchors = opts.anchors;
+            if (opts?.tint !== undefined) node.tint = opts.tint;
+            if (opts?.tag) node.tag = opts.tag;
+            return node;
           },
         };
 
@@ -493,6 +539,25 @@ export function resolveRefs(rawWorld: WorldDef): ResolveRefsResult {
   };
 
   world.nodes = resolveList(world.nodes, 'nodes', 0, matIdentity());
+  // Prune any materials created solely by generator expansion that ended up unused.
+  const authoredMatIds = new Set(Object.keys(rawWorld.materials));
+  const usedMatIds = new Set<string>();
+  const collectUsed = (list: readonly WorldNode[]): void => {
+    for (const n of list) {
+      if ('mat' in n && typeof n.mat === 'string') usedMatIds.add(n.mat);
+      if (n.t === 'extrude' && n.capMat) usedMatIds.add(n.capMat);
+      if (n.t === 'wall' && n.trimMat) usedMatIds.add(n.trimMat);
+      if (n.t === 'roof' && n.ridgeMat) usedMatIds.add(n.ridgeMat);
+      if (n.t === 'group') collectUsed(n.children);
+      else if (n.t === 'array' || n.t === 'scatter') collectUsed([n.child]);
+    }
+  };
+  collectUsed(world.nodes);
+  for (const id of Object.keys(world.materials)) {
+    if (!authoredMatIds.has(id) && !usedMatIds.has(id)) {
+      delete world.materials[id];
+    }
+  }
   if (Object.keys(genVersions).length > 0) world.generatorVersions = genVersions;
   if (Object.keys(recipes).length > 0) world.recipes = recipes;
 

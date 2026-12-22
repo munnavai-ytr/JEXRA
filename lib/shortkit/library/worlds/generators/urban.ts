@@ -1,5 +1,6 @@
 import type { AnchorDef, V2, WorldNode } from '../types';
 import {
+  blendHex,
   box,
   clampNum,
   cone,
@@ -7,10 +8,13 @@ import {
   doorUnit,
   flatMat,
   lathe,
+  microStud,
   patMat,
+  pick,
   rbox,
   round3,
   torus,
+  varyHex,
   windowUnit,
 } from './helpers';
 import type { GeneratorDef } from './types';
@@ -30,6 +34,7 @@ interface RoadParams extends Record<string, unknown> {
   width: number;
   sidewalks: boolean;
   crosswalk: boolean;
+  kind?: 'asphalt' | 'dirt' | 'rail';
 }
 
 export const roadGenerator: GeneratorDef<RoadParams> = {
@@ -37,48 +42,116 @@ export const roadGenerator: GeneratorDef<RoadParams> = {
   version: 1,
   category: 'urban',
   name: 'Road Segment',
-  blurb: 'Asphalt street with raised sidewalks, curbstones, dashed center line, and optional crosswalk.',
-  tags: ['road', 'street', 'urban', 'asphalt'],
+  blurb: 'Street segment (asphalt, dirt lane, or rail track) with raised sidewalks, curbstones, markings, and wear.',
+  tags: ['road', 'street', 'urban', 'asphalt', 'rail'],
   params: {
     length: { type: 'number', label: 'Length (m)', min: 6, max: 20, step: 2, default: 12 },
     width: { type: 'number', label: 'Lane width', min: 3.6, max: 7, step: 0.4, default: 5.2 },
     sidewalks: { type: 'boolean', label: 'Sidewalks', default: true },
     crosswalk: { type: 'boolean', label: 'Crosswalk', default: true },
+    kind: { type: 'enum', label: 'Kind', options: ['asphalt', 'dirt', 'rail'], default: 'asphalt' },
   },
   defaults: {
     length: 12,
     width: 5.2,
     sidewalks: true,
     crosswalk: true,
+    kind: 'asphalt',
   },
   generate(p, ctx) {
     const pal = ctx.palette;
     const L = round3(clampNum(p.length, 6, 22));
     const W = round3(clampNum(p.width, 3.6, 8));
     const swW = 1.65;
+    const kind = p.kind ?? 'asphalt';
 
-    const asphaltMat = patMat(ctx, 'asphalt', '#44484F', 'noise', { role: 'ground2', scale: 3, rough: 0.94 });
-    const walkMat = patMat(ctx, 'sidewalk', pal.ground, 'tiles', { role: 'ground', scale: 2.2, rough: 0.88 });
-    const curbMat = flatMat(ctx, 'curb', pal.trim, { role: 'trim', rough: 0.86 });
-    const stripeMat = flatMat(ctx, 'stripe', '#F0ECE0', { rough: 0.72 });
-    const metalMat = flatMat(ctx, 'metal', pal.metal, { role: 'metal', rough: 0.45 });
+    const curbMat = flatMat(ctx, 'curb', varyHex(pal.trim, ctx, 4, 8, 0.05), { role: 'trim', rough: 0.86 });
+    const nodes: WorldNode[] = [];
 
-    const nodes: WorldNode[] = [
-      // Asphalt road bed
-      box(asphaltMat, [L, 0.14, W], [0, -0.07, 0], { solid: false, cast: false, receive: true }),
-    ];
-
-    // Dashed center line
-    const dashes = Math.max(2, Math.floor(L / 2.2));
-    for (let i = 0; i < dashes; i++) {
-      const dx = -L * 0.5 + (i + 0.5) * (L / dashes);
-      nodes.push(box(stripeMat, [1.1, 0.02, 0.16], [dx, 0.008, 0], { solid: false, cast: false }));
+    if (kind === 'rail') {
+      const dirtMat = patMat(ctx, 'dirt', varyHex(pal.ground2, ctx, 2, 12, 0.07), 'sand', { role: 'ground2', scale: 2.5, rough: 0.96, seed: ctx.seed });
+      const metalMat = flatMat(ctx, 'metal', varyHex(pal.metal, ctx, 7, 10, 0.06), { role: 'metal', rough: 0.45 });
+      const woodMat = flatMat(ctx, 'wood', varyHex(pal.wood, ctx, 8, 10, 0.06), { role: 'wood', rough: 0.88 });
+      // Gravel ballast bed + wooden sleepers + twin steel rails
+      nodes.push(box(dirtMat, [L, 0.16, Math.min(W, 3.6)], [0, -0.06, 0], { solid: false, cast: false, receive: true }));
+      const sleeperCount = Math.max(8, Math.round(L / 0.7));
+      for (let i = 0; i < sleeperCount; i++) {
+        const sx = -L * 0.5 + (i + 0.5) * (L / sleeperCount);
+        nodes.push(rbox(woodMat, [0.22, 0.08, 2.3], [sx, 0.04, 0], { round: 0.015, tint: (ctx.rand(10 + i, 1) - 0.5) * 0.08, solid: false, cast: false }));
+      }
+      for (const sz of [-0.72, 0.72]) {
+        nodes.push(rbox(metalMat, [L, 0.11, 0.1], [0, 0.12, sz], { round: 0.015, solid: false }));
+      }
+      // Small gravel pebbles along edge
+      for (let i = 0; i < 4; i++) {
+        const px = (ctx.rand(30 + i, 1) - 0.5) * L * 0.85;
+        const pz = (i % 2 === 0 ? 1 : -1) * (1.25 + ctx.rand(30 + i, 2) * 0.35);
+        nodes.push(microStud(curbMat, 0.14, [px, 0.04, pz]));
+      }
+      return {
+        nodes,
+        materials: {},
+        anchors: [
+          { id: 'laneCenter', label: 'Track Center', pos: [0, 0, 0], face: 0 },
+          { id: 'walkway', label: 'Track Side', pos: [0, 0, 2.2], face: Math.PI },
+        ],
+        tags: ['rail', 'track', 'urban'],
+        footprint: { w: L, d: 3.6 },
+      };
     }
 
-    // Crosswalk zebra bars
+    if (kind === 'dirt') {
+      const dirtMat = patMat(ctx, 'dirt', varyHex(pal.ground2, ctx, 2, 12, 0.07), 'sand', { role: 'ground2', scale: 2.5, rough: 0.96, seed: ctx.seed });
+      nodes.push(box(dirtMat, [L, 0.12, W], [0, -0.06, 0], { solid: false, cast: false, receive: true }));
+      for (const sz of [-W * 0.24, W * 0.24]) {
+        nodes.push(box(curbMat, [L * 0.96, 0.02, 0.5], [0, 0.006, sz], { tint: -0.09, solid: false, cast: false }));
+      }
+      for (let i = 0; i < 6; i++) {
+        const px = (ctx.rand(40 + i, 1) - 0.5) * L * 0.9;
+        const pz = (i % 2 === 0 ? -1 : 1) * (W * 0.42 + ctx.rand(40 + i, 2) * 0.25);
+        nodes.push(microStud(curbMat, 0.12 + ctx.rand(40 + i, 3) * 0.1, [px, 0.05, pz]));
+      }
+      return {
+        nodes,
+        materials: {},
+        anchors: [
+          { id: 'laneCenter', label: 'Lane Center', pos: [0, 0, 0], face: 0 },
+          { id: 'walkway', label: 'Road Edge', pos: [0, 0, W * 0.5 + 0.8], face: Math.PI },
+        ],
+        tags: ['road', 'dirt', 'village'],
+        footprint: { w: L, d: W },
+      };
+    }
+
+    const asphaltMat = patMat(ctx, 'asphalt', varyHex('#44484F', ctx, 1, 10, 0.06), 'noise', { role: 'ground2', scale: 3, rough: 0.94, seed: ctx.seed });
+    const walkMat = patMat(ctx, 'sidewalk', varyHex(pal.ground, ctx, 3, 12, 0.06), 'tiles', { role: 'ground', scale: 2.2, rough: 0.88, seed: ctx.seed + 2 });
+    const stripeHex = ctx.rand(5, 1) > 0.7 ? '#E8C95A' : '#F0ECE0';
+    const stripeMat = flatMat(ctx, 'stripe', varyHex(stripeHex, ctx, 6, 8, 0.05), { rough: 0.72 });
+    const metalMat = flatMat(ctx, 'metal', varyHex(pal.metal, ctx, 7, 10, 0.06), { role: 'metal', rough: 0.45 });
+
+    // Asphalt road bed
+    nodes.push(box(asphaltMat, [L, 0.14, W], [0, -0.07, 0], { solid: false, cast: false, receive: true }));
+
+    // Seeded road wear patch / crack strip
+    const patchX = (ctx.rand(12, 1) - 0.5) * L * 0.55;
+    const patchZ = (ctx.rand(13, 1) - 0.5) * W * 0.5;
+    nodes.push(box(asphaltMat, [1.2 + ctx.rand(14, 1) * 1.4, 0.015, 0.7 + ctx.rand(15, 1) * 0.7], [patchX, 0.004, patchZ], { tint: -0.09, solid: false, cast: false }));
+    if (ctx.rand(16, 1) > 0.35) {
+      nodes.push(box(asphaltMat, [0.9, 0.015, 0.55], [-patchX * 0.7, 0.004, -patchZ * 0.6], { tint: 0.06, solid: false, cast: false }));
+    }
+
+    // Dashed center line (seeded dash count / offset)
+    const dashOffset = (ctx.rand(17, 1) - 0.5) * 0.45;
+    const dashes = Math.max(2, Math.floor(L / (2.0 + ctx.rand(18, 1) * 0.5)));
+    for (let i = 0; i < dashes; i++) {
+      const dx = -L * 0.5 + (i + 0.5) * (L / dashes) + dashOffset * 0.2;
+      nodes.push(box(stripeMat, [1.05, 0.02, 0.16], [dx, 0.008, 0], { solid: false, cast: false }));
+    }
+
+    // Crosswalk zebra bars (seeded side shift)
     if (p.crosswalk) {
       const bars = Math.max(4, Math.floor(W / 0.85));
-      const bx = L * 0.25;
+      const bx = (ctx.rand(19, 1) > 0.5 ? 1 : -1) * (L * 0.24);
       for (let i = 0; i < bars; i++) {
         const bz = -W * 0.4 + (i / (bars - 1)) * (W * 0.8);
         nodes.push(box(stripeMat, [1.65, 0.02, 0.36], [bx, 0.01, bz], { solid: false, cast: false }));
@@ -86,13 +159,30 @@ export const roadGenerator: GeneratorDef<RoadParams> = {
     }
 
     if (p.sidewalks) {
+      const drainSide = ctx.rand(20, 1) > 0.5 ? 1 : -1;
       for (const sz of [-1, 1]) {
         const zc = sz * (W * 0.5 + swW * 0.5);
         nodes.push(rbox(walkMat, [L, 0.16, swW], [0, 0.06, zc], { round: 0.02, solid: false, cast: false, receive: true }));
         nodes.push(rbox(curbMat, [L, 0.18, 0.2], [0, 0.07, sz * (W * 0.5 + 0.1)], { round: 0.025, tint: -0.06, solid: false }));
-        // Storm grate detail
-        nodes.push(rbox(metalMat, [0.58, 0.02, 0.32], [-L * 0.2, 0.01, sz * (W * 0.5 - 0.26)], { round: 0.008, solid: false, cast: false }));
+        nodes.push(rbox(metalMat, [0.58, 0.02, 0.32], [drainSide * (-L * 0.2 + ctx.rand(21, 1) * 1.4), 0.01, sz * (W * 0.5 - 0.26)], { round: 0.008, solid: false, cast: false }));
       }
+      // Small sidewalk bollard/pebble micro detail
+      if (ctx.rand(22, 1) > 0.35) {
+        nodes.push(microStud(curbMat, 0.16, [-L * 0.35, 0.18, W * 0.5 + 0.42]));
+        nodes.push(microStud(metalMat, 0.12, [L * 0.35, 0.16, -W * 0.5 - 0.42]));
+      }
+      // Subtle edge stones & sidewalk expansion caps
+      for (let i = 0; i < 4; i++) {
+        const sx = -L * 0.38 + i * (L * 0.25);
+        nodes.push(microStud(curbMat, 0.11, [sx, 0.15, (i % 2 === 0 ? 1 : -1) * (W * 0.5 + 0.9)], { tint: (i - 1.5) * 0.04 }));
+      }
+    }
+
+    // Reflective cat-eye lane studs (micro-detail < 0.25 m)
+    const studCount = Math.max(4, Math.floor(L / 2.2));
+    for (let i = 0; i < studCount; i++) {
+      const sx = -L * 0.42 + (i / (studCount - 1)) * (L * 0.84);
+      nodes.push(rbox(stripeMat, [0.14, 0.04, 0.12], [sx, 0.02, 0], { round: 0.015, tint: i % 2 === 0 ? 0.04 : -0.05, solid: false, cast: false, ink: false }));
     }
 
     return {
@@ -136,10 +226,10 @@ export const fenceGenerator: GeneratorDef<FenceParams> = {
   generate(p, ctx) {
     const pal = ctx.palette;
     const L = round3(clampNum(p.length, 3, 12));
-    const woodMat = flatMat(ctx, 'wood', p.style === 'picket' ? pal.trim : pal.wood, { role: p.style === 'picket' ? 'trim' : 'wood', rough: 0.78 });
-    const stoneMat = patMat(ctx, 'stone', pal.ground2, 'stone', { role: 'ground2', scale: 2.2, rough: 0.92 });
-    const capMat = flatMat(ctx, 'cap', pal.trim, { role: 'trim', rough: 0.82 });
-    const foliageMat = flatMat(ctx, 'foliage', pal.foliage, { role: 'foliage', rough: 0.88 });
+    const woodMat = flatMat(ctx, 'wood', varyHex(p.style === 'picket' ? pal.trim : pal.wood, ctx, 41, 10, 0.06), { role: p.style === 'picket' ? 'trim' : 'wood', rough: 0.78 });
+    const stoneMat = patMat(ctx, 'stone', varyHex(pal.ground2, ctx, 42, 12, 0.06), 'stone', { role: 'ground2', scale: 2.2, rough: 0.92, seed: ctx.seed });
+    const capMat = flatMat(ctx, 'cap', varyHex(pal.trim, ctx, 43, 8, 0.04), { role: 'trim', rough: 0.82 });
+    const foliageMat = flatMat(ctx, 'foliage', varyHex(pal.foliage, ctx, 44, 15, 0.07), { role: 'foliage', rough: 0.88 });
 
     const nodes: WorldNode[] = [];
     const postCount = Math.max(2, Math.round(L / 2.0) + 1);
@@ -217,33 +307,49 @@ export const lampPostGenerator: GeneratorDef<LampPostParams> = {
   },
   generate(p, ctx) {
     const pal = ctx.palette;
-    const H = round3(clampNum(p.height, 2.6, 5.0));
-    const metalMat = flatMat(ctx, 'metal', pal.metal, { role: 'metal', rough: 0.42 });
-    const trimMat = flatMat(ctx, 'accent', pal.accent2, { role: 'accent2', rough: 0.48 });
-    const glowMat = flatMat(ctx, 'glow', pal.glow, {
+    const H = round3(clampNum(p.height * (0.94 + ctx.rand(1, 1) * 0.12), 2.6, 5.1));
+    const metalMat = flatMat(ctx, 'metal', varyHex(pal.metal, ctx, 2, 14, 0.07), { role: 'metal', rough: 0.42 });
+    const trimBase = ctx.rand(3, 1) > 0.5 ? pal.accent2 : blendHex(pal.accent, pal.metal, 0.35);
+    const trimMat = flatMat(ctx, 'accent', varyHex(trimBase, ctx, 4, 18, 0.07), { role: 'accent2', rough: 0.48 });
+    const glowMat = flatMat(ctx, 'glow', varyHex(pal.glow, ctx, 5, 10, 0.06), {
       role: 'glow',
       rough: 0.28,
       emissive: { color: pal.glow, intensity: p.lit ? 0.4 : 0.05, night: p.lit ? 2.4 : 0 },
     });
+    const stoneMat = patMat(ctx, 'stone', varyHex(pal.ground, ctx, 10, 10, 0.05), 'stone', { role: 'ground', scale: 2.0, rough: 0.92 });
+    const collarY = round3(0.66 + ctx.rand(6, 1) * 0.18);
 
     const nodes: WorldNode[] = [
-      // Stepped pedestal base
-      cyl(metalMat, 0.26, 0.16, 0.22, [0, 0.08, 0], { solid: true, tag: 'lamp' }),
-      cyl(metalMat, 0.19, 0.56, 0.14, [0, 0.44, 0], { solid: true }),
-      torus(trimMat, 0.13, 0.035, [0, 0.72, 0], { rot: [Math.PI * 0.5, 0, 0], solid: false }),
+      // Stepped stone plinth + cast pedestal base
+      rbox(stoneMat, [0.58, 0.12, 0.58], [0, 0.06, 0], { round: 0.025, solid: true, tag: 'lamp' }),
+      cyl(metalMat, 0.25, 0.14, 0.2, [0, 0.19, 0], { solid: true, tint: -0.05 }),
+      cyl(metalMat, 0.19, 0.54, 0.14, [0, 0.52, 0], { solid: true, tint: 0.03 }),
+      torus(trimMat, 0.13, 0.035, [0, collarY, 0], { rot: [Math.PI * 0.5, 0, 0], solid: false, tint: 0.05 }),
       // Main pole
-      cyl(metalMat, 0.09, H - 0.7, 0.065, [0, 0.7 + (H - 0.7) * 0.5, 0], { solid: true }),
+      cyl(metalMat, 0.09, H - 0.72, 0.065, [0, 0.72 + (H - 0.72) * 0.5, 0], { solid: true }),
     ];
 
+    // Four anchor bolts + curb pebble micro-details
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2 + Math.PI * 0.25;
+      nodes.push(microStud(i % 2 === 0 ? trimMat : metalMat, 0.07, [Math.cos(a) * 0.24, 0.14, Math.sin(a) * 0.24], { tint: (i - 1.5) * 0.05 }));
+    }
+    if (ctx.rand(7, 1) > 0.35) {
+      nodes.push(microStud(stoneMat, 0.11, [0.36, 0.05, -0.22], { tint: 0.07 }));
+      nodes.push(microStud(stoneMat, 0.09, [-0.34, 0.04, 0.25], { tint: -0.06 }));
+    }
+
     if (p.style === 'modern') {
-      nodes.push(rbox(metalMat, [0.1, 0.1, 0.95], [0, H, 0.42], { round: 0.03, solid: false }));
-      nodes.push(rbox(glowMat, [0.22, 0.08, 0.42], [0, H - 0.06, 0.76], { round: 0.025, solid: false, cast: false }));
+      const armLen = 0.85 + ctx.rand(8, 1) * 0.25;
+      nodes.push(rbox(metalMat, [0.1, 0.1, armLen], [0, H, armLen * 0.44], { round: 0.03, solid: false }));
+      nodes.push(rbox(glowMat, [0.22, 0.08, 0.42], [0, H - 0.06, armLen * 0.8], { round: 0.025, solid: false, cast: false }));
       if (p.lit) {
-        nodes.push({ t: 'light', kind: 'point', color: pal.glow, intensity: 1.8, reach: 9, nightOnly: true, pos: [0, H - 0.22, 0.76] });
+        nodes.push({ t: 'light', kind: 'point', color: pal.glow, intensity: 1.8, reach: 9, nightOnly: true, pos: [0, H - 0.22, armLen * 0.8] });
       }
     } else if (p.style === 'double') {
-      nodes.push(rbox(metalMat, [1.28, 0.08, 0.08], [0, H - 0.12, 0], { round: 0.025, solid: false }));
-      for (const sx of [-0.58, 0.58]) {
+      const span = 1.16 + ctx.rand(8, 1) * 0.24;
+      nodes.push(rbox(metalMat, [span, 0.08, 0.08], [0, H - 0.12, 0], { round: 0.025, solid: false }));
+      for (const sx of [-span * 0.45, span * 0.45]) {
         nodes.push(cyl(metalMat, 0.05, 0.14, 0.05, [sx, H - 0.04, 0], { solid: false }));
         nodes.push(rbox(glowMat, [0.22, 0.28, 0.22], [sx, H + 0.14, 0], { round: 0.06, solid: false, cast: false }));
         nodes.push(cone(metalMat, 0.22, 0.16, [sx, H + 0.34, 0], { solid: false }));
@@ -252,11 +358,20 @@ export const lampPostGenerator: GeneratorDef<LampPostParams> = {
         nodes.push({ t: 'light', kind: 'point', color: pal.glow, intensity: 2.0, reach: 10, nightOnly: true, pos: [0, H + 0.1, 0] });
       }
     } else {
-      // Classic single lantern
+      // Classic single lantern with seeded globe/hex/boxy head variant
+      const headVariant = pick(['box', 'globe', 'taper'] as const, ctx.rand(9, 1));
       nodes.push(torus(trimMat, 0.09, 0.028, [0, H - 0.16, 0], { rot: [Math.PI * 0.5, 0, 0], solid: false }));
       nodes.push(rbox(metalMat, [0.3, 0.08, 0.3], [0, H - 0.04, 0], { round: 0.02, solid: false }));
-      nodes.push(rbox(glowMat, [0.26, 0.34, 0.26], [0, H + 0.15, 0], { round: 0.06, solid: false, cast: false }));
-      nodes.push(cone(metalMat, 0.28, 0.2, [0, H + 0.4, 0], { solid: false }));
+      if (headVariant === 'globe') {
+        nodes.push(rbox(glowMat, [0.3, 0.3, 0.3], [0, H + 0.14, 0], { round: 0.14, solid: false, cast: false }));
+        nodes.push(torus(trimMat, 0.16, 0.025, [0, H + 0.14, 0], { rot: [Math.PI * 0.5, 0, 0], solid: false }));
+      } else if (headVariant === 'taper') {
+        nodes.push(cyl(glowMat, 0.12, 0.32, 0.18, [0, H + 0.15, 0], { solid: false, cast: false }));
+        nodes.push(cone(metalMat, 0.28, 0.2, [0, H + 0.4, 0], { solid: false }));
+      } else {
+        nodes.push(rbox(glowMat, [0.26, 0.34, 0.26], [0, H + 0.15, 0], { round: 0.06, solid: false, cast: false }));
+        nodes.push(cone(metalMat, 0.28, 0.2, [0, H + 0.4, 0], { solid: false }));
+      }
       nodes.push(rbox(trimMat, [0.08, 0.12, 0.08], [0, H + 0.54, 0], { round: 0.03, solid: false }));
       if (p.lit) {
         nodes.push({ t: 'light', kind: 'point', color: pal.glow, intensity: 1.9, reach: 10, nightOnly: true, pos: [0, H + 0.1, 0] });
@@ -296,12 +411,13 @@ export const carGenerator: GeneratorDef<CarParams> = {
   },
   generate(p, ctx) {
     const pal = ctx.palette;
-    const bodyColor = ctx.rand(1, 1) > 0.45 ? pal.accent : pal.accent2;
-    const bodyMat = flatMat(ctx, 'body', bodyColor, { role: ctx.rand(1, 1) > 0.45 ? 'accent' : 'accent2', rough: 0.42 });
+    const paintPool = [pal.accent, pal.accent2, pal.base2, pal.trim, pal.roof, blendHex(pal.glass, pal.metal, 0.3)];
+    const bodyBase = pick(paintPool, ctx.rand(1, 1));
+    const bodyMat = flatMat(ctx, 'body', varyHex(bodyBase, ctx, 2, 18, 0.07), { role: 'accent', rough: 0.42 });
     const tireMat = flatMat(ctx, 'tire', '#2B2E33', { rough: 0.92 });
-    const rimMat = flatMat(ctx, 'rim', pal.trim, { role: 'trim', rough: 0.36 });
-    const glassMat = flatMat(ctx, 'glass', pal.glass, { role: 'glass', rough: 0.22 });
-    const metalMat = flatMat(ctx, 'metal', pal.metal, { role: 'metal', rough: 0.38 });
+    const rimMat = flatMat(ctx, 'rim', varyHex(pal.trim, ctx, 3, 6, 0.05), { role: 'trim', rough: 0.36 });
+    const glassMat = flatMat(ctx, 'glass', varyHex(pal.glass, ctx, 4, 10, 0.05), { role: 'glass', rough: 0.22 });
+    const metalMat = flatMat(ctx, 'metal', varyHex(pal.metal, ctx, 5, 10, 0.05), { role: 'metal', rough: 0.38 });
     const headMat = flatMat(ctx, 'headlight', pal.glow, {
       role: 'glow',
       rough: 0.25,
@@ -312,10 +428,13 @@ export const carGenerator: GeneratorDef<CarParams> = {
       emissive: { color: '#FF4A3D', intensity: 0.2, night: 1.4 },
     });
 
-    const L = p.style === 'van' ? 4.3 : p.style === 'hatch' ? 3.7 : 4.05;
-    const W = 1.78;
-    const cabL = p.style === 'van' ? 2.95 : p.style === 'hatch' ? 2.05 : 1.95;
-    const cabH = p.style === 'van' ? 0.88 : 0.62;
+    const jL = 0.95 + ctx.rand(6, 1) * 0.1;
+    const jW = 0.96 + ctx.rand(7, 1) * 0.08;
+    const baseL = p.style === 'van' ? 4.3 : p.style === 'hatch' ? 3.7 : 4.05;
+    const L = round3(baseL * jL);
+    const W = round3(1.78 * jW);
+    const cabL = round3((p.style === 'van' ? 2.95 : p.style === 'hatch' ? 2.05 : 1.95) * (0.94 + ctx.rand(8, 1) * 0.12));
+    const cabH = round3((p.style === 'van' ? 0.88 : 0.62) * (0.94 + ctx.rand(9, 1) * 0.12));
     const cabZ = p.style === 'van' ? -0.25 : p.style === 'hatch' ? -0.35 : -0.15;
     const wheelZ = L * 0.31;
 
@@ -333,17 +452,29 @@ export const carGenerator: GeneratorDef<CarParams> = {
       // Front & rear bumpers
       rbox(metalMat, [W + 0.06, 0.22, 0.24], [0, 0.4, L * 0.5 + 0.02], { round: 0.06, solid: false }),
       rbox(metalMat, [W + 0.06, 0.22, 0.24], [0, 0.4, -L * 0.5 - 0.02], { round: 0.06, solid: false }),
-      // Radiator grille
+      // Radiator grille + license plates
       rbox(tireMat, [W * 0.48, 0.22, 0.08], [0, 0.58, L * 0.5 + 0.01], { round: 0.02, solid: false, cast: false }),
+      rbox(rimMat, [0.46, 0.12, 0.04], [0, 0.4, L * 0.5 + 0.14], { round: 0.01, solid: false, cast: false }),
+      rbox(rimMat, [0.46, 0.12, 0.04], [0, 0.4, -L * 0.5 - 0.14], { round: 0.01, solid: false, cast: false }),
       // Headlights & taillights
       rbox(headMat, [0.34, 0.18, 0.08], [-W * 0.32, 0.64, L * 0.5 + 0.01], { round: 0.04, solid: false, cast: false }),
       rbox(headMat, [0.34, 0.18, 0.08], [W * 0.32, 0.64, L * 0.5 + 0.01], { round: 0.04, solid: false, cast: false }),
       rbox(tailMat, [0.36, 0.16, 0.08], [-W * 0.32, 0.64, -L * 0.5 - 0.01], { round: 0.03, solid: false, cast: false }),
       rbox(tailMat, [0.36, 0.16, 0.08], [W * 0.32, 0.64, -L * 0.5 - 0.01], { round: 0.03, solid: false, cast: false }),
-      // Side mirrors
+      // Side mirrors & door handles
       rbox(bodyMat, [0.18, 0.12, 0.14], [-W * 0.5 - 0.04, 0.94, cabZ + cabL * 0.32], { round: 0.03, solid: false }),
       rbox(bodyMat, [0.18, 0.12, 0.14], [W * 0.5 + 0.04, 0.94, cabZ + cabL * 0.32], { round: 0.03, solid: false }),
+      microStud(metalMat, 0.08, [-W * 0.5 - 0.01, 0.72, cabZ]),
+      microStud(metalMat, 0.08, [W * 0.5 + 0.01, 0.72, cabZ]),
     ];
+
+    // Seeded optional antenna or hood stripe
+    if (ctx.rand(10, 1) > 0.45) {
+      nodes.push(cyl(metalMat, 0.02, 0.45, 0.015, [W * 0.25, 0.86 + cabH + 0.16, cabZ - cabL * 0.35], { rot: [-0.25, 0, 0], solid: false, cast: false }));
+    }
+    if (ctx.rand(11, 1) > 0.55) {
+      nodes.push(rbox(rimMat, [0.22, 0.02, L * 0.32], [0, 0.87, cabZ + cabL * 0.5 + L * 0.12], { round: 0.008, solid: false, cast: false }));
+    }
 
     // 4 torus tires + rims
     for (const sx of [-1, 1]) {
@@ -406,15 +537,15 @@ export const streetBlockGenerator: GeneratorDef<StreetBlockParams> = {
     const L = round3(clampNum(p.length, 12, 20));
     const asphaltMat = patMat(ctx, 'asphalt', '#44484F', 'noise', { role: 'ground2', scale: 3, rough: 0.94 });
     const walkMat = patMat(ctx, 'sidewalk', pal.ground, 'tiles', { role: 'ground', scale: 2.2, rough: 0.88 });
-    const wallMat = flatMat(ctx, 'wall', pal.base, { role: 'base', rough: 0.86 });
-    const wall2Mat = flatMat(ctx, 'wall2', pal.base2, { role: 'base2', rough: 0.88 });
-    const trimMat = flatMat(ctx, 'trim', pal.trim, { role: 'trim', rough: 0.78 });
-    const roofMat = patMat(ctx, 'roof', pal.roof, 'tiles', { role: 'roof', scale: 2, rough: 0.84 });
-    const accentMat = flatMat(ctx, 'accent', pal.accent, { role: 'accent', rough: 0.65 });
-    const accent2Mat = flatMat(ctx, 'accent2', pal.accent2, { role: 'accent2', rough: 0.65 });
-    const woodMat = flatMat(ctx, 'wood', pal.wood, { role: 'wood', rough: 0.78 });
+    const wallMat = flatMat(ctx, 'wall', varyHex(pal.base, ctx, 51, 14, 0.07), { role: 'base', rough: 0.86 });
+    const wall2Mat = flatMat(ctx, 'wall2', varyHex(pal.base2, ctx, 52, 14, 0.07), { role: 'base2', rough: 0.88 });
+    const trimMat = flatMat(ctx, 'trim', varyHex(pal.trim, ctx, 53, 8, 0.04), { role: 'trim', rough: 0.78 });
+    const roofMat = patMat(ctx, 'roof', varyHex(pal.roof, ctx, 54, 12, 0.07), 'tiles', { role: 'roof', scale: 2, rough: 0.84, seed: ctx.seed });
+    const accentMat = flatMat(ctx, 'accent', varyHex(pal.accent, ctx, 55, 18, 0.07), { role: 'accent', rough: 0.65 });
+    const accent2Mat = flatMat(ctx, 'accent2', varyHex(pal.accent2, ctx, 56, 18, 0.07), { role: 'accent2', rough: 0.65 });
+    const woodMat = flatMat(ctx, 'wood', varyHex(pal.wood, ctx, 57, 10, 0.05), { role: 'wood', rough: 0.78 });
     const metalMat = flatMat(ctx, 'metal', pal.metal, { role: 'metal', rough: 0.42 });
-    const foliageMat = flatMat(ctx, 'foliage', pal.foliage, { role: 'foliage', rough: 0.86, color2: pal.foliage2, sway: { amp: 0.03, speed: 1.3 } });
+    const foliageMat = flatMat(ctx, 'foliage', varyHex(pal.foliage, ctx, 58, 12, 0.06), { role: 'foliage', rough: 0.86, color2: pal.foliage2, sway: { amp: 0.03, speed: 1.3 } });
     const glassMat = flatMat(ctx, 'glass', pal.glass, {
       role: 'glow',
       rough: 0.25,

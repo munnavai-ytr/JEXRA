@@ -9,6 +9,7 @@ import {
   patMat,
   rbox,
   round3,
+  varyHex,
 } from './helpers';
 import type { GeneratorDef } from './types';
 
@@ -64,20 +65,20 @@ export const treeGenerator: GeneratorDef<TreeParams> = {
     const leanZ = (ctx.rand(3, 1) - 0.5) * 0.09;
     const fTint = (ctx.rand(4, 1) - 0.5) * 0.1;
 
-    const barkMat = patMat(ctx, 'bark', pal.wood, 'planks', { role: 'wood', scale: 1.2, rough: 0.92, seed: ctx.seed });
-    const leafMat = flatMat(ctx, 'leaf', pal.foliage, {
+    const barkMat = patMat(ctx, 'bark', varyHex(pal.wood, ctx, 11, 10, 0.06), 'planks', { role: 'wood', scale: 1.2, rough: 0.92, seed: ctx.seed });
+    const leafMat = flatMat(ctx, 'leaf', varyHex(pal.foliage, ctx, 12, 16, 0.07), {
       role: 'foliage',
       rough: 0.86,
       color2: pal.foliage2,
       sway: p.sway ? { amp: 0.04, speed: 1.4 } : undefined,
     });
-    const leaf2Mat = flatMat(ctx, 'leaf2', pal.foliage2, {
+    const leaf2Mat = flatMat(ctx, 'leaf2', varyHex(pal.foliage2, ctx, 13, 16, 0.07), {
       role: 'foliage2',
       rough: 0.88,
       color2: pal.foliage,
       sway: p.sway ? { amp: 0.04, speed: 1.4 } : undefined,
     });
-    const stoneMat = flatMat(ctx, 'stone', pal.ground2, { role: 'ground2', rough: 0.92 });
+    const stoneMat = flatMat(ctx, 'stone', varyHex(pal.ground2, ctx, 14, 10, 0.05), { role: 'ground2', rough: 0.92 });
 
     const nodes: WorldNode[] = [];
 
@@ -156,9 +157,16 @@ export const treeGenerator: GeneratorDef<TreeParams> = {
       nodes.push(lathe(leafMat, 0.92 * S, H * 0.32, 0.88 * S, CROWN_PROFILE, [-0.72 * S, cy + 0.28, -0.38 * S], { tint: 0.07, color2Mix: 0.5, solid: false }));
       nodes.push(ball(leaf2Mat, 0.72 * S, 0.52 * S, 0.68 * S, [0.12, cy + H * 0.36, -0.2], { tint: 0.08, solid: false }));
 
-      // Ground contact stones + grass tuft
+      // Ground contact stones + grass tuft + small fallen leaf/pebble micro-details
       nodes.push(rbox(stoneMat, [0.34, 0.16, 0.26], [0.54, 0.08, 0.28], { round: 0.06, solid: false }));
       nodes.push(rbox(leaf2Mat, [0.32, 0.2, 0.22], [-0.48, 0.1, 0.38], { round: 0.08, tint: 0.06, solid: false }));
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * Math.PI * 2 + ctx.rand(70 + i, 1) * 0.5;
+        const d = 0.55 + ctx.rand(70 + i, 2) * 0.7;
+        const m = i % 2 === 0 ? stoneMat : leaf2Mat;
+        nodes.push(rbox(m, [0.14, 0.06, 0.11], [Math.cos(a) * d, 0.03, Math.sin(a) * d], { rot: [0, a, 0], round: 0.025, tint: (i - 2.5) * 0.04, solid: false, cast: false, ink: false }));
+      }
+      nodes.push(rbox(barkMat, [0.2, 0.07, 0.06], [0.68, 0.035, -0.34], { rot: [0, ctx.rand(77, 1) * 2, 0], round: 0.02, solid: false, cast: false, ink: false }));
     }
 
     return {
@@ -202,12 +210,12 @@ export const forestGenerator: GeneratorDef<ForestParams> = {
   generate(p, ctx) {
     const pal = ctx.palette;
     const R = clampNum(p.radius, 5, 16);
-    const groundMat = patMat(ctx, 'ground', pal.ground, 'grass', { role: 'ground', scale: 4, rough: 0.94, seed: ctx.seed });
-    const barkMat = patMat(ctx, 'bark', pal.wood, 'planks', { role: 'wood', scale: 1.5, rough: 0.92 });
-    const leafMat = flatMat(ctx, 'leaf', pal.foliage, { role: 'foliage', rough: 0.88, color2: pal.foliage2, sway: { amp: 0.035, speed: 1.3 } });
-    const leaf2Mat = flatMat(ctx, 'leaf2', pal.foliage2, { role: 'foliage2', rough: 0.9, color2: pal.foliage, sway: { amp: 0.035, speed: 1.3 } });
-    const rockMat = flatMat(ctx, 'rock', pal.ground2, { role: 'ground2', rough: 0.94 });
-    const accentMat = flatMat(ctx, 'accent', pal.accent, { role: 'accent', rough: 0.78 });
+    const groundMat = patMat(ctx, 'ground', varyHex(pal.ground, ctx, 21, 10, 0.06), 'grass', { role: 'ground', scale: 4, rough: 0.94, seed: ctx.seed });
+    const barkMat = patMat(ctx, 'bark', varyHex(pal.wood, ctx, 22, 10, 0.06), 'planks', { role: 'wood', scale: 1.5, rough: 0.92 });
+    const leafMat = flatMat(ctx, 'leaf', varyHex(pal.foliage, ctx, 23, 15, 0.07), { role: 'foliage', rough: 0.88, color2: pal.foliage2, sway: { amp: 0.035, speed: 1.3 } });
+    const leaf2Mat = flatMat(ctx, 'leaf2', varyHex(pal.foliage2, ctx, 24, 15, 0.07), { role: 'foliage2', rough: 0.9, color2: pal.foliage, sway: { amp: 0.035, speed: 1.3 } });
+    const rockMat = flatMat(ctx, 'rock', varyHex(pal.ground2, ctx, 25, 10, 0.05), { role: 'ground2', rough: 0.94 });
+    const accentMat = flatMat(ctx, 'accent', varyHex(pal.accent, ctx, 26, 18, 0.08), { role: 'accent', rough: 0.78 });
 
     const nodes: WorldNode[] = [
       // Soft ground disc clearing
@@ -307,10 +315,10 @@ export const rockClusterGenerator: GeneratorDef<RockClusterParams> = {
   },
   generate(p, ctx) {
     const pal = ctx.palette;
-    const rockMat = patMat(ctx, 'rock', pal.ground2, 'stone', { role: 'ground2', scale: 2.4, rough: 0.94, seed: ctx.seed });
-    const rock2Mat = flatMat(ctx, 'rock2', pal.ground, { role: 'ground', rough: 0.92 });
-    const mossMat = flatMat(ctx, 'moss', pal.foliage, { role: 'foliage', rough: 0.9 });
-    const S = clampNum(p.size, 0.5, 2.2);
+    const rockMat = patMat(ctx, 'rock', varyHex(pal.ground2, ctx, 31, 14, 0.08), 'stone', { role: 'ground2', scale: 2.4, rough: 0.94, seed: ctx.seed });
+    const rock2Mat = flatMat(ctx, 'rock2', varyHex(pal.ground, ctx, 32, 14, 0.08), { role: 'ground', rough: 0.92 });
+    const mossMat = flatMat(ctx, 'moss', varyHex(pal.foliage, ctx, 33, 16, 0.07), { role: 'foliage', rough: 0.9 });
+    const S = clampNum(p.size * (0.92 + ctx.rand(34, 1) * 0.16), 0.5, 2.2);
 
     const nodes: WorldNode[] = [];
     for (let i = 0; i < p.count; i++) {
@@ -333,11 +341,12 @@ export const rockClusterGenerator: GeneratorDef<RockClusterParams> = {
         nodes.push(rbox(mossMat, [sx * 0.95, 0.16 * S, sz * 0.85], [rx, sy * 0.82, rz], { round: 0.08 * S, tint: i * 0.04, solid: false }));
       }
     }
-    // Scattered ground pebbles
-    for (let i = 0; i < 4; i++) {
+    // Scattered ground pebbles & lichen chips (< 0.25 m micro-details)
+    for (let i = 0; i < 6; i++) {
       const a = ctx.rand(30 + i, 1) * Math.PI * 2;
-      const d = (0.9 + ctx.rand(30 + i, 2) * 0.7) * S;
-      nodes.push(rbox(rock2Mat, [0.22 * S, 0.1 * S, 0.18 * S], [Math.cos(a) * d, 0.05 * S, Math.sin(a) * d], { rot: [0, a, 0], round: 0.04 * S, tint: (i - 2) * 0.05, solid: false, cast: false }));
+      const d = (0.75 + ctx.rand(30 + i, 2) * 0.85) * S;
+      const ps = (0.11 + ctx.rand(30 + i, 3) * 0.08);
+      nodes.push(rbox(i % 3 === 0 ? mossMat : rock2Mat, [ps, ps * 0.55, ps * 0.85], [Math.cos(a) * d, ps * 0.28, Math.sin(a) * d], { rot: [0, a, 0], round: ps * 0.25, tint: (i - 2.5) * 0.04, solid: false, cast: false, ink: false }));
     }
 
     return {

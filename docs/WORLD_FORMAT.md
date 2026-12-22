@@ -11,8 +11,10 @@ Note: worlds are data packs — they will live in the owner's Supabase library w
 - **`lighting.ts`**: Pure lighting & weather resolver (`resolveLighting(def, hour, weatherOverride?)`) combining base hour presets (`afternoon`, `dawn`, `night`), `indoor` handling, 5 weather modifiers, and `overrides[hour]`.
 - **`color.ts`**: Pure sRGB ↔ linear ↔ HSL color math and hue-family counter for batching and palette harmony.
 - **`palettes.ts`** & **`materialPresets.ts`**: 12 harmonious palettes, 47 named material presets, `resolveMaterialPresets`, and pure idempotent `recolorWithPalette`.
-- **`generators/`**: Pure deterministic generator framework (`types.ts`, `registry.ts`, `resolve.ts`, `helpers.ts`) + 14 E6a generators (`house`, `shopFront`, `room`, `livingSet`, `bedroomSet`, `kitchenSet`, `tree`, `forest`, `rockCluster`, `road`, `streetBlock`, `fence`, `lampPost`, `car`). See `docs/GENERATORS.md`.
-- **`quality.ts`** & **`patch.ts`**: Zero-Three.js quality scorer (`scoreWorld`) and 12-op safe patch engine (`applyWorldPatch`).
+- **`generators/`**: Pure deterministic generator framework (`types.ts`, `registry.ts`, `resolve.ts`, `helpers.ts`) + **39 generators** (14 E6a + 25 E6b). See `docs/GENERATORS.md`.
+- **`templates/`**: **16 ready-made world templates** (`indoor.ts`, `outdoor.ts`, `nature.ts`, `index.ts`) built purely from generators + palettes + anchors, plus `WORLD_TAGS`, `listTemplates()`, `getTemplate(id)`, `instantiateTemplate(id, newId, ops?)`, and `describeTemplates()`.
+- **`map.ts`**: Pure 2D Canvas top-down layout renderer (`drawWorldMap`, `renderWorldMapToCanvas`) with zero Three.js imports and Bangla-safe font stack (`Montserrat, "Noto Sans Bengali", "Noto Sans", Arial, sans-serif`).
+- **`quality.ts`** & **`patch.ts`**: Zero-Three.js quality scorer (`scoreWorld`, calibrated in E6b with `richness` and `smallDetailRatio`) and 12-op safe patch engine (`applyWorldPatch`).
 - **`expand.ts`**: Zero-Three.js pure scene expander (`expandWorld`), exact wall-opening splitter (`wallPieces`), simple polygon ear-clipping (`triangulatePolygon`), up-aligned sweep frames (`computeSweepFrames`), terrain height sampler (`sampleTerrainHeight`), non-solid `water`/`backdrop` expansion, `tint`/`tag`/`color2Mix` propagation, `shadingClassKey`, and triangle/draw budget estimator.
 - **`check.ts`**: Validator and auto-repair engine (`checkWorld`) running `resolveRefs` → `resolveMaterialPresets` → `recolorWithPalette` → repairs (incl. `MAT_MERGED`, `GEN_PARAMS_FIX`, `UNKNOWN_PROP`) → strict parse, returning `{ ok, world, issues, fixed, stats }`.
 - **`build.ts`**: Three.js builder (`buildWorldGroup`) that **batches flat non-patterned materials by shading class** using linear vertex colors (base `#ffffff`), supports per-piece `tint` (`-0.12..+0.12`) and vertical `color2Mix` (`0..1`), applies one shared `inkOutline` pass, attaches optional vertex wind sway (`MaterialDef.sway`), builds `water` shader planes and silhouette `backdrop` rings, manages hour/time updates (`updateHour(night)`, `updateTime(F / 30)`), and disposes all GPU resources cleanly (`dispose()`).
@@ -99,8 +101,8 @@ Each entry in `materials` maps a `matId` (`/^[a-z][a-zA-Z0-9]{0,15}$/`) to:
 ## 6. Runtime Registry, `storyReady` & `plan.worlds`
 - **`SETS` & `SET_LIST`** stay builtin-only (`pirate-deck`, `town-street`, `canyon-railway`).
 - `registerWorldSet(def, { storyReady? })` validates via `checkWorld`, rejects built-in set ID collisions with `ID_RESERVED`, skips re-registration when the canonical hash is unchanged (`changed: false`), and caches expanded solids for collision checks.
-- Built-in worlds are **not** auto-registered on module load, keeping `renderCatalogText()` byte-identical when no story worlds are active. Calling `registerBuiltinWorlds()` registers `sample_room`, `sample_forest`, and `sample_corner` as `storyReady: true`.
-- User worlds default to `storyReady: false` until toggled ON in `/lab/worlds`. Only `storyReady` worlds appear in `listStoryWorlds()`, `getCatalog().sets`, `listFilmSets()`, and the script-analysis prompt (capped at 12 worlds).
+- Built-in worlds are **not** auto-registered on module load, keeping `renderCatalogText()` byte-identical when no story worlds are active. Calling `registerBuiltinWorlds()` registers the 3 samples (`sample_room`, `sample_forest`, `sample_corner`) **plus 16 templates** (19 total) as `storyReady: true`.
+- User worlds default to `storyReady: false` until toggled ON in `/lab/worlds`. Only `storyReady` worlds appear in `listStoryWorlds()`, `getCatalog().sets`, `listFilmSets()`, and the script-analysis prompt (capped at **32** worlds with compact `id | name | tags | hours` lines ≤ 110 chars).
 - When saving/compiling a film plan, `collectPlanWorldSnapshots(setIds)` embeds used non-builtin `WorldDef` objects into `plan.worlds?: WorldDef[]`. Preview (`FilmPlayer`) and export (`sceneRunner` / `exportFilm`) call `ensureWorldsRegistered(plan.worlds)` before `compileSpec`.
 
 ## 7. Camera Box & Solid Collision Rules
@@ -158,6 +160,6 @@ Running `checkWorld(raw)` first parses with `WorldDefLooseSchema`, applies safe 
 - **E5a**: World Core (`WorldDef`, expander, validator, builder, `SetDef` adapter, `/lab/worlds`) — **Done**.
 - **E5b**: Worlds in stories (registry, film-flow hookup, camera box & solids, lighting v2/weather, water/backdrop/sway, Lab Story test) — **Done**.
 - **E6a**: Generator framework, 12 palettes, 47 presets, color batching, quality scorer, patch engine, first 14 generators — **Done (see `docs/GENERATORS.md`)**.
-- **E6b**: Remaining parametric generators and ~14 ready-made world templates.
+- **E6b**: Seed variation fix, scorer calibration, 25 new generators (39 total), 16 ready-made templates, pure 2D top-down map, Lab Templates tab & Map toggle — **Done**.
 - **E7**: AI World Studio that writes and repairs validated `WorldDef` scenes from text prompts.
 

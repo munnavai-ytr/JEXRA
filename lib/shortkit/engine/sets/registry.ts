@@ -1,4 +1,5 @@
 import {
+  BUILTIN_TEMPLATES,
   BUILTIN_WORLDS,
   checkWorld,
   expandWorld,
@@ -24,7 +25,7 @@ export const SETS: Record<string, SetDef> = Object.fromEntries(
 
 const BUILTIN_SET_IDS = new Set<string>(SET_LIST.map((s) => s.id));
 const BUILTIN_WORLD_ORDER = new Map<string, number>(
-  BUILTIN_WORLDS.map((w, idx) => [w.id, idx])
+  [...BUILTIN_WORLDS, ...BUILTIN_TEMPLATES].map((w, idx) => [w.id, idx])
 );
 
 export interface WorldSetEntry {
@@ -172,7 +173,9 @@ export function registerWorldSet(
 }
 
 export function registerBuiltinWorlds(): RegisterWorldSetResult[] {
-  return BUILTIN_WORLDS.map((w) => registerWorldSet(w, { storyReady: true }));
+  return [...BUILTIN_WORLDS, ...BUILTIN_TEMPLATES].map((w) =>
+    registerWorldSet(w, { storyReady: true })
+  );
 }
 
 export function unregisterWorldSet(id: string): boolean {

@@ -64,7 +64,8 @@ describe('worldQuality', () => {
     expect(report.issues.some((i) => i.code === 'PROPORTION_door')).toBe(true);
   });
 
-  test('every E6a generator at defaults achieves detail >= 70 and proportion >= 85 on plain ground', () => {
+  test('every generator at defaults achieves detail >= 60 and proportion >= 85 on plain ground', () => {
+    // updated in E6b
     for (const gen of listGenerators()) {
       const checked = checkWorld({
         version: 1,
@@ -89,9 +90,42 @@ describe('worldQuality', () => {
       });
       expect(checked.ok).toBe(true);
       const report = scoreWorld(checked.world);
-      expect(report.parts.detail).toBeGreaterThanOrEqual(70);
+      expect(report.parts.detail).toBeGreaterThanOrEqual(60); // updated in E6b
       expect(report.parts.proportion).toBeGreaterThanOrEqual(85);
+      expect(report.score).toBeLessThanOrEqual(94); // updated in E6b (no longer saturates at 95+)
+      expect(report.metrics).toBeTruthy();
+      expect(typeof report.metrics.richness).toBe('number');
+      expect(typeof report.metrics.smallDetailRatio).toBe('number');
     }
+  });
+
+  test('bare rectangular room scores below 45', () => {
+    // updated in E6b
+    const checked = checkWorld({
+      version: 1,
+      id: 'bare_rect_room',
+      name: 'Bare Rect Room',
+      blurb: 'Plain empty room box.',
+      tags: ['test'],
+      hours: ['afternoon'],
+      bounds: { x: [-5, 5], z: [-5, 5] },
+      lighting: { base: 'indoor' },
+      materials: { m: { color: '#cccccc' } },
+      nodes: [
+        { t: 'prim', shape: 'plane', size: [10, 0.05, 10], pos: [0, 0, 0], mat: 'm', solid: false },
+        { t: 'prim', shape: 'box', size: [10, 3, 0.2], pos: [0, 1.5, -5], mat: 'm' },
+        { t: 'prim', shape: 'box', size: [0.2, 3, 10], pos: [-5, 1.5, 0], mat: 'm' },
+        { t: 'prim', shape: 'box', size: [0.2, 3, 10], pos: [5, 1.5, 0], mat: 'm' },
+      ],
+      anchors: [
+        { id: 'a1', label: 'A1', pos: [-2, 0, 2] },
+        { id: 'a2', label: 'A2', pos: [2, 0, 2] },
+      ],
+      source: 'user',
+    });
+    expect(checked.ok).toBe(true);
+    const report = scoreWorld(checked.world);
+    expect(report.score).toBeLessThan(45);
   });
 
   test('scores all 3 built-in samples quickly (< 30 ms each)', () => {

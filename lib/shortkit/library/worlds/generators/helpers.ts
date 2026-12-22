@@ -1,5 +1,5 @@
-import { shiftHexLightness } from '../color';
-import type { MaterialDef, PrimNode, V2, V3, WorldNode, WorldPattern } from '../types';
+import { hexToHsl, hslToHex, mixHex, shiftHexLightness } from '../color';
+import type { MaterialDef, PrimNode, PropNode, V2, V3, WorldNode, WorldPattern } from '../types';
 import type { GenCtx } from './types';
 
 export function clampNum(v: number, lo: number, hi: number): number {
@@ -8,6 +8,73 @@ export function clampNum(v: number, lo: number, hi: number): number {
 
 export function round3(n: number): number {
   return Math.round(n * 1000) / 1000;
+}
+
+/** Deterministic subtle hue/sat/lightness variation keeping a color inside its palette family. */
+export function varyHex(hex: string, ctx: GenCtx, i: number, hueDeg = 14, lightAmt = 0.08, satAmt = 0.08): string {
+  const [h, s, l] = hexToHsl(hex);
+  const dh = (ctx.rand(i, 11) - 0.5) * 2 * hueDeg;
+  const ds = (ctx.rand(i, 12) - 0.5) * 2 * satAmt;
+  const dl = (ctx.rand(i, 13) - 0.5) * 2 * lightAmt;
+  return hslToHex([(h + dh + 360) % 360, clampNum(s + ds, 0.04, 0.88), clampNum(l + dl, 0.1, 0.92)]);
+}
+
+export function pick<T>(arr: readonly T[], r: number): T {
+  const idx = Math.floor(clampNum(r, 0, 0.99999) * arr.length);
+  return arr[idx];
+}
+
+export function blendHex(a: string, b: string, t: number): string {
+  return mixHex(a, b, clampNum(t, 0, 1));
+}
+
+export function propNode(
+  prop: string,
+  pos: V3,
+  opts?: { rot?: V3; scale?: number; tint?: number; tag?: string }
+): PropNode {
+  const n: PropNode = {
+    t: 'prop',
+    prop,
+    pos: [round3(pos[0]), round3(pos[1]), round3(pos[2])],
+  };
+  if (opts?.rot) n.rot = opts.rot;
+  if (opts?.scale !== undefined) n.scale = round3(opts.scale);
+  if (opts?.tint !== undefined && Math.abs(opts.tint) > 1e-4) n.tint = round3(clampNum(opts.tint, -0.12, 0.12));
+  if (opts?.tag) n.tag = opts.tag;
+  return n;
+}
+
+export function wedge(
+  mat: string,
+  size: V3,
+  pos: V3,
+  opts?: { rot?: V3; tint?: number; tag?: string; solid?: boolean; cast?: boolean }
+): PrimNode {
+  const n: PrimNode = {
+    t: 'prim',
+    shape: 'wedge',
+    size: [round3(Math.max(0.02, size[0])), round3(Math.max(0.01, size[1])), round3(Math.max(0.02, size[2]))],
+    pos: [round3(pos[0]), round3(pos[1]), round3(pos[2])],
+    mat,
+  };
+  if (opts?.rot) n.rot = opts.rot;
+  if (opts?.tint !== undefined && Math.abs(opts.tint) > 1e-4) n.tint = round3(clampNum(opts.tint, -0.12, 0.12));
+  if (opts?.tag) n.tag = opts.tag;
+  if (opts?.solid !== undefined) n.solid = opts.solid;
+  if (opts?.cast !== undefined) n.cast = opts.cast;
+  return n;
+}
+
+/** Deterministic small micro-detail helper (bolts/knobs/pebbles/cups/trim studs). */
+export function microStud(mat: string, s: number, pos: V3, opts?: { tint?: number }): PrimNode {
+  return rbox(mat, [s, s, s], pos, {
+    round: s * 0.25,
+    tint: opts?.tint,
+    solid: false,
+    cast: false,
+    ink: false,
+  });
 }
 
 export function flatMat(

@@ -9,19 +9,19 @@ function formatCatalog(): string {
   const castLines = CAST_LOOKS.map((c) => `- ${c.id} (${c.ageHint}): ${c.blurb}`).join('\n');
   const allSets = listFilmSets();
   const builtins = allSets.filter((s) => !s.isWorld);
-  const worlds = allSets.filter((s) => s.isWorld).slice(0, 12);
+  const worlds = allSets.filter((s) => s.isWorld).slice(0, 32);
   const setLines = [
     ...builtins.map((s) => `- ${s.id} [hours: ${s.hours.join(' | ')}]: ${s.blurb}`),
     ...worlds.map((w) => {
-      const tags = (w.tags ?? []).slice(0, 5).join(', ');
-      const blurb = w.blurb.slice(0, 100);
-      const anchors = (w.anchors ?? []).slice(0, 6).join(', ');
-      return `- ${w.id} | ${w.name} | hours: ${w.hours.join('/')} | tags: ${tags} | ${blurb} | anchors: ${anchors}`;
+      const tags = (w.tags ?? []).slice(0, 6).join(',');
+      const hours = w.hours.join('/');
+      const raw = `- ${w.id} | ${w.name} | ${tags} | ${hours}`;
+      return raw.length > 110 ? `${raw.slice(0, 107)}...` : raw;
     }),
   ].join('\n');
   const worldRule =
     worlds.length > 0
-      ? '\nPick a custom world only when it fits the script better than the built-ins.'
+      ? '\nRule: pick the location whose tags best match the place described in the scene; prefer a ready-made match over the 3 legacy sets; never invent ids.'
       : '';
   return `AVAILABLE LOOKS (pick distinct ids when possible):\n${castLines}\n\nAVAILABLE SETS (use only listed hours):\n${setLines}${worldRule}`;
 }

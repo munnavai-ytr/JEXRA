@@ -1,4 +1,4 @@
-import type { AnchorDef, MaterialDef, Palette, WorldNode } from '../types';
+import type { AnchorDef, MaterialDef, Palette, RefNode, V3, WorldNode } from '../types';
 
 export type GeneratorCategory = 'building' | 'interior' | 'nature' | 'urban' | 'vehicle' | 'misc';
 
@@ -35,11 +35,23 @@ export type ParamSpec =
       default: string;
     };
 
+export interface GenCallOpts {
+  seed?: number;
+  palette?: string | Palette;
+  pos?: V3;
+  rot?: V3;
+  scale?: number;
+  anchors?: boolean;
+  tint?: number;
+  tag?: string;
+}
+
 export interface GenCtx {
   seed: number;
   palette: Palette;
   rand: (i: number, k?: number) => number;
   mat: (localId: string, def: MaterialDef) => string;
+  call: (genId: string, params?: Record<string, unknown>, opts?: GenCallOpts) => RefNode;
 }
 
 export interface GenOut {

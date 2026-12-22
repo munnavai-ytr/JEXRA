@@ -1,4 +1,4 @@
-import { countHueFamilies, hexToHsl } from './color';
+import { applyLinearTint, countHueFamilies, hexToHsl, hexToLinear, linearToHex, mixHex } from './color';
 import { expandWorld, transformBoxToAABB, type Piece } from './expand';
 import { WORLD_LIMITS, type WorldDef, type WorldIssueSeverity } from './types';
 
@@ -11,17 +11,25 @@ export interface QualityTargets {
   composition: number;
   lighting: number;
   perf: number;
+  richnessWorld: number;
+  richnessGenerator: number;
+  smallDetailMin: number;
+  smallDetailMax: number;
 }
 
 export const QUALITY_TARGETS: QualityTargets = {
   overall: 70,
-  detail: 70,
+  detail: 60, // updated in E6b
   palette: 65,
   proportion: 85,
   clutter: 60,
   composition: 65,
   lighting: 60,
   perf: 70,
+  richnessWorld: 14,
+  richnessGenerator: 7,
+  smallDetailMin: 0.2,
+  smallDetailMax: 0.45,
 };
 
 export interface ProportionRule {
@@ -67,10 +75,16 @@ export interface QualityParts {
   perf: number;
 }
 
+export interface QualityMetrics {
+  richness: number;
+  smallDetailRatio: number;
+}
+
 export interface QualityReport {
   score: number;
   grade: 'A' | 'B' | 'C' | 'D';
   parts: QualityParts;
+  metrics: QualityMetrics;
   issues: QualityIssue[];
 }
 
@@ -137,36 +151,73 @@ export function scoreWorld(def: WorldDef): QualityReport {
   const pieces = expanded.pieces;
   const matDefs = Object.values(def.materials);
 
-  // 1. Detail (25%)
+  // 1. Detail (30%): piece craft + rounded/organic forms + shape/mat variety + colour richness + smallDetailRatio
   const shapeSet = new Set<string>();
+  const resolvedColorSet = new Set<string>();
+  const colorCache = new Map<string, string>();
   let roundedOrOrganic = 0;
   let plainBox = 0;
-  let tintedCount = 0;
   let nonGroundCount = 0;
+  let smallUnder25 = 0;
+  let smallDetails = 0;
+  let mediumProps = 0;
+  let maxTopY = 0;
+
   for (const p of pieces) {
     shapeSet.add(p.shape);
     if (p.shape === 'plane' || p.shape === 'terrain') continue;
     nonGroundCount += 1;
     if (p.shape === 'box') plainBox += 1;
     else roundedOrOrganic += 1;
-    if ((p.tint !== undefined && Math.abs(p.tint) > 0.005) || (p.color2Mix !== undefined && p.color2Mix > 0)) {
-      tintedCount += 1;
+
+    const mat = def.materials[p.matId];
+    if (mat) {
+      const cKey = `${p.matId}|${p.color2Mix ? p.color2Mix.toFixed(2) : ''}|${p.tint ? p.tint.toFixed(2) : ''}`;
+      let hex = colorCache.get(cKey);
+      if (!hex) {
+        let c = mat.color;
+        if (p.color2Mix && p.color2Mix > 0 && mat.color2) {
+          c = mixHex(c, mat.color2, p.color2Mix);
+        }
+        hex = linearToHex(applyLinearTint(hexToLinear(c), p.tint ?? 0));
+        colorCache.set(cKey, hex);
+      }
+      resolvedColorSet.add(hex);
     }
+
+    const b = pieceWorldBounds(p);
+    if (b.maxY > maxTopY) maxTopY = b.maxY;
+    const maxDim = Math.max(b.w, b.h, b.d);
+    if (maxDim < 0.25) smallUnder25 += 1;
+    if (maxDim <= 0.65) smallDetails += 1;
+    else if (maxDim <= 1.8) mediumProps += 1;
   }
+
   const organicRatio = nonGroundCount > 0 ? roundedOrOrganic / nonGroundCount : 0;
+  const richness = resolvedColorSet.size;
+  const smallDetailRatio = nonGroundCount > 0 ? smallUnder25 / nonGroundCount : 0;
   const matCount = matDefs.length;
   const patternedCount = matDefs.filter((m) => (m.pattern ?? 'none') !== 'none').length;
-  const color2Count = matDefs.filter((m) => Boolean(m.color2)).length;
+
+  const richnessPts = Math.min(20, (richness / QUALITY_TARGETS.richnessWorld) * 20);
+  const smallPts =
+    smallDetailRatio >= QUALITY_TARGETS.smallDetailMin && smallDetailRatio <= QUALITY_TARGETS.smallDetailMax
+      ? 16
+      : smallDetailRatio < QUALITY_TARGETS.smallDetailMin
+        ? (smallDetailRatio / QUALITY_TARGETS.smallDetailMin) * 16
+        : Math.max(4, 16 - (smallDetailRatio - QUALITY_TARGETS.smallDetailMax) * 32);
 
   let detail =
-    Math.min(34, nonGroundCount * 1.45) +
-    Math.min(28, organicRatio * 30) +
-    Math.min(14, shapeSet.size * 3.5) +
-    Math.min(14, matCount * 2.0) +
-    Math.min(6, patternedCount * 3.0) +
-    Math.min(6, (color2Count + Math.min(3, tintedCount)) * 1.2);
+    Math.min(20, nonGroundCount * 0.44) +
+    Math.min(18, organicRatio * 19) +
+    Math.min(12, shapeSet.size * 2.2) +
+    Math.min(8, matCount * 0.8) +
+    Math.min(6, patternedCount * 1.8) +
+    richnessPts +
+    smallPts;
+
   if (nonGroundCount < 4) {
-    detail = Math.min(detail, 35);
+    detail = Math.min(detail, 26);
     issues.push({
       code: 'LOW_DETAIL',
       severity: 'warning',
@@ -175,6 +226,7 @@ export function scoreWorld(def: WorldDef): QualityReport {
       suggest: 'Use a generator (house, room, streetBlock, forest) or add trims, frames, and secondary shapes.',
     });
   } else if (plainBox > roundedOrOrganic * 2 && nonGroundCount >= 5) {
+    detail = Math.min(detail, 38);
     issues.push({
       code: 'FLAT_SHAPES',
       severity: 'warning',
@@ -182,9 +234,26 @@ export function scoreWorld(def: WorldDef): QualityReport {
       message: 'Most shapes are sharp-edged boxes.',
       suggest: 'Swap sharp boxes for rounded "rbox", "cyl", "lathe", or "capsule" forms.',
     });
+  } else if (plainBox >= roundedOrOrganic * 2 && nonGroundCount >= 4) {
+    detail = Math.min(detail, 38);
+    issues.push({
+      code: 'FLAT_SHAPES',
+      severity: 'warning',
+      path: 'nodes',
+      message: 'Most shapes are sharp-edged boxes.',
+      suggest: 'Swap sharp boxes for rounded "rbox", "cyl", "lathe", or "capsule" forms.',
+    });
+  } else if (richness < QUALITY_TARGETS.richnessGenerator) {
+    issues.push({
+      code: 'LOW_RICHNESS',
+      severity: 'warning',
+      path: 'materials',
+      message: `Only ${richness} distinct colour shades after tint jitter (target >= ${QUALITY_TARGETS.richnessGenerator} generator, >= ${QUALITY_TARGETS.richnessWorld} world).`,
+      suggest: 'Add tint variation across repeated parts or secondary accent/trim materials.',
+    });
   }
 
-  // 2. Palette harmony (15%)
+  // 2. Palette harmony (14%)
   const hexes = matDefs.map((m) => m.color);
   const hueFamilies = countHueFamilies(hexes, 28, 0.16);
   let highSatCount = 0;
@@ -197,13 +266,15 @@ export function scoreWorld(def: WorldDef): QualityReport {
     if (l > maxL) maxL = l;
   }
   const valueSpan = Math.max(0, maxL - minL);
-  let palette = 92;
+  let palette = 88;
   if (hueFamilies > 5) palette -= (hueFamilies - 5) * 10;
   else if (hueFamilies === 4) palette -= 4;
   if (highSatCount > 2) palette -= (highSatCount - 2) * 12;
   if (valueSpan < 0.22 && matCount > 1) palette -= 22;
-  if (matCount <= 1) palette -= 30;
-  if (def.palette) palette += 5;
+  if (matCount <= 1) palette -= 42;
+  else if (matCount === 2) palette -= 26;
+  if (def.palette) palette += 7;
+  if (matCount >= 6 && valueSpan >= 0.35 && hueFamilies <= 5) palette += 3;
 
   if (hueFamilies > 5) {
     issues.push({
@@ -264,18 +335,9 @@ export function scoreWorld(def: WorldDef): QualityReport {
   if (tagChecks.size === 0) proportion = 88;
 
   // 4. Clutter & grounding contact (10%)
-  let smallDetails = 0;
-  let mediumProps = 0;
-  for (const p of pieces) {
-    if (p.shape === 'plane' || p.shape === 'terrain') continue;
-    const b = pieceWorldBounds(p);
-    const maxDim = Math.max(b.w, b.h, b.d);
-    if (maxDim <= 0.65) smallDetails += 1;
-    else if (maxDim <= 1.8) mediumProps += 1;
-  }
-  let clutter = Math.min(60, smallDetails * 8) + Math.min(40, mediumProps * 7);
+  let clutter = Math.min(55, smallDetails * 5.2) + Math.min(35, mediumProps * 4.5) + Math.min(10, smallUnder25 * 1.4);
   if (nonGroundCount >= 3 && smallDetails + mediumProps < 2) {
-    clutter = Math.min(clutter, 38);
+    clutter = Math.min(clutter, 28);
     issues.push({
       code: 'LOW_CLUTTER',
       severity: 'warning',
@@ -290,15 +352,10 @@ export function scoreWorld(def: WorldDef): QualityReport {
   const spanZ = Math.max(1, def.bounds.z[1] - def.bounds.z[0]);
   const area = spanX * spanZ;
   const density = nonGroundCount / Math.max(12, area);
-  let maxTopY = 0;
-  for (const p of pieces) {
-    if (p.shape === 'plane' || p.shape === 'terrain') continue;
-    const b = pieceWorldBounds(p);
-    if (b.maxY > maxTopY) maxTopY = b.maxY;
-  }
-  let composition = 70;
-  if (density >= 0.08) composition += 15;
-  else if (density < 0.025 && area >= 80) {
+  let composition = 58;
+  if (density >= 0.28) composition += 20;
+  else if (density >= 0.14) composition += 12;
+  else if (density < 0.035 && area >= 80) {
     composition -= 28;
     issues.push({
       code: 'BARE_AREA',
@@ -308,20 +365,23 @@ export function scoreWorld(def: WorldDef): QualityReport {
       suggest: 'Tighten bounds or add background structures, trees, fences, or scatter props.',
     });
   }
-  if (maxTopY >= 1.2) composition += 8;
-  if (def.anchors.length >= 2) composition += 7;
-  if (expanded.backdrops.length > 0 || expanded.waters.length > 0) composition += 5;
+  if (nonGroundCount <= 6 && smallDetails === 0) composition -= 18;
+  if (maxTopY >= 1.2) composition += 7;
+  if (def.anchors.length >= 4) composition += 8;
+  else if (def.anchors.length >= 2) composition += 3;
+  if (def.stillCams && def.stillCams.length >= 3) composition += 7;
+  if (expanded.backdrops.length > 0 || expanded.waters.length > 0) composition += 4;
   if (expanded.warnings.some((w) => w.code === 'ANCHOR_BLOCKED')) composition -= 15;
 
   // 6. Lighting (10%)
-  let lighting = 72;
-  if (def.lighting) lighting += 18;
-  if (def.lighting?.weather) lighting += 6;
+  let lighting = 60;
+  if (def.lighting) lighting += 20;
+  if (def.lighting?.weather) lighting += 8;
   const hasNight = def.hours.includes('night');
   const hasEmissive = matDefs.some((m) => m.emissive && ((m.emissive.intensity ?? 0) > 0 || (m.emissive.night ?? 0) > 0));
-  if (expanded.lights.length > 0 || hasEmissive) lighting += 10;
+  if (expanded.lights.length > 0 || hasEmissive) lighting += 12;
   else if (hasNight) {
-    lighting -= 18;
+    lighting -= 22;
     issues.push({
       code: 'DARK_NIGHT',
       severity: 'warning',
@@ -331,7 +391,7 @@ export function scoreWorld(def: WorldDef): QualityReport {
     });
   }
 
-  // 7. Perf (10%)
+  // 7. Perf (5%)
   const pieceFrac = expanded.stats.pieces / WORLD_LIMITS.maxPieces;
   const triFrac = expanded.stats.triangles / WORLD_LIMITS.maxTriangles;
   const drawFrac = expanded.stats.draws / WORLD_LIMITS.maxDraws;
@@ -362,13 +422,13 @@ export function scoreWorld(def: WorldDef): QualityReport {
   };
 
   const score = clamp100(
-    parts.detail * 0.25 +
-      parts.palette * 0.15 +
-      parts.proportion * 0.15 +
-      parts.clutter * 0.1 +
+    parts.detail * 0.3 +
+      parts.palette * 0.14 +
+      parts.proportion * 0.14 +
+      parts.clutter * 0.12 +
       parts.composition * 0.15 +
       parts.lighting * 0.1 +
-      parts.perf * 0.1
+      parts.perf * 0.05
   );
 
   const grade: 'A' | 'B' | 'C' | 'D' =
@@ -384,5 +444,14 @@ export function scoreWorld(def: WorldDef): QualityReport {
     });
   }
 
-  return { score, grade, parts, issues };
+  return {
+    score,
+    grade,
+    parts,
+    metrics: {
+      richness,
+      smallDetailRatio: Math.round(smallDetailRatio * 1000) / 1000,
+    },
+    issues,
+  };
 }

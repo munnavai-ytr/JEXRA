@@ -11,7 +11,7 @@ Owner-only library workbench inside JEXRA (`/lab`), gated by the exact same `isA
 | **Effects** | `/lab/effects` | **Active (E3)** — 16 pure 2D effects (zero WebGL), tier/intensity/anchor controls, local notes |
 | **Props** | `/lab/props` | **Active (E4)** — 24 procedural 3D props, hand-attach hold test, prop-clip playback, `props` pack import/export, local notes |
 | **Inserts** | `/lab/inserts` | **Active (E4)** — 8 pure 2D explainer templates (zero WebGL), EN/BN toggle, subtitle safe-zone preview, local notes |
-| **Worlds** | `/lab/worlds` | **Active (E5a–E6a)** — Single-WebGL `WorldDef` viewer with `Library` / `Generators` / `Quality` / `Patch` tabs, live weather chips, `Story test` (102 camera combos), `Allow in stories` switch, JSON tester, budget inspector, `worlds` pack import/export |
+| **Worlds** | `/lab/worlds` | **Active (E5a–E6b)** — Single-WebGL `WorldDef` viewer with `3D`/`Map` viewport toggle, `Library` / `Templates` (16 ready-made worlds with lazy 2D map thumbnails) / `Generators` (39) / `Quality` / `Patch` tabs, live weather chips, `Story test` (102 camera combos), `Allow in stories` switch, JSON tester, budget inspector, `worlds` pack import/export |
 | **Transitions** | `/lab?section=transitions` | Placeholder (read-only count of `TRANSITION`) |
 | **AI Studio** | `/lab?section=ai-studio` | Placeholder (future validated JSON generator) |
 | **Test Bench** | `/studio-test` | Link to existing engine test harness |
@@ -87,6 +87,6 @@ What the reference style needs vs. what `lib/shortkit/kit/character/**` currentl
 - **E5a**: World Core (data-only `WorldDef`, pure expander, validator, Three.js builder, `SetDef` adapter, `/lab/worlds`) — **Done (see `docs/WORLD_FORMAT.md`)**
 - **E5b**: Hook worlds into stories, camera box & solids, lighting v2/weather, water/backdrop/sway, Lab Story test — **Done (see `docs/WORLD_FORMAT.md`)**
 - **E6a**: Generator framework, 12 palettes, 47 presets, color batching, quality scorer, patch engine, 14 generators, Lab tabs — **Done (see `docs/GENERATORS.md`)**
-- **E6b**: Remaining parametric generators & ready-made world kits
+- **E6b**: Seed variation fix, calibrated scorer, 25 new generators (39 total), 16 ready-made world templates, pure 2D top-down map, Lab Map toggle & Templates tab — **Done (see `docs/GENERATORS.md`, `docs/WORLD_FORMAT.md`)**
 - **E7**: AI Studio (generate new `WorldDef` / library items as validated JSON data)
 - **E8**: Polish & optional standalone extraction of `lib/shortkit/**`

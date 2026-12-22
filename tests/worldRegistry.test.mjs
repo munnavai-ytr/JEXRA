@@ -77,15 +77,18 @@ describe('worldRegistry', () => {
     expect(findSet(custom.id)).toBeUndefined();
   });
 
-  test('registerBuiltinWorlds registers all 3 samples as storyReady and clearWorldSets resets cleanly', () => {
+  test('registerBuiltinWorlds registers all 3 samples + 16 templates as storyReady and clearWorldSets resets cleanly', () => {
+    // updated in E6b
     const results = registerBuiltinWorlds();
-    expect(results.length).toBe(3);
+    expect(results.length).toBe(19);
     expect(results.every((r) => r.ok)).toBe(true);
 
-    const storyIds = listStoryWorlds().map((w) => w.id).sort();
-    expect(storyIds).toEqual(
-      [sampleCorner.id, sampleForest.id, sampleRoom.id].sort()
-    );
+    const storyIds = listStoryWorlds().map((w) => w.id);
+    expect(storyIds.length).toBe(19);
+    expect(new Set(storyIds).size).toBe(19);
+    for (const sid of [sampleCorner.id, sampleForest.id, sampleRoom.id]) {
+      expect(storyIds.includes(sid)).toBe(true);
+    }
 
     // Builtin SETS remain untouched
     expect(Object.keys(SETS).sort()).toEqual([
