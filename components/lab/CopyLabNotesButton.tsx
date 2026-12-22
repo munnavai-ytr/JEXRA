@@ -8,7 +8,7 @@ export function CopyLabNotesButton({
   prefix,
   compact = false,
 }: {
-  prefix: 'camera:' | 'fx:' | 'props:' | 'inserts:';
+  prefix: 'camera:' | 'fx:' | 'props:' | 'inserts:' | 'worlds:';
   compact?: boolean;
 }) {
   const [status, setStatus] = useState<'idle' | 'copied' | 'empty' | 'error'>('idle');

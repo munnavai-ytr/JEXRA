@@ -9,14 +9,19 @@ import {
   Box,
   Camera,
   FlaskConical,
+  Globe,
   Layers,
-  MapPin,
   PersonStanding,
   Sparkles,
   Users,
   Wand2,
 } from 'lucide-react';
-import { hydrateLabAnimations, hydrateLabCharacters, hydrateLabProps } from '@/lib/lab/hydrate';
+import {
+  hydrateLabAnimations,
+  hydrateLabCharacters,
+  hydrateLabProps,
+  hydrateLabWorlds,
+} from '@/lib/lab/hydrate';
 import { getLabSections, type LabSectionId } from '@/lib/lab/sections';
 import { LabOwnerGate } from './LabOwnerGate';
 import { LabTopBar } from './LabTopBar';
@@ -28,7 +33,7 @@ const SECTION_ICONS: Record<LabSectionId, typeof Users> = {
   effects: Sparkles,
   props: Box,
   inserts: Layers,
-  locations: MapPin,
+  worlds: Globe,
   transitions: ArrowRightLeft,
   'ai-studio': Wand2,
   'test-bench': FlaskConical,
@@ -40,18 +45,20 @@ function LabHomeInner() {
   const [charCount, setCharCount] = useState(7);
   const [animCount, setAnimCount] = useState(38);
   const [propCount, setPropCount] = useState(24);
+  const [worldCount, setWorldCount] = useState(3);
 
   const reload = useCallback(() => {
     void hydrateLabCharacters().then((list) => setCharCount(list.length));
     void hydrateLabAnimations().then((list) => setAnimCount(list.length));
     void hydrateLabProps().then((list) => setPropCount(list.length));
+    void hydrateLabWorlds().then((list) => setWorldCount(list.length));
   }, []);
 
   useEffect(() => {
     reload();
   }, [reload]);
 
-  const sections = getLabSections(charCount, animCount, propCount);
+  const sections = getLabSections(charCount, animCount, propCount, worldCount);
   const selectedPlaceholder = sectionParam
     ? sections.find((s) => s.id === sectionParam && !s.active)
     : undefined;

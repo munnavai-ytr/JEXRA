@@ -1,17 +1,21 @@
 import { parseCharacterDef, type CharacterDef } from '../shortkit/library/character';
 import { parseAnimClip, type AnimClipDef } from '../shortkit/library/animations/clip';
 import { parsePropDef, type PropDef } from '../shortkit/library/props/types';
+import { checkWorld } from '../shortkit/library/worlds/check';
+import type { WorldDef } from '../shortkit/library/worlds/types';
 
 export const PACK_FORMAT = 'jexra-library-pack' as const;
 export const PACK_VERSION = 1 as const;
 export const PACK_KIND_CHARACTERS = 'characters' as const;
 export const PACK_KIND_ANIMATIONS = 'animations' as const;
 export const PACK_KIND_PROPS = 'props' as const;
+export const PACK_KIND_WORLDS = 'worlds' as const;
 export const PACK_MAX_BYTES = 2 * 1024 * 1024; // 2 MB
 export const PACK_MAX_ITEMS = 200;
 export const PACK_EXPORT_FILENAME = 'Jexra characters pack.json';
 export const ANIM_PACK_EXPORT_FILENAME = 'Jexra animations pack.json';
 export const PROP_PACK_EXPORT_FILENAME = 'Jexra props pack.json';
+export const WORLD_PACK_EXPORT_FILENAME = 'Jexra worlds pack.json';
 
 export interface CharacterPack {
   format: typeof PACK_FORMAT;
@@ -560,6 +564,187 @@ export function parseAndValidatePropsPack(
 
     seenInPack.add(prop.id);
     valid.push(prop);
+  }
+
+  return {
+    ok: true,
+    total: obj.items.length,
+    valid,
+    skipped,
+  };
+}
+
+export interface WorldPack {
+  format: typeof PACK_FORMAT;
+  version: typeof PACK_VERSION;
+  kind: typeof PACK_KIND_WORLDS;
+  createdAt: string;
+  items: WorldDef[];
+}
+
+export interface WorldPackImportResult {
+  ok: boolean;
+  fatalError?: string;
+  total: number;
+  valid: WorldDef[];
+  skipped: PackItemError[];
+}
+
+export function exportWorldsPack(
+  allItems: readonly WorldDef[],
+  opts?: { includeBuiltin?: boolean; now?: Date }
+): WorldPack {
+  const includeBuiltin = opts?.includeBuiltin ?? false;
+  const items = allItems
+    .filter((item) => includeBuiltin || item.source !== 'builtin')
+    .map((item) => JSON.parse(JSON.stringify(item)) as WorldDef);
+
+  return {
+    format: PACK_FORMAT,
+    version: PACK_VERSION,
+    kind: PACK_KIND_WORLDS,
+    createdAt: (opts?.now ?? new Date()).toISOString(),
+    items,
+  };
+}
+
+export function serializeWorldsPack(pack: WorldPack): string {
+  return JSON.stringify(pack, null, 2);
+}
+
+export function parseAndValidateWorldsPack(
+  rawText: string,
+  opts: {
+    builtinIds: ReadonlySet<string>;
+    existingUserIds: ReadonlySet<string>;
+    fileSizeBytes?: number;
+  }
+): WorldPackImportResult {
+  const size = opts.fileSizeBytes ?? byteLengthUtf8(rawText);
+  if (size > PACK_MAX_BYTES) {
+    return {
+      ok: false,
+      fatalError: 'Pack file exceeds the 2 MB limit.',
+      total: 0,
+      valid: [],
+      skipped: [],
+    };
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawText);
+  } catch {
+    return {
+      ok: false,
+      fatalError: 'File is not valid JSON.',
+      total: 0,
+      valid: [],
+      skipped: [],
+    };
+  }
+
+  if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+    return {
+      ok: false,
+      fatalError: 'Pack file must be a JSON object.',
+      total: 0,
+      valid: [],
+      skipped: [],
+    };
+  }
+
+  const obj = parsedJson as Record<string, unknown>;
+  if (obj.format !== PACK_FORMAT) {
+    return {
+      ok: false,
+      fatalError: `Expected format "${PACK_FORMAT}".`,
+      total: 0,
+      valid: [],
+      skipped: [],
+    };
+  }
+  if (obj.version !== PACK_VERSION) {
+    return {
+      ok: false,
+      fatalError: `Unsupported pack version (expected ${PACK_VERSION}).`,
+      total: 0,
+      valid: [],
+      skipped: [],
+    };
+  }
+  if (obj.kind !== PACK_KIND_WORLDS) {
+    return {
+      ok: false,
+      fatalError: `Unsupported pack kind (expected "${PACK_KIND_WORLDS}").`,
+      total: 0,
+      valid: [],
+      skipped: [],
+    };
+  }
+  if (!Array.isArray(obj.items)) {
+    return {
+      ok: false,
+      fatalError: 'Pack "items" field must be an array.',
+      total: 0,
+      valid: [],
+      skipped: [],
+    };
+  }
+  if (obj.items.length > PACK_MAX_ITEMS) {
+    return {
+      ok: false,
+      fatalError: `Pack has ${obj.items.length} items (maximum is ${PACK_MAX_ITEMS}).`,
+      total: obj.items.length,
+      valid: [],
+      skipped: [],
+    };
+  }
+
+  const valid: WorldDef[] = [];
+  const skipped: PackItemError[] = [];
+  const seenInPack = new Set<string>();
+
+  for (let i = 0; i < obj.items.length; i++) {
+    const rawItem = obj.items[i];
+    const checked = checkWorld(rawItem);
+    if (!checked.ok || !checked.world) {
+      const first = checked.issues[0];
+      const maybeId =
+        rawItem && typeof rawItem === 'object' && typeof (rawItem as Record<string, unknown>).id === 'string'
+          ? ((rawItem as Record<string, unknown>).id as string)
+          : undefined;
+      skipped.push({
+        index: i,
+        id: maybeId,
+        reason: 'invalid',
+        message: first ? `${first.path}: ${first.message}` : 'Invalid world data.',
+      });
+      continue;
+    }
+
+    const world: WorldDef = { ...checked.world, source: 'user' };
+    if (opts.builtinIds.has(world.id)) {
+      skipped.push({
+        index: i,
+        id: world.id,
+        reason: 'builtin_collision',
+        message: `Skipped "${world.id}" because it matches a built-in world.`,
+      });
+      continue;
+    }
+    if (opts.existingUserIds.has(world.id) || seenInPack.has(world.id)) {
+      skipped.push({
+        index: i,
+        id: world.id,
+        reason: 'duplicate',
+        message: `Skipped "${world.id}" because a user world with this id already exists.`,
+      });
+      continue;
+    }
+
+    seenInPack.add(world.id);
+    valid.push(world);
   }
 
   return {

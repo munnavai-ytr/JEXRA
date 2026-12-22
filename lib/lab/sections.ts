@@ -5,6 +5,7 @@ import {
   listAnimClips,
   listCharacters,
   listProps,
+  listWorlds,
 } from '../shortkit/library';
 import { FRAMING, FX_IDS, MOVE, TRANSITION } from '../shortkit/spec/schema';
 
@@ -15,7 +16,7 @@ export type LabSectionId =
   | 'effects'
   | 'props'
   | 'inserts'
-  | 'locations'
+  | 'worlds'
   | 'transitions'
   | 'ai-studio'
   | 'test-bench';
@@ -33,12 +34,13 @@ export interface LabSectionInfo {
 export function getLabSections(
   characterCount?: number,
   animCount?: number,
-  propCount?: number
+  propCount?: number,
+  worldCount?: number
 ): LabSectionInfo[] {
   const chars = characterCount ?? listCharacters().length;
   const anims = animCount ?? listAnimClips().length;
   const props = propCount ?? listProps().length;
-  const setNames = SET_LIST.map((s) => s.id);
+  const worlds = worldCount ?? listWorlds().length;
 
   return [
     {
@@ -90,13 +92,12 @@ export function getLabSections(
       countLabel: `${INSERT_DEFS.length} templates`,
     },
     {
-      id: 'locations',
-      title: 'Locations',
-      description: 'Modular 3D environments and time-of-day moods.',
-      href: '/lab?section=locations',
-      active: false,
-      countLabel: `${SET_LIST.length} engine sets`,
-      readOnlyItems: setNames,
+      id: 'worlds',
+      title: 'Worlds',
+      description: 'Open-ended data-only scenes, procedural geometry, and JSON tester.',
+      href: '/lab/worlds',
+      active: true,
+      countLabel: `${worlds} worlds · ${SET_LIST.length} legacy sets`,
     },
     {
       id: 'transitions',

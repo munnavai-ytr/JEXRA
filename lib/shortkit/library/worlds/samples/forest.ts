@@ -1,0 +1,166 @@
+import type { WorldDef } from '../types';
+
+export const sampleForest: WorldDef = {
+  version: 1,
+  id: 'sample_forest',
+  name: 'Pine Forest Clearing',
+  blurb: '40x40 m rolling forest terrain with dirt trail, scattered pines, rocks, and campfire.',
+  tags: ['outdoor', 'forest', 'nature', 'sample'],
+  hours: ['afternoon', 'night', 'dawn'],
+  bounds: {
+    x: [-18, 18],
+    z: [-18, 18],
+  },
+  lighting: { base: 'day' },
+  materials: {
+    mossGround: { color: '#4c8842', color2: '#89a857', pattern: 'grass', scale: 4, rough: 0.92, seed: 4 },
+    dirtPath: { color: '#a87d52', color2: '#85603c', pattern: 'sand', scale: 2.5, rough: 0.94, seed: 9 },
+    barkWood: { color: '#6e492e', pattern: 'planks', scale: 1.4, rough: 0.86, seed: 15 },
+    pineGreen: { color: '#2f6d3b', pattern: 'none', rough: 0.82 },
+    pineLight: { color: '#4c8f4c', pattern: 'none', rough: 0.8 },
+    rockGrey: { color: '#7e8389', pattern: 'stone', scale: 3, rough: 0.9, seed: 21 },
+    fireGlow: {
+      color: '#ffaa38',
+      pattern: 'none',
+      rough: 0.4,
+      emissive: { color: '#ff6e1a', intensity: 1.2, night: 1.8 },
+    },
+    tuftGrass: { color: '#5fa34b', pattern: 'none', rough: 0.85 },
+  },
+  nodes: [
+    {
+      t: 'terrain',
+      id: 'forestFloor',
+      size: [40, 40],
+      res: 28,
+      amp: 2.8,
+      freq: 0.08,
+      octaves: 2,
+      seed: 42,
+      flat: [{ center: [0, 0], radius: 5.5, blend: 3.5 }],
+      mat: 'mossGround',
+    },
+
+    {
+      t: 'sweep',
+      id: 'dirtTrail',
+      path: [
+        [-16, 0.25, 11],
+        [-7, 0.06, 5.5],
+        [-1.8, 0.03, 1.5],
+        [2.4, 0.03, -2.5],
+        [8.5, 0.12, -8],
+        [15.5, 0.45, -14],
+      ],
+      profile: 'rect',
+      size: [1.85, 0.06],
+      mat: 'dirtPath',
+    },
+
+    {
+      t: 'scatter',
+      id: 'pineTrees',
+      region: { shape: 'rect', center: [0, 0], size: [34, 34] },
+      count: 28,
+      seed: 108,
+      minDist: 2.8,
+      scale: [0.85, 1.3],
+      yaw: true,
+      avoid: [
+        { shape: 'circle', center: [0, 0], size: [12.5, 12.5] },
+        { shape: 'rect', center: [0, 0], size: [4, 24] },
+      ],
+      child: {
+        t: 'group',
+        children: [
+          {
+            t: 'prim',
+            shape: 'lathe',
+            size: [1, 1, 1],
+            profile: [
+              [0.32, 0],
+              [0.22, 0.6],
+              [0.16, 2.1],
+              [0.02, 2.3],
+            ],
+            mat: 'barkWood',
+          },
+          { t: 'prim', shape: 'ball', size: [1.35, 1.15, 1.35], pos: [0, 2.55, 0], mat: 'pineGreen' },
+          { t: 'prim', shape: 'ball', size: [0.95, 0.95, 0.95], pos: [0.15, 3.65, -0.1], mat: 'pineLight' },
+        ],
+      },
+    },
+
+    {
+      t: 'scatter',
+      id: 'boulders',
+      region: { shape: 'rect', center: [0, 0], size: [30, 30] },
+      count: 16,
+      seed: 204,
+      minDist: 1.8,
+      scale: [0.7, 1.4],
+      yaw: true,
+      avoid: [{ shape: 'circle', center: [0, 0], size: [8, 8] }],
+      child: {
+        t: 'prim',
+        shape: 'ball',
+        size: [0.55, 0.4, 0.48],
+        pos: [0, 0.25, 0],
+        mat: 'rockGrey',
+      },
+    },
+
+    {
+      t: 'scatter',
+      id: 'grassTufts',
+      region: { shape: 'circle', center: [0, 0], size: [26, 26] },
+      count: 24,
+      seed: 311,
+      minDist: 1.2,
+      scale: [0.8, 1.35],
+      yaw: true,
+      avoid: [{ shape: 'circle', center: [0, -0.6], size: [3.2, 3.2] }],
+      child: {
+        t: 'prim',
+        shape: 'cone',
+        size: [0.18, 0.34, 0.18],
+        pos: [0, 0.16, 0],
+        mat: 'tuftGrass',
+        solid: false,
+      },
+    },
+
+    {
+      t: 'group',
+      id: 'campfire',
+      pos: [0, 0, -0.6],
+      children: [
+        {
+          t: 'array',
+          kind: 'radial',
+          count: 6,
+          radius: 0.48,
+          child: { t: 'prim', shape: 'cyl', size: [0.09, 0.55, 0.08], pos: [0, 0.09, 0], rot: [0, 0, Math.PI * 0.45], mat: 'barkWood', solid: false },
+        },
+        { t: 'prim', shape: 'cone', size: [0.22, 0.55, 0.22], pos: [0, 0.28, 0], mat: 'fireGlow', solid: false, ink: false },
+        { t: 'prim', shape: 'cone', size: [0.14, 0.42, 0.14], pos: [0.08, 0.24, 0.06], rot: [0.15, 0, -0.15], mat: 'fireGlow', solid: false, ink: false },
+      ],
+    },
+
+    { t: 'prim', id: 'seatLog', shape: 'cyl', size: [0.22, 2.2, 0.2], pos: [-2.1, 0.22, 0.4], rot: [Math.PI * 0.5, 0, 0.3], mat: 'barkWood' },
+    { t: 'light', id: 'fireLight', kind: 'point', color: '#ff9642', intensity: 2.2, reach: 12, nightOnly: true, pos: [0, 0.85, -0.6] },
+  ],
+  anchors: [
+    { id: 'clearing', label: 'Clearing Center', pos: [0.3, 0, 1.3], face: 3.1 },
+    { id: 'logSeat', label: 'Campfire Log', pos: [-1.3, 0, 0.3], face: 1.4 },
+    { id: 'trailSouth', label: 'South Trail', pos: [-3.2, 0, 2.8], face: 0.7 },
+    { id: 'trailNorth', label: 'North Trail', pos: [3.2, 0, -3.1], face: -2.4 },
+    { id: 'eastPine', label: 'East Clearing', pos: [3.4, 0, 1.4], face: -1.6 },
+  ],
+  stillCams: [
+    { id: 'wide', label: 'Clearing Wide', pos: [-5.5, 2.8, 7.2], target: [0.2, 1.0, -0.5], fov: 50 },
+    { id: 'fire', label: 'Campfire Mid', pos: [2.8, 1.65, 3.2], target: [-0.2, 0.7, -0.5], fov: 45 },
+    { id: 'hero', label: 'Trail Hero', pos: [-2.6, 1.05, 4.4], target: [0.4, 1.15, 0.8], fov: 42 },
+  ],
+  source: 'builtin',
+};

@@ -110,3 +110,39 @@ export async function removeUserPropFromStore(id: string): Promise<void> {
   const { unregisterProp } = await import('../shortkit/library/props');
   unregisterProp(id);
 }
+
+export async function hydrateLabWorlds() {
+  const { clearCustomWorlds, listWorlds, registerWorld } = await import(
+    '../shortkit/library/worlds'
+  );
+  const { listUserWorlds } = await import('./db');
+  const stored = await listUserWorlds();
+  clearCustomWorlds();
+  for (const raw of stored) {
+    registerWorld(raw);
+  }
+  return listWorlds();
+}
+
+export async function importUserWorldsToStore(
+  worlds: readonly import('../shortkit/library/worlds/types').WorldDef[]
+) {
+  const { registerWorld } = await import('../shortkit/library/worlds');
+  const { putUserWorld } = await import('./db');
+  const added: import('../shortkit/library/worlds/types').WorldDef[] = [];
+  for (const def of worlds) {
+    const res = registerWorld({ ...def, source: 'user' });
+    if (res.ok && res.world) {
+      await putUserWorld(res.world);
+      added.push(res.world);
+    }
+  }
+  return added;
+}
+
+export async function removeUserWorldFromStore(id: string): Promise<void> {
+  const { deleteUserWorld } = await import('./db');
+  await deleteUserWorld(id);
+  const { unregisterWorld } = await import('../shortkit/library/worlds');
+  unregisterWorld(id);
+}

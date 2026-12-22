@@ -1,15 +1,17 @@
 import { hashCharacterVisual, type CharacterDef } from '../shortkit/library/character';
 import type { AnimClipDef } from '../shortkit/library/animations/clip';
 import type { PropDef } from '../shortkit/library/props/types';
+import type { WorldDef } from '../shortkit/library/worlds/types';
 
 export const LAB_DB_NAME = 'jexra-lab';
-export const LAB_DB_VERSION = 4;
+export const LAB_DB_VERSION = 5;
 export const LAB_CHARS_STORE = 'characters';
 export const LAB_THUMBS_STORE = 'thumbs';
 export const LAB_ANIMS_STORE = 'animations';
 export const LAB_ANIM_NOTES_STORE = 'animNotes';
 export const LAB_NOTES_STORE = 'labNotes';
 export const LAB_PROPS_STORE = 'props';
+export const LAB_WORLDS_STORE = 'worlds';
 
 export const LAB_DB_STORES = [
   { name: LAB_CHARS_STORE, keyPath: 'id' },
@@ -18,6 +20,7 @@ export const LAB_DB_STORES = [
   { name: LAB_ANIM_NOTES_STORE, keyPath: 'id' },
   { name: LAB_NOTES_STORE, keyPath: 'id' },
   { name: LAB_PROPS_STORE, keyPath: 'id' },
+  { name: LAB_WORLDS_STORE, keyPath: 'id' },
 ] as const;
 
 interface ThumbRecord {
@@ -36,6 +39,7 @@ const memChars = new Map<string, CharacterDef>();
 const memThumbs = new Map<string, Blob>();
 const memAnims = new Map<string, AnimClipDef>();
 const memProps = new Map<string, PropDef>();
+const memWorlds = new Map<string, WorldDef>();
 const memAnimNotes = new Map<string, AnimNoteRecord>();
 const memLabNotes = new Map<string, AnimNoteRecord>();
 
@@ -367,6 +371,42 @@ export async function deleteUserProp(id: string): Promise<void> {
         memThumbs.delete(k);
       }
     }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function listUserWorlds(): Promise<WorldDef[]> {
+  const db = await openLabDb();
+  if (!db) return [...memWorlds.values()];
+  try {
+    const tx = db.transaction(LAB_WORLDS_STORE, 'readonly');
+    const all = await idbReq<WorldDef[]>(tx.objectStore(LAB_WORLDS_STORE).getAll());
+    return Array.isArray(all) ? all : [];
+  } catch {
+    return [...memWorlds.values()];
+  }
+}
+
+export async function putUserWorld(def: WorldDef): Promise<void> {
+  memWorlds.set(def.id, def);
+  const db = await openLabDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction(LAB_WORLDS_STORE, 'readwrite');
+    await idbReq(tx.objectStore(LAB_WORLDS_STORE).put(def));
+  } catch {
+    // keep in-memory fallback
+  }
+}
+
+export async function deleteUserWorld(id: string): Promise<void> {
+  memWorlds.delete(id);
+  const db = await openLabDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction(LAB_WORLDS_STORE, 'readwrite');
+    await idbReq(tx.objectStore(LAB_WORLDS_STORE).delete(id));
   } catch {
     // ignore storage errors
   }

@@ -11,7 +11,7 @@ export interface LabTopBarProps {
   backHref: string;
   backLabel?: string;
   onPackChanged?: () => void;
-  defaultPackKind?: 'characters' | 'animations' | 'props';
+  defaultPackKind?: 'characters' | 'animations' | 'props' | 'worlds';
   extraAction?: React.ReactNode;
 }
 

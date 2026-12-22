@@ -22,7 +22,7 @@ import { disposeSceneResources } from '../dispose';
 import { releaseAllCharacterCaches } from '../kitCaches';
 import { diagLog } from '../diag';
 import { getSet } from '../sets/registry';
-import type { SetHour } from '../sets/types';
+import type { SetDef, SetHour } from '../sets/types';
 import type {
   CamFrame,
   FrameTimings,
@@ -61,6 +61,7 @@ export interface SetSceneProp {
 
 export interface CreateSetSceneOpts {
   setId: string;
+  setDef?: SetDef;
   scale?: number;
   antialias?: boolean;
   shadow?: ShadowRes;
@@ -77,7 +78,7 @@ export interface CreateSetSceneOpts {
 export async function createSetScene(
   opts: CreateSetSceneOpts
 ): Promise<ShortScene> {
-  const setDef = getSet(opts.setId);
+  const setDef = opts.setDef ?? getSet(opts.setId);
   const scale = opts.scale ?? 0.5;
   const w = Math.round(WIDTH * scale);
   const h = Math.round(HEIGHT * scale);
