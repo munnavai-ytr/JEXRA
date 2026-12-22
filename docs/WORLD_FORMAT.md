@@ -9,9 +9,13 @@ Note: worlds are data packs — they will live in the owner's Supabase library w
 - **`rand.ts`**: Pure deterministic hash-PRNG (`worldRand`) and 2D value noise (`valueNoise2D`) — zero `Math.random()`.
 - **`patterns.ts`**: Pure Canvas2D pattern painter (`drawPattern`) supporting 11 surface patterns (`none`, `planks`, `bricks`, `tiles`, `stone`, `grass`, `sand`, `checker`, `stripes`, `noise`, `metal`).
 - **`lighting.ts`**: Pure lighting & weather resolver (`resolveLighting(def, hour, weatherOverride?)`) combining base hour presets (`afternoon`, `dawn`, `night`), `indoor` handling, 5 weather modifiers, and `overrides[hour]`.
-- **`expand.ts`**: Zero-Three.js pure scene expander (`expandWorld`), exact wall-opening splitter (`wallPieces`), simple polygon ear-clipping (`triangulatePolygon`), up-aligned sweep frames (`computeSweepFrames`), terrain height sampler (`sampleTerrainHeight`), non-solid `water`/`backdrop` expansion, and triangle/draw budget estimator.
-- **`check.ts`**: Validator and auto-repair engine (`checkWorld`) returning `{ ok, world, issues, fixed, stats }`.
-- **`build.ts`**: Three.js builder (`buildWorldGroup`) that merges pieces per `(matId, cast, receive, ink, vertexColor)` bucket, applies one shared `inkOutline` pass, attaches optional vertex wind sway (`MaterialDef.sway`), builds `water` shader planes and silhouette `backdrop` rings, manages hour/time updates (`updateHour(night)`, `updateTime(F / 30)`), and disposes all GPU resources cleanly (`dispose()`).
+- **`color.ts`**: Pure sRGB ↔ linear ↔ HSL color math and hue-family counter for batching and palette harmony.
+- **`palettes.ts`** & **`materialPresets.ts`**: 12 harmonious palettes, 47 named material presets, `resolveMaterialPresets`, and pure idempotent `recolorWithPalette`.
+- **`generators/`**: Pure deterministic generator framework (`types.ts`, `registry.ts`, `resolve.ts`, `helpers.ts`) + 14 E6a generators (`house`, `shopFront`, `room`, `livingSet`, `bedroomSet`, `kitchenSet`, `tree`, `forest`, `rockCluster`, `road`, `streetBlock`, `fence`, `lampPost`, `car`). See `docs/GENERATORS.md`.
+- **`quality.ts`** & **`patch.ts`**: Zero-Three.js quality scorer (`scoreWorld`) and 12-op safe patch engine (`applyWorldPatch`).
+- **`expand.ts`**: Zero-Three.js pure scene expander (`expandWorld`), exact wall-opening splitter (`wallPieces`), simple polygon ear-clipping (`triangulatePolygon`), up-aligned sweep frames (`computeSweepFrames`), terrain height sampler (`sampleTerrainHeight`), non-solid `water`/`backdrop` expansion, `tint`/`tag`/`color2Mix` propagation, `shadingClassKey`, and triangle/draw budget estimator.
+- **`check.ts`**: Validator and auto-repair engine (`checkWorld`) running `resolveRefs` → `resolveMaterialPresets` → `recolorWithPalette` → repairs (incl. `MAT_MERGED`, `GEN_PARAMS_FIX`, `UNKNOWN_PROP`) → strict parse, returning `{ ok, world, issues, fixed, stats }`.
+- **`build.ts`**: Three.js builder (`buildWorldGroup`) that **batches flat non-patterned materials by shading class** using linear vertex colors (base `#ffffff`), supports per-piece `tint` (`-0.12..+0.12`) and vertical `color2Mix` (`0..1`), applies one shared `inkOutline` pass, attaches optional vertex wind sway (`MaterialDef.sway`), builds `water` shader planes and silhouette `backdrop` rings, manages hour/time updates (`updateHour(night)`, `updateTime(F / 30)`), and disposes all GPU resources cleanly (`dispose()`).
 - **`samples/`**: Three built-in showcase worlds: `sample_room` (7×6 m indoor study), `sample_forest` (40×40 m clearing + trail + pond + trees backdrop + swaying grass + campfire), `sample_corner` (24×24 m town shop corner + city skyline backdrop).
 - **`lib/shortkit/engine/sets/worldSet.ts`**: Adapter (`worldToSetDef`) making any `WorldDef` compatible with `SetDef` / `createSetScene`, enforcing indoor/outdoor `worldCameraBox` & `worldCameraLimitsFromDef`, exposing `root.userData.setWeather(weather | null)`, and lighting characters with the world's active lamps.
 - **`lib/shortkit/engine/sets/registry.ts`**: Runtime world registry (`registerWorldSet`, `registerBuiltinWorlds`, `unregisterWorldSet`, `clearWorldSets`, `listStoryWorlds`, `findSet`, `getSet`, `getWorldSolids`, `getWorldCameraLimits`) keeping `SETS` / `SET_LIST` strictly builtin-only.
@@ -53,25 +57,28 @@ Note: worlds are data packs — they will live in the owner's Supabase library w
 }
 ```
 
-## 3. Node Types (14)
-1. **`group`**: Container with optional `pos`/`rot`/`scale` and `children[]` (nested up to depth 4).
-2. **`prim`**: Geometric primitive (`box`, `rbox`, `cyl`, `cone`, `ball`, `capsule`, `torus`, `lathe`, `wedge`, `plane`) with `size`, `mat`, optional `round`, `profile`, `cast`, `receive`, `ink`, `solid`.
+## 3. Node Types (15)
+1. **`group`**: Container with optional `pos`/`rot`/`scale`/`tint`/`tag` and `children[]` (up to **160** children for flat resolved generator groups, nested up to depth 4).
+2. **`prim`**: Geometric primitive (`box`, `rbox`, `cyl`, `cone`, `ball`, `capsule`, `torus`, `lathe`, `wedge`, `plane`) with `size`, `mat`, optional `round`, `profile`, `tint`, `tag`, `color2Mix`, `cast`, `receive`, `ink`, `solid`.
 3. **`extrude`**: 2D simple polygon (`outline` up to 24 pts) extruded vertically by `height`, with optional separate `capMat` for rooftops/tops.
 4. **`sweep`**: 3D path (`path`) extruded with `rect` or `round` cross-section using twist-free up-aligned frames (`computeSweepFrames`), ideal for roads, trails, rails, and pipes.
-5. **`array`**: `linear`, `grid`, or `radial` repetition of a `child` node with deterministic optional `jitter` (`pos`, `rot`, `scale`, `seed`).
+5. **`array`**: `linear`, `grid`, or `radial` repetition of a `child` node with deterministic optional `jitter` (`pos`, `rot`, `scale`, `tint`, `seed`).
 6. **`scatter`**: Deterministic seeded placement (`count`, `seed`, `minDist`, `scale: [min, max]`, `yaw`, `avoid[]`) inside a `rect` or `circle` region, automatically snapping Y onto any terrain height underneath.
-7. **`terrain`**: Procedural heightfield grid (`size`, `res`, `amp`, `freq`, `octaves`, `seed`, optional `flat[]` cleared plateaus/clearings) with optional vertex-color height gradient (`color` → `color2`).
+7. **`terrain`**: Procedural heightfield grid (`size`, `res`, `amp`, `freq`, `octaves`, `seed`, optional `flat[]` cleared plateaus/clearings) with optional linear vertex-color height gradient (`color` → `color2`).
 8. **`wall`**: Segment from `from` to `to` with `height`, `thickness`, optional `trimMat`, and non-overlapping `openings[]` (`door`, `window`, `arch`) split cleanly into boxes without CSG.
 9. **`roof`**: Procedural `gable`, `hip`, `shed`, or `flat` roof over `rect`, with `baseY`, `rise`, `overhang`, and optional `ridgeMat`.
 10. **`stairs`**: Stepped staircase (`steps`, `width`, `rise`, `run`, optional `dir` yaw).
 11. **`light`**: Optional point/spot lamp (`color`, `intensity`, `reach`, `nightOnly`, `pos`). Only the top 4 brightest lights remain active on mobile (`EXTRA_LIGHTS_IGNORED` warning if exceeded).
-12. **`ref`**: Reserved E6 parametric generator hook (`gen`, `params`). Currently emits a non-fatal `GENERATOR_UNAVAILABLE` warning.
+12. **`ref`**: Parametric generator call (`generator` / `gen`, `params`, `seed`, `palette`, `anchors`). Resolved by `resolveRefs()` into flat `group` nodes (`gen:<gen>:<n>`) and recorded in `world.generatorVersions` + `world.recipes` (unknown IDs emit `GENERATOR_UNAVAILABLE`).
 13. **`water`**: Non-solid animated water plane (`rect`, `level`, `color`, optional `deepColor`, `waveAmp` `0..0.25`, `waveSpeed`, `opacity` `0.25..1`). Driven deterministically by `uTime = F / 30` with rim lightening, `noInk`, and no shadow casting.
 14. **`backdrop`**: Non-solid distant silhouette ring (`kind`: `'hills' | 'city' | 'trees'`, `radius` `10..120`, `height` `1..50`, `color`, `seed`). Uses `MeshBasicMaterial` with `fog: true`, `DoubleSide`, `noInk`, no shadow casting, capped at `<= 4000` triangles total.
+15. **`prop`**: Static library prop placement (`prop`, `pos`, `rot`, `scale`, `tint`, `tag`). Resolved via `getProp()` into grounded primitive groups (unknown props dropped with `UNKNOWN_PROP`).
 
-## 4. Materials, 11 Surface Patterns & Wind Sway
+## 4. Materials, Presets, Palettes & Batching
+Top-level `WorldDef` optionally includes `palette` (ID or inline `Palette`), `generatorVersions`, and `recipes`.
 Each entry in `materials` maps a `matId` (`/^[a-z][a-zA-Z0-9]{0,15}$/`) to:
-- `color` (`#RRGGBB`), optional `color2` (`#RRGGBB`), `pattern`, `scale` (`0.2..20` m), `rough` (`0.2..1`), `opacity` (`0.1..1`), `seed`, optional `emissive` (`{ color, intensity, night? }`), and optional `sway` (`{ amp, speed }`) for deterministic vertex wind sway (`onBeforeCompile`, driven by `uTime = F / 30`).
+- Optional `preset` (47 named presets in `materialPresets.ts`), optional palette `role`, `color` (`#RRGGBB`), optional `color2` (`#RRGGBB`), `pattern`, `scale` (`0.2..20` m), `rough` (`0.2..1`), `opacity` (`0.1..1`), `seed`, optional `emissive` (`{ color, intensity, night? }`), and optional `sway` (`{ amp, speed }`).
+- **Color batching**: Flat non-patterned materials are grouped by shading class (`rough`, `opacity`, `emissive`, `sway`) and merged with linear vertex colors (`base: #ffffff`), cutting draw calls dramatically while keeping per-piece `tint` and `color2Mix` gradients.
 - **11 patterns**: `none`, `planks`, `bricks`, `tiles`, `stone`, `grass`, `sand`, `checker`, `stripes`, `noise`, `metal`.
 - Procedural textures are clamped at **≤ 256 px** (or **≤ 512 px** for `plane` / `terrain` / `sweep` surfaces) and cached lazily.
 
@@ -108,7 +115,9 @@ Each entry in `materials` maps a `matId` (`/^[a-z][a-zA-Z0-9]{0,15}$/`) to:
 | `maxNodes` | 60 | Top-level node count |
 | `maxGroupDepth` | 4 | Nesting guard |
 | `minAnchors` / `maxAnchors` | 2 / 16 | Story character standing spots |
-| `minMaterials` / `maxMaterials` | 1 / 12 | Distinct material definitions |
+| `minMaterials` / `maxMaterials` | 1 / 32 | Distinct material definitions |
+| `maxShadingClasses` | 12 | Batched flat shading-class buckets |
+| `maxPatterned` | 10 | Patterned Canvas2D textures |
 | `maxPieces` | 700 | Expanded geometric pieces |
 | `maxTriangles` | 150,000 | Estimated triangle budget |
 | `maxDraws` | 90 | Merged WebGL draw buckets |
@@ -116,6 +125,8 @@ Each entry in `materials` maps a `matId` (`/^[a-z][a-zA-Z0-9]{0,15}$/`) to:
 | `maxWater` | 2 | Non-solid water planes |
 | `maxBackdrop` | 2 | Distant silhouette rings |
 | `maxBackdropTris` | 4,000 | Total backdrop triangle cap |
+| `maxRefs` / `maxRefDepth` | 40 / 3 | Generator ref expansion caps |
+| `maxPatchOps` | 40 | Ops allowed per `applyWorldPatch` call |
 | `maxArrayInstances` / `maxScatterCount` | 200 / 120 | Clamped & thinned if exceeded |
 | `maxTerrainRes` | 48 | Grid resolution per side |
 | `minSpan` / `maxSpan` | 4 m / 120 m | Horizontal bounds span |
@@ -125,6 +136,9 @@ Each entry in `materials` maps a `matId` (`/^[a-z][a-zA-Z0-9]{0,15}$/`) to:
 Running `checkWorld(raw)` first parses with `WorldDefLooseSchema`, applies safe deterministic repairs, reports warnings, and re-validates strictly against `WorldDefSchema`:
 - **Auto-repairs (`fixed[]`)**:
   - `MAT_FALLBACK`: replaces missing material references with a neutral gray fallback material.
+  - `MAT_MERGED`: merges excess materials/patterned/shading classes to stay within `maxMaterials: 32`, `maxPatterned: 10`, and `maxShadingClasses: 12`.
+  - `GEN_PARAMS_FIX`: clamps or replaces invalid generator params with defaults.
+  - `UNKNOWN_PROP`: drops unrecognized static `prop` nodes.
   - `BAD_POLYGON`: drops self-intersecting or degenerate `extrude` outlines.
   - `BAD_Y`: drops nodes wholly outside `[-0.3, 40]` m.
   - `OPENING_FIX`: clamps or drops overlapping/out-of-wall openings.
@@ -143,6 +157,7 @@ Running `checkWorld(raw)` first parses with `WorldDefLooseSchema`, applies safe 
 ## 11. Roadmap
 - **E5a**: World Core (`WorldDef`, expander, validator, builder, `SetDef` adapter, `/lab/worlds`) — **Done**.
 - **E5b**: Worlds in stories (registry, film-flow hookup, camera box & solids, lighting v2/weather, water/backdrop/sway, Lab Story test) — **Done**.
-- **E6**: Implement parametric furniture/tree/vehicle generators for `ref` nodes and starter world kits.
+- **E6a**: Generator framework, 12 palettes, 47 presets, color batching, quality scorer, patch engine, first 14 generators — **Done (see `docs/GENERATORS.md`)**.
+- **E6b**: Remaining parametric generators and ~14 ready-made world templates.
 - **E7**: AI World Studio that writes and repairs validated `WorldDef` scenes from text prompts.
 

@@ -3,7 +3,8 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { inkOutline } from '../../kit/ink';
 import { roundedBox } from '../../kit/materials';
 import { flatPaint, paintedMetal, paintedStone, paintedWood } from '../../kit/painted_wood';
-import type { BackdropPiece, ExpandedWorld, Piece, WaterPiece } from './expand';
+import { applyLinearTint, hexToLinear } from './color';
+import { shadingClassKey, type BackdropPiece, type ExpandedWorld, type Piece, type WaterPiece } from './expand';
 import { drawPattern, type Canvas2DLike } from './patterns';
 import { worldRand } from './rand';
 import type { MaterialDef, V2, V3, WorldDef, WorldHour } from './types';
@@ -19,11 +20,6 @@ export interface BuiltWorldGroup {
   updateHour: (night: number) => void;
   updateTime: (t: number) => void;
   dispose: () => void;
-}
-
-function hexToSrgb(hex: string): [number, number, number] {
-  const n = parseInt(hex.slice(1), 16);
-  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
 }
 
 function makeWedgeGeometry(w: number, h: number, d: number): THREE.BufferGeometry {
@@ -269,8 +265,8 @@ function makeTerrainGeometry(
   }
 
   if (matDef.color2) {
-    const [r0, g0, b0] = hexToSrgb(matDef.color);
-    const [r1, g1, b1] = hexToSrgb(matDef.color2);
+    const [r0, g0, b0] = hexToLinear(matDef.color);
+    const [r1, g1, b1] = hexToLinear(matDef.color2);
     const span = Math.max(1e-4, maxH - minH);
     const cols = new Float32Array(posAttr.count * 3);
     for (let i = 0; i < posAttr.count; i += 1) {
@@ -331,7 +327,11 @@ function makePrimGeometry(
 function normalizeGeometry(
   raw: THREE.BufferGeometry,
   matrixArr: readonly number[],
-  needColor: boolean
+  needColor: boolean,
+  isFlat: boolean,
+  matDef: MaterialDef,
+  tint: number,
+  color2Mix: number
 ): THREE.BufferGeometry {
   const g = raw.index ? raw.toNonIndexed() : raw.clone();
   if (raw !== g) raw.dispose();
@@ -348,10 +348,68 @@ function normalizeGeometry(
       new THREE.Float32BufferAttribute(new Float32Array(g.attributes.position.count * 2), 2)
     );
   }
-  if (needColor && !g.attributes.color) {
-    const ones = new Float32Array(g.attributes.position.count * 3);
-    ones.fill(1);
-    g.setAttribute('color', new THREE.BufferAttribute(ones, 3));
+  if (needColor) {
+    const pos = g.attributes.position;
+    const count = pos.count;
+    const existingColor = g.attributes.color;
+    const cols = new Float32Array(count * 3);
+
+    if (existingColor) {
+      // Terrain height gradient already in linear RGB; just apply piece tint if present.
+      for (let i = 0; i < count; i += 1) {
+        const rgb = applyLinearTint(
+          [existingColor.getX(i), existingColor.getY(i), existingColor.getZ(i)],
+          tint
+        );
+        cols[i * 3] = rgb[0];
+        cols[i * 3 + 1] = rgb[1];
+        cols[i * 3 + 2] = rgb[2];
+      }
+    } else if (isFlat) {
+      const c1 = hexToLinear(matDef.color);
+      const useMix = color2Mix > 0 && Boolean(matDef.color2);
+      const c2 = useMix ? hexToLinear(matDef.color2!) : c1;
+      let minY = 0;
+      let spanY = 1;
+      if (useMix) {
+        minY = Infinity;
+        let maxY = -Infinity;
+        for (let i = 0; i < count; i += 1) {
+          const y = pos.getY(i);
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+        spanY = Math.max(1e-4, maxY - minY);
+      }
+      const flatTinted = applyLinearTint(c1, tint);
+      for (let i = 0; i < count; i += 1) {
+        if (useMix) {
+          const k = Math.max(0, Math.min(1, ((pos.getY(i) - minY) / spanY) * color2Mix));
+          const blended: [number, number, number] = [
+            c1[0] + (c2[0] - c1[0]) * k,
+            c1[1] + (c2[1] - c1[1]) * k,
+            c1[2] + (c2[2] - c1[2]) * k,
+          ];
+          const rgb = applyLinearTint(blended, tint);
+          cols[i * 3] = rgb[0];
+          cols[i * 3 + 1] = rgb[1];
+          cols[i * 3 + 2] = rgb[2];
+        } else {
+          cols[i * 3] = flatTinted[0];
+          cols[i * 3 + 1] = flatTinted[1];
+          cols[i * 3 + 2] = flatTinted[2];
+        }
+      }
+    } else {
+      // Patterned batch with at least one tinted piece: multiply texture by tinted white.
+      const rgb = applyLinearTint([1, 1, 1], tint);
+      for (let i = 0; i < count; i += 1) {
+        cols[i * 3] = rgb[0];
+        cols[i * 3 + 1] = rgb[1];
+        cols[i * 3 + 2] = rgb[2];
+      }
+    }
+    g.setAttribute('color', new THREE.BufferAttribute(cols, 3));
   }
   g.clearGroups();
 
@@ -384,26 +442,37 @@ export function buildWorldGroup(
     }
   }
 
-  const getMaterial = (matId: string, isTerrainVertexColor = false): THREE.Material => {
-    const matDef = def.materials[matId] ?? { color: '#9aa0a6', rough: 0.85 };
+  const getMaterial = (
+    matId: string,
+    matDef: MaterialDef,
+    isFlat: boolean,
+    useVertexColor: boolean
+  ): THREE.Material => {
     const px = floorMatIds.has(matId) ? 512 : 256;
-    const key = `${JSON.stringify(matDef)}@${px}@vc:${isTerrainVertexColor ? 1 : 0}`;
+    const roughBucket = isFlat ? Math.round((matDef.rough ?? 0.78) * 4) / 4 : (matDef.rough ?? 0.78);
+    const opVal = matDef.opacity ?? 1;
+    const opBucket = isFlat ? (opVal < 0.999 ? Math.round(opVal * 10) / 10 : 1) : opVal;
+    const key = isFlat
+      ? `${shadingClassKey(matId, matDef, true, true, true, false)}@vc:1`
+      : `${JSON.stringify(matDef)}@${px}@vc:${useVertexColor ? 1 : 0}`;
     const existing = matCache.get(key);
     if (existing) return existing;
 
     let mat: THREE.MeshStandardMaterial;
     const pattern = matDef.pattern ?? 'none';
-    const rough = matDef.rough ?? 0.78;
 
-    if (noTextures || pattern === 'none') {
-      mat = flatPaint(matDef.color, rough);
+    if (isFlat) {
+      mat = flatPaint('#ffffff', roughBucket);
+      mat.vertexColors = true;
+    } else if (noTextures || pattern === 'none') {
+      mat = flatPaint(useVertexColor ? '#ffffff' : matDef.color, roughBucket);
     } else if (pattern === 'metal') {
-      mat = paintedMetal(matDef.color, { rough: matDef.rough ?? 0.42 });
+      mat = paintedMetal(useVertexColor ? '#ffffff' : matDef.color, { rough: matDef.rough ?? 0.42 });
     } else if (pattern === 'planks') {
       mat = paintedWood({
         base: matDef.color,
         metres: matDef.scale ?? 2,
-        rough,
+        rough: roughBucket,
         seed: matDef.seed ?? 7,
         px,
       });
@@ -443,32 +512,32 @@ export function buildWorldGroup(
       }
       mat = new THREE.MeshStandardMaterial({
         map: tex,
-        roughness: rough,
+        roughness: roughBucket,
         metalness: 0,
       });
     }
 
-    if (isTerrainVertexColor && matDef.color2) {
+    if (useVertexColor) {
       mat.vertexColors = true;
       mat.color.set('#ffffff');
     }
 
-    if (typeof matDef.opacity === 'number' && matDef.opacity < 0.999) {
+    if (opBucket < 0.999) {
       mat.transparent = true;
-      mat.opacity = matDef.opacity;
+      mat.opacity = opBucket;
     }
 
-    if (matDef.emissive) {
+    if (matDef.emissive && (matDef.emissive.intensity > 0 || (matDef.emissive.night ?? 0) > 0)) {
       mat.emissive = new THREE.Color(matDef.emissive.color);
-      const base = matDef.emissive.intensity;
-      const nightExtra = matDef.emissive.night ?? 0;
+      const base = isFlat ? Number(matDef.emissive.intensity.toFixed(1)) : matDef.emissive.intensity;
+      const nightExtra = isFlat ? Number((matDef.emissive.night ?? 0).toFixed(1)) : (matDef.emissive.night ?? 0);
       mat.emissiveIntensity = base + (hour === 'night' ? nightExtra : 0);
       emissiveRecords.push({ mat, base, night: nightExtra });
     }
 
     if (matDef.sway && matDef.sway.amp > 0) {
-      const swayAmp = matDef.sway.amp;
-      const swaySpeed = matDef.sway.speed;
+      const swayAmp = isFlat ? Number(matDef.sway.amp.toFixed(2)) : matDef.sway.amp;
+      const swaySpeed = isFlat ? Number(matDef.sway.speed.toFixed(1)) : matDef.sway.speed;
       mat.onBeforeCompile = (shader) => {
         shader.uniforms.uSwayTime = sharedTime;
         shader.uniforms.uSwayAmp = { value: swayAmp };
@@ -491,13 +560,24 @@ export function buildWorldGroup(
     return mat;
   };
 
+  interface BucketItem {
+    rawGeo: THREE.BufferGeometry;
+    matrixArr: readonly number[];
+    matDef: MaterialDef;
+    tint: number;
+    color2Mix: number;
+  }
+
   interface BatchBucket {
-    mat: THREE.Material;
+    matId: string;
+    sampleMatDef: MaterialDef;
+    isFlat: boolean;
+    isTerrainVC: boolean;
+    hasTint: boolean;
     cast: boolean;
     receive: boolean;
     ink: boolean;
-    needColor: boolean;
-    geos: THREE.BufferGeometry[];
+    items: BucketItem[];
   }
   const buckets = new Map<string, BatchBucket>();
 
@@ -508,23 +588,38 @@ export function buildWorldGroup(
     ink: boolean,
     isTerrainColor: boolean,
     rawGeo: THREE.BufferGeometry,
-    matrixArr: readonly number[]
+    matrixArr: readonly number[],
+    tint: number,
+    color2Mix: number
   ) => {
     const matDef = def.materials[matId] ?? { color: '#9aa0a6' };
-    const mat = getMaterial(matId, isTerrainColor && Boolean(matDef.color2));
-    const needColor = isTerrainColor && Boolean(matDef.color2);
-    const bucketKey = `${matId}|${cast ? 1 : 0}|${receive ? 1 : 0}|${ink ? 1 : 0}|${needColor ? 1 : 0}`;
+    const isFlat = (matDef.pattern ?? 'none') === 'none';
+    const isTerrainVC = isTerrainColor && Boolean(matDef.color2);
+    const bucketKey = shadingClassKey(matId, matDef, cast, receive, ink, isTerrainVC);
     let bucket = buckets.get(bucketKey);
     if (!bucket) {
-      bucket = { mat, cast, receive, ink, needColor, geos: [] };
+      bucket = {
+        matId,
+        sampleMatDef: matDef,
+        isFlat,
+        isTerrainVC,
+        hasTint: false,
+        cast,
+        receive,
+        ink,
+        items: [],
+      };
       buckets.set(bucketKey, bucket);
     }
-    bucket.geos.push(normalizeGeometry(rawGeo, matrixArr, needColor));
+    if (Math.abs(tint) > 1e-6) bucket.hasTint = true;
+    bucket.items.push({ rawGeo, matrixArr, matDef, tint, color2Mix });
   };
 
   for (const piece of expanded.pieces) {
     const matDef = def.materials[piece.matId] ?? { color: '#9aa0a6' };
     const tileScale = matDef.scale ?? 2;
+    const pTint = piece.tint ?? 0;
+    const pMix = piece.color2Mix ?? 0;
 
     if (piece.params.kind === 'prim') {
       const geo = makePrimGeometry(piece.params, tileScale);
@@ -536,7 +631,9 @@ export function buildWorldGroup(
         inkOk,
         false,
         geo,
-        piece.matrix
+        piece.matrix,
+        pTint,
+        pMix
       );
       continue;
     }
@@ -557,7 +654,9 @@ export function buildWorldGroup(
         piece.flags.ink,
         false,
         bodyGeo,
-        piece.matrix
+        piece.matrix,
+        pTint,
+        0
       );
       if (capMat) {
         const capScale = def.materials[capMat]?.scale ?? 2;
@@ -574,7 +673,9 @@ export function buildWorldGroup(
           piece.flags.ink,
           false,
           capGeo,
-          piece.matrix
+          piece.matrix,
+          pTint,
+          0
         );
       }
       continue;
@@ -589,7 +690,9 @@ export function buildWorldGroup(
         false,
         false,
         geo,
-        piece.matrix
+        piece.matrix,
+        pTint,
+        0
       );
       continue;
     }
@@ -603,20 +706,35 @@ export function buildWorldGroup(
         false,
         true,
         geo,
-        piece.matrix
+        piece.matrix,
+        pTint,
+        0
       );
     }
   }
 
   for (const bucket of buckets.values()) {
-    if (bucket.geos.length === 0) continue;
-    const merged = bucket.geos.length === 1 ? bucket.geos[0] : mergeGeometries(bucket.geos, false);
-    if (bucket.geos.length > 1) {
-      for (const g of bucket.geos) g.dispose();
+    if (bucket.items.length === 0) continue;
+    const needColor = bucket.isFlat || bucket.isTerrainVC || bucket.hasTint;
+    const mat = getMaterial(bucket.matId, bucket.sampleMatDef, bucket.isFlat, needColor);
+    const geos = bucket.items.map((it) =>
+      normalizeGeometry(
+        it.rawGeo,
+        it.matrixArr,
+        needColor,
+        bucket.isFlat,
+        it.matDef,
+        it.tint,
+        it.color2Mix
+      )
+    );
+    const merged = geos.length === 1 ? geos[0] : mergeGeometries(geos, false);
+    if (geos.length > 1) {
+      for (const g of geos) g.dispose();
     }
     if (!merged) continue;
     createdGeos.push(merged);
-    const mesh = new THREE.Mesh(merged, bucket.mat);
+    const mesh = new THREE.Mesh(merged, mat);
     mesh.castShadow = bucket.cast;
     mesh.receiveShadow = bucket.receive;
     if (!bucket.ink) {

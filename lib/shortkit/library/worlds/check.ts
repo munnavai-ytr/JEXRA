@@ -1,3 +1,4 @@
+import { hexColorDist } from './color';
 import {
   expandWorld,
   isSimplePolygon,
@@ -5,10 +6,13 @@ import {
   matIdentity,
   matMul,
   sampleTerrainHeight,
+  shadingClassKey,
   transformBoxToAABB,
   wallPieces,
   type AABB,
 } from './expand';
+import { ensureBuiltinGenerators, resolveRefs } from './generators';
+import { recolorWithPalette, resolveMaterialPresets } from './materialPresets';
 import {
   WORLD_LIMITS,
   WorldDefLooseSchema,
@@ -73,6 +77,33 @@ function collectUsedMats(nodes: readonly WorldNode[], out = new Set<string>()): 
     else if (n.t === 'array' || n.t === 'scatter') collectUsedMats([n.child], out);
   }
   return out;
+}
+
+function countMatUsage(nodes: readonly WorldNode[], counts = new Map<string, number>()): Map<string, number> {
+  const bump = (id?: string) => {
+    if (!id) return;
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  };
+  for (const n of nodes) {
+    if ('mat' in n && typeof n.mat === 'string') bump(n.mat);
+    if (n.t === 'extrude') bump(n.capMat);
+    if (n.t === 'wall') bump(n.trimMat);
+    if (n.t === 'roof') bump(n.ridgeMat);
+    if (n.t === 'group') countMatUsage(n.children, counts);
+    else if (n.t === 'array' || n.t === 'scatter') countMatUsage([n.child], counts);
+  }
+  return counts;
+}
+
+function replaceMatRefInNodes(nodes: WorldNode[], fromId: string, toId: string): void {
+  for (const n of nodes) {
+    if ('mat' in n && n.mat === fromId) n.mat = toId;
+    if (n.t === 'extrude' && n.capMat === fromId) n.capMat = toId;
+    if (n.t === 'wall' && n.trimMat === fromId) n.trimMat = toId;
+    if (n.t === 'roof' && n.ridgeMat === fromId) n.ridgeMat = toId;
+    if (n.t === 'group') replaceMatRefInNodes(n.children, fromId, toId);
+    else if (n.t === 'array' || n.t === 'scatter') replaceMatRefInNodes([n.child], fromId, toId);
+  }
 }
 
 function estimateNodeWorldYRange(node: WorldNode, parentM: number[]): [number, number] | null {
@@ -151,6 +182,7 @@ function estimateNodeWorldYRange(node: WorldNode, parentM: number[]): [number, n
     }
     case 'water':
     case 'backdrop':
+    case 'prop':
     case 'ref':
       return null;
   }
@@ -233,9 +265,32 @@ export function checkWorld(raw: unknown): CheckWorldResult {
     };
   }
 
-  const world = cloneWorld(pre.data);
+  ensureBuiltinGenerators();
+  let world = cloneWorld(pre.data as WorldDef);
   const fixed: WorldIssue[] = [];
   const issues: WorldIssue[] = [];
+
+  // 0a. Resolve generator `ref` and static `prop` nodes first
+  const hasRefOrProp = (nodes: readonly WorldNode[]): boolean =>
+    nodes.some(
+      (n) =>
+        n.t === 'ref' ||
+        n.t === 'prop' ||
+        (n.t === 'group' && hasRefOrProp(n.children)) ||
+        ((n.t === 'array' || n.t === 'scatter') && hasRefOrProp([n.child]))
+    );
+  if (hasRefOrProp(world.nodes)) {
+    const resolved = resolveRefs(world);
+    world = resolved.world;
+    fixed.push(...resolved.fixed);
+    issues.push(...resolved.issues);
+  }
+
+  // 0b. Resolve material presets + palette role recoloring
+  world = resolveMaterialPresets(world);
+  if (world.palette) {
+    world = recolorWithPalette(world);
+  }
 
   // 1. Material fallback repair
   const matKeys = new Set(Object.keys(world.materials));
@@ -472,6 +527,112 @@ export function checkWorld(raw: unknown): CheckWorldResult {
   };
 
   world.nodes = sanitizeNodes(world.nodes, matIdentity(), 'nodes');
+
+  // 2b. Material / patterned / shading-class caps with MAT_MERGED auto-repair
+  const usage = countMatUsage(world.nodes);
+  // First drop unused materials if over maxMaterials
+  if (Object.keys(world.materials).length > WORLD_LIMITS.maxMaterials) {
+    for (const k of Object.keys(world.materials)) {
+      if (Object.keys(world.materials).length <= WORLD_LIMITS.maxMaterials) break;
+      if ((usage.get(k) ?? 0) === 0) {
+        delete world.materials[k];
+        fixed.push({
+          code: 'MAT_MERGED',
+          severity: 'fix',
+          path: `materials.${k}`,
+          message: `Dropped unused material "${k}" to stay within maxMaterials (${WORLD_LIMITS.maxMaterials}).`,
+        });
+      }
+    }
+  }
+  // If still over maxMaterials, merge nearest-color pair
+  while (Object.keys(world.materials).length > WORLD_LIMITS.maxMaterials) {
+    const keys = Object.keys(world.materials);
+    let bestA = keys[0]!;
+    let bestB = keys[1]!;
+    let bestDist = Infinity;
+    for (let i = 0; i < keys.length; i++) {
+      for (let j = i + 1; j < keys.length; j++) {
+        const ma = world.materials[keys[i]!]!;
+        const mb = world.materials[keys[j]!]!;
+        const d = hexColorDist(ma.color, mb.color) + ((ma.pattern ?? 'none') === (mb.pattern ?? 'none') ? 0 : 0.35);
+        if (d < bestDist) {
+          bestDist = d;
+          bestA = keys[i]!;
+          bestB = keys[j]!;
+        }
+      }
+    }
+    const useA = usage.get(bestA) ?? 0;
+    const useB = usage.get(bestB) ?? 0;
+    const keep = useA >= useB ? bestA : bestB;
+    const drop = keep === bestA ? bestB : bestA;
+    replaceMatRefInNodes(world.nodes, drop, keep);
+    usage.set(keep, useA + useB);
+    usage.delete(drop);
+    delete world.materials[drop];
+    fixed.push({
+      code: 'MAT_MERGED',
+      severity: 'fix',
+      path: `materials.${drop}`,
+      message: `Merged material "${drop}" into nearest match "${keep}" to stay within maxMaterials (${WORLD_LIMITS.maxMaterials}).`,
+    });
+  }
+
+  // Patterned cap (maxPatterned = 10): drop least-used patterns to 'none'
+  const patKeys = Object.keys(world.materials)
+    .filter((k) => {
+      const pat = world.materials[k]?.pattern;
+      return pat !== undefined && pat !== 'none' && (usage.get(k) ?? 0) > 0;
+    })
+    .sort((a, b) => (usage.get(a) ?? 0) - (usage.get(b) ?? 0));
+  while (patKeys.length > WORLD_LIMITS.maxPatterned) {
+    const k = patKeys.shift()!;
+    world.materials[k] = { ...world.materials[k]!, pattern: 'none' };
+    fixed.push({
+      code: 'MAT_MERGED',
+      severity: 'fix',
+      path: `materials.${k}.pattern`,
+      message: `Flattened pattern on "${k}" to stay within maxPatterned (${WORLD_LIMITS.maxPatterned}).`,
+    });
+  }
+
+  // Shading-class cap (maxShadingClasses = 12): snap least-used flat rough/opacity buckets to top class
+  const getFlatClassCounts = () => {
+    const map = new Map<string, { count: number; matIds: string[]; rough: number; opacity: number }>();
+    for (const [id, m] of Object.entries(world.materials)) {
+      if ((m.pattern ?? 'none') !== 'none') continue;
+      const u = usage.get(id) ?? 0;
+      if (u <= 0) continue;
+      const key = shadingClassKey(id, m, true, true, true, false);
+      const entry = map.get(key) ?? { count: 0, matIds: [], rough: Math.round((m.rough ?? 0.78) * 4) / 4, opacity: 1 };
+      entry.count += u;
+      entry.matIds.push(id);
+      map.set(key, entry);
+    }
+    return map;
+  };
+  let scGuard = 0;
+  while (scGuard < 24) {
+    scGuard += 1;
+    const classes = getFlatClassCounts();
+    if (classes.size <= WORLD_LIMITS.maxShadingClasses) break;
+    const sorted = [...classes.entries()].sort((a, b) => b[1].count - a[1].count);
+    const target = sorted[0]![1];
+    const least = sorted[sorted.length - 1]![1];
+    const matId = least.matIds[0]!;
+    world.materials[matId] = {
+      ...world.materials[matId]!,
+      rough: target.rough,
+      opacity: undefined,
+    };
+    fixed.push({
+      code: 'MAT_MERGED',
+      severity: 'fix',
+      path: `materials.${matId}`,
+      message: `Snapped shading class of "${matId}" to reduce draw calls within maxShadingClasses (${WORLD_LIMITS.maxShadingClasses}).`,
+    });
+  }
 
   // 3. Budget thinning if expanded world exceeds WORLD_LIMITS
   const collectThinTargets = (

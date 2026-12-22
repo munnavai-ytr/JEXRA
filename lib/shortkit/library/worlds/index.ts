@@ -10,10 +10,13 @@ export {
   WORLD_ID_RE,
   WORLD_LIGHTING_BASES,
   WORLD_LIMITS,
+  WORLD_NODE_TAGS,
   WORLD_PATTERNS,
   WORLD_PRIM_SHAPES,
   WORLD_SOURCES,
   WORLD_WEATHERS,
+  MaterialDefLooseSchema,
+  PaletteSchema,
   WorldDefLooseSchema,
   WorldDefSchema,
   WorldNodeLooseSchema,
@@ -31,7 +34,9 @@ export {
   type MaterialDef,
   type MaterialEmissiveDef,
   type MaterialSwayDef,
+  type Palette,
   type PrimNode,
+  type PropNode,
   type RefNode,
   type RoofNode,
   type ScatterNode,
@@ -56,8 +61,10 @@ export {
   type WorldLightingDef,
   type WorldNode,
   type WorldNodeBase,
+  type WorldNodeTag,
   type WorldPattern,
   type WorldPrimShape,
+  type WorldRecipe,
   type WorldSource,
   type WorldStats,
   type WorldWeather,
@@ -66,6 +73,44 @@ export {
 export { hashSeedString, valueNoise2D, worldRand } from './rand';
 export { drawPattern, type Canvas2DLike, type PatternSpec } from './patterns';
 export {
+  applyLinearTint,
+  countHueFamilies,
+  hexColorDist,
+  hexToHsl,
+  hexToLinear,
+  hexToSrgb,
+  hslToHex,
+  hslToRgb,
+  hueDistanceDeg,
+  linearChanToSrgb,
+  linearToHex,
+  mixHex,
+  rgbToHsl,
+  shiftHexLightness,
+  srgbChanToLinear,
+  srgbToHex,
+  type HSL,
+  type RGB,
+} from './color';
+export {
+  PALETTES,
+  PALETTE_IDS,
+  getPalette,
+  listPalettes,
+  resolvePalette,
+  type PaletteId,
+} from './palettes';
+export {
+  MATERIAL_PRESETS,
+  MATERIAL_PRESET_IDS,
+  getMaterialPreset,
+  listMaterialPresets,
+  recolorWithPalette,
+  resolveMaterialPresets,
+  type MaterialPreset,
+} from './materialPresets';
+export {
+  clampTint,
   computeSweepFrames,
   estimateTriangles,
   expandWorld,
@@ -76,6 +121,7 @@ export {
   matMul,
   polygonSignedArea2D,
   sampleTerrainHeight,
+  shadingClassKey,
   terrainHeights,
   transformBoxToAABB,
   transformPoint,
@@ -99,6 +145,41 @@ export {
   type WallPiecesResult,
   type WaterPiece,
 } from './expand';
+
+export {
+  describeAllGenerators,
+  describeGenerator,
+  ensureBuiltinGenerators,
+  getGenerator,
+  listGeneratorCategories,
+  listGenerators,
+  registerGenerator,
+  resolveRefs,
+  type GenCtx,
+  type GenOut,
+  type GeneratorCategory,
+  type GeneratorDef,
+  type ParamSpec,
+  type ResolveRefsResult,
+} from './generators';
+
+export {
+  PROPORTION_TABLE,
+  QUALITY_TARGETS,
+  scoreWorld,
+  type ProportionRule,
+  type QualityIssue,
+  type QualityParts,
+  type QualityReport,
+  type QualityTargets,
+} from './quality';
+
+export {
+  PatchOpSchema,
+  applyWorldPatch,
+  type ApplyPatchResult,
+  type PatchOp,
+} from './patch';
 
 export { checkWorld, type CheckWorldResult } from './check';
 export { buildWorldGroup, type BuildWorldOpts, type BuiltWorldGroup } from './build';

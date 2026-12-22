@@ -24,6 +24,10 @@ import {
   Sunrise,
   Trash2,
   Trees,
+  Boxes,
+  Sparkles,
+  Wrench,
+  Layers,
 } from 'lucide-react';
 import { getLabNote, saveLabNote } from '@/lib/lab/db';
 import {
@@ -64,6 +68,9 @@ import {
 import { CopyLabNotesButton } from './CopyLabNotesButton';
 import { LabOwnerGate } from './LabOwnerGate';
 import { LabTopBar } from './LabTopBar';
+import { WorldsGeneratorsTab } from './WorldsGeneratorsTab';
+import { WorldsPatchTab } from './WorldsPatchTab';
+import { WorldsQualityTab } from './WorldsQualityTab';
 
 interface OrbitState {
   target: V3;
@@ -173,9 +180,14 @@ function countWorldNodesByType(
 function WorldsLibraryInner() {
   const [worlds, setWorlds] = useState<WorldDef[]>(() => [...BUILTIN_WORLDS]);
   const [selectedId, setSelectedId] = useState<string>(sampleRoom.id);
+  const [activeTab, setActiveTab] = useState<'library' | 'generators' | 'quality' | 'patch'>('library');
   const [pastedWorld, setPastedWorld] = useState<WorldDef | null>(null);
+  const [previewSeq, setPreviewSeq] = useState<number>(0);
   const [hour, setHour] = useState<WorldHour>('afternoon');
-  const [weather, setWeather] = useState<WorldWeather>('clear');
+  const [weatherOverride, setWeatherOverride] = useState<{
+    worldId: string;
+    weather: WorldWeather;
+  } | null>(null);
   const [stillCamIdx, setStillCamIdx] = useState<number>(0);
   const [autoOrbit, setAutoOrbit] = useState<boolean>(false);
   const [showAnchors, setShowAnchors] = useState<boolean>(true);
@@ -183,7 +195,10 @@ function WorldsLibraryInner() {
   const [loadedKey, setLoadedKey] = useState<string>('');
   const [contextLost, setContextLost] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [storyTestResult, setStoryTestResult] = useState<CameraStoryTestResult | null>(null);
+  const [storyTestState, setStoryTestState] = useState<{
+    worldId: string;
+    result: CameraStoryTestResult;
+  } | null>(null);
   const [storyTestRunning, setStoryTestRunning] = useState<boolean>(false);
   const [storyToggleBusy, setStoryToggleBusy] = useState<string | null>(null);
   const [overlayCam, setOverlayCam] = useState<CamFrame>(() =>
@@ -210,7 +225,7 @@ function WorldsLibraryInner() {
   const orbitRef = useRef<OrbitState>(orbitFromCamera(overlayCam));
   const autoOrbitRef = useRef<boolean>(autoOrbit);
   const hourRef = useRef<WorldHour>(hour);
-  const weatherRef = useRef<WorldWeather>(weather);
+  const weatherRef = useRef<WorldWeather>('clear');
   const camBoxRef = useRef<WorldCameraBox>(worldCameraBox(sampleRoom));
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchDistRef = useRef<number | null>(null);
@@ -239,10 +254,25 @@ function WorldsLibraryInner() {
   const checkResult = useMemo(() => checkWorld(activeWorld), [activeWorld]);
   const cleanWorld = checkResult.world ?? activeWorld;
   const activeHour: WorldHour = cleanWorld.hours.includes(hour) ? hour : cleanWorld.hours[0];
+  const weather: WorldWeather =
+    weatherOverride?.worldId === cleanWorld.id
+      ? weatherOverride.weather
+      : (cleanWorld.lighting?.weather ?? 'clear');
+  const storyTestResult: CameraStoryTestResult | null =
+    storyTestState?.worldId === cleanWorld.id ? storyTestState.result : null;
+  const setWeather = useCallback(
+    (next: WorldWeather) => setWeatherOverride({ worldId: cleanWorld.id, weather: next }),
+    [cleanWorld.id]
+  );
+  const setStoryTestResult = useCallback(
+    (result: CameraStoryTestResult | null) =>
+      setStoryTestState(result ? { worldId: cleanWorld.id, result } : null),
+    [cleanWorld.id]
+  );
   const camBox = useMemo(() => worldCameraBox(cleanWorld), [cleanWorld]);
   const setDef = useMemo(() => worldToSetDef(cleanWorld), [cleanWorld]);
   const activeStillCamIdx = stillCamIdx < setDef.stillCams.length ? stillCamIdx : 0;
-  const previewKey = `${setDef.id}:${retrySeq}`;
+  const previewKey = `${setDef.id}:${retrySeq}:${previewSeq}`;
   const loading = loadedKey !== previewKey && !contextLost && !loadError;
 
   useEffect(() => {
@@ -257,11 +287,6 @@ function WorldsLibraryInner() {
     weatherRef.current = weather;
     setWeatherRef.current?.(weather);
   }, [weather]);
-
-  useEffect(() => {
-    setWeather(cleanWorld.lighting?.weather ?? 'clear');
-    setStoryTestResult(null);
-  }, [cleanWorld.id, cleanWorld.lighting?.weather]);
 
   useEffect(() => {
     camBoxRef.current = camBox;
@@ -494,21 +519,38 @@ function WorldsLibraryInner() {
     });
     setStillCamIdx(0);
     setPastedWorld(res.world);
+    setPreviewSeq((s) => s + 1);
   };
+
+  const handlePreviewOverride = useCallback((def: WorldDef) => {
+    setContextLost(false);
+    setLoadError(null);
+    setPastedWorld(def);
+    setStillCamIdx(0);
+    setPreviewSeq((s) => s + 1);
+  }, []);
+
+  const handleSaveCustomWorld = useCallback(
+    async (def: WorldDef) => {
+      const isBuiltin = BUILTIN_WORLDS.some((b) => b.id === def.id);
+      const saveId = isBuiltin ? `${def.id.slice(0, 18)}_user` : def.id;
+      const toSave: WorldDef = { ...def, id: saveId, source: 'user' };
+      const added = await importUserWorldsToStore([toSave]);
+      if (added.length > 0) {
+        await reloadWorlds();
+        setPastedWorld(null);
+        setSelectedId(added[0].id);
+        setStillCamIdx(0);
+        setActiveTab('library');
+        setPasteOpen(false);
+      }
+    },
+    [reloadWorlds]
+  );
 
   const handleSavePastedToLibrary = async () => {
     if (!pastedWorld) return;
-    const isBuiltin = BUILTIN_WORLDS.some((b) => b.id === pastedWorld.id);
-    const saveId = isBuiltin ? `${pastedWorld.id.slice(0, 18)}_user` : pastedWorld.id;
-    const toSave: WorldDef = { ...pastedWorld, id: saveId, source: 'user' };
-    const added = await importUserWorldsToStore([toSave]);
-    if (added.length > 0) {
-      await reloadWorlds();
-      setPastedWorld(null);
-      setSelectedId(added[0].id);
-      setStillCamIdx(0);
-      setPasteOpen(false);
-    }
+    await handleSaveCustomWorld(pastedWorld);
   };
 
   const handleDeleteUserWorld = async (id: string) => {
@@ -858,8 +900,56 @@ function WorldsLibraryInner() {
           </div>
         </div>
 
-        {/* Right column: Worlds list, stats, anchor info, JSON tester, notes */}
+        {/* Right column: tabs + Worlds list, stats, anchor info, JSON tester, notes */}
         <div className="space-y-4">
+          <div className="flex flex-wrap gap-1.5 p-1.5 rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)]">
+            {[
+              { id: 'library', label: 'Library', Icon: Layers },
+              { id: 'generators', label: 'Generators', Icon: Boxes },
+              { id: 'quality', label: 'Quality', Icon: Sparkles },
+              { id: 'patch', label: 'Patch', Icon: Wrench },
+            ].map(({ id, label, Icon }) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActiveTab(id as 'library' | 'generators' | 'quality' | 'patch')}
+                className={`flex-1 min-w-[82px] min-h-[38px] px-3 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
+                  activeTab === id
+                    ? 'jexra-gradient'
+                    : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
+
+          {activeTab === 'generators' && (
+            <WorldsGeneratorsTab
+              onPreviewWorld={handlePreviewOverride}
+              onSaveWorld={handleSaveCustomWorld}
+            />
+          )}
+
+          {activeTab === 'quality' && (
+            <WorldsQualityTab
+              world={cleanWorld}
+              onPreviewWorld={handlePreviewOverride}
+              onSaveWorld={handleSaveCustomWorld}
+            />
+          )}
+
+          {activeTab === 'patch' && (
+            <WorldsPatchTab
+              world={cleanWorld}
+              onPreviewWorld={handlePreviewOverride}
+              onSaveWorld={handleSaveCustomWorld}
+            />
+          )}
+
+          {activeTab === 'library' && (
+          <>
           {/* World picker grid */}
           <section className="rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3">
             <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1210,6 +1300,8 @@ function WorldsLibraryInner() {
               Save note
             </button>
           </section>
+          </>
+          )}
         </div>
       </div>
     </div>

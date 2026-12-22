@@ -86,6 +86,52 @@ export interface Piece {
   matrix: number[];
   params: PieceParams;
   flags: PieceFlags;
+  tint?: number;
+  color2Mix?: number;
+  tag?: string;
+}
+
+/**
+ * Pure draw-batch key combining material shading class and mesh flags.
+ * Flat (non-patterned) materials share batches across colors using vertex colors.
+ */
+export function shadingClassKey(
+  matId: string,
+  matDef: {
+    pattern?: string;
+    rough?: number;
+    opacity?: number;
+    emissive?: { color: string; intensity: number; night?: number };
+    sway?: { amp: number; speed: number };
+  },
+  cast: boolean,
+  receive: boolean,
+  ink: boolean,
+  isTerrainVC = false
+): string {
+  const c = cast ? 1 : 0;
+  const rx = receive ? 1 : 0;
+  const i = ink ? 1 : 0;
+  const pattern = matDef.pattern ?? 'none';
+  if (pattern !== 'none') {
+    return `pat|${matId}|c:${c}|rx:${rx}|i:${i}${isTerrainVC ? '|tc:1' : ''}`;
+  }
+  const roughBucket = Math.round((matDef.rough ?? 0.78) * 4) / 4;
+  const op = matDef.opacity ?? 1;
+  const opBucket = op < 0.999 ? Math.round(op * 10) / 10 : 1;
+  const emKey =
+    matDef.emissive && (matDef.emissive.intensity > 0 || (matDef.emissive.night ?? 0) > 0)
+      ? `${matDef.emissive.color.toLowerCase()}:${matDef.emissive.intensity.toFixed(1)}:${(matDef.emissive.night ?? 0).toFixed(1)}`
+      : 'none';
+  const swayKey =
+    matDef.sway && matDef.sway.amp > 0
+      ? `${matDef.sway.amp.toFixed(2)}:${matDef.sway.speed.toFixed(1)}`
+      : '0';
+  return `flat|em:${emKey}|r:${roughBucket.toFixed(2)}|op:${opBucket.toFixed(1)}|sw:${swayKey}|c:${c}|rx:${rx}|i:${i}`;
+}
+
+export function clampTint(t: number): number {
+  return Math.max(-0.12, Math.min(0.12, t));
 }
 
 export interface LightPiece {
@@ -836,12 +882,22 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
     return null;
   };
 
-  const expandNode = (node: WorldNode, parentM: number[], path: string) => {
+  const expandNode = (
+    node: WorldNode,
+    parentM: number[],
+    path: string,
+    parentTint = 0,
+    parentTag?: string
+  ) => {
     const worldM = matMul(parentM, nodeTransformMatrix(node));
+    const curTint = clampTint(parentTint + (node.tint ?? 0));
+    const curTag = node.tag ?? parentTag;
 
     switch (node.t) {
       case 'group': {
-        node.children.forEach((c, idx) => expandNode(c, worldM, `${path}.children[${idx}]`));
+        node.children.forEach((c, idx) =>
+          expandNode(c, worldM, `${path}.children[${idx}]`, curTint, curTag)
+        );
         return;
       }
 
@@ -851,7 +907,7 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
           receive: node.receive ?? true,
           ink: node.ink ?? node.shape !== 'plane',
         };
-        pieces.push({
+        const piece: Piece = {
           shape: node.shape,
           matId: node.mat,
           matrix: worldM,
@@ -863,7 +919,11 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
             profile: node.profile ? node.profile.map((p) => [...p]) : undefined,
           },
           flags,
-        });
+        };
+        if (Math.abs(curTint) > 1e-6) piece.tint = curTint;
+        if (node.color2Mix !== undefined && node.color2Mix > 0) piece.color2Mix = node.color2Mix;
+        if (curTag) piece.tag = curTag;
+        pieces.push(piece);
         if (isPrimSolid(node)) {
           const [minL, maxL] = primLocalBounds(node);
           solids.push(transformBoxToAABB(worldM, minL, maxL));
@@ -875,7 +935,7 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
         const ex = node as ExtrudeNode;
         const tri = triangulatePolygon(ex.outline);
         if (!tri.ok) return;
-        pieces.push({
+        const piece: Piece = {
           shape: 'extrude',
           matId: ex.mat,
           matrix: worldM,
@@ -888,7 +948,10 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
             bevel: ex.bevel ?? 0,
           },
           flags: { cast: true, receive: true, ink: true },
-        });
+        };
+        if (Math.abs(curTint) > 1e-6) piece.tint = curTint;
+        if (curTag) piece.tag = curTag;
+        pieces.push(piece);
         let minX = Infinity;
         let minZ = Infinity;
         let maxX = -Infinity;
@@ -907,7 +970,7 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
         const sw = node as SweepNode;
         const frames = computeSweepFrames(sw);
         if (frames.length < 2) return;
-        pieces.push({
+        const piece: Piece = {
           shape: 'sweep',
           matId: sw.mat,
           matrix: worldM,
@@ -919,13 +982,16 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
             frames,
           },
           flags: { cast: false, receive: true, ink: false },
-        });
+        };
+        if (Math.abs(curTint) > 1e-6) piece.tint = curTint;
+        if (curTag) piece.tag = curTag;
+        pieces.push(piece);
         return;
       }
 
       case 'terrain': {
         const tr = node as TerrainNode;
-        pieces.push({
+        const piece: Piece = {
           shape: 'terrain',
           matId: tr.mat,
           matrix: worldM,
@@ -937,7 +1003,10 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
             heights: terrainHeights(tr),
           },
           flags: { cast: false, receive: true, ink: false },
-        });
+        };
+        if (Math.abs(curTint) > 1e-6) piece.tint = curTint;
+        if (curTag) piece.tag = curTag;
+        pieces.push(piece);
         return;
       }
 
@@ -950,13 +1019,16 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
         );
         for (const b of wp.wallBoxes) {
           const boxM = matMul(wallBaseM, matFromTRS([b.uCenter, b.yCenter, 0], [0, 0, 0], 1));
-          pieces.push({
+          const bp: Piece = {
             shape: 'box',
             matId: w.mat,
             matrix: boxM,
             params: { kind: 'prim', shape: 'box', size: [b.width, b.height, b.depth] },
             flags: { cast: true, receive: true, ink: true },
-          });
+          };
+          if (Math.abs(curTint) > 1e-6) bp.tint = curTint;
+          if (curTag) bp.tag = curTag;
+          pieces.push(bp);
           solids.push(
             transformBoxToAABB(
               boxM,
@@ -968,13 +1040,16 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
         if (w.trimMat) {
           for (const tb of wp.trimBoxes) {
             const trimM = matMul(wallBaseM, matFromTRS([tb.uCenter, tb.yCenter, 0], [0, 0, 0], 1));
-            pieces.push({
+            const tp: Piece = {
               shape: 'rbox',
               matId: w.trimMat,
               matrix: trimM,
               params: { kind: 'prim', shape: 'rbox', size: [tb.width, tb.height, tb.depth], round: 0.015 },
               flags: { cast: true, receive: true, ink: true },
-            });
+            };
+            if (Math.abs(curTint) > 1e-6) tp.tint = curTint;
+            if (curTag) tp.tag = curTag;
+            pieces.push(tp);
           }
         }
         return;
@@ -990,13 +1065,16 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
 
         if (rf.kind === 'flat') {
           const m = matMul(worldM, matFromTRS([cx, rf.baseY + thickness * 0.5, cz], [0, 0, 0], 1));
-          pieces.push({
+          const p: Piece = {
             shape: 'rbox',
             matId: rf.mat,
             matrix: m,
             params: { kind: 'prim', shape: 'rbox', size: [W, thickness, D], round: 0.03 },
             flags: { cast: true, receive: true, ink: true },
-          });
+          };
+          if (Math.abs(curTint) > 1e-6) p.tint = curTint;
+          if (curTag) p.tag = curTag;
+          pieces.push(p);
           solids.push(transformBoxToAABB(m, [-W * 0.5, -thickness * 0.5, -D * 0.5], [W * 0.5, thickness * 0.5, D * 0.5]));
           return;
         }
@@ -1005,13 +1083,16 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
           const slopeLen = Math.hypot(D, rf.rise);
           const angle = Math.atan2(rf.rise, D);
           const m = matMul(worldM, matFromTRS([cx, rf.baseY + rf.rise * 0.5, cz], [angle, 0, 0], 1));
-          pieces.push({
+          const p: Piece = {
             shape: 'rbox',
             matId: rf.mat,
             matrix: m,
             params: { kind: 'prim', shape: 'rbox', size: [W, thickness, slopeLen], round: 0.03 },
             flags: { cast: true, receive: true, ink: true },
-          });
+          };
+          if (Math.abs(curTint) > 1e-6) p.tint = curTint;
+          if (curTag) p.tag = curTag;
+          pieces.push(p);
           solids.push(transformBoxToAABB(worldM, [cx - W * 0.5, rf.baseY, cz - D * 0.5], [cx + W * 0.5, rf.baseY + rf.rise, cz + D * 0.5]));
           return;
         }
@@ -1022,31 +1103,41 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
           const angle = Math.atan2(rf.rise, halfD);
           const m1 = matMul(worldM, matFromTRS([cx, rf.baseY + rf.rise * 0.5, cz - halfD * 0.5], [-angle, 0, 0], 1));
           const m2 = matMul(worldM, matFromTRS([cx, rf.baseY + rf.rise * 0.5, cz + halfD * 0.5], [angle, 0, 0], 1));
-          pieces.push(
-            {
-              shape: 'rbox',
-              matId: rf.mat,
-              matrix: m1,
-              params: { kind: 'prim', shape: 'rbox', size: [W, thickness, slopeLen], round: 0.03 },
-              flags: { cast: true, receive: true, ink: true },
-            },
-            {
-              shape: 'rbox',
-              matId: rf.mat,
-              matrix: m2,
-              params: { kind: 'prim', shape: 'rbox', size: [W, thickness, slopeLen], round: 0.03 },
-              flags: { cast: true, receive: true, ink: true },
-            }
-          );
+          const p1: Piece = {
+            shape: 'rbox',
+            matId: rf.mat,
+            matrix: m1,
+            params: { kind: 'prim', shape: 'rbox', size: [W, thickness, slopeLen], round: 0.03 },
+            flags: { cast: true, receive: true, ink: true },
+          };
+          const p2: Piece = {
+            shape: 'rbox',
+            matId: rf.mat,
+            matrix: m2,
+            params: { kind: 'prim', shape: 'rbox', size: [W, thickness, slopeLen], round: 0.03 },
+            flags: { cast: true, receive: true, ink: true },
+          };
+          if (Math.abs(curTint) > 1e-6) {
+            p1.tint = curTint;
+            p2.tint = curTint;
+          }
+          if (curTag) {
+            p1.tag = curTag;
+            p2.tag = curTag;
+          }
+          pieces.push(p1, p2);
           if (rf.ridgeMat) {
             const rm = matMul(worldM, matFromTRS([cx, rf.baseY + rf.rise + 0.03, cz], [0, 0, 0], 1));
-            pieces.push({
+            const rp: Piece = {
               shape: 'rbox',
               matId: rf.ridgeMat,
               matrix: rm,
               params: { kind: 'prim', shape: 'rbox', size: [W + 0.06, 0.14, 0.18], round: 0.03 },
               flags: { cast: true, receive: true, ink: true },
-            });
+            };
+            if (Math.abs(curTint) > 1e-6) rp.tint = curTint;
+            if (curTag) rp.tag = curTag;
+            pieces.push(rp);
           }
           solids.push(transformBoxToAABB(worldM, [cx - W * 0.5, rf.baseY, cz - D * 0.5], [cx + W * 0.5, rf.baseY + rf.rise, cz + D * 0.5]));
           return;
@@ -1064,7 +1155,7 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
         const leftM = matMul(worldM, matFromTRS([cx - W * 0.25, rf.baseY + rf.rise * 0.5, cz], [0, 0, -pitch], 1));
         const rightM = matMul(worldM, matFromTRS([cx + W * 0.25, rf.baseY + rf.rise * 0.5, cz], [0, 0, pitch], 1));
 
-        pieces.push(
+        const hipFaces: Piece[] = [
           {
             shape: 'rbox',
             matId: rf.mat,
@@ -1092,12 +1183,17 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
             matrix: rightM,
             params: { kind: 'prim', shape: 'rbox', size: [slopeH, thickness, D * 0.92], round: 0.03 },
             flags: { cast: true, receive: true, ink: true },
-          }
-        );
+          },
+        ];
+        for (const hf of hipFaces) {
+          if (Math.abs(curTint) > 1e-6) hf.tint = curTint;
+          if (curTag) hf.tag = curTag;
+          pieces.push(hf);
+        }
 
         if (rf.ridgeMat) {
           const rm = matMul(worldM, matFromTRS([cx, rf.baseY + rf.rise + 0.04, cz], [0, 0, 0], 1));
-          pieces.push({
+          const rp: Piece = {
             shape: 'rbox',
             matId: rf.ridgeMat,
             matrix: rm,
@@ -1108,7 +1204,10 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
               round: 0.03,
             },
             flags: { cast: true, receive: true, ink: true },
-          });
+          };
+          if (Math.abs(curTint) > 1e-6) rp.tint = curTint;
+          if (curTag) rp.tag = curTag;
+          pieces.push(rp);
         }
         solids.push(transformBoxToAABB(worldM, [cx - W * 0.5, rf.baseY, cz - D * 0.5], [cx + W * 0.5, rf.baseY + rf.rise, cz + D * 0.5]));
         return;
@@ -1122,13 +1221,16 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
           const zc = i * st.run + st.run * 0.5;
           const yc = h * 0.5;
           const stepM = matMul(dirM, matFromTRS([0, yc, zc], [0, 0, 0], 1));
-          pieces.push({
+          const sp: Piece = {
             shape: 'rbox',
             matId: st.mat,
             matrix: stepM,
             params: { kind: 'prim', shape: 'rbox', size: [st.width, h, st.run], round: 0.015 },
             flags: { cast: true, receive: true, ink: true },
-          });
+          };
+          if (Math.abs(curTint) > 1e-6) sp.tint = curTint;
+          if (curTag) sp.tag = curTag;
+          pieces.push(sp);
           solids.push(
             transformBoxToAABB(
               stepM,
@@ -1146,6 +1248,7 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
         const jPos = arr.jitter?.pos ?? 0;
         const jRot = arr.jitter?.rot ?? 0;
         const jScale = arr.jitter?.scale ?? 0;
+        const jTint = arr.jitter?.tint ?? 0;
 
         const emitInstance = (idx: number, lx: number, ly: number, lz: number, yaw = 0) => {
           const dx = jPos > 0 ? (worldRand(jSeed, idx, 1) - 0.5) * 2 * jPos : 0;
@@ -1153,11 +1256,12 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
           const dz = jPos > 0 ? (worldRand(jSeed, idx, 3) - 0.5) * 2 * jPos : 0;
           const dry = jRot > 0 ? (worldRand(jSeed, idx, 4) - 0.5) * 2 * jRot : 0;
           const sc = jScale > 0 ? 1 + (worldRand(jSeed, idx, 5) - 0.5) * 2 * jScale : 1;
+          const dt = jTint > 0 ? (worldRand(jSeed, idx, 6) - 0.5) * 2 * jTint : 0;
           const instM = matMul(
             worldM,
             matFromTRS([lx + dx, ly + dy, lz + dz], [0, yaw + dry, 0], sc)
           );
-          expandNode(arr.child, instM, `${path}.array[${idx}]`);
+          expandNode(arr.child, instM, `${path}.array[${idx}]`, clampTint(curTint + dt), curTag);
         };
 
         if (arr.kind === 'linear') {
@@ -1238,9 +1342,11 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
           const yaw = sc.yaw ? worldRand(sc.seed, attempt, 3) * Math.PI * 2 : 0;
           const [sMin, sMax] = sc.scale ?? [1, 1];
           const sVal = sMin + worldRand(sc.seed, attempt, 4) * (sMax - sMin);
+          const jTint = sc.jitter?.tint ?? 0;
+          const dt = jTint > 0 ? (worldRand(sc.seed, attempt, 5) - 0.5) * 2 * jTint : 0;
 
           const instM = matMul(worldM, matFromTRS([lx, localY, lz], [0, yaw, 0], sVal));
-          expandNode(sc.child, instM, `${path}.scatter[${idx}]`);
+          expandNode(sc.child, instM, `${path}.scatter[${idx}]`, clampTint(curTint + dt), curTag);
         }
         return;
       }
@@ -1316,19 +1422,29 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
         return;
       }
 
+      case 'prop': {
+        warnings.push({
+          code: 'UNKNOWN_PROP',
+          severity: 'warning',
+          path,
+          message: `Static prop "${node.prop}" was not resolved prior to expandWorld.`,
+        });
+        return;
+      }
+
       case 'ref': {
         warnings.push({
           code: 'GENERATOR_UNAVAILABLE',
           severity: 'warning',
           path,
-          message: `Generator ref "${node.gen}" is skipped in E5a (available in E6).`,
+          message: `Generator ref "${node.gen ?? node.generator ?? '?'}" was not resolved prior to expandWorld.`,
         });
       }
     }
   };
 
   const ident = matIdentity();
-  def.nodes.forEach((n, idx) => expandNode(n, ident, `nodes[${idx}]`));
+  def.nodes.forEach((n, idx) => expandNode(n, ident, `nodes[${idx}]`, 0, undefined));
 
   // Enforce maxRealLights (4 active lights sorted by highest intensity)
   const sortedLightIndices = rawLights
@@ -1352,15 +1468,23 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
 
   let triangles = 0;
   const drawBuckets = new Set<string>();
+  const flatClasses = new Set<string>();
+  const patternedMats = new Set<string>();
   for (const p of pieces) {
     triangles += estimateTriangles(p);
-    drawBuckets.add(
-      `${p.matId}|${p.flags.cast ? 1 : 0}|${p.flags.receive ? 1 : 0}|${p.flags.ink ? 1 : 0}`
-    );
+    const matDef = def.materials[p.matId] ?? { color: '#9aa0a6' };
+    const isTerrainVC = p.params.kind === 'terrain' && Boolean(matDef.color2);
+    const inkOk = p.flags.ink && p.shape !== 'plane';
+    const key = shadingClassKey(p.matId, matDef, p.flags.cast, p.flags.receive, inkOk, isTerrainVC);
+    drawBuckets.add(key);
+    if ((matDef.pattern ?? 'none') !== 'none') patternedMats.add(p.matId);
+    else flatClasses.add(key);
     if (p.params.kind === 'extrude' && p.params.capMatId) {
-      drawBuckets.add(
-        `${p.params.capMatId}|${p.flags.cast ? 1 : 0}|${p.flags.receive ? 1 : 0}|${p.flags.ink ? 1 : 0}`
-      );
+      const capDef = def.materials[p.params.capMatId] ?? { color: '#9aa0a6' };
+      const capKey = shadingClassKey(p.params.capMatId, capDef, p.flags.cast, p.flags.receive, p.flags.ink, false);
+      drawBuckets.add(capKey);
+      if ((capDef.pattern ?? 'none') !== 'none') patternedMats.add(p.params.capMatId);
+      else flatClasses.add(capKey);
     }
   }
 
@@ -1377,6 +1501,8 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
     materials: Object.keys(def.materials).length,
     lights: lights.filter((l) => l.active).length,
     draws: drawBuckets.size + waters.length + backdrops.length,
+    shadingClasses: flatClasses.size,
+    patterned: patternedMats.size,
   };
 
   return {

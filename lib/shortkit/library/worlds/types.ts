@@ -65,7 +65,9 @@ export const WORLD_LIMITS = {
   minAnchors: 2,
   maxAnchors: 16,
   minMaterials: 1,
-  maxMaterials: 12,
+  maxMaterials: 32, // updated in E6a
+  maxShadingClasses: 12,
+  maxPatterned: 10,
   maxStillCams: 6,
   maxPieces: 700,
   maxTriangles: 150_000,
@@ -82,9 +84,62 @@ export const WORLD_LIMITS = {
   maxWater: 2,
   maxBackdrop: 2,
   maxBackdropTris: 4000,
+  maxRefs: 40,
+  maxRefDepth: 3,
+  maxPatchOps: 40,
   minY: -0.3,
   maxY: 40,
 } as const;
+
+export const WORLD_NODE_TAGS = [
+  'door',
+  'window',
+  'table',
+  'chair',
+  'bed',
+  'sofa',
+  'counter',
+  'car',
+  'lamp',
+  'tree',
+  'building',
+  'fence',
+  'bench',
+  'stairs',
+  'roofEdge',
+] as const;
+export type WorldNodeTag = (typeof WORLD_NODE_TAGS)[number];
+
+export interface Palette {
+  id: string;
+  name: string;
+  base: string;
+  base2: string;
+  trim: string;
+  roof: string;
+  accent: string;
+  accent2: string;
+  ground: string;
+  ground2: string;
+  foliage: string;
+  foliage2: string;
+  wood: string;
+  metal: string;
+  glass: string;
+  glow: string;
+  sky: string;
+}
+
+export interface WorldRecipe {
+  generator: string;
+  params?: Record<string, unknown>;
+  seed: number;
+  palette?: string | Palette;
+  pos?: V3;
+  rot?: V3;
+  scale?: number;
+  anchors?: boolean;
+}
 
 export interface MaterialEmissiveDef {
   color: string;
@@ -107,6 +162,8 @@ export interface MaterialDef {
   opacity?: number;
   seed?: number;
   sway?: MaterialSwayDef;
+  preset?: string;
+  role?: string;
 }
 
 export interface AnchorDef {
@@ -155,6 +212,8 @@ export interface WorldNodeBase {
   pos?: V3;
   rot?: V3;
   scale?: number;
+  tint?: number;
+  tag?: string;
 }
 
 export interface GroupNode extends WorldNodeBase {
@@ -173,6 +232,7 @@ export interface PrimNode extends WorldNodeBase {
   receive?: boolean;
   ink?: boolean;
   solid?: boolean;
+  color2Mix?: number;
 }
 
 export interface ExtrudeNode extends WorldNodeBase {
@@ -198,6 +258,7 @@ export interface ArrayJitterDef {
   pos?: number;
   rot?: number;
   scale?: number;
+  tint?: number;
   seed: number;
 }
 
@@ -225,6 +286,7 @@ export interface ScatterNode extends Omit<WorldNodeBase, 'scale'> {
   minDist?: number;
   scale?: [number, number];
   yaw?: boolean;
+  jitter?: { tint?: number };
   avoid?: ScatterRegionDef[];
   child: WorldNode;
 }
@@ -302,9 +364,18 @@ export interface LightNode extends WorldNodeBase {
 
 export interface RefNode extends WorldNodeBase {
   t: 'ref';
-  gen: string;
-  params?: Record<string, string | number | boolean>;
+  gen?: string;
+  generator?: string;
+  params?: Record<string, unknown>;
+  seed?: number;
+  palette?: string | Palette;
+  anchors?: boolean;
   mat?: string;
+}
+
+export interface PropNode extends WorldNodeBase {
+  t: 'prop';
+  prop: string;
 }
 
 export interface WaterNode extends WorldNodeBase {
@@ -344,6 +415,7 @@ export type WorldNode =
   | LightNode
   | WaterNode
   | BackdropNode
+  | PropNode
   | RefNode;
 
 export interface WorldDef {
@@ -357,6 +429,7 @@ export interface WorldDef {
     x: [number, number];
     z: [number, number];
   };
+  palette?: string | Palette;
   lighting?: WorldLightingDef;
   camera?: WorldCameraDef;
   materials: Record<string, MaterialDef>;
@@ -365,6 +438,8 @@ export interface WorldDef {
   stillCams?: StillCamDef[];
   source: WorldSource;
   storyReady?: boolean;
+  generatorVersions?: Record<string, number>;
+  recipes?: Record<string, WorldRecipe>;
 }
 
 export type WorldIssueSeverity = 'error' | 'warning' | 'fix';
@@ -382,6 +457,8 @@ export interface WorldStats {
   materials: number;
   lights: number;
   draws: number;
+  shadingClasses?: number;
+  patterned?: number;
 }
 
 // ---------- Zod Schemas ----------
@@ -397,6 +474,28 @@ const V3Schema = z.tuple([
 ]);
 const HexSchema = z.string().regex(WORLD_HEX_RE, 'Expected #RRGGBB hex color');
 const MatIdSchema = z.string().regex(MAT_ID_RE, 'Invalid material id');
+
+export const PaletteSchema = z
+  .object({
+    id: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,31}$/),
+    name: z.string().min(1).max(40),
+    base: HexSchema,
+    base2: HexSchema,
+    trim: HexSchema,
+    roof: HexSchema,
+    accent: HexSchema,
+    accent2: HexSchema,
+    ground: HexSchema,
+    ground2: HexSchema,
+    foliage: HexSchema,
+    foliage2: HexSchema,
+    wood: HexSchema,
+    metal: HexSchema,
+    glass: HexSchema,
+    glow: HexSchema,
+    sky: HexSchema,
+  })
+  .strict();
 
 export const MaterialDefSchema = z
   .object({
@@ -422,8 +521,14 @@ export const MaterialDefSchema = z
       })
       .strict()
       .optional(),
+    preset: z.string().min(1).max(40).optional(),
+    role: z.string().min(1).max(24).optional(),
   })
   .strict();
+
+export const MaterialDefLooseSchema = MaterialDefSchema.extend({
+  color: HexSchema.optional(),
+});
 
 export const AnchorDefSchema = z
   .object({
@@ -445,7 +550,7 @@ export const StillCamDefSchema = z
   .strict();
 
 const NodeBaseFields = {
-  id: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,31}$/).optional(),
+  id: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_:]{0,47}$/).optional(),
   pos: V3Schema.optional(),
   rot: z
     .tuple([
@@ -455,12 +560,16 @@ const NodeBaseFields = {
     ])
     .optional(),
   scale: finiteNum(0.05, 20).optional(),
+  tint: finiteNum(-0.12, 0.12).optional(),
+  tag: z.string().min(1).max(24).optional(),
 };
 
 const ScatterBaseFields = {
   id: NodeBaseFields.id,
   pos: NodeBaseFields.pos,
   rot: NodeBaseFields.rot,
+  tint: NodeBaseFields.tint,
+  tag: NodeBaseFields.tag,
 };
 
 const ScatterRegionSchema = z
@@ -490,6 +599,7 @@ function makeWorldNodeSchema(depth: number, loose: boolean): z.ZodType<WorldNode
         receive: z.boolean().optional(),
         ink: z.boolean().optional(),
         solid: z.boolean().optional(),
+        color2Mix: finiteNum(0, 1).optional(),
       })
       .strict(),
     z
@@ -641,12 +751,21 @@ function makeWorldNodeSchema(depth: number, loose: boolean): z.ZodType<WorldNode
       .strict(),
     z
       .object({
+        t: z.literal('prop'),
+        ...NodeBaseFields,
+        prop: z.string().min(1).max(40),
+      })
+      .strict(),
+    z
+      .object({
         t: z.literal('ref'),
         ...NodeBaseFields,
-        gen: z.string().min(1).max(40),
-        params: z
-          .record(z.string(), z.union([z.string(), z.number().finite(), z.boolean()]))
-          .optional(),
+        gen: z.string().min(1).max(40).optional(),
+        generator: z.string().min(1).max(40).optional(),
+        params: z.record(z.string(), z.unknown()).optional(),
+        seed: z.number().int().min(0).max(999_999).optional(),
+        palette: z.union([z.string().min(1).max(40), PaletteSchema]).optional(),
+        anchors: z.boolean().optional(),
         mat: MatIdSchema.optional(),
       })
       .strict(),
@@ -662,7 +781,7 @@ function makeWorldNodeSchema(depth: number, loose: boolean): z.ZodType<WorldNode
       .object({
         t: z.literal('group'),
         ...NodeBaseFields,
-        children: z.array(childSchema).max(40),
+        children: z.array(childSchema).max(160),
       })
       .strict(),
     z
@@ -684,6 +803,7 @@ function makeWorldNodeSchema(depth: number, loose: boolean): z.ZodType<WorldNode
             pos: finiteNum(0, 5).optional(),
             rot: finiteNum(0, Math.PI).optional(),
             scale: finiteNum(0, 0.8).optional(),
+            tint: finiteNum(0, 0.12).optional(),
             seed: z.number().int().min(0).max(999_999),
           })
           .strict()
@@ -705,6 +825,12 @@ function makeWorldNodeSchema(depth: number, loose: boolean): z.ZodType<WorldNode
         minDist: finiteNum(0, 20).optional(),
         scale: z.tuple([finiteNum(0.2, 5), finiteNum(0.2, 5)]).optional(),
         yaw: z.boolean().optional(),
+        jitter: z
+          .object({
+            tint: finiteNum(0, 0.12).optional(),
+          })
+          .strict()
+          .optional(),
         avoid: z.array(ScatterRegionSchema).max(8).optional(),
         child: childSchema,
       })
@@ -773,6 +899,7 @@ function makeWorldDefSchema(loose: boolean) {
             });
           }
         }),
+      palette: z.union([z.string().min(1).max(40), PaletteSchema]).optional(),
       lighting: z
         .object({
           base: z.enum(WORLD_LIGHTING_BASES),
@@ -839,10 +966,10 @@ function makeWorldDefSchema(loose: boolean) {
         .strict()
         .optional(),
       materials: z
-        .record(MatIdSchema, MaterialDefSchema)
+        .record(MatIdSchema, loose ? MaterialDefLooseSchema : MaterialDefSchema)
         .superRefine((mats, ctx) => {
           const count = Object.keys(mats).length;
-          if (count < WORLD_LIMITS.minMaterials || count > WORLD_LIMITS.maxMaterials) {
+          if (count < WORLD_LIMITS.minMaterials || count > (loose ? 96 : WORLD_LIMITS.maxMaterials)) {
             ctx.addIssue({
               code: 'custom',
               message: `materials count must be between ${WORLD_LIMITS.minMaterials} and ${WORLD_LIMITS.maxMaterials}`,
@@ -852,7 +979,7 @@ function makeWorldDefSchema(loose: boolean) {
       nodes: z
         .array(loose ? WorldNodeLooseSchema : WorldNodeSchema)
         .min(1)
-        .max(WORLD_LIMITS.maxNodes),
+        .max(loose ? 120 : WORLD_LIMITS.maxNodes),
       anchors: z
         .array(AnchorDefSchema)
         .min(WORLD_LIMITS.minAnchors)
@@ -873,6 +1000,30 @@ function makeWorldDefSchema(loose: boolean) {
       stillCams: z.array(StillCamDefSchema).max(WORLD_LIMITS.maxStillCams).optional(),
       source: z.enum(WORLD_SOURCES),
       storyReady: z.boolean().optional(),
+      generatorVersions: z.record(z.string(), z.number().int().min(1)).optional(),
+      recipes: z
+        .record(
+          z.string(),
+          z
+            .object({
+              generator: z.string().min(1).max(40),
+              params: z.record(z.string(), z.unknown()).optional(),
+              seed: z.number().int().min(0).max(999_999),
+              palette: z.union([z.string().min(1).max(40), PaletteSchema]).optional(),
+              pos: V3Schema.optional(),
+              rot: z
+                .tuple([
+                  finiteNum(-Math.PI * 4, Math.PI * 4),
+                  finiteNum(-Math.PI * 4, Math.PI * 4),
+                  finiteNum(-Math.PI * 4, Math.PI * 4),
+                ])
+                .optional(),
+              scale: finiteNum(0.05, 20).optional(),
+              anchors: z.boolean().optional(),
+            })
+            .strict()
+        )
+        .optional(),
     })
     .strict();
 
