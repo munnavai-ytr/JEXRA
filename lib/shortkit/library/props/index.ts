@@ -6,6 +6,7 @@ export {
   PROP_ID_RE,
   PROP_SHAPES,
   PROP_SOURCES,
+  PROP_TONES,
   PropDefSchema,
   PropGripSchema,
   PropPartSchema,
@@ -19,6 +20,7 @@ export {
   type PropPart,
   type PropShape,
   type PropSource,
+  type PropTone,
 } from './types';
 
 export {

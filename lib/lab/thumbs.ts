@@ -78,6 +78,8 @@ export async function hydrateCharacterThumbs(
   }
 }
 
+const PROP_THUMB_CACHE_VERSION = 'e41-v2';
+
 export async function hydratePropThumbs(
   props: readonly PropDef[],
   opts: {
@@ -90,7 +92,7 @@ export async function hydratePropThumbs(
 
   for (const def of props) {
     if (opts.signal?.aborted) return;
-    const key = propThumbCacheKey(def);
+    const key = `${PROP_THUMB_CACHE_VERSION}:${propThumbCacheKey(def)}`;
     const cached = await getCachedThumb(key);
     if (opts.signal?.aborted) return;
     if (cached) {
@@ -117,7 +119,7 @@ export async function hydratePropThumbs(
     for (const item of missing) {
       if (opts.signal?.aborted) break;
       try {
-        stage.renderPropFrame(item.def, 0.55, 0.32);
+        stage.renderPropFrame(item.def, 0.62, 0.32);
         const blob = await canvasToPngBlob(stage.canvas);
         if (blob && !opts.signal?.aborted) {
           await putCachedThumb(item.key, blob);

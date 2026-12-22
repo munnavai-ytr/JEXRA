@@ -159,6 +159,7 @@ export function createLabStudioStage(opts: {
 
   let currentChar: THREE.Object3D | null = null;
   let currentProp: THREE.Object3D | null = null;
+  let currentPropShadow: THREE.Object3D | null = null;
 
   const disposeObject = (obj: THREE.Object3D) => {
     obj.traverse((child) => {
@@ -171,6 +172,30 @@ export function createLabStudioStage(opts: {
         }
       }
     });
+  };
+
+  const createPropContactShadow = (rx: number, rz: number): THREE.Group => {
+    const group = new THREE.Group();
+    const layers: Array<{ scale: number; opacity: number; y: number }> = [
+      { scale: 1.18, opacity: 0.08, y: 0.002 },
+      { scale: 0.88, opacity: 0.14, y: 0.0024 },
+      { scale: 0.56, opacity: 0.28, y: 0.0028 },
+    ];
+    for (const layer of layers) {
+      const geo = new THREE.CircleGeometry(1, 28).rotateX(-Math.PI / 2);
+      const mat = new THREE.MeshBasicMaterial({
+        color: '#3A312A',
+        transparent: true,
+        opacity: layer.opacity,
+        depthWrite: false,
+      });
+      const disc = new THREE.Mesh(geo, mat);
+      disc.scale.set(rx * layer.scale, 1, rz * layer.scale);
+      disc.position.y = layer.y;
+      disc.renderOrder = -5;
+      group.add(disc);
+    }
+    return group;
   };
 
   const clearCurrentChar = () => {
@@ -187,6 +212,11 @@ export function createLabStudioStage(opts: {
         disposeObject(currentProp);
       }
       currentProp = null;
+    }
+    if (currentPropShadow) {
+      scene.remove(currentPropShadow);
+      disposeObject(currentPropShadow);
+      currentPropShadow = null;
     }
   };
 
@@ -321,7 +351,7 @@ export function createLabStudioStage(opts: {
 
       renderer.render(scene, camera);
     },
-    renderPropFrame(def, yaw, pitch = 0.28, opts) {
+    renderPropFrame(def, yaw, pitch = 0.32, opts) {
       clearCurrentChar();
       if (opts?.character) {
         const sizeScale = opts.character.style.size ?? 1;
@@ -360,6 +390,16 @@ export function createLabStudioStage(opts: {
         propObj.userData.isLibraryProp = true;
         scene.add(propObj);
         currentProp = propObj;
+
+        propObj.updateMatrixWorld(true);
+        const box = new THREE.Box3().setFromObject(propObj);
+        const size = new THREE.Vector3();
+        box.getSize(size);
+        const shadowRx = Math.max(0.14, size.x * 0.62);
+        const shadowRz = Math.max(0.14, size.z * 0.62);
+        const shadow = createPropContactShadow(shadowRx, shadowRz);
+        scene.add(shadow);
+        currentPropShadow = shadow;
 
         const targetY = Math.max(0.18, def.height * 0.48);
         const dist = Math.max(1.9, Math.min(8.5, def.height * 2.55));

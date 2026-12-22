@@ -134,7 +134,7 @@ function PropViewerSheet({
   const [charId, setCharId] = useState<string>(characters[0]?.id ?? 'captain');
   const [clipId, setClipId] = useState<string>(matchingClips[0]?.id ?? '');
   const [autoRotate, setAutoRotate] = useState(true);
-  const [yaw, setYaw] = useState(0.55);
+  const [yaw, setYaw] = useState(0.62);
   const [playing, setPlaying] = useState(true);
   const [note, setNote] = useState('');
   const [noteSaved, setNoteSaved] = useState(false);
@@ -233,7 +233,7 @@ function PropViewerSheet({
         characters.find((c) => c.id === charIdRef.current) ?? characters[0];
 
       if (curMode === 'prop' || !selectedChar) {
-        stage?.renderPropFrame(prop, yawRef.current, 0.28);
+        stage?.renderPropFrame(prop, yawRef.current, 0.32);
       } else if (curMode === 'hold') {
         stage?.renderPropFrame(prop, yawRef.current, 0.14, {
           character: selectedChar,

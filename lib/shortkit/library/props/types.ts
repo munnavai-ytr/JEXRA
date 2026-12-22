@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import { z } from 'zod';
 import { ANIM_PROPS, type AnimPropHint } from '../animations/clip';
 import type { V3 } from '../../kit/character/skeleton';
@@ -18,8 +19,20 @@ export const PROP_CATEGORIES = [
 ] as const;
 export type PropCategory = (typeof PROP_CATEGORIES)[number];
 
-export const PROP_SHAPES = ['box', 'cyl', 'ball', 'cone', 'torus'] as const;
+export const PROP_SHAPES = [
+  'box',
+  'cyl',
+  'ball',
+  'cone',
+  'torus',
+  'rbox',
+  'lathe',
+  'capsule',
+] as const;
 export type PropShape = (typeof PROP_SHAPES)[number];
+
+export const PROP_TONES = ['flat', 'soft', 'deep'] as const;
+export type PropTone = (typeof PROP_TONES)[number];
 
 export const PROP_GRIP_MODES = ['one', 'two'] as const;
 export type PropGripMode = (typeof PROP_GRIP_MODES)[number];
@@ -31,11 +44,13 @@ export interface PropPart {
   shape: PropShape;
   /**
    * Shape dimensions:
-   * - box: [w, h, d]
+   * - box / rbox: [w, h, d]
    * - cyl: [rBottom, h, rTop]
    * - ball: [rx, ry, rz]
    * - cone: [r, h, _]
    * - torus: [R, r, _]
+   * - capsule: [r, length, _]
+   * - lathe: [scaleX, scaleY, scaleZ] applied to profile
    */
   size: V3;
   pos: V3;
@@ -43,6 +58,16 @@ export interface PropPart {
   color: string;
   sheen?: number;
   ink?: boolean;
+  /** Rounded-box corner radius (rbox only, default min(w,h,d) * 0.22). */
+  round?: number;
+  /** Top/bottom rim bevel (cyl only). */
+  bevel?: number;
+  /** Surface-of-revolution profile `[r, y][]` around Y (lathe only, 3–16 points, r >= 0, ascending y). */
+  profile?: [number, number][];
+  /** Shading contrast preset (default 'soft'). */
+  tone?: PropTone;
+  /** Optional second hex color for vertical gradient (bottom `color` -> top `shade2`). */
+  shade2?: string;
 }
 
 export interface PropGrip {
@@ -76,6 +101,7 @@ const finiteNum = (min: number, max: number) => z.number().finite().min(min).max
 const posSizeNum = z.number().finite().gt(0).max(10);
 const v3Any = z.tuple([finiteNum(-10, 10), finiteNum(-10, 10), finiteNum(-10, 10)]);
 const v3Rot = z.tuple([finiteNum(-6.3, 6.3), finiteNum(-6.3, 6.3), finiteNum(-6.3, 6.3)]);
+const profilePt = z.tuple([finiteNum(0, 10), finiteNum(-10, 10)]);
 
 export const PropPartSchema: z.ZodType<PropPart> = z
   .object({
@@ -86,8 +112,50 @@ export const PropPartSchema: z.ZodType<PropPart> = z
     color: z.string().regex(PROP_HEX_RE, 'Color must be #RRGGBB hex'),
     sheen: finiteNum(0, 1).optional(),
     ink: z.boolean().optional(),
+    round: finiteNum(0.005, 0.3).optional(),
+    bevel: finiteNum(0.001, 0.3).optional(),
+    profile: z.array(profilePt).min(3).max(16).optional(),
+    tone: z.enum(PROP_TONES).optional(),
+    shade2: z.string().regex(PROP_HEX_RE, 'Color must be #RRGGBB hex').optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((part, ctx) => {
+    if (part.shape === 'lathe') {
+      if (!part.profile || part.profile.length < 3) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['profile'],
+          message: 'Lathe part requires a profile with 3–16 [r, y] points',
+        });
+        return;
+      }
+      for (let i = 1; i < part.profile.length; i++) {
+        if (part.profile[i][1] < part.profile[i - 1][1]) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['profile', i, 1],
+            message: 'Lathe profile y values must be ascending',
+          });
+          break;
+        }
+      }
+      const firstY = part.profile[0][1];
+      const lastY = part.profile[part.profile.length - 1][1];
+      if (lastY <= firstY) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['profile'],
+          message: 'Lathe profile must span positive vertical height',
+        });
+      }
+    } else if (part.profile !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['profile'],
+        message: 'profile is only valid for lathe parts',
+      });
+    }
+  });
 
 export const PropGripSchema: z.ZodType<PropGrip> = z
   .object({
@@ -109,7 +177,7 @@ export const PropDefSchema: z.ZodType<PropDef> = z
     parts: z
       .array(PropPartSchema)
       .min(1, 'Prop must have at least 1 part')
-      .max(24, 'Prop can have at most 24 parts'),
+      .max(32, 'Prop can have at most 32 parts'),
     grip: PropGripSchema.optional(),
     hint: z.enum(ANIM_PROPS).optional(),
     storyReady: z.boolean(),
@@ -144,6 +212,112 @@ export function parsePropDef(
   };
 }
 
+function estimatePartsBounds(parts: readonly PropPart[]): { width: number; height: number; depth: number } {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+
+  const m = new THREE.Matrix4();
+  const e = new THREE.Euler();
+  const lc = new THREE.Vector3();
+
+  for (const part of parts) {
+    const [a, b, c] = part.size;
+    let hx = a * 0.5;
+    let hy = b * 0.5;
+    let hz = c * 0.5;
+    lc.set(0, 0, 0);
+
+    switch (part.shape) {
+      case 'box':
+      case 'rbox':
+        hx = a * 0.5;
+        hy = b * 0.5;
+        hz = c * 0.5;
+        break;
+      case 'cyl': {
+        const r = Math.max(a, c);
+        hx = r;
+        hy = b * 0.5;
+        hz = r;
+        break;
+      }
+      case 'cone':
+        hx = a;
+        hy = b * 0.5;
+        hz = a;
+        break;
+      case 'ball':
+        hx = a;
+        hy = b;
+        hz = c;
+        break;
+      case 'torus':
+        hx = a + b;
+        hy = a + b;
+        hz = b;
+        break;
+      case 'capsule':
+        hx = a;
+        hy = b * 0.5 + a;
+        hz = a;
+        break;
+      case 'lathe': {
+        const pts = part.profile ?? [];
+        let maxR = 0;
+        let ly0 = 0;
+        let ly1 = 0;
+        if (pts.length > 0) {
+          ly0 = pts[0][1];
+          ly1 = pts[pts.length - 1][1];
+          for (const [r, y] of pts) {
+            if (r > maxR) maxR = r;
+            if (y < ly0) ly0 = y;
+            if (y > ly1) ly1 = y;
+          }
+        }
+        hx = maxR * a;
+        hz = maxR * c;
+        hy = (ly1 - ly0) * 0.5 * b;
+        lc.set(0, (ly0 + ly1) * 0.5 * b, 0);
+        break;
+      }
+    }
+
+    if (part.rot) {
+      e.set(part.rot[0], part.rot[1], part.rot[2], 'XYZ');
+      m.makeRotationFromEuler(e);
+      lc.applyMatrix4(m);
+      const te = m.elements;
+      const whx = Math.abs(te[0]) * hx + Math.abs(te[4]) * hy + Math.abs(te[8]) * hz;
+      const why = Math.abs(te[1]) * hx + Math.abs(te[5]) * hy + Math.abs(te[9]) * hz;
+      const whz = Math.abs(te[2]) * hx + Math.abs(te[6]) * hy + Math.abs(te[10]) * hz;
+      hx = whx;
+      hy = why;
+      hz = whz;
+    }
+
+    const cx = part.pos[0] + lc.x;
+    const cy = part.pos[1] + lc.y;
+    const cz = part.pos[2] + lc.z;
+    if (cx - hx < minX) minX = cx - hx;
+    if (cx + hx > maxX) maxX = cx + hx;
+    if (cy - hy < minY) minY = cy - hy;
+    if (cy + hy > maxY) maxY = cy + hy;
+    if (cz - hz < minZ) minZ = cz - hz;
+    if (cz + hz > maxZ) maxZ = cz + hz;
+  }
+
+  return {
+    width: Math.max(0, maxX - minX),
+    height: Math.max(0, maxY - minY),
+    depth: Math.max(0, maxZ - minZ),
+  };
+}
+
 /** Validates a PropDef and returns a list of issues (empty array if valid). */
 export function checkProp(def: PropDef | unknown): PropIssue[] {
   const parsed = parsePropDef(def);
@@ -166,6 +340,15 @@ export function checkProp(def: PropDef | unknown): PropIssue[] {
       issues.push({
         path: 'grip.pos',
         message: 'Grip vertical position is far outside prop height bounds.',
+      });
+    }
+  }
+  if (!p.tags.includes('flat')) {
+    const bounds = estimatePartsBounds(p.parts);
+    if (bounds.width > 1e-4 && bounds.depth < 0.25 * bounds.width) {
+      issues.push({
+        path: 'parts',
+        message: `Prop depth (${bounds.depth.toFixed(3)}) is less than 0.25 * width (${bounds.width.toFixed(3)}); give it chunky 3D depth or tag it "flat".`,
       });
     }
   }
