@@ -1,5 +1,6 @@
 // Shared data contract for JEXRA Script + Voice -> Video flow (N1–N4).
 import type { WordCue } from '../shortkit/engine/types.ts';
+import type { WorldDef } from '../shortkit/library/worlds/types.ts';
 import type { ShortSpec } from '../shortkit/spec/schema.ts';
 
 export type Lang = 'en' | 'bn';
@@ -57,7 +58,8 @@ export interface TimingResult {
 
 export type CharRole = 'main' | 'supporting';
 export type AgeHint = 'child' | 'adult' | 'elder';
-export type FilmSetId = 'pirate-deck' | 'town-street' | 'canyon-railway';
+export type BuiltinFilmSetId = 'pirate-deck' | 'town-street' | 'canyon-railway';
+export type FilmSetId = BuiltinFilmSetId | (string & {});
 export type FilmHour = 'afternoon' | 'night' | 'dawn';
 
 export interface FilmCharacter {
@@ -165,6 +167,7 @@ export interface FilmPlan {
   createdAt: number;
   timeline: { offsetSec: number; totalSec: number };
   scenes: ScenePlan[];
+  worlds?: WorldDef[];
   basedOn: string; // analysis.scriptHash + scene/character signature
   edited: boolean;
 }

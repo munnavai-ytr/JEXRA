@@ -3,6 +3,7 @@ export {
   MAT_ID_RE,
   MaterialDefSchema,
   StillCamDefSchema,
+  WORLD_BACKDROP_KINDS,
   WORLD_DEF_VERSION,
   WORLD_HEX_RE,
   WORLD_HOURS,
@@ -12,6 +13,7 @@ export {
   WORLD_PATTERNS,
   WORLD_PRIM_SHAPES,
   WORLD_SOURCES,
+  WORLD_WEATHERS,
   WorldDefLooseSchema,
   WorldDefSchema,
   WorldNodeLooseSchema,
@@ -21,11 +23,14 @@ export {
   type AnchorDef,
   type ArrayJitterDef,
   type ArrayNode,
+  type BackdropNode,
   type ExtrudeNode,
   type GroupNode,
   type LightNode,
+  type LightOverrideDef,
   type MaterialDef,
   type MaterialEmissiveDef,
+  type MaterialSwayDef,
   type PrimNode,
   type RefNode,
   type RoofNode,
@@ -40,6 +45,9 @@ export {
   type V3,
   type WallNode,
   type WallOpeningDef,
+  type WaterNode,
+  type WorldBackdropKind,
+  type WorldCameraDef,
   type WorldDef,
   type WorldHour,
   type WorldIssue,
@@ -52,6 +60,7 @@ export {
   type WorldPrimShape,
   type WorldSource,
   type WorldStats,
+  type WorldWeather,
 } from './types';
 
 export { hashSeedString, valueNoise2D, worldRand } from './rand';
@@ -73,6 +82,7 @@ export {
   triangulatePolygon,
   wallPieces,
   type AABB,
+  type BackdropPiece,
   type ClampedWallOpening,
   type ExpandedWorld,
   type ExtrudePieceParams,
@@ -87,10 +97,12 @@ export {
   type TerrainPieceParams,
   type WallBoxSpec,
   type WallPiecesResult,
+  type WaterPiece,
 } from './expand';
 
 export { checkWorld, type CheckWorldResult } from './check';
 export { buildWorldGroup, type BuildWorldOpts, type BuiltWorldGroup } from './build';
+export { resolveLighting, type ResolvedWorldLighting } from './lighting';
 export { sampleRoom } from './samples/room';
 export { sampleForest } from './samples/forest';
 export { sampleCorner } from './samples/corner';

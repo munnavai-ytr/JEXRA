@@ -1,4 +1,5 @@
 // Pure deterministic fallback director (offline, zero LLM) guaranteed valid for all 3 sets & 1-3 cast.
+import { findSet } from '../../shortkit/engine/sets/registry.ts';
 import { getCatalog } from '../../shortkit/spec/catalog.ts';
 import type { ShortSpec, ShotSpec } from '../../shortkit/spec/schema.ts';
 import type {
@@ -27,8 +28,17 @@ export function pickSpacedStartAnchors(
   count: number
 ): string[] {
   const catalog = getCatalog();
-  const setMeta = catalog.sets.find((s) => s.id === setId) ?? catalog.sets[0];
-  const anchors = setMeta.anchors;
+  const setMeta = catalog.sets.find((s) => s.id === setId);
+  const resolvedSet = setMeta ? undefined : findSet(setId);
+  const anchors = setMeta
+    ? setMeta.anchors
+    : resolvedSet
+      ? Object.values(resolvedSet.anchors).map((a) => ({
+          id: a.id,
+          label: a.label,
+          pos: a.pos,
+        }))
+      : catalog.sets[0].anchors;
   if (anchors.length === 0) return Array(count).fill('center');
 
   const chosen: typeof anchors = [];

@@ -6,14 +6,24 @@ import {
   Camera,
   CheckCircle2,
   ClipboardCopy,
+  Cloud,
+  CloudFog,
+  CloudLightning,
+  CloudSun,
   Code2,
   Compass,
+  Home,
+  Lock,
   MapPin,
+  Moon,
   Orbit,
+  Play,
   RefreshCw,
   Save,
   Sun,
+  Sunrise,
   Trash2,
+  Trees,
 } from 'lucide-react';
 import { getLabNote, saveLabNote } from '@/lib/lab/db';
 import {
@@ -23,6 +33,11 @@ import {
 } from '@/lib/lab/hydrate';
 import { createCompositor, type Compositor } from '@/lib/shortkit/engine/compose';
 import { createSetScene } from '@/lib/shortkit/engine/scenes/setScene';
+import {
+  isBuiltinSet,
+  registerBuiltinWorlds,
+  registerWorldSet,
+} from '@/lib/shortkit/engine/sets/registry';
 import {
   clampPosToBox,
   worldCameraBox,
@@ -34,12 +49,18 @@ import { projectToScreen } from '@/lib/shortkit/library/fx/project';
 import {
   BUILTIN_WORLDS,
   WORLD_LIMITS,
+  WORLD_WEATHERS,
   checkWorld,
   sampleRoom,
   type WorldDef,
   type WorldHour,
   type WorldIssue,
+  type WorldWeather,
 } from '@/lib/shortkit/library/worlds';
+import {
+  runWorldCameraStoryTest,
+  type CameraStoryTestResult,
+} from '@/lib/shortkit/spec/cameraTest';
 import { CopyLabNotesButton } from './CopyLabNotesButton';
 import { LabOwnerGate } from './LabOwnerGate';
 import { LabTopBar } from './LabTopBar';
@@ -101,11 +122,60 @@ function budgetTone(used: number, max: number): string {
   return 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400';
 }
 
+function isWorldIndoor(w: WorldDef): boolean {
+  return w.lighting?.base === 'indoor' || w.camera?.inside === true;
+}
+
+function weatherLabel(w: WorldWeather): string {
+  return w.charAt(0).toUpperCase() + w.slice(1);
+}
+
+function WeatherIcon({ weather }: { weather: WorldWeather }) {
+  switch (weather) {
+    case 'overcast':
+      return <Cloud className="w-3 h-3" />;
+    case 'foggy':
+      return <CloudFog className="w-3 h-3" />;
+    case 'dusk':
+      return <CloudSun className="w-3 h-3" />;
+    case 'storm':
+      return <CloudLightning className="w-3 h-3" />;
+    default:
+      return <Sun className="w-3 h-3" />;
+  }
+}
+
+function HourIcon({ hour }: { hour: WorldHour }) {
+  switch (hour) {
+    case 'dawn':
+      return <Sunrise className="w-3 h-3" />;
+    case 'night':
+      return <Moon className="w-3 h-3" />;
+    default:
+      return <Sun className="w-3 h-3" />;
+  }
+}
+
+function countWorldNodesByType(
+  nodes: readonly WorldDef['nodes'][number][],
+  target: 'water' | 'backdrop'
+): number {
+  let count = 0;
+  for (const n of nodes) {
+    if (n.t === target) count += 1;
+    if (n.t === 'group' && Array.isArray(n.children)) {
+      count += countWorldNodesByType(n.children, target);
+    }
+  }
+  return count;
+}
+
 function WorldsLibraryInner() {
   const [worlds, setWorlds] = useState<WorldDef[]>(() => [...BUILTIN_WORLDS]);
   const [selectedId, setSelectedId] = useState<string>(sampleRoom.id);
   const [pastedWorld, setPastedWorld] = useState<WorldDef | null>(null);
   const [hour, setHour] = useState<WorldHour>('afternoon');
+  const [weather, setWeather] = useState<WorldWeather>('clear');
   const [stillCamIdx, setStillCamIdx] = useState<number>(0);
   const [autoOrbit, setAutoOrbit] = useState<boolean>(false);
   const [showAnchors, setShowAnchors] = useState<boolean>(true);
@@ -113,6 +183,9 @@ function WorldsLibraryInner() {
   const [loadedKey, setLoadedKey] = useState<string>('');
   const [contextLost, setContextLost] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [storyTestResult, setStoryTestResult] = useState<CameraStoryTestResult | null>(null);
+  const [storyTestRunning, setStoryTestRunning] = useState<boolean>(false);
+  const [storyToggleBusy, setStoryToggleBusy] = useState<string | null>(null);
   const [overlayCam, setOverlayCam] = useState<CamFrame>(() =>
     worldToSetDef(sampleRoom).stillCams[0].cam
   );
@@ -133,15 +206,25 @@ function WorldsLibraryInner() {
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<ShortScene | null>(null);
   const compositorRef = useRef<Compositor | null>(null);
+  const setWeatherRef = useRef<((next: WorldWeather | null) => void) | null>(null);
   const orbitRef = useRef<OrbitState>(orbitFromCamera(overlayCam));
   const autoOrbitRef = useRef<boolean>(autoOrbit);
   const hourRef = useRef<WorldHour>(hour);
+  const weatherRef = useRef<WorldWeather>(weather);
   const camBoxRef = useRef<WorldCameraBox>(worldCameraBox(sampleRoom));
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchDistRef = useRef<number | null>(null);
 
   const reloadWorlds = useCallback(() => {
-    void hydrateLabWorlds().then((list) => setWorlds(list));
+    void hydrateLabWorlds().then((list) => {
+      setWorlds(list);
+      registerBuiltinWorlds();
+      for (const w of list) {
+        if (w.source !== 'builtin') {
+          registerWorldSet(w, { storyReady: w.storyReady === true });
+        }
+      }
+    });
   }, []);
 
   useEffect(() => {
@@ -171,6 +254,16 @@ function WorldsLibraryInner() {
   }, [activeHour]);
 
   useEffect(() => {
+    weatherRef.current = weather;
+    setWeatherRef.current?.(weather);
+  }, [weather]);
+
+  useEffect(() => {
+    setWeather(cleanWorld.lighting?.weather ?? 'clear');
+    setStoryTestResult(null);
+  }, [cleanWorld.id, cleanWorld.lighting?.weather]);
+
+  useEffect(() => {
     camBoxRef.current = camBox;
   }, [camBox]);
 
@@ -197,11 +290,24 @@ function WorldsLibraryInner() {
     const cam0 = setDef.stillCams[0]?.cam ?? setDef.defaultCam(0);
     orbitRef.current = orbitFromCamera(cam0);
 
+    const wrappedSetDef = {
+      ...setDef,
+      mount(scene: Parameters<typeof setDef.mount>[0], gl: Parameters<typeof setDef.mount>[1], opts: Parameters<typeof setDef.mount>[2]) {
+        const mounted = setDef.mount(scene, gl, opts);
+        const fn = mounted.root?.userData?.setWeather;
+        if (typeof fn === 'function') {
+          setWeatherRef.current = (next: WorldWeather | null) => fn(next);
+          fn(weatherRef.current);
+        }
+        return mounted;
+      },
+    };
+
     const start = async () => {
       try {
         const scene = await createSetScene({
-          setId: setDef.id,
-          setDef,
+          setId: wrappedSetDef.id,
+          setDef: wrappedSetDef,
           scale: 0.5,
           antialias: true,
           shadow: 1024,
@@ -276,6 +382,7 @@ function WorldsLibraryInner() {
     return () => {
       alive = false;
       if (rafId) cancelAnimationFrame(rafId);
+      setWeatherRef.current = null;
       compositorRef.current = null;
       if (sceneRef.current) {
         sceneRef.current.dispose();
@@ -430,6 +537,73 @@ function WorldsLibraryInner() {
     window.setTimeout(() => setNoteSaved(false), 1800);
   };
 
+  const handleToggleStoryReady = async (target: WorldDef) => {
+    if (target.source === 'builtin') return;
+    const nextReady = !(target.storyReady === true);
+    setStoryToggleBusy(target.id);
+    try {
+      const updated: WorldDef = { ...target, source: 'user', storyReady: nextReady };
+      await importUserWorldsToStore([updated]);
+      registerWorldSet(updated, { storyReady: nextReady });
+      reloadWorlds();
+    } finally {
+      setStoryToggleBusy(null);
+    }
+  };
+
+  const handleRunStoryTest = () => {
+    setStoryTestRunning(true);
+    setStoryTestResult(null);
+    window.setTimeout(() => {
+      try {
+        registerBuiltinWorlds();
+        if (cleanWorld.source !== 'builtin' && !isBuiltinSet(cleanWorld.id)) {
+          const reg = registerWorldSet(cleanWorld, {
+            storyReady: cleanWorld.storyReady === true,
+          });
+          if (!reg.ok) {
+            setStoryTestResult({
+              pass: false,
+              setId: cleanWorld.id,
+              tested: 0,
+              passed: 0,
+              failed: 1,
+              firstIssue: reg.issues[0]?.message ?? 'World could not be registered for story test.',
+              failures: [
+                {
+                  framing: '*',
+                  move: '*',
+                  error: reg.issues[0]?.message ?? 'Registration failed.',
+                },
+              ],
+            });
+            return;
+          }
+        } else if (pastedWorld && cleanWorld.source !== 'builtin') {
+          setStoryTestResult({
+            pass: false,
+            setId: cleanWorld.id,
+            tested: 0,
+            passed: 0,
+            failed: 1,
+            firstIssue: `ID "${cleanWorld.id}" is reserved by a built-in set. Rename the id before running Story test.`,
+            failures: [
+              {
+                framing: '*',
+                move: '*',
+                error: 'ID_RESERVED',
+              },
+            ],
+          });
+          return;
+        }
+        setStoryTestResult(runWorldCameraStoryTest(cleanWorld.id));
+      } finally {
+        setStoryTestRunning(false);
+      }
+    }, 10);
+  };
+
   // Project anchors onto 2D viewport overlay
   const projectedAnchors = useMemo(() => {
     if (!showAnchors) return [];
@@ -534,14 +708,39 @@ function WorldsLibraryInner() {
               </div>
             )}
 
-            <div className="absolute bottom-2 left-2 right-2 pointer-events-none flex items-center justify-between text-[10px] text-white/80 bg-black/45 backdrop-blur-xs rounded-lg px-2.5 py-1">
-              <span className="truncate font-semibold">{cleanWorld.name}</span>
-              <span>Drag orbit · Pinch zoom</span>
-            </div>
           </div>
 
-          {/* Lighting hour + toggles */}
+          {/* Caption & controls strictly below the 3D viewport */}
           <div className="rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] p-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[var(--jx-border)]">
+              <div className="min-w-0">
+                <div className="text-sm font-display font-bold text-[var(--jx-text)] truncate">
+                  {cleanWorld.name}
+                </div>
+                <div className="flex flex-wrap items-center gap-1 mt-1">
+                  <span className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text-2)]">
+                    {cleanWorld.source}
+                  </span>
+                  {(cleanWorld.source === 'builtin' || cleanWorld.storyReady) && (
+                    <span className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide bg-emerald-500/12 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300">
+                      STORY
+                    </span>
+                  )}
+                  <span className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold inline-flex items-center gap-1 bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text-2)]">
+                    {isWorldIndoor(cleanWorld) ? (
+                      <Home className="w-2.5 h-2.5" />
+                    ) : (
+                      <Trees className="w-2.5 h-2.5" />
+                    )}
+                    {isWorldIndoor(cleanWorld) ? 'Indoor' : 'Outdoor'}
+                  </span>
+                </div>
+              </div>
+              <span className="text-[11px] text-[var(--jx-text-3)] shrink-0">
+                Drag · Pinch
+              </span>
+            </div>
+
             <div className="flex flex-wrap items-center gap-1.5">
               <Sun className="w-3.5 h-3.5 text-[var(--jx-text-2)] mr-0.5" />
               {cleanWorld.hours.map((h) => (
@@ -549,13 +748,14 @@ function WorldsLibraryInner() {
                   key={h}
                   type="button"
                   onClick={() => setHour(h)}
-                  className={`min-h-[36px] px-2.5 rounded-lg text-xs font-semibold capitalize border transition-colors ${
+                  className={`min-h-[36px] px-2.5 rounded-lg text-xs font-semibold capitalize border transition-colors inline-flex items-center gap-1 ${
                     activeHour === h
                       ? 'jexra-gradient border-transparent'
                       : 'bg-[var(--jx-surface-2)] border-[var(--jx-border)] text-[var(--jx-text-2)]'
                   }`}
                 >
-                  {h}
+                  <HourIcon hour={h} />
+                  <span>{h}</span>
                 </button>
               ))}
               <button
@@ -584,7 +784,27 @@ function WorldsLibraryInner() {
               </button>
             </div>
 
-            {/* Still cam switcher */}
+            {/* Live weather chips */}
+            <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[var(--jx-border)]">
+              <Cloud className="w-3.5 h-3.5 text-[var(--jx-text-2)] mr-0.5" />
+              {WORLD_WEATHERS.map((w) => (
+                <button
+                  key={w}
+                  type="button"
+                  onClick={() => setWeather(w)}
+                  className={`min-h-[34px] px-2.5 rounded-lg text-xs font-medium border inline-flex items-center gap-1 transition-colors ${
+                    weather === w
+                      ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]/12 text-[var(--jx-accent)] font-semibold'
+                      : 'bg-[var(--jx-surface-2)] border-[var(--jx-border)] text-[var(--jx-text-2)]'
+                  }`}
+                >
+                  <WeatherIcon weather={w} />
+                  <span>{weatherLabel(w)}</span>
+                </button>
+              ))}
+            </div>
+
+            {/* Still cam switcher + Story test */}
             <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[var(--jx-border)]">
               <Camera className="w-3.5 h-3.5 text-[var(--jx-text-2)] mr-0.5" />
               {setDef.stillCams.map((sc, idx) => (
@@ -601,7 +821,40 @@ function WorldsLibraryInner() {
                   {sc.label}
                 </button>
               ))}
+              <button
+                type="button"
+                disabled={storyTestRunning}
+                onClick={handleRunStoryTest}
+                className="ml-auto min-h-[36px] px-3 rounded-lg text-xs font-semibold border border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-[var(--jx-text)] hover:border-[var(--jx-accent)]/60 inline-flex items-center gap-1.5 disabled:opacity-60"
+              >
+                <Play className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+                <span>{storyTestRunning ? 'Testing…' : 'Story test'}</span>
+              </button>
             </div>
+
+            {storyTestResult && (
+              <div
+                className={`rounded-xl border px-3 py-2 text-xs space-y-1 ${
+                  storyTestResult.pass
+                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : 'border-red-500/35 bg-red-500/10 text-red-600 dark:text-red-300'
+                }`}
+              >
+                <div className="font-semibold flex items-center justify-between gap-2">
+                  <span>
+                    Camera story test: {storyTestResult.passed} / {storyTestResult.tested} passed
+                  </span>
+                  <span className="font-mono text-[10px]">
+                    {storyTestResult.pass ? 'PASS' : `${storyTestResult.failed} FAIL`}
+                  </span>
+                </div>
+                {storyTestResult.firstIssue && (
+                  <div className="font-mono text-[11px] opacity-90 break-words">
+                    {storyTestResult.firstIssue}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -640,10 +893,13 @@ function WorldsLibraryInner() {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {worlds.map((w) => {
                 const isSelected = !pastedWorld && cleanWorld.id === w.id;
+                const isBuiltin = w.source === 'builtin';
+                const storyEnabled = isBuiltin || w.storyReady === true;
+                const indoor = isWorldIndoor(w);
                 return (
                   <div
                     key={w.id}
-                    className={`rounded-2xl border p-3 flex flex-col gap-1.5 transition-colors ${
+                    className={`rounded-2xl border p-3 flex flex-col gap-2 transition-colors ${
                       isSelected
                         ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]/8'
                         : 'border-[var(--jx-border)] bg-[var(--jx-surface-2)]'
@@ -659,25 +915,44 @@ function WorldsLibraryInner() {
                           {w.name}
                         </div>
                         <div className="text-[11px] font-mono text-[var(--jx-text-3)]">
-                          {w.id} · {w.lighting?.base ?? 'day'}
+                          {w.id}
                         </div>
                       </button>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <span className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[var(--jx-text-2)]">
-                          {w.source}
-                        </span>
-                        {w.source !== 'builtin' && (
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteUserWorld(w.id)}
-                            aria-label={`Delete ${w.name}`}
-                            className="p-1.5 rounded-lg text-[var(--jx-text-3)] hover:text-red-500"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                      </div>
+                      {!isBuiltin && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteUserWorld(w.id)}
+                          aria-label={`Delete ${w.name}`}
+                          className="p-1.5 rounded-lg text-[var(--jx-text-3)] hover:text-red-500 shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
+
+                    {/* Badges under title */}
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[var(--jx-text-2)]">
+                        {isBuiltin ? 'BUILTIN' : w.source === 'ai' ? 'AI' : 'USER'}
+                      </span>
+                      {storyEnabled && (
+                        <span className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide bg-emerald-500/12 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300">
+                          STORY
+                        </span>
+                      )}
+                      <span className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold inline-flex items-center gap-1 bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[var(--jx-text-2)]">
+                        {indoor ? <Home className="w-2.5 h-2.5" /> : <Trees className="w-2.5 h-2.5" />}
+                        {indoor ? 'Indoor' : 'Outdoor'}
+                      </span>
+                      <span className="rounded-md px-1.5 py-0.5 text-[10px] inline-flex items-center gap-1 bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[var(--jx-text-2)]">
+                        {w.hours.map((h) => (
+                          <span key={h} title={h} className="inline-flex">
+                            <HourIcon hour={h} />
+                          </span>
+                        ))}
+                      </span>
+                    </div>
+
                     <button
                       type="button"
                       onClick={() => handleSelectWorld(w.id)}
@@ -685,6 +960,33 @@ function WorldsLibraryInner() {
                     >
                       {w.blurb}
                     </button>
+
+                    {/* Allow in stories toggle */}
+                    <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[var(--jx-border)]/60">
+                      <span className="text-[11px] font-medium text-[var(--jx-text-2)] inline-flex items-center gap-1">
+                        {isBuiltin && <Lock className="w-3 h-3 text-[var(--jx-text-3)]" />}
+                        Allow in stories
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={storyEnabled}
+                        aria-label={`Allow ${w.name} in stories`}
+                        disabled={isBuiltin || storyToggleBusy === w.id}
+                        onClick={() => void handleToggleStoryReady(w)}
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                          storyEnabled
+                            ? 'bg-emerald-500 border-emerald-600'
+                            : 'bg-[var(--jx-surface)] border-[var(--jx-border)]'
+                        } ${isBuiltin ? 'opacity-75 cursor-not-allowed' : 'cursor-pointer'}`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
+                            storyEnabled ? 'translate-x-4' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
+                    </div>
                   </div>
                 );
               })}
@@ -808,6 +1110,26 @@ function WorldsLibraryInner() {
                   {checkResult.stats.lights} / {WORLD_LIMITS.maxRealLights}
                 </div>
               </div>
+              {(() => {
+                const waterCount = countWorldNodesByType(cleanWorld.nodes, 'water');
+                const backdropCount = countWorldNodesByType(cleanWorld.nodes, 'backdrop');
+                return (
+                  <>
+                    <div className={`rounded-xl border px-3 py-2 ${budgetTone(waterCount, WORLD_LIMITS.maxWater)}`}>
+                      <div className="text-[10px] uppercase tracking-wide opacity-80">Water</div>
+                      <div className="text-sm font-bold tabular-nums">
+                        {waterCount} / {WORLD_LIMITS.maxWater}
+                      </div>
+                    </div>
+                    <div className={`rounded-xl border px-3 py-2 ${budgetTone(backdropCount, WORLD_LIMITS.maxBackdrop)}`}>
+                      <div className="text-[10px] uppercase tracking-wide opacity-80">Backdrop</div>
+                      <div className="text-sm font-bold tabular-nums">
+                        {backdropCount} / {WORLD_LIMITS.maxBackdrop}
+                      </div>
+                    </div>
+                  </>
+                );
+              })()}
             </div>
 
             {allIssues.length > 0 && (

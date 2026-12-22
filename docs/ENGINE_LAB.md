@@ -11,7 +11,7 @@ Owner-only library workbench inside JEXRA (`/lab`), gated by the exact same `isA
 | **Effects** | `/lab/effects` | **Active (E3)** — 16 pure 2D effects (zero WebGL), tier/intensity/anchor controls, local notes |
 | **Props** | `/lab/props` | **Active (E4)** — 24 procedural 3D props, hand-attach hold test, prop-clip playback, `props` pack import/export, local notes |
 | **Inserts** | `/lab/inserts` | **Active (E4)** — 8 pure 2D explainer templates (zero WebGL), EN/BN toggle, subtitle safe-zone preview, local notes |
-| **Worlds** | `/lab/worlds` | **Active (E5a)** — Data-only `WorldDef` scenes (`sample_room`, `sample_forest`, `sample_corner`), JSON tester/validator, auto-repair & budget inspector, `worlds` pack import/export |
+| **Worlds** | `/lab/worlds` | **Active (E5a + E5b)** — Data-only `WorldDef` scenes, live weather chips, `Story test` (102 camera combos), `Allow in stories` switch, JSON tester, budget inspector (incl. water/backdrop), `worlds` pack import/export |
 | **Transitions** | `/lab?section=transitions` | Placeholder (read-only count of `TRANSITION`) |
 | **AI Studio** | `/lab?section=ai-studio` | Placeholder (future validated JSON generator) |
 | **Test Bench** | `/studio-test` | Link to existing engine test harness |
@@ -62,7 +62,7 @@ Pure `applyExpression(face, id, overrides?)` maps only to existing `Face` fields
 - **Import**: validates each item (`CharacterDefSchema`, `AnimClipDefSchema`, `PropDefSchema`, or `checkWorld`); skips invalid items, built-in collisions, and duplicate IDs with readable per-item messages.
 - **Persistence**: stored locally in IndexedDB `jexra-lab` (v5: `characters`, `thumbs`, `animations`, `animNotes`, `labNotes`, `props`, `worlds`). Thumbnail cache keys include a deterministic visual hash (`${id}:${hash}`) so edits invalidate stale previews automatically.
 - **Single WebGL context**: thumbnails render sequentially on one temporary stage and dispose immediately; viewers dispose on unmount/close and support `webglcontextlost` retry.
-- Custom characters and E5a worlds are **not yet selectable in the film flow** (worlds are connected to stories in E5b).
+- Custom characters are not yet selectable in the film flow. Worlds marked `storyReady` (all built-in samples plus any user world with **Allow in stories** switched ON in `/lab/worlds`) are selectable in stories and embedded in `plan.worlds`.
 
 ## Boundary Rule
 Nothing under `lib/shortkit/**` may import from `app/`, `components/`, `store/`, `lib/ai/`, `lib/film/`, `lib/story/`, `lib/lab/`, or Supabase modules. Enforced by `tests/shortkitBoundary.test.mjs`.
@@ -85,7 +85,7 @@ What the reference style needs vs. what `lib/shortkit/kit/character/**` currentl
 - **E3**: Camera moves & comic/atmosphere effects — **Done (see `docs/CAMERA_AND_FX.md`)**
 - **E4**: Props & explainer inserts (diagrams, counters, signs, HUD) — **Done (see `docs/PROPS_AND_INSERTS.md`)**
 - **E5a**: World Core (data-only `WorldDef`, pure expander, validator, Three.js builder, `SetDef` adapter, `/lab/worlds`) — **Done (see `docs/WORLD_FORMAT.md`)**
-- **E5b**: Hook worlds into stories + lighting moods & sky presets
+- **E5b**: Hook worlds into stories, camera box & solids, lighting v2/weather, water/backdrop/sway, Lab Story test — **Done (see `docs/WORLD_FORMAT.md`)**
 - **E6**: Parametric generators (`ref` nodes) & ready-made world kits
 - **E7**: AI Studio (generate new `WorldDef` / library items as validated JSON data)
 - **E8**: Polish & optional standalone extraction of `lib/shortkit/**`

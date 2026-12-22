@@ -1,4 +1,4 @@
-import { SETS } from '../engine/sets/registry';
+import { findSet } from '../engine/sets/registry';
 import type { V3 } from '../engine/types';
 import type { SpecIssue } from './issues';
 import type { ActSpec, ShortSpec } from './schema';
@@ -120,7 +120,7 @@ export function resolveActorLayout(
   spec: ShortSpec,
   shotSpans: ShotFrameSpan[]
 ): ActorLayout {
-  const setDef = SETS[spec.setId];
+  const setDef = findSet(spec.setId);
   const anchors = setDef?.anchors ?? {};
   const issues: SpecIssue[] = [];
 

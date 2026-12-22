@@ -43,6 +43,19 @@ export type WorldPrimShape = (typeof WORLD_PRIM_SHAPES)[number];
 export const WORLD_LIGHTING_BASES = ['day', 'night', 'dawn', 'indoor'] as const;
 export type WorldLightingBase = (typeof WORLD_LIGHTING_BASES)[number];
 
+export const WORLD_WEATHERS = ['clear', 'overcast', 'foggy', 'dusk', 'storm'] as const;
+export type WorldWeather = (typeof WORLD_WEATHERS)[number];
+
+export const WORLD_BACKDROP_KINDS = [
+  'mountains',
+  'hills',
+  'city',
+  'trees',
+  'dunes',
+  'sea',
+] as const;
+export type WorldBackdropKind = (typeof WORLD_BACKDROP_KINDS)[number];
+
 export const WORLD_SOURCES = ['builtin', 'user', 'ai'] as const;
 export type WorldSource = (typeof WORLD_SOURCES)[number];
 
@@ -66,6 +79,9 @@ export const WORLD_LIMITS = {
   minSpan: 4,
   maxSpan: 120,
   maxTerrainRes: 48,
+  maxWater: 2,
+  maxBackdrop: 2,
+  maxBackdropTris: 4000,
   minY: -0.3,
   maxY: 40,
 } as const;
@@ -74,6 +90,11 @@ export interface MaterialEmissiveDef {
   color: string;
   intensity: number;
   night?: number;
+}
+
+export interface MaterialSwayDef {
+  amp: number;
+  speed: number;
 }
 
 export interface MaterialDef {
@@ -85,6 +106,7 @@ export interface MaterialDef {
   emissive?: MaterialEmissiveDef;
   opacity?: number;
   seed?: number;
+  sway?: MaterialSwayDef;
 }
 
 export interface AnchorDef {
@@ -102,8 +124,30 @@ export interface StillCamDef {
   fov: number;
 }
 
+export interface LightOverrideDef {
+  fog?: [number, number];
+  fogColor?: string;
+  sun?: V3;
+  sunStrength?: number;
+  sunColor?: string;
+  skyFill?: number;
+  paintedTop?: string;
+  paintedHor?: string;
+}
+
 export interface WorldLightingDef {
   base: WorldLightingBase;
+  weather?: WorldWeather;
+  overrides?: Partial<Record<WorldHour, LightOverrideDef>>;
+}
+
+export interface WorldCameraDef {
+  box?: {
+    x: V2;
+    y: V2;
+    z: V2;
+  };
+  inside?: boolean;
 }
 
 export interface WorldNodeBase {
@@ -263,6 +307,29 @@ export interface RefNode extends WorldNodeBase {
   mat?: string;
 }
 
+export interface WaterNode extends WorldNodeBase {
+  t: 'water';
+  rect: {
+    center: V2;
+    size: V2;
+  };
+  level: number;
+  color: string;
+  deepColor?: string;
+  waveAmp?: number;
+  waveSpeed?: number;
+  opacity?: number;
+}
+
+export interface BackdropNode extends WorldNodeBase {
+  t: 'backdrop';
+  kind: WorldBackdropKind;
+  radius: number;
+  height: number;
+  color: string;
+  seed: number;
+}
+
 export type WorldNode =
   | GroupNode
   | PrimNode
@@ -275,6 +342,8 @@ export type WorldNode =
   | RoofNode
   | StairsNode
   | LightNode
+  | WaterNode
+  | BackdropNode
   | RefNode;
 
 export interface WorldDef {
@@ -289,11 +358,13 @@ export interface WorldDef {
     z: [number, number];
   };
   lighting?: WorldLightingDef;
+  camera?: WorldCameraDef;
   materials: Record<string, MaterialDef>;
   nodes: WorldNode[];
   anchors: AnchorDef[];
   stillCams?: StillCamDef[];
   source: WorldSource;
+  storyReady?: boolean;
 }
 
 export type WorldIssueSeverity = 'error' | 'warning' | 'fix';
@@ -344,6 +415,13 @@ export const MaterialDefSchema = z
       .optional(),
     opacity: finiteNum(0.1, 1).optional(),
     seed: z.number().int().min(0).max(999_999).optional(),
+    sway: z
+      .object({
+        amp: finiteNum(0, 0.25),
+        speed: finiteNum(0.3, 3),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 
@@ -534,6 +612,35 @@ function makeWorldNodeSchema(depth: number, loose: boolean): z.ZodType<WorldNode
       .strict(),
     z
       .object({
+        t: z.literal('water'),
+        ...NodeBaseFields,
+        rect: z
+          .object({
+            center: V2Schema,
+            size: z.tuple([finiteNum(0.5, 120), finiteNum(0.5, 120)]),
+          })
+          .strict(),
+        level: finiteNum(-2, 20),
+        color: HexSchema,
+        deepColor: HexSchema.optional(),
+        waveAmp: finiteNum(0, 0.25).optional(),
+        waveSpeed: finiteNum(0.3, 3).optional(),
+        opacity: finiteNum(0.25, 1).optional(),
+      })
+      .strict(),
+    z
+      .object({
+        t: z.literal('backdrop'),
+        ...NodeBaseFields,
+        kind: z.enum(WORLD_BACKDROP_KINDS),
+        radius: finiteNum(10, 120),
+        height: finiteNum(1, 50),
+        color: HexSchema,
+        seed: z.number().int().min(0).max(999_999),
+      })
+      .strict(),
+    z
+      .object({
         t: z.literal('ref'),
         ...NodeBaseFields,
         gen: z.string().min(1).max(40),
@@ -669,6 +776,65 @@ function makeWorldDefSchema(loose: boolean) {
       lighting: z
         .object({
           base: z.enum(WORLD_LIGHTING_BASES),
+          weather: z.enum(WORLD_WEATHERS).optional(),
+          overrides: z
+            .object({
+              afternoon: z
+                .object({
+                  fog: z.tuple([finiteNum(0, 2000), finiteNum(1, 5000)]).optional(),
+                  fogColor: HexSchema.optional(),
+                  sun: V3Schema.optional(),
+                  sunStrength: finiteNum(0, 12).optional(),
+                  sunColor: HexSchema.optional(),
+                  skyFill: finiteNum(0, 6).optional(),
+                  paintedTop: HexSchema.optional(),
+                  paintedHor: HexSchema.optional(),
+                })
+                .strict()
+                .optional(),
+              night: z
+                .object({
+                  fog: z.tuple([finiteNum(0, 2000), finiteNum(1, 5000)]).optional(),
+                  fogColor: HexSchema.optional(),
+                  sun: V3Schema.optional(),
+                  sunStrength: finiteNum(0, 12).optional(),
+                  sunColor: HexSchema.optional(),
+                  skyFill: finiteNum(0, 6).optional(),
+                  paintedTop: HexSchema.optional(),
+                  paintedHor: HexSchema.optional(),
+                })
+                .strict()
+                .optional(),
+              dawn: z
+                .object({
+                  fog: z.tuple([finiteNum(0, 2000), finiteNum(1, 5000)]).optional(),
+                  fogColor: HexSchema.optional(),
+                  sun: V3Schema.optional(),
+                  sunStrength: finiteNum(0, 12).optional(),
+                  sunColor: HexSchema.optional(),
+                  skyFill: finiteNum(0, 6).optional(),
+                  paintedTop: HexSchema.optional(),
+                  paintedHor: HexSchema.optional(),
+                })
+                .strict()
+                .optional(),
+            })
+            .strict()
+            .optional(),
+        })
+        .strict()
+        .optional(),
+      camera: z
+        .object({
+          box: z
+            .object({
+              x: V2Schema,
+              y: V2Schema,
+              z: V2Schema,
+            })
+            .strict()
+            .optional(),
+          inside: z.boolean().optional(),
         })
         .strict()
         .optional(),
@@ -706,6 +872,7 @@ function makeWorldDefSchema(loose: boolean) {
         }),
       stillCams: z.array(StillCamDefSchema).max(WORLD_LIMITS.maxStillCams).optional(),
       source: z.enum(WORLD_SOURCES),
+      storyReady: z.boolean().optional(),
     })
     .strict();
 

@@ -15,6 +15,7 @@ import {
   filmTimeToSceneFrame,
   shouldPrebuildNextScene,
 } from '@/lib/film/export';
+import { ensureWorldsRegistered } from '@/lib/film/worlds/ensureWorlds';
 import { formatMmSs, type FilmPlan, type Lang } from '@/lib/film/types';
 
 interface LoadedSceneHandle {
@@ -166,6 +167,7 @@ export function FilmPlayer({
       disposeActiveScene();
 
       try {
+        ensureWorldsRegistered(plan.worlds);
         const compiled =
           prewarmedIdxRef.current === targetIdx && prewarmedStoryRef.current
             ? prewarmedStoryRef.current
@@ -328,6 +330,7 @@ export function FilmPlayer({
           const nextPlan = plan.scenes[mapped.sceneIndex + 1];
           if (nextPlan?.spec) {
             try {
+              ensureWorldsRegistered(plan.worlds);
               prewarmedIdxRef.current = mapped.sceneIndex + 1;
               prewarmedStoryRef.current = compileSpec(nextPlan.spec, {
                 voice: { words: nextPlan.words },

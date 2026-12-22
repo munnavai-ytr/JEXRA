@@ -14,6 +14,7 @@ import {
   type ScriptAnalysis,
   type TimingResult,
 } from '../types.ts';
+import { collectPlanWorldSnapshots } from '../worlds/ensureWorlds.ts';
 import { assembleSpec } from './assemble.ts';
 import { basicDirect } from './basic.ts';
 import { buildSceneCast } from './cast.ts';
@@ -89,9 +90,14 @@ export function mergeScenePlanInto(
     if (preserveEdited && sc.edited) return sc;
     return incomingScene;
   });
+  const usedSetIds = nextScenes
+    .map((sc) => sc.spec?.setId)
+    .filter((id): id is string => typeof id === 'string' && id.length > 0);
+  const worlds = collectPlanWorldSnapshots(usedSetIds, currentPlan.worlds);
   return {
     ...currentPlan,
     scenes: nextScenes,
+    ...(worlds.length > 0 ? { worlds } : {}),
     edited: nextScenes.some((s) => s.edited),
   };
 }
@@ -636,11 +642,16 @@ export function createInitialPlan(draft: FilmDraft): FilmPlan | null {
     };
   });
 
+  const worlds = collectPlanWorldSnapshots(
+    timeline.scenes.map((ts) => ts.source.setId),
+    draft.plan?.worlds
+  );
   return {
     version: 1,
     createdAt: Date.now(),
     timeline: { offsetSec: timeline.offsetSec, totalSec: timeline.totalSec },
     scenes,
+    ...(worlds.length > 0 ? { worlds } : {}),
     basedOn: computePlanBasedOn(analysis, analysis.scenes, analysis.characters, timing, {
       offsetSec: timeline.offsetSec,
       totalSec: timeline.totalSec,
@@ -792,14 +803,22 @@ export async function planAll(input: PlanAllInput): Promise<FilmPlan> {
     };
   });
 
-  const makeSnapshot = (): FilmPlan => ({
-    version: 1,
-    createdAt: existingPlan?.createdAt ?? Date.now(),
-    timeline: { offsetSec: timeline.offsetSec, totalSec: timeline.totalSec },
-    scenes: results.map((r) => ({ ...r })),
-    basedOn,
-    edited: !basicOnly && results.some((r) => r.edited),
-  });
+  const makeSnapshot = (): FilmPlan => {
+    const usedIds = timeline.scenes.map((ts) => ts.source.setId);
+    for (const r of results) {
+      if (r.spec?.setId) usedIds.push(r.spec.setId);
+    }
+    const worlds = collectPlanWorldSnapshots(usedIds, existingPlan?.worlds);
+    return {
+      version: 1,
+      createdAt: existingPlan?.createdAt ?? Date.now(),
+      timeline: { offsetSec: timeline.offsetSec, totalSec: timeline.totalSec },
+      scenes: results.map((r) => ({ ...r })),
+      ...(worlds.length > 0 ? { worlds } : {}),
+      basedOn,
+      edited: !basicOnly && results.some((r) => r.edited),
+    };
+  };
 
   const pendingIndices = results
     .map((r, i) => (r.status === 'pending' ? i : -1))

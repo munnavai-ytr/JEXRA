@@ -5,11 +5,11 @@ import type { FxEvent } from '../library/fx/types';
 import { getInsertDef } from '../library/inserts/registry';
 import type { InsertEvent } from '../library/inserts/types';
 import { getProp } from '../library/props/registry';
-import { checkTrack } from '../engine/camera/check';
+import { checkCameraTrack, checkTrack } from '../engine/camera/check';
 import type { Action, ActorTrack } from '../engine/acting/actions';
 import { CAST } from '../engine/cast/cast';
 import type { DemoStory } from '../engine/demos/types';
-import { SETS } from '../engine/sets/registry';
+import { getSet, getWorldSolids } from '../engine/sets/registry';
 import type { V3, WordCue } from '../engine/types';
 import { evalTrack } from '../engine/camera/moves';
 import { buildCameraTrack } from './director';
@@ -85,7 +85,7 @@ export function compileSpec(
     throw new SpecError(errors);
   }
 
-  const setDef = SETS[spec.setId];
+  const setDef = getSet(spec.setId);
   const anchors = setDef.anchors;
   const totalFrames = Math.round(spec.seconds * 30);
 
@@ -757,6 +757,25 @@ export function compileSpec(
       message: 'Camera track did not pass all checkTrack checks.',
       hint: cameraCheck.lines.filter((l) => l.includes('FAIL')).join(' | '),
     });
+  }
+
+  const worldSolids = getWorldSolids(spec.setId);
+  if (worldSolids && worldSolids.length > 0) {
+    const solidCheck = checkCameraTrack(
+      directed.track,
+      getCameraLimits(spec.setId),
+      totalFrames,
+      worldSolids
+    );
+    const solidErr = solidCheck.errors.find((e) => e.includes('CAMERA_IN_SOLID'));
+    if (solidErr) {
+      warnings.push({
+        code: 'CAMERA_IN_SOLID',
+        severity: 'warning',
+        path: 'shots',
+        message: solidErr,
+      });
+    }
   }
 
   const subtitleNames = spec.cast.map((c) => c.castId[0].toUpperCase() + c.castId.slice(1)).join(', ');

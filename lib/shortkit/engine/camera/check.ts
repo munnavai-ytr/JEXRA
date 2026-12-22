@@ -1,6 +1,7 @@
 import { checkCamera, type CamFrame as CheckerCamFrame } from '../../checkers/camera_check';
 import type { CamFrame } from '../types';
 import { evalTrack, isFastMoveFrame, trackCuts, trackSweeps, type CameraTrack } from './moves';
+import { pointInSolid, type SolidBox } from './solids';
 
 export interface CameraBoxBounds {
   x: readonly [number, number];
@@ -71,7 +72,8 @@ export function checkTrack(
 export function checkCameraTrack(
   track: CameraTrack,
   box: CameraBoxBounds,
-  frames?: number
+  frames?: number,
+  solids?: readonly SolidBox[]
 ): CameraTrackCheckResult {
   const inferredFrames =
     track.moves.reduce((maxF, m) => Math.max(maxF, 'f1' in m ? m.f1 + 1 : m.f0 + 1), 30);
@@ -109,6 +111,17 @@ export function checkCameraTrack(
 
     if (c.pos[1] < 0.3) {
       errors.push(`f${f}: camera y=${c.pos[1].toFixed(2)} below ground clearance 0.30 m`);
+    }
+
+    if (solids && solids.length > 0) {
+      for (const s of solids) {
+        if (pointInSolid(c.pos, s, 0.05)) {
+          errors.push(
+            `f${f}: CAMERA_IN_SOLID camera pos (${c.pos[0].toFixed(2)}, ${c.pos[1].toFixed(2)}, ${c.pos[2].toFixed(2)}) inside solid`
+          );
+          break;
+        }
+      }
     }
 
     if (c.fov < 28 - 1e-3 || c.fov > 70 + 1e-3) {

@@ -6,8 +6,9 @@ import {
   checkWorld,
   expandWorld,
   type WorldDef,
-  type WorldHour,
+  type WorldWeather,
 } from '../../library/worlds';
+import { resolveLighting } from '../../library/worlds/lighting';
 import type { CamFrame, LayerFlags, V3 } from '../types';
 import { mountSetLights, type SetSkyPreset } from './setLights';
 import type { SetAnchor, SetDef, SetHour, SetStillCam } from './types';
@@ -19,81 +20,6 @@ export interface WorldCameraBox {
   max: V3;
 }
 
-const WORLD_HOUR_PRESETS: Record<WorldHour, SetSkyPreset> = {
-  afternoon: {
-    hdr: 'sky/kloppenheim_06_puresky_2k.hdr',
-    sun: [0.58, 0.68, -0.44],
-    sunStrength: 3.4,
-    sunColor: '#fff0d4',
-    sunSoft: 1.5,
-    skyFill: 1.4,
-    skyCol: '#d6e5ff',
-    groundCol: '#f2d9be',
-    env: 0.28,
-    bg: 1.0,
-    skyTint: '#ffffff',
-    fog: [32, 220],
-    fogColor: '#d9e7f3',
-    paintedTop: '#3c8be2',
-    paintedHor: '#ffe5c6',
-    paintedHalo: 0.85,
-    charShadow: '#2c386e',
-    charShadowStrength: 0.5,
-    charShadowLength: 1.35,
-    charLitColor: '#fff1e2',
-    charAmbient: '#b6c4e4',
-    inkColor: '#2a1812',
-  },
-  night: {
-    hdr: 'sky/rogland_moonlit_night_2k.hdr',
-    sun: [-0.62, 0.48, -0.62],
-    sunStrength: 1.1,
-    sunColor: '#8ea8ff',
-    sunSoft: 2.2,
-    skyFill: 0.95,
-    skyCol: '#4268d8',
-    groundCol: '#243476',
-    env: 0.24,
-    bg: 0.55,
-    skyTint: '#cad8ff',
-    fog: [24, 160],
-    fogColor: '#274082',
-    paintedTop: '#16276d',
-    paintedHor: '#446cc4',
-    paintedHalo: 0,
-    charShadow: '#0a1024',
-    charShadowStrength: 0.55,
-    charShadowLength: 1.1,
-    charLitColor: '#c4d2fa',
-    charAmbient: '#6e80bc',
-    inkColor: '#090e22',
-  },
-  dawn: {
-    hdr: 'sky/spruit_sunrise_2k.hdr',
-    sun: [-0.36, 0.31, 0.88],
-    sunStrength: 3.5,
-    sunColor: '#ffe0c0',
-    sunSoft: 1.8,
-    skyFill: 1.3,
-    skyCol: '#d6def8',
-    groundCol: '#f5d2be',
-    env: 0.25,
-    bg: 1.0,
-    skyTint: '#ffffff',
-    fog: [28, 220],
-    fogColor: '#ecdcd6',
-    paintedTop: '#4c94e4',
-    paintedHor: '#ffd0c0',
-    paintedHalo: 0.9,
-    charShadow: '#302b58',
-    charShadowStrength: 0.52,
-    charShadowLength: 2.0,
-    charLitColor: '#ffeedc',
-    charAmbient: '#b4badc',
-    inkColor: '#251412',
-  },
-};
-
 export function clampPosToBox(p: V3, box: WorldCameraBox): V3 {
   return [
     Math.max(box.min[0], Math.min(box.max[0], p[0])),
@@ -102,17 +28,92 @@ export function clampPosToBox(p: V3, box: WorldCameraBox): V3 {
   ];
 }
 
+function isIndoorWorld(def: WorldDef): boolean {
+  return def.lighting?.base === 'indoor' || def.camera?.inside === true;
+}
+
+function validCameraBoxOverride(def: WorldDef): WorldCameraBox | null {
+  const b = def.camera?.box;
+  if (!b) return null;
+  if (b.x[0] >= b.x[1] || b.y[0] >= b.y[1] || b.z[0] >= b.z[1]) return null;
+  const pad = 10;
+  if (b.x[0] < def.bounds.x[0] - pad || b.x[1] > def.bounds.x[1] + pad) return null;
+  if (b.z[0] < def.bounds.z[0] - pad || b.z[1] > def.bounds.z[1] + pad) return null;
+  if (b.y[0] < -0.3 || b.y[1] > 40) return null;
+  return {
+    min: [b.x[0], b.y[0], b.z[0]],
+    max: [b.x[1], b.y[1], b.z[1]],
+  };
+}
+
 export function worldCameraBox(def: WorldDef): WorldCameraBox {
+  const override = validCameraBoxOverride(def);
+  if (override) return override;
+
   const expanded = expandWorld(def);
   let tallestSolid = 0;
+  let tallestWall = 0;
   for (const s of expanded.solids) {
     if (Number.isFinite(s.max[1]) && s.max[1] > tallestSolid) {
       tallestSolid = s.max[1];
     }
+    if (
+      Number.isFinite(s.max[1]) &&
+      Number.isFinite(s.min[1]) &&
+      s.max[1] - s.min[1] >= 1.8 &&
+      s.max[1] > tallestWall
+    ) {
+      tallestWall = s.max[1];
+    }
   }
+
+  if (isIndoorWorld(def)) {
+    const cx = (def.bounds.x[0] + def.bounds.x[1]) * 0.5;
+    const cz = (def.bounds.z[0] + def.bounds.z[1]) * 0.5;
+    let minX = def.bounds.x[0] + 0.3;
+    let maxX = def.bounds.x[1] - 0.3;
+    let minZ = def.bounds.z[0] + 0.3;
+    let maxZ = def.bounds.z[1] - 0.3;
+    if (minX >= maxX) {
+      minX = cx - 0.1;
+      maxX = cx + 0.1;
+    }
+    if (minZ >= maxZ) {
+      minZ = cz - 0.1;
+      maxZ = cz + 0.1;
+    }
+    const wallHeight = tallestWall > 0 ? tallestWall : tallestSolid > 0 ? tallestSolid : 3.0;
+    const maxY = Math.max(2.0, wallHeight - 0.25);
+    return {
+      min: [minX, 1.0, minZ],
+      max: [maxX, maxY, maxZ],
+    };
+  }
+
   return {
     min: [def.bounds.x[0] - 1.5, 0.9, def.bounds.z[0] - 1.5],
     max: [def.bounds.x[1] + 1.5, Math.max(3, tallestSolid + 1), def.bounds.z[1] + 1.5],
+  };
+}
+
+export function worldCameraLimitsFromDef(def: WorldDef): {
+  x: readonly [number, number];
+  y: readonly [number, number];
+  z: readonly [number, number];
+  minDist: number;
+  maxDist: number;
+} {
+  const box = worldCameraBox(def);
+  const indoor = isIndoorWorld(def);
+  const spanX = def.bounds.x[1] - def.bounds.x[0];
+  const spanZ = def.bounds.z[1] - def.bounds.z[0];
+  const diag = Math.hypot(spanX, spanZ);
+  return {
+    x: [box.min[0], box.max[0]],
+    y: [box.min[1], box.max[1]],
+    z: [box.min[2], box.max[2]],
+    minDist: indoor ? 1.2 : 2.0,
+    maxDist: indoor ? Math.min(7.5, 0.9 * diag) : 7.5,
   };
 }
 
@@ -209,10 +210,13 @@ export function worldToSetDef(def: WorldDef): SetDef {
   };
 
   const hours: SetHour[] = [...cleanDef.hours];
-  const presets: Partial<Record<SetHour, SetSkyPreset>> = {};
-  for (const h of hours) {
-    presets[h] = WORLD_HOUR_PRESETS[h];
-  }
+  const buildPresetsForWeather = (weather?: WorldWeather): Partial<Record<SetHour, SetSkyPreset>> => {
+    const map: Partial<Record<SetHour, SetSkyPreset>> = {};
+    for (const h of hours) {
+      map[h] = resolveLighting(cleanDef, h, weather);
+    }
+    return map;
+  };
   const baseMode = cleanDef.lighting?.base;
   const defaultHour: SetHour =
     baseMode === 'night' && hours.includes('night')
@@ -231,6 +235,8 @@ export function worldToSetDef(def: WorldDef): SetDef {
     stillCams,
     defaultCam,
     mount(scene, gl, opts) {
+      let activeWeather: WorldWeather | undefined = cleanDef.lighting?.weather;
+      const presets = buildPresetsForWeather(activeWeather);
       const lights = mountSetLights(
         scene,
         gl,
@@ -239,10 +245,14 @@ export function worldToSetDef(def: WorldDef): SetDef {
         opts?.shadow ?? 2048
       );
       if (isIndoor) {
-        lights.setSkyVisible(false);
+        lights.setHdrVisible?.(false);
       }
 
       const root = new THREE.Group();
+      root.userData.setWeather = (next: WorldWeather | null) => {
+        activeWeather = next ?? cleanDef.lighting?.weather;
+        lights.setPresets?.(buildPresetsForWeather(activeWeather));
+      };
       const chars = new THREE.Group();
       chars.scale.setScalar(WORLD_D_SCALE);
 
@@ -252,7 +262,7 @@ export function worldToSetDef(def: WorldDef): SetDef {
       scene.add(root);
 
       const layers: LayerFlags = {
-        sky: !isIndoor,
+        sky: true,
         sea: true,
         ship: true,
         chars: true,
@@ -260,7 +270,8 @@ export function worldToSetDef(def: WorldDef): SetDef {
       };
 
       const applyVisibility = () => {
-        lights.setSkyVisible(!isIndoor && layers.sky);
+        lights.setSkyVisible(layers.sky);
+        lights.setHdrVisible?.(!isIndoor && layers.sky);
         built.group.visible = layers.ship;
         chars.visible = layers.chars;
         for (const im of built.inkMeshes) {
@@ -284,22 +295,17 @@ export function worldToSetDef(def: WorldDef): SetDef {
         anchors,
         livingCount: 0,
         load: isIndoor ? async () => ({ skyOk: true }) : () => lights.load(),
-        update: (_F, cam, hour) => {
+        update: (F, cam, hour) => {
           const useHour: SetHour = hours.includes(hour) ? hour : hours[0];
           const info = lights.update(cam, useHour);
           INK.color.set(info.inkColor);
 
           if (isIndoor) {
-            lights.setSkyVisible(false);
-            const f = scene.fog as THREE.Fog | null;
-            if (f) {
-              f.near = 10000;
-              f.far = 20000;
-            }
-            scene.background = new THREE.Color(useHour === 'night' ? '#191b24' : '#d2cbc2');
+            lights.setHdrVisible?.(false);
           }
 
           built.updateHour(info.night);
+          built.updateTime(F / 30);
           applyVisibility();
 
           const lamps: Lamp[] = [];
@@ -333,7 +339,6 @@ export function worldToSetDef(def: WorldDef): SetDef {
         },
         setLayers: (next) => {
           Object.assign(layers, next);
-          if (isIndoor) layers.sky = false;
           applyVisibility();
         },
         setShadow: (res) => {

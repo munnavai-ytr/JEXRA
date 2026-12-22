@@ -152,6 +152,15 @@ export const sampleCorner: WorldDef = {
         { t: 'prim', shape: 'rbox', size: [1.55, 0.09, 0.45], pos: [0, 0.46, -0.22], mat: 'woodFence' },
       ],
     },
+    {
+      t: 'backdrop',
+      id: 'citySkyline',
+      kind: 'city',
+      radius: 26,
+      height: 12,
+      color: '#52627b',
+      seed: 19,
+    },
   ],
   anchors: [
     { id: 'corner', label: 'Street Corner', pos: [-2.0, 0.16, -0.4], face: 0.4 },

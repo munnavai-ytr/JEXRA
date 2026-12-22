@@ -4,11 +4,11 @@ import React, { useEffect, useId, useRef, useState } from 'react';
 import { ArrowLeftRight, Check, Lock, Sparkles, Trash2, UserPen, X } from 'lucide-react';
 import {
   CAST_LOOKS,
-  FILM_SETS,
   HOUR_LABELS,
   clampHourForSet,
   getCastLook,
   getFilmSet,
+  listFilmSets,
 } from '@/lib/film/castLooks';
 import type {
   CharRole,
@@ -564,7 +564,7 @@ function SceneDetailInner({
       <div className="space-y-2">
         <span className="block text-xs font-semibold text-[var(--jx-text)]">Location</span>
         <div className="space-y-2">
-          {FILM_SETS.map((s) => {
+          {listFilmSets().map((s) => {
             const active = setId === s.id;
             return (
               <button

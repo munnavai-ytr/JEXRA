@@ -120,4 +120,26 @@ describe('worldExpand', () => {
     expect(ex.warnings.some((w) => w.code === 'EXTRA_LIGHTS_IGNORED')).toBe(true);
     expect(ex.warnings.some((w) => w.code === 'GENERATOR_UNAVAILABLE')).toBe(true);
   });
+
+  test('expands water and backdrop as non-solid pieces and enforces maxWater / maxBackdrop', () => {
+    const forest = expandWorld(sampleForest);
+    expect(forest.waters.length).toBeGreaterThanOrEqual(1);
+    expect(forest.backdrops.length).toBeGreaterThanOrEqual(1);
+
+    const overflow = structuredClone(sampleRoom);
+    const baseSolids = expandWorld(overflow).solids.length;
+    overflow.nodes.push(
+      { t: 'water', rect: { center: [0, 0], size: [2, 2] }, level: 0.05, color: '#3b82f6' },
+      { t: 'water', rect: { center: [1, 1], size: [2, 2] }, level: 0.05, color: '#3b82f6' },
+      { t: 'water', rect: { center: [-1, -1], size: [2, 2] }, level: 0.05, color: '#3b82f6' },
+      { t: 'backdrop', kind: 'hills', radius: 30, height: 10, color: '#6b7280', seed: 1 },
+      { t: 'backdrop', kind: 'city', radius: 36, height: 12, color: '#475569', seed: 2 },
+      { t: 'backdrop', kind: 'trees', radius: 42, height: 9, color: '#365314', seed: 3 }
+    );
+    const ex = expandWorld(overflow);
+    expect(ex.waters.length).toBe(WORLD_LIMITS.maxWater);
+    expect(ex.backdrops.length).toBe(WORLD_LIMITS.maxBackdrop);
+    expect(ex.solids.length).toBe(baseSolids);
+    expect(ex.warnings.some((w) => w.code === 'OVER_BUDGET')).toBe(true);
+  });
 });

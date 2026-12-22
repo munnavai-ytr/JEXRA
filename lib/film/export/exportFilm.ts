@@ -322,6 +322,7 @@ export async function exportFilm(opts: FilmExportOptions): Promise<FilmExportRes
       const baseCompletedFrames = completedFrames;
       const result = await runSceneEncode({
         scenePlan,
+        worlds: opts.plan.worlds,
         range,
         scale: preset.scale,
         width,

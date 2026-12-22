@@ -85,8 +85,11 @@ describe('worldBuild', () => {
 
   test('worldToSetDef produces valid SetDef with finite defaultCam, clamped stillCams, and indoor handling', () => {
     const camBox = worldCameraBox(sampleRoom);
-    expect(camBox.min[1]).toBe(0.9);
-    expect(camBox.max[1]).toBeGreaterThanOrEqual(3);
+    expect(camBox.min[1]).toBe(1.0);
+    expect(camBox.max[1]).toBeGreaterThanOrEqual(2.0);
+    const outdoorBox = worldCameraBox(sampleForest);
+    expect(outdoorBox.min[1]).toBe(0.9);
+    expect(outdoorBox.max[1]).toBeGreaterThanOrEqual(3);
 
     const setDef = worldToSetDef(sampleRoom);
     expect(setDef.id).toBe(sampleRoom.id);
@@ -116,8 +119,43 @@ describe('worldBuild', () => {
     cam.lookAt(0, 1, 0);
     const info = mounted.update(0, cam, 'night');
     expect(scene.fog).toBeTruthy();
-    expect(scene.fog.far).toBeGreaterThanOrEqual(10000);
+    expect(scene.fog.near).toBe(200);
+    expect(scene.fog.far).toBe(900);
     expect(info.site.lamps.length).toBeGreaterThan(0);
     mounted.dispose();
+  });
+
+  test('builds water, backdrop (<= maxBackdropTris), and sway with deterministic updateTime and clean dispose', () => {
+    for (const sample of [sampleForest, sampleCorner]) {
+      const ex = expandWorld(sample);
+      const built = buildWorldGroup(ex, sample, sample.hours[0], { noTextures: true });
+
+      let backdropTris = 0;
+      let waterCount = 0;
+      built.group.traverse((obj) => {
+        if (!obj.isMesh) return;
+        if (obj.userData?.isWater) {
+          waterCount += 1;
+          expect(obj.castShadow).toBe(false);
+          expect(obj.userData.noInk).toBe(true);
+        }
+        if (obj.userData?.isBackdrop) {
+          expect(obj.castShadow).toBe(false);
+          expect(obj.userData.noInk).toBe(true);
+          const idx = obj.geometry.getIndex();
+          backdropTris += idx ? idx.count / 3 : obj.geometry.getAttribute('position').count / 3;
+        }
+      });
+
+      expect(backdropTris).toBeLessThanOrEqual(WORLD_LIMITS.maxBackdropTris);
+      if (sample.id === sampleForest.id) {
+        expect(waterCount).toBeGreaterThanOrEqual(1);
+      }
+
+      built.updateTime(0);
+      built.updateTime(15 / 30);
+      built.updateTime(60 / 30);
+      built.dispose();
+    }
   });
 });

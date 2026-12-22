@@ -25,7 +25,7 @@ export const sampleForest: WorldDef = {
       rough: 0.4,
       emissive: { color: '#ff6e1a', intensity: 1.2, night: 1.8 },
     },
-    tuftGrass: { color: '#5fa34b', pattern: 'none', rough: 0.85 },
+    tuftGrass: { color: '#5fa34b', pattern: 'none', rough: 0.85, sway: { amp: 0.06, speed: 1.4 } },
   },
   nodes: [
     {
@@ -148,6 +148,26 @@ export const sampleForest: WorldDef = {
     },
 
     { t: 'prim', id: 'seatLog', shape: 'cyl', size: [0.22, 2.2, 0.2], pos: [-2.1, 0.22, 0.4], rot: [Math.PI * 0.5, 0, 0.3], mat: 'barkWood' },
+    {
+      t: 'water',
+      id: 'forestPond',
+      rect: { center: [7.5, -5.5], size: [6.5, 4.5] },
+      level: 0.06,
+      color: '#4ea3c8',
+      deepColor: '#235a7e',
+      waveAmp: 0.05,
+      waveSpeed: 1.2,
+      opacity: 0.86,
+    },
+    {
+      t: 'backdrop',
+      id: 'forestRing',
+      kind: 'trees',
+      radius: 30,
+      height: 9,
+      color: '#345e3e',
+      seed: 77,
+    },
     { t: 'light', id: 'fireLight', kind: 'point', color: '#ff9642', intensity: 2.2, reach: 12, nightOnly: true, pos: [0, 0.85, -0.6] },
   ],
   anchors: [

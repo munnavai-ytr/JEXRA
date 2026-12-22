@@ -1,4 +1,4 @@
-import { SETS } from '../shortkit/engine/sets/registry.ts';
+import { findSet, listRegisteredSetIds } from '../shortkit/engine/sets/registry.ts';
 import type { SetHour } from '../shortkit/engine/sets/types.ts';
 import { compileSpec, type CompileReport } from '../shortkit/spec/compile.ts';
 import { SpecError, type SpecIssue } from '../shortkit/spec/issues.ts';
@@ -150,7 +150,7 @@ export function applyLineEdit(
 }
 
 export function applyHourChange(spec: ShortSpec, hour: SetHour): EditResult {
-  const setDef = SETS[spec.setId];
+  const setDef = findSet(spec.setId);
   if (!setDef) {
     return { ok: false, reason: `Unknown place "${spec.setId}".` };
   }
@@ -166,7 +166,7 @@ export function applyHourChange(spec: ShortSpec, hour: SetHour): EditResult {
 }
 
 export function applySetChange(spec: ShortSpec, setId: string): EditResult {
-  const setDef = SETS[setId];
+  const setDef = findSet(setId);
   if (!setDef) {
     return { ok: false, reason: `Unknown place "${setId}".` };
   }
@@ -189,7 +189,7 @@ export function applySetChange(spec: ShortSpec, setId: string): EditResult {
 }
 
 export function getCompatibleSetsForSpec(spec: ShortSpec): string[] {
-  return Object.keys(SETS).filter((setId) => {
+  return listRegisteredSetIds().filter((setId) => {
     if (setId === spec.setId) return true;
     return applySetChange(spec, setId).ok;
   });

@@ -142,4 +142,27 @@ describe('worldCheck', () => {
     expect(trappedRes.ok).toBe(false);
     expect(trappedRes.issues.some((i) => i.code === 'ANCHOR_BLOCKED' && i.severity === 'error')).toBe(true);
   });
+
+  test('trims excess water/backdrop nodes to maxWater/maxBackdrop with OVER_BUDGET', () => {
+    const w = structuredClone(sampleRoom);
+    w.nodes.push(
+      { t: 'water', rect: { center: [0, 0], size: [2, 2] }, level: 0.1, color: '#2563eb', waveAmp: 0.2, opacity: 0.8 },
+      { t: 'water', rect: { center: [1, 1], size: [2, 2] }, level: 0.1, color: '#2563eb' },
+      { t: 'water', rect: { center: [-1, -1], size: [2, 2] }, level: 0.1, color: '#2563eb' },
+      { t: 'backdrop', kind: 'hills', radius: 45, height: 12, color: '#64748b', seed: 1 },
+      { t: 'backdrop', kind: 'city', radius: 40, height: 10, color: '#475569', seed: 2 },
+      { t: 'backdrop', kind: 'trees', radius: 50, height: 8, color: '#3f6212', seed: 3 }
+    );
+    const res = checkWorld(w);
+    expect(res.ok).toBe(true);
+    expect(res.fixed.some((f) => f.code === 'OVER_BUDGET')).toBe(true);
+    const waters = res.world.nodes.filter((n) => n.t === 'water');
+    const backdrops = res.world.nodes.filter((n) => n.t === 'backdrop');
+    expect(waters.length).toBeLessThanOrEqual(WORLD_LIMITS.maxWater);
+    expect(backdrops.length).toBeLessThanOrEqual(WORLD_LIMITS.maxBackdrop);
+    expect(waters[0].waveAmp).toBeLessThanOrEqual(0.25);
+    expect(waters[0].opacity).toBeLessThanOrEqual(1.0);
+    expect(backdrops[0].radius).toBeLessThanOrEqual(120);
+    expect(backdrops[0].height).toBeLessThanOrEqual(50);
+  });
 });

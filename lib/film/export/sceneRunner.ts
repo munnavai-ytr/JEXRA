@@ -5,10 +5,12 @@ import { serializeChunkBytes, type SerializedEncodedChunk } from '../../shortkit
 import type { SafetyGuard } from '../../shortkit/engine/safetyBrowser';
 import { createSetScene } from '../../shortkit/engine/scenes/setScene';
 import type { ShortScene } from '../../shortkit/engine/types';
+import type { WorldDef } from '../../shortkit/library/worlds/types';
 import { compileSpec } from '../../shortkit/spec/compile';
 import { buildSetSceneProps } from '../../shortkit/spec/propTimeline';
 import { buildSceneConfigFromStory } from '../../story/sceneConfig';
 import type { ScenePlan } from '../types';
+import { ensureWorldsRegistered } from '../worlds/ensureWorlds';
 import { FILM_FPS, globalFrameDurationUs, globalFrameTimestampUs } from './frames';
 import { FilmExportError, type SceneFrameRange } from './types';
 
@@ -17,6 +19,7 @@ const SCENE_KEYFRAME_INTERVAL = 60;
 
 export interface RunSceneEncodeInput {
   scenePlan: ScenePlan;
+  worlds?: readonly WorldDef[];
   range: SceneFrameRange;
   scale: number;
   width: number;
@@ -64,6 +67,7 @@ export async function runSceneEncode(input: RunSceneEncodeInput): Promise<RunSce
 
   throwIfAborted(input.signal);
 
+  ensureWorldsRegistered(input.worlds);
   const { story } = compileSpec(scenePlan.spec, { voice: { words: scenePlan.words } });
   const cfg = buildSceneConfigFromStory(story);
 

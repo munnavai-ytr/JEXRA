@@ -56,6 +56,7 @@ import {
 } from '@/lib/film/plan';
 import { applyShotEdit, type ShotEditPatch } from '@/lib/film/plan/edit';
 import { buildTimeline } from '@/lib/film/plan/timeline';
+import { ensureWorldsRegistered, loadOwnerWorlds } from '@/lib/film/worlds/ensureWorlds';
 import {
   FilmExportError,
   buildLocalFilmTitle,
@@ -591,8 +592,12 @@ export function FilmWizard() {
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
     const loadTask = (async () => {
+      await loadOwnerWorlds();
       const latest = await loadLatestDraft();
       if (!active) return;
+      if (latest?.plan?.worlds) {
+        ensureWorldsRegistered(latest.plan.worlds);
+      }
       await pruneFilmStorage({ currentDraftId: latest?.id });
       if (!active) return;
       if (!isFilmStoragePersistent()) {

@@ -1,5 +1,6 @@
 import { evalTrack, type CameraTrack, type Move } from '../engine/camera/moves';
-import { SETS } from '../engine/sets/registry';
+import { isViewBlocked, pointInSolid, pushOutOfSolids } from '../engine/camera/solids';
+import { findSet, getWorldSolids } from '../engine/sets/registry';
 import type { CamFrame, V3 } from '../engine/types';
 import type { SpecIssue } from './issues';
 import {
@@ -618,9 +619,10 @@ export function buildCameraTrack(
   shotSpans: ShotFrameSpan[],
   layout?: ActorLayout
 ): DirectedCamera {
-  const setDef = SETS[spec.setId];
+  const setDef = findSet(spec.setId);
   const anchors = setDef?.anchors ?? {};
   const box = getCameraLimits(spec.setId);
+  const worldSolids = getWorldSolids(spec.setId);
   const resolvedLayout = layout ?? resolveActorLayout(spec, shotSpans);
   const actorPosAt = (actorId: string, frame: number): V3 =>
     resolvedLayout.posAt(actorId, frame);
@@ -636,9 +638,12 @@ export function buildCameraTrack(
   const buildShotBaseCam = (
     i: number,
     focusId: string,
-    prevCam: CamFrame | null
+    prevCam: CamFrame | null,
+    override?: { side?: ShotSpec['side']; framing?: ShotSpec['framing'] }
   ): { cam: CamFrame; focus: V3; s0: number } => {
     const shot = spec.shots[i];
+    const effSide = override?.side ?? shot.side;
+    const effFraming = override?.framing ?? shot.framing;
     const span = shotSpans[i];
     const sampleF = i === 0 ? span.f0 : (span.f0 + span.f1) * 0.5;
     const { focus, focusAnchorId } = resolveFocusPoint(
@@ -655,12 +660,12 @@ export function buildCameraTrack(
       .map((a) => a.pos);
 
     const baseAz = setBaseAzimuth(box, focus);
-    const desiredAz = baseAz + SIDE_AZIMUTH_RAD[shot.side];
-    const preset = FRAMING_PRESETS[shot.framing];
+    const desiredAz = baseAz + SIDE_AZIMUTH_RAD[effSide];
+    const preset = FRAMING_PRESETS[effFraming];
 
     let pos: V3;
     if (
-      shot.framing === 'ots' &&
+      effFraming === 'ots' &&
       shot.from &&
       actorIds.has(shot.from) &&
       shot.from !== focusId
@@ -672,7 +677,7 @@ export function buildCameraTrack(
       const bx = backDx / backLen;
       const bz = backDz / backLen;
       // Perpendicular shoulder offset based on side
-      const shoulderSide = shot.side === 'left' ? -1 : 1;
+      const shoulderSide = effSide === 'left' ? -1 : 1;
       const px = -bz * shoulderSide;
       const pz = bx * shoulderSide;
       const rawOts: V3 = [
@@ -686,7 +691,7 @@ export function buildCameraTrack(
     } else {
       pos = positionForShotAngle(
         focus,
-        shot.framing,
+        effFraming,
         shot.height,
         desiredAz,
         box,
@@ -920,6 +925,95 @@ export function buildCameraTrack(
           hint: 'Use "wide" framing, focus on the speaking actor, or keep actors closer together.',
         });
       }
+    }
+
+    // World-only solid collision & sightline guard (builtin sets stay byte-identical)
+    if (worldSolids && worldSolids.length > 0) {
+      let usedSide: ShotSpec['side'] = shot.side;
+      let usedFraming: ShotSpec['framing'] = shot.framing;
+      let solidFixed = false;
+
+      const pushedStart = pushOutOfSolids(shotCam.pos, worldSolids, box, 0.2);
+      if (pushedStart.pushed) {
+        shotCam = roundCam({ ...shotCam, pos: pushedStart.pos });
+        solidFixed = true;
+      }
+
+      if (isViewBlocked(shotCam.pos, shotFocus, worldSolids, 0.3)) {
+        const oppSide: ShotSpec['side'] =
+          shot.side === 'left' ? 'right' : shot.side === 'right' ? 'left' : 'left';
+        const tries: Array<{ side: ShotSpec['side']; framing: ShotSpec['framing'] }> = [
+          { side: oppSide, framing: shot.framing },
+          ...(shot.side === 'center' ? [{ side: 'right' as const, framing: shot.framing }] : []),
+          { side: shot.side, framing: 'medium' },
+          { side: oppSide, framing: 'medium' },
+        ];
+        let unblocked = false;
+        for (const t of tries) {
+          const alt = buildShotBaseCam(i, effectiveFocusIds[i], prevEndCam, t);
+          const altPos = pushOutOfSolids(alt.cam.pos, worldSolids, box, 0.2).pos;
+          if (!isViewBlocked(altPos, alt.focus, worldSolids, 0.3)) {
+            shotCam = roundCam({ ...alt.cam, pos: altPos });
+            shotS0 = alt.s0;
+            shotFocus = alt.focus;
+            usedSide = t.side;
+            usedFraming = t.framing;
+            unblocked = true;
+            break;
+          }
+        }
+        if (!unblocked) {
+          focusIssues.push({
+            code: 'VIEW_BLOCKED',
+            severity: 'fixed',
+            path: `shots[${i}]`,
+            message: `Sightline on shot ${i} remained partially obstructed by a world solid.`,
+          });
+        }
+      }
+
+      const movesFor = (cam: CamFrame, s0: number, mv: ShotSpec['move']): Move[] =>
+        visibleEnd > span.f0
+          ? clampMoveToBox(cam, mv, moveStart, moveEnd, visibleEnd, box, s0, usedSide, usedFraming)
+          : [];
+
+      shotMoves = movesFor(shotCam, shotS0, shot.move);
+
+      const isSolidFree = (cam: CamFrame, ms: Move[]): boolean => {
+        const sim: CameraTrack = { base: cam, moves: ms };
+        for (let f = span.f0; f <= visibleEnd; f += 5) {
+          const p = evalTrack(sim, f).pos;
+          if (worldSolids.some((s) => pointInSolid(p, s, 0.05))) return false;
+        }
+        if (visibleEnd > span.f0) {
+          const endP = evalTrack(sim, visibleEnd).pos;
+          if (worldSolids.some((s) => pointInSolid(endP, s, 0.05))) return false;
+        }
+        return true;
+      };
+
+      if (!isSolidFree(shotCam, shotMoves)) {
+        const driftMoves = movesFor(shotCam, shotS0, 'drift');
+        if (isSolidFree(shotCam, driftMoves)) {
+          shotMoves = driftMoves;
+        } else {
+          shotMoves = [];
+        }
+        solidFixed = true;
+      }
+
+      if (solidFixed) {
+        focusIssues.push({
+          code: 'CAMERA_SOLID',
+          severity: 'fixed',
+          path: `shots[${i}]`,
+          message: `Adjusted shot ${i} camera to stay clear of world solids.`,
+        });
+      }
+
+      baseCams[i] = shotCam;
+      shotFocuses[i] = shotFocus;
+      midPositions[i] = [...shotCam.pos];
     }
 
     if (i > 0) {

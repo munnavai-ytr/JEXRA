@@ -2,7 +2,7 @@ import { getAnimClip } from '../library/animations/registry';
 import { isGradeFx } from '../library/fx/registry';
 import { getProp } from '../library/props/registry';
 import { CAST } from '../engine/cast/cast';
-import { SETS } from '../engine/sets/registry';
+import { findSet, listRegisteredSetIds } from '../engine/sets/registry';
 import type { SetHour } from '../engine/sets/types';
 import type { SpecIssue } from './issues';
 import { PROP_REF_ACTS, propMatchesAct } from './propTimeline';
@@ -73,14 +73,14 @@ export function validateSpec(spec: ShortSpec, opts?: ValidateSpecOptions): SpecI
   }
 
   // 1. Set & hour checks
-  const setDef = SETS[spec.setId];
+  const setDef = findSet(spec.setId);
   if (!setDef) {
     issues.push({
       code: 'UNKNOWN_SET',
       severity: 'error',
       path: 'setId',
       message: `Unknown set "${spec.setId}".`,
-      hint: `Pick one of: ${Object.keys(SETS).join(', ')}.`,
+      hint: `Pick one of: ${listRegisteredSetIds().join(', ')}.`,
     });
   } else if (!setDef.hours.includes(spec.hour as SetHour)) {
     issues.push({

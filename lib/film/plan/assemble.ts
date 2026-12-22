@@ -1,4 +1,5 @@
 // Assembles ShortSpec from editor-owned skeleton/cast and LLM director creative choices.
+import { findSet } from '../../shortkit/engine/sets/registry.ts';
 import { isStoryProp } from '../../shortkit/library/props/registry.ts';
 import { getCatalog } from '../../shortkit/spec/catalog.ts';
 import { normalizeSpec } from '../../shortkit/spec/normalize.ts';
@@ -41,9 +42,19 @@ export function assembleSpec(input: AssembleSpecInput): {
   const fixed: string[] = [];
 
   const catalog = getCatalog();
-  const setMeta = catalog.sets.find((s) => s.id === setId) ?? catalog.sets[0];
-  const validAnchorIds = new Set(setMeta.anchors.map((a) => a.id));
-  const anchorPos = new Map(setMeta.anchors.map((a) => [a.id, a.pos]));
+  const catMeta = catalog.sets.find((s) => s.id === setId);
+  const resolvedSet = catMeta ? undefined : findSet(setId);
+  const setAnchors = catMeta
+    ? catMeta.anchors
+    : resolvedSet
+      ? Object.values(resolvedSet.anchors).map((a) => ({
+          id: a.id,
+          label: a.label,
+          pos: a.pos,
+        }))
+      : catalog.sets[0].anchors;
+  const validAnchorIds = new Set(setAnchors.map((a) => a.id));
+  const anchorPos = new Map(setAnchors.map((a) => [a.id, a.pos]));
   const castLocalIds = new Set(cast.map((c) => c.localId));
   const fallbackStarts = pickSpacedStartAnchors(setId, cast.length);
 

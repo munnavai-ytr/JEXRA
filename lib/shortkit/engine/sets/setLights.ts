@@ -55,6 +55,8 @@ export interface MountedSetLights {
   };
   load: () => Promise<{ skyOk: boolean }>;
   setSkyVisible: (visible: boolean) => void;
+  setHdrVisible?: (visible: boolean) => void;
+  setPresets?: (next: Partial<Record<SetHour, SetSkyPreset>>) => void;
   setShadow: (res: ShadowRes) => void;
   dispose: () => void;
 }
@@ -102,13 +104,15 @@ export function mountSetLights(
 
   let sky: SkyBlend | null = null;
   let skyVisible = true;
+  let hdrVisible = true;
+  let currentPresets: Partial<Record<SetHour, SetSkyPreset>> = { ...presets };
   const sunVec = new THREE.Vector3();
 
   const load = async () => {
     try {
-      const urls = availableHours.map((h) => staticSky(presets[h]!.hdr));
+      const urls = availableHours.map((h) => staticSky(currentPresets[h]!.hdr));
       sky = await skyBlend(scene, gl, urls, { envCap: 3 });
-      sky.dome.visible = skyVisible;
+      sky.dome.visible = skyVisible && hdrVisible;
       return { skyOk: true };
     } catch (err) {
       console.error('[shortkit/setLights] HDRI load failed, using painted sky:', err);
@@ -118,8 +122,17 @@ export function mountSetLights(
 
   const setSkyVisible = (visible: boolean) => {
     skyVisible = visible;
-    if (sky?.dome) sky.dome.visible = visible;
+    if (sky?.dome) sky.dome.visible = visible && hdrVisible;
     paintMesh.visible = visible;
+  };
+
+  const setHdrVisible = (visible: boolean) => {
+    hdrVisible = visible;
+    if (sky?.dome) sky.dome.visible = skyVisible && hdrVisible;
+  };
+
+  const setPresets = (next: Partial<Record<SetHour, SetSkyPreset>>) => {
+    currentPresets = { ...next };
   };
 
   const setShadow = (res: ShadowRes) => {
@@ -142,7 +155,7 @@ export function mountSetLights(
   };
 
   const update = (cam: THREE.PerspectiveCamera, hour: SetHour) => {
-    const p = presets[hour] ?? A0;
+    const p = currentPresets[hour] ?? A0;
     sunVec.set(p.sun[0], p.sun[1], p.sun[2]).normalize();
     light.move(sunVec);
     light.sun.color.set(p.sunColor);
@@ -171,7 +184,7 @@ export function mountSetLights(
         tint: new THREE.Color(p.skyTint),
       };
       sky.set(side, side, 0);
-      sky.dome.visible = skyVisible;
+      sky.dome.visible = skyVisible && hdrVisible;
     }
 
     scene.userData.camera = cam;
@@ -194,5 +207,5 @@ export function mountSetLights(
     if (sky?.env) sky.env.dispose();
   };
 
-  return { update, load, setSkyVisible, setShadow, dispose };
+  return { update, load, setSkyVisible, setHdrVisible, setPresets, setShadow, dispose };
 }

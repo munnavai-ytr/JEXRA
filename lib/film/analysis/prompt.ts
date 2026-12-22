@@ -2,15 +2,28 @@
 // Privacy contract: sends ONLY timed sentence IDs/timings/text and the read-only catalog.
 // Never sends voice audio, filenames, device info, or user keys.
 import type { ChatMessage } from '../../shortkit/llm/openrouter.ts';
-import { CAST_LOOKS, FILM_SETS } from '../castLooks.ts';
+import { CAST_LOOKS, listFilmSets } from '../castLooks.ts';
 import type { Lang, TimingResult } from '../types.ts';
 
 function formatCatalog(): string {
   const castLines = CAST_LOOKS.map((c) => `- ${c.id} (${c.ageHint}): ${c.blurb}`).join('\n');
-  const setLines = FILM_SETS.map(
-    (s) => `- ${s.id} [hours: ${s.hours.join(' | ')}]: ${s.blurb}`
-  ).join('\n');
-  return `AVAILABLE LOOKS (pick distinct ids when possible):\n${castLines}\n\nAVAILABLE SETS (use only listed hours):\n${setLines}`;
+  const allSets = listFilmSets();
+  const builtins = allSets.filter((s) => !s.isWorld);
+  const worlds = allSets.filter((s) => s.isWorld).slice(0, 12);
+  const setLines = [
+    ...builtins.map((s) => `- ${s.id} [hours: ${s.hours.join(' | ')}]: ${s.blurb}`),
+    ...worlds.map((w) => {
+      const tags = (w.tags ?? []).slice(0, 5).join(', ');
+      const blurb = w.blurb.slice(0, 100);
+      const anchors = (w.anchors ?? []).slice(0, 6).join(', ');
+      return `- ${w.id} | ${w.name} | hours: ${w.hours.join('/')} | tags: ${tags} | ${blurb} | anchors: ${anchors}`;
+    }),
+  ].join('\n');
+  const worldRule =
+    worlds.length > 0
+      ? '\nPick a custom world only when it fits the script better than the built-ins.'
+      : '';
+  return `AVAILABLE LOOKS (pick distinct ids when possible):\n${castLines}\n\nAVAILABLE SETS (use only listed hours):\n${setLines}${worldRule}`;
 }
 
 export function buildAnalysisMessages(args: {

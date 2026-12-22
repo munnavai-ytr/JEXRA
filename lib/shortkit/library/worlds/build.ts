@@ -3,8 +3,9 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { inkOutline } from '../../kit/ink';
 import { roundedBox } from '../../kit/materials';
 import { flatPaint, paintedMetal, paintedStone, paintedWood } from '../../kit/painted_wood';
-import type { ExpandedWorld, Piece } from './expand';
+import type { BackdropPiece, ExpandedWorld, Piece, WaterPiece } from './expand';
 import { drawPattern, type Canvas2DLike } from './patterns';
+import { worldRand } from './rand';
 import type { MaterialDef, V2, V3, WorldDef, WorldHour } from './types';
 
 export interface BuildWorldOpts {
@@ -16,6 +17,7 @@ export interface BuiltWorldGroup {
   living: [];
   inkMeshes: THREE.Mesh[];
   updateHour: (night: number) => void;
+  updateTime: (t: number) => void;
   dispose: () => void;
 }
 
@@ -371,7 +373,9 @@ export function buildWorldGroup(
   const matCache = new Map<string, THREE.Material>();
   const texCache = new Map<string, THREE.Texture>();
   const createdGeos: THREE.BufferGeometry[] = [];
+  const extraMats: THREE.Material[] = [];
   const emissiveRecords: { mat: THREE.MeshStandardMaterial; base: number; night: number }[] = [];
+  const sharedTime = { value: 0 };
 
   const floorMatIds = new Set<string>();
   for (const p of expanded.pieces) {
@@ -460,6 +464,27 @@ export function buildWorldGroup(
       const nightExtra = matDef.emissive.night ?? 0;
       mat.emissiveIntensity = base + (hour === 'night' ? nightExtra : 0);
       emissiveRecords.push({ mat, base, night: nightExtra });
+    }
+
+    if (matDef.sway && matDef.sway.amp > 0) {
+      const swayAmp = matDef.sway.amp;
+      const swaySpeed = matDef.sway.speed;
+      mat.onBeforeCompile = (shader) => {
+        shader.uniforms.uSwayTime = sharedTime;
+        shader.uniforms.uSwayAmp = { value: swayAmp };
+        shader.uniforms.uSwaySpeed = { value: swaySpeed };
+        shader.vertexShader =
+          `uniform float uSwayTime;\nuniform float uSwayAmp;\nuniform float uSwaySpeed;\n` +
+          shader.vertexShader.replace(
+            '#include <begin_vertex>',
+            `#include <begin_vertex>
+            float _swayH = clamp(position.y, 0.0, 2.0);
+            float _swayPhase = uSwayTime * uSwaySpeed + position.x * 1.7 + position.z * 1.3;
+            transformed.x += sin(_swayPhase) * uSwayAmp * _swayH;
+            transformed.z += cos(_swayPhase * 0.85) * uSwayAmp * 0.5 * _swayH;`
+          );
+      };
+      mat.customProgramCacheKey = () => `sway:${swayAmp.toFixed(3)}:${swaySpeed.toFixed(3)}`;
     }
 
     matCache.set(key, mat);
@@ -611,6 +636,153 @@ export function buildWorldGroup(
     nightLights.push({ pl, intensity: lp.intensity, nightOnly: lp.nightOnly });
   }
 
+  // Build animated water planes (non-solid, no ink, no shadow cast)
+  const makeWaterMesh = (w: WaterPiece): THREE.Mesh => {
+    const geo = new THREE.PlaneGeometry(w.size[0], w.size[1], w.segX, w.segZ);
+    geo.rotateX(-Math.PI * 0.5);
+    createdGeos.push(geo);
+
+    const mat = new THREE.ShaderMaterial({
+      transparent: w.opacity < 0.99,
+      depthWrite: w.opacity >= 0.99,
+      uniforms: {
+        uTime: sharedTime,
+        uColor: { value: new THREE.Color(w.color) },
+        uDeepColor: { value: new THREE.Color(w.deepColor) },
+        uWaveAmp: { value: w.waveAmp },
+        uWaveSpeed: { value: w.waveSpeed },
+        uOpacity: { value: w.opacity },
+      },
+      vertexShader: `
+        uniform float uTime;
+        uniform float uWaveAmp;
+        uniform float uWaveSpeed;
+        varying vec2 vUv;
+        varying float vWave;
+        void main() {
+          vUv = uv;
+          vec3 p = position;
+          float w = sin(p.x * 1.6 + uTime * uWaveSpeed) * 0.6
+                  + cos(p.z * 1.9 - uTime * uWaveSpeed * 0.85) * 0.4;
+          p.y += w * uWaveAmp;
+          vWave = w * 0.5 + 0.5;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uColor;
+        uniform vec3 uDeepColor;
+        uniform float uOpacity;
+        varying vec2 vUv;
+        varying float vWave;
+        void main() {
+          vec2 edgeDist = min(vUv, 1.0 - vUv);
+          float rim = 1.0 - smoothstep(0.0, 0.14, min(edgeDist.x, edgeDist.y));
+          vec3 col = mix(uDeepColor, uColor, vWave * 0.75 + 0.25);
+          col = mix(col, vec3(0.95, 0.98, 1.0), rim * 0.35);
+          gl_FragColor = vec4(col, uOpacity);
+        }
+      `,
+    });
+    extraMats.push(mat);
+
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(w.center[0], w.level, w.center[1]);
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    mesh.userData.noInk = true;
+    mesh.userData.isWater = true;
+    return mesh;
+  };
+
+  for (const w of expanded.waters) {
+    group.add(makeWaterMesh(w));
+  }
+
+  // Build horizon backdrop silhouettes (fog-tinted, no shadows, no ink, <= 4000 tris)
+  const makeBackdropMesh = (b: BackdropPiece): THREE.Mesh => {
+    let geo: THREE.BufferGeometry;
+    if (b.kind === 'city') {
+      const count = 28;
+      const pos: number[] = [];
+      for (let i = 0; i < count; i++) {
+        const a0 = (i / count) * Math.PI * 2;
+        const gap = worldRand(b.seed, i, 1) * 0.04;
+        const widthAng = (Math.PI * 2) / count - gap;
+        const a1 = a0 + Math.max(0.04, widthAng);
+        const h = b.height * (0.4 + worldRand(b.seed, i, 2) * 0.65);
+        const r = b.radius * (0.95 + worldRand(b.seed, i, 3) * 0.1);
+        const x0 = Math.cos(a0) * r;
+        const z0 = Math.sin(a0) * r;
+        const x1 = Math.cos(a1) * r;
+        const z1 = Math.sin(a1) * r;
+        pos.push(
+          x0, -1.5, z0,  x1, -1.5, z1,  x1, h, z1,
+          x0, -1.5, z0,  x1, h, z1,     x0, h, z0
+        );
+      }
+      geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      geo.computeVertexNormals();
+    } else {
+      const segs = 48;
+      const pos: number[] = [];
+      const hAt = (idx: number): number => {
+        const k = idx % segs;
+        const t = (k / segs) * Math.PI * 2;
+        const n =
+          Math.sin(t * 3 + b.seed) * 0.35 +
+          Math.sin(t * 7 + b.seed * 1.7) * 0.25 +
+          Math.cos(t * 13 + b.seed * 0.6) * 0.15;
+        if (b.kind === 'sea') return b.height * 0.18 + Math.max(0, n * 0.15);
+        if (b.kind === 'dunes') return b.height * (0.35 + 0.35 * Math.sin(t * 4 + b.seed));
+        if (b.kind === 'hills') return b.height * (0.45 + 0.35 * Math.abs(Math.sin(t * 3 + b.seed)));
+        if (b.kind === 'trees') {
+          const saw = (k % 2 === 0 ? 1.0 : 0.62) + worldRand(b.seed, k, 5) * 0.25;
+          return b.height * Math.max(0.35, saw);
+        }
+        // mountains
+        return b.height * Math.max(0.28, 0.65 + n);
+      };
+      for (let i = 0; i < segs; i++) {
+        const a0 = (i / segs) * Math.PI * 2;
+        const a1 = ((i + 1) / segs) * Math.PI * 2;
+        const x0 = Math.cos(a0) * b.radius;
+        const z0 = Math.sin(a0) * b.radius;
+        const x1 = Math.cos(a1) * b.radius;
+        const z1 = Math.sin(a1) * b.radius;
+        const h0 = hAt(i);
+        const h1 = hAt(i + 1);
+        pos.push(
+          x0, -2.0, z0,  x1, -2.0, z1,  x1, h1, z1,
+          x0, -2.0, z0,  x1, h1, z1,    x0, h0, z0
+        );
+      }
+      geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      geo.computeVertexNormals();
+    }
+    createdGeos.push(geo);
+
+    const mat = new THREE.MeshBasicMaterial({
+      color: b.color,
+      fog: true,
+      side: THREE.DoubleSide,
+    });
+    extraMats.push(mat);
+
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    mesh.userData.noInk = true;
+    mesh.userData.isBackdrop = true;
+    return mesh;
+  };
+
+  for (const b of expanded.backdrops) {
+    group.add(makeBackdropMesh(b));
+  }
+
   const updateHour = (night: number) => {
     for (const rec of emissiveRecords) {
       rec.mat.emissiveIntensity = rec.base + rec.night * night;
@@ -618,6 +790,10 @@ export function buildWorldGroup(
     for (const nl of nightLights) {
       nl.pl.intensity = nl.nightOnly ? nl.intensity * night : nl.intensity;
     }
+  };
+
+  const updateTime = (t: number) => {
+    sharedTime.value = Number.isFinite(t) ? t : 0;
   };
 
   const dispose = () => {
@@ -635,6 +811,10 @@ export function buildWorldGroup(
       m.dispose();
     }
     matCache.clear();
+    for (const m of extraMats) {
+      m.dispose();
+    }
+    extraMats.length = 0;
     for (const t of texCache.values()) {
       t.dispose();
     }
@@ -647,6 +827,7 @@ export function buildWorldGroup(
     living: [],
     inkMeshes,
     updateHour,
+    updateTime,
     dispose,
   };
 }

@@ -149,6 +149,8 @@ function estimateNodeWorldYRange(node: WorldNode, parentM: number[]): [number, n
       }
       return Number.isFinite(lo) ? [lo, hi] : null;
     }
+    case 'water':
+    case 'backdrop':
     case 'ref':
       return null;
   }
@@ -308,6 +310,8 @@ export function checkWorld(raw: unknown): CheckWorldResult {
   fixMaterials(world.nodes, 'nodes');
 
   // 2. Sanitize nodes: BAD_Y, BAD_POLYGON, OPENING_FIX, hard clamp scatter/array/terrain caps
+  let waterSeen = 0;
+  let backdropSeen = 0;
   const sanitizeNodes = (
     nodes: WorldNode[],
     parentM: number[],
@@ -335,6 +339,51 @@ export function checkWorld(raw: unknown): CheckWorldResult {
           path,
           message: `Dropped node outside valid vertical range [${WORLD_LIMITS.minY}, ${WORLD_LIMITS.maxY}] m.`,
         });
+        return;
+      }
+
+      if (node.t === 'water') {
+        if (waterSeen >= WORLD_LIMITS.maxWater) {
+          fixed.push({
+            code: 'OVER_BUDGET',
+            severity: 'fix',
+            path,
+            message: `Dropped extra water node beyond limit of ${WORLD_LIMITS.maxWater}.`,
+          });
+          return;
+        }
+        waterSeen += 1;
+        node.rect.size = [
+          Math.max(0.5, Math.min(80, node.rect.size[0])),
+          Math.max(0.5, Math.min(80, node.rect.size[1])),
+        ];
+        if (node.waveAmp !== undefined) {
+          node.waveAmp = Math.max(0, Math.min(0.25, node.waveAmp));
+        }
+        if (node.waveSpeed !== undefined) {
+          node.waveSpeed = Math.max(0.3, Math.min(3, node.waveSpeed));
+        }
+        if (node.opacity !== undefined) {
+          node.opacity = Math.max(0.25, Math.min(1, node.opacity));
+        }
+        out.push(node);
+        return;
+      }
+
+      if (node.t === 'backdrop') {
+        if (backdropSeen >= WORLD_LIMITS.maxBackdrop) {
+          fixed.push({
+            code: 'OVER_BUDGET',
+            severity: 'fix',
+            path,
+            message: `Dropped extra backdrop node beyond limit of ${WORLD_LIMITS.maxBackdrop}.`,
+          });
+          return;
+        }
+        backdropSeen += 1;
+        node.radius = Math.max(10, Math.min(120, node.radius));
+        node.height = Math.max(1, Math.min(50, node.height));
+        out.push(node);
         return;
       }
 

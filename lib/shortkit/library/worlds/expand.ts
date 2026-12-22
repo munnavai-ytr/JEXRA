@@ -2,6 +2,7 @@ import { valueNoise2D, worldRand } from './rand';
 import {
   WORLD_LIMITS,
   type ArrayNode,
+  type BackdropNode,
   type ExtrudeNode,
   type LightNode,
   type PrimNode,
@@ -15,6 +16,8 @@ import {
   type V3,
   type WallNode,
   type WallOpeningDef,
+  type WaterNode,
+  type WorldBackdropKind,
   type WorldDef,
   type WorldIssue,
   type WorldNode,
@@ -101,9 +104,35 @@ export interface AABB {
   max: V3;
 }
 
+export interface WaterPiece {
+  id?: string;
+  center: V2;
+  size: V2;
+  segX: number;
+  segZ: number;
+  level: number;
+  color: string;
+  deepColor: string;
+  waveAmp: number;
+  waveSpeed: number;
+  opacity: number;
+}
+
+export interface BackdropPiece {
+  id?: string;
+  kind: WorldBackdropKind;
+  radius: number;
+  height: number;
+  color: string;
+  seed: number;
+  triangles: number;
+}
+
 export interface ExpandedWorld {
   pieces: Piece[];
   lights: LightPiece[];
+  waters: WaterPiece[];
+  backdrops: BackdropPiece[];
   solids: AABB[];
   stats: WorldStats;
   warnings: WorldIssue[];
@@ -774,6 +803,8 @@ export function isPrimSolid(node: PrimNode): boolean {
 export function expandWorld(def: WorldDef): ExpandedWorld {
   const pieces: Piece[] = [];
   const rawLights: LightPiece[] = [];
+  const waters: WaterPiece[] = [];
+  const backdrops: BackdropPiece[] = [];
   const solids: AABB[] = [];
   const warnings: WorldIssue[] = [];
 
@@ -1230,6 +1261,61 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
         return;
       }
 
+      case 'water': {
+        const wn = node as WaterNode;
+        if (waters.length >= WORLD_LIMITS.maxWater) {
+          warnings.push({
+            code: 'OVER_BUDGET',
+            severity: 'warning',
+            path,
+            message: `Skipped extra water node beyond limit of ${WORLD_LIMITS.maxWater}.`,
+          });
+          return;
+        }
+        const w = Math.max(0.5, Math.min(80, wn.rect.size[0]));
+        const d = Math.max(0.5, Math.min(80, wn.rect.size[1]));
+        const segX = Math.max(4, Math.min(40, Math.round(w * 2)));
+        const segZ = Math.max(4, Math.min(40, Math.round(d * 2)));
+        waters.push({
+          id: wn.id,
+          center: [wn.rect.center[0], wn.rect.center[1]],
+          size: [w, d],
+          segX,
+          segZ,
+          level: wn.level,
+          color: wn.color,
+          deepColor: wn.deepColor ?? '#1e4d6b',
+          waveAmp: wn.waveAmp ?? 0.05,
+          waveSpeed: wn.waveSpeed ?? 1.2,
+          opacity: wn.opacity ?? 0.88,
+        });
+        return;
+      }
+
+      case 'backdrop': {
+        const bn = node as BackdropNode;
+        if (backdrops.length >= WORLD_LIMITS.maxBackdrop) {
+          warnings.push({
+            code: 'OVER_BUDGET',
+            severity: 'warning',
+            path,
+            message: `Skipped extra backdrop node beyond limit of ${WORLD_LIMITS.maxBackdrop}.`,
+          });
+          return;
+        }
+        const tris = bn.kind === 'city' ? 28 * 12 : 48 * 2;
+        backdrops.push({
+          id: bn.id,
+          kind: bn.kind,
+          radius: bn.radius,
+          height: bn.height,
+          color: bn.color,
+          seed: bn.seed,
+          triangles: Math.min(WORLD_LIMITS.maxBackdropTris, tris),
+        });
+        return;
+      }
+
       case 'ref': {
         warnings.push({
           code: 'GENERATOR_UNAVAILABLE',
@@ -1278,17 +1364,26 @@ export function expandWorld(def: WorldDef): ExpandedWorld {
     }
   }
 
+  for (const w of waters) {
+    triangles += w.segX * w.segZ * 2;
+  }
+  for (const b of backdrops) {
+    triangles += b.triangles;
+  }
+
   const stats: WorldStats = {
     pieces: pieces.length,
     triangles,
     materials: Object.keys(def.materials).length,
     lights: lights.filter((l) => l.active).length,
-    draws: drawBuckets.size,
+    draws: drawBuckets.size + waters.length + backdrops.length,
   };
 
   return {
     pieces,
     lights,
+    waters,
+    backdrops,
     solids,
     stats,
     warnings,

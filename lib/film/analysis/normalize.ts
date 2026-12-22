@@ -47,9 +47,13 @@ function clampText(raw: string | undefined, maxLen: number, fallback = ''): stri
   return cleaned.length > maxLen ? cleaned.slice(0, maxLen).trim() : cleaned;
 }
 
-function pickSetId(raw: string | undefined): FilmSetId {
-  if (isFilmSetId(raw)) return raw;
-  return 'town-street';
+function pickSetId(raw: string | undefined): { setId: FilmSetId; fellBack?: string } {
+  const cleaned = typeof raw === 'string' ? raw.trim() : '';
+  if (isFilmSetId(cleaned)) return { setId: cleaned };
+  return {
+    setId: 'town-street',
+    ...(cleaned ? { fellBack: cleaned } : {}),
+  };
 }
 
 function defaultHeroName(language: Lang): string {
@@ -379,7 +383,11 @@ export function normalizeAnalysis(input: NormalizeAnalysisInput): ScriptAnalysis
         ? windowEnd
         : sentences[r.sentenceIndices[r.sentenceIndices.length - 1]].end;
 
-    const setId = pickSetId(r.setId);
+    const pickedSet = pickSetId(r.setId);
+    const setId = pickedSet.setId;
+    if (pickedSet.fellBack) {
+      notes.push(`Location "${pickedSet.fellBack}" was unavailable — used Town Street.`);
+    }
     const hour = clampHourForSet(setId, r.hour);
 
     // Map LLM characterIds, falling back to characters mentioned in these sentences.

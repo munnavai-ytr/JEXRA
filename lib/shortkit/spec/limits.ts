@@ -2,7 +2,7 @@ import { evalTrack, type CameraTrack } from '../engine/camera/moves';
 import { pirateDemoTrack } from '../engine/camera/demo';
 import { canyonDemo } from '../engine/demos/canyonDemo';
 import { townDemo } from '../engine/demos/townDemo';
-import { getSet } from '../engine/sets/registry';
+import { getSet, getWorldCameraLimits } from '../engine/sets/registry';
 import type { V3 } from '../engine/types';
 
 export interface SetCameraLimits {
@@ -93,7 +93,7 @@ export function deriveSetCameraLimits(setId: string): SetCameraLimits {
 }
 
 export function getCameraLimits(setId: string): SetCameraLimits {
-  return CAMERA_LIMITS[setId] ?? deriveSetCameraLimits(setId);
+  return CAMERA_LIMITS[setId] ?? getWorldCameraLimits(setId) ?? deriveSetCameraLimits(setId);
 }
 
 export function isPointInCameraBox(

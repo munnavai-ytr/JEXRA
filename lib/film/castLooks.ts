@@ -1,6 +1,7 @@
 // Pure read-only metadata mirroring lib/shortkit/spec/catalog.ts and engine sets.
 // Kept Three.js-free so pure analysis modules and Bun unit tests run cleanly without WebGL.
-import type { AgeHint, FilmHour, FilmSetId, ScriptAnalysis, TimingResult } from './types.ts';
+import { findSet, getWorldDef, listStoryWorlds } from '../shortkit/engine/sets/registry.ts';
+import type { AgeHint, BuiltinFilmSetId, FilmHour, FilmSetId, ScriptAnalysis, TimingResult } from './types.ts';
 
 export interface CastLookMeta {
   id: string;
@@ -120,6 +121,30 @@ export interface FilmSetMeta {
   hours: readonly FilmHour[];
   blurb: string;
   accentColor: string;
+  tags?: readonly string[];
+  anchors?: readonly string[];
+  isWorld?: boolean;
+  source?: 'builtin' | 'user' | 'ai';
+}
+
+const WORLD_ACCENT_PALETTE = [
+  '#4A7C59',
+  '#3B6E8C',
+  '#8C5A6E',
+  '#7A6A3E',
+  '#5A5A8C',
+  '#3E7A74',
+  '#9A5C48',
+  '#5B6E4A',
+] as const;
+
+export function worldAccentColor(id: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return WORLD_ACCENT_PALETTE[(h >>> 0) % WORLD_ACCENT_PALETTE.length];
 }
 
 export const FILM_SETS: readonly FilmSetMeta[] = [
@@ -129,6 +154,7 @@ export const FILM_SETS: readonly FilmSetMeta[] = [
     hours: ['afternoon', 'night', 'dawn'],
     blurb: 'Wooden ship deck at sea with mast, barrel, bow, and stern',
     accentColor: '#1E3A5F',
+    source: 'builtin',
   },
   {
     id: 'town-street',
@@ -136,6 +162,7 @@ export const FILM_SETS: readonly FilmSetMeta[] = [
     hours: ['afternoon', 'night'],
     blurb: 'Old cobbled street with bakery stoop, awning, bench, crates, and lanterns',
     accentColor: '#8C5A3C',
+    source: 'builtin',
   },
   {
     id: 'canyon-railway',
@@ -143,14 +170,19 @@ export const FILM_SETS: readonly FilmSetMeta[] = [
     hours: ['afternoon', 'dawn'],
     blurb: 'Desert canyon station with platform, tracks, water tower, and signal post',
     accentColor: '#A65D3B',
+    source: 'builtin',
   },
 ] as const;
 
-export const FILM_SET_IDS: readonly FilmSetId[] = FILM_SETS.map((s) => s.id);
+export const FILM_SET_IDS: readonly BuiltinFilmSetId[] = [
+  'pirate-deck',
+  'town-street',
+  'canyon-railway',
+];
 
-export const FILM_SET_BY_ID: Readonly<Record<FilmSetId, FilmSetMeta>> = Object.fromEntries(
+export const FILM_SET_BY_ID: Readonly<Record<string, FilmSetMeta>> = Object.fromEntries(
   FILM_SETS.map((s) => [s.id, s])
-) as Record<FilmSetId, FilmSetMeta>;
+);
 
 export const HOUR_LABELS: Readonly<Record<FilmHour, string>> = {
   afternoon: 'Afternoon',
@@ -158,12 +190,45 @@ export const HOUR_LABELS: Readonly<Record<FilmHour, string>> = {
   night: 'Night',
 };
 
+export function listFilmSets(): FilmSetMeta[] {
+  const worldMetas: FilmSetMeta[] = listStoryWorlds().map((w) => ({
+    id: w.id,
+    name: w.name,
+    hours: [...w.hours],
+    blurb: w.blurb,
+    accentColor: worldAccentColor(w.id),
+    tags: w.tags,
+    anchors: w.anchors.map((a) => a.id),
+    isWorld: true,
+    source: w.source,
+  }));
+  return [...FILM_SETS, ...worldMetas];
+}
+
 export function isFilmSetId(v: unknown): v is FilmSetId {
-  return typeof v === 'string' && Object.prototype.hasOwnProperty.call(FILM_SET_BY_ID, v);
+  if (typeof v !== 'string') return false;
+  if (Object.prototype.hasOwnProperty.call(FILM_SET_BY_ID, v)) return true;
+  return findSet(v) !== undefined;
 }
 
 export function getFilmSet(id: FilmSetId): FilmSetMeta {
-  return FILM_SET_BY_ID[id] ?? FILM_SET_BY_ID['town-street'];
+  const builtin = FILM_SET_BY_ID[id];
+  if (builtin) return builtin;
+  const world = getWorldDef(id);
+  if (world) {
+    return {
+      id: world.id,
+      name: world.name,
+      hours: [...world.hours],
+      blurb: world.blurb,
+      accentColor: worldAccentColor(world.id),
+      tags: world.tags,
+      anchors: world.anchors.map((a) => a.id),
+      isWorld: true,
+      source: world.source,
+    };
+  }
+  return FILM_SET_BY_ID['town-street'];
 }
 
 export function clampHourForSet(setId: FilmSetId, hour: unknown): FilmHour {

@@ -1,7 +1,7 @@
 import { getAnimClip } from '../library/animations/registry';
 import { INSERT_LIMITS } from '../library/inserts/types';
 import { getProp } from '../library/props/registry';
-import { SET_LIST, SETS } from '../engine/sets/registry';
+import { findSet } from '../engine/sets/registry';
 import type { SpecIssue } from './issues';
 import {
   HELD_REQUIRED_ACTS,
@@ -99,7 +99,7 @@ export function normalizeSpec(input: ShortSpec): { spec: ShortSpec; fixed: SpecI
   }
 
   // Lookup anchors for walk-stretch tracking
-  const knownSet = SETS[spec.setId] ?? SET_LIST.find((s) => s.id === spec.setId);
+  const knownSet = findSet(spec.setId);
   const anchors = knownSet?.anchors ?? {};
   const actorPosXZ = new Map<string, readonly [number, number]>();
   for (const c of spec.cast) {

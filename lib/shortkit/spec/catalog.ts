@@ -3,7 +3,7 @@ import { listFx } from '../library/fx/registry';
 import { renderInsertCatalogText } from '../library/inserts/registry';
 import { renderPropCatalogText } from '../library/props/registry';
 import { CAST_LIST } from '../engine/cast/cast';
-import { SET_LIST } from '../engine/sets/registry';
+import { SET_LIST, listStoryWorlds } from '../engine/sets/registry';
 import type { SetHour } from '../engine/sets/types';
 import type { V3 } from '../engine/types';
 import {
@@ -72,7 +72,7 @@ export const CAST_BLURBS: Record<string, string> = {
 };
 
 export function getCatalog(): ShortCatalog {
-  const sets: CatalogSet[] = SET_LIST.map((s) => ({
+  const builtinSets: CatalogSet[] = SET_LIST.map((s) => ({
     id: s.id,
     name: s.name,
     hours: [...s.hours],
@@ -83,6 +83,20 @@ export function getCatalog(): ShortCatalog {
       pos: [...a.pos] as V3,
     })),
   }));
+
+  const storySets: CatalogSet[] = listStoryWorlds().map((w) => ({
+    id: w.id,
+    name: w.name,
+    hours: [...w.hours],
+    blurb: w.blurb,
+    anchors: w.anchors.map((a) => ({
+      id: a.id,
+      label: a.label,
+      pos: [...a.pos] as V3,
+    })),
+  }));
+
+  const sets: CatalogSet[] = [...builtinSets, ...storySets];
 
   const cast: CatalogCastMember[] = CAST_LIST.map((c) => ({
     id: c.id,
