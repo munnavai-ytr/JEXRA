@@ -5,6 +5,7 @@ export type V3 = [number, number, number];
 
 export const WORLD_DEF_VERSION = 1 as const;
 export const WORLD_ID_RE = /^[a-z][a-z0-9_]{1,23}$/;
+export const WORLD_PLACE_KEY_RE = /^[a-z0-9_-]{1,40}$/;
 export const MAT_ID_RE = /^[a-z][a-zA-Z0-9]{0,15}$/;
 export const WORLD_HEX_RE = /^#[0-9a-fA-F]{6}$/;
 
@@ -418,6 +419,13 @@ export type WorldNode =
   | PropNode
   | RefNode;
 
+export interface WorldMeta {
+  placeKey?: string;
+  createdBy?: 'ai' | 'user' | 'builtin';
+  baseTemplate?: string;
+  recipeHash?: string;
+}
+
 export interface WorldDef {
   version: typeof WORLD_DEF_VERSION;
   id: string;
@@ -440,6 +448,7 @@ export interface WorldDef {
   storyReady?: boolean;
   generatorVersions?: Record<string, number>;
   recipes?: Record<string, WorldRecipe>;
+  meta?: WorldMeta;
 }
 
 export type WorldIssueSeverity = 'error' | 'warning' | 'fix';
@@ -1023,6 +1032,15 @@ function makeWorldDefSchema(loose: boolean) {
             })
             .strict()
         )
+        .optional(),
+      meta: z
+        .object({
+          placeKey: z.string().regex(WORLD_PLACE_KEY_RE, 'placeKey must match /^[a-z0-9_-]{1,40}$/').optional(),
+          createdBy: z.enum(['ai', 'user', 'builtin']).optional(),
+          baseTemplate: z.string().regex(/^[a-z][a-z0-9_-]{1,39}$/).optional(),
+          recipeHash: z.string().regex(/^[a-z0-9]{4,32}$/).optional(),
+        })
+        .strict()
         .optional(),
     })
     .strict();

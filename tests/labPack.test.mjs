@@ -197,8 +197,8 @@ describe('labPack', () => {
   });
 
   // updated in E5a
-  test('LAB_DB_VERSION is upgraded additively to v5 with props and worlds stores intact alongside existing stores', () => {
-    expect(LAB_DB_VERSION).toBe(5);
+  test('LAB_DB_VERSION is upgraded additively to v6 with props, worlds, and palettes stores intact alongside existing stores', () => {
+    expect(LAB_DB_VERSION).toBe(6); // updated in E7a
     const names = LAB_DB_STORES.map((s) => s.name);
     expect(names).toContain('characters');
     expect(names).toContain('thumbs');

@@ -2,7 +2,7 @@ import { parseCharacterDef, type CharacterDef } from '../shortkit/library/charac
 import { parseAnimClip, type AnimClipDef } from '../shortkit/library/animations/clip';
 import { parsePropDef, type PropDef } from '../shortkit/library/props/types';
 import { checkWorld } from '../shortkit/library/worlds/check';
-import type { WorldDef } from '../shortkit/library/worlds/types';
+import { PaletteSchema, type Palette, type WorldDef } from '../shortkit/library/worlds/types';
 
 export const PACK_FORMAT = 'jexra-library-pack' as const;
 export const PACK_VERSION = 1 as const;
@@ -10,12 +10,14 @@ export const PACK_KIND_CHARACTERS = 'characters' as const;
 export const PACK_KIND_ANIMATIONS = 'animations' as const;
 export const PACK_KIND_PROPS = 'props' as const;
 export const PACK_KIND_WORLDS = 'worlds' as const;
+export const PACK_KIND_PALETTES = 'palettes' as const;
 export const PACK_MAX_BYTES = 2 * 1024 * 1024; // 2 MB
 export const PACK_MAX_ITEMS = 200;
 export const PACK_EXPORT_FILENAME = 'Jexra characters pack.json';
 export const ANIM_PACK_EXPORT_FILENAME = 'Jexra animations pack.json';
 export const PROP_PACK_EXPORT_FILENAME = 'Jexra props pack.json';
 export const WORLD_PACK_EXPORT_FILENAME = 'Jexra worlds pack.json';
+export const PALETTE_PACK_EXPORT_FILENAME = 'Jexra palettes pack.json';
 
 export interface CharacterPack {
   format: typeof PACK_FORMAT;
@@ -754,3 +756,124 @@ export function parseAndValidateWorldsPack(
     skipped,
   };
 }
+
+export interface PalettePack {
+  format: typeof PACK_FORMAT;
+  version: typeof PACK_VERSION;
+  kind: typeof PACK_KIND_PALETTES;
+  createdAt: string;
+  items: Palette[];
+}
+
+export interface PalettePackImportResult {
+  ok: boolean;
+  fatalError?: string;
+  total: number;
+  valid: Palette[];
+  skipped: PackItemError[];
+}
+
+export function exportPalettesPack(
+  items: readonly Palette[],
+  opts?: { now?: Date }
+): PalettePack {
+  return {
+    format: PACK_FORMAT,
+    version: PACK_VERSION,
+    kind: PACK_KIND_PALETTES,
+    createdAt: (opts?.now ?? new Date()).toISOString(),
+    items: items.map((p) => JSON.parse(JSON.stringify(p)) as Palette),
+  };
+}
+
+export function serializePalettesPack(pack: PalettePack): string {
+  return JSON.stringify(pack, null, 2);
+}
+
+export function parseAndValidatePalettesPack(
+  rawText: string,
+  opts: {
+    builtinIds: ReadonlySet<string>;
+    existingUserIds: ReadonlySet<string>;
+    fileSizeBytes?: number;
+  }
+): PalettePackImportResult {
+  const size = opts.fileSizeBytes ?? byteLengthUtf8(rawText);
+  if (size > PACK_MAX_BYTES) {
+    return {
+      ok: false,
+      fatalError: `Pack file is too large (max ${Math.round(PACK_MAX_BYTES / 1024)} KB).`,
+      total: 0,
+      valid: [],
+      skipped: [],
+    };
+  }
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawText);
+  } catch {
+    return { ok: false, fatalError: 'File is not valid JSON.', total: 0, valid: [], skipped: [] };
+  }
+  if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+    return { ok: false, fatalError: 'Pack file must be a JSON object.', total: 0, valid: [], skipped: [] };
+  }
+  const obj = parsedJson as Record<string, unknown>;
+  if (obj.format !== PACK_FORMAT || obj.version !== PACK_VERSION || obj.kind !== PACK_KIND_PALETTES) {
+    return {
+      ok: false,
+      fatalError: `Expected "${PACK_FORMAT}" v${PACK_VERSION} kind "${PACK_KIND_PALETTES}".`,
+      total: 0,
+      valid: [],
+      skipped: [],
+    };
+  }
+  if (!Array.isArray(obj.items) || obj.items.length > PACK_MAX_ITEMS) {
+    return {
+      ok: false,
+      fatalError: `Pack "items" must be an array with at most ${PACK_MAX_ITEMS} palettes.`,
+      total: 0,
+      valid: [],
+      skipped: [],
+    };
+  }
+
+  const valid: Palette[] = [];
+  const skipped: PackItemError[] = [];
+  const seen = new Set<string>();
+
+  for (let i = 0; i < obj.items.length; i++) {
+    const res = PaletteSchema.safeParse(obj.items[i]);
+    if (!res.success) {
+      skipped.push({
+        index: i,
+        reason: 'invalid',
+        message: res.error.issues[0]?.message ?? 'Invalid palette data.',
+      });
+      continue;
+    }
+    const pal = res.data;
+    if (opts.builtinIds.has(pal.id)) {
+      skipped.push({
+        index: i,
+        id: pal.id,
+        reason: 'builtin_collision',
+        message: `Skipped "${pal.id}" because it matches a built-in palette.`,
+      });
+      continue;
+    }
+    if (opts.existingUserIds.has(pal.id) || seen.has(pal.id)) {
+      skipped.push({
+        index: i,
+        id: pal.id,
+        reason: 'duplicate',
+        message: `Skipped "${pal.id}" because a palette with this id already exists.`,
+      });
+      continue;
+    }
+    seen.add(pal.id);
+    valid.push(pal);
+  }
+
+  return { ok: true, total: obj.items.length, valid, skipped };
+}
+

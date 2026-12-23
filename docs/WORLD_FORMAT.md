@@ -5,7 +5,7 @@ Data-only, deterministic 3D world format (`lib/shortkit/library/worlds/**`) buil
 Note: worlds are data packs — they will live in the owner's Supabase library when the engine is split into its own repo.
 
 ## 1. Architecture Overview
-- **`types.ts`**: Strict Zod schemas (`WorldDefSchema` & `WorldDefLooseSchema`), `WORLD_LIMITS`, `WORLD_PATTERNS`, `WORLD_PRIM_SHAPES`, `WORLD_WEATHERS`, `WORLD_BACKDROP_KINDS`, `storyReady?`, `camera?`, `lighting?`, and `parseWorldDef`.
+- **`types.ts`**: Strict Zod schemas (`WorldDefSchema` & `WorldDefLooseSchema`), `WORLD_LIMITS`, `WORLD_PATTERNS`, `WORLD_PRIM_SHAPES`, `WORLD_WEATHERS`, `WORLD_BACKDROP_KINDS`, `storyReady?`, `camera?`, `lighting?`, optional `meta?: { placeKey?, createdBy?, baseTemplate?, recipeHash? }` (strict, never stores prompt text), and `parseWorldDef`.
 - **`rand.ts`**: Pure deterministic hash-PRNG (`worldRand`) and 2D value noise (`valueNoise2D`) — zero `Math.random()`.
 - **`patterns.ts`**: Pure Canvas2D pattern painter (`drawPattern`) supporting 11 surface patterns (`none`, `planks`, `bricks`, `tiles`, `stone`, `grass`, `sand`, `checker`, `stripes`, `noise`, `metal`).
 - **`lighting.ts`**: Pure lighting & weather resolver (`resolveLighting(def, hour, weatherOverride?)`) combining base hour presets (`afternoon`, `dawn`, `night`), `indoor` handling, 5 weather modifiers, and `overrides[hour]`.

@@ -72,4 +72,30 @@ describe('shortkitBoundary', () => {
 
     expect(violations).toEqual([]);
   });
+
+  test('lib/shortkit/studio/** has no fetch, localStorage, indexedDB, process.env, or window usage', () => {
+    const studioRoot = path.join(SHORTKIT_ROOT, 'studio');
+    if (!fs.existsSync(studioRoot)) return;
+    const files = walkTsFiles(studioRoot);
+    expect(files.length).toBeGreaterThan(0);
+
+    const forbiddenRuntime = [
+      /\bfetch\s*\(/,
+      /\blocalStorage\b/,
+      /\bindexedDB\b/,
+      /\bprocess\.env\b/,
+      /\bwindow\./,
+    ];
+    const violations = [];
+    for (const file of files) {
+      const code = fs.readFileSync(file, 'utf8');
+      const rel = path.relative(process.cwd(), file);
+      for (const re of forbiddenRuntime) {
+        if (re.test(code)) {
+          violations.push(`${rel} matched ${re}`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
 });

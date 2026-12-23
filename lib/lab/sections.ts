@@ -111,10 +111,10 @@ export function getLabSections(
     {
       id: 'ai-studio',
       title: 'AI Studio',
-      description: 'Generate new library items as validated JSON data.',
-      href: '/lab?section=ai-studio',
-      active: false,
-      countLabel: 'Coming soon',
+      description: 'Create worlds, props and palettes with AI.',
+      href: '/lab/ai-studio',
+      active: true,
+      countLabel: 'Worlds · Props · Palettes',
     },
     {
       id: 'test-bench',

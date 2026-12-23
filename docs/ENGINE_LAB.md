@@ -13,7 +13,7 @@ Owner-only library workbench inside JEXRA (`/lab`), gated by the exact same `isA
 | **Inserts** | `/lab/inserts` | **Active (E4)** — 8 pure 2D explainer templates (zero WebGL), EN/BN toggle, subtitle safe-zone preview, local notes |
 | **Worlds** | `/lab/worlds` | **Active (E5a–E6b)** — Single-WebGL `WorldDef` viewer with `3D`/`Map` viewport toggle, `Library` / `Templates` (16 ready-made worlds with lazy 2D map thumbnails) / `Generators` (39) / `Quality` / `Patch` tabs, live weather chips, `Story test` (102 camera combos), `Allow in stories` switch, JSON tester, budget inspector, `worlds` pack import/export |
 | **Transitions** | `/lab?section=transitions` | Placeholder (read-only count of `TRANSITION`) |
-| **AI Studio** | `/lab?section=ai-studio` | Placeholder (future validated JSON generator) |
+| **AI Studio** | `/lab/ai-studio` | **Active (E7a)** — Generate worlds, props & palettes as validated JSON data (live AI or offline Demo) |
 | **Test Bench** | `/studio-test` | Link to existing engine test harness |
 
 ## Character Format v1 (`lib/shortkit/library/character.ts`)
@@ -52,15 +52,15 @@ Pure `applyExpression(face, id, overrides?)` maps only to existing `Face` fields
 {
   "format": "jexra-library-pack",
   "version": 1,
-  "kind": "characters" | "animations" | "props" | "worlds",
+  "kind": "characters" | "animations" | "props" | "worlds" | "palettes",
   "createdAt": "ISO-8601 timestamp",
-  "items": [ ...CharacterDef | AnimClipDef | PropDef | WorldDef ]
+  "items": [ ...CharacterDef | AnimClipDef | PropDef | WorldDef | Palette ]
 }
 ```
 - **Limits**: file ≤ 2 MB, ≤ 200 items.
-- **Export**: downloads `Jexra characters pack.json`, `Jexra animations pack.json`, `Jexra props pack.json`, or `Jexra worlds pack.json` (excludes built-in items unless checked).
-- **Import**: validates each item (`CharacterDefSchema`, `AnimClipDefSchema`, `PropDefSchema`, or `checkWorld`); skips invalid items, built-in collisions, and duplicate IDs with readable per-item messages.
-- **Persistence**: stored locally in IndexedDB `jexra-lab` (v5: `characters`, `thumbs`, `animations`, `animNotes`, `labNotes`, `props`, `worlds`). Thumbnail cache keys include a deterministic visual hash (`${id}:${hash}`) so edits invalidate stale previews automatically.
+- **Export**: downloads `Jexra characters pack.json`, `Jexra animations pack.json`, `Jexra props pack.json`, `Jexra worlds pack.json`, or `Jexra palettes pack.json` (excludes built-in items unless checked).
+- **Import**: validates each item (`CharacterDefSchema`, `AnimClipDefSchema`, `PropDefSchema`, `checkWorld`, or `PaletteSchema`); skips invalid items, built-in collisions, and duplicate IDs with readable per-item messages.
+- **Persistence**: stored locally in IndexedDB `jexra-lab` (v6: `characters`, `thumbs`, `animations`, `animNotes`, `labNotes`, `props`, `worlds`, `palettes`). Thumbnail cache keys include a deterministic visual hash (`${id}:${hash}`) so edits invalidate stale previews automatically.
 - **Single WebGL context**: thumbnails render sequentially on one temporary stage and dispose immediately; viewers dispose on unmount/close and support `webglcontextlost` retry.
 - Custom characters are not yet selectable in the film flow. Worlds marked `storyReady` (all built-in samples plus any user world with **Allow in stories** switched ON in `/lab/worlds`) are selectable in stories and embedded in `plan.worlds`.
 
@@ -88,5 +88,6 @@ What the reference style needs vs. what `lib/shortkit/kit/character/**` currentl
 - **E5b**: Hook worlds into stories, camera box & solids, lighting v2/weather, water/backdrop/sway, Lab Story test — **Done (see `docs/WORLD_FORMAT.md`)**
 - **E6a**: Generator framework, 12 palettes, 47 presets, color batching, quality scorer, patch engine, 14 generators, Lab tabs — **Done (see `docs/GENERATORS.md`)**
 - **E6b**: Seed variation fix, calibrated scorer, 25 new generators (39 total), 16 ready-made world templates, pure 2D top-down map, Lab Map toggle & Templates tab — **Done (see `docs/GENERATORS.md`, `docs/WORLD_FORMAT.md`)**
-- **E7**: AI Studio (generate new `WorldDef` / library items as validated JSON data)
+- **E7a**: AI Studio core (validated JSON recipes for worlds, props & palettes, Lab `/lab/ai-studio` panel, offline Demo) — **Done (see `docs/AI_STUDIO.md`)**
+- **E7b**: Hook AI Studio into the film flow
 - **E8**: Polish & optional standalone extraction of `lib/shortkit/**`
