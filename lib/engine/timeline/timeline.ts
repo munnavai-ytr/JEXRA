@@ -1,0 +1,409 @@
+import type { VideoPlan } from '../plan/types';
+import type { ModuleRegistry } from '../registry/registry';
+import {
+  ENGINE_SPEC_VERSION,
+  SPEC_BOUNDS,
+  type Scene,
+  type SpecNode,
+  type TransitionIn,
+  type VideoSpec,
+} from '../spec/types';
+import { clamp, isHexColor, roundNum, type Vec3 } from '../util/rng';
+import { applyBehaviors } from './behaviors';
+import {
+  evalNumAnim,
+  evalScaleAnim,
+  evalVec3Anim,
+  resolveColor,
+  resolvePropsColors,
+} from './ease';
+
+export interface SceneLayoutResult {
+  scenes: Scene[];
+  totalDuration: number;
+}
+
+export function layoutScenes(scenes: readonly Scene[]): SceneLayoutResult {
+  let cursor = 0;
+  const laidOut: Scene[] = new Array(scenes.length);
+  for (let i = 0; i < scenes.length; i += 1) {
+    const sc = scenes[i];
+    const start = roundNum(cursor, 4);
+    laidOut[i] = { ...sc, start };
+    cursor = start + sc.dur;
+  }
+  return {
+    scenes: laidOut,
+    totalDuration: roundNum(cursor, 4),
+  };
+}
+
+export interface LocatedTime {
+  t: number;
+  sceneIndex: number;
+  local: number;
+  transition?: {
+    fromIndex: number;
+    progress: number;
+    type: TransitionIn['type'];
+    dir?: TransitionIn['dir'];
+  };
+}
+
+const EPSILON = 1e-6;
+
+export function locateTime(spec: VideoSpec, rawT: number): LocatedTime {
+  const scenes = spec.scenes;
+  const lastScene = scenes[scenes.length - 1];
+  const computedTotal = lastScene ? lastScene.start + lastScene.dur : 0;
+  const total = computedTotal > 0 ? computedTotal : spec.meta.durationSec;
+  const maxT = Math.max(0, total - EPSILON);
+  const t = clamp(rawT, 0, maxT);
+
+  let sceneIndex = 0;
+  for (let i = 0; i < scenes.length; i += 1) {
+    const sc = scenes[i];
+    if (t >= sc.start && (t < sc.start + sc.dur || i === scenes.length - 1)) {
+      sceneIndex = i;
+      break;
+    }
+  }
+
+  const scene = scenes[sceneIndex];
+  const local = clamp(t - scene.start, 0, scene.dur);
+  const tr = scene.transitionIn;
+
+  if (
+    sceneIndex > 0 &&
+    tr &&
+    tr.type !== 'cut' &&
+    tr.dur > 0 &&
+    local < tr.dur
+  ) {
+    return {
+      t,
+      sceneIndex,
+      local,
+      transition: {
+        fromIndex: sceneIndex - 1,
+        progress: clamp(local / tr.dur, 0, 1),
+        type: tr.type,
+        dir: tr.dir,
+      },
+    };
+  }
+
+  return { t, sceneIndex, local };
+}
+
+export interface FrameNode {
+  id: string;
+  parentId: string | null;
+  module: string;
+  props: Record<string, unknown>;
+  pos: Vec3;
+  rotDeg: Vec3;
+  scale: Vec3;
+  visible: boolean;
+}
+
+export interface FrameEffect {
+  module: string;
+  props: Record<string, unknown>;
+}
+
+export interface FrameCaptionWord {
+  text: string;
+  wordIndex: number;
+  progress: number;
+}
+
+export interface FrameState {
+  t: number;
+  sceneIndex: number;
+  localT: number;
+  background: {
+    kind: 'color' | 'gradient';
+    a: string;
+    b?: string;
+    angleDeg?: number;
+  };
+  camera: {
+    pos: Vec3;
+    target: Vec3;
+    fovDeg: number;
+    roll: number;
+  };
+  nodes: FrameNode[];
+  effects: FrameEffect[];
+  transition?: {
+    type: TransitionIn['type'];
+    progress: number;
+    dir?: TransitionIn['dir'];
+    fromScene: number;
+  };
+  caption?: FrameCaptionWord[];
+  stats: {
+    nodes: number;
+    triangles: number;
+    draws: number;
+  };
+}
+
+function isNodeVisible(node: SpecNode, localT: number, parentVisible: boolean): boolean {
+  if (!parentVisible) return false;
+  if (node.visible) {
+    if (node.visible.from !== undefined && localT < node.visible.from) return false;
+    if (node.visible.to !== undefined && localT > node.visible.to) return false;
+  }
+  return true;
+}
+
+export function evaluateFrame(
+  spec: VideoSpec,
+  registry: ModuleRegistry,
+  rawT: number
+): FrameState {
+  const located = locateTime(spec, rawT);
+  const scene = spec.scenes[located.sceneIndex];
+  const localT = located.local;
+  const seed = spec.meta.seed;
+  const palette = spec.palette;
+
+  const bgRaw = scene.background;
+  const background: FrameState['background'] = bgRaw
+    ? {
+        kind: bgRaw.kind,
+        a: resolveColor(bgRaw.a, palette),
+        ...(bgRaw.b ? { b: resolveColor(bgRaw.b, palette) } : {}),
+        ...(bgRaw.angleDeg !== undefined ? { angleDeg: bgRaw.angleDeg } : {}),
+      }
+    : {
+        kind: 'color',
+        a: palette.bg.toLowerCase(),
+      };
+
+  const nodes: FrameNode[] = [];
+  const nodePosById = new Map<string, Vec3>();
+  let totalTriangles = 0;
+  let totalDraws = 0;
+
+  const walk = (list: readonly SpecNode[], parentId: string | null, parentVisible: boolean) => {
+    for (let i = 0; i < list.length; i += 1) {
+      const node = list[i];
+      const visible = isNodeVisible(node, localT, parentVisible);
+      const tf = node.transform;
+
+      const basePos = evalVec3Anim(tf?.pos, localT, [0, 0, 0]);
+      const baseRot = evalVec3Anim(tf?.rot, localT, [0, 0, 0]);
+      const baseScale = evalScaleAnim(tf?.scale, localT);
+
+      const transformed = node.behaviors?.length
+        ? applyBehaviors(
+            node.behaviors,
+            { pos: basePos, rotDeg: baseRot, scale: baseScale },
+            {
+              localT,
+              seed,
+              nodeId: node.id,
+              lookupNodePos: (id) => nodePosById.get(id),
+            }
+          )
+        : { pos: basePos, rotDeg: baseRot, scale: baseScale };
+
+      nodePosById.set(node.id, transformed.pos);
+
+      const resolvedProps = resolvePropsColors(node.props, palette);
+      nodes.push({
+        id: node.id,
+        parentId,
+        module: node.module,
+        props: resolvedProps,
+        pos: transformed.pos,
+        rotDeg: transformed.rotDeg,
+        scale: transformed.scale,
+        visible,
+      });
+
+      if (visible) {
+        const def = registry.get(node.module);
+        if (def) {
+          const cost = def.cost(node.props);
+          totalTriangles += cost.triangles ?? 0;
+          totalDraws += cost.draws ?? 0;
+        }
+      }
+
+      if (node.children && node.children.length > 0) {
+        walk(node.children, node.id, visible);
+      }
+    }
+  };
+
+  walk(scene.nodes, null, true);
+
+  // Evaluate camera on top of node positions so `follow` can track any node in the scene.
+  const camBasePos = evalVec3Anim(scene.camera.pos, localT, [0, 1.2, 3]);
+  let camTarget = evalVec3Anim(scene.camera.target, localT, [0, 0, 0]);
+  const camRoll = evalNumAnim(scene.camera.roll, localT, 0);
+
+  let camPos = camBasePos;
+  if (scene.camera.behaviors && scene.camera.behaviors.length > 0) {
+    const camTransformed = applyBehaviors(
+      scene.camera.behaviors,
+      { pos: camBasePos, rotDeg: [0, 0, 0], scale: [1, 1, 1] },
+      {
+        localT,
+        seed,
+        nodeId: `__cam_${scene.id}`,
+        lookupNodePos: (id) => nodePosById.get(id),
+      }
+    );
+    camPos = camTransformed.pos;
+
+    for (let i = 0; i < scene.camera.behaviors.length; i += 1) {
+      const b = scene.camera.behaviors[i];
+      if (b.type === 'follow') {
+        const targetNodePos = nodePosById.get(b.nodeId);
+        if (targetNodePos) {
+          camTarget = [targetNodePos[0], targetNodePos[1], targetNodePos[2]];
+        }
+      }
+    }
+  }
+
+  // Evaluate active effects
+  const effects: FrameEffect[] = [];
+  if (scene.effects && scene.effects.length > 0) {
+    for (let i = 0; i < scene.effects.length; i += 1) {
+      const fx = scene.effects[i];
+      if (fx.from !== undefined && localT < fx.from) continue;
+      if (fx.to !== undefined && localT > fx.to) continue;
+      effects.push({
+        module: fx.module,
+        props: resolvePropsColors(fx.props, palette),
+      });
+      const def = registry.get(fx.module);
+      if (def) {
+        const cost = def.cost(fx.props);
+        totalDraws += cost.draws ?? 0;
+      }
+    }
+  }
+
+  // Active captions
+  let caption: FrameCaptionWord[] | undefined;
+  if (spec.captions.mode === 'words' && spec.captions.words && spec.captions.words.length > 0) {
+    const active: FrameCaptionWord[] = [];
+    for (let i = 0; i < spec.captions.words.length; i += 1) {
+      const w = spec.captions.words[i];
+      if (located.t >= w.t0 && located.t <= w.t1) {
+        const span = Math.max(0.001, w.t1 - w.t0);
+        active.push({
+          text: w.text,
+          wordIndex: i,
+          progress: clamp((located.t - w.t0) / span, 0, 1),
+        });
+      }
+    }
+    if (active.length > 0) {
+      caption = active;
+    }
+  }
+
+  const frame: FrameState = {
+    t: located.t,
+    sceneIndex: located.sceneIndex,
+    localT,
+    background,
+    camera: {
+      pos: camPos,
+      target: camTarget,
+      fovDeg: scene.camera.fovDeg,
+      roll: camRoll,
+    },
+    nodes,
+    effects,
+    stats: {
+      nodes: nodes.length,
+      triangles: totalTriangles,
+      draws: totalDraws,
+    },
+  };
+
+  if (located.transition) {
+    frame.transition = {
+      type: located.transition.type,
+      progress: located.transition.progress,
+      ...(located.transition.dir ? { dir: located.transition.dir } : {}),
+      fromScene: located.transition.fromIndex,
+    };
+  }
+
+  if (caption) {
+    frame.caption = caption;
+  }
+
+  return frame;
+}
+
+/**
+ * Pure bridge from F2's VideoPlan to an empty validated VideoSpec skeleton for F5 Director.
+ */
+export function skeletonFromPlan(
+  plan: VideoPlan,
+  opts: { seed: number; fps?: 24 | 30 }
+): VideoSpec {
+  const validHexes = plan.style.palette
+    .map((c) => c.trim().toLowerCase())
+    .filter((c) => isHexColor(c));
+
+  const bg = validHexes[0] ?? '#0f172a';
+  const colors = validHexes.slice(1, 9);
+
+  const rawScenes: Scene[] = plan.beats.slice(0, 24).map((beat, idx) => ({
+    id: `s${idx + 1}`,
+    beatId: beat.id,
+    start: 0,
+    dur: clamp(roundNum(beat.seconds, 2), SPEC_BOUNDS.sceneDurMin, SPEC_BOUNDS.sceneDurMax),
+    background: {
+      kind: 'color',
+      a: '$bg',
+    },
+    camera: {
+      fovDeg: 40,
+      pos: [0, 1.2, 3],
+      target: [0, 0.8, 0],
+    },
+    nodes: [],
+  }));
+
+  const { scenes, totalDuration } = layoutScenes(rawScenes);
+  const safeDuration = clamp(totalDuration, SPEC_BOUNDS.totalDurMin, SPEC_BOUNDS.totalDurMax);
+  const safeTitle = plan.title.trim().slice(0, 60) || 'Untitled Video';
+  const safeSeed = Math.trunc(opts.seed) || 1;
+
+  return {
+    v: ENGINE_SPEC_VERSION,
+    meta: {
+      id: `spec_${Math.abs(safeSeed)}`,
+      title: safeTitle,
+      aspect: '9:16',
+      width: 1080,
+      height: 1920,
+      fps: opts.fps === 24 ? 24 : 30,
+      durationSec: safeDuration,
+      seed: safeSeed,
+    },
+    palette: {
+      bg,
+      colors: colors.length > 0 ? colors : ['#f59e0b', '#f8fafc'],
+    },
+    scenes,
+    captions: {
+      mode: 'words',
+      words: [],
+    },
+    audio: {},
+  };
+}

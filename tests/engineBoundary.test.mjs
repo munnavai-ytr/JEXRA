@@ -25,7 +25,10 @@ const FORBIDDEN_ENGINE_IMPORTS = [
   /@\/components(?:\/|['"])/,
   /@\/store(?:\/|['"])/,
   /@\/lib\/ai(?:\/|['"])/,
+  /@\/lib\/newProject(?:\/|['"])/,
   /@\/services(?:\/|['"])/,
+  /from\s+['"]three(?:\/|['"])/,
+  /require\(\s*['"]three/,
 ];
 
 const FORBIDDEN_ENGINE_GLOBALS = [
@@ -34,6 +37,7 @@ const FORBIDDEN_ENGINE_GLOBALS = [
   /\bindexedDB\b/,
   /\bprocess\.env\b/,
   /\bwindow\./,
+  /\bdocument\./,
   /\bMath\.random\b/,
   /\bnew\s+Date\b/,
   /\bDate\./,

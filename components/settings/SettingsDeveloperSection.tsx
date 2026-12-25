@@ -1,10 +1,13 @@
 'use client';
 
 import { useState } from 'react';
+import Link from 'next/link';
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronRight,
   Copy,
+  Cpu,
   Loader2,
 } from 'lucide-react';
 import { testSupabaseProjectRoundTrip } from '@/services/supabase';
@@ -141,6 +144,17 @@ export function SettingsDeveloperSection({
           </div>
         )}
       </div>
+
+      <Link
+        href="/lab/engine"
+        className="w-full min-h-[48px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] hover:border-[var(--jx-accent)]/50 flex items-center justify-between gap-2 text-xs font-semibold text-[var(--jx-text)] transition-colors"
+      >
+        <span className="inline-flex items-center gap-2">
+          <Cpu className="w-4 h-4 text-[var(--jx-accent)]" />
+          <span>Engine Inspector</span>
+        </span>
+        <ChevronRight className="w-4 h-4 text-[var(--jx-text-3)]" />
+      </Link>
     </div>
   );
 }
