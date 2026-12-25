@@ -34,6 +34,9 @@ const FORBIDDEN_ENGINE_GLOBALS = [
   /\bindexedDB\b/,
   /\bprocess\.env\b/,
   /\bwindow\./,
+  /\bMath\.random\b/,
+  /\bnew\s+Date\b/,
+  /\bDate\./,
 ];
 
 test('lib/engine boundary has no forbidden imports or browser/network globals', () => {

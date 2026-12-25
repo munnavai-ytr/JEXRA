@@ -3,6 +3,7 @@
 import { memo } from 'react';
 import { CloudOff, Film, Loader2, MoreVertical } from 'lucide-react';
 import { getProjectKind, ProjectRecord, ProjectStatus } from '@/lib/types';
+import { getPlanStatusLabel } from '@/lib/newProject/projectPlan';
 
 interface ProjectCardProps {
   project: ProjectRecord;
@@ -34,7 +35,10 @@ export function formatProjectRelativeDate(iso: string): string {
   });
 }
 
-function getStatusBadge(status: ProjectStatus): { label: 'Draft' | 'Ready' | 'Failed'; className: string } {
+function getStatusBadge(
+  project: ProjectRecord
+): { label: 'Draft' | 'Plan' | 'Plan confirmed' | 'Ready' | 'Failed'; className: string } {
+  const status: ProjectStatus = project.status;
   if (status === 'ready') {
     return {
       label: 'Ready',
@@ -46,6 +50,21 @@ function getStatusBadge(status: ProjectStatus): { label: 'Draft' | 'Ready' | 'Fa
     return {
       label: 'Failed',
       className: 'bg-rose-500/10 border-rose-500/25 text-rose-600 dark:text-rose-400',
+    };
+  }
+  const planLabel = getPlanStatusLabel(project);
+  if (planLabel === 'Plan confirmed') {
+    return {
+      label: 'Plan confirmed',
+      className:
+        'bg-[var(--jx-accent)]/12 border-[var(--jx-accent)]/35 text-[var(--jx-accent)]',
+    };
+  }
+  if (planLabel === 'Plan') {
+    return {
+      label: 'Plan',
+      className:
+        'bg-[var(--jx-surface-2)] border-[var(--jx-border)] text-[var(--jx-text)]',
     };
   }
   return {
@@ -62,7 +81,7 @@ export const ProjectCard = memo(function ProjectCard({
   onOpen,
   onOpenMenu,
 }: ProjectCardProps) {
-  const badge = getStatusBadge(project.status);
+  const badge = getStatusBadge(project);
   const relDate = formatProjectRelativeDate(project.created_at);
   const kind = getProjectKind(project);
   const kindLabel = kind === 'music' ? 'Music' : 'Video';
