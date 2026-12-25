@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#09090b" />
+    <title>Offline · JEXRA</title>
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background: #09090b;
+        color: #f4f4f5;
+        font-family: -apple-system, BlinkMacSystemFont, 'Inter', sans-serif;
+      }
+      .card {
+        width: 100%;
+        max-width: 380px;
+        border-radius: 20px;
+        background: #13141a;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        padding: 28px 24px;
+        text-align: center;
+      }
+      .badge {
+        width: 48px;
+        height: 48px;
+        margin: 0 auto 16px;
+        border-radius: 14px;
+        background: linear-gradient(135deg, #f5c451 0%, #60a5fa 100%);
+        color: #09090b;
+        font-weight: 800;
+        font-size: 20px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 20px;
+        font-weight: 700;
+      }
+      p {
+        margin: 0 0 20px;
+        font-size: 14px;
+        line-height: 1.5;
+        color: #a1a1aa;
+      }
+      button {
+        min-height: 44px;
+        width: 100%;
+        border: 0;
+        border-radius: 12px;
+        background: linear-gradient(135deg, #f5c451 0%, #60a5fa 100%);
+        color: #09090b;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <div class="badge">J</div>
+      <h1>You are offline</h1>
+      <p>
+        JEXRA couldn&apos;t load this page without a connection. Cached studio views and local exports remain available once you reconnect.
+      </p>
+      <button type="button" onclick="window.location.reload()">Try again</button>
+    </main>
+  </body>
+</html>

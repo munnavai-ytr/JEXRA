@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#09090b"/>
+  <defs>
+    <linearGradient id="jexraGrad" x1="96" y1="96" x2="416" y2="416" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F5C451"/>
+      <stop offset="100%" stop-color="#60A5FA"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="64" width="384" height="384" rx="88" stroke="url(#jexraGrad)" stroke-width="24" stroke-opacity="0.35"/>
+  <path d="M188 156L348 256L188 356V156Z" fill="url(#jexraGrad)"/>
+  <circle cx="348" cy="164" r="22" fill="#F5C451"/>
+</svg>

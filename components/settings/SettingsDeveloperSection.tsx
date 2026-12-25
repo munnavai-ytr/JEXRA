@@ -1,0 +1,146 @@
+'use client';
+
+import { useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Copy,
+  Loader2,
+} from 'lucide-react';
+import { testSupabaseProjectRoundTrip } from '@/services/supabase';
+import { useAppStore } from '@/store/useAppStore';
+
+export function SettingsDeveloperSection({
+  displayedUserId,
+  sessionStatus,
+  unsyncedLocalCount,
+  onAuthUserIdChange,
+  onSessionStatusChange,
+}: {
+  displayedUserId: string;
+  sessionStatus: string;
+  unsyncedLocalCount: number;
+  onAuthUserIdChange: (uid: string | null) => void;
+  onSessionStatusChange: (status: string) => void;
+}) {
+  const lastSaveError = useAppStore((s) => s.lastSaveError);
+  const addToast = useAppStore((s) => s.addToast);
+
+  const [testingInsert, setTestingInsert] = useState(false);
+  const [testInsertResult, setTestInsertResult] = useState<{
+    ok: boolean;
+    message: string;
+    code?: string;
+  } | null>(null);
+
+  const handleTestSupabaseInsert = async () => {
+    setTestingInsert(true);
+    setTestInsertResult(null);
+    try {
+      const res = await testSupabaseProjectRoundTrip();
+      onAuthUserIdChange(res.userId);
+      onSessionStatusChange(res.sessionStatus);
+      setTestInsertResult({
+        ok: res.ok,
+        code: res.code,
+        message: res.message,
+      });
+      addToast({
+        type: res.ok ? 'success' : 'error',
+        title: res.ok ? 'Supabase test insert passed' : 'Supabase test insert failed',
+        message: res.code ? `${res.code}: ${res.message}` : res.message,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unexpected test failure';
+      setTestInsertResult({ ok: false, code: 'ERR', message: msg });
+      addToast({ type: 'error', title: 'Test insert error', message: msg });
+    } finally {
+      setTestingInsert(false);
+    }
+  };
+
+  return (
+    <div className="px-4 pb-4 pt-3 border-t border-[var(--jx-border)] space-y-3.5">
+      <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3.5 space-y-2.5 text-xs font-mono">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[var(--jx-text-2)] shrink-0">User ID</span>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="text-[var(--jx-text)] truncate">{displayedUserId || 'None'}</span>
+            {displayedUserId && (
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(displayedUserId);
+                  addToast({ type: 'success', title: 'User ID copied' });
+                }}
+                aria-label="Copy user ID"
+                className="min-h-[36px] min-w-[36px] rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] shrink-0"
+              >
+                <Copy className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[var(--jx-text-2)]">Session</span>
+          <span
+            className={`px-2 py-0.5 rounded-md font-sans font-medium ${
+              sessionStatus === 'Active session'
+                ? 'bg-emerald-500/10 text-emerald-500 border border-emerald-500/20'
+                : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
+            }`}
+          >
+            {sessionStatus}
+          </span>
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[var(--jx-text-2)]">Unsynced Local Rows</span>
+          <span className="text-[var(--jx-text)]">{unsyncedLocalCount}</span>
+        </div>
+      </div>
+
+      {lastSaveError && (
+        <div className="rounded-xl bg-rose-500/10 border border-rose-500/20 p-3 text-xs font-mono text-rose-500 dark:text-rose-400 break-all">
+          Last Save Error:{' '}
+          {lastSaveError.code ? `${lastSaveError.code}: ` : ''}
+          {lastSaveError.message}
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--jx-border)]">
+        <button
+          type="button"
+          onClick={handleTestSupabaseInsert}
+          disabled={testingInsert}
+          className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text)] text-xs font-semibold inline-flex items-center gap-2 hover:opacity-90 disabled:opacity-60"
+        >
+          {testingInsert && <Loader2 className="w-4 h-4 animate-spin" />}
+          <span>{testingInsert ? 'Testing...' : 'Test insert'}</span>
+        </button>
+
+        {testInsertResult && (
+          <div
+            role="status"
+            className={`flex-1 min-w-[200px] rounded-xl px-3 py-2 flex items-center gap-2 text-xs font-mono ${
+              testInsertResult.ok
+                ? 'bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400'
+                : 'bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400'
+            }`}
+          >
+            {testInsertResult.ok ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 shrink-0" />
+            )}
+            <span className="truncate">
+              {testInsertResult.code ? `[${testInsertResult.code}] ` : ''}
+              {testInsertResult.message}
+            </span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

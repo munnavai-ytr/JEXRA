@@ -1,0 +1,82 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const ROOT = path.resolve(import.meta.dir, '..');
+const ENGINE_DIR = path.join(ROOT, 'lib', 'engine');
+
+function walkFiles(dir) {
+  if (!fs.existsSync(dir)) return [];
+  const results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...walkFiles(full));
+    } else {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+const FORBIDDEN_ENGINE_IMPORTS = [
+  /@\/app(?:\/|['"])/,
+  /@\/components(?:\/|['"])/,
+  /@\/store(?:\/|['"])/,
+  /@\/lib\/ai(?:\/|['"])/,
+  /@\/services(?:\/|['"])/,
+];
+
+const FORBIDDEN_ENGINE_GLOBALS = [
+  /\bfetch\s*\(/,
+  /\blocalStorage\b/,
+  /\bindexedDB\b/,
+  /\bprocess\.env\b/,
+  /\bwindow\./,
+];
+
+test('lib/engine boundary has no forbidden imports or browser/network globals', () => {
+  assert.equal(fs.existsSync(ENGINE_DIR), true, 'lib/engine directory must exist');
+  const codeFiles = walkFiles(ENGINE_DIR).filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f));
+
+  for (const file of codeFiles) {
+    const content = fs.readFileSync(file, 'utf8');
+    const rel = path.relative(ROOT, file);
+
+    for (const pat of FORBIDDEN_ENGINE_IMPORTS) {
+      assert.equal(pat.test(content), false, `${rel} contains forbidden import ${pat}`);
+    }
+    for (const pat of FORBIDDEN_ENGINE_GLOBALS) {
+      assert.equal(pat.test(content), false, `${rel} contains forbidden global ${pat}`);
+    }
+  }
+});
+
+test('source files contain no real-looking API keys', () => {
+  const dirs = ['app', 'components', 'lib', 'hooks', 'services', 'store'];
+  const keyPatterns = [
+    /\bsk-[A-Za-z0-9_-]{12,}/,
+    /\bAIza[0-9A-Za-z_-]{12,}/,
+    /\bghp_[A-Za-z0-9]{12,}/,
+  ];
+
+  const violations = [];
+
+  for (const d of dirs) {
+    for (const file of walkFiles(path.join(ROOT, d))) {
+      if (!/\.(ts|tsx|js|jsx|mjs|cjs|json)$/.test(file)) continue;
+      const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+      lines.forEach((line, idx) => {
+        if (line.includes('FAKE_')) return;
+        for (const pat of keyPatterns) {
+          if (pat.test(line)) {
+            violations.push(`${path.relative(ROOT, file)}:${idx + 1}`);
+          }
+        }
+      });
+    }
+  }
+
+  assert.deepEqual(violations, []);
+});
