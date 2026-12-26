@@ -49,7 +49,9 @@ interface HudStats {
   fps: number;
   msPerFrame: number;
   calls: number;
+  scenePassCalls: number;
   triangles: number;
+  scenePassTriangles: number;
   diagnostics: number;
 }
 
@@ -96,7 +98,9 @@ export function VideoPreviewPlayer({
     fps: 0,
     msPerFrame: 0,
     calls: 0,
+    scenePassCalls: 0,
     triangles: 0,
+    scenePassTriangles: 0,
     diagnostics: 0,
   });
 
@@ -199,7 +203,9 @@ export function VideoPreviewPlayer({
           fps: frameSamplesRef.current.length,
           msPerFrame: smoothedMsRef.current,
           calls: info.calls,
+          scenePassCalls: info.scenePassCalls,
           triangles: info.triangles,
+          scenePassTriangles: info.scenePassTriangles,
           diagnostics: renderer.diagnostics.length,
         });
         setCurrentTime(frame.t);
@@ -616,7 +622,7 @@ export function VideoPreviewPlayer({
           </div>
           <div className="min-w-0">
             <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
-              ms/f
+              cpu ms
             </p>
             <p className="text-[var(--jx-text)]">{stats.msPerFrame.toFixed(1)}</p>
           </div>
@@ -624,13 +630,20 @@ export function VideoPreviewPlayer({
             <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
               Calls
             </p>
-            <p className="text-[var(--jx-text)]">{stats.calls}</p>
+            <p className="text-[var(--jx-text)]" title="Total calls / incoming scene pass calls">
+              {stats.calls} / {stats.scenePassCalls}
+            </p>
           </div>
           <div className="min-w-0">
             <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
               Tris
             </p>
-            <p className="text-[var(--jx-text)]">{stats.triangles.toLocaleString()}</p>
+            <p
+              className="text-[var(--jx-text)]"
+              title={`Incoming scene pass: ${stats.scenePassTriangles.toLocaleString()} tris`}
+            >
+              {stats.triangles.toLocaleString()}
+            </p>
           </div>
           <div className="min-w-0">
             <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">

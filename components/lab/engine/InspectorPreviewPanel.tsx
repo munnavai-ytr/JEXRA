@@ -9,7 +9,9 @@ import {
   createVideoRenderer,
   QUALITY_TIERS,
   RendererInitError,
+  summarizeBenchmark,
   type AssetResolver,
+  type BenchmarkSummary,
   type RenderQuality,
 } from '@/lib/render3d';
 
@@ -18,15 +20,16 @@ interface InspectorPreviewPanelProps {
   registry: ModuleRegistry;
 }
 
-interface BenchmarkResult {
-  frames: number;
+interface BenchmarkResult extends BenchmarkSummary {
   quality: RenderQuality;
-  avgMs: number;
-  p95Ms: number;
   calls: number;
+  scenePassCalls: number;
   triangles: number;
-  estExportSec: number;
+  scenePassTriangles: number;
 }
+
+const WARMUP_FRAMES = 8;
+const MEASURED_FRAMES = 120;
 
 export function InspectorPreviewPanel({ spec, registry }: InspectorPreviewPanelProps) {
   const assetCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
@@ -69,7 +72,6 @@ export function InspectorPreviewPanel({ spec, registry }: InspectorPreviewPanelP
     setBenchError(null);
     setBenchResult(null);
 
-    const totalFrames = 120;
     const tier = QUALITY_TIERS[benchQuality];
     const offscreen = document.createElement('canvas');
     offscreen.width = tier.width;
@@ -87,40 +89,51 @@ export function InspectorPreviewPanel({ spec, registry }: InspectorPreviewPanelP
       renderer.setSpec(spec);
 
       const dur = Math.max(0.05, spec.meta.durationSec);
+
+      // Warm-up frames (includes initial shader compilation; not included in measured stats)
+      const warmupStart = performance.now();
+      for (let i = 0; i < WARMUP_FRAMES; i += 1) {
+        if (cancelledRef.current) return;
+        const t = (i / WARMUP_FRAMES) * dur;
+        renderer.renderAt(t);
+        renderer.syncGpu();
+      }
+      const warmupMs = performance.now() - warmupStart;
+
+      // Measured GPU-synced frames
       const samples: number[] = [];
       let lastCalls = 0;
+      let lastSceneCalls = 0;
       let lastTriangles = 0;
+      let lastSceneTriangles = 0;
 
-      for (let i = 0; i < totalFrames; i += 1) {
+      for (let i = 0; i < MEASURED_FRAMES; i += 1) {
         if (cancelledRef.current) return;
-        const t = (i / totalFrames) * dur;
+        const t = (i / MEASURED_FRAMES) * dur;
         const t0 = performance.now();
         renderer.renderAt(t);
+        renderer.syncGpu();
         const dt = performance.now() - t0;
         samples.push(dt);
         lastCalls = renderer.info.calls;
+        lastSceneCalls = renderer.info.scenePassCalls;
         lastTriangles = renderer.info.triangles;
+        lastSceneTriangles = renderer.info.scenePassTriangles;
 
         if ((i + 1) % 10 === 0) {
-          setBenchProgress(Math.round(((i + 1) / totalFrames) * 100));
+          setBenchProgress(Math.round(((i + 1) / MEASURED_FRAMES) * 100));
           await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
         }
       }
 
-      samples.sort((a, b) => a - b);
-      const sum = samples.reduce((acc, v) => acc + v, 0);
-      const avgMs = sum / samples.length;
-      const p95Idx = Math.min(samples.length - 1, Math.floor(samples.length * 0.95));
-      const p95Ms = samples[p95Idx];
-
+      const summary = summarizeBenchmark(samples, warmupMs);
       setBenchResult({
-        frames: totalFrames,
+        ...summary,
         quality: benchQuality,
-        avgMs,
-        p95Ms,
         calls: lastCalls,
+        scenePassCalls: lastSceneCalls,
         triangles: lastTriangles,
-        estExportSec: (1800 * avgMs) / 1000,
+        scenePassTriangles: lastSceneTriangles,
       });
     } catch (err) {
       setBenchError(
@@ -153,10 +166,10 @@ export function InspectorPreviewPanel({ spec, registry }: InspectorPreviewPanelP
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="space-y-0.5">
             <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--jx-text-3)]">
-              Frame Benchmark
+              GPU-Synced Frame Benchmark
             </h2>
             <p className="text-[11px] text-[var(--jx-text-2)]">
-              Renders 120 frames across this spec to estimate export speed.
+              {WARMUP_FRAMES} warm-up + {MEASURED_FRAMES} GPU-synced frames across this spec.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -210,27 +223,56 @@ export function InspectorPreviewPanel({ spec, registry }: InspectorPreviewPanelP
             </div>
             <div className="rounded-xl bg-[var(--jx-surface-2)] p-2.5">
               <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
-                p95 / frame
+                Median / p95
               </p>
               <p className="text-[var(--jx-text)] font-semibold">
-                {benchResult.p95Ms.toFixed(2)} ms
+                {benchResult.medianMs.toFixed(2)} / {benchResult.p95Ms.toFixed(2)} ms
               </p>
             </div>
             <div className="rounded-xl bg-[var(--jx-surface-2)] p-2.5">
               <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
-                Calls / Tris
+                Max / frame
               </p>
               <p className="text-[var(--jx-text)] font-semibold">
-                {benchResult.calls} / {benchResult.triangles.toLocaleString()}
+                {benchResult.maxMs.toFixed(2)} ms
               </p>
             </div>
-            <div className="col-span-2 sm:col-span-3 rounded-xl bg-[var(--jx-surface-2)] p-2.5">
+            <div className="rounded-xl bg-[var(--jx-surface-2)] p-2.5">
               <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
-                Estimated export time (60 s @ 30 fps = 1,800 frames)
+                ≈ Achievable FPS
               </p>
               <p className="text-[var(--jx-text)] font-semibold">
-                {benchResult.estExportSec.toFixed(1)} s ({(benchResult.estExportSec / 60).toFixed(2)}{' '}
-                min) at {benchResult.quality}
+                {benchResult.achievableFps.toFixed(1)} fps
+              </p>
+            </div>
+            <div className="rounded-xl bg-[var(--jx-surface-2)] p-2.5">
+              <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
+                Warm-up ({WARMUP_FRAMES}f)
+              </p>
+              <p className="text-[var(--jx-text)] font-semibold">
+                {benchResult.warmupMs.toFixed(0)} ms
+              </p>
+            </div>
+            <div className="rounded-xl bg-[var(--jx-surface-2)] p-2.5">
+              <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
+                Calls (total / scene)
+              </p>
+              <p className="text-[var(--jx-text)] font-semibold">
+                {benchResult.calls} / {benchResult.scenePassCalls}
+              </p>
+            </div>
+            <div className="col-span-2 sm:col-span-3 rounded-xl bg-[var(--jx-surface-2)] p-2.5 space-y-0.5">
+              <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
+                Tris (total / scene): {benchResult.triangles.toLocaleString()} /{' '}
+                {benchResult.scenePassTriangles.toLocaleString()}
+              </p>
+              <p className="text-[var(--jx-text)] font-semibold">
+                Est. export render time (60 s @ 30 fps):{' '}
+                {benchResult.estExportRenderSec.toFixed(1)} s (
+                {(benchResult.estExportRenderSec / 60).toFixed(2)} min) at {benchResult.quality}
+              </p>
+              <p className="text-[10px] font-sans text-[var(--jx-text-3)]">
+                rendering only — excludes video encoding
               </p>
             </div>
           </div>

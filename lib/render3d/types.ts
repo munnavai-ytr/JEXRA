@@ -11,6 +11,8 @@ export interface AssetResolver {
 export interface RenderInfo {
   calls: number;
   triangles: number;
+  scenePassCalls: number;
+  scenePassTriangles: number;
   sceneBuilds: number;
   width: number;
   height: number;
@@ -66,6 +68,7 @@ export const LIGHT_INTENSITY_SCALE = {
 export interface VideoRenderer {
   setSpec(spec: VideoSpec): void;
   renderAt(t: number): FrameState;
+  syncGpu(): void;
   resize(cssW: number, cssH: number, dpr?: number): void;
   setQuality(q: RenderQuality): void;
   setLook(l: RenderLook): void;

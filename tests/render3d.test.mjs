@@ -16,11 +16,16 @@ import {
 import {
   applyFrameCamera,
   ASPECT_9_16,
+  buildStudioEnvPixels,
   CAPTION_FONT_STACK,
   captionPopScale,
   createRendererRegistry,
   DEG2RAD,
   drawCaptions,
+  ENV_HEIGHT,
+  ENV_INTENSITY,
+  ENV_WIDTH,
+  FALLBACK_LIGHT_INTENSITY,
   fitFontSize,
   groundRendererDef,
   groupRendererDef,
@@ -30,6 +35,7 @@ import {
   QUALITY_TIERS,
   registerCoreRenderers,
   SceneGraphCache,
+  summarizeBenchmark,
   transitionParams,
 } from '../lib/render3d/index.ts';
 
@@ -530,4 +536,116 @@ test('drawCaptions clears overlay, sets Bengali font stack and direction=inherit
   calls.length = 0;
   drawCaptions(fakeCtx, undefined, { width: 720, height: 1280 });
   assert.deepEqual(calls, [['clearRect', 0, 0, 720, 1280]]);
+});
+
+// ---------- F4.1 Defect 2: summarizeBenchmark ----------
+
+test('summarizeBenchmark computes exact avg, median, p95, max, fps, and export estimate safely', () => {
+  // Empty input safety
+  const empty = summarizeBenchmark([], 125);
+  assert.deepEqual(empty, {
+    count: 0,
+    warmupMs: 125,
+    avgMs: 0,
+    medianMs: 0,
+    p95Ms: 0,
+    maxMs: 0,
+    achievableFps: 0,
+    estExportRenderSec: 0,
+  });
+
+  // Known even-length array 1..20 (sum = 210, avg = 10.5, median = 10.5, p95 = 19, max = 20)
+  const arr = Array.from({ length: 20 }, (_, i) => i + 1);
+  const res = summarizeBenchmark(arr, 420);
+  assert.equal(res.count, 20);
+  assert.equal(res.warmupMs, 420);
+  assert.equal(res.avgMs, 10.5);
+  assert.equal(res.medianMs, 10.5);
+  assert.equal(res.p95Ms, 19);
+  assert.equal(res.maxMs, 20);
+  assert.ok(Math.abs(res.achievableFps - 1000 / 10.5) < 1e-6);
+  assert.ok(Math.abs(res.estExportRenderSec - (1800 * 10.5) / 1000) < 1e-6);
+
+  // Odd-length unsorted array with invalid entries filtered out
+  const odd = summarizeBenchmark([50, 10, Number.NaN, 20, -5, Number.POSITIVE_INFINITY], -10);
+  assert.equal(odd.warmupMs, 0);
+  assert.equal(odd.count, 4); // [0, 10, 20, 50]
+  assert.equal(odd.avgMs, 20);
+  assert.equal(odd.medianMs, 15);
+  assert.equal(odd.maxMs, 50);
+});
+
+// ---------- F4.1 Defect 3: procedural studio environment ----------
+
+test('buildStudioEnvPixels is deterministic, sized correctly, matches top/bottom colors, and adds softbox', () => {
+  assert.equal(ENV_INTENSITY, 0.5);
+  assert.equal(FALLBACK_LIGHT_INTENSITY, 0.6);
+
+  const p1 = buildStudioEnvPixels();
+  const p2 = buildStudioEnvPixels();
+  assert.equal(p1.length, ENV_WIDTH * ENV_HEIGHT * 4);
+  assert.deepEqual(p1, p2);
+
+  // Bottom row (y = 0) far from softbox -> #475569 (71, 85, 105, 255)
+  const bIdx = (0 * ENV_WIDTH + Math.floor(ENV_WIDTH * 0.8)) * 4;
+  assert.equal(p1[bIdx], 0x47);
+  assert.equal(p1[bIdx + 1], 0x55);
+  assert.equal(p1[bIdx + 2], 0x69);
+  assert.equal(p1[bIdx + 3], 255);
+
+  // Top row (y = ENV_HEIGHT - 1) far from softbox -> #f8fafc (248, 250, 252, 255)
+  const tIdx = ((ENV_HEIGHT - 1) * ENV_WIDTH + Math.floor(ENV_WIDTH * 0.8)) * 4;
+  assert.equal(p1[tIdx], 0xf8);
+  assert.equal(p1[tIdx + 1], 0xfa);
+  assert.equal(p1[tIdx + 2], 0xfc);
+  assert.equal(p1[tIdx + 3], 255);
+
+  // Upper-left softbox region is brighter than opposite side on same row
+  const sRow = Math.round(0.78 * (ENV_HEIGHT - 1));
+  const softX = Math.round(0.28 * (ENV_WIDTH - 1));
+  const farX = Math.round(0.78 * (ENV_WIDTH - 1));
+  const sIdx = (sRow * ENV_WIDTH + softX) * 4;
+  const fIdx = (sRow * ENV_WIDTH + farX) * 4;
+  const sLum = p1[sIdx] + p1[sIdx + 1] + p1[sIdx + 2];
+  const fLum = p1[fIdx] + p1[fIdx + 1] + p1[fIdx + 2];
+  assert.ok(sLum > fLum, `Expected softbox lum (${sLum}) > opposite side lum (${fLum})`);
+});
+
+// ---------- F4.1 Defect 4: billboard faces current camera pose ----------
+
+test('billboard image node matches the camera pose applied before update', () => {
+  const spy = makeSpyContext();
+  const node = {
+    id: 'bb',
+    parentId: null,
+    module: 'image',
+    props: { assetId: 'missing', size: [1, 1], billboard: true },
+    pos: [0, 1, 0],
+    rotDeg: [0, 0, 0],
+    scale: [1, 1, 1],
+    visible: true,
+  };
+
+  // Pose A: front camera
+  applyFrameCamera(
+    spy.ctx.camera,
+    { pos: [0, 1, 4], target: [0, 1, 0], fovDeg: 40, roll: 0 },
+    ASPECT_9_16
+  );
+  const obj = imageRendererDef.create(node, spy.ctx);
+  assert.ok(obj.quaternion.angleTo(spy.ctx.camera.quaternion) < 1e-6);
+
+  // Pose B: side/elevated camera with roll
+  applyFrameCamera(
+    spy.ctx.camera,
+    { pos: [3, 2.5, 2], target: [0, 1, 0], fovDeg: 40, roll: 12 },
+    ASPECT_9_16
+  );
+  const qA = obj.quaternion.clone();
+  imageRendererDef.update(obj, node, spy.ctx);
+  assert.ok(obj.quaternion.angleTo(spy.ctx.camera.quaternion) < 1e-6);
+  assert.ok(obj.quaternion.angleTo(qA) > 0.1, 'Billboard must rotate to match updated camera pose');
+
+  imageRendererDef.dispose(obj);
+  spy.disposeShared();
 });

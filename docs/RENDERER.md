@@ -9,12 +9,13 @@ VideoSpec + t
    ▼
 evaluateFrame(spec, registry, t)   (pure, lib/engine)
    │
-   ├─► renderSceneToTarget(incoming, rtA)
-   │       ├─ Background gradient quad (or clear color)
-   │       └─ 3D scene graph (cached LRU, max 3 alive)
+   ├─► applyFrameCamera(incoming.camera) → getOrBuildScene(incoming)
+   │       └─ renderSceneToTarget(incoming, rtA)  [capture scenePassCalls/Tris]
+   │               ├─ Background gradient quad (or clear color)
+   │               └─ 3D scene graph (cached LRU, max 3 alive; studio env in standard look)
    │
    ├─► [if transition] evaluateSceneAt(spec, reg, fromScene, prev.dur)
-   │       └─ renderSceneToTarget(outgoing, rtB)
+   │       └─ applyFrameCamera(outgoing.camera) → getOrBuildScene(outgoing) → rtB
    │
    ├─► [if bloom && tier.bloom] half-res bright-pass -> H-blur -> V-blur (bloomA/bloomB)
    │
@@ -48,7 +49,17 @@ evaluateFrame(spec, registry, t)   (pure, lib/engine)
 | `ground` | `groundRendererDef` | XZ plane with optional procedural grid lines |
 | `image` | `imageRendererDef` | `CanvasTexture` (`SRGBColorSpace`) via `AssetResolver`, placeholder when missing, optional billboard |
 
-Scenes with zero `light` nodes receive a fallback `HemisphereLight` so geometry is never pitch-black.
+Scenes with zero `light` nodes receive a fallback `HemisphereLight` (`FALLBACK_LIGHT_INTENSITY = 0.6`), re-balanced for the neutral studio environment fill.
+
+## Camera-Before-Sync Rule (Billboards)
+`renderAt` calls `applyFrameCamera(camera, frame.camera, ASPECT_9_16)` **before** building or syncing a scene graph (`getOrBuildScene`), separately for both the incoming scene and (during transitions) the outgoing scene. This ensures `image` nodes with `billboard: true` always face the exact camera pose used to draw that scene — never the previous frame's or the other scene's camera.
+
+## Procedural Studio Environment Fill
+In `look: 'standard'`, the renderer generates a deterministic `128 × 64` equirectangular RGBA gradient once per renderer (and rebuilds it on `webglcontextrestored`) with no network assets or randomness:
+- Top: `#f8fafc`, Horizon: `#cbd5e1`, Bottom: `#475569`, plus one soft upper-left softbox highlight so metallic materials catch a clean specular sheen.
+- Prefiltered with `THREE.PMREMGenerator.fromEquirectangular` (generator and source texture disposed immediately).
+- Assigned to every built scene graph as `scene.environment` with `ENV_INTENSITY = 0.5`. This prevents pitch-black unlit sides and dead metals when AI-generated scenes omit ambient/fill light, without washing out key lights.
+- `look: 'toon'` assigns no environment. If PMREM generation fails on a device, a diagnostic is logged and rendering continues cleanly without an environment map.
 
 ## Registering a Pack Renderer
 Future packs (F7) extend rendering without editing core files:
@@ -76,9 +87,18 @@ Every frame MUST depend only on `(spec, t, assets)` — never on wall-clock time
 - DOM/canvas creation lives solely in `lib/render3d/env.ts`.
 - `drawCaptions` renders onto a separate 2D canvas so live preview and MP4 export share identical typography and timing.
 
+## Info Counters & GPU-Synced Benchmark
+- `renderer.info.autoReset` is disabled (`false`) and `renderer.info.reset()` runs once at the start of `renderAt`.
+- `RenderInfo.calls` / `triangles` report **full-frame totals** (scene pass(es) + bloom passes + composite).
+- `RenderInfo.scenePassCalls` / `scenePassTriangles` are captured immediately after the incoming scene pass (`rtA`).
+- The player HUD labels CPU submit duration `cpu ms` and displays `Calls` as `total / scene`.
+- `renderer.syncGpu()` executes a single `1×1` `gl.readPixels` into a reused `Uint8Array(4)` buffer to wait for pending GPU work without per-call allocations.
+- The Inspector benchmark runs **8 warm-up frames** (reporting their total as `warm-up ms`, including shader compilation) followed by **120 GPU-synced frames** (`renderAt` + `syncGpu`), summarized by the pure `summarizeBenchmark` helper (`avg`, `median`, `p95`, `max`, `≈ achievable fps`, and `1800 × avg` **render-only** export estimate excluding video encoding).
+- Limits: `gl.readPixels` forces a full pipeline stall per frame, so measured times are conservative upper bounds compared to pipelined async playback.
+
 ## Preview Player & Inspector
-- `components/engine/VideoPreviewPlayer.tsx` is a reusable, non-admin-gated player with play/pause, scrub, loop, `1×`/`0.5×` speed, quality/look selectors, static stats HUD, auto-pause on hidden/off-screen, and WebGL2 fallback / context-lost notices.
-- `components/lab/engine/InspectorPreviewPanel.tsx` is lazy-loaded via `next/dynamic` (`ssr: false`) inside `/lab/engine`, keeping `three` out of the initial `/lab/engine` chunk and all other routes. Includes a 120-frame benchmark button.
+- `components/engine/VideoPreviewPlayer.tsx` is a reusable, non-admin-gated player with play/pause, scrub, loop, `1×`/`0.5×` speed, quality/look selectors, static stats HUD (`FPS`, `cpu ms`, `Calls total / scene`, `Tris`, `Diag`), auto-pause on hidden/off-screen, and WebGL2 fallback / context-lost notices.
+- `components/lab/engine/InspectorPreviewPanel.tsx` is lazy-loaded via `next/dynamic` (`ssr: false`) inside `/lab/engine`, keeping `three` out of the initial `/lab/engine` chunk and all other routes. Includes the GPU-synced benchmark button.
 
 ## Known Limits
 - During scene transitions, post-effects (`bloom`, `vignette`, `tint`, `grain`) come from the **incoming** scene only.

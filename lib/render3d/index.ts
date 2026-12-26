@@ -50,4 +50,17 @@ export {
 } from './captions';
 export type { CaptionPreset } from './captions';
 export { createProceduralAssetCanvas } from './env';
+export {
+  ENV_INTENSITY,
+  FALLBACK_LIGHT_INTENSITY,
+  ENV_WIDTH,
+  ENV_HEIGHT,
+  buildStudioEnvPixels,
+  createStudioEnvironmentTarget,
+} from './environment';
+export {
+  EXPORT_BENCH_FRAME_COUNT,
+  summarizeBenchmark,
+} from './benchmark';
+export type { BenchmarkSummary } from './benchmark';
 export { createVideoRenderer } from './renderer';

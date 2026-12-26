@@ -13,6 +13,11 @@ import {
   registerCoreRenderers,
 } from './coreRenderers';
 import { acquireWebGL2Context } from './env';
+import {
+  createStudioEnvironmentTarget,
+  ENV_INTENSITY,
+  FALLBACK_LIGHT_INTENSITY,
+} from './environment';
 import { applyFrameCamera, ASPECT_9_16, DEG2RAD, transitionParams } from './math';
 import { createRendererRegistry, type RendererRegistry } from './registry';
 import {
@@ -94,9 +99,12 @@ export function createVideoRenderer(
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.NoToneMapping;
   renderer.autoClear = false;
+  renderer.info.autoReset = false;
   renderer.shadowMap.enabled = tier().shadows;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.setSize(tier().width, tier().height, false);
+
+  const syncPixel = new Uint8Array(4);
 
   const maxSamples = gl.getParameter(gl.MAX_SAMPLES) || 0;
   const camera = new THREE.PerspectiveCamera(40, ASPECT_9_16, 0.1, 200);
@@ -179,9 +187,24 @@ export function createVideoRenderer(
   const compositeScene = new THREE.Scene();
   compositeScene.add(new THREE.Mesh(quadGeo, compositeMat));
 
-  // Shared geometry cache + toon gradient map owned by renderer
+  // Shared geometry cache + toon gradient map + neutral studio environment owned by renderer
   const geometryCache = new Map<string, THREE.BufferGeometry>();
   const toonGradient = createToonGradientTexture();
+  let envRT: THREE.WebGLRenderTarget | null = null;
+
+  const rebuildEnvironment = () => {
+    envRT?.dispose();
+    envRT = null;
+    try {
+      envRT = createStudioEnvironmentTarget(renderer);
+    } catch (err) {
+      addDiagnostic(
+        `Studio environment unavailable: ${err instanceof Error ? err.message : 'PMREM failed'}`
+      );
+      envRT = null;
+    }
+  };
+  rebuildEnvironment();
 
   const getGeometry = (key: string, factory: () => THREE.BufferGeometry) => {
     const existing = geometryCache.get(key);
@@ -285,6 +308,10 @@ export function createVideoRenderer(
 
   const buildSceneGraph = (sceneIndex: number, frame: FrameState): BuiltSceneGraph => {
     const scene = new THREE.Scene();
+    if (look === 'standard' && envRT) {
+      scene.environment = envRT.texture;
+      scene.environmentIntensity = ENV_INTENSITY;
+    }
     const nodesById = new Map<string, { obj: THREE.Object3D; module: string }>();
     const graphState = { shadowUsed: false };
     const ctx = makeCtx(graphState);
@@ -315,7 +342,7 @@ export function createVideoRenderer(
 
     let fallbackLight: THREE.HemisphereLight | undefined;
     if (!hasLight) {
-      fallbackLight = new THREE.HemisphereLight(0xe2e8f0, 0x1e293b, 1.2);
+      fallbackLight = new THREE.HemisphereLight(0xe2e8f0, 0x1e293b, FALLBACK_LIGHT_INTENSITY);
       scene.add(fallbackLight);
     }
 
@@ -357,7 +384,6 @@ export function createVideoRenderer(
     frame: FrameState,
     target: THREE.WebGLRenderTarget
   ) => {
-    applyFrameCamera(camera, frame.camera, ASPECT_9_16);
     renderer.setRenderTarget(target);
 
     if (frame.background.kind === 'gradient' && frame.background.b) {
@@ -388,6 +414,7 @@ export function createVideoRenderer(
     contextLost = false;
     sceneCache.clear();
     allocateMainTargets();
+    rebuildEnvironment();
     addDiagnostic('WebGL context restored');
   };
 
@@ -397,6 +424,8 @@ export function createVideoRenderer(
   const renderInfo: RenderInfo = {
     calls: 0,
     triangles: 0,
+    scenePassCalls: 0,
+    scenePassTriangles: 0,
     sceneBuilds: 0,
     width: tier().width,
     height: tier().height,
@@ -429,8 +458,12 @@ export function createVideoRenderer(
       try {
         renderer.info.reset();
         const frame = evaluateFrame(spec, moduleRegistry, t);
+        // Apply incoming camera BEFORE building/syncing so billboards face this frame's camera
+        applyFrameCamera(camera, frame.camera, ASPECT_9_16);
         const inGraph = getOrBuildScene(frame.sceneIndex, frame);
         renderSceneToTarget(inGraph, frame, rtA);
+        const scenePassCalls = renderer.info.render.calls;
+        const scenePassTriangles = renderer.info.render.triangles;
 
         let hasTransition = false;
         if (frame.transition) {
@@ -438,6 +471,8 @@ export function createVideoRenderer(
           const prevScene = spec.scenes[fromIdx];
           if (prevScene) {
             const outFrame = evaluateSceneAt(spec, moduleRegistry, fromIdx, prevScene.dur);
+            // Apply outgoing camera BEFORE building/syncing so outgoing billboards face their own camera
+            applyFrameCamera(camera, outFrame.camera, ASPECT_9_16);
             const outGraph = getOrBuildScene(fromIdx, outFrame);
             renderSceneToTarget(outGraph, outFrame, rtB);
             hasTransition = true;
@@ -534,6 +569,8 @@ export function createVideoRenderer(
 
         renderInfo.calls = renderer.info.render.calls;
         renderInfo.triangles = renderer.info.render.triangles;
+        renderInfo.scenePassCalls = scenePassCalls;
+        renderInfo.scenePassTriangles = scenePassTriangles;
         renderInfo.sceneBuilds = sceneBuilds;
         renderInfo.width = tier().width;
         renderInfo.height = tier().height;
@@ -546,6 +583,15 @@ export function createVideoRenderer(
           `Render error: ${err instanceof Error ? err.message : 'unknown error'}`
         );
         return lastFrame ?? emptyFrameFallback();
+      }
+    },
+
+    syncGpu() {
+      if (disposed || contextLost) return;
+      try {
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, syncPixel);
+      } catch {
+        // Ignore readback failure if context is unavailable
       }
     },
 
@@ -605,6 +651,8 @@ export function createVideoRenderer(
       rtA?.dispose();
       rtB?.dispose();
       disposeBloomTargets();
+      envRT?.dispose();
+      envRT = null;
       toonGradient.dispose();
 
       quadGeo.dispose();
