@@ -8,7 +8,6 @@ import {
   ChevronUp,
   Download,
   Loader2,
-  Mic,
   Pencil,
   Plus,
   RefreshCw,
@@ -19,6 +18,11 @@ import type { VideoPlan } from '@/lib/engine/plan';
 import type { StoredBuildMeta } from '@/lib/newProject/projectVideo';
 import { BottomSheetFrame } from '@/components/ai/BottomSheetFrame';
 import { ConfirmBottomSheet } from '@/components/settings/SettingsPrimitives';
+import {
+  VoiceCard,
+  type VoiceErrorState,
+  type VoiceProcessingStage,
+} from './VoiceCard';
 
 const VideoPreviewPlayer = dynamic(
   () => import('@/components/engine/VideoPreviewPlayer').then((m) => m.VideoPreviewPlayer),
@@ -48,6 +52,16 @@ interface PreviewStepProps {
   activeModel: string | null;
   redoing: boolean;
   lastSyncNote: string | null;
+  voiceUrl: string | null;
+  voicePeaks: Float32Array | null;
+  voiceMissing: boolean;
+  voiceProcessingStage: VoiceProcessingStage;
+  voiceError: VoiceErrorState | null;
+  onAttachVoice: (file: File) => void;
+  onResyncVoice: () => void;
+  onVoiceSyncChange: (offsetSec: number, gain: number) => void;
+  onRemoveVoice: () => void;
+  onClearVoiceError: () => void;
   onRedoScene: (beatId: string, instruction: string) => void;
   onEditPlan: () => void;
   onRegenerateAll: () => void;
@@ -61,6 +75,16 @@ export function PreviewStep({
   activeModel,
   redoing,
   lastSyncNote,
+  voiceUrl,
+  voicePeaks,
+  voiceMissing,
+  voiceProcessingStage,
+  voiceError,
+  onAttachVoice,
+  onResyncVoice,
+  onVoiceSyncChange,
+  onRemoveVoice,
+  onClearVoiceError,
   onRedoScene,
   onEditPlan,
   onRegenerateAll,
@@ -115,13 +139,37 @@ export function PreviewStep({
         registry={registry}
         quality="medium"
         seekTo={seekTo}
+        voiceUrl={voiceMissing ? null : voiceUrl}
+        voiceGain={spec.audio.voice?.gain ?? 1}
+        voiceOffsetSec={spec.audio.voice?.offsetSec ?? 0}
       />
 
-      {/* Caption timing notice */}
-      <p className="text-center text-[11px] text-[var(--jx-text-3)] px-2">
-        Caption timing is estimated until a voice is added.
-        {lastSyncNote ? ` · ${lastSyncNote}` : ''}
-      </p>
+      {/* Caption timing notice (hidden once voice is attached) */}
+      {(!spec.audio.voice || lastSyncNote) && (
+        <p className="text-center text-[11px] text-[var(--jx-text-3)] px-2">
+          {!spec.audio.voice ? 'Caption timing is estimated until a voice is added.' : ''}
+          {!spec.audio.voice && lastSyncNote ? ' · ' : ''}
+          {lastSyncNote ?? ''}
+        </p>
+      )}
+
+      {/* Voice upload & sync card */}
+      <VoiceCard
+        plan={plan}
+        spec={spec}
+        fileName={buildMeta?.voiceFileName}
+        confidence={buildMeta?.voiceConfidence}
+        peaks={voicePeaks}
+        voiceMissing={voiceMissing}
+        processingStage={voiceProcessingStage}
+        error={voiceError}
+        disabled={redoing}
+        onAttachFile={onAttachVoice}
+        onResync={onResyncVoice}
+        onSyncChange={onVoiceSyncChange}
+        onRemove={onRemoveVoice}
+        onClearError={onClearVoiceError}
+      />
 
       {/* Scene jump strip */}
       <section aria-label="Scenes" className="space-y-2">
@@ -219,20 +267,12 @@ export function PreviewStep({
           </button>
         </div>
 
-        {/* Upcoming F6 stage actions */}
-        <div className="pt-2 border-t border-[var(--jx-border)] grid grid-cols-1 sm:grid-cols-2 gap-2">
+        {/* Upcoming F6c stage action */}
+        <div className="pt-2 border-t border-[var(--jx-border)]">
           <button
             type="button"
             disabled
-            className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)]/60 border border-dashed border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-3)] inline-flex items-center justify-center gap-1.5 cursor-not-allowed"
-          >
-            <Mic className="w-3.5 h-3.5" />
-            <span>Add voice — next stage</span>
-          </button>
-          <button
-            type="button"
-            disabled
-            className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)]/60 border border-dashed border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-3)] inline-flex items-center justify-center gap-1.5 cursor-not-allowed"
+            className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)]/60 border border-dashed border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-3)] inline-flex items-center justify-center gap-1.5 cursor-not-allowed"
           >
             <Download className="w-3.5 h-3.5" />
             <span>Export MP4 — next stage</span>

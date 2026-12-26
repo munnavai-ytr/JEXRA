@@ -12,6 +12,8 @@ import {
   Play,
   RefreshCw,
   Repeat,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import type { FrameState, ModuleRegistry, VideoSpec } from '@/lib/engine';
 import {
@@ -44,6 +46,10 @@ export interface VideoPreviewPlayerProps {
   className?: string;
   clock?: PlaybackClock;
   seekTo?: { t: number; nonce: number };
+  voiceUrl?: string | null;
+  voiceGain?: number;
+  voiceOffsetSec?: number;
+  muted?: boolean;
 }
 
 interface HudStats {
@@ -76,11 +82,19 @@ export function VideoPreviewPlayer({
   className = '',
   clock,
   seekTo,
+  voiceUrl = null,
+  voiceGain = 1,
+  voiceOffsetSec = 0,
+  muted: mutedProp = false,
 }: VideoPreviewPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const glCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const captionCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const gainCtxRef = useRef<AudioContext | null>(null);
+  const gainNodeRef = useRef<GainNode | null>(null);
+  const sourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
 
   const rendererRef = useRef<VideoRenderer | null>(null);
   const specRef = useRef<VideoSpec>(spec);
@@ -92,6 +106,7 @@ export function VideoPreviewPlayer({
   const [look, setLook] = useState<RenderLook>(initialLook);
   const [loop, setLoop] = useState<boolean>(initialLoop);
   const [speed, setSpeed] = useState<1 | 0.5>(1);
+  const [localMuted, setLocalMuted] = useState<boolean>(false);
   const [playing, setPlaying] = useState<boolean>(autoPlay);
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [initError, setInitError] = useState<string | null>(null);
@@ -106,12 +121,19 @@ export function VideoPreviewPlayer({
     diagnostics: 0,
   });
 
+  const effectiveMuted = mutedProp || localMuted;
   const playingRef = useRef<boolean>(playing);
   const loopRef = useRef<boolean>(loop);
   const speedRef = useRef<1 | 0.5>(speed);
   const qualityRef = useRef<RenderQuality>(quality);
   const lookRef = useRef<RenderLook>(look);
   const contextLostRef = useRef<boolean>(false);
+  const voiceUrlRef = useRef<string | null>(voiceUrl);
+  const voiceGainRef = useRef<number>(voiceGain);
+  const voiceOffsetRef = useRef<number>(voiceOffsetSec);
+  const mutedRef = useRef<boolean>(effectiveMuted);
+  const audioErrorRef = useRef<boolean>(false);
+  const audioBlockedRef = useRef<boolean>(false);
 
   // Default internal clock state (used when `clock` prop is not provided)
   const timeRef = useRef<number>(0);
@@ -152,7 +174,176 @@ export function VideoPreviewPlayer({
 
   useEffect(() => {
     speedRef.current = speed;
+    if (audioRef.current) {
+      try {
+        audioRef.current.playbackRate = speed;
+      } catch {
+        // ignore unsupported playbackRate
+      }
+    }
   }, [speed]);
+
+  const applyAudioVolume = useCallback((gainVal: number, isMuted: boolean) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const clampedGain = Math.max(0, Math.min(1.5, Number.isFinite(gainVal) ? gainVal : 1));
+    if (gainNodeRef.current) {
+      audio.volume = 1;
+      gainNodeRef.current.gain.value = isMuted ? 0 : clampedGain;
+    } else {
+      audio.volume = isMuted ? 0 : Math.min(1, clampedGain);
+    }
+  }, []);
+
+  const ensureGainBoost = useCallback(
+    (gainVal: number, isMuted: boolean) => {
+      if (gainVal <= 1 || isMuted || gainNodeRef.current || sourceNodeRef.current) return;
+      const audio = audioRef.current;
+      if (!audio || typeof window === 'undefined') return;
+      const win = window as unknown as {
+        AudioContext?: typeof AudioContext;
+        webkitAudioContext?: typeof AudioContext;
+      };
+      const Ctor = win.AudioContext ?? win.webkitAudioContext;
+      if (!Ctor) return;
+      try {
+        const ctx = new Ctor();
+        const src = ctx.createMediaElementSource(audio);
+        const node = ctx.createGain();
+        node.gain.value = gainVal;
+        src.connect(node);
+        node.connect(ctx.destination);
+        gainCtxRef.current = ctx;
+        sourceNodeRef.current = src;
+        gainNodeRef.current = node;
+        audio.volume = 1;
+        if (ctx.state === 'suspended') {
+          void ctx.resume().catch(() => {});
+        }
+      } catch {
+        // Fallback to standard element volume clamped to 1
+        audio.volume = Math.min(1, gainVal);
+      }
+    },
+    []
+  );
+
+  const seekAudioTo = useCallback((timelineT: number) => {
+    const audio = audioRef.current;
+    if (!audio || !voiceUrlRef.current || audioErrorRef.current) return;
+    const targetAudioT = Math.max(0, timelineT - voiceOffsetRef.current);
+    try {
+      const maxDur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : targetAudioT;
+      audio.currentTime = Math.min(maxDur, targetAudioT);
+    } catch {
+      // Element may not have metadata loaded yet
+    }
+  }, []);
+
+  const playAudioForTime = useCallback(
+    (timelineT: number) => {
+      const audio = audioRef.current;
+      if (!audio || !voiceUrlRef.current || audioErrorRef.current) return;
+      const targetAudioT = timelineT - voiceOffsetRef.current;
+      if (targetAudioT < 0) {
+        if (!audio.paused) audio.pause();
+        return;
+      }
+      if (Number.isFinite(audio.duration) && audio.duration > 0 && targetAudioT >= audio.duration - 0.02) {
+        if (!audio.paused) audio.pause();
+        return;
+      }
+      ensureGainBoost(voiceGainRef.current, mutedRef.current);
+      if (gainCtxRef.current && gainCtxRef.current.state === 'suspended') {
+        void gainCtxRef.current.resume().catch(() => {});
+      }
+      applyAudioVolume(voiceGainRef.current, mutedRef.current);
+      try {
+        audio.playbackRate = speedRef.current;
+      } catch {
+        // ignore
+      }
+      if (Math.abs(audio.currentTime - targetAudioT) > 0.08) {
+        try {
+          audio.currentTime = Math.max(0, targetAudioT);
+        } catch {
+          // ignore
+        }
+      }
+      if (audio.paused) {
+        audioBlockedRef.current = false;
+        void audio.play().catch(() => {
+          audioBlockedRef.current = true;
+        });
+      }
+    },
+    [applyAudioVolume, ensureGainBoost]
+  );
+
+  // Sync voice props into refs & element
+  useEffect(() => {
+    voiceUrlRef.current = voiceUrl;
+    audioErrorRef.current = false;
+    audioBlockedRef.current = false;
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (!voiceUrl) {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+      return;
+    }
+    if (playingRef.current) {
+      playAudioForTime(timeRef.current);
+    } else {
+      seekAudioTo(timeRef.current);
+    }
+  }, [voiceUrl, playAudioForTime, seekAudioTo]);
+
+  useEffect(() => {
+    voiceGainRef.current = voiceGain;
+    if (playingRef.current && voiceUrlRef.current) {
+      ensureGainBoost(voiceGain, mutedRef.current);
+    }
+    applyAudioVolume(voiceGain, mutedRef.current);
+  }, [voiceGain, applyAudioVolume, ensureGainBoost]);
+
+  useEffect(() => {
+    mutedRef.current = effectiveMuted;
+    applyAudioVolume(voiceGainRef.current, effectiveMuted);
+  }, [effectiveMuted, applyAudioVolume]);
+
+  useEffect(() => {
+    voiceOffsetRef.current = voiceOffsetSec;
+    if (voiceUrlRef.current) {
+      seekAudioTo(timeRef.current);
+    }
+  }, [voiceOffsetSec, seekAudioTo]);
+
+  // Keep audio element paused when playing toggles off
+  useEffect(() => {
+    if (!playing && audioRef.current && !audioRef.current.paused) {
+      audioRef.current.pause();
+    }
+  }, [playing]);
+
+  // Close optional gain AudioContext on unmount
+  useEffect(() => {
+    return () => {
+      try {
+        sourceNodeRef.current?.disconnect();
+        gainNodeRef.current?.disconnect();
+        if (gainCtxRef.current) {
+          void gainCtxRef.current.close().catch(() => {});
+        }
+      } catch {
+        // ignore cleanup
+      }
+      sourceNodeRef.current = null;
+      gainNodeRef.current = null;
+      gainCtxRef.current = null;
+    };
+  }, []);
 
   const paintFrame = useCallback(
     (t: number, measureMs: boolean) => {
@@ -343,8 +534,9 @@ export function VideoPreviewPlayer({
     const clamped = Math.min(specRef.current.meta.durationSec, Math.max(0, seekTime));
     timeRef.current = clamped;
     clockRef.current?.seek(clamped);
+    seekAudioTo(clamped);
     paintFrame(clamped, false);
-  }, [seekNonce, seekTime, paintFrame]);
+  }, [seekNonce, seekTime, paintFrame, seekAudioTo]);
 
   // ResizeObserver
   useEffect(() => {
@@ -435,12 +627,52 @@ export function VideoPreviewPlayer({
           lastFrameTsRef.current === null ? 0 : (ts - lastFrameTsRef.current) / 1000;
         // Cap per-tick dt at 0.1s so tab resume never teleports
         const dt = Math.min(0.1, Math.max(0, rawDt)) * speedRef.current;
-        nextT = timeRef.current + dt;
+        const internalNext = timeRef.current + dt;
+
+        const audio = audioRef.current;
+        const hasAudio =
+          Boolean(voiceUrlRef.current) &&
+          Boolean(audio) &&
+          !audioErrorRef.current &&
+          !audioBlockedRef.current;
+
+        if (hasAudio && audio) {
+          const offset = voiceOffsetRef.current;
+          if (internalNext >= offset && audio.paused && !audio.ended) {
+            const audioHasMore =
+              !Number.isFinite(audio.duration) ||
+              audio.duration <= 0 ||
+              internalNext - offset < audio.duration - 0.02;
+            if (audioHasMore) {
+              playAudioForTime(internalNext);
+            }
+          }
+
+          if (!audio.paused && audio.readyState >= 2 && !audio.ended) {
+            nextT = Math.max(0, audio.currentTime + offset);
+          } else {
+            nextT = internalNext;
+          }
+        } else {
+          nextT = internalNext;
+        }
+
         if (nextT >= dur) {
           if (loopRef.current) {
-            nextT = nextT % dur;
+            nextT = 0;
+            if (hasAudio && audio) {
+              seekAudioTo(0);
+              if (voiceOffsetRef.current <= 0) {
+                playAudioForTime(0);
+              } else {
+                audio.pause();
+              }
+            }
           } else {
             nextT = dur;
+            if (audio && !audio.paused) {
+              audio.pause();
+            }
             setPlaying(false);
           }
         }
@@ -460,31 +692,41 @@ export function VideoPreviewPlayer({
       window.cancelAnimationFrame(rafId);
       lastFrameTsRef.current = null;
     };
-  }, [playing, initError, paintFrame]);
+  }, [playing, initError, paintFrame, playAudioForTime, seekAudioTo]);
 
   const durationSec = Math.max(0.05, spec.meta.durationSec);
   const clampedTime = Math.min(durationSec, Math.max(0, currentTime));
 
   const handleTogglePlay = useCallback(() => {
-    setPlaying((prev) => {
-      const next = !prev;
-      if (next && timeRef.current >= specRef.current.meta.durationSec - 0.001) {
+    const next = !playingRef.current;
+    if (next) {
+      if (timeRef.current >= specRef.current.meta.durationSec - 0.001) {
         timeRef.current = 0;
         clockRef.current?.seek(0);
+        seekAudioTo(0);
       }
-      return next;
-    });
-  }, []);
+      if (voiceUrlRef.current && !clockRef.current) {
+        playAudioForTime(timeRef.current);
+      }
+    } else if (audioRef.current && !audioRef.current.paused) {
+      audioRef.current.pause();
+    }
+    setPlaying(next);
+  }, [playAudioForTime, seekAudioTo]);
 
   const handleScrub = useCallback(
     (nextT: number) => {
       const clamped = Math.min(specRef.current.meta.durationSec, Math.max(0, nextT));
       timeRef.current = clamped;
       clockRef.current?.seek(clamped);
+      seekAudioTo(clamped);
+      if (playingRef.current && voiceUrlRef.current && !clockRef.current) {
+        playAudioForTime(clamped);
+      }
       setCurrentTime(clamped);
       paintFrame(clamped, false);
     },
-    [paintFrame]
+    [paintFrame, seekAudioTo, playAudioForTime]
   );
 
   return (
@@ -492,6 +734,24 @@ export function VideoPreviewPlayer({
       ref={containerRef}
       className={`w-full max-w-full overflow-x-hidden space-y-3 ${className}`}
     >
+      {/* Hidden voice playback element (master clock when attached) */}
+      <audio
+        ref={audioRef}
+        src={voiceUrl ?? undefined}
+        preload="auto"
+        playsInline
+        className="hidden"
+        onError={() => {
+          audioErrorRef.current = true;
+        }}
+        onLoadedMetadata={() => {
+          audioErrorRef.current = false;
+          applyAudioVolume(voiceGainRef.current, mutedRef.current);
+          if (!playingRef.current) {
+            seekAudioTo(timeRef.current);
+          }
+        }}
+      />
       {/* 9:16 Stage */}
       <div className="w-full flex justify-center">
         <div
@@ -599,6 +859,26 @@ export function VideoPreviewPlayer({
           >
             {speed}×
           </button>
+
+          {voiceUrl && (
+            <button
+              type="button"
+              aria-label={effectiveMuted ? 'Unmute voice' : 'Mute voice'}
+              aria-pressed={effectiveMuted}
+              onClick={() => setLocalMuted((m) => !m)}
+              className={`min-h-[44px] min-w-[44px] px-3 rounded-xl border text-xs font-medium inline-flex items-center justify-center transition-colors ${
+                effectiveMuted
+                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-500'
+                  : 'border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-[var(--jx-text)]'
+              }`}
+            >
+              {effectiveMuted ? (
+                <VolumeX className="w-4 h-4" />
+              ) : (
+                <Volume2 className="w-4 h-4" />
+              )}
+            </button>
+          )}
 
           <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--jx-text-2)] ml-auto">
             <span className="sr-only">Quality</span>

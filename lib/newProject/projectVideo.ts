@@ -20,6 +20,9 @@ export interface StoredBuildMeta {
   model: string | null;
   builtAt: string;
   promptVersion: number;
+  originalDurations?: number[];
+  voiceFileName?: string;
+  voiceConfidence?: number;
 }
 
 export interface StoredVideoScene {
@@ -75,6 +78,19 @@ function sanitizeBuildMeta(raw: unknown): StoredBuildMeta | undefined {
       typeof obj.promptVersion === 'number' && Number.isFinite(obj.promptVersion)
         ? Math.trunc(obj.promptVersion)
         : DIRECTOR_PROMPT_VERSION,
+    ...(Array.isArray(obj.originalDurations)
+      ? {
+          originalDurations: obj.originalDurations
+            .filter((x): x is number => typeof x === 'number' && Number.isFinite(x) && x > 0)
+            .slice(0, 24),
+        }
+      : {}),
+    ...(typeof obj.voiceFileName === 'string' && obj.voiceFileName.trim()
+      ? { voiceFileName: obj.voiceFileName.slice(0, 160) }
+      : {}),
+    ...(typeof obj.voiceConfidence === 'number' && Number.isFinite(obj.voiceConfidence)
+      ? { voiceConfidence: Math.max(0, Math.min(1, obj.voiceConfidence)) }
+      : {}),
   };
 }
 

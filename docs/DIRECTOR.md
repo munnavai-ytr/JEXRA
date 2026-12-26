@@ -24,4 +24,4 @@ Pure, deterministic orchestration that turns a confirmed `VideoPlan` into a vali
 ## Persistence & UI Flow
 - Saved projects use `engine: 'spec-v1'` (`lib/newProject/projectVideo.ts`). Corrupt `spec` payloads fall back to plan-only mode without crashing.
 - `/new` runs `Idea → Plan → Build → Preview`, lazily loading `VideoPreviewPlayer` via `next/dynamic` (`ssr: false`) so `three` stays out of `/new`'s initial bundle.
-- Voice tracks and MP4 export arrive in the next stage (F6); caption timing is estimated until audio is added.
+- Voice upload and caption alignment live in F6a (`docs/VOICE.md`); AI/TTS voice (F6b) and MP4 export (F6c) come next.

@@ -58,7 +58,7 @@ function splitGraphemes(text: string): string[] {
   return Array.from(text);
 }
 
-function graphemeCount(text: string): number {
+export function graphemeCount(text: string): number {
   return Math.max(1, splitGraphemes(text).length);
 }
 
@@ -94,7 +94,7 @@ function splitWordsFallback(text: string): string[] {
   return chunks;
 }
 
-function tokenizeNarration(narration: string, language?: string): string[] {
+export function tokenizeNarration(narration: string, language?: string): string[] {
   const trimmed = narration.trim();
   if (!trimmed) return [];
 
@@ -159,7 +159,7 @@ function tokenizeNarration(narration: string, language?: string): string[] {
   return normalized.filter(Boolean);
 }
 
-function trailingPauseFor(word: string): number {
+export function trailingPauseFor(word: string): number {
   if (SENTENCE_END_RE.test(word)) return SENTENCE_PAUSE_SEC;
   if (COMMA_PAUSE_RE.test(word)) return COMMA_PAUSE_SEC;
   return 0;

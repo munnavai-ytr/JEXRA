@@ -87,6 +87,32 @@ test('lib/engine/director imports only zod and relative engine siblings with no 
   }
 });
 
+const VOICE_DIR = path.join(ENGINE_DIR, 'voice');
+
+test('lib/engine/voice imports only zod and relative engine siblings with no forbidden globals', () => {
+  assert.equal(fs.existsSync(VOICE_DIR), true, 'lib/engine/voice directory must exist');
+  const codeFiles = walkFiles(VOICE_DIR).filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f));
+  assert.ok(codeFiles.length >= 5, 'lib/engine/voice must contain source files');
+
+  const importSpecRegex = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g;
+  for (const file of codeFiles) {
+    const content = fs.readFileSync(file, 'utf8');
+    const rel = path.relative(ROOT, file).replace(/\\/g, '/');
+
+    let match;
+    importSpecRegex.lastIndex = 0;
+    while ((match = importSpecRegex.exec(content)) !== null) {
+      const spec = match[1];
+      const allowed = spec === 'zod' || spec.startsWith('./') || spec.startsWith('../');
+      assert.equal(allowed, true, `${rel} imports disallowed module '${spec}'`);
+    }
+
+    for (const pat of FORBIDDEN_ENGINE_GLOBALS) {
+      assert.equal(pat.test(content), false, `${rel} contains forbidden global ${pat}`);
+    }
+  }
+});
+
 const RENDER3D_DIR = path.join(ROOT, 'lib', 'render3d');
 
 const FORBIDDEN_RENDER3D_IMPORTS = [
