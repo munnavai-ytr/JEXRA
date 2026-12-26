@@ -13,8 +13,7 @@ import {
 } from 'lucide-react';
 import type { DirectorStage } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
-import type { PlanErrorBanner } from '@/lib/newProject/draftReducer';
-import { PlanErrorCard } from './PlanErrorCard';
+import { PlanErrorCard, type PlanErrorCardData } from './PlanErrorCard';
 
 export interface SceneBuildStatusRow {
   beatId: string;
@@ -30,11 +29,12 @@ interface BuildStepProps {
   startedAt: number | null;
   modelName: string | null;
   retryNotice: string | null;
-  error: PlanErrorBanner | null;
+  error: PlanErrorCardData | null;
   completedCount: number;
   onCancel: () => void;
   onRetryRemaining: () => void;
   onOpenModelPicker: () => void;
+  onSwitchModel?: (modelId: string) => void;
   onBackToPlan: () => void;
 }
 
@@ -67,6 +67,7 @@ export function BuildStep({
   onCancel,
   onRetryRemaining,
   onOpenModelPicker,
+  onSwitchModel,
   onBackToPlan,
 }: BuildStepProps) {
   const [elapsedMs, setElapsedMs] = useState(0);
@@ -161,6 +162,7 @@ export function BuildStep({
           error={error}
           onRetry={onRetryRemaining}
           onOpenModelPicker={onOpenModelPicker}
+          onSwitchModel={onSwitchModel}
           onDismiss={onBackToPlan}
         />
       )}

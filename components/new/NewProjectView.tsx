@@ -30,7 +30,6 @@ import {
   PersistedDraft,
   readPersistedDraft,
   writePersistedDraft,
-  type PlanErrorBanner,
 } from '@/lib/newProject/draftReducer';
 import { buildPlanProjectPayload, readPlanFromProject } from '@/lib/newProject/projectPlan';
 import {
@@ -48,7 +47,7 @@ import { ConfirmBottomSheet } from '@/components/settings/SettingsPrimitives';
 import { BuildStep } from './BuildStep';
 import { ConfirmPlanSheet } from './ConfirmPlanSheet';
 import { IdeaStep } from './IdeaStep';
-import { PlanErrorCard } from './PlanErrorCard';
+import { PlanErrorCard, type PlanErrorCardData } from './PlanErrorCard';
 import { PlanningCard } from './PlanningCard';
 import { PlanStep } from './PlanStep';
 import { PlanStepper } from './PlanStepper';
@@ -112,7 +111,11 @@ export function NewProjectView() {
   const [buildStartedAt, setBuildStartedAt] = useState<number | null>(null);
   const [buildModelName, setBuildModelName] = useState<string | null>(null);
   const [buildRetryNotice, setBuildRetryNotice] = useState<string | null>(null);
-  const [buildError, setBuildError] = useState<PlanErrorBanner | null>(null);
+  const [buildError, setBuildError] = useState<PlanErrorCardData | null>(null);
+  const [planErrorMeta, setPlanErrorMeta] = useState<{
+    details?: string;
+    lastWorkingModel?: string;
+  } | null>(null);
   const [resumeCompletedCount, setResumeCompletedCount] = useState(0);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -388,10 +391,12 @@ export function NewProjectView() {
     abortRef.current = controller;
 
     dispatch({ type: 'START_PLANNING' });
+    setPlanErrorMeta(null);
     setResumeCandidate(null);
 
     try {
       const adapter = await createPlanLlmAdapter({
+        purpose: 'plan',
         onNotice: (notice) => dispatch({ type: 'SET_RETRY_NOTICE', notice }),
       });
 
@@ -410,6 +415,7 @@ export function NewProjectView() {
       if (controller.signal.aborted) return;
 
       shouldFocusFirstBeatRef.current = true;
+      setPlanErrorMeta(null);
       dispatch({
         type: 'PLAN_SUCCEEDED',
         plan: result.plan,
@@ -419,10 +425,18 @@ export function NewProjectView() {
       });
     } catch (err) {
       if (controller.signal.aborted || isAbortLike(err)) {
+        setPlanErrorMeta(null);
         dispatch({ type: 'PLAN_CANCELED' });
         return;
       }
-      const mapped = mapLlmErrorToUiError(err);
+      const mapped = mapLlmErrorToUiError(err, {
+        keyId: activeKeyId,
+        currentModel: activeModel,
+      });
+      setPlanErrorMeta({
+        details: mapped.details,
+        lastWorkingModel: mapped.lastWorkingModel,
+      });
       dispatch({
         type: 'PLAN_FAILED',
         error: { message: mapped.message, action: mapped.action },
@@ -432,7 +446,7 @@ export function NewProjectView() {
         abortRef.current = null;
       }
     }
-  }, [state.idea, state.durationPref]);
+  }, [state.idea, state.durationPref, activeKeyId, activeModel]);
 
   const handleRunRevise = useCallback(async () => {
     if (!state.plan) return;
@@ -449,9 +463,11 @@ export function NewProjectView() {
 
     const previousPlan = state.plan;
     dispatch({ type: 'START_REVISING' });
+    setPlanErrorMeta(null);
 
     try {
       const adapter = await createPlanLlmAdapter({
+        purpose: 'revise',
         onNotice: (notice) => dispatch({ type: 'SET_RETRY_NOTICE', notice }),
       });
 
@@ -470,6 +486,7 @@ export function NewProjectView() {
       if (controller.signal.aborted) return;
 
       const changes = diffPlans(previousPlan, result.plan);
+      setPlanErrorMeta(null);
       dispatch({
         type: 'REVISE_SUCCEEDED',
         plan: result.plan,
@@ -480,10 +497,18 @@ export function NewProjectView() {
       });
     } catch (err) {
       if (controller.signal.aborted || isAbortLike(err)) {
+        setPlanErrorMeta(null);
         dispatch({ type: 'PLAN_CANCELED' });
         return;
       }
-      const mapped = mapLlmErrorToUiError(err);
+      const mapped = mapLlmErrorToUiError(err, {
+        keyId: activeKeyId,
+        currentModel: activeModel,
+      });
+      setPlanErrorMeta({
+        details: mapped.details,
+        lastWorkingModel: mapped.lastWorkingModel,
+      });
       dispatch({
         type: 'REVISE_FAILED',
         error: { message: mapped.message, action: mapped.action },
@@ -493,7 +518,7 @@ export function NewProjectView() {
         abortRef.current = null;
       }
     }
-  }, [state.plan, state.reviseInput, state.answers]);
+  }, [state.plan, state.reviseInput, state.answers, activeKeyId, activeModel]);
 
   const runDirectorBuild = useCallback(
     async (input: {
@@ -531,6 +556,7 @@ export function NewProjectView() {
 
       try {
         const adapter = await createPlanLlmAdapter({
+          purpose: 'scene',
           onNotice: (notice) => setBuildRetryNotice(notice),
         });
         setBuildModelName(adapter.model ?? activeModel);
@@ -617,8 +643,16 @@ export function NewProjectView() {
           setBuildRetryNotice(null);
           return;
         }
-        const mapped = mapLlmErrorToUiError(err);
-        setBuildError({ message: mapped.message, action: mapped.action });
+        const mapped = mapLlmErrorToUiError(err, {
+          keyId: activeKeyId,
+          currentModel: activeModel,
+        });
+        setBuildError({
+          message: mapped.message,
+          action: mapped.action,
+          details: mapped.details,
+          lastWorkingModel: mapped.lastWorkingModel,
+        });
         setBuildRetryNotice(null);
       } finally {
         buildingGuardRef.current = false;
@@ -628,7 +662,7 @@ export function NewProjectView() {
         }
       }
     },
-    [activeModel, registry, user, state.idea, state.durationPref, syncProjectRecordToStore, addToast]
+    [activeKeyId, activeModel, registry, user, state.idea, state.durationPref, syncProjectRecordToStore, addToast]
   );
 
   const handleConfirmAndBuild = useCallback(async () => {
@@ -726,6 +760,7 @@ export function NewProjectView() {
       setRedoing(true);
       try {
         const adapter = await createPlanLlmAdapter({
+          purpose: 'scene',
           onNotice: (notice) => {
             if (notice) addToast({ type: 'info', title: notice });
           },
@@ -857,12 +892,24 @@ export function NewProjectView() {
   }, [resumeCandidate]);
 
   const handleRetryFromError = useCallback(() => {
+    setPlanErrorMeta(null);
     if (state.step === 'plan' && state.plan) {
       void handleRunRevise();
     } else {
       void handleRunPlan();
     }
   }, [state.step, state.plan, handleRunRevise, handleRunPlan]);
+
+  const handleSwitchModelOneTap = useCallback(
+    (modelId: string) => {
+      if (!activeKeyId) return;
+      setModel(activeKeyId, modelId);
+      setPlanErrorMeta(null);
+      setBuildError((prev) => (prev ? { ...prev, lastWorkingModel: undefined } : null));
+      addToast({ type: 'success', title: `Switched to ${modelId}` });
+    },
+    [activeKeyId, setModel, addToast]
+  );
 
   return (
     <div
@@ -933,10 +980,18 @@ export function NewProjectView() {
 
       {!loadingProject && state.error && state.step !== 'build' && !state.planning && !state.revising && (
         <PlanErrorCard
-          error={state.error}
+          error={{
+            ...state.error,
+            details: planErrorMeta?.details,
+            lastWorkingModel: planErrorMeta?.lastWorkingModel,
+          }}
           onRetry={handleRetryFromError}
           onOpenModelPicker={handleOpenModelPicker}
-          onDismiss={() => dispatch({ type: 'PLAN_CANCELED' })}
+          onSwitchModel={activeKeyId ? handleSwitchModelOneTap : undefined}
+          onDismiss={() => {
+            setPlanErrorMeta(null);
+            dispatch({ type: 'PLAN_CANCELED' });
+          }}
         />
       )}
 
@@ -1043,7 +1098,11 @@ export function NewProjectView() {
           onCancel={handleCancelActive}
           onRetryRemaining={handleRetryRemainingBuild}
           onOpenModelPicker={handleOpenModelPicker}
-          onBackToPlan={() => dispatch({ type: 'GO_TO_STEP', step: 'plan' })}
+          onSwitchModel={activeKeyId ? handleSwitchModelOneTap : undefined}
+          onBackToPlan={() => {
+            setBuildError(null);
+            dispatch({ type: 'GO_TO_STEP', step: 'plan' });
+          }}
         />
       )}
 

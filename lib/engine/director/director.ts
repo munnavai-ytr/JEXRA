@@ -446,6 +446,32 @@ export async function directVideo(
     });
   };
 
+  const FATAL_LLM_KINDS = new Set([
+    'auth',
+    'credits',
+    'quota_day',
+    'rate',
+    'overloaded',
+    'server',
+    'timeout',
+    'network',
+    'cors',
+    'model',
+    'context',
+    'blocked',
+    'abort',
+  ]);
+
+  const isOutageOrFatalError = (err: unknown): boolean => {
+    if (!err || typeof err !== 'object') return false;
+    const rec = err as { name?: unknown; kind?: unknown };
+    return (
+      rec.name === 'LlmError' &&
+      typeof rec.kind === 'string' &&
+      FATAL_LLM_KINDS.has(rec.kind)
+    );
+  };
+
   // Helper to run one repair call for a single scene
   const repairOneScene = async (
     index: number,
@@ -482,6 +508,7 @@ export async function directVideo(
       replyText = reply.text;
     } catch (err) {
       if (isAbortLike(err) || host.signal?.aborted) throw makeAbortError();
+      if (isOutageOrFatalError(err)) throw err;
       return false;
     }
 
@@ -677,6 +704,7 @@ export async function directVideo(
         retryTruncated = Boolean(reply.truncated);
       } catch (err) {
         if (isAbortLike(err) || host.signal?.aborted) throw makeAbortError();
+        if (isOutageOrFatalError(err)) throw err;
         applyFallback(idx, beat, 'Retry failed; used simple scene.');
         continue;
       }

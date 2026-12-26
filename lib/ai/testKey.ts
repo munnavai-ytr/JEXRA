@@ -1,4 +1,5 @@
 import { createChatClient } from './client';
+import { recordLastWorkingModel } from './lastWorking';
 import type { ProviderDef } from './providers';
 import { describeLlmError, LlmError, ModelInfo } from './types';
 
@@ -11,7 +12,7 @@ export interface KeyTestResult {
   canSaveAnyway: boolean;
 }
 
-const SAVE_ANYWAY_KINDS = new Set(['network', 'server', 'rate']);
+const SAVE_ANYWAY_KINDS = new Set(['network', 'server', 'overloaded', 'rate']);
 
 const FALLBACK_TEST_MODELS: Record<string, string> = {
   gemini: 'gemini-2.0-flash',
@@ -23,9 +24,13 @@ const FALLBACK_TEST_MODELS: Record<string, string> = {
   xai: 'grok-2-latest',
 };
 
+const NO_FALLBACK_KINDS = new Set(['auth', 'credits', 'quota_day', 'abort']);
+
 export async function testProviderConnection(options: {
   provider: ProviderDef | { id?: string; baseUrl: string };
   apiKey: string;
+  keyId?: string;
+  keyLabel?: string;
   fallbackModel?: string;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
@@ -33,6 +38,7 @@ export async function testProviderConnection(options: {
   const client = createChatClient({
     provider: options.provider,
     apiKey: options.apiKey,
+    keyLabel: options.keyLabel,
     fetchImpl: options.fetchImpl,
   });
 
@@ -47,8 +53,8 @@ export async function testProviderConnection(options: {
   } catch (listErr) {
     const err = listErr instanceof LlmError ? listErr : new LlmError('unknown');
 
-    // Never bypass auth/credits/abort errors with a chat fallback.
-    if (err.kind === 'auth' || err.kind === 'credits' || err.kind === 'abort') {
+    // Never bypass auth/credits/quota_day/abort/offline errors with a chat fallback.
+    if (NO_FALLBACK_KINDS.has(err.kind) || (err.kind === 'network' && err.offline)) {
       return {
         ok: false,
         models: [],
@@ -69,12 +75,16 @@ export async function testProviderConnection(options: {
         await client.chat({
           model: chatModel,
           messages: [{ role: 'user', content: 'Say ok' }],
-          maxTokens: 5,
+          maxTokens: 16,
           stream: false,
           allowTruncated: true,
+          purpose: 'test',
           timeoutMs: 20_000,
           signal: options.signal,
         });
+        if (options.keyId) {
+          recordLastWorkingModel(options.keyId, chatModel);
+        }
         return {
           ok: true,
           models: [{ id: chatModel }],
@@ -89,7 +99,8 @@ export async function testProviderConnection(options: {
           usedChatFallback: true,
           error: finalErr,
           errorMessage: describeLlmError(finalErr, options.apiKey),
-          canSaveAnyway: SAVE_ANYWAY_KINDS.has(finalErr.kind),
+          canSaveAnyway:
+            SAVE_ANYWAY_KINDS.has(finalErr.kind) && !(finalErr.kind === 'network' && finalErr.offline),
         };
       }
     }
@@ -100,7 +111,8 @@ export async function testProviderConnection(options: {
       usedChatFallback: false,
       error: err,
       errorMessage: describeLlmError(err, options.apiKey),
-      canSaveAnyway: SAVE_ANYWAY_KINDS.has(err.kind),
+      canSaveAnyway:
+        SAVE_ANYWAY_KINDS.has(err.kind) && !(err.kind === 'network' && err.offline),
     };
   }
 }

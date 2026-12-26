@@ -411,6 +411,7 @@ export function createAiStore(deps: AiStoreDeps = {}) {
       const rawClient = createChatClient({
         provider: resolveProviderConfig(meta),
         apiKey: plaintext,
+        keyLabel: meta.label.slice(0, 4),
         fetchImpl: deps.fetchImpl,
         now: nowFn,
       });

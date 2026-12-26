@@ -4,10 +4,19 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
   KeyRound,
   Lock,
   Plus,
 } from 'lucide-react';
+import {
+  clearCallLog,
+  formatCallLogText,
+  getCallLog,
+  type CallLogEntry,
+} from '@/lib/ai/callLog';
 import { isKeyVaultSupported } from '@/lib/ai/keyVault';
 import { getProviderById } from '@/lib/ai/providers';
 import { describeLlmError } from '@/lib/ai/types';
@@ -27,6 +36,15 @@ function formatTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
   return String(n);
+}
+
+function formatShortTime(ts: number): string {
+  try {
+    const d = new Date(ts);
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  } catch {
+    return '';
+  }
 }
 
 export function ApiKeysScreen() {
@@ -59,6 +77,9 @@ export function ApiKeysScreen() {
     completionTokens: 0,
     totalTokens: 0,
   });
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [diagCopied, setDiagCopied] = useState(false);
+  const [callLog, setCallLog] = useState<CallLogEntry[]>([]);
 
   useEffect(() => {
     if (!hydrated) {
@@ -66,7 +87,9 @@ export function ApiKeysScreen() {
     }
     let active = true;
     Promise.resolve().then(() => {
-      if (active) setUsage(getUsageSummary(7));
+      if (!active) return;
+      setUsage(getUsageSummary(7));
+      setCallLog(getCallLog().reverse());
     });
     return () => {
       active = false;
@@ -123,6 +146,33 @@ export function ApiKeysScreen() {
     clearUsageLedger();
     setUsage(getUsageSummary(7));
     addToast({ type: 'info', title: 'Usage history cleared' });
+  };
+
+  const handleToggleDiag = () => {
+    setDiagOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setCallLog(getCallLog().reverse());
+      }
+      return next;
+    });
+  };
+
+  const handleCopyDiag = async () => {
+    try {
+      const text = formatCallLogText(getCallLog());
+      await navigator.clipboard.writeText(text);
+      setDiagCopied(true);
+      window.setTimeout(() => setDiagCopied(false), 1800);
+    } catch {
+      addToast({ type: 'error', title: 'Could not copy log' });
+    }
+  };
+
+  const handleClearDiag = () => {
+    clearCallLog();
+    setCallLog([]);
+    addToast({ type: 'info', title: 'Diagnostics log cleared' });
   };
 
   return (
@@ -280,6 +330,100 @@ export function ApiKeysScreen() {
           </button>
         </div>
       </SettingsGroup>
+
+      {/* Collapsed Diagnostics log (scrubbed, no keys/prompts/outputs) */}
+      <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden">
+        <button
+          type="button"
+          aria-expanded={diagOpen}
+          onClick={handleToggleDiag}
+          className="w-full min-h-[48px] px-4 py-3 flex items-center justify-between gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)]"
+        >
+          <span className="text-xs font-semibold uppercase tracking-wider text-[var(--jx-text-2)]">
+            Diagnostics ({callLog.length})
+          </span>
+          {diagOpen ? (
+            <ChevronUp className="w-4 h-4 text-[var(--jx-text-3)] shrink-0" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-[var(--jx-text-3)] shrink-0" />
+          )}
+        </button>
+
+        {diagOpen && (
+          <div className="border-t border-[var(--jx-border)] p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] text-[var(--jx-text-3)] leading-[1.4]">
+                Last 30 calls. No keys, prompts, or replies are stored.
+              </p>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={callLog.length === 0}
+                  onClick={() => void handleCopyDiag()}
+                  className="min-h-[36px] px-3 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[11px] font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                >
+                  {diagCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  <span>{diagCopied ? 'Copied' : 'Copy log'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={callLog.length === 0}
+                  onClick={handleClearDiag}
+                  className="min-h-[36px] px-3 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[11px] font-semibold text-[var(--jx-text)] disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+
+            {callLog.length === 0 ? (
+              <p className="text-xs text-[var(--jx-text-3)] py-2">
+                No recent calls recorded yet.
+              </p>
+            ) : (
+              <ul className="divide-y divide-[var(--jx-border)] max-h-72 overflow-y-auto">
+                {callLog.map((entry, idx) => (
+                  <li key={`${entry.at}-${entry.attempt}-${idx}`} className="py-2.5 space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] font-mono tabular-nums">
+                      <span className="text-[var(--jx-text-3)] shrink-0">
+                        {formatShortTime(entry.at)}
+                      </span>
+                      <span
+                        className={`font-semibold shrink-0 ${
+                          entry.ok
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {entry.status !== undefined ? `${entry.status} ` : ''}
+                        {entry.ok ? 'OK' : entry.kind ?? 'error'}
+                      </span>
+                    </div>
+                    <p className="text-xs font-mono text-[var(--jx-text)] truncate">
+                      {entry.model}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] font-mono text-[var(--jx-text-3)] tabular-nums">
+                      <span>{(entry.latencyMs / 1000).toFixed(1)}s</span>
+                      {entry.finishReason && <span>finish:{entry.finishReason}</span>}
+                      {(entry.promptTokens !== undefined || entry.completionTokens !== undefined) && (
+                        <span>
+                          {entry.promptTokens ?? 0}/{entry.completionTokens ?? 0} tok
+                        </span>
+                      )}
+                      <span>max:{entry.maxTokensSent}</span>
+                    </div>
+                    {entry.providerMessage && (
+                      <p className="text-[11px] text-[var(--jx-text-2)] truncate">
+                        {entry.providerMessage}
+                      </p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </div>
 
       <div className="flex items-start gap-2.5 px-2 text-xs text-[var(--jx-text-3)] leading-[1.5]">
         <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />

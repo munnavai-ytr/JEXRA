@@ -527,3 +527,49 @@ test('projectVideo round-trips spec-v1 and tolerates corrupt spec gracefully', a
   assert.equal(getProjectStatusLabel(corrupt), 'Plan confirmed');
   assert.ok(readPlanFromProject(corrupt));
 });
+
+test('directVideo stops immediately on fatal/outage LlmError during repair or missing-scene retry', async () => {
+  const registry = makeRegistry();
+  const plan = makePlan(3);
+
+  const makeLlmErrorLike = (kind) => {
+    const err = new Error(`Simulated ${kind}`);
+    err.name = 'LlmError';
+    err.kind = kind;
+    return err;
+  };
+
+  // Case 1: auth error during missing-chunk retry throws immediately (does not fall back)
+  let retryCalls = 0;
+  const fakeMissing = makeFakeLlm((_req, idx) => {
+    retryCalls += 1;
+    if (idx === 0) return { text: '{"scenes": [{"beatId":"b1"', truncated: true };
+    throw makeLlmErrorLike('auth');
+  });
+  await assert.rejects(
+    () => directVideo(plan, { llm: fakeMissing.llm, registry }, { seed: 11 }),
+    (err) => err && err.name === 'LlmError' && err.kind === 'auth'
+  );
+  assert.equal(retryCalls, 2);
+
+  // Case 2: overloaded error during repairOneScene throws immediately (does not fall back)
+  let repairCalls = 0;
+  const badScene = {
+    ...makeValidSceneJson('b1'),
+    nodes: [
+      { id: 'amb', module: 'light', props: { kind: 'ambient', color: '#ffffff', intensity: 0.9, castShadow: false } },
+      { id: 'key', module: 'light', props: { kind: 'dir', color: '#fff8ec', intensity: 2.2, castShadow: true }, transform: { pos: [4, 7, 5] } },
+    ],
+  };
+  const fakeRepair = makeFakeLlm((_req, idx) => {
+    repairCalls += 1;
+    if (idx === 0) return { text: JSON.stringify({ scenes: [badScene, makeValidSceneJson('b2'), makeValidSceneJson('b3')] }) };
+    throw makeLlmErrorLike('overloaded');
+  });
+  await assert.rejects(
+    () => directVideo(plan, { llm: fakeRepair.llm, registry }, { seed: 12 }),
+    (err) => err && err.name === 'LlmError' && err.kind === 'overloaded'
+  );
+  assert.equal(repairCalls, 2);
+});
+

@@ -1,3 +1,10 @@
+import { CallLogEntry, recordCallLog } from './callLog';
+import {
+  effectiveMaxTokens,
+  isParamUnsupported,
+  markUnsupportedParam,
+  supportsReasoningEffort,
+} from './modelTraits';
 import {
   normalizeBaseUrl,
   ProviderDef,
@@ -7,24 +14,38 @@ import {
   ChatClient,
   ChatRequest,
   ChatResult,
+  isBlockedFinishReason,
+  isMaxTokensParamError,
+  isReasoningEffortError,
   isResponseFormatError,
   LlmError,
   mapFetchErrorToLlmError,
   mapHttpErrorToLlmError,
   ModelInfo,
   scrubSecret,
+  TimeoutPhase,
 } from './types';
 
-export const DEFAULT_TIMEOUT_MS = 90_000;
+export const DEFAULT_TTFB_TIMEOUT_MS = 120_000;
+export const DEFAULT_IDLE_TIMEOUT_MS = 40_000;
+export const DEFAULT_TOTAL_TIMEOUT_MS = 300_000;
+export const DEFAULT_TIMEOUT_MS = DEFAULT_TTFB_TIMEOUT_MS;
 const PROGRESS_THROTTLE_MS = 100;
 
 export interface CreateChatClientOptions {
   provider: ProviderDef | { id?: string; baseUrl: string };
   apiKey: string;
+  keyLabel?: string;
   fetchImpl?: typeof fetch;
   now?: () => number;
   isOnline?: boolean;
   appOrigin?: string;
+  ttfbTimeoutMs?: number;
+  idleTimeoutMs?: number;
+  totalTimeoutMs?: number;
+  /** Disable writing to global call log (useful for isolated tests) */
+  disableCallLog?: boolean;
+  onCallLog?: (entry: CallLogEntry) => void;
 }
 
 const NON_CHAT_MODEL_PATTERNS: readonly RegExp[] = [
@@ -172,20 +193,37 @@ export function normalizeModelsResponse(payload: unknown): ModelInfo[] {
   return models;
 }
 
-function createComposedSignal(
-  callerSignal: AbortSignal | undefined,
-  timeoutMs: number
-): {
+interface PhasedSignal {
   signal: AbortSignal;
   isTimedOut: () => boolean;
+  getTimeoutPhase: () => TimeoutPhase | undefined;
   isCallerAborted: () => boolean;
+  markHeadersReceived: () => void;
+  resetIdle: () => void;
   cleanup: () => void;
-} {
+}
+
+function createPhasedSignal(
+  callerSignal: AbortSignal | undefined,
+  timeouts: { ttfbMs: number; idleMs: number; totalMs: number }
+): PhasedSignal {
   const controller = new AbortController();
   let timedOut = false;
+  let timeoutPhase: TimeoutPhase | undefined;
   let callerAborted = false;
+  let ttfbTimer: ReturnType<typeof setTimeout> | null = null;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let totalTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const triggerTimeout = (phase: TimeoutPhase) => {
+    if (controller.signal.aborted) return;
+    timedOut = true;
+    timeoutPhase = phase;
+    controller.abort(new Error(`Request timed out (${phase})`));
+  };
 
   const onCallerAbort = () => {
+    if (controller.signal.aborted) return;
     callerAborted = true;
     controller.abort(callerSignal?.reason);
   };
@@ -199,20 +237,54 @@ function createComposedSignal(
     }
   }
 
-  const timer =
-    timeoutMs > 0 && Number.isFinite(timeoutMs) && !controller.signal.aborted
-      ? setTimeout(() => {
-          timedOut = true;
-          controller.abort(new Error('Request timed out'));
-        }, timeoutMs)
-      : null;
+  const clearTtfb = () => {
+    if (ttfbTimer !== null) {
+      clearTimeout(ttfbTimer);
+      ttfbTimer = null;
+    }
+  };
+  const clearIdle = () => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+  const clearTotal = () => {
+    if (totalTimer !== null) {
+      clearTimeout(totalTimer);
+      totalTimer = null;
+    }
+  };
+
+  if (!controller.signal.aborted) {
+    if (timeouts.ttfbMs > 0 && Number.isFinite(timeouts.ttfbMs)) {
+      ttfbTimer = setTimeout(() => triggerTimeout('ttfb'), timeouts.ttfbMs);
+    }
+    if (timeouts.totalMs > 0 && Number.isFinite(timeouts.totalMs)) {
+      totalTimer = setTimeout(() => triggerTimeout('total'), timeouts.totalMs);
+    }
+  }
+
+  const resetIdle = () => {
+    clearIdle();
+    if (!controller.signal.aborted && timeouts.idleMs > 0 && Number.isFinite(timeouts.idleMs)) {
+      idleTimer = setTimeout(() => triggerTimeout('idle'), timeouts.idleMs);
+    }
+  };
 
   return {
     signal: controller.signal,
     isTimedOut: () => timedOut,
+    getTimeoutPhase: () => timeoutPhase,
     isCallerAborted: () => callerAborted,
+    markHeadersReceived: () => {
+      clearTtfb();
+    },
+    resetIdle,
     cleanup: () => {
-      if (timer !== null) clearTimeout(timer);
+      clearTtfb();
+      clearIdle();
+      clearTotal();
       callerSignal?.removeEventListener('abort', onCallerAbort);
     },
   };
@@ -244,40 +316,87 @@ function parseUsage(rawUsage: unknown): { promptTokens?: number; completionToken
   return { promptTokens, completionTokens };
 }
 
+function extractInlineErrorStatus(obj: Record<string, unknown>): number {
+  const err = obj.error;
+  if (err && typeof err === 'object') {
+    const code = (err as Record<string, unknown>).code;
+    if (typeof code === 'number' && code >= 400 && code <= 599) {
+      return code;
+    }
+    if (typeof code === 'string') {
+      const n = Number(code);
+      if (Number.isFinite(n) && n >= 400 && n <= 599) return n;
+    }
+  }
+  return 200;
+}
+
+function throwInlineError(
+  obj: Record<string, unknown>,
+  headers: { get(name: string): string | null } | null,
+  providerLabel: string,
+  apiKey: string,
+  model: string,
+  nowMs: number
+): never {
+  const status = extractInlineErrorStatus(obj);
+  const err = mapHttpErrorToLlmError(status, JSON.stringify(obj), headers, providerLabel, apiKey, {
+    model,
+    now: nowMs,
+  });
+  throw err;
+}
+
 function parseJsonCompletion(
   bodyText: string,
   fallbackModel: string,
   providerLabel: string,
-  allowTruncated: boolean
+  apiKey: string,
+  headers: { get(name: string): string | null } | null,
+  allowTruncated: boolean,
+  nowMs: number
 ): ChatResult {
   let data: unknown;
   try {
     data = JSON.parse(bodyText);
   } catch {
-    throw new LlmError('parse', { provider: providerLabel });
+    throw new LlmError('parse', { provider: providerLabel, model: fallbackModel });
   }
 
   if (!data || typeof data !== 'object') {
-    throw new LlmError('parse', { provider: providerLabel });
+    throw new LlmError('parse', { provider: providerLabel, model: fallbackModel });
   }
 
   const obj = data as Record<string, unknown>;
+  if (obj.error !== undefined && obj.error !== null) {
+    throwInlineError(obj, headers, providerLabel, apiKey, fallbackModel, nowMs);
+  }
+
   const choices = Array.isArray(obj.choices) ? obj.choices : null;
   if (!choices || choices.length === 0 || !choices[0] || typeof choices[0] !== 'object') {
-    throw new LlmError('parse', { provider: providerLabel });
+    throw new LlmError('parse', { provider: providerLabel, model: fallbackModel });
   }
 
   const choice = choices[0] as Record<string, unknown>;
-  const message = choice.message && typeof choice.message === 'object'
-    ? (choice.message as Record<string, unknown>)
-    : null;
+  const message =
+    choice.message && typeof choice.message === 'object'
+      ? (choice.message as Record<string, unknown>)
+      : null;
   const text = message ? extractTextContent(message.content) : extractTextContent(choice.text);
   const finishReason = typeof choice.finish_reason === 'string' ? choice.finish_reason : undefined;
   const model = typeof obj.model === 'string' && obj.model.trim() ? obj.model : fallbackModel;
   const usage = parseUsage(obj.usage);
 
+  if (isBlockedFinishReason(finishReason)) {
+    throw new LlmError('blocked', { provider: providerLabel, model, finishReason, status: 200 });
+  }
+
   if (finishReason === 'length' && !allowTruncated) {
-    throw new LlmError('truncated', { provider: providerLabel });
+    throw new LlmError('truncated', { provider: providerLabel, model, finishReason, status: 200 });
+  }
+
+  if (!text.trim() && finishReason !== 'length') {
+    throw new LlmError('empty', { provider: providerLabel, model, finishReason, status: 200 });
   }
 
   return {
@@ -307,11 +426,21 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
   const providerSupportsJsonMode = supportsJsonModeForProvider(provider);
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
   const nowFn = options.now ?? (() => Date.now());
+  const defaultTtfb = options.ttfbTimeoutMs ?? DEFAULT_TTFB_TIMEOUT_MS;
+  const defaultIdle = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+  const defaultTotal = options.totalTimeoutMs ?? DEFAULT_TOTAL_TIMEOUT_MS;
 
   const makeAuthHeaders = (extra?: Record<string, string>): Record<string, string> => ({
     Authorization: `Bearer ${apiKey}`,
     ...extra,
   });
+
+  const emitCallLog = (entry: CallLogEntry) => {
+    if (!options.disableCallLog) {
+      recordCallLog(entry, apiKey);
+    }
+    options.onCallLog?.(entry);
+  };
 
   async function listModels(signal?: AbortSignal): Promise<ModelInfo[]> {
     if (!baseUrl) {
@@ -321,17 +450,24 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
       });
     }
 
-    const composed = createComposedSignal(signal, DEFAULT_TIMEOUT_MS);
+    const composed = createPhasedSignal(signal, {
+      ttfbMs: defaultTtfb,
+      idleMs: 0,
+      totalMs: defaultTotal,
+    });
     try {
       const res = await fetchFn(`${baseUrl}${modelsPath}`, {
         method: 'GET',
         headers: makeAuthHeaders({ Accept: 'application/json' }),
         signal: composed.signal,
       });
+      composed.markHeadersReceived();
 
       if (!res.ok) {
         const bodyText = await res.text().catch(() => '');
-        throw mapHttpErrorToLlmError(res.status, bodyText, res.headers, providerId, apiKey);
+        throw mapHttpErrorToLlmError(res.status, bodyText, res.headers, providerId, apiKey, {
+          now: nowFn(),
+        });
       }
 
       const rawText = await res.text();
@@ -347,6 +483,7 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
       throw mapFetchErrorToLlmError(err, {
         abortedByCaller: composed.isCallerAborted(),
         timedOut: composed.isTimedOut(),
+        timeoutPhase: composed.getTimeoutPhase(),
         provider: providerId,
         targetOrigin,
         appOrigin: options.appOrigin,
@@ -359,23 +496,35 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
 
   async function sendChatRequest(
     req: ChatRequest,
-    includeJsonMode: boolean,
-    composed: ReturnType<typeof createComposedSignal>
+    flags: {
+      includeJsonMode: boolean;
+      includeReasoningEffort: boolean;
+      useMaxCompletionTokens: boolean;
+      maxTokensToSend: number;
+    },
+    composed: PhasedSignal
   ): Promise<Response> {
     const wantsStream = Boolean(req.stream && providerSupportsStream);
     const body: Record<string, unknown> = {
       model: req.model,
       messages: req.messages,
-      max_tokens: req.maxTokens,
     };
+    if (flags.useMaxCompletionTokens) {
+      body.max_completion_tokens = flags.maxTokensToSend;
+    } else {
+      body.max_tokens = flags.maxTokensToSend;
+    }
     if (req.temperature !== undefined) {
       body.temperature = req.temperature;
     }
     if (wantsStream) {
       body.stream = true;
     }
-    if (includeJsonMode) {
+    if (flags.includeJsonMode) {
       body.response_format = { type: 'json_object' };
+    }
+    if (flags.includeReasoningEffort) {
+      body.reasoning_effort = 'low';
     }
 
     return fetchFn(`${baseUrl}${chatPath}`, {
@@ -392,10 +541,12 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
   async function readSseStream(
     res: Response,
     req: ChatRequest,
-    onStreamingProgress: (chars: number) => void
+    composed: PhasedSignal,
+    onStreamingProgress: (chars: number) => void,
+    onFirstByte: () => void
   ): Promise<ChatResult> {
     if (!res.body) {
-      throw new LlmError('parse', { provider: providerId });
+      throw new LlmError('parse', { provider: providerId, model: req.model });
     }
 
     const reader = res.body.getReader();
@@ -407,6 +558,7 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
     let usage: { promptTokens?: number; completionTokens?: number } | undefined;
     let sawDone = false;
     let sawValidChunk = false;
+    let sawFirstByte = false;
 
     const processLine = (rawLine: string) => {
       const line = rawLine.trim();
@@ -425,14 +577,19 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
         chunk = JSON.parse(payload);
       } catch {
         if (!sawValidChunk && text.length === 0) {
-          throw new LlmError('parse', { provider: providerId });
+          throw new LlmError('parse', { provider: providerId, model: req.model });
         }
         return;
       }
 
       if (!chunk || typeof chunk !== 'object') return;
-      sawValidChunk = true;
       const obj = chunk as Record<string, unknown>;
+
+      if (obj.error !== undefined && obj.error !== null) {
+        throwInlineError(obj, res.headers, providerId, apiKey, model, nowFn());
+      }
+
+      sawValidChunk = true;
 
       if (typeof obj.model === 'string' && obj.model.trim()) {
         model = obj.model;
@@ -443,18 +600,20 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
       }
 
       const choices = Array.isArray(obj.choices) ? obj.choices : [];
-      const choice = choices[0] && typeof choices[0] === 'object'
-        ? (choices[0] as Record<string, unknown>)
-        : null;
+      const choice =
+        choices[0] && typeof choices[0] === 'object'
+          ? (choices[0] as Record<string, unknown>)
+          : null;
       if (!choice) return;
 
       if (typeof choice.finish_reason === 'string') {
         finishReason = choice.finish_reason;
       }
 
-      const delta = choice.delta && typeof choice.delta === 'object'
-        ? (choice.delta as Record<string, unknown>)
-        : null;
+      const delta =
+        choice.delta && typeof choice.delta === 'object'
+          ? (choice.delta as Record<string, unknown>)
+          : null;
       const deltaText = delta
         ? extractTextContent(delta.content)
         : choice.message && typeof choice.message === 'object'
@@ -467,11 +626,17 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
       }
     };
 
+    composed.resetIdle();
     try {
       while (!sawDone) {
         const { value, done } = await reader.read();
         if (done) break;
         if (value) {
+          if (!sawFirstByte) {
+            sawFirstByte = true;
+            onFirstByte();
+          }
+          composed.resetIdle();
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split(/\r?\n/);
           buffer = lines.pop() ?? '';
@@ -494,11 +659,19 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
     }
 
     if (!sawValidChunk && !sawDone && text.length === 0) {
-      throw new LlmError('parse', { provider: providerId });
+      throw new LlmError('parse', { provider: providerId, model });
+    }
+
+    if (isBlockedFinishReason(finishReason)) {
+      throw new LlmError('blocked', { provider: providerId, model, finishReason, status: 200 });
     }
 
     if (finishReason === 'length' && !req.allowTruncated) {
-      throw new LlmError('truncated', { provider: providerId });
+      throw new LlmError('truncated', { provider: providerId, model, finishReason, status: 200 });
+    }
+
+    if (!text.trim() && finishReason !== 'length') {
+      throw new LlmError('empty', { provider: providerId, model, finishReason, status: 200 });
     }
 
     return {
@@ -513,12 +686,29 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
     if (!baseUrl) {
       throw new LlmError('unknown', {
         provider: providerId,
+        model: req.model,
         message: 'Provider base URL is missing.',
       });
     }
 
-    const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const composed = createComposedSignal(req.signal, timeoutMs);
+    const startedAt = nowFn();
+    let ttfbMs: number | undefined;
+    let lastStatus: number | undefined;
+    const wantsStream = Boolean(req.stream && providerSupportsStream);
+    const maxTokensToSend = effectiveMaxTokens(req.model, req.maxTokens);
+
+    const legacyCap = req.timeoutMs;
+    const ttfbMsLimit = req.ttfbTimeoutMs ?? (legacyCap !== undefined ? legacyCap : defaultTtfb);
+    const idleMsLimit = wantsStream
+      ? (req.idleTimeoutMs ?? (legacyCap !== undefined ? legacyCap : defaultIdle))
+      : 0;
+    const totalMsLimit = req.totalTimeoutMs ?? (legacyCap !== undefined ? legacyCap : defaultTotal);
+
+    const composed = createPhasedSignal(req.signal, {
+      ttfbMs: ttfbMsLimit,
+      idleMs: idleMsLimit,
+      totalMs: totalMsLimit,
+    });
     let lastProgressAt = -Infinity;
 
     const emitProgress = (
@@ -533,58 +723,170 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
       req.onProgress({ phase, chars });
     };
 
+    let includeJsonMode =
+      Boolean(req.json && providerSupportsJsonMode) &&
+      !isParamUnsupported(providerId, req.model, 'response_format');
+    let includeReasoningEffort =
+      supportsReasoningEffort(provider, req.model) &&
+      !isParamUnsupported(providerId, req.model, 'reasoning_effort');
+    let useMaxCompletionTokens = isParamUnsupported(providerId, req.model, 'max_tokens');
+
+    const recordFirstByte = () => {
+      if (ttfbMs === undefined) {
+        ttfbMs = Math.max(0, Math.round(nowFn() - startedAt));
+      }
+    };
+
     try {
       emitProgress('connecting', 0, true);
 
-      let includeJsonMode = Boolean(req.json && providerSupportsJsonMode);
-      let res = await sendChatRequest(req, includeJsonMode, composed);
+      let res: Response | null = null;
+      let fallbackAdjustments = 0;
 
-      if (!res.ok && includeJsonMode && res.status === 400) {
-        const bodyText = await res.text().catch(() => '');
-        if (isResponseFormatError(res.status, bodyText)) {
-          includeJsonMode = false;
-          res = await sendChatRequest(req, false, composed);
-        } else {
-          throw mapHttpErrorToLlmError(res.status, bodyText, res.headers, providerId, apiKey);
+      while (true) {
+        res = await sendChatRequest(
+          req,
+          {
+            includeJsonMode,
+            includeReasoningEffort,
+            useMaxCompletionTokens,
+            maxTokensToSend,
+          },
+          composed
+        );
+        lastStatus = res.status;
+
+        if (!res.ok && (res.status === 400 || res.status === 422) && fallbackAdjustments < 3) {
+          const bodyText = await res.text().catch(() => '');
+          if (includeReasoningEffort && isReasoningEffortError(res.status, bodyText)) {
+            markUnsupportedParam(providerId, req.model, 'reasoning_effort');
+            includeReasoningEffort = false;
+            fallbackAdjustments += 1;
+            continue;
+          }
+          if (includeJsonMode && isResponseFormatError(res.status, bodyText)) {
+            markUnsupportedParam(providerId, req.model, 'response_format');
+            includeJsonMode = false;
+            fallbackAdjustments += 1;
+            continue;
+          }
+          if (!useMaxCompletionTokens && isMaxTokensParamError(res.status, bodyText)) {
+            markUnsupportedParam(providerId, req.model, 'max_tokens');
+            useMaxCompletionTokens = true;
+            fallbackAdjustments += 1;
+            continue;
+          }
+          throw mapHttpErrorToLlmError(res.status, bodyText, res.headers, providerId, apiKey, {
+            model: req.model,
+            now: nowFn(),
+          });
         }
+
+        if (!res.ok) {
+          const bodyText = await res.text().catch(() => '');
+          throw mapHttpErrorToLlmError(res.status, bodyText, res.headers, providerId, apiKey, {
+            model: req.model,
+            now: nowFn(),
+          });
+        }
+
+        break;
       }
 
-      if (!res.ok) {
-        const bodyText = await res.text().catch(() => '');
-        throw mapHttpErrorToLlmError(res.status, bodyText, res.headers, providerId, apiKey);
-      }
-
+      composed.markHeadersReceived();
       const contentType = (res.headers.get('content-type') || '').toLowerCase();
-      const wantsStream = Boolean(req.stream && providerSupportsStream);
+      const reasoningEffortSent = includeReasoningEffort ? 'low' : undefined;
 
+      let result: ChatResult;
       if (wantsStream && contentType.includes('text/event-stream')) {
         emitProgress('waiting', 0);
-        return await readSseStream(res, req, (chars) => {
-          emitProgress('streaming', chars);
-        });
+        result = await readSseStream(
+          res,
+          req,
+          composed,
+          (chars) => emitProgress('streaming', chars),
+          recordFirstByte
+        );
+      } else {
+        emitProgress('waiting', 0);
+        const bodyText = await res.text();
+        recordFirstByte();
+        const parsed = parseJsonCompletion(
+          bodyText,
+          req.model,
+          providerId,
+          apiKey,
+          res.headers,
+          Boolean(req.allowTruncated),
+          nowFn()
+        );
+        result = {
+          ...parsed,
+          text: scrubSecret(parsed.text, apiKey),
+        };
       }
 
-      emitProgress('waiting', 0);
-      const bodyText = await res.text();
-      const result = parseJsonCompletion(
-        bodyText,
-        req.model,
-        providerId,
-        Boolean(req.allowTruncated)
-      );
-      return {
-        ...result,
-        text: scrubSecret(result.text, apiKey),
-      };
+      const latencyMs = Math.max(0, Math.round(nowFn() - startedAt));
+      result.maxTokensSent = maxTokensToSend;
+      result.reasoningEffortSent = reasoningEffortSent;
+      result.ttfbMs = ttfbMs;
+      result.latencyMs = latencyMs;
+
+      emitCallLog({
+        at: nowFn(),
+        provider: providerId,
+        model: result.model || req.model,
+        purpose: req.purpose,
+        status: lastStatus,
+        ok: true,
+        attempt: req.attempt ?? 1,
+        latencyMs,
+        ttfbMs,
+        finishReason: result.finishReason,
+        promptTokens: result.usage?.promptTokens,
+        completionTokens: result.usage?.completionTokens,
+        maxTokensSent: maxTokensToSend,
+        reasoningEffortSent,
+        streamed: wantsStream && contentType.includes('text/event-stream'),
+        keyLabel: options.keyLabel,
+      });
+
+      return result;
     } catch (err) {
-      throw mapFetchErrorToLlmError(err, {
+      const mapped = mapFetchErrorToLlmError(err, {
         abortedByCaller: composed.isCallerAborted(),
         timedOut: composed.isTimedOut(),
+        timeoutPhase: composed.getTimeoutPhase(),
         provider: providerId,
+        model: req.model,
         targetOrigin,
         appOrigin: options.appOrigin,
         isOnline: options.isOnline,
       });
+      if (!mapped.model) mapped.model = req.model;
+      if (mapped.attempt === undefined && req.attempt !== undefined) mapped.attempt = req.attempt;
+
+      emitCallLog({
+        at: nowFn(),
+        provider: providerId,
+        model: req.model,
+        purpose: req.purpose,
+        status: mapped.status ?? lastStatus,
+        ok: false,
+        kind: mapped.kind,
+        providerCode: mapped.providerCode,
+        providerMessage: mapped.providerMessage,
+        attempt: req.attempt ?? 1,
+        latencyMs: Math.max(0, Math.round(nowFn() - startedAt)),
+        ttfbMs,
+        finishReason: mapped.finishReason,
+        maxTokensSent: maxTokensToSend,
+        reasoningEffortSent: includeReasoningEffort ? 'low' : undefined,
+        streamed: wantsStream,
+        keyLabel: options.keyLabel,
+      });
+
+      throw mapped;
     } finally {
       composed.cleanup();
     }
