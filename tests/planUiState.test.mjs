@@ -32,8 +32,12 @@ function makePlan(title = 'Plan v1') {
 
 test('newProjectReducer handles plan, beat edits, reorder, add, delete, fit to 60, and step guard', () => {
   let s = INITIAL_NEW_PROJECT_STATE;
-  // Cannot jump forward to plan before a plan exists
+  // Cannot jump forward to plan, build, or preview before a plan exists
   s = newProjectReducer(s, { type: 'GO_TO_STEP', step: 'plan' });
+  assert.equal(s.step, 'idea');
+  s = newProjectReducer(s, { type: 'GO_TO_STEP', step: 'build' });
+  assert.equal(s.step, 'idea');
+  s = newProjectReducer(s, { type: 'GO_TO_STEP', step: 'preview' });
   assert.equal(s.step, 'idea');
 
   const p1 = makePlan();
@@ -70,6 +74,18 @@ test('newProjectReducer handles plan, beat edits, reorder, add, delete, fit to 6
 
   s = newProjectReducer(s, { type: 'DELETE_BEAT', index: 3 });
   assert.equal(s.plan.beats.length, 3);
+
+  // Confirm transitions to build, ENTER_PREVIEW transitions to preview
+  s = newProjectReducer(s, {
+    type: 'CONFIRM_SAVED',
+    projectId: 'proj_1',
+    confirmedAt: '2026-01-01T00:00:00.000Z',
+  });
+  assert.equal(s.step, 'build');
+  assert.equal(s.savedProjectId, 'proj_1');
+
+  s = newProjectReducer(s, { type: 'ENTER_PREVIEW', projectId: 'proj_1' });
+  assert.equal(s.step, 'preview');
 
   // Go back to idea preserves plan; reset clears all
   s = newProjectReducer(s, { type: 'GO_TO_STEP', step: 'idea' });

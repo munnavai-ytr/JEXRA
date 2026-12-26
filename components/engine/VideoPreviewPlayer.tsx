@@ -43,6 +43,7 @@ export interface VideoPreviewPlayerProps {
   onFrame?: (f: FrameState) => void;
   className?: string;
   clock?: PlaybackClock;
+  seekTo?: { t: number; nonce: number };
 }
 
 interface HudStats {
@@ -74,6 +75,7 @@ export function VideoPreviewPlayer({
   onFrame,
   className = '',
   clock,
+  seekTo,
 }: VideoPreviewPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -329,6 +331,20 @@ export function VideoPreviewPlayer({
     renderer.invalidateAssets();
     paintFrame(clockRef.current ? clockRef.current.now() : timeRef.current, false);
   }, [assets, paintFrame]);
+
+  // External seek trigger (e.g. scene jump chips)
+  const lastSeekNonceRef = useRef<number | null>(null);
+  const seekTime = seekTo?.t;
+  const seekNonce = seekTo?.nonce;
+  useEffect(() => {
+    if (seekNonce === undefined || seekTime === undefined) return;
+    if (lastSeekNonceRef.current === seekNonce) return;
+    lastSeekNonceRef.current = seekNonce;
+    const clamped = Math.min(specRef.current.meta.durationSec, Math.max(0, seekTime));
+    timeRef.current = clamped;
+    clockRef.current?.seek(clamped);
+    paintFrame(clamped, false);
+  }, [seekNonce, seekTime, paintFrame]);
 
   // ResizeObserver
   useEffect(() => {

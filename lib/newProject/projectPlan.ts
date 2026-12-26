@@ -2,10 +2,11 @@ import { DurationPref, VideoPlan, VideoPlanSchema } from '@/lib/engine/plan';
 import { ProjectRecord, readProjectScene } from '@/lib/types';
 
 export const PLAN_ENGINE_ID = 'plan-v1' as const;
+const SPEC_ENGINE_ID = 'spec-v1' as const;
 
 export interface StoredPlanScene {
   kind: 'video';
-  engine: typeof PLAN_ENGINE_ID;
+  engine: typeof PLAN_ENGINE_ID | typeof SPEC_ENGINE_ID;
   plan: VideoPlan;
   idea: string;
   durationPref: DurationPref;
@@ -33,7 +34,7 @@ export function buildPlanScene(input: {
 
 export function readPlanFromProject(project: ProjectRecord): StoredPlanScene | null {
   const raw = readProjectScene(project);
-  if (raw.engine !== PLAN_ENGINE_ID) return null;
+  if (raw.engine !== PLAN_ENGINE_ID && raw.engine !== SPEC_ENGINE_ID) return null;
 
   const parsed = VideoPlanSchema.safeParse(raw.plan);
   if (!parsed.success) return null;
@@ -44,7 +45,7 @@ export function readPlanFromProject(project: ProjectRecord): StoredPlanScene | n
 
   return {
     kind: 'video',
-    engine: PLAN_ENGINE_ID,
+    engine: raw.engine,
     plan: parsed.data,
     idea: typeof raw.idea === 'string' ? raw.idea : '',
     durationPref,

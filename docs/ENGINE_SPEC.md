@@ -69,4 +69,4 @@ Every node and post-effect belongs to a registered `ModuleDef` (`id`, `kind`, `v
 
 ## How F4 & F5 Use This Core
 - **F4 (Renderer + Player)**: calls `evaluateFrame(spec, registry, t)` every frame and maps each `FrameNode` (`module`, resolved Hex `props`, local `pos/rotDeg/scale`, `parentId`, `visible`), `camera`, `background`, `effects`, and `transition` to Three.js. See [`docs/RENDERER.md`](./RENDERER.md) for the full pipeline, conventions, quality tiers, and pack registration guide.
-- **F5 (Director)**: starts with `skeletonFromPlan(plan, { seed })`, attaches `describeRegistryForPrompt(registry)`, asks the user's BYOK LLM to fill in scenes/nodes/camera, and validates/repairs with `validateSpec` + `summarizeIssues`.
+- **F5 (Director)**: starts with `skeletonFromPlan(plan, { seed })`, attaches `describeRegistryForPrompt(registry)`, asks the user's BYOK LLM to fill in scenes/nodes/camera, and validates/repairs with `validateSpec` + `summarizeIssues`. See [`docs/DIRECTOR.md`](./DIRECTOR.md) for the chunked pipeline, composition lint, caption estimator, and recovery rules.

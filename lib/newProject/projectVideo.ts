@@ -1,0 +1,187 @@
+import { DurationPref, VideoPlan, VideoPlanSchema } from '@/lib/engine/plan';
+import {
+  DIRECTOR_PROMPT_VERSION,
+  VideoSpecSchema,
+  type DirectorLintIssue,
+  type VideoSpec,
+} from '@/lib/engine';
+import { ProjectRecord, readProjectScene } from '@/lib/types';
+import { getPlanStatusLabel, PLAN_ENGINE_ID } from './projectPlan';
+
+export const VIDEO_ENGINE_ID = 'spec-v1' as const;
+
+export interface StoredBuildMeta {
+  callsUsed: number;
+  maxCalls: number;
+  fixed: string[];
+  warnings: string[];
+  lintWarnings: DirectorLintIssue[];
+  fallbackBeatIds: string[];
+  model: string | null;
+  builtAt: string;
+  promptVersion: number;
+}
+
+export interface StoredVideoScene {
+  kind: 'video';
+  engine: typeof VIDEO_ENGINE_ID;
+  plan: VideoPlan;
+  spec: VideoSpec;
+  idea: string;
+  durationPref: DurationPref;
+  confirmedAt: string;
+  build?: StoredBuildMeta;
+}
+
+function sanitizeBuildMeta(raw: unknown): StoredBuildMeta | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const callsUsed = typeof obj.callsUsed === 'number' && Number.isFinite(obj.callsUsed)
+    ? Math.max(0, Math.trunc(obj.callsUsed))
+    : 0;
+  const maxCalls = typeof obj.maxCalls === 'number' && Number.isFinite(obj.maxCalls)
+    ? Math.max(callsUsed, Math.trunc(obj.maxCalls))
+    : callsUsed;
+  const fixed = Array.isArray(obj.fixed)
+    ? obj.fixed.filter((x): x is string => typeof x === 'string').slice(0, 40)
+    : [];
+  const warnings = Array.isArray(obj.warnings)
+    ? obj.warnings.filter((x): x is string => typeof x === 'string').slice(0, 40)
+    : [];
+  const fallbackBeatIds = Array.isArray(obj.fallbackBeatIds)
+    ? obj.fallbackBeatIds.filter((x): x is string => typeof x === 'string').slice(0, 24)
+    : [];
+  const lintWarnings = Array.isArray(obj.lintWarnings)
+    ? obj.lintWarnings
+        .filter(
+          (item): item is DirectorLintIssue =>
+            Boolean(item && typeof item === 'object') &&
+            typeof (item as Record<string, unknown>).code === 'string' &&
+            typeof (item as Record<string, unknown>).message === 'string'
+        )
+        .slice(0, 30)
+    : [];
+
+  return {
+    callsUsed,
+    maxCalls,
+    fixed,
+    warnings,
+    lintWarnings,
+    fallbackBeatIds,
+    model: typeof obj.model === 'string' ? obj.model : null,
+    builtAt: typeof obj.builtAt === 'string' ? obj.builtAt : '',
+    promptVersion:
+      typeof obj.promptVersion === 'number' && Number.isFinite(obj.promptVersion)
+        ? Math.trunc(obj.promptVersion)
+        : DIRECTOR_PROMPT_VERSION,
+  };
+}
+
+export function buildVideoScene(input: {
+  plan: VideoPlan;
+  spec: VideoSpec;
+  idea: string;
+  durationPref: DurationPref;
+  confirmedAt: string;
+  build?: StoredBuildMeta;
+}): StoredVideoScene {
+  const scene: StoredVideoScene = {
+    kind: 'video',
+    engine: VIDEO_ENGINE_ID,
+    plan: input.plan,
+    spec: input.spec,
+    idea: input.idea,
+    durationPref: input.durationPref,
+    confirmedAt: input.confirmedAt,
+  };
+  if (input.build) {
+    scene.build = input.build;
+  }
+  return scene;
+}
+
+/**
+ * Reads a validated spec-v1 video record from a saved project.
+ * If the stored VideoSpec is corrupt or fails schema validation, returns null
+ * so callers gracefully fall back to plan-only mode without crashing.
+ */
+export function readVideoFromProject(project: ProjectRecord): StoredVideoScene | null {
+  const raw = readProjectScene(project);
+  if (raw.engine !== VIDEO_ENGINE_ID) return null;
+
+  const parsedPlan = VideoPlanSchema.safeParse(raw.plan);
+  if (!parsedPlan.success) return null;
+
+  const parsedSpec = VideoSpecSchema.safeParse(raw.spec);
+  if (!parsedSpec.success) return null;
+
+  const rawPref = raw.durationPref;
+  const durationPref: DurationPref =
+    rawPref === 15 || rawPref === 30 || rawPref === 60 ? rawPref : 'auto';
+
+  const confirmedAt =
+    typeof raw.confirmedAt === 'string' && raw.confirmedAt ? raw.confirmedAt : project.created_at;
+
+  const build = sanitizeBuildMeta(raw.build);
+
+  return {
+    kind: 'video',
+    engine: VIDEO_ENGINE_ID,
+    plan: parsedPlan.data,
+    spec: parsedSpec.data,
+    idea: typeof raw.idea === 'string' ? raw.idea : '',
+    durationPref,
+    confirmedAt,
+    ...(build ? { build } : {}),
+  };
+}
+
+export function buildVideoProjectPayload(input: {
+  id?: string;
+  plan: VideoPlan;
+  spec: VideoSpec;
+  idea: string;
+  durationPref: DurationPref;
+  model: string | null;
+  confirmedAt: string;
+  build?: StoredBuildMeta;
+}) {
+  return {
+    id: input.id,
+    title: input.plan.title,
+    mode: 'idea' as const,
+    aspect: '9:16' as const,
+    duration: String(input.spec.meta.durationSec),
+    model: input.model,
+    scene: buildVideoScene({
+      plan: input.plan,
+      spec: input.spec,
+      idea: input.idea,
+      durationPref: input.durationPref,
+      confirmedAt: input.confirmedAt,
+      build: input.build,
+    }) as unknown as Record<string, unknown>,
+    status: 'ready' as const,
+  };
+}
+
+export function getProjectStatusLabel(
+  project: ProjectRecord
+): 'Plan' | 'Plan confirmed' | 'Video ready' | null {
+  if (readVideoFromProject(project)) {
+    return 'Video ready';
+  }
+  const raw = readProjectScene(project);
+  if (raw.engine === VIDEO_ENGINE_ID) {
+    // Corrupt spec: treat as confirmed plan if plan is intact
+    const parsedPlan = VideoPlanSchema.safeParse(raw.plan);
+    if (parsedPlan.success) {
+      return typeof raw.confirmedAt === 'string' && raw.confirmedAt ? 'Plan confirmed' : 'Plan';
+    }
+  }
+  if (raw.engine === PLAN_ENGINE_ID) {
+    return getPlanStatusLabel(project);
+  }
+  return null;
+}

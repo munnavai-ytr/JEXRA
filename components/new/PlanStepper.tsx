@@ -13,7 +13,8 @@ interface PlanStepperProps {
 const STEPS: { id: NewProjectStep; label: string }[] = [
   { id: 'idea', label: 'Idea' },
   { id: 'plan', label: 'Plan' },
-  { id: 'confirmed', label: 'Generate' },
+  { id: 'build', label: 'Build' },
+  { id: 'preview', label: 'Preview' },
 ];
 
 export function PlanStepper({ step, hasPlan, disabled = false, onBackTo }: PlanStepperProps) {
@@ -22,7 +23,7 @@ export function PlanStepper({ step, hasPlan, disabled = false, onBackTo }: PlanS
   return (
     <nav
       aria-label="Project steps"
-      className="flex items-center gap-1.5 rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] p-1.5"
+      className="flex items-center gap-1 rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] p-1"
     >
       {STEPS.map((item, idx) => {
         const isCurrent = idx === activeIdx;
@@ -31,7 +32,7 @@ export function PlanStepper({ step, hasPlan, disabled = false, onBackTo }: PlanS
           !disabled && isPast && (item.id === 'idea' || (item.id === 'plan' && hasPlan));
 
         const inner = (
-          <span className="inline-flex items-center justify-center gap-1.5 text-xs font-semibold">
+          <span className="inline-flex items-center justify-center gap-1 text-[11px] sm:text-xs font-semibold min-w-0">
             <span
               className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-mono shrink-0 ${
                 isCurrent
@@ -44,13 +45,13 @@ export function PlanStepper({ step, hasPlan, disabled = false, onBackTo }: PlanS
               {isPast ? <Check className="w-3 h-3" /> : idx + 1}
             </span>
             <span
-              className={
+              className={`truncate ${
                 isCurrent
                   ? 'text-[var(--jx-text)]'
                   : isPast
                     ? 'text-[var(--jx-text-2)]'
                     : 'text-[var(--jx-text-3)]'
-              }
+              }`}
             >
               {item.label}
             </span>
@@ -63,7 +64,7 @@ export function PlanStepper({ step, hasPlan, disabled = false, onBackTo }: PlanS
               key={item.id}
               type="button"
               onClick={() => onBackTo(item.id === 'idea' ? 'idea' : 'plan')}
-              className="flex-1 min-h-[44px] rounded-xl px-2 flex items-center justify-center hover:bg-[var(--jx-surface-2)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              className="flex-1 min-w-0 min-h-[44px] rounded-xl px-1.5 flex items-center justify-center hover:bg-[var(--jx-surface-2)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
               {inner}
             </button>
@@ -74,7 +75,7 @@ export function PlanStepper({ step, hasPlan, disabled = false, onBackTo }: PlanS
           <div
             key={item.id}
             aria-current={isCurrent ? 'step' : undefined}
-            className={`flex-1 min-h-[44px] rounded-xl px-2 flex items-center justify-center ${
+            className={`flex-1 min-w-0 min-h-[44px] rounded-xl px-1.5 flex items-center justify-center ${
               isCurrent ? 'bg-[var(--jx-surface-2)]' : ''
             }`}
           >

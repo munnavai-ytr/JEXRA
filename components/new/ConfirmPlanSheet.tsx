@@ -9,6 +9,7 @@ interface ConfirmPlanSheetProps {
   plan: VideoPlan;
   blockingErrors: string[];
   saving: boolean;
+  activeModel?: string | null;
   onConfirm: () => void;
   onClose: () => void;
 }
@@ -24,16 +25,19 @@ export function ConfirmPlanSheet({
   plan,
   blockingErrors,
   saving,
+  activeModel,
   onConfirm,
   onClose,
 }: ConfirmPlanSheetProps) {
   const blocked = blockingErrors.length > 0;
+  const minCalls = Math.max(1, Math.ceil(plan.beats.length / 3));
+  const maxCalls = plan.beats.length * 2 + 2;
 
   return (
     <BottomSheetFrame
       open={open}
-      title="Confirm video plan"
-      subtitle="Review summary before saving"
+      title="Confirm & build video"
+      subtitle="Review plan summary before the AI Director builds each scene"
       busy={saving}
       maxWidthClass="max-w-md"
       onClose={onClose}
@@ -54,7 +58,7 @@ export function ConfirmPlanSheet({
             className="min-h-[46px] rounded-xl jexra-gradient text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
           >
             {saving && <Loader2 className="w-4 h-4 animate-spin" />}
-            <span>Confirm plan</span>
+            <span>Confirm &amp; build</span>
           </button>
         </div>
       }
@@ -67,7 +71,7 @@ export function ConfirmPlanSheet({
           >
             <div className="flex items-center gap-1.5 text-xs font-semibold text-rose-500 dark:text-rose-400">
               <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>Fix these before confirming</span>
+              <span>Fix these before building</span>
             </div>
             <ul className="text-xs text-[var(--jx-text-2)] list-disc pl-5 space-y-1">
               {blockingErrors.map((err) => (
@@ -100,10 +104,22 @@ export function ConfirmPlanSheet({
             <span className="text-[var(--jx-text-2)]">Characters</span>
             <span className="text-[var(--jx-text)]">{plan.needs.characters ? 'Yes' : 'No'}</span>
           </div>
+          <div className="pt-2 border-t border-[var(--jx-border)] flex items-center justify-between gap-3">
+            <span className="text-[var(--jx-text-2)]">AI calls estimate</span>
+            <span className="font-mono font-semibold text-[var(--jx-text)]">
+              {minCalls}–{maxCalls} calls
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-[var(--jx-text-2)]">Model</span>
+            <span className="font-mono text-xs text-[var(--jx-text)] text-right truncate max-w-[190px]">
+              {activeModel || 'Not selected'}
+            </span>
+          </div>
         </div>
 
         <p className="text-xs text-[var(--jx-text-2)] leading-[1.5]">
-          The video builder arrives in the next update — your plan is saved.
+          Your plan is saved first, then each scene is built using your API key. Caption timing is estimated until a voice is added.
         </p>
       </div>
     </BottomSheetFrame>

@@ -10,7 +10,7 @@ import {
 export const DRAFT_STORAGE_KEY = 'jexra_new_project_draft_v1';
 export const MAX_UNDO_VERSIONS = 3;
 
-export type NewProjectStep = 'idea' | 'plan' | 'confirmed';
+export type NewProjectStep = 'idea' | 'plan' | 'build' | 'preview';
 
 export interface PlanErrorBanner {
   message: string;
@@ -158,8 +158,9 @@ export type NewProjectAction =
   | { type: 'DELETE_BEAT'; index: number }
   | { type: 'ADD_BEAT_AFTER'; index: number }
   | { type: 'FIT_TO_60' }
-  | { type: 'GO_TO_STEP'; step: 'idea' | 'plan' }
+  | { type: 'GO_TO_STEP'; step: 'idea' | 'plan' | 'build' | 'preview' }
   | { type: 'CONFIRM_SAVED'; projectId: string; confirmedAt: string }
+  | { type: 'ENTER_PREVIEW'; projectId?: string }
   | { type: 'SET_PROJECT_ID'; projectId: string }
   | { type: 'LOAD_DRAFT'; draft: PersistedDraft }
   | { type: 'RESET' };
@@ -372,8 +373,10 @@ export function newProjectReducer(
       };
     }
     case 'GO_TO_STEP': {
-      // Never allow jumping forward to 'plan' when no plan exists.
-      if (action.step === 'plan' && !state.plan) return state;
+      // Never allow jumping forward to 'plan', 'build', or 'preview' when no plan exists.
+      if ((action.step === 'plan' || action.step === 'build' || action.step === 'preview') && !state.plan) {
+        return state;
+      }
       return { ...state, step: action.step, error: null };
     }
     case 'SET_PROJECT_ID':
@@ -381,10 +384,18 @@ export function newProjectReducer(
     case 'CONFIRM_SAVED':
       return {
         ...state,
-        step: 'confirmed',
+        step: 'build',
         projectId: action.projectId,
         savedProjectId: action.projectId,
         confirmedAt: action.confirmedAt,
+        error: null,
+      };
+    case 'ENTER_PREVIEW':
+      return {
+        ...state,
+        step: 'preview',
+        projectId: action.projectId ?? state.projectId,
+        savedProjectId: action.projectId ?? state.savedProjectId,
         error: null,
       };
     case 'LOAD_DRAFT':

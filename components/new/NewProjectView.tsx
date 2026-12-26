@@ -1,15 +1,25 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
-import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { CheckCircle2, FileText, FolderOpen, Plus } from 'lucide-react';
+import { FileText, Sparkles } from 'lucide-react';
+import {
+  createRegistry,
+  DIRECTOR_PROMPT_VERSION,
+  directVideo,
+  redoScene,
+  registerCoreModules,
+  type DirectedScene,
+  type DirectorStage,
+  type VideoSpec,
+} from '@/lib/engine';
 import {
   diffPlans,
   getBlockingPlanErrors,
   normalizePlan,
   planVideo,
   revisePlan,
+  type VideoPlan,
 } from '@/lib/engine/plan';
 import { useAiStore } from '@/lib/ai/useAiStore';
 import {
@@ -20,8 +30,14 @@ import {
   PersistedDraft,
   readPersistedDraft,
   writePersistedDraft,
+  type PlanErrorBanner,
 } from '@/lib/newProject/draftReducer';
 import { buildPlanProjectPayload, readPlanFromProject } from '@/lib/newProject/projectPlan';
+import {
+  buildVideoProjectPayload,
+  readVideoFromProject,
+  type StoredBuildMeta,
+} from '@/lib/newProject/projectVideo';
 import { createPlanLlmAdapter, mapLlmErrorToUiError } from '@/lib/planLlmAdapter';
 import type { ProjectRecord } from '@/lib/types';
 import { fetchAndMergeUserProjects, saveProjectWithLocalMirror } from '@/services/supabase';
@@ -29,12 +45,14 @@ import { useAppStore } from '@/store/useAppStore';
 import { KeyPickerSheet } from '@/components/ai/KeyPickerSheet';
 import { ModelPickerSheet } from '@/components/ai/ModelPickerSheet';
 import { ConfirmBottomSheet } from '@/components/settings/SettingsPrimitives';
+import { BuildStep } from './BuildStep';
 import { ConfirmPlanSheet } from './ConfirmPlanSheet';
 import { IdeaStep } from './IdeaStep';
 import { PlanErrorCard } from './PlanErrorCard';
 import { PlanningCard } from './PlanningCard';
 import { PlanStep } from './PlanStep';
 import { PlanStepper } from './PlanStepper';
+import { PreviewStep } from './PreviewStep';
 
 function isAbortLike(err: unknown): boolean {
   if (!err) return false;
@@ -63,6 +81,12 @@ export function NewProjectView() {
   const toggleFavorite = useAiStore((s) => s.toggleFavorite);
   const refreshModels = useAiStore((s) => s.refreshModels);
 
+  const registry = useMemo(() => {
+    const r = createRegistry();
+    registerCoreModules(r);
+    return r;
+  }, []);
+
   const [state, dispatch] = useReducer(newProjectReducer, INITIAL_NEW_PROJECT_STATE);
   const [resumeCandidate, setResumeCandidate] = useState<PersistedDraft | null>(null);
   const [loadingProject, setLoadingProject] = useState(false);
@@ -77,7 +101,23 @@ export function NewProjectView() {
   const [regenerateConfirmOpen, setRegenerateConfirmOpen] = useState(false);
   const [lastSyncNote, setLastSyncNote] = useState<string | null>(null);
 
+  // Director build & preview state
+  const [builtSpec, setBuiltSpec] = useState<VideoSpec | null>(null);
+  const [buildMeta, setBuildMeta] = useState<StoredBuildMeta | undefined>(undefined);
+  const [building, setBuilding] = useState(false);
+  const [redoing, setRedoing] = useState(false);
+  const [sceneStatuses, setSceneStatuses] = useState<Record<string, DirectorStage>>({});
+  const [buildCallsUsed, setBuildCallsUsed] = useState(0);
+  const [buildMaxCalls, setBuildMaxCalls] = useState(0);
+  const [buildStartedAt, setBuildStartedAt] = useState<number | null>(null);
+  const [buildModelName, setBuildModelName] = useState<string | null>(null);
+  const [buildRetryNotice, setBuildRetryNotice] = useState<string | null>(null);
+  const [buildError, setBuildError] = useState<PlanErrorBanner | null>(null);
+  const [resumeCompletedCount, setResumeCompletedCount] = useState(0);
+
   const abortRef = useRef<AbortController | null>(null);
+  const buildingGuardRef = useRef(false);
+  const resumeScenesRef = useRef<Record<string, DirectedScene>>({});
   const firstBeatTitleRef = useRef<HTMLInputElement | null>(null);
   const shouldFocusFirstBeatRef = useRef(false);
   const lastLoadedParamRef = useRef<string | null>(null);
@@ -97,16 +137,16 @@ export function NewProjectView() {
     };
   }, []);
 
-  // Warn before unloading while planning or revising
+  // Warn before unloading while planning, revising, building, or redoing
   useEffect(() => {
-    if (!state.planning && !state.revising) return;
+    if (!state.planning && !state.revising && !building && !redoing) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = '';
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [state.planning, state.revising]);
+  }, [state.planning, state.revising, building, redoing]);
 
   // Focus first beat title after AI produces a plan
   useEffect(() => {
@@ -153,11 +193,37 @@ export function NewProjectView() {
           if (!found) {
             addToast({
               type: 'warning',
-              title: 'Saved plan not found',
+              title: 'Saved project not found',
             });
             return;
           }
 
+          // Check spec-v1 first
+          const storedVideo = readVideoFromProject(found);
+          if (storedVideo) {
+            setBuiltSpec(storedVideo.spec);
+            setBuildMeta(storedVideo.build);
+            resumeScenesRef.current = {};
+            setResumeCompletedCount(0);
+            dispatch({
+              type: 'LOAD_DRAFT',
+              draft: {
+                projectId: found.id,
+                idea: storedVideo.idea,
+                durationPref: storedVideo.durationPref,
+                plan: storedVideo.plan,
+                history: [],
+                answers: {},
+                modelUsed: found.model,
+                confirmedAt: storedVideo.confirmedAt,
+                updatedAt: Date.now(),
+              },
+            });
+            dispatch({ type: 'ENTER_PREVIEW', projectId: found.id });
+            return;
+          }
+
+          // Fall back to plan-only (including corrupt spec-v1 gracefully)
           const stored = readPlanFromProject(found);
           if (!stored) {
             addToast({
@@ -167,6 +233,8 @@ export function NewProjectView() {
             return;
           }
 
+          setBuiltSpec(null);
+          setBuildMeta(undefined);
           dispatch({
             type: 'LOAD_DRAFT',
             draft: {
@@ -185,7 +253,7 @@ export function NewProjectView() {
           if (active) {
             addToast({
               type: 'error',
-              title: 'Could not open saved plan',
+              title: 'Could not open saved project',
             });
           }
         } finally {
@@ -218,9 +286,11 @@ export function NewProjectView() {
     };
   }, [projectParam, user?.id, addToast]);
 
-  // Debounced auto-save to localStorage (600ms)
+  // Debounced auto-save to localStorage (600ms) for idea/plan drafts only
   useEffect(() => {
-    if (resumeCandidate || loadingProject || state.step === 'confirmed') return;
+    if (resumeCandidate || loadingProject || state.step === 'build' || state.step === 'preview') {
+      return;
+    }
     const hasContent = Boolean(state.idea.trim() || state.plan);
     if (!hasContent) return;
 
@@ -272,6 +342,20 @@ export function NewProjectView() {
   const blockingErrors = useMemo(
     () => (state.plan ? getBlockingPlanErrors(state.plan) : []),
     [state.plan]
+  );
+
+  const syncProjectRecordToStore = useCallback(
+    (record: ProjectRecord, previousId?: string) => {
+      if (!user?.id) return;
+      const currentProjects = useAppStore.getState().projects;
+      useAppStore
+        .getState()
+        .setProjects([
+          record,
+          ...currentProjects.filter((p) => p.id !== record.id && p.id !== previousId),
+        ]);
+    },
+    [user?.id]
   );
 
   const handleRefreshModels = useCallback(async () => {
@@ -411,13 +495,143 @@ export function NewProjectView() {
     }
   }, [state.plan, state.reviseInput, state.answers]);
 
-  const handleCancelActive = useCallback(() => {
-    abortRef.current?.abort();
-    abortRef.current = null;
-    dispatch({ type: 'PLAN_CANCELED' });
-  }, []);
+  const runDirectorBuild = useCallback(
+    async (input: {
+      plan: VideoPlan;
+      projectId: string;
+      confirmedAt: string;
+      fresh: boolean;
+    }) => {
+      if (buildingGuardRef.current) return;
+      buildingGuardRef.current = true;
 
-  const handleConfirmPlan = useCallback(async () => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      if (input.fresh) {
+        resumeScenesRef.current = {};
+        setResumeCompletedCount(0);
+      }
+
+      const initialStatuses: Record<string, DirectorStage> = {};
+      for (const beat of input.plan.beats) {
+        initialStatuses[beat.id] = resumeScenesRef.current[beat.id] ? 'done' : 'waiting';
+      }
+
+      const maxCalls = input.plan.beats.length * 2 + 2;
+      setSceneStatuses(initialStatuses);
+      setBuildCallsUsed(0);
+      setBuildMaxCalls(maxCalls);
+      setBuildStartedAt(Date.now());
+      setBuildModelName(activeModel);
+      setBuildRetryNotice(null);
+      setBuildError(null);
+      setBuilding(true);
+
+      try {
+        const adapter = await createPlanLlmAdapter({
+          onNotice: (notice) => setBuildRetryNotice(notice),
+        });
+        setBuildModelName(adapter.model ?? activeModel);
+
+        const result = await directVideo(
+          input.plan,
+          {
+            llm: adapter.llm,
+            registry,
+            signal: controller.signal,
+            onProgress: (ev) => {
+              setBuildCallsUsed(ev.callsUsed);
+              setBuildMaxCalls(ev.maxCalls);
+              if (ev.retryNotice) {
+                setBuildRetryNotice(ev.retryNotice);
+              }
+              setSceneStatuses((prev) => ({
+                ...prev,
+                [ev.beatId]: ev.stage,
+              }));
+            },
+          },
+          {
+            maxCalls,
+            resume: input.fresh ? undefined : resumeScenesRef.current,
+            onSceneDone: (directed) => {
+              resumeScenesRef.current = {
+                ...resumeScenesRef.current,
+                [directed.beatId]: directed,
+              };
+              setResumeCompletedCount(Object.keys(resumeScenesRef.current).length);
+            },
+          }
+        );
+
+        if (controller.signal.aborted) return;
+
+        const nextMeta: StoredBuildMeta = {
+          callsUsed: result.callsUsed,
+          maxCalls: result.maxCalls,
+          fixed: result.fixed,
+          warnings: result.warnings,
+          lintWarnings: result.lintWarnings,
+          fallbackBeatIds: result.fallbackBeatIds,
+          model: adapter.model ?? activeModel,
+          builtAt: new Date().toISOString(),
+          promptVersion: DIRECTOR_PROMPT_VERSION,
+        };
+
+        const ownerId = user?.id || 'local-device';
+        const videoPayload = buildVideoProjectPayload({
+          id: input.projectId,
+          plan: input.plan,
+          spec: result.spec,
+          idea: state.idea,
+          durationPref: state.durationPref,
+          model: adapter.model ?? activeModel,
+          confirmedAt: input.confirmedAt,
+          build: nextMeta,
+        });
+        const saved = await saveProjectWithLocalMirror(ownerId, videoPayload);
+        syncProjectRecordToStore(saved.record, input.projectId);
+
+        resumeScenesRef.current = {};
+        setResumeCompletedCount(0);
+        setBuiltSpec(result.spec);
+        setBuildMeta(nextMeta);
+        setBuildRetryNotice(null);
+        setLastSyncNote(
+          saved.synced
+            ? 'Saved to your account and this device.'
+            : 'Saved on this device. Cloud sync will retry when online.'
+        );
+        dispatch({ type: 'ENTER_PREVIEW', projectId: saved.record.id });
+        addToast({
+          type: 'success',
+          title:
+            result.fallbackBeatIds.length > 0
+              ? 'Video ready (some simple scenes used)'
+              : 'Video built and saved',
+        });
+      } catch (err) {
+        if (controller.signal.aborted || isAbortLike(err)) {
+          setBuildRetryNotice(null);
+          return;
+        }
+        const mapped = mapLlmErrorToUiError(err);
+        setBuildError({ message: mapped.message, action: mapped.action });
+        setBuildRetryNotice(null);
+      } finally {
+        buildingGuardRef.current = false;
+        setBuilding(false);
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
+      }
+    },
+    [activeModel, registry, user, state.idea, state.durationPref, syncProjectRecordToStore, addToast]
+  );
+
+  const handleConfirmAndBuild = useCallback(async () => {
     if (!state.plan) return;
     const normalized = normalizePlan(state.plan, { durationPref: state.durationPref }).plan;
     const errors = getBlockingPlanErrors(normalized);
@@ -439,34 +653,21 @@ export function NewProjectView() {
 
       const ownerId = user?.id || 'local-device';
       const saved = await saveProjectWithLocalMirror(ownerId, payload);
-
-      if (user?.id) {
-        const currentProjects = useAppStore.getState().projects;
-        useAppStore
-          .getState()
-          .setProjects([
-            saved.record,
-            ...currentProjects.filter(
-              (p) => p.id !== saved.record.id && p.id !== state.projectId
-            ),
-          ]);
-      }
+      syncProjectRecordToStore(saved.record, state.projectId);
 
       clearPersistedDraft();
       setConfirmOpen(false);
-      setLastSyncNote(
-        saved.synced
-          ? 'Saved to your account and this device.'
-          : 'Saved on this device. Cloud sync will retry when online.'
-      );
       dispatch({
         type: 'CONFIRM_SAVED',
         projectId: saved.record.id,
         confirmedAt,
       });
-      addToast({
-        type: 'success',
-        title: 'Plan confirmed and saved',
+
+      void runDirectorBuild({
+        plan: normalized,
+        projectId: saved.record.id,
+        confirmedAt,
+        fresh: true,
       });
     } catch {
       addToast({
@@ -477,13 +678,171 @@ export function NewProjectView() {
     } finally {
       setSavingConfirm(false);
     }
-  }, [state.plan, state.durationPref, state.projectId, state.idea, state.modelUsed, activeModel, user, addToast]);
+  }, [
+    state.plan,
+    state.durationPref,
+    state.projectId,
+    state.idea,
+    state.modelUsed,
+    activeModel,
+    user,
+    syncProjectRecordToStore,
+    addToast,
+    runDirectorBuild,
+  ]);
+
+  const handleRetryRemainingBuild = useCallback(() => {
+    if (!state.plan || !state.projectId) return;
+    const normalized = normalizePlan(state.plan, { durationPref: state.durationPref }).plan;
+    void runDirectorBuild({
+      plan: normalized,
+      projectId: state.projectId,
+      confirmedAt: state.confirmedAt ?? new Date().toISOString(),
+      fresh: false,
+    });
+  }, [state.plan, state.projectId, state.durationPref, state.confirmedAt, runDirectorBuild]);
+
+  const handleRegenerateAll = useCallback(() => {
+    if (!state.plan || !state.projectId) return;
+    const normalized = normalizePlan(state.plan, { durationPref: state.durationPref }).plan;
+    const confirmedAt = state.confirmedAt ?? new Date().toISOString();
+    dispatch({ type: 'GO_TO_STEP', step: 'build' });
+    void runDirectorBuild({
+      plan: normalized,
+      projectId: state.projectId,
+      confirmedAt,
+      fresh: true,
+    });
+  }, [state.plan, state.projectId, state.durationPref, state.confirmedAt, runDirectorBuild]);
+
+  const handleRedoScene = useCallback(
+    async (beatId: string, instruction: string) => {
+      if (!builtSpec || !state.plan || redoing) return;
+
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      setRedoing(true);
+      try {
+        const adapter = await createPlanLlmAdapter({
+          onNotice: (notice) => {
+            if (notice) addToast({ type: 'info', title: notice });
+          },
+        });
+
+        const res = await redoScene(
+          builtSpec,
+          state.plan,
+          beatId,
+          {
+            llm: adapter.llm,
+            registry,
+            signal: controller.signal,
+          },
+          { instruction: instruction || undefined }
+        );
+
+        if (controller.signal.aborted) return;
+
+        const nextFallbackIds =
+          res.sceneReport.source === 'fallback'
+            ? Array.from(new Set([...(buildMeta?.fallbackBeatIds ?? []), beatId]))
+            : (buildMeta?.fallbackBeatIds ?? []).filter((id) => id !== beatId);
+
+        const nextMeta: StoredBuildMeta = {
+          callsUsed: (buildMeta?.callsUsed ?? 0) + res.callsUsed,
+          maxCalls: (buildMeta?.maxCalls ?? 0) + 2,
+          fixed: Array.from(new Set([...(buildMeta?.fixed ?? []), ...res.fixed])),
+          warnings: Array.from(new Set([...(buildMeta?.warnings ?? []), ...res.warnings])),
+          lintWarnings: res.lintWarnings,
+          fallbackBeatIds: nextFallbackIds,
+          model: adapter.model ?? activeModel,
+          builtAt: new Date().toISOString(),
+          promptVersion: DIRECTOR_PROMPT_VERSION,
+        };
+
+        const ownerId = user?.id || 'local-device';
+        const confirmedAt = state.confirmedAt ?? new Date().toISOString();
+        const saved = await saveProjectWithLocalMirror(
+          ownerId,
+          buildVideoProjectPayload({
+            id: state.projectId,
+            plan: state.plan,
+            spec: res.spec,
+            idea: state.idea,
+            durationPref: state.durationPref,
+            model: adapter.model ?? activeModel,
+            confirmedAt,
+            build: nextMeta,
+          })
+        );
+        syncProjectRecordToStore(saved.record, state.projectId);
+
+        setBuiltSpec(res.spec);
+        setBuildMeta(nextMeta);
+        setLastSyncNote(
+          saved.synced
+            ? 'Scene updated and saved.'
+            : 'Scene updated on this device.'
+        );
+        addToast({
+          type: 'success',
+          title:
+            res.sceneReport.source === 'fallback'
+              ? 'Scene updated (simple scene used)'
+              : 'Scene updated',
+        });
+      } catch (err) {
+        if (controller.signal.aborted || isAbortLike(err)) return;
+        const mapped = mapLlmErrorToUiError(err);
+        addToast({
+          type: 'error',
+          title: 'Could not redo scene',
+          message: mapped.message,
+        });
+      } finally {
+        setRedoing(false);
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
+      }
+    },
+    [
+      builtSpec,
+      state.plan,
+      state.projectId,
+      state.idea,
+      state.durationPref,
+      state.confirmedAt,
+      redoing,
+      buildMeta,
+      activeModel,
+      registry,
+      user,
+      syncProjectRecordToStore,
+      addToast,
+    ]
+  );
+
+  const handleCancelActive = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setBuilding(false);
+    setBuildRetryNotice(null);
+    dispatch({ type: 'PLAN_CANCELED' });
+  }, []);
 
   const handleStartNew = useCallback(() => {
     abortRef.current?.abort();
     clearPersistedDraft();
+    resumeScenesRef.current = {};
+    setResumeCompletedCount(0);
+    setBuiltSpec(null);
+    setBuildMeta(undefined);
     setResumeCandidate(null);
     setLastSyncNote(null);
+    setBuildError(null);
     dispatch({ type: 'RESET' });
     if (projectParam) {
       lastLoadedParamRef.current = null;
@@ -515,14 +874,14 @@ export function NewProjectView() {
           New video
         </h1>
         <p className="text-xs sm:text-sm text-[var(--jx-text-2)] leading-[1.5]">
-          Turn an idea into a beat-by-beat plan you control before anything is built.
+          Turn an idea into a confirmed plan, then build and preview your 3D video.
         </p>
       </header>
 
       <PlanStepper
         step={state.step}
         hasPlan={Boolean(state.plan)}
-        disabled={state.planning || state.revising}
+        disabled={state.planning || state.revising || building || redoing}
         onBackTo={(nextStep) => dispatch({ type: 'GO_TO_STEP', step: nextStep })}
       />
 
@@ -568,11 +927,11 @@ export function NewProjectView() {
           aria-live="polite"
           className="rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-6 text-center text-sm text-[var(--jx-text-2)]"
         >
-          Loading saved plan…
+          Loading saved project…
         </div>
       )}
 
-      {!loadingProject && state.error && !state.planning && !state.revising && (
+      {!loadingProject && state.error && state.step !== 'build' && !state.planning && !state.revising && (
         <PlanErrorCard
           error={state.error}
           onRetry={handleRetryFromError}
@@ -612,6 +971,24 @@ export function NewProjectView() {
       {/* Step 2: Plan */}
       {!loadingProject && state.step === 'plan' && state.plan && (
         <div className="space-y-4">
+          {state.confirmedAt && !builtSpec && !state.revising && (
+            <section className="rounded-[18px] bg-[var(--jx-accent)]/10 border border-[var(--jx-accent)]/35 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5 min-w-0">
+                <p className="text-sm font-semibold text-[var(--jx-text)]">Plan confirmed</p>
+                <p className="text-xs text-[var(--jx-text-2)]">
+                  Ready to turn these {state.plan.beats.length} beats into a 3D video.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmOpen(true)}
+                className="min-h-[44px] px-4 rounded-xl jexra-gradient text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0"
+              >
+                <Sparkles className="w-4 h-4" />
+                <span>Build video</span>
+              </button>
+            </section>
+          )}
           {state.revising && (
             <PlanningCard
               stage={state.planStage}
@@ -650,54 +1027,40 @@ export function NewProjectView() {
         </div>
       )}
 
-      {/* Step 3: Confirmed */}
-      {!loadingProject && state.step === 'confirmed' && state.plan && (
-        <section className="rounded-[22px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-6 space-y-5 text-center">
-          <div className="w-12 h-12 rounded-2xl bg-emerald-500/15 border border-emerald-500/25 flex items-center justify-center mx-auto">
-            <CheckCircle2 className="w-6 h-6 text-emerald-500" />
-          </div>
+      {/* Step 3: Build */}
+      {!loadingProject && state.step === 'build' && state.plan && (
+        <BuildStep
+          plan={state.plan}
+          sceneStatuses={sceneStatuses}
+          building={building}
+          callsUsed={buildCallsUsed}
+          maxCalls={buildMaxCalls}
+          startedAt={buildStartedAt}
+          modelName={buildModelName}
+          retryNotice={buildRetryNotice}
+          error={buildError}
+          completedCount={resumeCompletedCount}
+          onCancel={handleCancelActive}
+          onRetryRemaining={handleRetryRemainingBuild}
+          onOpenModelPicker={handleOpenModelPicker}
+          onBackToPlan={() => dispatch({ type: 'GO_TO_STEP', step: 'plan' })}
+        />
+      )}
 
-          <div className="space-y-1.5 max-w-md mx-auto">
-            <h2 className="text-lg font-display font-bold text-[var(--jx-text)]">
-              Plan saved
-            </h2>
-            <p className="text-sm text-[var(--jx-text-2)] leading-[1.5]">
-              &ldquo;{state.plan.title}&rdquo; ({state.plan.beats.length} beats ·{' '}
-              {state.plan.format.durationSec.toFixed(1)}s · 9:16) is confirmed.
-            </p>
-            <p className="text-xs text-[var(--jx-text-3)] leading-[1.5]">
-              The video builder arrives in the next update — your plan is ready and saved.
-            </p>
-            {lastSyncNote && (
-              <p className="text-xs text-[var(--jx-text-2)] pt-1">{lastSyncNote}</p>
-            )}
-          </div>
-
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2.5 pt-1">
-            <Link
-              href="/profile"
-              className="min-h-[46px] px-5 rounded-xl jexra-gradient text-sm font-semibold inline-flex items-center justify-center gap-2"
-            >
-              <FolderOpen className="w-4 h-4" />
-              <span>Open Profile</span>
-            </Link>
-            <button
-              type="button"
-              onClick={() => dispatch({ type: 'GO_TO_STEP', step: 'plan' })}
-              className="min-h-[46px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-medium text-[var(--jx-text)]"
-            >
-              Back to plan
-            </button>
-            <button
-              type="button"
-              onClick={handleStartNew}
-              className="min-h-[46px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-medium text-[var(--jx-text)] inline-flex items-center justify-center gap-1.5"
-            >
-              <Plus className="w-4 h-4" />
-              <span>New idea</span>
-            </button>
-          </div>
-        </section>
+      {/* Step 4: Preview */}
+      {!loadingProject && state.step === 'preview' && state.plan && builtSpec && (
+        <PreviewStep
+          plan={state.plan}
+          spec={builtSpec}
+          buildMeta={buildMeta}
+          activeModel={activeModel}
+          redoing={redoing}
+          lastSyncNote={lastSyncNote}
+          onRedoScene={(beatId, instruction) => void handleRedoScene(beatId, instruction)}
+          onEditPlan={() => dispatch({ type: 'GO_TO_STEP', step: 'plan' })}
+          onRegenerateAll={handleRegenerateAll}
+          onNewIdea={handleStartNew}
+        />
       )}
 
       {/* Sheets */}
@@ -707,7 +1070,8 @@ export function NewProjectView() {
           plan={state.plan}
           blockingErrors={blockingErrors}
           saving={savingConfirm}
-          onConfirm={() => void handleConfirmPlan()}
+          activeModel={activeModel}
+          onConfirm={() => void handleConfirmAndBuild()}
           onClose={() => setConfirmOpen(false)}
         />
       )}
