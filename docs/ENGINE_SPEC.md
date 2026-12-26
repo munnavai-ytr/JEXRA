@@ -60,11 +60,12 @@ Every node and post-effect belongs to a registered `ModuleDef` (`id`, `kind`, `v
 ## Validator & Auto-Repair
 `validateSpec(raw, registry)` runs:
 1. Size check (`≤ 200 KB`) and `migrateSpec` version hook (hard error if unsupported).
-2. Lenient pre-pass: strips unknown keys, coerces numeric strings, clamps out-of-range values.
-3. Module lookup & props check: drops unknown modules; merges defaults for invalid props.
+2. Lenient pre-pass: strips unknown keys, coerces numeric strings, clamps out-of-range values, and expands shorthand hex (`#rgb` → `#rrggbb` lowercased).
+3. Module lookup & per-field props salvage (nodes & effects): drops unknown modules; repairs props iteratively (up to 8 passes) by (a) deleting unrecognized keys at their exact path, (b) clamping numeric `too_big`/`too_small` issues (scalars and vector elements), (c) expanding scalar numbers to vectors when the module default is an array, and (d) replacing only the failing top-level key with its default (or removing optional keys without defaults). Falls back to module defaults only if still invalid or non-object.
 4. Reference checks: validates palette refs, `follow.nodeId`, `assets` references, and deduplicates IDs.
 5. Timeline alignment & budget thinning: contiguous scene starts, duration capped to `60 s`, over-budget scenes drop lowest-priority non-light nodes last-first.
-6. Idempotent & deterministic: re-validating an already repaired spec yields zero fixes.
+6. Caption normalisation (after `meta.durationSec` is final): drops empty/invalid words and words with `t0 < 0` or `t0 >= durationSec`; clamps `t1` into `[t0, durationSec]`; stable-sorts by `t0`; removes overlaps by trimming `w[i].t1 = w[i+1].t0` (dropping `< 0.04 s`); enforces `CAPTION_MIN_WORD_SEC = 0.08` bounded by the next word and `durationSec` (dropping `< 0.04 s`); caps at `400` words.
+7. Honest reporting, idempotent & deterministic: every mutation, default fill on a required field, keyframe re-sort, removed invalid `ease`, truncation, or drop emits a `fixed` note. Re-validating an already repaired spec yields `ok: true` and zero fixes.
 
 ## How F4 & F5 Use This Core
 - **F4 (Renderer + Player)**: calls `evaluateFrame(spec, registry, t)` every frame and maps each `FrameNode` (`module`, resolved Hex `props`, local `pos/rotDeg/scale`, `parentId`, `visible`), `camera`, `background`, `effects`, and `transition` to Three.js.

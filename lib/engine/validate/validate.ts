@@ -1,4 +1,4 @@
-import type { ModuleRegistry } from '../registry/registry';
+import type { ModuleDef, ModuleRegistry } from '../registry/registry';
 import {
   ENGINE_LIMITS,
   ENGINE_SPEC_VERSION,
@@ -7,6 +7,7 @@ import {
   SPEC_BOUNDS,
   VideoSpecSchema,
   type Behavior,
+  type Ease,
   type EffectUse,
   type Scene,
   type SpecNode,
@@ -15,6 +16,10 @@ import {
 } from '../spec/types';
 import { layoutScenes } from '../timeline/timeline';
 import { clamp, roundNum, utf8ByteLength, type Vec3 } from '../util/rng';
+
+export const CAPTION_MIN_WORD_SEC = 0.08;
+const CAPTION_DROP_MIN_SEC = 0.04;
+const SHORT_HEX_REGEX = /^#[0-9a-fA-F]{3}$/;
 
 export type IssueSeverity = 'error' | 'warn';
 
@@ -96,7 +101,7 @@ function toNum(raw: unknown, fallback: number, min: number, max: number, label: 
     fixed.push(`Replaced invalid number for ${label} with ${fallback}`);
   }
   const clamped = clamp(num, min, max);
-  if (typeof raw === 'number' && Number.isFinite(raw) && clamped !== num) {
+  if (clamped !== num) {
     fixed.push(`Clamped ${label} to ${clamped}`);
   }
   return roundNum(clamped, 4);
@@ -108,7 +113,10 @@ function toStr(raw: unknown, fallback: string, maxLen: number, label: string, fi
     return fallback;
   }
   const trimmed = raw.trim();
-  if (!trimmed) return fallback;
+  if (!trimmed) {
+    fixed.push(`Replaced empty string for ${label}`);
+    return fallback;
+  }
   if (trimmed.length > maxLen) {
     fixed.push(`Trimmed ${label} to ${maxLen} characters`);
     return trimmed.slice(0, maxLen);
@@ -132,6 +140,69 @@ function stripUnknownKeys(
   }
 }
 
+function expandShortHex(hex: string): string {
+  const h = hex.toLowerCase();
+  return `#${h[1]}${h[1]}${h[2]}${h[2]}${h[3]}${h[3]}`;
+}
+
+function cloneValue<T>(val: T): T {
+  if (Array.isArray(val)) {
+    return val.map((item) => cloneValue(item)) as unknown as T;
+  }
+  if (isRecord(val)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = cloneValue(v);
+    }
+    return out as T;
+  }
+  return val;
+}
+
+function formatIssuePath(basePath: string, segments: readonly PropertyKey[]): string {
+  let out = basePath;
+  for (const seg of segments) {
+    if (typeof seg === 'number') {
+      out += `[${seg}]`;
+    } else {
+      out += `.${String(seg)}`;
+    }
+  }
+  return out;
+}
+
+function getValueAtPath(root: Record<string, unknown>, path: readonly PropertyKey[]): unknown {
+  let cur: unknown = root;
+  for (const seg of path) {
+    if (Array.isArray(cur) && typeof seg === 'number') {
+      if (seg < 0 || seg >= cur.length) return undefined;
+      cur = cur[seg];
+    } else if (isRecord(cur) && typeof seg === 'string') {
+      cur = cur[seg];
+    } else {
+      return undefined;
+    }
+  }
+  return cur;
+}
+
+function setValueAtPath(root: Record<string, unknown>, path: readonly PropertyKey[], value: unknown): boolean {
+  if (path.length === 0) return false;
+  const parent = getValueAtPath(root, path.slice(0, -1));
+  const last = path[path.length - 1];
+  if (Array.isArray(parent) && typeof last === 'number' && last >= 0 && last < parent.length) {
+    if (Object.is(parent[last], value)) return false;
+    parent[last] = value;
+    return true;
+  }
+  if (isRecord(parent) && typeof last === 'string') {
+    if (Object.is(parent[last], value)) return false;
+    parent[last] = value;
+    return true;
+  }
+  return false;
+}
+
 function sanitizeColor(
   raw: unknown,
   palette: SpecPalette,
@@ -147,6 +218,11 @@ function sanitizeColor(
   }
   const trimmed = raw.trim();
   if (HEX_REGEX.test(trimmed)) return trimmed.toLowerCase();
+  if (SHORT_HEX_REGEX.test(trimmed)) {
+    const expanded = expandShortHex(trimmed);
+    fixed.push(`Expanded shorthand hex "${trimmed}" to "${expanded}" at ${label}`);
+    return expanded;
+  }
   if (PALETTE_REF_REGEX.test(trimmed)) {
     if (trimmed === '$bg') return '$bg';
     const idx = trimmed.charCodeAt(1) - 48;
@@ -179,10 +255,163 @@ function sanitizeColorFields(
     } else if (isRecord(v)) {
       out[k] = sanitizeColorFields(v, palette, `${basePath}.${k}`, fixed, issues);
     } else {
-      out[k] = v;
+      out[k] = Array.isArray(v) ? cloneValue(v) : v;
     }
   }
   return out;
+}
+
+function salvageProps(
+  def: ModuleDef,
+  rawProps: unknown,
+  path: string,
+  palette: SpecPalette,
+  fixed: string[],
+  issues: Issue[]
+): Record<string, unknown> {
+  const baseDefaults = isRecord(def.defaults) ? def.defaults : {};
+  if (!isRecord(rawProps)) {
+    fixed.push(
+      rawProps === undefined
+        ? `Defaulted missing props for module "${def.id}" at ${path}`
+        : `Replaced invalid props for module "${def.id}" at ${path} with defaults`
+    );
+    issues.push({
+      path,
+      code: 'invalid_props',
+      message: `Invalid props for "${def.id}" replaced with module defaults`,
+      severity: 'warn',
+    });
+    return cloneValue(baseDefaults);
+  }
+
+  const current = sanitizeColorFields(rawProps, palette, path, fixed, issues);
+  const initialCheck = def.schema.safeParse(current);
+  if (initialCheck.success) {
+    return initialCheck.data as Record<string, unknown>;
+  }
+
+  let salvaged = false;
+  for (let pass = 0; pass < 8; pass += 1) {
+    const check = def.schema.safeParse(current);
+    if (check.success) {
+      if (salvaged) {
+        issues.push({
+          path,
+          code: 'invalid_props',
+          message: `Invalid props for "${def.id}" repaired per field`,
+          severity: 'warn',
+        });
+      }
+      return check.data as Record<string, unknown>;
+    }
+
+    let mutated = false;
+    const replacedTopKeys = new Set<string>();
+
+    for (const issue of check.error.issues) {
+      const issuePath = issue.path;
+
+      // 1. Unknown keys at issue.path (root or nested object)
+      if (issue.code === 'unrecognized_keys') {
+        const keys = (issue as { keys?: unknown }).keys;
+        const container = getValueAtPath(current, issuePath);
+        if (isRecord(container) && Array.isArray(keys)) {
+          for (const k of keys) {
+            if (typeof k === 'string' && Object.prototype.hasOwnProperty.call(container, k)) {
+              delete container[k];
+              mutated = true;
+              fixed.push(`Removed unknown prop ${k} at ${formatIssuePath(path, issuePath)}`);
+            }
+          }
+        }
+        continue;
+      }
+
+      // 2. Clamp numeric too_big / too_small issues (scalars and tuple/array elements)
+      if (
+        (issue.code === 'too_big' || issue.code === 'too_small') &&
+        (issue as { origin?: unknown }).origin === 'number'
+      ) {
+        const bound =
+          issue.code === 'too_big'
+            ? (issue as { maximum?: unknown }).maximum
+            : (issue as { minimum?: unknown }).minimum;
+        if (typeof bound === 'number' && Number.isFinite(bound)) {
+          const val = getValueAtPath(current, issuePath);
+          if (typeof val === 'number' && Number.isFinite(val)) {
+            if (setValueAtPath(current, issuePath, bound)) {
+              mutated = true;
+              fixed.push(`Clamped ${formatIssuePath(path, issuePath)} to ${bound}`);
+            }
+            continue;
+          }
+        }
+      }
+
+      const topKey = typeof issuePath[0] === 'string' ? issuePath[0] : undefined;
+      if (!topKey || replacedTopKeys.has(topKey)) continue;
+
+      // 3. Expand scalar number into vector when default is an array (e.g. size: 2 -> [2, 2, 2])
+      if (
+        typeof current[topKey] === 'number' &&
+        Number.isFinite(current[topKey]) &&
+        Array.isArray(baseDefaults[topKey])
+      ) {
+        const scalar = current[topKey] as number;
+        const len = (baseDefaults[topKey] as unknown[]).length;
+        current[topKey] = Array(len).fill(scalar);
+        replacedTopKeys.add(topKey);
+        mutated = true;
+        fixed.push(`Expanded scalar ${topKey} to vector at ${path}`);
+        continue;
+      }
+
+      // 4. Replace only the invalid top-level key with its default, or remove it if optional without default
+      if (Object.prototype.hasOwnProperty.call(baseDefaults, topKey)) {
+        const nextVal = cloneValue(baseDefaults[topKey]);
+        if (JSON.stringify(current[topKey]) !== JSON.stringify(nextVal)) {
+          current[topKey] = nextVal;
+          replacedTopKeys.add(topKey);
+          mutated = true;
+          fixed.push(`Replaced invalid prop ${topKey} at ${path} with default`);
+        }
+      } else if (Object.prototype.hasOwnProperty.call(current, topKey)) {
+        delete current[topKey];
+        replacedTopKeys.add(topKey);
+        mutated = true;
+        fixed.push(`Removed invalid prop ${topKey} at ${path}`);
+      }
+    }
+
+    if (mutated) {
+      salvaged = true;
+    } else {
+      break;
+    }
+  }
+
+  const finalCheck = def.schema.safeParse(current);
+  if (finalCheck.success) {
+    if (salvaged) {
+      issues.push({
+        path,
+        code: 'invalid_props',
+        message: `Invalid props for "${def.id}" repaired per field`,
+        severity: 'warn',
+      });
+    }
+    return finalCheck.data as Record<string, unknown>;
+  }
+
+  fixed.push(`Merged defaults for invalid props on module "${def.id}" at ${path}`);
+  issues.push({
+    path,
+    code: 'invalid_props',
+    message: `Invalid props for "${def.id}" repaired with module defaults`,
+    severity: 'warn',
+  });
+  return cloneValue(baseDefaults);
 }
 
 function sanitizeVec3(raw: unknown, fallback: Vec3, min: number, max: number, label: string, fixed: string[]): Vec3 {
@@ -210,27 +439,52 @@ function sanitizeNumAnim(
     return toNum(raw, fallback, min, max, label, fixed);
   }
   if (isRecord(raw) && Array.isArray(raw.keys)) {
-    const cleaned = raw.keys
-      .filter(isRecord)
-      .map((k) => {
-        const entry: { t: number; v: number; ease?: Scene['camera']['pos'] extends never ? never : 'linear' } = {
-          t: toNum(k.t, 0, 0, sceneDur, `${label}.t`, fixed),
-          v: toNum(k.v, fallback, min, max, `${label}.v`, fixed),
-        };
+    let droppedKeys = 0;
+    const mapped: Array<{ t: number; v: number; ease?: Ease; origIdx: number }> = [];
+    for (let i = 0; i < raw.keys.length; i += 1) {
+      const k = raw.keys[i];
+      if (!isRecord(k)) {
+        droppedKeys += 1;
+        continue;
+      }
+      const entry: { t: number; v: number; ease?: Ease; origIdx: number } = {
+        t: toNum(k.t, 0, 0, sceneDur, `${label}.t`, fixed),
+        v: toNum(k.v, fallback, min, max, `${label}.v`, fixed),
+        origIdx: i,
+      };
+      if (k.ease !== undefined) {
         if (typeof k.ease === 'string' && VALID_EASES.has(k.ease)) {
-          return { ...entry, ease: k.ease as 'linear' };
+          entry.ease = k.ease as Ease;
+        } else {
+          fixed.push(`Removed invalid ease "${String(k.ease)}" at ${label}`);
         }
-        return entry;
-      })
-      .sort((a, b) => a.t - b.t);
+      }
+      mapped.push(entry);
+    }
+    if (droppedKeys > 0) {
+      fixed.push(`Dropped ${droppedKeys} invalid keyframe(s) at ${label}`);
+    }
 
-    const deduped: typeof cleaned = [];
-    for (const k of cleaned) {
-      if (deduped.length > 0 && k.t === deduped[deduped.length - 1].t) {
-        deduped[deduped.length - 1] = k;
-        fixed.push(`Deduplicated keyframe at t=${k.t} in ${label}`);
+    let wasUnsorted = false;
+    for (let i = 1; i < mapped.length; i += 1) {
+      if (mapped[i].t < mapped[i - 1].t) {
+        wasUnsorted = true;
+        break;
+      }
+    }
+    if (wasUnsorted) {
+      mapped.sort((a, b) => (a.t !== b.t ? a.t - b.t : a.origIdx - b.origIdx));
+      fixed.push(`Sorted keyframes at ${label}`);
+    }
+
+    const deduped: Array<{ t: number; v: number; ease?: Ease }> = [];
+    for (const k of mapped) {
+      const clean = k.ease !== undefined ? { t: k.t, v: k.v, ease: k.ease } : { t: k.t, v: k.v };
+      if (deduped.length > 0 && clean.t === deduped[deduped.length - 1].t) {
+        deduped[deduped.length - 1] = clean;
+        fixed.push(`Deduplicated keyframe at t=${clean.t} in ${label}`);
       } else {
-        deduped.push(k);
+        deduped.push(clean);
       }
     }
     if (deduped.length > ENGINE_LIMITS.keysPerTrack) {
@@ -256,27 +510,52 @@ function sanitizeVec3Anim(
     return sanitizeVec3(raw, fallback, min, max, label, fixed);
   }
   if (isRecord(raw) && Array.isArray(raw.keys)) {
-    const cleaned = raw.keys
-      .filter(isRecord)
-      .map((k) => {
-        const entry = {
-          t: toNum(k.t, 0, 0, sceneDur, `${label}.t`, fixed),
-          v: sanitizeVec3(k.v, fallback, min, max, `${label}.v`, fixed),
-        };
+    let droppedKeys = 0;
+    const mapped: Array<{ t: number; v: Vec3; ease?: Ease; origIdx: number }> = [];
+    for (let i = 0; i < raw.keys.length; i += 1) {
+      const k = raw.keys[i];
+      if (!isRecord(k)) {
+        droppedKeys += 1;
+        continue;
+      }
+      const entry: { t: number; v: Vec3; ease?: Ease; origIdx: number } = {
+        t: toNum(k.t, 0, 0, sceneDur, `${label}.t`, fixed),
+        v: sanitizeVec3(k.v, fallback, min, max, `${label}.v`, fixed),
+        origIdx: i,
+      };
+      if (k.ease !== undefined) {
         if (typeof k.ease === 'string' && VALID_EASES.has(k.ease)) {
-          return { ...entry, ease: k.ease as 'linear' };
+          entry.ease = k.ease as Ease;
+        } else {
+          fixed.push(`Removed invalid ease "${String(k.ease)}" at ${label}`);
         }
-        return entry;
-      })
-      .sort((a, b) => a.t - b.t);
+      }
+      mapped.push(entry);
+    }
+    if (droppedKeys > 0) {
+      fixed.push(`Dropped ${droppedKeys} invalid keyframe(s) at ${label}`);
+    }
 
-    const deduped: typeof cleaned = [];
-    for (const k of cleaned) {
-      if (deduped.length > 0 && k.t === deduped[deduped.length - 1].t) {
-        deduped[deduped.length - 1] = k;
-        fixed.push(`Deduplicated keyframe at t=${k.t} in ${label}`);
+    let wasUnsorted = false;
+    for (let i = 1; i < mapped.length; i += 1) {
+      if (mapped[i].t < mapped[i - 1].t) {
+        wasUnsorted = true;
+        break;
+      }
+    }
+    if (wasUnsorted) {
+      mapped.sort((a, b) => (a.t !== b.t ? a.t - b.t : a.origIdx - b.origIdx));
+      fixed.push(`Sorted keyframes at ${label}`);
+    }
+
+    const deduped: Array<{ t: number; v: Vec3; ease?: Ease }> = [];
+    for (const k of mapped) {
+      const clean = k.ease !== undefined ? { t: k.t, v: k.v, ease: k.ease } : { t: k.t, v: k.v };
+      if (deduped.length > 0 && clean.t === deduped[deduped.length - 1].t) {
+        deduped[deduped.length - 1] = clean;
+        fixed.push(`Deduplicated keyframe at t=${clean.t} in ${label}`);
       } else {
-        deduped.push(k);
+        deduped.push(clean);
       }
     }
     if (deduped.length > ENGINE_LIMITS.keysPerTrack) {
@@ -289,12 +568,26 @@ function sanitizeVec3Anim(
   return [...fallback] as Vec3;
 }
 
+function resolveAxis(raw: unknown, type: string, path: string, fixed: string[]): 'x' | 'y' | 'z' {
+  if (raw === 'x' || raw === 'y' || raw === 'z') return raw;
+  if (raw === undefined) {
+    fixed.push(`Defaulted ${type}.axis to y at ${path}`);
+  } else {
+    fixed.push(`Replaced invalid ${type}.axis with y at ${path}`);
+  }
+  return 'y';
+}
+
 function sanitizeBehaviors(
   raw: unknown,
   label: string,
   fixed: string[]
 ): Behavior[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    fixed.push(`Replaced invalid behaviors list at ${label}`);
+    return undefined;
+  }
   const out: Behavior[] = [];
   for (let i = 0; i < raw.length; i += 1) {
     if (out.length >= ENGINE_LIMITS.behaviorsPerNode) {
@@ -302,75 +595,89 @@ function sanitizeBehaviors(
       break;
     }
     const b = raw[i];
+    const bPath = `${label}[${i}]`;
     if (!isRecord(b) || typeof b.type !== 'string') {
-      fixed.push(`Dropped invalid behavior at ${label}[${i}]`);
+      fixed.push(`Dropped invalid behavior at ${bPath}`);
       continue;
     }
-    const axis = b.axis === 'x' || b.axis === 'y' || b.axis === 'z' ? b.axis : 'y';
     switch (b.type) {
-      case 'spin':
+      case 'spin': {
+        const axis = resolveAxis(b.axis, 'spin', bPath, fixed);
+        if (b.rps === undefined) fixed.push(`Defaulted spin.rps to 0.25 at ${bPath}`);
         out.push({
           type: 'spin',
           axis,
-          rps: toNum(b.rps, 0.25, -SPEC_BOUNDS.rpsMax, SPEC_BOUNDS.rpsMax, `${label}[${i}].rps`, fixed),
+          rps: toNum(b.rps, 0.25, -SPEC_BOUNDS.rpsMax, SPEC_BOUNDS.rpsMax, `${bPath}.rps`, fixed),
         });
         break;
+      }
       case 'bob': {
+        const axis = resolveAxis(b.axis, 'bob', bPath, fixed);
+        if (b.amp === undefined) fixed.push(`Defaulted bob.amp to 0.2 at ${bPath}`);
+        if (b.hz === undefined) fixed.push(`Defaulted bob.hz to 0.5 at ${bPath}`);
         const entry: Behavior = {
           type: 'bob',
           axis,
-          amp: toNum(b.amp, 0.2, 0, SPEC_BOUNDS.ampMax, `${label}[${i}].amp`, fixed),
-          hz: toNum(b.hz, 0.5, 0, SPEC_BOUNDS.hzMax, `${label}[${i}].hz`, fixed),
+          amp: toNum(b.amp, 0.2, 0, SPEC_BOUNDS.ampMax, `${bPath}.amp`, fixed),
+          hz: toNum(b.hz, 0.5, 0, SPEC_BOUNDS.hzMax, `${bPath}.hz`, fixed),
         };
         if (b.phase !== undefined) {
-          entry.phase = toNum(b.phase, 0, -100, 100, `${label}[${i}].phase`, fixed);
+          entry.phase = toNum(b.phase, 0, -100, 100, `${bPath}.phase`, fixed);
         }
         out.push(entry);
         break;
       }
       case 'orbit': {
+        if (b.center === undefined) fixed.push(`Defaulted orbit.center to [0,0,0] at ${bPath}`);
+        if (b.radius === undefined) fixed.push(`Defaulted orbit.radius to 3 at ${bPath}`);
+        if (b.rps === undefined) fixed.push(`Defaulted orbit.rps to 0.1 at ${bPath}`);
         const entry: Behavior = {
           type: 'orbit',
-          center: sanitizeVec3(b.center, [0, 0, 0], SPEC_BOUNDS.posMin, SPEC_BOUNDS.posMax, `${label}[${i}].center`, fixed),
-          radius: toNum(b.radius, 3, 0, SPEC_BOUNDS.posMax, `${label}[${i}].radius`, fixed),
-          rps: toNum(b.rps, 0.1, -SPEC_BOUNDS.rpsMax, SPEC_BOUNDS.rpsMax, `${label}[${i}].rps`, fixed),
+          center: sanitizeVec3(b.center, [0, 0, 0], SPEC_BOUNDS.posMin, SPEC_BOUNDS.posMax, `${bPath}.center`, fixed),
+          radius: toNum(b.radius, 3, 0, SPEC_BOUNDS.posMax, `${bPath}.radius`, fixed),
+          rps: toNum(b.rps, 0.1, -SPEC_BOUNDS.rpsMax, SPEC_BOUNDS.rpsMax, `${bPath}.rps`, fixed),
         };
         if (b.heightAmp !== undefined) {
-          entry.heightAmp = toNum(b.heightAmp, 0, 0, SPEC_BOUNDS.ampMax, `${label}[${i}].heightAmp`, fixed);
+          entry.heightAmp = toNum(b.heightAmp, 0, 0, SPEC_BOUNDS.ampMax, `${bPath}.heightAmp`, fixed);
         }
         if (b.phase !== undefined) {
-          entry.phase = toNum(b.phase, 0, -100, 100, `${label}[${i}].phase`, fixed);
+          entry.phase = toNum(b.phase, 0, -100, 100, `${bPath}.phase`, fixed);
         }
         out.push(entry);
         break;
       }
       case 'shake':
+        if (b.amp === undefined) fixed.push(`Defaulted shake.amp to 0.05 at ${bPath}`);
+        if (b.hz === undefined) fixed.push(`Defaulted shake.hz to 4 at ${bPath}`);
         out.push({
           type: 'shake',
-          amp: toNum(b.amp, 0.05, 0, SPEC_BOUNDS.ampMax, `${label}[${i}].amp`, fixed),
-          hz: toNum(b.hz, 4, 0, SPEC_BOUNDS.hzMax, `${label}[${i}].hz`, fixed),
+          amp: toNum(b.amp, 0.05, 0, SPEC_BOUNDS.ampMax, `${bPath}.amp`, fixed),
+          hz: toNum(b.hz, 4, 0, SPEC_BOUNDS.hzMax, `${bPath}.hz`, fixed),
         });
         break;
       case 'pulse':
+        if (b.amp === undefined) fixed.push(`Defaulted pulse.amp to 0.1 at ${bPath}`);
+        if (b.hz === undefined) fixed.push(`Defaulted pulse.hz to 1 at ${bPath}`);
         out.push({
           type: 'pulse',
-          amp: toNum(b.amp, 0.1, 0, SPEC_BOUNDS.ampMax, `${label}[${i}].amp`, fixed),
-          hz: toNum(b.hz, 1, 0, SPEC_BOUNDS.hzMax, `${label}[${i}].hz`, fixed),
+          amp: toNum(b.amp, 0.1, 0, SPEC_BOUNDS.ampMax, `${bPath}.amp`, fixed),
+          hz: toNum(b.hz, 1, 0, SPEC_BOUNDS.hzMax, `${bPath}.hz`, fixed),
         });
         break;
       case 'follow':
         if (typeof b.nodeId === 'string' && b.nodeId.trim()) {
+          if (b.offset === undefined) fixed.push(`Defaulted follow.offset to [0,1,3] at ${bPath}`);
           out.push({
             type: 'follow',
             nodeId: b.nodeId.trim().slice(0, 64),
-            offset: sanitizeVec3(b.offset, [0, 1, 3], SPEC_BOUNDS.posMin, SPEC_BOUNDS.posMax, `${label}[${i}].offset`, fixed),
+            offset: sanitizeVec3(b.offset, [0, 1, 3], SPEC_BOUNDS.posMin, SPEC_BOUNDS.posMax, `${bPath}.offset`, fixed),
           });
         } else {
-          fixed.push(`Dropped follow behavior without nodeId at ${label}[${i}]`);
+          fixed.push(`Dropped follow behavior without nodeId at ${bPath}`);
         }
         break;
       default:
-        fixed.push(`Dropped unknown behavior "${b.type}" at ${label}[${i}]`);
+        fixed.push(`Dropped unknown behavior "${b.type}" at ${bPath}`);
     }
   }
   return out.length > 0 ? out : undefined;
@@ -392,7 +699,13 @@ export function migrateSpec(raw: Record<string, unknown>): {
 }
 
 function makeUniqueId(base: string, used: Set<string>, path: string, fixed: string[]): string {
-  const clean = base.trim().slice(0, 64) || 'node';
+  const trimmed = base.trim();
+  if (!trimmed) {
+    fixed.push(`Replaced empty id at ${path} with "node"`);
+  } else if (trimmed.length > 64) {
+    fixed.push(`Trimmed id at ${path} to 64 characters`);
+  }
+  const clean = trimmed.slice(0, 64) || 'node';
   if (!used.has(clean)) {
     used.add(clean);
     return clean;
@@ -576,13 +889,21 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
   const rawPalette = isRecord(root.palette) ? root.palette : {};
   if (isRecord(root.palette)) {
     stripUnknownKeys(rawPalette, ['bg', 'colors'], 'palette', fixed);
+  } else if (root.palette !== undefined) {
+    fixed.push('Replaced invalid palette with defaults');
   }
-  const bg =
-    typeof rawPalette.bg === 'string' && HEX_REGEX.test(rawPalette.bg.trim())
-      ? rawPalette.bg.trim().toLowerCase()
-      : '#0f172a';
-  if (typeof rawPalette.bg !== 'string' || !HEX_REGEX.test(rawPalette.bg.trim())) {
+  let bg = '#0f172a';
+  if (typeof rawPalette.bg === 'string' && HEX_REGEX.test(rawPalette.bg.trim())) {
+    bg = rawPalette.bg.trim().toLowerCase();
+  } else if (typeof rawPalette.bg === 'string' && SHORT_HEX_REGEX.test(rawPalette.bg.trim())) {
+    const trimmedBg = rawPalette.bg.trim();
+    bg = expandShortHex(trimmedBg);
+    fixed.push(`Expanded shorthand hex "${trimmedBg}" to "${bg}" at palette.bg`);
+  } else {
     fixed.push('Replaced invalid palette.bg with #0f172a');
+  }
+  if (rawPalette.colors !== undefined && !Array.isArray(rawPalette.colors)) {
+    fixed.push('Replaced invalid palette.colors with empty list');
   }
   const rawColors = Array.isArray(rawPalette.colors) ? rawPalette.colors : [];
   const colors: string[] = [];
@@ -594,6 +915,11 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
     const c = rawColors[i];
     if (typeof c === 'string' && HEX_REGEX.test(c.trim())) {
       colors.push(c.trim().toLowerCase());
+    } else if (typeof c === 'string' && SHORT_HEX_REGEX.test(c.trim())) {
+      const trimmedC = c.trim();
+      const expanded = expandShortHex(trimmedC);
+      colors.push(expanded);
+      fixed.push(`Expanded shorthand hex "${trimmedC}" to "${expanded}" at palette.colors[${i}]`);
     } else {
       fixed.push(`Dropped invalid palette color at palette.colors[${i}]`);
     }
@@ -602,12 +928,20 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
 
   // 2. Assets (references only)
   const assets: NonNullable<VideoSpec['assets']> = {};
-  if (isRecord(root.assets)) {
+  if (root.assets !== undefined && !isRecord(root.assets)) {
+    fixed.push('Dropped invalid assets map');
+  } else if (isRecord(root.assets)) {
     for (const [assetId, entry] of Object.entries(root.assets)) {
       if (!isRecord(entry)) {
         fixed.push(`Dropped invalid asset entry "${assetId}"`);
         continue;
       }
+      stripUnknownKeys(
+        entry,
+        ['kind', 'mime', 'bytes', 'durationSec', 'width', 'height'],
+        `assets.${assetId}`,
+        fixed
+      );
       if (entry.kind !== 'voice' && entry.kind !== 'image') {
         fixed.push(`Dropped asset "${assetId}" with unsupported kind`);
         continue;
@@ -626,7 +960,11 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
       if (entry.height !== undefined) {
         cleanAsset.height = Math.trunc(toNum(entry.height, 1, 1, 8192, `assets.${assetId}.height`, fixed));
       }
-      assets[assetId.slice(0, 64)] = cleanAsset;
+      const safeId = assetId.slice(0, 64);
+      if (assetId.length > 64) {
+        fixed.push(`Trimmed asset id "${safeId}" to 64 characters`);
+      }
+      assets[safeId] = cleanAsset;
     }
   }
 
@@ -694,6 +1032,8 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
       const d = rs.transitionIn.dir;
       if (d === 'l' || d === 'r' || d === 'u' || d === 'd') {
         transitionIn.dir = d;
+      } else if (d !== undefined) {
+        fixed.push(`Removed invalid transition dir "${String(d)}" at ${sPath}.transitionIn.dir`);
       }
     }
 
@@ -701,7 +1041,11 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
     let background: Scene['background'];
     if (isRecord(rs.background)) {
       stripUnknownKeys(rs.background, ['kind', 'a', 'b', 'angleDeg'], `${sPath}.background`, fixed);
-      const kind = rs.background.kind === 'gradient' ? 'gradient' : 'color';
+      const rawKind = rs.background.kind;
+      const kind = rawKind === 'gradient' ? 'gradient' : 'color';
+      if (rawKind !== 'color' && rawKind !== 'gradient') {
+        fixed.push(`Replaced invalid background kind at ${sPath}.background.kind with "color"`);
+      }
       background = {
         kind,
         a: sanitizeColor(rs.background.a, palette, `${sPath}.background.a`, fixed, issues),
@@ -726,6 +1070,8 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
     const rc = isRecord(rs.camera) ? rs.camera : {};
     if (isRecord(rs.camera)) {
       stripUnknownKeys(rc, ['fovDeg', 'pos', 'target', 'roll', 'behaviors'], `${sPath}.camera`, fixed);
+    } else if (rs.camera !== undefined) {
+      fixed.push(`Replaced invalid camera at ${sPath}.camera with defaults`);
     }
     const camera: Scene['camera'] = {
       fovDeg: toNum(rc.fovDeg, 40, SPEC_BOUNDS.fovMin, SPEC_BOUNDS.fovMax, `${sPath}.camera.fovDeg`, fixed),
@@ -741,7 +1087,10 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
     // Nodes
     const usedNodeIds = new Set<string>();
     const sanitizeNodes = (arr: unknown, depth: number, path: string): SpecNode[] => {
-      if (!Array.isArray(arr)) return [];
+      if (!Array.isArray(arr)) {
+        if (arr !== undefined) fixed.push(`Replaced invalid list at ${path}`);
+        return [];
+      }
       if (depth > ENGINE_LIMITS.treeDepth) {
         fixed.push(`Dropped nodes deeper than depth ${ENGINE_LIMITS.treeDepth} at ${path}`);
         issues.push({
@@ -774,28 +1123,8 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
           continue;
         }
 
-        // Validate props against module schema; fall back to defaults merged on error.
-        const rawProps = isRecord(rn.props) ? rn.props : {};
-        const colorSafeProps = sanitizeColorFields(rawProps, palette, `${nPath}.props`, fixed, issues);
-        const propCheck = def.schema.safeParse(colorSafeProps);
-        let finalProps: Record<string, unknown>;
-        if (propCheck.success) {
-          finalProps = propCheck.data as Record<string, unknown>;
-        } else {
-          const baseDefaults = isRecord(def.defaults) ? { ...def.defaults } : {};
-          const merged = { ...baseDefaults, ...colorSafeProps };
-          const recheck = def.schema.safeParse(merged);
-          finalProps = recheck.success
-            ? (recheck.data as Record<string, unknown>)
-            : baseDefaults;
-          fixed.push(`Merged defaults for invalid props on module "${modId}" at ${nPath}`);
-          issues.push({
-            path: `${nPath}.props`,
-            code: 'invalid_props',
-            message: `Invalid props for "${modId}" repaired with module defaults`,
-            severity: 'warn',
-          });
-        }
+        // Validate props per-field against module schema; fall back to defaults only if unrecoverable.
+        const finalProps = salvageProps(def, rn.props, `${nPath}.props`, palette, fixed, issues);
 
         // Verify image assetId exists
         if (modId === 'image') {
@@ -859,7 +1188,9 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
         const behaviors = sanitizeBehaviors(rn.behaviors, `${nPath}.behaviors`, fixed);
         if (behaviors) node.behaviors = behaviors;
 
-        if (Array.isArray(rn.children) && rn.children.length > 0) {
+        if (rn.children !== undefined && !Array.isArray(rn.children)) {
+          fixed.push(`Replaced invalid list at ${nPath}.children`);
+        } else if (Array.isArray(rn.children) && rn.children.length > 0) {
           const kids = sanitizeNodes(rn.children, depth + 1, `${nPath}.children`);
           if (kids.length > 0) node.children = kids;
         }
@@ -873,7 +1204,9 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
 
     // Effects
     const effects: EffectUse[] = [];
-    if (Array.isArray(rs.effects)) {
+    if (rs.effects !== undefined && !Array.isArray(rs.effects)) {
+      fixed.push(`Replaced invalid list at ${sPath}.effects`);
+    } else if (Array.isArray(rs.effects)) {
       for (let ei = 0; ei < rs.effects.length; ei += 1) {
         if (effects.length >= ENGINE_LIMITS.effectsPerScene) {
           fixed.push(`Trimmed effects at ${sPath} to ${ENGINE_LIMITS.effectsPerScene}`);
@@ -898,19 +1231,7 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
           });
           continue;
         }
-        const colorSafe = isRecord(fx.props)
-          ? sanitizeColorFields(fx.props, palette, `${fxPath}.props`, fixed, issues)
-          : {};
-        const check = def.schema.safeParse(colorSafe);
-        let fxProps: Record<string, unknown>;
-        if (check.success) {
-          fxProps = check.data as Record<string, unknown>;
-        } else {
-          const defs = isRecord(def.defaults) ? { ...def.defaults } : {};
-          const recheck = def.schema.safeParse({ ...defs, ...colorSafe });
-          fxProps = recheck.success ? (recheck.data as Record<string, unknown>) : defs;
-          fixed.push(`Merged defaults for invalid effect props "${modId}" at ${fxPath}`);
-        }
+        const fxProps = salvageProps(def, fx.props, `${fxPath}.props`, palette, fixed, issues);
         const cleanFx: EffectUse = { module: modId, props: fxProps };
         if (fx.from !== undefined) cleanFx.from = toNum(fx.from, 0, 0, dur, `${fxPath}.from`, fixed);
         if (fx.to !== undefined) cleanFx.to = toNum(fx.to, dur, cleanFx.from ?? 0, dur, `${fxPath}.to`, fixed);
@@ -959,8 +1280,16 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
       camera,
       nodes,
     };
-    if (typeof rs.beatId === 'string' && rs.beatId.trim()) {
-      scene.beatId = rs.beatId.trim().slice(0, 32);
+    if (rs.beatId !== undefined) {
+      if (typeof rs.beatId === 'string' && rs.beatId.trim()) {
+        const trimmedBeat = rs.beatId.trim();
+        if (trimmedBeat.length > 32) {
+          fixed.push(`Trimmed ${sPath}.beatId to 32 characters`);
+        }
+        scene.beatId = trimmedBeat.slice(0, 32);
+      } else {
+        fixed.push(`Dropped invalid beatId at ${sPath}.beatId`);
+      }
     }
     if (transitionIn) scene.transitionIn = transitionIn;
     if (background) scene.background = background;
@@ -1029,6 +1358,8 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
   const rm = isRecord(root.meta) ? root.meta : {};
   if (isRecord(root.meta)) {
     stripUnknownKeys(rm, ['id', 'title', 'aspect', 'width', 'height', 'fps', 'durationSec', 'seed', 'planRef'], 'meta', fixed);
+  } else if (root.meta !== undefined) {
+    fixed.push('Replaced invalid meta with defaults');
   }
   const fpsRaw = rm.fps;
   const fps: 24 | 30 = fpsRaw === 24 ? 24 : 30;
@@ -1052,51 +1383,198 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
     durationSec: laidOut.totalDuration,
     seed: Math.trunc(toNum(rm.seed, 1, -2_147_483_648, 2_147_483_647, 'meta.seed', fixed)),
   };
-  if (typeof rm.planRef === 'string' && rm.planRef.trim()) {
-    meta.planRef = rm.planRef.trim().slice(0, 64);
+  if (rm.planRef !== undefined) {
+    if (typeof rm.planRef === 'string' && rm.planRef.trim()) {
+      const trimmedRef = rm.planRef.trim();
+      if (trimmedRef.length > 64) {
+        fixed.push('Trimmed meta.planRef to 64 characters');
+      }
+      meta.planRef = trimmedRef.slice(0, 64);
+    } else {
+      fixed.push('Dropped invalid meta.planRef');
+    }
   }
-  if (typeof rm.durationSec === 'number' && Math.abs(rm.durationSec - meta.durationSec) > 0.001) {
+  if (
+    rm.durationSec !== undefined &&
+    (typeof rm.durationSec !== 'number' ||
+      !Number.isFinite(rm.durationSec) ||
+      Math.abs(rm.durationSec - meta.durationSec) > 0.001)
+  ) {
     fixed.push(`Synced meta.durationSec to ${meta.durationSec}s`);
   }
 
-  // 5. Captions
+  // 5. Captions (normalised strictly after meta.durationSec is final)
   const rcap = isRecord(root.captions) ? root.captions : {};
   if (isRecord(root.captions)) {
     stripUnknownKeys(rcap, ['mode', 'words', 'stylePreset'], 'captions', fixed);
+  } else if (root.captions !== undefined) {
+    fixed.push('Replaced invalid captions with defaults');
+  }
+  if (rcap.mode !== undefined && rcap.mode !== 'words' && rcap.mode !== 'none') {
+    fixed.push('Replaced invalid captions.mode with "none"');
   }
   const captions: VideoSpec['captions'] = {
     mode: rcap.mode === 'words' ? 'words' : 'none',
   };
-  if (typeof rcap.stylePreset === 'string' && rcap.stylePreset.trim()) {
-    captions.stylePreset = rcap.stylePreset.trim().slice(0, 48);
+  if (rcap.stylePreset !== undefined) {
+    if (typeof rcap.stylePreset === 'string' && rcap.stylePreset.trim()) {
+      const trimmedPreset = rcap.stylePreset.trim();
+      if (trimmedPreset.length > 48) {
+        fixed.push('Trimmed captions.stylePreset to 48 characters');
+      }
+      captions.stylePreset = trimmedPreset.slice(0, 48);
+    } else {
+      fixed.push('Dropped invalid captions.stylePreset');
+    }
   }
-  if (Array.isArray(rcap.words)) {
-    const words: NonNullable<VideoSpec['captions']['words']> = [];
+  if (rcap.words !== undefined && !Array.isArray(rcap.words)) {
+    fixed.push('Replaced invalid captions.words with empty list');
+  } else if (Array.isArray(rcap.words)) {
+    const dur = meta.durationSec;
+    let droppedEmpty = 0;
+    let droppedInvalidOrRange = 0;
+    let clampedT1 = 0;
+    let extendedMinDur = 0;
+    let trimmedOverlap = 0;
+    let droppedTooShort = 0;
+
+    const candidates: Array<{ t0: number; t1: number; text: string; origIdx: number }> = [];
     for (let i = 0; i < rcap.words.length; i += 1) {
-      if (words.length >= ENGINE_LIMITS.captionWords) {
-        fixed.push(`Trimmed captions.words to ${ENGINE_LIMITS.captionWords}`);
+      const w = rcap.words[i];
+      if (!isRecord(w) || typeof w.text !== 'string' || !w.text.trim()) {
+        droppedEmpty += 1;
+        continue;
+      }
+      stripUnknownKeys(w, ['t0', 't1', 'text'], `captions.words[${i}]`, fixed);
+
+      let rawT0 = Number.NaN;
+      if (typeof w.t0 === 'number' && Number.isFinite(w.t0)) {
+        rawT0 = w.t0;
+      } else if (typeof w.t0 === 'string' && w.t0.trim() !== '') {
+        const parsed = Number(w.t0);
+        if (Number.isFinite(parsed)) {
+          rawT0 = parsed;
+          fixed.push(`Coerced numeric string for captions.words[${i}].t0`);
+        }
+      }
+      if (!Number.isFinite(rawT0) || rawT0 < 0 || rawT0 >= dur) {
+        droppedInvalidOrRange += 1;
+        continue;
+      }
+      const t0 = roundNum(rawT0, 4);
+
+      let rawT1 = Number.NaN;
+      if (typeof w.t1 === 'number' && Number.isFinite(w.t1)) {
+        rawT1 = w.t1;
+      } else if (typeof w.t1 === 'string' && w.t1.trim() !== '') {
+        const parsed = Number(w.t1);
+        if (Number.isFinite(parsed)) {
+          rawT1 = parsed;
+          fixed.push(`Coerced numeric string for captions.words[${i}].t1`);
+        }
+      }
+      let t1: number;
+      if (!Number.isFinite(rawT1)) {
+        t1 = roundNum(Math.min(t0 + 0.2, dur), 4);
+        clampedT1 += 1;
+      } else {
+        const clamped = clamp(rawT1, t0, dur);
+        if (Math.abs(clamped - rawT1) > 1e-9) clampedT1 += 1;
+        t1 = roundNum(clamped, 4);
+      }
+
+      const trimmedText = w.text.trim();
+      const text = trimmedText.length > 40 ? trimmedText.slice(0, 40) : trimmedText;
+      if (trimmedText.length > 40) {
+        fixed.push(`Trimmed captions.words[${i}].text to 40 characters`);
+      }
+
+      candidates.push({ t0, t1, text, origIdx: i });
+    }
+
+    // Stable-sort by start time
+    let wasUnsorted = false;
+    for (let i = 1; i < candidates.length; i += 1) {
+      if (candidates[i].t0 < candidates[i - 1].t0) {
+        wasUnsorted = true;
         break;
       }
-      const w = rcap.words[i];
-      if (!isRecord(w) || typeof w.text !== 'string' || !w.text.trim()) continue;
-      const t0 = toNum(w.t0, 0, 0, meta.durationSec, `captions.words[${i}].t0`, fixed);
-      const t1 = toNum(w.t1, t0 + 0.2, t0, meta.durationSec, `captions.words[${i}].t1`, fixed);
-      words.push({
-        t0,
-        t1,
-        text: toStr(w.text, '', 40, `captions.words[${i}].text`, fixed),
-      });
     }
-    captions.words = words;
+    if (wasUnsorted) {
+      candidates.sort((a, b) => (a.t0 !== b.t0 ? a.t0 - b.t0 : a.origIdx - b.origIdx));
+      fixed.push('Sorted caption words by start time');
+    }
+
+    // Remove overlaps first (trim w[i].t1 = w[i+1].t0, dropping if < 0.04s)
+    const nonOverlapping: Array<{ t0: number; t1: number; text: string }> = [];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const cur = { t0: candidates[i].t0, t1: candidates[i].t1, text: candidates[i].text };
+      while (nonOverlapping.length > 0 && nonOverlapping[nonOverlapping.length - 1].t1 > cur.t0) {
+        const prev = nonOverlapping[nonOverlapping.length - 1];
+        const nextT1 = roundNum(cur.t0, 4);
+        if (nextT1 - prev.t0 < CAPTION_DROP_MIN_SEC - 1e-9) {
+          nonOverlapping.pop();
+          droppedTooShort += 1;
+        } else {
+          prev.t1 = nextT1;
+          trimmedOverlap += 1;
+        }
+      }
+      nonOverlapping.push(cur);
+    }
+
+    // Enforce minimum duration (0.08s, bounded by next word start and durationSec) for idempotence
+    const finalWords: NonNullable<VideoSpec['captions']['words']> = [];
+    for (let i = 0; i < nonOverlapping.length; i += 1) {
+      const w = nonOverlapping[i];
+      const cap = i + 1 < nonOverlapping.length ? Math.min(dur, nonOverlapping[i + 1].t0) : dur;
+      if (w.t1 - w.t0 < CAPTION_MIN_WORD_SEC - 1e-9) {
+        const extended = roundNum(Math.min(w.t0 + CAPTION_MIN_WORD_SEC, cap), 4);
+        if (extended > w.t1 + 1e-9) {
+          w.t1 = extended;
+          extendedMinDur += 1;
+        }
+      }
+      if (w.t1 - w.t0 < CAPTION_DROP_MIN_SEC - 1e-9) {
+        droppedTooShort += 1;
+        continue;
+      }
+      finalWords.push(w);
+    }
+
+    if (finalWords.length > ENGINE_LIMITS.captionWords) {
+      const over = finalWords.length - ENGINE_LIMITS.captionWords;
+      finalWords.length = ENGINE_LIMITS.captionWords;
+      fixed.push(`Trimmed ${over} caption word(s) to stay within ${ENGINE_LIMITS.captionWords} limit`);
+    }
+
+    if (droppedEmpty > 0) fixed.push(`Dropped ${droppedEmpty} empty or invalid caption word(s)`);
+    if (droppedInvalidOrRange > 0) {
+      fixed.push(`Dropped ${droppedInvalidOrRange} caption word(s) with invalid or out-of-range start time`);
+    }
+    if (clampedT1 > 0) fixed.push(`Clamped ${clampedT1} caption word end time(s) to valid range`);
+    if (extendedMinDur > 0) {
+      fixed.push(`Extended ${extendedMinDur} caption word(s) to minimum ${CAPTION_MIN_WORD_SEC}s duration`);
+    }
+    if (trimmedOverlap > 0) fixed.push(`Trimmed ${trimmedOverlap} overlapping caption word(s)`);
+    if (droppedTooShort > 0) {
+      fixed.push(`Dropped ${droppedTooShort} caption word(s) shorter than ${CAPTION_DROP_MIN_SEC}s`);
+    }
+
+    captions.words = finalWords;
   }
 
   // 6. Audio (voice only — strip any music/sfx keys!)
   const raud = isRecord(root.audio) ? root.audio : {};
   if (isRecord(root.audio)) {
     stripUnknownKeys(raud, ['voice'], 'audio', fixed);
+  } else if (root.audio !== undefined) {
+    fixed.push('Replaced invalid audio with empty object');
   }
   const audio: VideoSpec['audio'] = {};
-  if (isRecord(raud.voice)) {
+  if (raud.voice !== undefined && !isRecord(raud.voice)) {
+    fixed.push('Dropped invalid audio.voice');
+  } else if (isRecord(raud.voice)) {
     stripUnknownKeys(raud.voice, ['assetId', 'gain', 'offsetSec'], 'audio.voice', fixed);
     const assetId = typeof raud.voice.assetId === 'string' ? raud.voice.assetId.trim() : '';
     if (assetId && assets[assetId] && assets[assetId].kind === 'voice') {
@@ -1113,6 +1591,8 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
         message: `Voice asset "${assetId}" not found in spec.assets`,
         severity: 'warn',
       });
+    } else {
+      fixed.push('Dropped audio.voice without valid assetId');
     }
   }
 

@@ -1,4 +1,5 @@
 export {
+  CAPTION_MIN_WORD_SEC,
   migrateSpec,
   validateSpec,
   summarizeIssues,
