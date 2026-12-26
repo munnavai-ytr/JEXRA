@@ -1,0 +1,478 @@
+import { z } from 'zod';
+
+export const ENGINE_SPEC_VERSION = 1 as const;
+
+export const ENGINE_LIMITS = {
+  scenes: 24,
+  nodesPerScene: 150,
+  totalNodes: 1500,
+  treeDepth: 6,
+  trianglesPerScene: 120_000,
+  drawsPerScene: 200,
+  keysPerTrack: 64,
+  behaviorsPerNode: 3,
+  effectsPerScene: 6,
+  captionWords: 400,
+  jsonBytes: 200_000,
+  seconds: 60,
+} as const;
+
+export const SPEC_BOUNDS = {
+  posMin: -200,
+  posMax: 200,
+  rotMin: -3600,
+  rotMax: 3600,
+  scaleMin: 0.001,
+  scaleMax: 100,
+  rpsMax: 8,
+  hzMax: 8,
+  ampMax: 50,
+  sceneDurMin: 0.5,
+  sceneDurMax: 30,
+  totalDurMin: 1,
+  totalDurMax: 60,
+  transitionDurMax: 1.5,
+  fovMin: 15,
+  fovMax: 90,
+  voiceGainMax: 1.5,
+} as const;
+
+export const HEX_REGEX = /^#[0-9a-fA-F]{6}$/;
+export const PALETTE_REF_REGEX = /^\$(?:bg|[0-7])$/;
+
+export const HexSchema = z.string().regex(HEX_REGEX, 'Expected #RRGGBB hex color');
+export const ColorSchema = z.string().refine(
+  (val) => HEX_REGEX.test(val) || PALETTE_REF_REGEX.test(val),
+  'Expected #RRGGBB hex color or palette ref ($bg, $0..$7)'
+);
+
+const FiniteNum = z.number().finite();
+
+export const Vec2Schema = z.tuple([
+  FiniteNum.min(0.001).max(200),
+  FiniteNum.min(0.001).max(200),
+]);
+
+export const Vec3Schema = z.tuple([
+  FiniteNum.min(SPEC_BOUNDS.posMin).max(SPEC_BOUNDS.posMax),
+  FiniteNum.min(SPEC_BOUNDS.posMin).max(SPEC_BOUNDS.posMax),
+  FiniteNum.min(SPEC_BOUNDS.posMin).max(SPEC_BOUNDS.posMax),
+]);
+
+export const ScaleVec3Schema = z.tuple([
+  FiniteNum.min(SPEC_BOUNDS.scaleMin).max(SPEC_BOUNDS.scaleMax),
+  FiniteNum.min(SPEC_BOUNDS.scaleMin).max(SPEC_BOUNDS.scaleMax),
+  FiniteNum.min(SPEC_BOUNDS.scaleMin).max(SPEC_BOUNDS.scaleMax),
+]);
+
+export const RotVec3Schema = z.tuple([
+  FiniteNum.min(SPEC_BOUNDS.rotMin).max(SPEC_BOUNDS.rotMax),
+  FiniteNum.min(SPEC_BOUNDS.rotMin).max(SPEC_BOUNDS.rotMax),
+  FiniteNum.min(SPEC_BOUNDS.rotMin).max(SPEC_BOUNDS.rotMax),
+]);
+
+export const EaseSchema = z.enum([
+  'linear',
+  'in',
+  'out',
+  'inOut',
+  'inCubic',
+  'outCubic',
+  'inOutCubic',
+  'outBack',
+  'inBack',
+  'outElastic',
+  'outBounce',
+  'step',
+]);
+
+function checkStrictlyIncreasingKeys(
+  keys: readonly { t: number }[],
+  ctx: z.RefinementCtx
+) {
+  for (let i = 1; i < keys.length; i += 1) {
+    if (keys[i].t <= keys[i - 1].t) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['keys', i, 't'],
+        message: 'Keyframe times must be strictly increasing',
+      });
+    }
+  }
+}
+
+export const NumKeySchema = z
+  .object({
+    t: FiniteNum.min(0).max(SPEC_BOUNDS.sceneDurMax),
+    v: FiniteNum.min(-10_000).max(10_000),
+    ease: EaseSchema.optional(),
+  })
+  .strict();
+
+export const NumAnimSchema = z.union([
+  FiniteNum.min(-10_000).max(10_000),
+  z
+    .object({
+      keys: z.array(NumKeySchema).min(1).max(ENGINE_LIMITS.keysPerTrack),
+    })
+    .strict()
+    .superRefine((track, ctx) => checkStrictlyIncreasingKeys(track.keys, ctx)),
+]);
+
+export const Vec3KeySchema = z
+  .object({
+    t: FiniteNum.min(0).max(SPEC_BOUNDS.sceneDurMax),
+    v: Vec3Schema,
+    ease: EaseSchema.optional(),
+  })
+  .strict();
+
+export const Vec3AnimSchema = z.union([
+  Vec3Schema,
+  z
+    .object({
+      keys: z.array(Vec3KeySchema).min(1).max(ENGINE_LIMITS.keysPerTrack),
+    })
+    .strict()
+    .superRefine((track, ctx) => checkStrictlyIncreasingKeys(track.keys, ctx)),
+]);
+
+export const ScaleNumKeySchema = z
+  .object({
+    t: FiniteNum.min(0).max(SPEC_BOUNDS.sceneDurMax),
+    v: FiniteNum.min(SPEC_BOUNDS.scaleMin).max(SPEC_BOUNDS.scaleMax),
+    ease: EaseSchema.optional(),
+  })
+  .strict();
+
+export const ScaleVec3KeySchema = z
+  .object({
+    t: FiniteNum.min(0).max(SPEC_BOUNDS.sceneDurMax),
+    v: ScaleVec3Schema,
+    ease: EaseSchema.optional(),
+  })
+  .strict();
+
+export const ScaleAnimSchema = z.union([
+  ScaleVec3Schema,
+  FiniteNum.min(SPEC_BOUNDS.scaleMin).max(SPEC_BOUNDS.scaleMax),
+  z
+    .object({
+      keys: z.array(ScaleVec3KeySchema).min(1).max(ENGINE_LIMITS.keysPerTrack),
+    })
+    .strict()
+    .superRefine((track, ctx) => checkStrictlyIncreasingKeys(track.keys, ctx)),
+  z
+    .object({
+      keys: z.array(ScaleNumKeySchema).min(1).max(ENGINE_LIMITS.keysPerTrack),
+    })
+    .strict()
+    .superRefine((track, ctx) => checkStrictlyIncreasingKeys(track.keys, ctx)),
+]);
+
+export const RotKeySchema = z
+  .object({
+    t: FiniteNum.min(0).max(SPEC_BOUNDS.sceneDurMax),
+    v: RotVec3Schema,
+    ease: EaseSchema.optional(),
+  })
+  .strict();
+
+export const RotAnimSchema = z.union([
+  RotVec3Schema,
+  z
+    .object({
+      keys: z.array(RotKeySchema).min(1).max(ENGINE_LIMITS.keysPerTrack),
+    })
+    .strict()
+    .superRefine((track, ctx) => checkStrictlyIncreasingKeys(track.keys, ctx)),
+]);
+
+export const AxisSchema = z.enum(['x', 'y', 'z']);
+
+export const BehaviorSchema = z.discriminatedUnion('type', [
+  z
+    .object({
+      type: z.literal('spin'),
+      axis: AxisSchema,
+      rps: FiniteNum.min(-SPEC_BOUNDS.rpsMax).max(SPEC_BOUNDS.rpsMax),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('bob'),
+      axis: AxisSchema,
+      amp: FiniteNum.min(0).max(SPEC_BOUNDS.ampMax),
+      hz: FiniteNum.min(0).max(SPEC_BOUNDS.hzMax),
+      phase: FiniteNum.min(-100).max(100).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('orbit'),
+      center: Vec3Schema,
+      radius: FiniteNum.min(0).max(SPEC_BOUNDS.posMax),
+      heightAmp: FiniteNum.min(0).max(SPEC_BOUNDS.ampMax).optional(),
+      rps: FiniteNum.min(-SPEC_BOUNDS.rpsMax).max(SPEC_BOUNDS.rpsMax),
+      phase: FiniteNum.min(-100).max(100).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('shake'),
+      amp: FiniteNum.min(0).max(SPEC_BOUNDS.ampMax),
+      hz: FiniteNum.min(0).max(SPEC_BOUNDS.hzMax),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('pulse'),
+      amp: FiniteNum.min(0).max(SPEC_BOUNDS.ampMax),
+      hz: FiniteNum.min(0).max(SPEC_BOUNDS.hzMax),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('follow'),
+      nodeId: z.string().min(1).max(64),
+      offset: Vec3Schema,
+    })
+    .strict(),
+]);
+
+export const EffectUseSchema = z
+  .object({
+    module: z.string().min(1).max(64),
+    props: z.record(z.string(), z.unknown()),
+    from: FiniteNum.min(0).max(SPEC_BOUNDS.sceneDurMax).optional(),
+    to: FiniteNum.min(0).max(SPEC_BOUNDS.sceneDurMax).optional(),
+  })
+  .strict();
+
+export const TransformSchema = z
+  .object({
+    pos: Vec3AnimSchema.optional(),
+    rot: RotAnimSchema.optional(),
+    scale: ScaleAnimSchema.optional(),
+  })
+  .strict();
+
+export const VisibleWindowSchema = z
+  .object({
+    from: FiniteNum.min(0).max(SPEC_BOUNDS.sceneDurMax).optional(),
+    to: FiniteNum.min(0).max(SPEC_BOUNDS.sceneDurMax).optional(),
+  })
+  .strict();
+
+export interface SpecNode {
+  id: string;
+  module: string;
+  props: Record<string, unknown>;
+  transform?: {
+    pos?: Vec3Anim;
+    rot?: Vec3Anim;
+    scale?: Vec3Anim | NumAnim;
+  };
+  visible?: {
+    from?: number;
+    to?: number;
+  };
+  behaviors?: Behavior[];
+  children?: SpecNode[];
+}
+
+export const NodeSchema: z.ZodType<SpecNode> = z.lazy(() =>
+  z
+    .object({
+      id: z.string().min(1).max(64),
+      module: z.string().min(1).max(64),
+      props: z.record(z.string(), z.unknown()),
+      transform: TransformSchema.optional(),
+      visible: VisibleWindowSchema.optional(),
+      behaviors: z.array(BehaviorSchema).max(ENGINE_LIMITS.behaviorsPerNode).optional(),
+      children: z.array(NodeSchema).optional(),
+    })
+    .strict()
+);
+
+function countNodesAndMaxDepth(
+  nodes: readonly SpecNode[],
+  depth = 1
+): { count: number; maxDepth: number } {
+  let count = 0;
+  let maxDepth = nodes.length > 0 ? depth : depth - 1;
+  for (const node of nodes) {
+    count += 1;
+    if (node.children && node.children.length > 0) {
+      const sub = countNodesAndMaxDepth(node.children, depth + 1);
+      count += sub.count;
+      if (sub.maxDepth > maxDepth) maxDepth = sub.maxDepth;
+    }
+  }
+  return { count, maxDepth };
+}
+
+export const CameraSchema = z
+  .object({
+    fovDeg: FiniteNum.min(SPEC_BOUNDS.fovMin).max(SPEC_BOUNDS.fovMax),
+    pos: Vec3AnimSchema,
+    target: Vec3AnimSchema,
+    roll: NumAnimSchema.optional(),
+    behaviors: z.array(BehaviorSchema).max(ENGINE_LIMITS.behaviorsPerNode).optional(),
+  })
+  .strict();
+
+export const TransitionInSchema = z
+  .object({
+    type: z.enum(['cut', 'fade', 'slide', 'zoom', 'wipe']),
+    dur: FiniteNum.min(0).max(SPEC_BOUNDS.transitionDurMax),
+    dir: z.enum(['l', 'r', 'u', 'd']).optional(),
+  })
+  .strict();
+
+export const BackgroundSchema = z
+  .object({
+    kind: z.enum(['color', 'gradient']),
+    a: ColorSchema,
+    b: ColorSchema.optional(),
+    angleDeg: FiniteNum.min(-360).max(360).optional(),
+  })
+  .strict();
+
+export const SceneSchema = z
+  .object({
+    id: z.string().min(1).max(64),
+    beatId: z.string().min(1).max(32).optional(),
+    start: FiniteNum.min(0).max(SPEC_BOUNDS.totalDurMax),
+    dur: FiniteNum.min(SPEC_BOUNDS.sceneDurMin).max(SPEC_BOUNDS.sceneDurMax),
+    transitionIn: TransitionInSchema.optional(),
+    background: BackgroundSchema.optional(),
+    camera: CameraSchema,
+    nodes: z.array(NodeSchema).max(ENGINE_LIMITS.nodesPerScene),
+    effects: z.array(EffectUseSchema).max(ENGINE_LIMITS.effectsPerScene).optional(),
+  })
+  .strict()
+  .superRefine((scene, ctx) => {
+    const { count, maxDepth } = countNodesAndMaxDepth(scene.nodes, 1);
+    if (count > ENGINE_LIMITS.nodesPerScene) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['nodes'],
+        message: `Scene node count (${count}) exceeds limit (${ENGINE_LIMITS.nodesPerScene})`,
+      });
+    }
+    if (maxDepth > ENGINE_LIMITS.treeDepth) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['nodes'],
+        message: `Scene tree depth (${maxDepth}) exceeds limit (${ENGINE_LIMITS.treeDepth})`,
+      });
+    }
+  });
+
+export const CaptionWordSchema = z
+  .object({
+    t0: FiniteNum.min(0).max(SPEC_BOUNDS.totalDurMax),
+    t1: FiniteNum.min(0).max(SPEC_BOUNDS.totalDurMax),
+    text: z.string().min(1).max(40),
+  })
+  .strict();
+
+export const CaptionsSchema = z
+  .object({
+    mode: z.enum(['none', 'words']),
+    words: z.array(CaptionWordSchema).max(ENGINE_LIMITS.captionWords).optional(),
+    stylePreset: z.string().min(1).max(48).optional(),
+  })
+  .strict();
+
+export const VoiceTrackSchema = z
+  .object({
+    assetId: z.string().min(1).max(64),
+    gain: FiniteNum.min(0).max(SPEC_BOUNDS.voiceGainMax),
+    offsetSec: FiniteNum.min(-10).max(SPEC_BOUNDS.totalDurMax),
+  })
+  .strict();
+
+// Hard product rule: ONLY one optional voice track. No music, no sfx.
+export const AudioSchema = z
+  .object({
+    voice: VoiceTrackSchema.optional(),
+  })
+  .strict();
+
+export const AssetRefSchema = z
+  .object({
+    kind: z.enum(['voice', 'image']),
+    mime: z.string().min(3).max(80),
+    bytes: FiniteNum.int().min(0).max(200_000_000),
+    durationSec: FiniteNum.min(0).max(3600).optional(),
+    width: FiniteNum.int().min(1).max(8192).optional(),
+    height: FiniteNum.int().min(1).max(8192).optional(),
+  })
+  .strict();
+
+export const MetaSchema = z
+  .object({
+    id: z.string().min(1).max(64),
+    title: z.string().min(1).max(60),
+    aspect: z.literal('9:16'),
+    width: z.literal(1080),
+    height: z.literal(1920),
+    fps: z.union([z.literal(24), z.literal(30)]),
+    durationSec: FiniteNum.min(SPEC_BOUNDS.totalDurMin).max(SPEC_BOUNDS.totalDurMax),
+    seed: FiniteNum.int().min(-2_147_483_648).max(2_147_483_647),
+    planRef: z.string().min(1).max(64).optional(),
+  })
+  .strict();
+
+export const PaletteSchema = z
+  .object({
+    bg: HexSchema,
+    colors: z.array(HexSchema).max(8),
+  })
+  .strict();
+
+export const VideoSpecSchema = z
+  .object({
+    v: z.literal(ENGINE_SPEC_VERSION),
+    meta: MetaSchema,
+    palette: PaletteSchema,
+    scenes: z.array(SceneSchema).min(1).max(ENGINE_LIMITS.scenes),
+    captions: CaptionsSchema,
+    audio: AudioSchema,
+    assets: z.record(z.string().min(1).max(64), AssetRefSchema).optional(),
+  })
+  .strict()
+  .superRefine((spec, ctx) => {
+    let totalNodes = 0;
+    for (let i = 0; i < spec.scenes.length; i += 1) {
+      totalNodes += countNodesAndMaxDepth(spec.scenes[i].nodes, 1).count;
+    }
+    if (totalNodes > ENGINE_LIMITS.totalNodes) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['scenes'],
+        message: `Total nodes (${totalNodes}) exceed limit (${ENGINE_LIMITS.totalNodes})`,
+      });
+    }
+  });
+
+export type Ease = z.infer<typeof EaseSchema>;
+export type NumAnim = z.infer<typeof NumAnimSchema>;
+export type Vec3Anim = z.infer<typeof Vec3AnimSchema>;
+export type ScaleAnim = z.infer<typeof ScaleAnimSchema>;
+export type Behavior = z.infer<typeof BehaviorSchema>;
+export type EffectUse = z.infer<typeof EffectUseSchema>;
+export type Camera = z.infer<typeof CameraSchema>;
+export type TransitionIn = z.infer<typeof TransitionInSchema>;
+export type Background = z.infer<typeof BackgroundSchema>;
+export type Scene = z.infer<typeof SceneSchema>;
+export type CaptionWord = z.infer<typeof CaptionWordSchema>;
+export type Captions = z.infer<typeof CaptionsSchema>;
+export type VoiceTrack = z.infer<typeof VoiceTrackSchema>;
+export type AudioSpec = z.infer<typeof AudioSchema>;
+export type AssetRef = z.infer<typeof AssetRefSchema>;
+export type SpecMeta = z.infer<typeof MetaSchema>;
+export type SpecPalette = z.infer<typeof PaletteSchema>;
+export type VideoSpec = z.infer<typeof VideoSpecSchema>;

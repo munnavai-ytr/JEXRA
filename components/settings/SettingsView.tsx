@@ -30,8 +30,6 @@ import {
   updateUserProfile,
 } from '@/services/supabase';
 import { useAppStore } from '@/store/useAppStore';
-import { useAiStore } from '@/lib/ai/useAiStore';
-import { isSharingEnabled, setSharingEnabled } from '@/lib/ai/usage/share';
 import { ThemePreference, VideoFps, VideoResolution } from '@/lib/types';
 import { PWAInstallButton } from '@/components/PWAInstallButton';
 import { Skeleton } from '@/components/Skeleton';
@@ -44,6 +42,8 @@ import {
   SpringSwitch,
   SubScreenShell,
 } from './SettingsPrimitives';
+import { ApiKeysScreen } from './keys/ApiKeysScreen';
+import { useAiStore } from '@/lib/ai/useAiStore';
 
 const SettingsDeveloperSection = dynamic(
   () => import('./SettingsDeveloperSection').then((mod) => mod.SettingsDeveloperSection),
@@ -58,24 +58,11 @@ const SettingsDeveloperSection = dynamic(
   }
 );
 
-const ApiKeysScreen = dynamic(
-  () => import('./keys/ApiKeysScreen').then((mod) => mod.ApiKeysScreen),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="space-y-3">
-        <Skeleton className="h-20 w-full rounded-[18px]" />
-        <Skeleton className="h-16 w-full rounded-[18px]" />
-      </div>
-    ),
-  }
-);
-
 type SubScreenId =
   | 'account'
+  | 'keys'
   | 'video'
   | 'appearance'
-  | 'keys'
   | 'storage'
   | 'diagnostics';
 
@@ -87,9 +74,9 @@ function formatBytes(bytes: number): string {
 
 const SUB_SCREEN_META: Record<SubScreenId, { title: string; subtitle?: string }> = {
   account: { title: 'Account & Profile', subtitle: 'Profile details and connected accounts' },
+  keys: { title: 'API Keys', subtitle: 'Encrypted keys and default models on this device' },
   video: { title: 'Video defaults', subtitle: 'Resolution, frame rate, and device mode' },
   appearance: { title: 'Appearance', subtitle: 'Theme on this device' },
-  keys: { title: 'API Keys', subtitle: 'Saved providers stored encrypted on this device' },
   storage: { title: 'Data & Storage', subtitle: 'Local cache, sync, and app install' },
   diagnostics: { title: 'Diagnostics', subtitle: 'Image source test' },
 };
@@ -108,13 +95,10 @@ export function SettingsView() {
   const clearLocalCaches = useAppStore((s) => s.clearLocalCaches);
   const addToast = useAppStore((s) => s.addToast);
 
+  const aiHydrated = useAiStore((s) => s.hydrated);
   const aiKeys = useAiStore((s) => s.keys);
-  const aiMissingSecrets = useAiStore((s) => s.missingSecrets);
+  const aiActiveKeyId = useAiStore((s) => s.activeKeyId);
   const hydrateAi = useAiStore((s) => s.hydrate);
-  useEffect(() => {
-    void hydrateAi();
-  }, [hydrateAi]);
-  const aiHasWarning = aiKeys.some((k) => Boolean(aiMissingSecrets[k.id]) || k.status === 'bad');
 
   // Telegram-style sub-screen stack + browser/Android back button integration
   const [activeSubScreen, setActiveSubScreen] = useState<SubScreenId | null>(null);
@@ -138,12 +122,6 @@ export function SettingsView() {
 
   // Confirm sheets
   const [confirmClearCacheOpen, setConfirmClearCacheOpen] = useState(false);
-  const [usageSharingOn, setUsageSharingOn] = useState(true);
-
-  useEffect(() => {
-    const initial = isSharingEnabled();
-    Promise.resolve().then(() => setUsageSharingOn(initial));
-  }, []);
 
   // Hidden Diagnostics 5-tap trigger + Image source test state
   const versionTapTimesRef = useRef<number[]>([]);
@@ -217,6 +195,12 @@ export function SettingsView() {
       if (exitTimerRef.current) clearTimeout(exitTimerRef.current);
     };
   }, [closeSubScreenState]);
+
+  useEffect(() => {
+    if (!aiHydrated) {
+      hydrateAi();
+    }
+  }, [aiHydrated, hydrateAi]);
 
   useEffect(() => {
     getStorageMetrics().then((m) =>
@@ -438,6 +422,13 @@ export function SettingsView() {
   const themeLabel =
     settings.theme === 'light' ? 'Light' : settings.theme === 'system' ? 'System' : 'Dark';
 
+  const activeAiKey = aiKeys.find((k) => k.id === aiActiveKeyId) ?? null;
+  const apiKeysSummaryValue = activeAiKey
+    ? `${activeAiKey.label} · •••• ${activeAiKey.last4}`
+    : aiKeys.length > 0
+      ? `${aiKeys.length} saved`
+      : 'Not set';
+
   const storagePercent =
     storageInfo && storageInfo.quotaBytes > 0
       ? Math.min(100, Math.max(1, (storageInfo.usedBytes / storageInfo.quotaBytes) * 100))
@@ -502,6 +493,16 @@ export function SettingsView() {
           />
         </SettingsGroup>
 
+        {/* AI Group */}
+        <SettingsGroup label="AI">
+          <SettingsRow
+            onClick={() => openSubScreen('keys')}
+            icon={<KeyRound className="w-4 h-4 text-[var(--jx-accent)]" />}
+            title="API Keys"
+            value={apiKeysSummaryValue}
+          />
+        </SettingsGroup>
+
         {/* Video & Display Group */}
         <SettingsGroup label="Video & Display">
           <SettingsRow
@@ -515,25 +516,6 @@ export function SettingsView() {
             icon={<Palette className="w-4 h-4 text-[var(--jx-accent)]" />}
             title="Appearance"
             value={themeLabel}
-          />
-        </SettingsGroup>
-
-        {/* AI Group */}
-        <SettingsGroup label="AI">
-          <SettingsRow
-            onClick={() => openSubScreen('keys')}
-            icon={<KeyRound className="w-4 h-4 text-[var(--jx-accent)]" />}
-            title="API Keys"
-            subtitle="Gemini, OpenAI, Claude, OpenRouter, Groq & more"
-            value={aiKeys.length === 0 ? 'Add key' : `${aiKeys.length} saved`}
-            badge={
-              aiHasWarning ? (
-                <span
-                  aria-label="Key needs attention"
-                  className="w-2 h-2 rounded-full bg-amber-500 shrink-0"
-                />
-              ) : undefined
-            }
           />
         </SettingsGroup>
 
@@ -746,6 +728,8 @@ export function SettingsView() {
           </div>
         )}
 
+        {renderedSubScreen === 'keys' && <ApiKeysScreen />}
+
         {renderedSubScreen === 'video' && (
           <div className="space-y-5">
             <SettingsGroup label="Resolution">
@@ -934,24 +918,6 @@ export function SettingsView() {
               </div>
               <PWAInstallButton showStatusFallback />
             </div>
-
-            <SettingsGroup label="Privacy">
-              <SettingsRow
-                icon={<Shield className="w-4 h-4 text-[var(--jx-accent)]" />}
-                title="Share anonymous usage"
-                subtitle="Helps improve reliability. No keys, prompts, or story text. · অ্যাপ উন্নত করতে সাহায্য করে। কোনো key বা গল্পের লেখা পাঠানো হয় না।"
-                rightSlot={
-                  <SpringSwitch
-                    checked={usageSharingOn}
-                    ariaLabel="Share anonymous usage"
-                    onChange={(next) => {
-                      setUsageSharingOn(next);
-                      setSharingEnabled(next);
-                    }}
-                  />
-                }
-              />
-            </SettingsGroup>
           </div>
         )}
 
@@ -1023,10 +989,6 @@ export function SettingsView() {
               )}
             </div>
           </div>
-        )}
-
-        {renderedSubScreen === 'keys' && (
-          <ApiKeysScreen onOpenSharingSetting={() => openSubScreen('storage')} />
         )}
       </SubScreenShell>
 

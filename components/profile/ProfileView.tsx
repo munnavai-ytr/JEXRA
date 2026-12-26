@@ -18,7 +18,6 @@ import {
   ProjectRecord,
   ProjectStatus,
 } from '@/lib/types';
-import { isStoryProject } from '@/lib/story/scene';
 import {
   deleteUserProject,
   duplicateUserProject,
@@ -27,6 +26,7 @@ import {
   syncUnsyncedProjects,
   updateUserProfile,
 } from '@/services/supabase';
+import { readPlanFromProject } from '@/lib/newProject/projectPlan';
 import { useAppStore } from '@/store/useAppStore';
 import { ProfileHeader } from './ProfileHeader';
 import { ProjectCard } from './ProjectCard';
@@ -346,7 +346,7 @@ export function ProfileView() {
 
   const handleOpenProject = useCallback(
     (project: ProjectRecord) => {
-      if (isStoryProject(project)) {
+      if (readPlanFromProject(project)) {
         router.push(`/new?project=${encodeURIComponent(project.id)}`);
         return;
       }
@@ -356,7 +356,7 @@ export function ProfileView() {
           "এই ভিডিওটি এখন খোলা যাচ্ছে না — নতুন ভিডিও ইঞ্জিন তৈরি হচ্ছে / This video can't be opened right now — the new video engine is being built",
       });
     },
-    [addToast, router]
+    [router, addToast]
   );
 
   return (

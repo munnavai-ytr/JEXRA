@@ -1,0 +1,53 @@
+export {
+  QUALITY_TIERS,
+  LIGHT_INTENSITY_SCALE,
+  RendererInitError,
+} from './types';
+export type {
+  RenderQuality,
+  RenderLook,
+  AssetResolver,
+  RenderInfo,
+  QualityTierSpec,
+  VideoRenderer,
+  CreateVideoRendererOptions,
+  RendererContext,
+  NodeRendererDef,
+} from './types';
+export {
+  ASPECT_9_16,
+  DEG2RAD,
+  applyFrameCamera,
+  transitionParams,
+} from './math';
+export type {
+  TransitionType,
+  TransitionDir,
+  TransitionParams,
+} from './math';
+export { createRendererRegistry } from './registry';
+export type { RendererRegistry } from './registry';
+export { SceneGraphCache, propsShallowEqual } from './cache';
+export {
+  applyNodeTransform,
+  buildUnitPrimGeometry,
+  createOutlineShaderMaterial,
+  createToonGradientTexture,
+  groupRendererDef,
+  primRendererDef,
+  lightRendererDef,
+  groundRendererDef,
+  imageRendererDef,
+  registerCoreRenderers,
+} from './coreRenderers';
+export {
+  CAPTION_FONT_STACK,
+  CAPTION_PRESETS,
+  getCaptionPreset,
+  fitFontSize,
+  captionPopScale,
+  drawCaptions,
+} from './captions';
+export type { CaptionPreset } from './captions';
+export { createProceduralAssetCanvas } from './env';
+export { createVideoRenderer } from './renderer';

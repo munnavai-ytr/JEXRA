@@ -1,8 +1,8 @@
 'use client';
 
-import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import { Home, Plus, RotateCcw, User as UserIcon, WifiOff } from 'lucide-react';
 import { useAppStore } from '@/store/useAppStore';
 import {
@@ -21,64 +21,6 @@ import { ErrorBoundary } from './ErrorBoundary';
 import { Skeleton } from './Skeleton';
 
 const LEGACY_KEY_PURGED_FLAG = 'jexra_legacy_key_purged_v1';
-
-function MobileNavBar({
-  isHome,
-  isNew,
-  isProfile,
-}: {
-  isHome: boolean;
-  isNew: boolean;
-  isProfile: boolean;
-}) {
-  const searchParams = useSearchParams();
-  if (isNew && searchParams.get('classic') !== '1') {
-    return null;
-  }
-
-  return (
-    <nav
-      aria-label="Mobile navigation"
-      className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 dark:bg-[#0d0e13]/95 backdrop-blur-md border-t border-zinc-200 dark:border-white/[0.08] pb-safe"
-    >
-      <div className="grid grid-cols-3 items-center h-16 px-4 max-w-md mx-auto">
-        <Link
-          href="/"
-          className={`min-h-[44px] flex flex-col items-center justify-center gap-1 rounded-xl transition-colors duration-150 ${
-            isHome
-              ? 'text-zinc-950 dark:text-white'
-              : 'text-zinc-500 dark:text-zinc-400'
-          }`}
-        >
-          <Home className={`w-5 h-5 ${isHome ? 'text-[#F5C451]' : ''}`} />
-          <span className="text-[11px] font-medium tracking-tight">Home</span>
-        </Link>
-
-        <div className="flex items-center justify-center">
-          <Link
-            href="/new"
-            aria-label="New Project"
-            className="w-12 h-12 rounded-full jexra-gradient flex items-center justify-center transition-transform duration-150 active:scale-95"
-          >
-            <Plus className="w-6 h-6 stroke-[2.5]" />
-          </Link>
-        </div>
-
-        <Link
-          href="/profile"
-          className={`min-h-[44px] flex flex-col items-center justify-center gap-1 rounded-xl transition-colors duration-150 ${
-            isProfile
-              ? 'text-zinc-950 dark:text-white'
-              : 'text-zinc-500 dark:text-zinc-400'
-          }`}
-        >
-          <UserIcon className={`w-5 h-5 ${isProfile ? 'text-[#60A5FA]' : ''}`} />
-          <span className="text-[11px] font-medium tracking-tight">Profile</span>
-        </Link>
-      </div>
-    </nav>
-  );
-}
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -558,10 +500,47 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </main>
 
-        {/* Mobile Bottom Tab Bar (hidden on new-flow /new unless ?classic=1) */}
-        <Suspense fallback={null}>
-          <MobileNavBar isHome={isHome} isNew={isNew} isProfile={isProfile} />
-        </Suspense>
+        {/* Mobile Bottom Tab Bar (3 tabs only: Home, center "+", Profile) */}
+        <nav
+          aria-label="Mobile navigation"
+          className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 dark:bg-[#0d0e13]/95 backdrop-blur-md border-t border-zinc-200 dark:border-white/[0.08] pb-safe"
+        >
+          <div className="grid grid-cols-3 items-center h-16 px-4 max-w-md mx-auto">
+            <Link
+              href="/"
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-1 rounded-xl transition-colors duration-150 ${
+                isHome
+                  ? 'text-zinc-950 dark:text-white'
+                  : 'text-zinc-500 dark:text-zinc-400'
+              }`}
+            >
+              <Home className={`w-5 h-5 ${isHome ? 'text-[#F5C451]' : ''}`} />
+              <span className="text-[11px] font-medium tracking-tight">Home</span>
+            </Link>
+
+            <div className="flex items-center justify-center">
+              <Link
+                href="/new"
+                aria-label="New Project"
+                className="w-12 h-12 rounded-full jexra-gradient flex items-center justify-center transition-transform duration-150 active:scale-95"
+              >
+                <Plus className="w-6 h-6 stroke-[2.5]" />
+              </Link>
+            </div>
+
+            <Link
+              href="/profile"
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-1 rounded-xl transition-colors duration-150 ${
+                isProfile
+                  ? 'text-zinc-950 dark:text-white'
+                  : 'text-zinc-500 dark:text-zinc-400'
+              }`}
+            >
+              <UserIcon className={`w-5 h-5 ${isProfile ? 'text-[#60A5FA]' : ''}`} />
+              <span className="text-[11px] font-medium tracking-tight">Profile</span>
+            </Link>
+          </div>
+        </nav>
       </div>
     </ErrorBoundary>
   );

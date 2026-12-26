@@ -36,12 +36,11 @@ export const viewport: Viewport = {
   width: 'device-width',
   initialScale: 1,
   viewportFit: 'cover',
-  interactiveWidget: 'resizes-content',
 };
 
 export const metadata: Metadata = {
   title: 'JEXRA — AI Video Studio',
-  description: 'Mobile-first AI video studio powered by your own Gemini API key (BYOK).',
+  description: 'Mobile-first AI video studio powered by your own AI key (BYOK).',
   appleWebApp: {
     capable: true,
     statusBarStyle: 'black-translucent',
@@ -53,13 +52,13 @@ export const metadata: Metadata = {
   },
   openGraph: {
     title: 'JEXRA — AI Video Studio',
-    description: 'Mobile-first AI video studio powered by your own Gemini API key (BYOK).',
+    description: 'Mobile-first AI video studio powered by your own AI key (BYOK).',
     type: 'website',
   },
   twitter: {
     card: 'summary_large_image',
     title: 'JEXRA — AI Video Studio',
-    description: 'Mobile-first AI video studio powered by your own Gemini API key (BYOK).',
+    description: 'Mobile-first AI video studio powered by your own AI key (BYOK).',
   },
 };
 

@@ -1,611 +1,329 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
-import dynamic from 'next/dynamic';
+import { useCallback, useEffect, useState } from 'react';
 import {
-  AlertTriangle,
-  CheckCircle2,
-  Cpu,
-  Edit3,
+  Activity,
+  Check,
   KeyRound,
-  Loader2,
-  MoreVertical,
+  Lock,
   Plus,
-  RefreshCw,
-  ShieldCheck,
-  Trash2,
-  X,
 } from 'lucide-react';
-import { createChatClient } from '@/lib/ai/client';
-import { keyVault } from '@/lib/ai/keyVault';
-import { getPopularProviders, getProvider } from '@/lib/ai/providers';
-import type { SavedKey } from '@/lib/ai/types';
+import { isKeyVaultSupported } from '@/lib/ai/keyVault';
+import { getProviderById } from '@/lib/ai/providers';
+import { describeLlmError } from '@/lib/ai/types';
+import {
+  clearUsageLedger,
+  getUsageSummary,
+  UsageSummary,
+} from '@/lib/ai/usageLedger';
 import { useAiStore } from '@/lib/ai/useAiStore';
-import { HOUR_MS, queryUsageRollups, useUsageVersion } from '@/lib/ai/usage/ledger';
-import { trackKey } from '@/lib/ai/usage/share';
 import { useAppStore } from '@/store/useAppStore';
-import { ModelPickerSheet } from '@/components/new/ModelPickerSheet';
-import { ConfirmBottomSheet } from '@/components/settings/SettingsPrimitives';
-import { AddKeyFlow } from './AddKeyFlow';
-import { ProviderAvatar } from './ProviderAvatar';
+import { ModelPickerSheet } from '@/components/ai/ModelPickerSheet';
+import { SettingsGroup } from '@/components/settings/SettingsPrimitives';
+import { AddKeySheet } from './AddKeySheet';
+import { KeyDetailSheet } from './KeyDetailSheet';
 
-const ApiAnalytics = dynamic(
-  () => import('./analytics/ApiAnalytics').then((m) => m.ApiAnalytics),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="py-12 flex items-center justify-center gap-2 text-xs text-[var(--jx-text-2)]">
-        <Loader2 className="w-4 h-4 animate-spin text-[var(--jx-accent)]" />
-        <span>Loading analytics...</span>
-      </div>
-    ),
-  }
-);
-
-const INFO_BANNER_DISMISSED_KEY = 'jexra.ai.keysBannerDismissed.v1';
-const ACTIVE_TAB_SESSION_KEY = 'jexra.ai.keysTab.v1';
-
-function formatRelative(ts?: number): string {
-  if (!ts) return '';
-  const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
-  if (diffSec < 60) return 'just now';
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-  return `${Math.floor(diffSec / 86400)}d ago`;
+function formatTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
+  return String(n);
 }
 
-export function ApiKeysScreen({
-  onOpenSharingSetting,
-}: {
-  onOpenSharingSetting?: () => void;
-} = {}) {
-  const keys = useAiStore((s) => s.keys);
-  const missingSecrets = useAiStore((s) => s.missingSecrets);
-  const hydrated = useAiStore((s) => s.hydrated);
-  const sessionOnlyFallback = useAiStore((s) => s.sessionOnlyFallback);
-  const hydrate = useAiStore((s) => s.hydrate);
-  const recordTest = useAiStore((s) => s.recordTest);
-  const updateKeyMeta = useAiStore((s) => s.updateKeyMeta);
-  const deleteKey = useAiStore((s) => s.deleteKey);
-  const removeAllKeys = useAiStore((s) => s.removeAllKeys);
-
+export function ApiKeysScreen() {
   const addToast = useAppStore((s) => s.addToast);
-  const usageVersion = useUsageVersion();
 
-  const [tab, setTabState] = useState<'keys' | 'analytics'>('keys');
-  const [rollup24h, setRollup24h] = useState<Record<string, { req: number; ok: number }>>({});
+  const hydrated = useAiStore((s) => s.hydrated);
+  const keys = useAiStore((s) => s.keys);
+  const activeKeyId = useAiStore((s) => s.activeKeyId);
+  const modelByKey = useAiStore((s) => s.modelByKey);
+  const favoriteModels = useAiStore((s) => s.favoriteModels);
+  const modelCache = useAiStore((s) => s.modelCache);
 
-  const [bannerVisible, setBannerVisible] = useState(false);
-  const [menuKeyId, setMenuKeyId] = useState<string | null>(null);
-  const [testingId, setTestingId] = useState<string | null>(null);
+  const hydrate = useAiStore((s) => s.hydrate);
+  const setActiveKey = useAiStore((s) => s.setActiveKey);
+  const setModel = useAiStore((s) => s.setModel);
+  const toggleFavorite = useAiStore((s) => s.toggleFavorite);
+  const refreshModels = useAiStore((s) => s.refreshModels);
 
-  const [addOpen, setAddOpen] = useState(false);
-  const [addProviderId, setAddProviderId] = useState<string | undefined>(undefined);
-  const [replaceTarget, setReplaceTarget] = useState<SavedKey | null>(null);
-  const [editTarget, setEditTarget] = useState<SavedKey | null>(null);
-  const [modelsKey, setModelsKey] = useState<SavedKey | null>(null);
-
-  const [renameTarget, setRenameTarget] = useState<SavedKey | null>(null);
-  const [renameValue, setRenameValue] = useState('');
-
-  const [deleteTarget, setDeleteTarget] = useState<SavedKey | null>(null);
-  const [removeAllOpen, setRemoveAllOpen] = useState(false);
-
-  const setTab = (next: 'keys' | 'analytics') => {
-    setTabState(next);
-    try {
-      window.sessionStorage.setItem(ACTIVE_TAB_SESSION_KEY, next);
-    } catch {
-      // ignore
-    }
-  };
-
-  useEffect(() => {
-    void hydrate();
-    try {
-      const dismissed = window.localStorage.getItem(INFO_BANNER_DISMISSED_KEY) === '1';
-      const savedTab = window.sessionStorage.getItem(ACTIVE_TAB_SESSION_KEY);
-      Promise.resolve().then(() => {
-        setBannerVisible(!dismissed);
-        if (savedTab === 'analytics') setTabState('analytics');
-      });
-    } catch {
-      // ignore
-    }
-  }, [hydrate]);
+  const [addSheetOpen, setAddSheetOpen] = useState(false);
+  const [detailKeyId, setDetailKeyId] = useState<string | null>(null);
+  const [modelPickerKeyId, setModelPickerKeyId] = useState<string | null>(null);
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [modelPickerError, setModelPickerError] = useState<string | null>(null);
+  const [usage, setUsage] = useState<UsageSummary>({
+    days: 7,
+    calls: 0,
+    okCalls: 0,
+    failedCalls: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+  });
 
   useEffect(() => {
-    let cancelled = false;
-    const from = Date.now() - 24 * HOUR_MS;
-    queryUsageRollups({ from })
-      .then((rows) => {
-        if (cancelled) return;
-        const map: Record<string, { req: number; ok: number }> = {};
-        for (const r of rows) {
-          const cur = map[r.keyId] ?? { req: 0, ok: 0 };
-          cur.req += r.requests;
-          cur.ok += r.okCount;
-          map[r.keyId] = cur;
-        }
-        setRollup24h(map);
-      })
-      .catch(() => {
-        // ignore
-      });
+    if (!hydrated) {
+      hydrate();
+    }
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) setUsage(getUsageSummary(7));
+    });
     return () => {
-      cancelled = true;
+      active = false;
     };
-  }, [usageVersion]);
+  }, [hydrated, hydrate]);
 
-  const dismissBanner = () => {
-    setBannerVisible(false);
-    try {
-      window.localStorage.setItem(INFO_BANNER_DISMISSED_KEY, '1');
-    } catch {
-      // ignore
-    }
-  };
+  const vaultSupported = isKeyVaultSupported();
+  const detailKey = keys.find((k) => k.id === detailKeyId) ?? null;
 
-  const openAdd = (providerId?: string) => {
-    setReplaceTarget(null);
-    setEditTarget(null);
-    setAddProviderId(providerId);
-    setAddOpen(true);
-  };
+  const pickerModels = modelPickerKeyId
+    ? modelCache[modelPickerKeyId]?.models ?? []
+    : [];
 
-  const handleTestKey = async (k: SavedKey) => {
-    setMenuKeyId(null);
-    const secret = await keyVault.getSecret(k.id);
-    if (!secret) {
-      setReplaceTarget(k);
-      setEditTarget(null);
-      setAddProviderId(undefined);
-      setAddOpen(true);
-      return;
-    }
-    setTestingId(k.id);
-    try {
-      const client = createChatClient(k, secret);
-      const res = await client.test();
-      if (res.ok) {
-        await recordTest(k.id, { ok: true, modelCount: res.modelCount });
-        addToast({ type: 'success', title: `${k.label} connected (${res.modelCount} models)` });
-      } else {
-        await recordTest(k.id, { ok: false, error: res.message });
-        addToast({ type: 'error', title: 'Connection failed', message: res.message });
+  const handleOpenModelPicker = useCallback(
+    async (keyId: string) => {
+      setModelPickerKeyId(keyId);
+      setModelPickerError(null);
+      const cached = useAiStore.getState().getCachedModels(keyId);
+      if (cached && cached.length > 0) return;
+
+      setRefreshingModels(true);
+      try {
+        await refreshModels(keyId);
+      } catch (err) {
+        setModelPickerError(describeLlmError(err));
+      } finally {
+        setRefreshingModels(false);
       }
+    },
+    [refreshModels]
+  );
+
+  const handleRefreshPickerModels = useCallback(async () => {
+    if (!modelPickerKeyId) return;
+    setRefreshingModels(true);
+    setModelPickerError(null);
+    try {
+      await refreshModels(modelPickerKeyId);
+    } catch (err) {
+      setModelPickerError(describeLlmError(err));
     } finally {
-      setTestingId(null);
+      setRefreshingModels(false);
     }
-  };
+  }, [modelPickerKeyId, refreshModels]);
 
-  const handleSaveRename = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!renameTarget || !renameValue.trim()) return;
-    await updateKeyMeta(renameTarget.id, { label: renameValue.trim() });
-    setRenameTarget(null);
-    addToast({ type: 'success', title: 'Key renamed' });
-  };
+  const handleNotify = useCallback(
+    (type: 'success' | 'error' | 'info', title: string, message?: string) => {
+      addToast({ type, title, message });
+    },
+    [addToast]
+  );
 
-  const popular = getPopularProviders();
+  const handleClearUsage = () => {
+    clearUsageLedger();
+    setUsage(getUsageSummary(7));
+    addToast({ type: 'info', title: 'Usage history cleared' });
+  };
 
   return (
-    <div className="space-y-4 pb-24">
-      {/* Segmented control: Keys | Analytics */}
-      <div
-        role="tablist"
-        aria-label="API Keys sections"
-        className="grid grid-cols-2 p-1 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)]"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'keys'}
-          onClick={() => setTab('keys')}
-          className={`min-h-[40px] rounded-lg text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
-            tab === 'keys'
-              ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
-              : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
-          }`}
+    <div className="space-y-5">
+      {!vaultSupported && (
+        <div
+          role="alert"
+          className="rounded-[18px] bg-rose-500/10 border border-rose-500/25 p-4 text-xs text-rose-500 dark:text-rose-400 leading-[1.5]"
         >
-          Keys
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'analytics'}
-          onClick={() => setTab('analytics')}
-          className={`min-h-[40px] rounded-lg text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
-            tab === 'analytics'
-              ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
-              : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
-          }`}
-        >
-          Analytics
-        </button>
-      </div>
+          This browser can&apos;t store keys securely.
+        </div>
+      )}
 
-      {tab === 'analytics' ? (
-        <ApiAnalytics
-          keys={keys}
-          missingSecrets={missingSecrets}
-          active={tab === 'analytics'}
-          onReplaceKey={(k) => {
-            setReplaceTarget(k);
-            setEditTarget(null);
-            setAddProviderId(undefined);
-            setAddOpen(true);
-          }}
-          onAddKey={() => openAdd(undefined)}
-          onOpenSharingSetting={onOpenSharingSetting}
-        />
-      ) : (
-        <>
-      {bannerVisible && (
-        <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 flex items-start gap-3">
-          <ShieldCheck className="w-5 h-5 text-[var(--jx-accent)] shrink-0 mt-0.5" />
-          <div className="min-w-0 flex-1 space-y-1 text-xs leading-[1.45]">
-            <p className="font-semibold text-[var(--jx-text)]">
-              Your API keys stay on this device
-            </p>
-            <p className="text-[var(--jx-text-2)] break-words">
-              Keys are encrypted locally and sent only to the provider you pick. Jexra servers never see them.
-            </p>
-            <p className="text-[11px] text-[var(--jx-text-2)] break-words">
-              আপনার API key শুধু এই ডিভাইসেই এনক্রিপ্ট করে রাখা হয়।
+      {keys.length === 0 ? (
+        <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-6 text-center space-y-4">
+          <div className="w-12 h-12 rounded-2xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] mx-auto flex items-center justify-center">
+            <KeyRound className="w-5 h-5 text-[var(--jx-accent)]" />
+          </div>
+          <div className="space-y-1.5 max-w-xs mx-auto">
+            <h2 className="text-base font-display font-bold text-[var(--jx-text)]">
+              Bring your own AI key
+            </h2>
+            <p className="text-xs sm:text-sm text-[var(--jx-text-2)] leading-[1.5]">
+              JEXRA uses your own AI key. Your key stays encrypted on this device.
             </p>
           </div>
           <button
             type="button"
-            onClick={dismissBanner}
-            aria-label="Dismiss info banner"
-            className="w-8 h-8 rounded-lg flex items-center justify-center text-[var(--jx-text-3)] hover:bg-[var(--jx-surface-2)] shrink-0"
+            disabled={!vaultSupported}
+            onClick={() => setAddSheetOpen(true)}
+            className="min-h-[46px] px-5 rounded-xl jexra-gradient text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
-            <X className="w-4 h-4" />
+            <Plus className="w-4 h-4" />
+            <span>Add API key</span>
           </button>
         </div>
-      )}
-
-      {sessionOnlyFallback && (
-        <div className="rounded-[18px] border border-amber-500/40 bg-amber-500/10 p-3.5 flex items-start gap-2.5 text-xs text-amber-700 dark:text-amber-300 leading-[1.45]">
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-          <span>
-            This browser restricted encrypted storage. Keys are kept for this session only and will clear when the tab closes.
-          </span>
-        </div>
-      )}
-
-      {!hydrated ? (
-        <div className="py-12 flex items-center justify-center gap-2 text-xs text-[var(--jx-text-2)]">
-          <Loader2 className="w-4 h-4 animate-spin text-[var(--jx-accent)]" />
-          <span>Loading saved keys...</span>
-        </div>
-      ) : keys.length === 0 ? (
-        <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-5 space-y-4">
-          <div className="text-center space-y-1.5">
-            <div className="w-11 h-11 rounded-2xl bg-[var(--jx-accent)]/15 text-[var(--jx-accent)] flex items-center justify-center mx-auto">
-              <KeyRound className="w-5 h-5" />
-            </div>
-            <h3 className="text-sm font-display font-bold text-[var(--jx-text)]">
-              No API keys yet
-            </h3>
-            <p className="text-xs text-[var(--jx-text-2)] leading-[1.45]">
-              Pick a provider below to add your first key and start making stories.
-            </p>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2">
-            {popular.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => openAdd(p.id)}
-                className="min-h-[48px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center gap-2.5 text-left hover:border-[var(--jx-accent)]/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-              >
-                <ProviderAvatar providerId={p.id} size="sm" />
-                <span className="text-xs font-semibold text-[var(--jx-text)] truncate">
-                  {p.name.replace(/\s*\(.*\)/, '')}
-                </span>
-              </button>
-            ))}
-          </div>
-        </div>
       ) : (
-        <div className="space-y-2.5">
-          {keys.map((k) => {
-            const provider = getProvider(k.providerId);
-            const needsKey = Boolean(missingSecrets[k.id]);
-            const isTesting = testingId === k.id;
-            const isMenuOpen = menuKeyId === k.id;
+        <div className="space-y-3">
+          <div className="flex items-center justify-between px-1">
+            <h2 className="text-[11px] font-semibold tracking-wider uppercase text-[var(--jx-text-3)]">
+              Saved keys
+            </h2>
+            <button
+              type="button"
+              disabled={!vaultSupported}
+              onClick={() => setAddSheetOpen(true)}
+              className="min-h-[44px] px-3.5 rounded-xl jexra-gradient text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Add key</span>
+            </button>
+          </div>
 
-            return (
-              <div
-                key={k.id}
-                className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-3.5 flex items-start gap-3 relative"
-              >
-                <ProviderAvatar providerId={k.providerId} size="md" className="mt-0.5" />
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="text-sm font-semibold text-[var(--jx-text)] truncate leading-[1.4]">
-                      {k.label}
-                    </span>
-                    <span className="text-[11px] font-mono text-[var(--jx-text-3)] shrink-0">
-                      ••••{k.last4}
-                    </span>
-                  </div>
+          <div className="space-y-2.5" role="radiogroup" aria-label="Active API key">
+            {keys.map((key) => {
+              const isActive = key.id === activeKeyId;
+              const provider = getProviderById(key.providerId);
+              const selectedModel = modelByKey[key.id];
+              const statusLabel =
+                key.lastTestOk === true
+                  ? 'Connected'
+                  : key.lastTestOk === false
+                    ? 'Failed'
+                    : 'Not tested';
+              const statusClass =
+                key.lastTestOk === true
+                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                  : key.lastTestOk === false
+                    ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                    : 'bg-[var(--jx-surface-2)] text-[var(--jx-text-2)]';
 
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--jx-text-2)]">
-                    <span>{provider.name}</span>
-                    {!k.remember && (
-                      <span className="text-amber-600 dark:text-amber-400">Session only</span>
-                    )}
-                    {k.modelCount ? <span>{k.modelCount} models</span> : null}
-                    {k.lastUsedAt ? <span>Used {formatRelative(k.lastUsedAt)}</span> : null}
-                  </div>
-
-                  {rollup24h[k.id] && rollup24h[k.id].req > 0 && (
-                    <p className="text-[10px] font-mono text-[var(--jx-text-3)]">
-                      24 h: {rollup24h[k.id].req} requests ·{' '}
-                      {Math.round((rollup24h[k.id].ok / rollup24h[k.id].req) * 100)} % ok
-                    </p>
-                  )}
-
-                  <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px]">
-                    {isTesting ? (
-                      <span className="inline-flex items-center gap-1 text-[var(--jx-accent)] font-medium">
-                        <Loader2 className="w-3 h-3 animate-spin" />
-                        Testing...
-                      </span>
-                    ) : needsKey ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setReplaceTarget(k);
-                          setEditTarget(null);
-                          setAddOpen(true);
-                        }}
-                        className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-semibold underline-offset-2 hover:underline"
-                      >
-                        <AlertTriangle className="w-3 h-3" />
-                        Key needed — tap to re-enter
-                      </button>
-                    ) : k.status === 'ok' ? (
-                      <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
-                        <CheckCircle2 className="w-3 h-3" />
-                        Verified
-                      </span>
-                    ) : k.status === 'bad' ? (
-                      <span className="inline-flex items-center gap-1 text-rose-500 font-medium break-words">
-                        <AlertTriangle className="w-3 h-3 shrink-0" />
-                        {k.lastError ? k.lastError.slice(0, 60) : 'Test failed'}
-                      </span>
-                    ) : (
-                      <span className="text-[var(--jx-text-3)]">Untested</span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="relative shrink-0">
+              return (
+                <div
+                  key={key.id}
+                  className={`rounded-[18px] bg-[var(--jx-surface)] border overflow-hidden flex items-stretch transition-colors ${
+                    isActive
+                      ? 'border-[var(--jx-accent)]'
+                      : 'border-[var(--jx-border)]'
+                  }`}
+                >
                   <button
                     type="button"
-                    onClick={() => setMenuKeyId(isMenuOpen ? null : k.id)}
-                    aria-label={`Actions for ${k.label}`}
-                    className="w-10 h-10 rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                    role="radio"
+                    aria-checked={isActive}
+                    aria-label={`Use ${key.label}`}
+                    onClick={() => {
+                      setActiveKey(key.id);
+                      addToast({ type: 'success', title: `Using ${key.label}` });
+                    }}
+                    className="min-w-[48px] pl-3 pr-1 flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)]"
                   >
-                    <MoreVertical className="w-4 h-4" />
+                    <span
+                      className={`w-5 h-5 rounded-full border flex items-center justify-center ${
+                        isActive
+                          ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
+                          : 'border-[var(--jx-border)] bg-[var(--jx-surface-2)]'
+                      }`}
+                    >
+                      {isActive && <Check className="w-3 h-3" />}
+                    </span>
                   </button>
 
-                  {isMenuOpen && (
-                    <div
-                      className="fixed inset-0 z-20"
-                      onClick={() => setMenuKeyId(null)}
-                      aria-hidden="true"
-                    />
-                  )}
-                  {isMenuOpen && (
-                    <div className="absolute right-0 top-11 z-30 w-44 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] shadow-xl p-1.5 space-y-0.5">
-                      <button
-                        type="button"
-                        onClick={() => void handleTestKey(k)}
-                        className="w-full min-h-[40px] px-3 rounded-lg text-left text-xs text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] flex items-center gap-2"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
-                        Test
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMenuKeyId(null);
-                          setModelsKey(k);
-                        }}
-                        className="w-full min-h-[40px] px-3 rounded-lg text-left text-xs text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] flex items-center gap-2"
-                      >
-                        <Cpu className="w-3.5 h-3.5 text-[var(--jx-text-2)]" />
-                        Models
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMenuKeyId(null);
-                          setRenameTarget(k);
-                          setRenameValue(k.label);
-                        }}
-                        className="w-full min-h-[40px] px-3 rounded-lg text-left text-xs text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] flex items-center gap-2"
-                      >
-                        <Edit3 className="w-3.5 h-3.5 text-[var(--jx-text-2)]" />
-                        Rename
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMenuKeyId(null);
-                          setReplaceTarget(k);
-                          setEditTarget(null);
-                          setAddOpen(true);
-                        }}
-                        className="w-full min-h-[40px] px-3 rounded-lg text-left text-xs text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] flex items-center gap-2"
-                      >
-                        <KeyRound className="w-3.5 h-3.5 text-[var(--jx-text-2)]" />
-                        Replace key
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMenuKeyId(null);
-                          setEditTarget(k);
-                          setReplaceTarget(null);
-                          setAddOpen(true);
-                        }}
-                        className="w-full min-h-[40px] px-3 rounded-lg text-left text-xs text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] flex items-center gap-2"
-                      >
-                        <Edit3 className="w-3.5 h-3.5 text-[var(--jx-text-2)]" />
-                        Edit address
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMenuKeyId(null);
-                          setDeleteTarget(k);
-                        }}
-                        className="w-full min-h-[40px] px-3 rounded-lg text-left text-xs text-rose-500 hover:bg-rose-500/10 flex items-center gap-2"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        Delete
-                      </button>
+                  <button
+                    type="button"
+                    onClick={() => setDetailKeyId(key.id)}
+                    className="flex-1 min-w-0 py-3.5 pr-4 pl-1 text-left space-y-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)]"
+                  >
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <span className="text-sm font-semibold text-[var(--jx-text)] truncate">
+                        {key.label}
+                      </span>
+                      <span className={`px-2 py-0.5 rounded-md text-[10px] font-semibold shrink-0 ${statusClass}`}>
+                        {statusLabel}
+                      </span>
                     </div>
-                  )}
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--jx-text-2)]">
+                      <span>{provider?.name || 'Custom'}</span>
+                      <span className="font-mono text-[var(--jx-text-3)]">
+                        •••• {key.last4}
+                      </span>
+                    </div>
+                    <p className="text-xs font-mono text-[var(--jx-text-3)] truncate">
+                      {selectedModel || 'No model selected'}
+                    </p>
+                  </button>
                 </div>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
         </div>
       )}
 
-      {/* Primary sticky Add key button */}
-      <div className="pt-1 space-y-2">
-        <button
-          type="button"
-          onClick={() => openAdd(undefined)}
-          className="w-full min-h-[48px] rounded-xl jexra-gradient text-sm font-semibold text-zinc-950 inline-flex items-center justify-center gap-2 hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Add key</span>
-        </button>
-
-        {keys.length > 0 && (
+      <SettingsGroup label="Usage (last 7 days)">
+        <div role="listitem" className="px-4 py-3.5 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0">
+              <Activity className="w-4 h-4 text-[var(--jx-text-2)]" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-[var(--jx-text)] font-mono tabular-nums">
+                {usage.calls} call{usage.calls === 1 ? '' : 's'} · {formatTokens(usage.totalTokens)} tokens
+              </p>
+              <p className="text-xs text-[var(--jx-text-2)]">
+                Stored locally without prompts or keys
+              </p>
+            </div>
+          </div>
           <button
             type="button"
-            onClick={() => setRemoveAllOpen(true)}
-            className="w-full min-h-[44px] rounded-xl text-xs font-medium text-rose-500 hover:bg-rose-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+            disabled={usage.calls === 0}
+            onClick={handleClearUsage}
+            className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] disabled:opacity-40 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
-            Remove all keys
+            Clear
           </button>
-        )}
-      </div>
-        </>
-      )}
-
-      {/* Rename dialog */}
-      {renameTarget && (
-        <div
-          className="fixed inset-0 z-[75] flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-[2px]"
-          onClick={() => setRenameTarget(null)}
-          role="dialog"
-          aria-modal="true"
-          aria-label="Rename API key"
-        >
-          <form
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={(e) => void handleSaveRename(e)}
-            className="w-full sm:max-w-sm rounded-t-[24px] sm:rounded-[24px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-5 space-y-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))]"
-          >
-            <h3 className="text-sm font-display font-bold text-[var(--jx-text)]">
-              Rename key
-            </h3>
-            <input
-              type="text"
-              autoFocus
-              value={renameValue}
-              onChange={(e) => setRenameValue(e.target.value)}
-              className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-            />
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => setRenameTarget(null)}
-                className="min-h-[44px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)]"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={!renameValue.trim()}
-                className="min-h-[44px] rounded-xl jexra-gradient text-xs font-semibold text-zinc-950 disabled:opacity-50"
-              >
-                Save
-              </button>
-            </div>
-          </form>
         </div>
-      )}
+      </SettingsGroup>
 
-      <AddKeyFlow
-        open={addOpen}
-        initialProviderId={addProviderId}
-        replaceKey={replaceTarget}
-        editKey={editTarget}
-        onSaved={(saved) => {
-          addToast({ type: 'success', title: `${saved.label} saved` });
+      <div className="flex items-start gap-2.5 px-2 text-xs text-[var(--jx-text-3)] leading-[1.5]">
+        <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+        <p>Keys never leave this device except to the AI provider you choose.</p>
+      </div>
+
+      <AddKeySheet
+        open={addSheetOpen}
+        onClose={() => setAddSheetOpen(false)}
+        onSaved={() => {
+          addToast({ type: 'success', title: 'API key saved securely' });
+          setUsage(getUsageSummary(7));
         }}
-        onClose={() => {
-          setAddOpen(false);
-          setReplaceTarget(null);
-          setEditTarget(null);
-        }}
+      />
+
+      <KeyDetailSheet
+        open={detailKey !== null}
+        keyMeta={detailKey}
+        isActive={detailKey?.id === activeKeyId}
+        selectedModel={detailKey ? modelByKey[detailKey.id] ?? null : null}
+        onClose={() => setDetailKeyId(null)}
+        onOpenModelPicker={(id) => void handleOpenModelPicker(id)}
+        onNotify={handleNotify}
       />
 
       <ModelPickerSheet
-        open={Boolean(modelsKey)}
-        savedKey={modelsKey}
-        readOnly
-        onClose={() => setModelsKey(null)}
-        onRequestReplaceKey={(k) => {
-          setReplaceTarget(k);
-          setEditTarget(null);
-          setAddOpen(true);
-        }}
-      />
-
-      <ConfirmBottomSheet
-        open={Boolean(deleteTarget)}
-        title={`Delete "${deleteTarget?.label ?? 'key'}"?`}
-        description="This removes the encrypted key from this device. Your saved projects will not be deleted."
-        confirmLabel="Delete key"
-        destructive
-        onConfirm={() => {
-          const target = deleteTarget;
-          setDeleteTarget(null);
-          if (target) {
-            trackKey('deleted', target.providerId);
-            void deleteKey(target.id).then(() => addToast({ type: 'info', title: 'Key deleted' }));
+        open={modelPickerKeyId !== null}
+        models={pickerModels}
+        selectedModelId={modelPickerKeyId ? modelByKey[modelPickerKeyId] ?? null : null}
+        favoriteIds={favoriteModels}
+        refreshing={refreshingModels}
+        error={modelPickerError}
+        onSelect={(modelId) => {
+          if (modelPickerKeyId) {
+            setModel(modelPickerKeyId, modelId);
+            addToast({ type: 'success', title: 'Model updated' });
           }
         }}
-        onCancel={() => setDeleteTarget(null)}
-      />
-
-      <ConfirmBottomSheet
-        open={removeAllOpen}
-        title="Remove all API keys?"
-        description="All saved keys and the local encryption master key will be erased from this device."
-        confirmLabel="Remove all"
-        destructive
-        onConfirm={() => {
-          setRemoveAllOpen(false);
-          void removeAllKeys().then(() =>
-            addToast({ type: 'info', title: 'All API keys removed' })
-          );
+        onToggleFavorite={toggleFavorite}
+        onRefresh={() => void handleRefreshPickerModels()}
+        onClose={() => {
+          setModelPickerKeyId(null);
+          setModelPickerError(null);
         }}
-        onCancel={() => setRemoveAllOpen(false)}
       />
     </div>
   );

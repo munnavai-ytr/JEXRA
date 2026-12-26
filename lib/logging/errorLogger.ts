@@ -20,21 +20,9 @@ export interface LogAppErrorInput {
 
 const SENSITIVE_KEY_RE = /(password|passcode|otp|token|secret|api[_-]?key|authorization|cookie)/i;
 const GEMINI_KEY_VALUE_RE = /\bAIza[0-9A-Za-z_-]{16,}\b/g;
-const OPENROUTER_KEY_VALUE_RE = /\bsk-or-v1-[A-Za-z0-9_-]{8,}\b/g;
-const ANTHROPIC_KEY_VALUE_RE = /\bsk-ant-[A-Za-z0-9_-]{8,}\b/g;
-const GENERIC_SK_KEY_VALUE_RE = /\bsk-[A-Za-z0-9_-]{20,}\b/g;
-const PROVIDER_PREFIX_KEY_VALUE_RE =
-  /\b(?:gsk_|xai-|pplx-|hf_|csk-|fw_|nvapi-)[A-Za-z0-9_-]{12,}\b/g;
-const BEARER_TOKEN_VALUE_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 
 function sanitizeString(value: string, maxLen = 1000): string {
-  const redacted = value
-    .replace(GEMINI_KEY_VALUE_RE, '[REDACTED_KEY]')
-    .replace(OPENROUTER_KEY_VALUE_RE, '[REDACTED_KEY]')
-    .replace(ANTHROPIC_KEY_VALUE_RE, '[REDACTED_KEY]')
-    .replace(GENERIC_SK_KEY_VALUE_RE, '[REDACTED_KEY]')
-    .replace(PROVIDER_PREFIX_KEY_VALUE_RE, '[REDACTED_KEY]')
-    .replace(BEARER_TOKEN_VALUE_RE, '[REDACTED_KEY]');
+  const redacted = value.replace(GEMINI_KEY_VALUE_RE, '[REDACTED_KEY]');
   return redacted.length > maxLen ? `${redacted.slice(0, maxLen - 3)}...` : redacted;
 }
 

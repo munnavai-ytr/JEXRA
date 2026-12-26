@@ -1,21 +1,17 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import dynamic from 'next/dynamic';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
   Activity,
   ArrowLeft,
   CheckCheck,
-  FlaskConical,
-  LayoutDashboard,
+  Cpu,
   Loader2,
   LogOut,
   RefreshCw,
-  Settings2,
   Shield,
-  Sparkles,
   Users,
 } from 'lucide-react';
 import { BrandMark } from '@/components/BrandMark';
@@ -27,42 +23,12 @@ import {
   computeErrorTrendSummary,
   normalizeAdminUserOverviewRow,
 } from '@/lib/admin/adminUtils';
-import { useAiOverview } from '@/lib/admin/useAiOverview';
-import { AdminLivePill } from './AdminLivePill';
-import type { LogJumpPreset } from './AdminOverviewTab';
+import { AdminOverviewStrip } from './AdminOverviewStrip';
+import { AdminLogFeed } from './AdminLogFeed';
+import { AdminUsersTable } from './AdminUsersTable';
+import { AdminModelHealthPanel } from './AdminModelHealthPanel';
 
-type AdminTab = 'overview' | 'ai' | 'logs' | 'users' | 'system';
-
-const TAB_SESSION_KEY = 'jexra.admin.activeTab.v1';
-const VALID_TABS: ReadonlySet<AdminTab> = new Set(['overview', 'ai', 'logs', 'users', 'system']);
-
-const TabLoader = () => (
-  <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-10 flex items-center justify-center gap-2 text-xs text-[var(--jx-text-2)]">
-    <Loader2 className="w-4 h-4 animate-spin text-[var(--jx-accent)]" />
-    <span>Loading section...</span>
-  </div>
-);
-
-const AdminOverviewTab = dynamic(
-  () => import('./AdminOverviewTab').then((m) => m.AdminOverviewTab),
-  { ssr: false, loading: TabLoader }
-);
-const AdminAiTab = dynamic(
-  () => import('./AdminAiTab').then((m) => m.AdminAiTab),
-  { ssr: false, loading: TabLoader }
-);
-const AdminLogFeed = dynamic(
-  () => import('./AdminLogFeed').then((m) => m.AdminLogFeed),
-  { ssr: false, loading: TabLoader }
-);
-const AdminUsersTable = dynamic(
-  () => import('./AdminUsersTable').then((m) => m.AdminUsersTable),
-  { ssr: false, loading: TabLoader }
-);
-const AdminSystemTab = dynamic(
-  () => import('./AdminSystemTab').then((m) => m.AdminSystemTab),
-  { ssr: false, loading: TabLoader }
-);
+type AdminTab = 'feed' | 'users' | 'models';
 
 export function AdminDashboard() {
   const router = useRouter();
@@ -74,46 +40,13 @@ export function AdminDashboard() {
   const [verified, setVerified] = useState(false);
   const [checkingGuard, setCheckingGuard] = useState(true);
 
-  const [activeTab, setActiveTabState] = useState<AdminTab>('overview');
+  const [activeTab, setActiveTab] = useState<AdminTab>('feed');
   const [users, setUsers] = useState<AdminUserOverview[]>([]);
   const [recentLogs, setRecentLogs] = useState<AdminErrorLogRow[]>([]);
   const [dataLoading, setDataLoading] = useState(true);
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [markingReviewed, setMarkingReviewed] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
-
-  const [logPreset, setLogPreset] = useState<LogJumpPreset | null>(null);
-  const nonceRef = useRef(0);
-
-  // Restore last active tab from sessionStorage safely
-  useEffect(() => {
-    try {
-      const saved = window.sessionStorage.getItem(TAB_SESSION_KEY) as AdminTab | null;
-      if (saved && VALID_TABS.has(saved)) {
-        Promise.resolve().then(() => setActiveTabState(saved));
-      }
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  const selectTab = useCallback((next: AdminTab) => {
-    setActiveTabState(next);
-    try {
-      window.sessionStorage.setItem(TAB_SESSION_KEY, next);
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  const jumpToLogs = useCallback(
-    (preset: Omit<LogJumpPreset, 'nonce'>) => {
-      nonceRef.current += 1;
-      setLogPreset({ ...preset, nonce: nonceRef.current });
-      selectTab('logs');
-    },
-    [selectTab]
-  );
 
   // Verify admin access on every mount via server RPC (never trust store flag alone)
   useEffect(() => {
@@ -162,17 +95,18 @@ export function AdminDashboard() {
 
     setDataLoading(true);
     try {
-      const fortyEightHoursAgo = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+      const sevenDaysAgo = new Date(
+        Date.now() - 7 * 24 * 60 * 60 * 1000
+      ).toISOString();
 
-      // Lightweight error summary pull (48h, capped at 250) + existing users RPC
       const [usersRes, logsRes] = await Promise.all([
         supabase.rpc('get_admin_users_overview'),
         supabase
           .from('app_error_logs')
-          .select('id, created_at, level, source, reviewed')
-          .gte('created_at', fortyEightHoursAgo)
+          .select('*')
+          .gte('created_at', sevenDaysAgo)
           .order('created_at', { ascending: false })
-          .limit(250),
+          .limit(500),
       ]);
 
       if (usersRes.error) {
@@ -183,13 +117,14 @@ export function AdminDashboard() {
         });
       } else {
         const list = Array.isArray(usersRes.data)
-          ? (usersRes.data as Record<string, unknown>[]).map(normalizeAdminUserOverviewRow)
+          ? (usersRes.data as Record<string, unknown>[]).map(
+              normalizeAdminUserOverviewRow
+            )
           : [];
         setUsers(list);
       }
 
       if (!logsRes.error && Array.isArray(logsRes.data)) {
-        setLogsNowMs(Date.now());
         setRecentLogs(logsRes.data as AdminErrorLogRow[]);
       }
     } finally {
@@ -210,37 +145,17 @@ export function AdminDashboard() {
     };
   }, [verified, loadDashboardOverview, refreshSignal]);
 
-  // Shared 24h AI overview ONLY runs while Overview tab is active
-  const overviewAi = useAiOverview(24, verified && activeTab === 'overview', true);
-
-  const [logsNowMs, setLogsNowMs] = useState(() => Date.now());
-
   const handleRealtimeInsert = useCallback((row: AdminErrorLogRow) => {
-    setLogsNowMs(Date.now());
     setRecentLogs((prev) => {
       if (prev.some((r) => r.id === row.id)) return prev;
-      return [row, ...prev].slice(0, 250);
+      return [row, ...prev];
     });
-  }, [setLogsNowMs]);
+  }, []);
 
-  const trend = useMemo(() => computeErrorTrendSummary(recentLogs), [recentLogs]);
-
-  const unreviewedErrors24h = useMemo(() => {
-    const cutoff = logsNowMs - 24 * 60 * 60 * 1000;
-    return recentLogs.filter((r) => {
-      if (r.reviewed) return false;
-      if (r.level !== 'error' && r.level !== 'warn') return false;
-      const ts = Date.parse(r.created_at);
-      return Number.isFinite(ts) && ts >= cutoff;
-    }).length;
-  }, [recentLogs, logsNowMs]);
-
-  const handleRefreshAll = () => {
-    setRefreshSignal((s) => s + 1);
-    if (activeTab === 'overview') {
-      overviewAi.refresh();
-    }
-  };
+  const trend = useMemo(
+    () => computeErrorTrendSummary(recentLogs),
+    [recentLogs]
+  );
 
   const handleMarkAllReviewed = async () => {
     if (markingReviewed) return;
@@ -255,7 +170,8 @@ export function AdminDashboard() {
         .or('reviewed.is.null,reviewed.eq.false');
 
       if (error) {
-        const missingCol = error.code === '42703' || /reviewed/i.test(error.message || '');
+        const missingCol =
+          error.code === '42703' || /reviewed/i.test(error.message || '');
         addToast({
           type: 'warning',
           title: missingCol
@@ -270,7 +186,10 @@ export function AdminDashboard() {
 
       setRecentLogs((prev) => prev.map((r) => ({ ...r, reviewed: true })));
       setRefreshSignal((s) => s + 1);
-      addToast({ type: 'success', title: 'All current errors marked as reviewed' });
+      addToast({
+        type: 'success',
+        title: 'All current errors marked as reviewed',
+      });
     } finally {
       setMarkingReviewed(false);
     }
@@ -310,16 +229,8 @@ export function AdminDashboard() {
     );
   }
 
-  const tabs: readonly { id: AdminTab; label: string; icon: typeof Activity; dot?: boolean }[] = [
-    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-    { id: 'ai', label: 'AI & Story', icon: Sparkles },
-    { id: 'logs', label: 'Logs', icon: Activity, dot: unreviewedErrors24h > 0 },
-    { id: 'users', label: `Users (${users.length})`, icon: Users },
-    { id: 'system', label: 'System', icon: Settings2 },
-  ];
-
   return (
-    <div className="space-y-4 pb-12">
+    <div className="space-y-5 pb-10">
       {/* Header */}
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
@@ -337,13 +248,9 @@ export function AdminDashboard() {
                 Admin Panel
               </h1>
             </div>
-            <div className="mt-0.5 flex items-center gap-2">
-              <AdminLivePill
-                isLive={activeTab === 'overview' ? overviewAi.isLive : true}
-                isPaused={activeTab === 'overview' ? overviewAi.isPaused : false}
-                lastUpdated={activeTab === 'overview' ? overviewAi.lastUpdated : null}
-              />
-            </div>
+            <p className="text-xs text-[var(--jx-text-2)]">
+              Live telemetry, users overview, and model health
+            </p>
           </div>
         </div>
 
@@ -352,21 +259,13 @@ export function AdminDashboard() {
             <BrandMark size="sm" />
           </div>
 
-          <Link
-            href="/lab"
-            className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] hover:border-[var(--jx-accent)]/50 inline-flex items-center gap-1.5"
-          >
-            <FlaskConical className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
-            <span>Engine Lab</span>
-          </Link>
-
           <button
             type="button"
-            onClick={handleRefreshAll}
+            onClick={() => setRefreshSignal((s) => s + 1)}
             aria-label="Refresh admin data"
-            className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] hover:border-[var(--jx-accent)]/50 inline-flex items-center gap-1.5"
+            className="min-h-[42px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] hover:border-[var(--jx-accent)]/50 inline-flex items-center gap-1.5"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${dataLoading || overviewAi.refreshing ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${dataLoading ? 'animate-spin' : ''}`} />
             <span>Refresh</span>
           </button>
 
@@ -374,39 +273,48 @@ export function AdminDashboard() {
             type="button"
             onClick={() => void handleMarkAllReviewed()}
             disabled={markingReviewed}
-            className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] hover:border-[var(--jx-accent)]/50 inline-flex items-center gap-1.5 disabled:opacity-60"
+            className="min-h-[42px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] hover:border-[var(--jx-accent)]/50 inline-flex items-center gap-1.5 disabled:opacity-60"
           >
             {markingReviewed ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
             ) : (
               <CheckCheck className="w-3.5 h-3.5 text-emerald-500" />
             )}
-            <span className="hidden sm:inline">Mark all reviewed</span>
+            <span>Mark all reviewed</span>
           </button>
 
           <button
             type="button"
             onClick={() => void handleLogoutAdmin()}
             disabled={loggingOut}
-            className="min-h-[44px] px-3.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs font-semibold text-rose-500 dark:text-rose-400 hover:bg-rose-500/15 inline-flex items-center gap-1.5 disabled:opacity-60"
+            className="min-h-[42px] px-3.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs font-semibold text-rose-500 dark:text-rose-400 hover:bg-rose-500/15 inline-flex items-center gap-1.5 disabled:opacity-60"
           >
             {loggingOut ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
             ) : (
               <LogOut className="w-3.5 h-3.5" />
             )}
-            <span className="hidden sm:inline">Log out</span>
+            <span>Log out of Admin</span>
           </button>
         </div>
       </header>
 
-      {/* Horizontally scrollable tab bar */}
-      <nav
+      {/* Overview KPI Strip */}
+      <AdminOverviewStrip users={users} trend={trend} loading={dataLoading} />
+
+      {/* Section Tabs */}
+      <div
         role="tablist"
         aria-label="Admin sections"
-        className="flex gap-1 overflow-x-auto border-b border-[var(--jx-border)] -mx-1 px-1"
+        className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)]"
       >
-        {tabs.map((tab) => {
+        {(
+          [
+            { id: 'feed', label: 'Error Feed', icon: Activity },
+            { id: 'users', label: `Users (${users.length})`, icon: Users },
+            { id: 'models', label: 'Model Health', icon: Cpu },
+          ] as const
+        ).map((tab) => {
           const Icon = tab.icon;
           const active = activeTab === tab.id;
           return (
@@ -415,70 +323,36 @@ export function AdminDashboard() {
               type="button"
               role="tab"
               aria-selected={active}
-              onClick={() => selectTab(tab.id)}
-              className={`relative shrink-0 min-h-[44px] px-3.5 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)] ${
+              onClick={() => setActiveTab(tab.id)}
+              className={`min-h-[42px] px-3 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
                 active
-                  ? 'text-[var(--jx-text)]'
+                  ? 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] border border-[var(--jx-border)]'
                   : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
               }`}
             >
               <Icon className={`w-3.5 h-3.5 ${active ? 'text-[var(--jx-accent)]' : ''}`} />
-              <span className="tabular-nums">{tab.label}</span>
-              {tab.dot && (
-                <span
-                  aria-label={`${unreviewedErrors24h} unreviewed errors`}
-                  className="w-2 h-2 rounded-full bg-rose-500 shrink-0"
-                />
-              )}
-              {active && (
-                <span className="absolute left-2 right-2 bottom-0 h-0.5 rounded-full bg-[var(--jx-accent)]" />
-              )}
+              <span className="truncate tabular-nums">{tab.label}</span>
             </button>
           );
         })}
-      </nav>
+      </div>
 
-      {/* Lazy-mounted active tab */}
-      {activeTab === 'overview' && (
-        <AdminOverviewTab
-          users={users}
-          trend={trend}
-          baseLoading={dataLoading}
-          aiOverview={overviewAi.data}
-          aiLoading={overviewAi.loading}
-          aiErrorReason={overviewAi.errorReason}
-          onRetryAi={overviewAi.refresh}
-          onJumpToLogs={jumpToLogs}
-        />
-      )}
-
-      {activeTab === 'ai' && (
-        <AdminAiTab
-          active={activeTab === 'ai'}
-          refreshSignal={refreshSignal}
-          onJumpToLogs={jumpToLogs}
-        />
-      )}
-
-      {activeTab === 'logs' && (
+      {/* Active Section */}
+      {activeTab === 'feed' && (
         <AdminLogFeed
           refreshSignal={refreshSignal}
-          preset={logPreset}
           onRealtimeInsert={handleRealtimeInsert}
-          onReviewedChanged={() => setRefreshSignal((s) => s + 1)}
         />
       )}
-
       {activeTab === 'users' && (
-        <AdminUsersTable
-          users={users}
-          loading={dataLoading}
-          onViewUserLogs={(uid) => jumpToLogs({ userId: uid })}
-        />
+        <AdminUsersTable users={users} loading={dataLoading} />
       )}
-
-      {activeTab === 'system' && (
-        <AdminSystemTab active={activeTab === 'system'} />
+      {activeTab === 'models' && (
+        <AdminModelHealthPanel
+          recentLogs={recentLogs}
+          refreshSignal={refreshSignal}
+          onRealtimeInsert={handleRealtimeInsert}
+        />
       )}
     </div>
   );

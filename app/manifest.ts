@@ -5,7 +5,7 @@ export default function manifest(): MetadataRoute.Manifest {
     id: '/',
     name: 'JEXRA — AI Video Studio',
     short_name: 'JEXRA',
-    description: 'Mobile-first AI video studio powered by your own Gemini API key (BYOK).',
+    description: 'Mobile-first AI video studio powered by your own AI key (BYOK).',
     start_url: '/',
     scope: '/',
     display: 'standalone',

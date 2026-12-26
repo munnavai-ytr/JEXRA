@@ -107,7 +107,7 @@ export function AuthView({ initialEmail = '' }: { initialEmail?: string }) {
           {mode === 'signin' ? 'Welcome back to your studio' : 'Create your JEXRA account'}
         </h1>
         <p className="mt-1.5 text-sm text-zinc-600 dark:text-zinc-400">
-          Your Gemini API key stays encrypted on this device. Projects sync to your account.
+          Your AI key stays encrypted on this device. Projects sync to your account.
         </p>
 
         {/* Segmented Auth Mode Switch */}

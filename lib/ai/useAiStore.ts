@@ -1,271 +1,441 @@
-'use client';
-
 import { create } from 'zustand';
+import { createChatClient } from './client';
 import {
-  ACTIVE_STORAGE_KEY,
-  type KeyMetaPatch,
-  type SaveKeyInput,
-  keyVault,
-  migrateFromLegacyOpenRouter,
-} from './keyVault.ts';
-import type { SavedKey } from './types.ts';
+  deleteKey as defaultDeleteKey,
+  extractLast4,
+  KeyMeta,
+  readKey as defaultReadKey,
+  saveKey as defaultSaveKey,
+} from './keyVault';
+import { getProviderById, normalizeBaseUrl } from './providers';
+import type { ChatClient, ModelInfo } from './types';
+import { createTrackedClient } from './usageLedger';
 
-interface PersistedActiveState {
+export type { KeyMeta } from './keyVault';
+
+export const AI_STORE_STORAGE_KEY = 'jexra_ai_v1';
+export const MODEL_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+export const MAX_CACHED_MODELS_PER_KEY = 500;
+
+export interface CachedModelList {
+  at: number;
+  models: ModelInfo[];
+}
+
+export interface PersistedAiState {
+  keys: KeyMeta[];
   activeKeyId: string | null;
-  lastModelId: string | null;
+  modelByKey: Record<string, string>;
+  favoriteModels: string[];
+  modelCache: Record<string, CachedModelList>;
 }
 
-function readPersistedActive(): PersistedActiveState {
-  if (typeof window === 'undefined') {
-    return { activeKeyId: null, lastModelId: null };
-  }
-  try {
-    const raw = window.localStorage.getItem(ACTIVE_STORAGE_KEY);
-    if (!raw) return { activeKeyId: null, lastModelId: null };
-    const parsed = JSON.parse(raw) as Partial<PersistedActiveState>;
-    return {
-      activeKeyId: typeof parsed.activeKeyId === 'string' ? parsed.activeKeyId : null,
-      lastModelId: typeof parsed.lastModelId === 'string' ? parsed.lastModelId : null,
-    };
-  } catch {
-    return { activeKeyId: null, lastModelId: null };
-  }
+export interface AddKeyInput {
+  id?: string;
+  providerId: string;
+  label?: string;
+  baseUrl?: string;
+  plaintext: string;
+  model?: string;
+  lastTestOk?: boolean;
 }
 
-function writePersistedActive(state: PersistedActiveState): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(ACTIVE_STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    // ignore quota errors
-  }
-}
-
-export interface AiStoreState {
-  keys: SavedKey[];
-  /** True when a saved key currently lacks its secret (e.g. session-only after reopening app). */
-  missingSecrets: Record<string, boolean>;
-  activeKeyId: string | null;
-  lastModelId: string | null;
+export interface AiStoreState extends PersistedAiState {
   hydrated: boolean;
-  hydrating: boolean;
-  sessionOnlyFallback: boolean;
-  hydrate: () => Promise<void>;
-  refreshKeys: () => Promise<void>;
-  setActiveKey: (keyId: string | null, modelId?: string | null) => void;
-  setActiveModel: (modelId: string) => void;
-  addKey: (input: SaveKeyInput, makeActive?: boolean) => Promise<SavedKey>;
-  replaceKeySecret: (id: string, rawSecret: string, remember?: boolean) => Promise<SavedKey | null>;
-  updateKeyMeta: (id: string, patch: KeyMetaPatch) => Promise<SavedKey | null>;
-  deleteKey: (id: string) => Promise<void>;
-  removeAllKeys: () => Promise<void>;
-  recordTest: (
+  hydrate: () => void;
+  addKey: (input: AddKeyInput) => Promise<KeyMeta>;
+  updateKeyMeta: (
     id: string,
-    result: { ok: boolean; modelCount?: number; error?: string }
-  ) => Promise<SavedKey | null>;
-  touchKeyUsed: (id: string, modelId?: string) => Promise<SavedKey | null>;
+    partial: Partial<Pick<KeyMeta, 'label' | 'lastTestOk' | 'lastUsedAt' | 'baseUrl'>>
+  ) => void;
+  removeKey: (id: string) => Promise<void>;
+  setActiveKey: (id: string | null) => void;
+  setModel: (keyId: string, modelId: string) => void;
+  toggleFavorite: (modelId: string) => void;
+  setCachedModels: (keyId: string, models: ModelInfo[], at?: number) => void;
+  getCachedModels: (keyId: string, now?: number) => ModelInfo[] | null;
+  refreshModels: (keyId: string, signal?: AbortSignal) => Promise<ModelInfo[]>;
+  getActiveClient: () => Promise<{ client: ChatClient; model: string; keyId: string } | null>;
 }
 
-async function loadKeysAndSecretFlags(): Promise<{
-  keys: SavedKey[];
-  missingSecrets: Record<string, boolean>;
-}> {
-  const keys = await keyVault.list();
-  const missingSecrets: Record<string, boolean> = {};
-  await Promise.all(
-    keys.map(async (k) => {
-      const present = await keyVault.hasSecret(k.id);
-      if (!present) missingSecrets[k.id] = true;
-    })
-  );
-  return { keys, missingSecrets };
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
 }
 
-export const useAiStore = create<AiStoreState>((set, get) => ({
+export interface AiStoreDeps {
+  vault?: {
+    saveKey: (meta: KeyMeta, plaintext: string) => Promise<void>;
+    readKey: (id: string) => Promise<string | null>;
+    deleteKey: (id: string) => Promise<void>;
+  };
+  storage?: StorageLike | null;
+  now?: () => number;
+  fetchImpl?: typeof fetch;
+  makeId?: () => string;
+}
+
+const EMPTY_PERSISTED: PersistedAiState = {
   keys: [],
-  missingSecrets: {},
   activeKeyId: null,
-  lastModelId: null,
-  hydrated: false,
-  hydrating: false,
-  sessionOnlyFallback: false,
+  modelByKey: {},
+  favoriteModels: [],
+  modelCache: {},
+};
 
-  async hydrate() {
-    if (get().hydrating) return;
-    set({ hydrating: true });
-    try {
-      const persisted = readPersistedActive();
-      const migration = await migrateFromLegacyOpenRouter(keyVault);
-      const { keys, missingSecrets } = await loadKeysAndSecretFlags();
+function defaultStorage(): StorageLike | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
 
-      let activeKeyId = persisted.activeKeyId;
-      let lastModelId = persisted.lastModelId;
+function defaultMakeId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `key_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
 
-      if (migration.migrated && migration.key && !activeKeyId) {
-        activeKeyId = migration.key.id;
-        lastModelId = migration.modelId ?? migration.key.lastModelId ?? null;
-      }
-
-      if (activeKeyId && !keys.some((k) => k.id === activeKeyId)) {
-        activeKeyId = null;
-        lastModelId = null;
-      }
-      if (!activeKeyId && keys.length > 0) {
-        const firstReady = keys.find((k) => !missingSecrets[k.id]) ?? keys[0];
-        activeKeyId = firstReady.id;
-        lastModelId = firstReady.lastModelId ?? lastModelId;
-      }
-
-      writePersistedActive({ activeKeyId, lastModelId });
-      set({
-        keys,
-        missingSecrets,
-        activeKeyId,
-        lastModelId,
-        hydrated: true,
-        hydrating: false,
-        sessionOnlyFallback: keyVault.isSessionOnlyFallback(),
-      });
-    } catch {
-      set({
-        hydrated: true,
-        hydrating: false,
-        sessionOnlyFallback: keyVault.isSessionOnlyFallback(),
-      });
+function readPersisted(storage: StorageLike | null): PersistedAiState {
+  if (!storage) return { ...EMPTY_PERSISTED, keys: [], modelByKey: {}, favoriteModels: [], modelCache: {} };
+  try {
+    const raw = storage.getItem(AI_STORE_STORAGE_KEY);
+    if (!raw) return { ...EMPTY_PERSISTED, keys: [], modelByKey: {}, favoriteModels: [], modelCache: {} };
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') {
+      return { ...EMPTY_PERSISTED, keys: [], modelByKey: {}, favoriteModels: [], modelCache: {} };
     }
-  },
+    const obj = parsed as Record<string, unknown>;
 
-  async refreshKeys() {
-    const { keys, missingSecrets } = await loadKeysAndSecretFlags();
-    let { activeKeyId, lastModelId } = get();
-    if (activeKeyId && !keys.some((k) => k.id === activeKeyId)) {
-      activeKeyId = keys[0]?.id ?? null;
-      lastModelId = keys[0]?.lastModelId ?? null;
-      writePersistedActive({ activeKeyId, lastModelId });
+    const keys: KeyMeta[] = Array.isArray(obj.keys)
+      ? obj.keys.filter((k): k is KeyMeta => {
+          if (!k || typeof k !== 'object') return false;
+          const m = k as Record<string, unknown>;
+          return (
+            typeof m.id === 'string' &&
+            typeof m.providerId === 'string' &&
+            typeof m.label === 'string' &&
+            typeof m.last4 === 'string' &&
+            typeof m.createdAt === 'number'
+          );
+        })
+      : [];
+
+    const validIds = new Set(keys.map((k) => k.id));
+    const activeKeyId =
+      typeof obj.activeKeyId === 'string' && validIds.has(obj.activeKeyId)
+        ? obj.activeKeyId
+        : keys[0]?.id ?? null;
+
+    const modelByKey: Record<string, string> = {};
+    if (obj.modelByKey && typeof obj.modelByKey === 'object') {
+      for (const [k, v] of Object.entries(obj.modelByKey as Record<string, unknown>)) {
+        if (validIds.has(k) && typeof v === 'string' && v.trim()) {
+          modelByKey[k] = v.trim();
+        }
+      }
     }
-    set({
-      keys,
-      missingSecrets,
-      activeKeyId,
-      lastModelId,
-      sessionOnlyFallback: keyVault.isSessionOnlyFallback(),
-    });
-  },
 
-  setActiveKey(keyId, modelId) {
-    const keys = get().keys;
-    const found = keyId ? keys.find((k) => k.id === keyId) : undefined;
-    const nextModel =
-      modelId !== undefined
-        ? modelId
-        : found?.lastModelId ?? found?.manualModelId ?? null;
-    const next: PersistedActiveState = {
-      activeKeyId: found ? found.id : null,
-      lastModelId: found ? nextModel : null,
+    const favoriteModels = Array.isArray(obj.favoriteModels)
+      ? obj.favoriteModels.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+      : [];
+
+    const modelCache: Record<string, CachedModelList> = {};
+    if (obj.modelCache && typeof obj.modelCache === 'object') {
+      for (const [k, v] of Object.entries(obj.modelCache as Record<string, unknown>)) {
+        if (!validIds.has(k) || !v || typeof v !== 'object') continue;
+        const entry = v as Record<string, unknown>;
+        if (typeof entry.at === 'number' && Array.isArray(entry.models)) {
+          modelCache[k] = {
+            at: entry.at,
+            models: (entry.models as ModelInfo[]).slice(0, MAX_CACHED_MODELS_PER_KEY),
+          };
+        }
+      }
+    }
+
+    return { keys, activeKeyId, modelByKey, favoriteModels, modelCache };
+  } catch {
+    return { ...EMPTY_PERSISTED, keys: [], modelByKey: {}, favoriteModels: [], modelCache: {} };
+  }
+}
+
+function writePersisted(storage: StorageLike | null, state: PersistedAiState): void {
+  if (!storage) return;
+  try {
+    const safePayload: PersistedAiState = {
+      keys: state.keys.map((k) => ({
+        id: k.id,
+        providerId: k.providerId,
+        label: k.label,
+        baseUrl: k.baseUrl,
+        last4: k.last4,
+        createdAt: k.createdAt,
+        lastUsedAt: k.lastUsedAt,
+        lastTestOk: k.lastTestOk,
+      })),
+      activeKeyId: state.activeKeyId,
+      modelByKey: state.modelByKey,
+      favoriteModels: state.favoriteModels,
+      modelCache: state.modelCache,
     };
-    writePersistedActive(next);
-    set(next);
-  },
+    storage.setItem(AI_STORE_STORAGE_KEY, JSON.stringify(safePayload));
+  } catch {
+    // Ignore quota or blocked-storage errors
+  }
+}
 
-  setActiveModel(modelId) {
-    const trimmed = modelId.trim();
-    const activeKeyId = get().activeKeyId;
-    writePersistedActive({ activeKeyId, lastModelId: trimmed || null });
-    set({ lastModelId: trimmed || null });
-    if (activeKeyId && trimmed) {
-      void keyVault.updateMeta(activeKeyId, { lastModelId: trimmed }).then((updated) => {
-        if (!updated) return;
-        set((s) => ({
-          keys: s.keys.map((k) => (k.id === updated.id ? updated : k)),
-        }));
+function resolveProviderConfig(meta: KeyMeta) {
+  const known = getProviderById(meta.providerId);
+  if (known && meta.providerId !== 'custom') {
+    return known;
+  }
+  return {
+    id: meta.providerId,
+    baseUrl: normalizeBaseUrl(meta.baseUrl || ''),
+  };
+}
+
+export function createAiStore(deps: AiStoreDeps = {}) {
+  const vault = deps.vault ?? {
+    saveKey: defaultSaveKey,
+    readKey: defaultReadKey,
+    deleteKey: defaultDeleteKey,
+  };
+  const nowFn = deps.now ?? (() => Date.now());
+  const makeId = deps.makeId ?? defaultMakeId;
+  const resolveStorage = () => (deps.storage !== undefined ? deps.storage : defaultStorage());
+
+  const persistFrom = (state: AiStoreState) => {
+    writePersisted(resolveStorage(), state);
+  };
+
+  return create<AiStoreState>((set, get) => ({
+    ...EMPTY_PERSISTED,
+    hydrated: false,
+
+    hydrate: () => {
+      const loaded = readPersisted(resolveStorage());
+      set({
+        ...loaded,
+        hydrated: true,
       });
-    }
-  },
+    },
 
-  async addKey(input, makeActive = true) {
-    const saved = await keyVault.save(input);
-    const { keys, missingSecrets } = await loadKeysAndSecretFlags();
-    const current = get();
-    const shouldActivate = makeActive || !current.activeKeyId;
-    const activeKeyId = shouldActivate ? saved.id : current.activeKeyId;
-    const lastModelId = shouldActivate
-      ? saved.lastModelId ?? saved.manualModelId ?? null
-      : current.lastModelId;
-    writePersistedActive({ activeKeyId, lastModelId });
-    set({
-      keys,
-      missingSecrets,
-      activeKeyId,
-      lastModelId,
-      sessionOnlyFallback: keyVault.isSessionOnlyFallback(),
-    });
-    return saved;
-  },
+    addKey: async (input: AddKeyInput) => {
+      const trimmedSecret = input.plaintext.trim();
+      const providerDef = getProviderById(input.providerId);
+      const defaultLabel = providerDef ? providerDef.name : 'Custom key';
+      const meta: KeyMeta = {
+        id: input.id || makeId(),
+        providerId: input.providerId,
+        label: (input.label || '').trim() || defaultLabel,
+        baseUrl: input.baseUrl ? normalizeBaseUrl(input.baseUrl) : undefined,
+        last4: extractLast4(trimmedSecret),
+        createdAt: nowFn(),
+        lastTestOk: input.lastTestOk,
+      };
 
-  async replaceKeySecret(id, rawSecret, remember) {
-    const updated = await keyVault.replaceSecret(id, rawSecret, remember);
-    if (!updated) return null;
-    const { keys, missingSecrets } = await loadKeysAndSecretFlags();
-    set({
-      keys,
-      missingSecrets,
-      sessionOnlyFallback: keyVault.isSessionOnlyFallback(),
-    });
-    return updated;
-  },
+      await vault.saveKey(meta, trimmedSecret);
 
-  async updateKeyMeta(id, patch) {
-    const updated = await keyVault.updateMeta(id, patch);
-    if (!updated) return null;
-    set((s) => ({
-      keys: s.keys.map((k) => (k.id === updated.id ? updated : k)),
-    }));
-    return updated;
-  },
+      set((state) => {
+        const nextKeys = [...state.keys, meta];
+        const nextActive = state.activeKeyId ?? meta.id;
+        const nextModelByKey = { ...state.modelByKey };
+        if (input.model && input.model.trim()) {
+          nextModelByKey[meta.id] = input.model.trim();
+        }
+        const nextState: AiStoreState = {
+          ...state,
+          keys: nextKeys,
+          activeKeyId: nextActive,
+          modelByKey: nextModelByKey,
+        };
+        persistFrom(nextState);
+        return {
+          keys: nextKeys,
+          activeKeyId: nextActive,
+          modelByKey: nextModelByKey,
+        };
+      });
 
-  async deleteKey(id) {
-    await keyVault.remove(id);
-    const { keys, missingSecrets } = await loadKeysAndSecretFlags();
-    let { activeKeyId, lastModelId } = get();
-    if (activeKeyId === id) {
-      const next = keys.find((k) => !missingSecrets[k.id]) ?? keys[0] ?? null;
-      activeKeyId = next ? next.id : null;
-      lastModelId = next ? next.lastModelId ?? next.manualModelId ?? null : null;
-      writePersistedActive({ activeKeyId, lastModelId });
-    }
-    set({ keys, missingSecrets, activeKeyId, lastModelId });
-  },
+      return meta;
+    },
 
-  async removeAllKeys() {
-    await keyVault.removeAll();
-    writePersistedActive({ activeKeyId: null, lastModelId: null });
-    set({
-      keys: [],
-      missingSecrets: {},
-      activeKeyId: null,
-      lastModelId: null,
-    });
-  },
+    updateKeyMeta: (id, partial) => {
+      set((state) => {
+        const nextKeys = state.keys.map((k) =>
+          k.id === id
+            ? {
+                ...k,
+                ...partial,
+                baseUrl:
+                  partial.baseUrl !== undefined
+                    ? partial.baseUrl
+                      ? normalizeBaseUrl(partial.baseUrl)
+                      : undefined
+                    : k.baseUrl,
+              }
+            : k
+        );
+        const nextState: AiStoreState = { ...state, keys: nextKeys };
+        persistFrom(nextState);
+        return { keys: nextKeys };
+      });
+    },
 
-  async recordTest(id, result) {
-    const updated = await keyVault.markTest(id, result);
-    if (!updated) return null;
-    set((s) => ({
-      keys: s.keys.map((k) => (k.id === updated.id ? updated : k)),
-    }));
-    return updated;
-  },
+    removeKey: async (id) => {
+      await vault.deleteKey(id);
+      set((state) => {
+        const nextKeys = state.keys.filter((k) => k.id !== id);
+        const nextActive =
+          state.activeKeyId === id ? nextKeys[0]?.id ?? null : state.activeKeyId;
+        const nextModelByKey = { ...state.modelByKey };
+        delete nextModelByKey[id];
+        const nextCache = { ...state.modelCache };
+        delete nextCache[id];
 
-  async touchKeyUsed(id, modelId) {
-    const updated = await keyVault.touchUsed(id, modelId);
-    if (!updated) return null;
-    set((s) => ({
-      keys: s.keys.map((k) => (k.id === updated.id ? updated : k)),
-      ...(s.activeKeyId === id && modelId ? { lastModelId: modelId } : {}),
-    }));
-    if (get().activeKeyId === id && modelId) {
-      writePersistedActive({ activeKeyId: id, lastModelId: modelId });
-    }
-    return updated;
-  },
-}));
+        const nextState: AiStoreState = {
+          ...state,
+          keys: nextKeys,
+          activeKeyId: nextActive,
+          modelByKey: nextModelByKey,
+          modelCache: nextCache,
+        };
+        persistFrom(nextState);
+        return {
+          keys: nextKeys,
+          activeKeyId: nextActive,
+          modelByKey: nextModelByKey,
+          modelCache: nextCache,
+        };
+      });
+    },
+
+    setActiveKey: (id) => {
+      set((state) => {
+        if (id !== null && !state.keys.some((k) => k.id === id)) {
+          return state;
+        }
+        const nextState: AiStoreState = { ...state, activeKeyId: id };
+        persistFrom(nextState);
+        return { activeKeyId: id };
+      });
+    },
+
+    setModel: (keyId, modelId) => {
+      const clean = modelId.trim();
+      if (!clean) return;
+      set((state) => {
+        const nextModelByKey = { ...state.modelByKey, [keyId]: clean };
+        const nextState: AiStoreState = { ...state, modelByKey: nextModelByKey };
+        persistFrom(nextState);
+        return { modelByKey: nextModelByKey };
+      });
+    },
+
+    toggleFavorite: (modelId) => {
+      const clean = modelId.trim();
+      if (!clean) return;
+      set((state) => {
+        const exists = state.favoriteModels.includes(clean);
+        const nextFavs = exists
+          ? state.favoriteModels.filter((m) => m !== clean)
+          : [clean, ...state.favoriteModels];
+        const nextState: AiStoreState = { ...state, favoriteModels: nextFavs };
+        persistFrom(nextState);
+        return { favoriteModels: nextFavs };
+      });
+    },
+
+    setCachedModels: (keyId, models, at = nowFn()) => {
+      const capped = models.slice(0, MAX_CACHED_MODELS_PER_KEY);
+      set((state) => {
+        const nextCache = {
+          ...state.modelCache,
+          [keyId]: { at, models: capped },
+        };
+        const nextState: AiStoreState = { ...state, modelCache: nextCache };
+        persistFrom(nextState);
+        return { modelCache: nextCache };
+      });
+    },
+
+    getCachedModels: (keyId, now = nowFn()) => {
+      const entry = get().modelCache[keyId];
+      if (!entry) return null;
+      if (now - entry.at > MODEL_CACHE_TTL_MS) return null;
+      return entry.models;
+    },
+
+    refreshModels: async (keyId, signal) => {
+      const meta = get().keys.find((k) => k.id === keyId);
+      if (!meta) return [];
+      const plaintext = await vault.readKey(keyId);
+      if (!plaintext) {
+        throw new Error('Could not decrypt this key on this device.');
+      }
+
+      const client = createChatClient({
+        provider: resolveProviderConfig(meta),
+        apiKey: plaintext,
+        fetchImpl: deps.fetchImpl,
+        now: nowFn,
+      });
+
+      const models = await client.listModels(signal);
+      get().setCachedModels(keyId, models, nowFn());
+      get().updateKeyMeta(keyId, { lastTestOk: true });
+
+      if (!get().modelByKey[keyId] && models.length > 0) {
+        get().setModel(keyId, models[0].id);
+      }
+
+      return models;
+    },
+
+    getActiveClient: async () => {
+      const state = get();
+      const activeId = state.activeKeyId;
+      if (!activeId) return null;
+      const meta = state.keys.find((k) => k.id === activeId);
+      if (!meta) return null;
+
+      const plaintext = await vault.readKey(meta.id);
+      if (!plaintext) return null;
+
+      const rawClient = createChatClient({
+        provider: resolveProviderConfig(meta),
+        apiKey: plaintext,
+        fetchImpl: deps.fetchImpl,
+        now: nowFn,
+      });
+
+      const client = createTrackedClient(rawClient, { keyId: meta.id, now: nowFn });
+      const cachedModels = state.getCachedModels(meta.id);
+      const model = state.modelByKey[meta.id] || cachedModels?.[0]?.id || '';
+
+      state.updateKeyMeta(meta.id, { lastUsedAt: nowFn() });
+
+      return {
+        client,
+        model,
+        keyId: meta.id,
+      };
+    },
+  }));
+}
+
+export const useAiStore = createAiStore();
+
+export function getActiveClient(): Promise<{
+  client: ChatClient;
+  model: string;
+  keyId: string;
+} | null> {
+  return useAiStore.getState().getActiveClient();
+}
