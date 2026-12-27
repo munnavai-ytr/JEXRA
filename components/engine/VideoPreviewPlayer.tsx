@@ -62,6 +62,7 @@ export interface VideoPreviewPlayerProps {
   muted?: boolean;
   forcePause?: boolean;
   sleep?: boolean;
+  minimalControls?: boolean;
 }
 
 interface HudStats {
@@ -128,6 +129,7 @@ export function VideoPreviewPlayer({
   muted: mutedProp = false,
   forcePause = false,
   sleep = false,
+  minimalControls = false,
 }: VideoPreviewPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -1093,9 +1095,11 @@ export function VideoPreviewPlayer({
             <span>
               {formatClock(clampedTime)} / {formatClock(spec.meta.durationSec)}
             </span>
-            <span>
-              {QUALITY_TIERS[quality].width}×{QUALITY_TIERS[quality].height}
-            </span>
+            {!minimalControls && (
+              <span>
+                {QUALITY_TIERS[quality].width}×{QUALITY_TIERS[quality].height}
+              </span>
+            )}
           </div>
         </div>
 
@@ -1105,7 +1109,9 @@ export function VideoPreviewPlayer({
             type="button"
             disabled={controlsDisabled}
             onClick={handleTogglePlay}
-            className="min-h-[44px] min-w-[84px] px-4 rounded-xl jexra-gradient text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-40"
+            className={`min-h-[44px] px-4 rounded-xl jexra-gradient text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-40 ${
+              minimalControls ? 'w-full' : 'min-w-[84px]'
+            }`}
           >
             {safeGfx ? (
               <>
@@ -1120,147 +1126,153 @@ export function VideoPreviewPlayer({
             )}
           </button>
 
-          <button
-            type="button"
-            disabled={isSleeping}
-            aria-pressed={loop}
-            onClick={() => setLoop((v) => !v)}
-            className={`min-h-[44px] min-w-[44px] px-3 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-40 ${
-              loop
-                ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]/15 text-[var(--jx-text)]'
-                : 'border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-[var(--jx-text-2)]'
-            }`}
-          >
-            <Repeat className="w-3.5 h-3.5" />
-            <span>Loop</span>
-          </button>
+          {!minimalControls && (
+            <>
+              <button
+                type="button"
+                disabled={isSleeping}
+                aria-pressed={loop}
+                onClick={() => setLoop((v) => !v)}
+                className={`min-h-[44px] min-w-[44px] px-3 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-40 ${
+                  loop
+                    ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]/15 text-[var(--jx-text)]'
+                    : 'border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-[var(--jx-text-2)]'
+                }`}
+              >
+                <Repeat className="w-3.5 h-3.5" />
+                <span>Loop</span>
+              </button>
 
-          <button
-            type="button"
-            disabled={isSleeping}
-            onClick={() => setSpeed((s) => (s === 1 ? 0.5 : 1))}
-            className="min-h-[44px] min-w-[52px] px-3 rounded-xl border border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-xs font-mono font-semibold text-[var(--jx-text)] disabled:opacity-40"
-          >
-            {speed}×
-          </button>
+              <button
+                type="button"
+                disabled={isSleeping}
+                onClick={() => setSpeed((s) => (s === 1 ? 0.5 : 1))}
+                className="min-h-[44px] min-w-[52px] px-3 rounded-xl border border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-xs font-mono font-semibold text-[var(--jx-text)] disabled:opacity-40"
+              >
+                {speed}×
+              </button>
 
-          {voiceUrl && (
-            <button
-              type="button"
-              disabled={isSleeping}
-              aria-label={effectiveMuted ? 'Unmute voice' : 'Mute voice'}
-              aria-pressed={effectiveMuted}
-              onClick={() => setLocalMuted((m) => !m)}
-              className={`min-h-[44px] min-w-[44px] px-3 rounded-xl border text-xs font-medium inline-flex items-center justify-center disabled:opacity-40 ${
-                effectiveMuted
-                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-500'
-                  : 'border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-[var(--jx-text)]'
-              }`}
-            >
-              {effectiveMuted ? (
-                <VolumeX className="w-4 h-4" />
-              ) : (
-                <Volume2 className="w-4 h-4" />
-              )}
-            </button>
-          )}
-
-          <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--jx-text-2)] ml-auto">
-            <span className="sr-only">Quality</span>
-            <select
-              aria-label="Render quality"
-              disabled={isSleeping}
-              value={quality}
-              onChange={(e) => setQuality(e.target.value as RenderQuality)}
-              className="min-h-[44px] rounded-xl border border-[var(--jx-border)] bg-[var(--jx-surface-2)] px-2.5 text-xs font-medium text-[var(--jx-text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] disabled:opacity-40"
-            >
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-            </select>
-          </label>
-
-          <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--jx-text-2)]">
-            <span className="sr-only">Look</span>
-            <select
-              aria-label="Render look"
-              disabled={isSleeping}
-              value={look}
-              onChange={(e) => setLook(e.target.value as RenderLook)}
-              className="min-h-[44px] rounded-xl border border-[var(--jx-border)] bg-[var(--jx-surface-2)] px-2.5 text-xs font-medium text-[var(--jx-text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] disabled:opacity-40"
-            >
-              <option value="standard">Standard</option>
-              <option value="toon">Toon</option>
-            </select>
-          </label>
-        </div>
-
-        {/* Collapsible Stats HUD (collapsed by default in Safe graphics mode) */}
-        <div className="pt-2 border-t border-[var(--jx-border)] space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            {safeGfx ? (
-              <span className="text-[11px] text-[var(--jx-text-3)]">
-                Safe graphics mode active (one frame per tap)
-              </span>
-            ) : (
-              <span className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
-                Render stats
-              </span>
-            )}
-            <button
-              type="button"
-              aria-expanded={hudExpanded}
-              onClick={() => setHudExpanded((v) => !v)}
-              className="text-[11px] font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] min-h-[28px] px-2 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)]"
-            >
-              {hudExpanded ? 'Hide stats' : 'Show stats'}
-            </button>
-          </div>
-
-          {hudExpanded && (
-            <div className="grid grid-cols-3 sm:grid-cols-5 gap-2 text-[11px] font-mono tabular-nums">
-              <div className="min-w-0">
-                <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
-                  FPS
-                </p>
-                <p className="text-[var(--jx-text)]">{stats.fps}</p>
-              </div>
-              <div className="min-w-0">
-                <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
-                  cpu ms
-                </p>
-                <p className="text-[var(--jx-text)]">{stats.msPerFrame.toFixed(1)}</p>
-              </div>
-              <div className="min-w-0">
-                <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
-                  Calls
-                </p>
-                <p className="text-[var(--jx-text)]" title="Total calls / incoming scene pass calls">
-                  {stats.calls} / {stats.scenePassCalls}
-                </p>
-              </div>
-              <div className="min-w-0">
-                <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
-                  Tris
-                </p>
-                <p
-                  className="text-[var(--jx-text)]"
-                  title={`Incoming scene pass: ${stats.scenePassTriangles.toLocaleString()} tris`}
+              {voiceUrl && (
+                <button
+                  type="button"
+                  disabled={isSleeping}
+                  aria-label={effectiveMuted ? 'Unmute voice' : 'Mute voice'}
+                  aria-pressed={effectiveMuted}
+                  onClick={() => setLocalMuted((m) => !m)}
+                  className={`min-h-[44px] min-w-[44px] px-3 rounded-xl border text-xs font-medium inline-flex items-center justify-center disabled:opacity-40 ${
+                    effectiveMuted
+                      ? 'border-amber-500/40 bg-amber-500/10 text-amber-500'
+                      : 'border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-[var(--jx-text)]'
+                  }`}
                 >
-                  {stats.triangles.toLocaleString()}
-                </p>
-              </div>
-              <div className="min-w-0">
-                <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
-                  Diag
-                </p>
-                <p className={stats.diagnostics > 0 ? 'text-amber-500' : 'text-[var(--jx-text)]'}>
-                  {stats.diagnostics}
-                </p>
-              </div>
-            </div>
+                  {effectiveMuted ? (
+                    <VolumeX className="w-4 h-4" />
+                  ) : (
+                    <Volume2 className="w-4 h-4" />
+                  )}
+                </button>
+              )}
+
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--jx-text-2)] ml-auto">
+                <span className="sr-only">Quality</span>
+                <select
+                  aria-label="Render quality"
+                  disabled={isSleeping}
+                  value={quality}
+                  onChange={(e) => setQuality(e.target.value as RenderQuality)}
+                  className="min-h-[44px] rounded-xl border border-[var(--jx-border)] bg-[var(--jx-surface-2)] px-2.5 text-xs font-medium text-[var(--jx-text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] disabled:opacity-40"
+                >
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                </select>
+              </label>
+
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--jx-text-2)]">
+                <span className="sr-only">Look</span>
+                <select
+                  aria-label="Render look"
+                  disabled={isSleeping}
+                  value={look}
+                  onChange={(e) => setLook(e.target.value as RenderLook)}
+                  className="min-h-[44px] rounded-xl border border-[var(--jx-border)] bg-[var(--jx-surface-2)] px-2.5 text-xs font-medium text-[var(--jx-text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] disabled:opacity-40"
+                >
+                  <option value="standard">Standard</option>
+                  <option value="toon">Toon</option>
+                </select>
+              </label>
+            </>
           )}
         </div>
+
+        {/* Collapsible Stats HUD (shown only when advanced controls are enabled) */}
+        {!minimalControls && (
+          <div className="pt-2 border-t border-[var(--jx-border)] space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              {safeGfx ? (
+                <span className="text-[11px] text-[var(--jx-text-3)]">
+                  Safe graphics mode active (one frame per tap)
+                </span>
+              ) : (
+                <span className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
+                  Render stats
+                </span>
+              )}
+              <button
+                type="button"
+                aria-expanded={hudExpanded}
+                onClick={() => setHudExpanded((v) => !v)}
+                className="text-[11px] font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] min-h-[28px] px-2 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)]"
+              >
+                {hudExpanded ? 'Hide stats' : 'Show stats'}
+              </button>
+            </div>
+
+            {hudExpanded && (
+              <div className="grid grid-cols-3 sm:grid-cols-5 gap-2 text-[11px] font-mono tabular-nums">
+                <div className="min-w-0">
+                  <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
+                    FPS
+                  </p>
+                  <p className="text-[var(--jx-text)]">{stats.fps}</p>
+                </div>
+                <div className="min-w-0">
+                  <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
+                    cpu ms
+                  </p>
+                  <p className="text-[var(--jx-text)]">{stats.msPerFrame.toFixed(1)}</p>
+                </div>
+                <div className="min-w-0">
+                  <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
+                    Calls
+                  </p>
+                  <p className="text-[var(--jx-text)]" title="Total calls / incoming scene pass calls">
+                    {stats.calls} / {stats.scenePassCalls}
+                  </p>
+                </div>
+                <div className="min-w-0">
+                  <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
+                    Tris
+                  </p>
+                  <p
+                    className="text-[var(--jx-text)]"
+                    title={`Incoming scene pass: ${stats.scenePassTriangles.toLocaleString()} tris`}
+                  >
+                    {stats.triangles.toLocaleString()}
+                  </p>
+                </div>
+                <div className="min-w-0">
+                  <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
+                    Diag
+                  </p>
+                  <p className={stats.diagnostics > 0 ? 'text-amber-500' : 'text-[var(--jx-text)]'}>
+                    {stats.diagnostics}
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

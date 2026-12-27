@@ -7,7 +7,14 @@ import {
 } from '@/lib/engine';
 import { ProjectRecord, readProjectScene } from '@/lib/types';
 import type { PackSnapshot } from '@/lib/packs/types';
-import { getPlanStatusLabel, parseStoredPackSnapshot, PLAN_ENGINE_ID } from './projectPlan';
+import {
+  getPlanStatusLabel,
+  parseStoredNarrationScript,
+  parseStoredPackSnapshot,
+  parseStoredVoicePlan,
+  PLAN_ENGINE_ID,
+} from './projectPlan';
+import type { VoicePlanChoice } from './voiceChoice';
 
 export const VIDEO_ENGINE_ID = 'spec-v1' as const;
 
@@ -39,6 +46,8 @@ export interface StoredVideoScene {
   confirmedAt: string;
   build?: StoredBuildMeta;
   pack?: PackSnapshot;
+  voicePlan?: VoicePlanChoice;
+  narrationScript?: string;
 }
 
 function sanitizeBuildMeta(raw: unknown): StoredBuildMeta | undefined {
@@ -116,6 +125,8 @@ export function buildVideoScene(input: {
   confirmedAt: string;
   build?: StoredBuildMeta;
   pack?: PackSnapshot;
+  voicePlan?: VoicePlanChoice;
+  narrationScript?: string;
 }): StoredVideoScene {
   const scene: StoredVideoScene = {
     kind: 'video',
@@ -132,6 +143,14 @@ export function buildVideoScene(input: {
   const validPack = parseStoredPackSnapshot(input.pack);
   if (validPack) {
     scene.pack = validPack;
+  }
+  const validVoicePlan = parseStoredVoicePlan(input.voicePlan);
+  if (validVoicePlan) {
+    scene.voicePlan = validVoicePlan;
+  }
+  const validScript = parseStoredNarrationScript(input.narrationScript);
+  if (validScript) {
+    scene.narrationScript = validScript;
   }
   return scene;
 }
@@ -160,6 +179,8 @@ export function readVideoFromProject(project: ProjectRecord): StoredVideoScene |
 
   const build = sanitizeBuildMeta(raw.build);
   const validPack = parseStoredPackSnapshot(raw.pack);
+  const validVoicePlan = parseStoredVoicePlan(raw.voicePlan);
+  const validScript = parseStoredNarrationScript(raw.narrationScript);
 
   return {
     kind: 'video',
@@ -171,6 +192,8 @@ export function readVideoFromProject(project: ProjectRecord): StoredVideoScene |
     confirmedAt,
     ...(build ? { build } : {}),
     ...(validPack ? { pack: validPack } : {}),
+    ...(validVoicePlan ? { voicePlan: validVoicePlan } : {}),
+    ...(validScript ? { narrationScript: validScript } : {}),
   };
 }
 
@@ -184,6 +207,8 @@ export function buildVideoProjectPayload(input: {
   confirmedAt: string;
   build?: StoredBuildMeta;
   pack?: PackSnapshot;
+  voicePlan?: VoicePlanChoice;
+  narrationScript?: string;
 }) {
   return {
     id: input.id,
@@ -200,6 +225,8 @@ export function buildVideoProjectPayload(input: {
       confirmedAt: input.confirmedAt,
       build: input.build,
       pack: input.pack,
+      voicePlan: input.voicePlan,
+      narrationScript: input.narrationScript,
     }) as unknown as Record<string, unknown>,
     status: 'ready' as const,
   };

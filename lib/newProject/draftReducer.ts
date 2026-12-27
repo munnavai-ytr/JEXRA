@@ -7,6 +7,7 @@ import {
   VideoPlan,
 } from '@/lib/engine/plan';
 import { PackSnapshotSchema, type PackSnapshot } from '@/lib/packs/types';
+import { parseRememberedVoiceChoice, toPlanVoice, type VoiceChoiceMode } from './voiceChoice';
 
 export const DRAFT_STORAGE_KEY = 'jexra_new_project_draft_v1';
 export const MAX_UNDO_VERSIONS = 3;
@@ -18,10 +19,19 @@ export interface PlanErrorBanner {
   action: 'settings_keys' | 'model_picker' | 'retry';
 }
 
+export interface DraftVoiceMeta {
+  assetId: string;
+  fileName: string;
+  durationSec: number;
+}
+
 export interface PersistedDraft {
   projectId?: string;
   idea: string;
   durationPref: DurationPref;
+  voiceChoice?: VoiceChoiceMode;
+  narrationScript?: string;
+  draftVoiceMeta?: DraftVoiceMeta | null;
   plan: VideoPlan | null;
   history: VideoPlan[];
   answers: Record<number, string>;
@@ -36,6 +46,9 @@ export interface NewProjectState {
   projectId?: string;
   idea: string;
   durationPref: DurationPref;
+  voiceChoice: VoiceChoiceMode;
+  narrationScript: string;
+  draftVoiceMeta: DraftVoiceMeta | null;
   plan: VideoPlan | null;
   history: VideoPlan[];
   fixedNotes: string[];
@@ -59,6 +72,9 @@ export const INITIAL_NEW_PROJECT_STATE: NewProjectState = {
   step: 'idea',
   idea: '',
   durationPref: 'auto',
+  voiceChoice: 'ai',
+  narrationScript: '',
+  draftVoiceMeta: null,
   plan: null,
   history: [],
   fixedNotes: [],
@@ -129,6 +145,9 @@ export function fitPlanBeatsToCap(plan: VideoPlan, capSec = PLAN_LIMITS.maxSecon
 export type NewProjectAction =
   | { type: 'SET_IDEA'; idea: string }
   | { type: 'SET_DURATION_PREF'; durationPref: DurationPref }
+  | { type: 'SET_VOICE_CHOICE'; voiceChoice: VoiceChoiceMode }
+  | { type: 'SET_NARRATION_SCRIPT'; script: string }
+  | { type: 'SET_DRAFT_VOICE_META'; meta: DraftVoiceMeta | null }
   | { type: 'START_PLANNING' }
   | { type: 'SET_STAGE'; stage: PlanStage }
   | { type: 'SET_RETRY_NOTICE'; notice: string | null }
@@ -184,6 +203,30 @@ export function newProjectReducer(
       };
     case 'SET_DURATION_PREF':
       return { ...state, durationPref: action.durationPref };
+    case 'SET_VOICE_CHOICE':
+      return {
+        ...state,
+        voiceChoice: action.voiceChoice,
+        ...(state.plan
+          ? {
+              plan: {
+                ...state.plan,
+                needs: { ...state.plan.needs, voice: toPlanVoice(action.voiceChoice) },
+              },
+              confirmedAt: undefined,
+            }
+          : {}),
+      };
+    case 'SET_NARRATION_SCRIPT':
+      return {
+        ...state,
+        narrationScript: action.script.slice(0, PLAN_LIMITS.narrationScriptMaxChars),
+      };
+    case 'SET_DRAFT_VOICE_META':
+      return {
+        ...state,
+        draftVoiceMeta: action.meta,
+      };
     case 'START_PLANNING':
       return {
         ...state,
@@ -306,8 +349,11 @@ export function newProjectReducer(
     }
     case 'UPDATE_VOICE': {
       if (!state.plan) return state;
+      const nextChoice: VoiceChoiceMode =
+        action.voice === 'user' ? 'upload' : action.voice === 'none' ? 'none' : 'ai';
       return {
         ...state,
+        voiceChoice: nextChoice,
         plan: {
           ...state.plan,
           needs: { ...state.plan.needs, voice: action.voice },
@@ -415,6 +461,20 @@ export function newProjectReducer(
         projectId: action.draft.projectId,
         idea: action.draft.idea,
         durationPref: action.draft.durationPref,
+        voiceChoice: action.draft.voiceChoice
+          ? parseRememberedVoiceChoice(action.draft.voiceChoice)
+          : action.draft.plan
+            ? action.draft.plan.needs.voice === 'user'
+              ? 'upload'
+              : action.draft.plan.needs.voice === 'none'
+                ? 'none'
+                : 'ai'
+            : 'ai',
+        narrationScript:
+          typeof action.draft.narrationScript === 'string'
+            ? action.draft.narrationScript.slice(0, PLAN_LIMITS.narrationScriptMaxChars)
+            : '',
+        draftVoiceMeta: action.draft.draftVoiceMeta ?? null,
         plan: action.draft.plan,
         history: action.draft.history.slice(0, MAX_UNDO_VERSIONS),
         answers: action.draft.answers ?? {},
@@ -469,6 +529,32 @@ export function readPersistedDraft(): PersistedDraft | null {
         obj.durationPref === 15 || obj.durationPref === 30 || obj.durationPref === 60
           ? obj.durationPref
           : 'auto',
+      voiceChoice:
+        obj.voiceChoice === 'ai' || obj.voiceChoice === 'upload' || obj.voiceChoice === 'none'
+          ? obj.voiceChoice
+          : undefined,
+      narrationScript:
+        typeof obj.narrationScript === 'string'
+          ? obj.narrationScript.slice(0, PLAN_LIMITS.narrationScriptMaxChars)
+          : undefined,
+      draftVoiceMeta: (() => {
+        const m = obj.draftVoiceMeta as Record<string, unknown> | undefined;
+        if (
+          m &&
+          typeof m === 'object' &&
+          typeof m.assetId === 'string' &&
+          typeof m.fileName === 'string' &&
+          typeof m.durationSec === 'number' &&
+          Number.isFinite(m.durationSec)
+        ) {
+          return {
+            assetId: m.assetId,
+            fileName: m.fileName,
+            durationSec: m.durationSec,
+          };
+        }
+        return null;
+      })(),
       plan: (obj.plan as VideoPlan | null) ?? null,
       history: Array.isArray(obj.history) ? (obj.history as VideoPlan[]).slice(0, MAX_UNDO_VERSIONS) : [],
       answers:

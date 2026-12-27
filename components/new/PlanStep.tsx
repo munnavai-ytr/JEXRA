@@ -1,14 +1,20 @@
 'use client';
 
-import { useMemo } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowLeft,
-  CheckCircle2,
   Link2,
+  Mic,
+  RefreshCw,
   RotateCcw,
   Sparkles,
+  Trash2,
   Undo2,
+  Upload,
+  Volume2,
+  VolumeX,
   Wand2,
 } from 'lucide-react';
 import {
@@ -19,14 +25,24 @@ import {
   PlanVoice,
   VideoPlan,
 } from '@/lib/engine/plan';
+import { VOICE_ACCEPT_ATTR } from '@/lib/audio/voiceStore';
+import {
+  buildNarrationScript,
+  SPEED_PRESETS,
+} from '@/lib/connections/elevenlabs/cost';
+import { detectLanguage } from '@/lib/connections/elevenlabs/language';
+import { pickTtsModel } from '@/lib/connections/elevenlabs/models';
+import {
+  isElevenMetaConnected,
+  type ElevenLabsConnectionMeta,
+  type SavedVoicePref,
+} from '@/lib/connections/useConnectionsStore';
+import type { DraftVoiceMeta } from '@/lib/newProject/draftReducer';
+import { BottomSheetFrame } from '@/components/ai/BottomSheetFrame';
 import { BeatCard } from './BeatCard';
+import { VoicePickerSheet } from './VoicePickerSheet';
 
 const PACING_OPTIONS: PlanPacing[] = ['slow', 'medium', 'fast'];
-const VOICE_OPTIONS: { value: PlanVoice; label: string }[] = [
-  { value: 'user', label: 'Your own voice' },
-  { value: 'tts', label: 'AI voice' },
-  { value: 'none', label: 'None' },
-];
 
 interface PlanStepProps {
   plan: VideoPlan;
@@ -38,8 +54,20 @@ interface PlanStepProps {
   fixedNotes: string[];
   firstBeatTitleRef?: React.Ref<HTMLInputElement>;
   packName?: string | null;
-  elevenLabsConnected?: boolean;
-  onConnectElevenLabs?: () => void;
+  elevenMeta: ElevenLabsConnectionMeta;
+  aiVoiceSpeed: number;
+  catalogRefreshing: boolean;
+  draftVoiceMeta: DraftVoiceMeta | null;
+  draftVoiceError: string | null;
+  readingDraftVoice: boolean;
+  narrationScript: string;
+  onAiVoiceSpeedChange: (speed: number) => void;
+  onRefreshElevenCatalog: () => void;
+  onSelectVoiceForLanguage: (languageCode: string, voice: SavedVoicePref) => void;
+  onConnectElevenLabs: () => void;
+  onPickDraftVoiceFile: (file: File) => void;
+  onRemoveDraftVoiceFile: () => void;
+  onNarrationScriptChange: (val: string) => void;
   onUpdateMeta: (patch: Partial<Pick<VideoPlan, 'title' | 'logline' | 'tone'>>) => void;
   onUpdatePacing: (pacing: PlanPacing) => void;
   onUpdateVoice: (voice: PlanVoice) => void;
@@ -67,8 +95,20 @@ export function PlanStep({
   fixedNotes,
   firstBeatTitleRef,
   packName = null,
-  elevenLabsConnected = false,
+  elevenMeta,
+  aiVoiceSpeed,
+  catalogRefreshing,
+  draftVoiceMeta,
+  draftVoiceError,
+  readingDraftVoice,
+  narrationScript,
+  onAiVoiceSpeedChange,
+  onRefreshElevenCatalog,
+  onSelectVoiceForLanguage,
   onConnectElevenLabs,
+  onPickDraftVoiceFile,
+  onRemoveDraftVoiceFile,
+  onNarrationScriptChange,
   onUpdateMeta,
   onUpdatePacing,
   onUpdateVoice,
@@ -85,6 +125,10 @@ export function PlanStep({
   onBack,
   onGenerate,
 }: PlanStepProps) {
+  const voiceFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [voiceSheetOpen, setVoiceSheetOpen] = useState(false);
+  const [voicePickerOpen, setVoicePickerOpen] = useState(false);
+
   const lintWarnings = useMemo(() => lintPlan(plan), [plan]);
   const totalSec = plan.format.durationSec;
   const overCap = totalSec > PLAN_LIMITS.maxSeconds;
@@ -94,6 +138,58 @@ export function PlanStep({
     plan.questions?.some((_, idx) => (answers[idx] || '').trim().length > 0)
   );
   const canRevise = (reviseInput.trim().length > 0 || hasAnyAnswer) && !revising;
+
+  const elevenConnected = isElevenMetaConnected(elevenMeta);
+  const fullScript = useMemo(() => buildNarrationScript(plan.beats), [plan.beats]);
+  const detectedLang = useMemo(
+    () => detectLanguage(fullScript, plan.language),
+    [fullScript, plan.language]
+  );
+  const pickedModel = useMemo(
+    () =>
+      pickTtsModel({
+        models: elevenMeta.modelsCache,
+        languageCode: detectedLang.code,
+      }),
+    [elevenMeta.modelsCache, detectedLang.code]
+  );
+  const voices = elevenMeta.voicesCache;
+  const rememberedVoice = elevenMeta.voiceByLanguage[detectedLang.code.toLowerCase()];
+  const activeVoice = useMemo<SavedVoicePref | null>(() => {
+    if (rememberedVoice) {
+      const still = voices.find((v) => v.voice_id === rememberedVoice.voiceId);
+      return still
+        ? { voiceId: still.voice_id, voiceName: still.name, previewUrl: still.preview_url }
+        : rememberedVoice;
+    }
+    if (voices.length > 0) {
+      return {
+        voiceId: voices[0].voice_id,
+        voiceName: voices[0].name,
+        previewUrl: voices[0].preview_url,
+      };
+    }
+    return null;
+  }, [rememberedVoice, voices]);
+
+  const compactVoiceSummary = useMemo(() => {
+    if (plan.needs.voice === 'tts') {
+      const parts = ['AI voice', detectedLang.label];
+      if (activeVoice?.voiceName) {
+        parts.push(activeVoice.voiceName);
+      } else if (!elevenConnected) {
+        parts.push('Connect ElevenLabs');
+      }
+      return parts.join(' · ');
+    }
+    if (plan.needs.voice === 'user') {
+      if (draftVoiceMeta) {
+        return `Your file · ${draftVoiceMeta.fileName} (${draftVoiceMeta.durationSec.toFixed(1)} s)`;
+      }
+      return 'My voice · no file selected yet';
+    }
+    return 'No voice';
+  }, [plan.needs.voice, detectedLang.label, activeVoice, elevenConnected, draftVoiceMeta]);
 
   return (
     <div className="space-y-4 pb-24">
@@ -258,7 +354,7 @@ export function PlanStep({
         ))}
       </section>
 
-      {/* Needs Card */}
+      {/* Needs Card (compact Voice row + Change sheet) */}
       <section className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 sm:p-5 space-y-3.5">
         <h2 className="text-[11px] font-semibold tracking-wider uppercase text-[var(--jx-text-3)]">
           Needs
@@ -281,59 +377,22 @@ export function PlanStep({
           )}
         </div>
 
-        <div className="space-y-1.5 pt-2 border-t border-[var(--jx-border)]">
-          <p className="text-sm font-medium text-[var(--jx-text)]">Voice</p>
-          <div
-            role="radiogroup"
-            aria-label="Voice preference"
-            className="grid grid-cols-3 gap-2"
-          >
-            {VOICE_OPTIONS.map((opt) => {
-              const active = plan.needs.voice === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  onClick={() => onUpdateVoice(opt.value)}
-                  className={`min-h-[44px] px-2 rounded-xl border text-xs font-semibold transition-colors ${
-                    active
-                      ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]/12 text-[var(--jx-accent)]'
-                      : 'border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-[var(--jx-text-2)]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
+        <div className="pt-2 border-t border-[var(--jx-border)] flex items-center justify-between gap-3">
+          <div className="min-w-0 space-y-0.5">
+            <p className="text-[11px] font-semibold tracking-wider uppercase text-[var(--jx-text-3)]">
+              Voice
+            </p>
+            <p className="text-sm font-medium text-[var(--jx-text)] truncate">
+              {compactVoiceSummary}
+            </p>
           </div>
-          {plan.needs.voice === 'tts' && (
-            <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2.5 flex items-center justify-between gap-2 text-xs">
-              {elevenLabsConnected ? (
-                <span className="text-[var(--jx-text-2)] inline-flex items-center gap-1.5">
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                  <span>ElevenLabs connected — ready in Preview</span>
-                </span>
-              ) : (
-                <>
-                  <span className="text-[var(--jx-text-2)]">
-                    Requires ElevenLabs connected on this device
-                  </span>
-                  {onConnectElevenLabs && (
-                    <button
-                      type="button"
-                      onClick={onConnectElevenLabs}
-                      className="min-h-[36px] px-3 rounded-lg bg-[var(--jx-accent)]/15 text-[var(--jx-accent)] font-semibold inline-flex items-center gap-1 shrink-0"
-                    >
-                      <Link2 className="w-3.5 h-3.5" />
-                      <span>Connect ElevenLabs</span>
-                    </button>
-                  )}
-                </>
-              )}
-            </div>
-          )}
+          <button
+            type="button"
+            onClick={() => setVoiceSheetOpen(true)}
+            className="min-h-[42px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] shrink-0"
+          >
+            Change
+          </button>
         </div>
       </section>
 
@@ -467,6 +526,245 @@ export function PlanStep({
           </button>
         </div>
       </div>
+
+      {/* Voice Settings Sheet */}
+      <BottomSheetFrame
+        open={voiceSheetOpen}
+        title="Voice for this video"
+        subtitle="Pick how voice is created when your video builds"
+        maxWidthClass="max-w-md"
+        onClose={() => setVoiceSheetOpen(false)}
+        footer={
+          <button
+            type="button"
+            onClick={() => setVoiceSheetOpen(false)}
+            className="w-full min-h-[46px] rounded-xl jexra-gradient text-sm font-semibold"
+          >
+            Done
+          </button>
+        }
+      >
+        <div className="space-y-4">
+          <input
+            ref={voiceFileInputRef}
+            type="file"
+            accept={VOICE_ACCEPT_ATTR}
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) onPickDraftVoiceFile(file);
+            }}
+            className="hidden"
+            aria-hidden="true"
+          />
+
+          <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-label="Voice mode">
+            {(
+              [
+                { value: 'tts', label: 'AI voice' },
+                { value: 'user', label: 'My voice' },
+                { value: 'none', label: 'No voice' },
+              ] as const
+            ).map((opt) => {
+              const active = plan.needs.voice === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  onClick={() => onUpdateVoice(opt.value)}
+                  className={`min-h-[42px] px-2 rounded-xl border text-xs font-semibold inline-flex items-center justify-center gap-1.5 ${
+                    active
+                      ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]/12 text-[var(--jx-accent)]'
+                      : 'border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-[var(--jx-text-2)]'
+                  }`}
+                >
+                  {opt.value === 'tts' && <Sparkles className="w-3.5 h-3.5" />}
+                  {opt.value === 'user' && <Mic className="w-3.5 h-3.5" />}
+                  {opt.value === 'none' && <VolumeX className="w-3.5 h-3.5" />}
+                  <span>{opt.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {plan.needs.voice === 'tts' && (
+            <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3.5 space-y-3">
+              {!elevenConnected ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-[var(--jx-text-2)]">
+                    Connect ElevenLabs to pick a voice and generate audio automatically.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVoiceSheetOpen(false);
+                      onConnectElevenLabs();
+                    }}
+                    className="min-h-[38px] px-3 rounded-lg bg-[var(--jx-accent)]/15 text-[var(--jx-accent)] font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    <span>Connect ElevenLabs</span>
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-[11px] text-[var(--jx-text-3)]">
+                        Voice ({detectedLang.label})
+                      </p>
+                      <p className="text-xs font-semibold text-[var(--jx-text)] truncate">
+                        {activeVoice?.voiceName || 'No voices available'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (voices.length === 0) onRefreshElevenCatalog();
+                        setVoicePickerOpen(true);
+                      }}
+                      className="min-h-[40px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5 shrink-0"
+                    >
+                      <Volume2 className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+                      <span>Choose voice</span>
+                    </button>
+                  </div>
+
+                  {pickedModel.ok && pickedModel.supportsSpeed && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-[var(--jx-text-2)]">
+                        <span>Speed</span>
+                        <span className="font-mono">{aiVoiceSpeed}x</span>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {SPEED_PRESETS.map((sp) => (
+                          <button
+                            key={sp}
+                            type="button"
+                            onClick={() => onAiVoiceSpeedChange(sp)}
+                            className={`min-h-[38px] rounded-lg border text-xs font-mono font-semibold ${
+                              aiVoiceSpeed === sp
+                                ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]/15 text-[var(--jx-accent)]'
+                                : 'border-[var(--jx-border)] bg-[var(--jx-surface)] text-[var(--jx-text-2)]'
+                            }`}
+                          >
+                            {sp}x
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={catalogRefreshing}
+                      onClick={onRefreshElevenCatalog}
+                      className="text-[11px] font-medium text-[var(--jx-text-2)] inline-flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>{catalogRefreshing ? 'Refreshing…' : 'Refresh voices'}</span>
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {plan.needs.voice === 'user' && (
+            <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3.5 space-y-3">
+              {draftVoiceError && (
+                <div className="rounded-lg bg-rose-500/10 border border-rose-500/25 px-3 py-2 flex items-start gap-2 text-xs text-rose-500 dark:text-rose-400">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{draftVoiceError}</span>
+                </div>
+              )}
+
+              {readingDraftVoice ? (
+                <p className="text-xs text-[var(--jx-text-2)]">Reading your audio file…</p>
+              ) : draftVoiceMeta ? (
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-[var(--jx-text)] truncate">
+                    {draftVoiceMeta.fileName}
+                  </span>
+                  <span className="font-mono text-[var(--jx-text-2)] shrink-0">
+                    {draftVoiceMeta.durationSec.toFixed(1)} s
+                  </span>
+                </div>
+              ) : (
+                <p className="text-xs text-[var(--jx-text-2)]">No audio file selected yet.</p>
+              )}
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (voiceFileInputRef.current) {
+                      voiceFileInputRef.current.value = '';
+                      voiceFileInputRef.current.click();
+                    }
+                  }}
+                  className="min-h-[40px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] inline-flex items-center justify-center gap-1.5"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{draftVoiceMeta ? 'Replace file' : 'Upload file'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!draftVoiceMeta}
+                  onClick={onRemoveDraftVoiceFile}
+                  className="min-h-[40px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)] inline-flex items-center justify-center gap-1.5 disabled:opacity-45"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Remove</span>
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="jx-plan-voice-script"
+                  className="block text-xs font-medium text-[var(--jx-text-2)]"
+                >
+                  Narration script
+                </label>
+                <textarea
+                  id="jx-plan-voice-script"
+                  rows={3}
+                  maxLength={PLAN_LIMITS.narrationScriptMaxChars}
+                  value={narrationScript}
+                  onChange={(e) => onNarrationScriptChange(e.target.value)}
+                  placeholder="Paste what your voice says"
+                  className="w-full rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3 py-2 text-xs text-[var(--jx-text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                />
+              </div>
+            </div>
+          )}
+
+          {plan.needs.voice === 'none' && (
+            <p className="text-xs text-[var(--jx-text-2)]">
+              The video will be built with captions and visuals only (you can add voice later in Voice settings).
+            </p>
+          )}
+        </div>
+      </BottomSheetFrame>
+
+      <VoicePickerSheet
+        open={voicePickerOpen}
+        voices={voices}
+        selectedVoiceId={activeVoice?.voiceId ?? null}
+        languageLabel={detectedLang.label}
+        loading={catalogRefreshing}
+        onRefresh={onRefreshElevenCatalog}
+        onSelect={(v) => {
+          onSelectVoiceForLanguage(detectedLang.code, {
+            voiceId: v.voice_id,
+            voiceName: v.name,
+            previewUrl: v.preview_url,
+          });
+        }}
+        onClose={() => setVoicePickerOpen(false)}
+      />
     </div>
   );
 }

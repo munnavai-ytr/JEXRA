@@ -43,3 +43,5 @@ export {
   revisePlan,
 } from './planner';
 export { diffPlans } from './diff';
+export { checkScriptCoverage, normalizeNarrationWords } from './script';
+export type { ScriptCoverageResult } from './script';

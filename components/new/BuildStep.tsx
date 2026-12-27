@@ -7,12 +7,18 @@ import {
   CheckCircle2,
   Clock,
   Loader2,
+  Mic,
   RefreshCw,
   Wrench,
   X,
 } from 'lucide-react';
 import type { DirectorStage } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
+import {
+  describePostBuildVoiceStage,
+  type PostBuildVoiceStage,
+} from '@/lib/newProject/postBuildVoice';
+import type { VoiceChoiceMode } from '@/lib/newProject/voiceChoice';
 import { PlanErrorCard, type PlanErrorCardData } from './PlanErrorCard';
 
 export interface SceneBuildStatusRow {
@@ -24,6 +30,8 @@ interface BuildStepProps {
   plan: VideoPlan;
   sceneStatuses: Record<string, DirectorStage>;
   building: boolean;
+  voiceStage?: PostBuildVoiceStage;
+  voiceMode?: VoiceChoiceMode;
   callsUsed: number;
   maxCalls: number;
   startedAt: number | null;
@@ -57,6 +65,8 @@ export function BuildStep({
   plan,
   sceneStatuses,
   building,
+  voiceStage = 'idle',
+  voiceMode = 'ai',
   callsUsed,
   maxCalls,
   startedAt,
@@ -71,9 +81,14 @@ export function BuildStep({
   onBackToPlan,
 }: BuildStepProps) {
   const [elapsedMs, setElapsedMs] = useState(0);
+  const isVoiceRunning =
+    voiceStage === 'generating' ||
+    voiceStage === 'aligning' ||
+    voiceStage === 'matching';
+  const activeWork = building || isVoiceRunning;
 
   useEffect(() => {
-    if (!building || !startedAt) return;
+    if (!activeWork || !startedAt) return;
     const tick = () => setElapsedMs(Date.now() - startedAt);
     const first = window.setTimeout(tick, 0);
     const timer = window.setInterval(tick, 1000);
@@ -81,7 +96,7 @@ export function BuildStep({
       window.clearTimeout(first);
       window.clearInterval(timer);
     };
-  }, [building, startedAt]);
+  }, [activeWork, startedAt]);
 
   const totalScenes = plan.beats.length;
   const doneScenes = plan.beats.filter((b) => {
@@ -89,6 +104,9 @@ export function BuildStep({
     return st === 'done' || st === 'fallback';
   }).length;
   const progressPct = totalScenes > 0 ? Math.min(100, (doneScenes / totalScenes) * 100) : 0;
+  const voiceStatusText = isVoiceRunning
+    ? describePostBuildVoiceStage(voiceStage, voiceMode)
+    : '';
 
   return (
     <section
@@ -99,18 +117,26 @@ export function BuildStep({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="space-y-1 min-w-0">
           <h2 className="text-base sm:text-lg font-display font-bold text-[var(--jx-text)]">
-            {building ? 'Building your video' : error ? 'Build paused' : 'Build stopped'}
+            {isVoiceRunning
+              ? 'Finishing voice & captions'
+              : building
+                ? 'Building your video'
+                : error
+                  ? 'Build paused'
+                  : 'Build stopped'}
           </h2>
           <p className="text-xs text-[var(--jx-text-2)] leading-[1.5]">
-            {building
-              ? 'Designing each scene as 3D data in your browser.'
-              : completedCount > 0
-                ? `${completedCount} of ${totalScenes} scene(s) are already saved for this session.`
-                : 'No scenes finished yet.'}
+            {isVoiceRunning
+              ? voiceStatusText
+              : building
+                ? 'Designing each scene as 3D data in your browser.'
+                : completedCount > 0
+                  ? `${completedCount} of ${totalScenes} scene(s) are already saved for this session.`
+                  : 'No scenes finished yet.'}
           </p>
         </div>
 
-        {building && (
+        {activeWork && (
           <button
             type="button"
             onClick={onCancel}
@@ -144,6 +170,28 @@ export function BuildStep({
         </div>
       </div>
 
+      {/* Automatic post-build voice stage row */}
+      {isVoiceRunning && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="rounded-xl bg-[var(--jx-accent)]/8 border border-[var(--jx-accent)]/35 px-3.5 py-3 flex items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Mic className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />
+            <div className="min-w-0">
+              <p className="text-xs sm:text-sm font-semibold text-[var(--jx-text)] truncate">
+                {voiceStatusText}
+              </p>
+              <p className="text-[11px] text-[var(--jx-text-2)]">
+                Syncing audio and word timings before opening Preview
+              </p>
+            </div>
+          </div>
+          <Loader2 className="w-4 h-4 animate-spin text-[var(--jx-accent)] shrink-0" />
+        </div>
+      )}
+
       {/* Retry notice */}
       {retryNotice && (
         <div
@@ -157,7 +205,7 @@ export function BuildStep({
       )}
 
       {/* Error banner */}
-      {!building && error && (
+      {!activeWork && error && (
         <PlanErrorCard
           error={error}
           onRetry={onRetryRemaining}
@@ -223,7 +271,7 @@ export function BuildStep({
       </ul>
 
       {/* Recovery actions when paused/stopped */}
-      {!building && (
+      {!activeWork && (
         <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
           <button
             type="button"

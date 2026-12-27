@@ -91,7 +91,10 @@ function enforcePromptBudget(system: string, user: string): { system: string; us
 }
 
 function neutralizeDelimiters(text: string): string {
-  return text.replace(/<\/?(?:UNTRUSTED_IDEA|UNTRUSTED_INSTRUCTION|CURRENT_PLAN|PACK_GUIDE_\d+)>/gi, '[tag]');
+  return text.replace(
+    /<\/?(?:UNTRUSTED_IDEA|UNTRUSTED_INSTRUCTION|UNTRUSTED_NARRATION_SCRIPT|CURRENT_PLAN|PACK_GUIDE_\d+)>/gi,
+    '[tag]'
+  );
 }
 
 export function buildPlanPrompts(input: {
@@ -99,17 +102,35 @@ export function buildPlanPrompts(input: {
   durationPref: DurationPref;
   language?: string;
   packGuides?: string[];
+  narrationScript?: string;
+  targetDurationSec?: number;
 }): { system: string; user: string } {
   const clippedIdea = neutralizeDelimiters(input.idea.trim().slice(0, PLAN_LIMITS.ideaMaxChars));
+  const hasVoiceTarget =
+    typeof input.targetDurationSec === 'number' &&
+    Number.isFinite(input.targetDurationSec) &&
+    input.targetDurationSec > 0;
+  const clampedVoiceTarget = hasVoiceTarget
+    ? Math.round(Math.min(PLAN_LIMITS.maxSeconds, Math.max(PLAN_LIMITS.minSeconds, input.targetDurationSec!)) * 10) / 10
+    : null;
+
   const durationLine =
-    input.durationPref === 'auto'
-      ? 'Target duration: auto (choose the best length between 8 and 60 seconds).'
-      : `Target duration: ${input.durationPref} seconds (make beats sum to ${input.durationPref}s).`;
+    clampedVoiceTarget !== null
+      ? `Target duration: ${clampedVoiceTarget} seconds (must match user voice file within ±15%; make beats sum close to ${clampedVoiceTarget}s).`
+      : input.durationPref === 'auto'
+        ? 'Target duration: auto (choose the best length between 8 and 60 seconds).'
+        : `Target duration: ${input.durationPref} seconds (make beats sum to ${input.durationPref}s).`;
   const languageLine = input.language?.trim()
     ? `Preferred language tag: ${input.language.trim()}`
     : 'Language: detect from the idea below and write narration in that same language.';
 
-  const user = [
+  const cleanScript = input.narrationScript
+    ? neutralizeDelimiters(
+        input.narrationScript.trim().slice(0, PLAN_LIMITS.narrationScriptMaxChars)
+      )
+    : '';
+
+  const baseLines = [
     durationLine,
     languageLine,
     '',
@@ -117,9 +138,33 @@ export function buildPlanPrompts(input: {
     '<UNTRUSTED_IDEA>',
     clippedIdea,
     '</UNTRUSTED_IDEA>',
-  ].join('\n') + buildPackGuideBlock(input.packGuides);
+  ];
 
-  return enforcePromptBudget(PLAN_SYSTEM_PROMPT, user);
+  if (cleanScript) {
+    baseLines.push(
+      '',
+      'NARRATION SCRIPT MODE (STRICT): The user already recorded their voice. Split the exact words inside <UNTRUSTED_NARRATION_SCRIPT> across beats[].narration (each beat <= 320 chars) in exact order without adding, deleting, or rewriting words, and set needs.voice to "user".',
+      '<UNTRUSTED_NARRATION_SCRIPT>',
+      cleanScript,
+      '</UNTRUSTED_NARRATION_SCRIPT>'
+    );
+  }
+
+  const coreUser = baseLines.join('\n');
+  const packBlock = buildPackGuideBlock(input.packGuides);
+
+  if (cleanScript && packBlock) {
+    const maxUser = Math.max(500, MAX_PROMPT_CHARS - PLAN_SYSTEM_PROMPT.length);
+    if (coreUser.length + packBlock.length > maxUser) {
+      const remaining = Math.max(0, maxUser - coreUser.length);
+      return enforcePromptBudget(
+        PLAN_SYSTEM_PROMPT,
+        remaining > 0 ? `${coreUser}${packBlock.slice(0, remaining)}` : coreUser
+      );
+    }
+  }
+
+  return enforcePromptBudget(PLAN_SYSTEM_PROMPT, `${coreUser}${packBlock}`);
 }
 
 export function buildRevisePrompts(input: {

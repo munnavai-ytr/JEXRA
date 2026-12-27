@@ -116,3 +116,41 @@ test('PackSnapshot round-trips in project plans and invalid snapshots are droppe
   assert.equal(readCorrupt.pack, undefined);
   assert.equal(readCorrupt.plan.title, plan.title);
 });
+
+test('voicePlan and narrationScript round-trip and corrupt values are dropped silently', () => {
+  const plan = makePlan();
+  const payload = buildPlanProjectPayload({
+    id: 'voice_plan_1',
+    plan,
+    idea: 'My narrated video',
+    durationPref: 15,
+    model: 'test-model',
+    voicePlan: { mode: 'upload', hasScript: true },
+    narrationScript: 'Exact script line one. Exact line two.',
+  });
+  const record = {
+    ...payload,
+    id: 'voice_plan_1',
+    user_id: 'u1',
+    created_at: '2026-01-01T00:00:00.000Z',
+  };
+
+  const read = readPlanFromProject(record);
+  assert.ok(read);
+  assert.deepEqual(read.voicePlan, { mode: 'upload', hasScript: true });
+  assert.equal(read.narrationScript, 'Exact script line one. Exact line two.');
+
+  const corrupted = {
+    ...record,
+    scene: {
+      ...record.scene,
+      voicePlan: { mode: 'unknown_mode', extra: 1 },
+      narrationScript: 12345,
+    },
+  };
+  const readCorrupt = readPlanFromProject(corrupted);
+  assert.ok(readCorrupt);
+  assert.equal(readCorrupt.voicePlan, undefined);
+  assert.equal(readCorrupt.narrationScript, undefined);
+});
+

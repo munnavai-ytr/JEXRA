@@ -35,6 +35,7 @@ interface ExportCardProps {
   projectScopeId: string;
   voiceMissing: boolean;
   disabled?: boolean;
+  advancedDetails?: boolean;
   onExportingChange: (exporting: boolean) => void;
 }
 
@@ -93,11 +94,12 @@ export function ExportCard({
   projectScopeId,
   voiceMissing,
   disabled = false,
+  advancedDetails = false,
   onExportingChange,
 }: ExportCardProps) {
-  const [expanded, setExpanded] = useState(false);
   const [quality, setQuality] = useState<ExportTier>('medium');
   const [supported, setSupported] = useState<boolean | null>(null);
+  const [support1080p, setSupport1080p] = useState<boolean>(true);
   const [calibrating, setCalibrating] = useState(false);
   const [estimateText, setEstimateText] = useState<string | null>(null);
 
@@ -119,7 +121,7 @@ export function ExportCard({
   const calAbortRef = useRef<AbortController | null>(null);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const doneUrlRef = useRef<string | null>(null);
-  const calibratedOnceRef = useRef(false);
+  const qualityProbedRef = useRef(false);
 
   const currentPlan = useMemo(
     () =>
@@ -188,89 +190,99 @@ export function ExportCard({
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, [exporting]);
 
-  // Run GPU-synced calibration (lazy-loaded) for a specific quality tier
-  const runCalibration = useCallback(
-    async (tier: ExportTier, pickDefaultFrom1080p: boolean) => {
-      calAbortRef.current?.abort();
-      const ctrl = new AbortController();
-      calAbortRef.current = ctrl;
+  // Lightweight capability + estimate check (1080p vs 720p) without spinning GPU heavily
+  const updateTierEstimate = useCallback(
+    async (tier: ExportTier, signal: AbortSignal) => {
       setCalibrating(true);
-
       try {
-        const [{ calibrateExportTier, getCachedExportTimings }, { isWebCodecsExportSupported }] =
+        const [{ getCachedExportTimings }, { isWebCodecsExportSupported, pickVideoEncoderConfig }] =
           await Promise.all([
             import('@/lib/export/browser/calibrate'),
             import('@/lib/export/browser/support'),
           ]);
+        if (signal.aborted) return;
 
-        if (ctrl.signal.aborted) return;
-
-        const isOk = await isWebCodecsExportSupported();
-        if (ctrl.signal.aborted) return;
-        setSupported(isOk);
-
-        if (!isOk) {
+        const ok = await isWebCodecsExportSupported();
+        if (signal.aborted) return;
+        setSupported(ok);
+        if (!ok) {
+          setSupport1080p(false);
           setEstimateText(null);
           return;
         }
 
-        let targetTier = tier;
-        let cal = getCachedExportTimings(targetTier);
-
-        if (pickDefaultFrom1080p && !calibratedOnceRef.current) {
-          calibratedOnceRef.current = true;
-          const highRes = await calibrateExportTier(spec, registry, 'high', ctrl.signal);
-          if (ctrl.signal.aborted) return;
-          const preferred = defaultExportQuality(highRes.achievableFps);
-          targetTier = preferred;
-          setQuality(preferred);
-          cal =
-            preferred === 'high'
-              ? highRes
-              : await calibrateExportTier(spec, registry, preferred, ctrl.signal);
-        } else if (!cal) {
-          cal = await calibrateExportTier(spec, registry, targetTier, ctrl.signal);
-        }
-
-        if (ctrl.signal.aborted || !cal) return;
-        const p = planExport({
+        const highPlan = planExport({
           durationSec: spec.meta.durationSec,
           fps: spec.meta.fps,
-          quality: targetTier,
+          quality: 'high',
         });
-        const est = estimateExport({
-          frames: p.frames,
-          msPerFrameRender: cal.msPerFrameRender,
-          msPerFrameEncode: cal.msPerFrameEncode,
-          audioSec: hasVoice ? p.durationSec : 0,
-        });
-        setEstimateText(formatEstimateRange(est.lowSec, est.highSec));
+        const highSupport = await pickVideoEncoderConfig(highPlan);
+        if (signal.aborted) return;
+        const can1080 = Boolean(highSupport);
+        setSupport1080p(can1080);
+
+        let chosenTier = tier;
+        if (!qualityProbedRef.current) {
+          qualityProbedRef.current = true;
+          const cachedHigh = getCachedExportTimings('high');
+          if (!can1080) {
+            chosenTier = 'medium';
+            setQuality('medium');
+          } else if (cachedHigh) {
+            chosenTier = defaultExportQuality(cachedHigh.achievableFps);
+            setQuality(chosenTier);
+          } else {
+            chosenTier = 'medium';
+            setQuality('medium');
+          }
+        }
+
+        const cal = getCachedExportTimings(chosenTier);
+        if (cal) {
+          const p = planExport({
+            durationSec: spec.meta.durationSec,
+            fps: spec.meta.fps,
+            quality: chosenTier,
+          });
+          const est = estimateExport({
+            frames: p.frames,
+            msPerFrameRender: cal.msPerFrameRender,
+            msPerFrameEncode: cal.msPerFrameEncode,
+            audioSec: hasVoice ? p.durationSec : 0,
+          });
+          setEstimateText(formatEstimateRange(est.lowSec, est.highSec));
+        } else {
+          setEstimateText(null);
+        }
       } catch {
-        // Leave fallback estimate copy cleanly
+        // leave defaults gracefully
       } finally {
-        if (calAbortRef.current === ctrl) {
-          calAbortRef.current = null;
+        if (!signal.aborted) {
           setCalibrating(false);
         }
       }
     },
-    [spec, registry, hasVoice]
+    [spec.meta.durationSec, spec.meta.fps, hasVoice]
   );
 
-  // Trigger lazy calibration when user opens the card
-  const handleToggleExpand = () => {
-    const next = !expanded;
-    setExpanded(next);
-    if (next && !calibratedOnceRef.current && !exporting) {
-      void runCalibration('high', true);
-    }
-  };
+  useEffect(() => {
+    if (exporting || doneInfo) return;
+    calAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    calAbortRef.current = ctrl;
+    void Promise.resolve().then(() => {
+      if (!ctrl.signal.aborted) {
+        void updateTierEstimate(quality, ctrl.signal);
+      }
+    });
+    return () => ctrl.abort();
+  }, [quality, exporting, doneInfo, updateTierEstimate]);
 
   const handleSelectQuality = (nextTier: ExportTier) => {
     if (exporting || nextTier === quality) return;
+    if (nextTier === 'high' && !support1080p) return;
     setQuality(nextTier);
     setError(null);
-    void runCalibration(nextTier, false);
   };
 
   const handleStartExport = useCallback(
@@ -288,7 +300,6 @@ export function ExportCard({
       revokeDoneUrl();
       setDoneInfo(null);
 
-      // Quick browser support check before switching UI state
       try {
         const { isWebCodecsExportSupported } = await import('@/lib/export/browser/support');
         const ok = await isWebCodecsExportSupported();
@@ -309,7 +320,6 @@ export function ExportCard({
       onExportingChange(true);
       setProgress({ phase: 'preparing', done: 0, total: currentPlan.frames, ratio: 0.02, etaSec: null });
 
-      // Request Wake Lock when supported (never fail export if denied)
       try {
         const nav = navigator as Navigator & {
           wakeLock?: { request(type: 'screen'): Promise<WakeLockSentinel> };
@@ -322,7 +332,6 @@ export function ExportCard({
       }
 
       try {
-        // Read voice blob strictly from IndexedDB if attached
         let voiceBlob: Blob | null = null;
         if (spec.audio.voice && !voiceMissing) {
           const rec = await getVoice(projectScopeId, spec.audio.voice.assetId);
@@ -363,9 +372,7 @@ export function ExportCard({
           verifiedPictureOk: result.verifiedPictureOk,
           diagnosticsText: result.diagnostics.summaryText,
         });
-        setExpanded(true);
 
-        // Update estimate range from real measured export timings
         const est = estimateExport({
           frames: currentPlan.frames,
           msPerFrameRender: result.measuredRenderMs,
@@ -417,7 +424,7 @@ export function ExportCard({
         title: plan.title,
       });
     } catch {
-      // User dismissed share sheet — ignore silently
+      // ignore
     }
   };
 
@@ -441,7 +448,7 @@ export function ExportCard({
         window.setTimeout(() => setCopiedDiag(false), 1800);
       }
     } catch {
-      // ignore clipboard errors
+      // ignore
     }
   };
 
@@ -463,21 +470,9 @@ export function ExportCard({
           <Film className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />
           <h2 className="text-sm font-semibold text-[var(--jx-text)] truncate">Export</h2>
         </div>
-        {!exporting && !doneInfo && (
-          <button
-            type="button"
-            aria-expanded={expanded}
-            onClick={handleToggleExpand}
-            className="min-h-[36px] px-2 text-[11px] font-medium text-[var(--jx-text-2)] inline-flex items-center gap-1"
-          >
-            <span>{expanded ? 'Hide options' : 'Quality'}</span>
-            {expanded ? (
-              <ChevronUp className="w-3.5 h-3.5" />
-            ) : (
-              <ChevronDown className="w-3.5 h-3.5" />
-            )}
-          </button>
-        )}
+        <span className="text-[11px] font-mono text-[var(--jx-text-3)] shrink-0">
+          {currentPlan.width}×{currentPlan.height}
+        </span>
       </div>
 
       {/* Done state */}
@@ -508,7 +503,7 @@ export function ExportCard({
                 Voice file wasn&apos;t on this device — exported without sound.
               </p>
             )}
-            {doneInfo.diagnosticsText && (
+            {advancedDetails && doneInfo.diagnosticsText && (
               <div className="pt-1">
                 <button
                   type="button"
@@ -660,7 +655,7 @@ export function ExportCard({
         </div>
       )}
 
-      {/* Idle / collapsed state */}
+      {/* Idle state: always simple 1080p / 720p quality picker + Download MP4 */}
       {!exporting && !doneInfo && (
         <div className="space-y-3">
           {error && (
@@ -738,29 +733,41 @@ export function ExportCard({
             </div>
           )}
 
-          {expanded && (
-            <div className="grid grid-cols-2 gap-2">
-              {(['medium', 'high'] as const).map((tier) => {
+          <div className="space-y-1.5">
+            <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Export quality">
+              {(
+                [
+                  { tier: 'high', label: '1080p' },
+                  { tier: 'medium', label: '720p' },
+                ] as const
+              ).map(({ tier, label }) => {
                 const active = quality === tier;
-                const label = tier === 'medium' ? 'Fast (720p)' : 'Best (1080p)';
+                const isDisabled = tier === 'high' && !support1080p;
                 return (
                   <button
                     key={tier}
                     type="button"
-                    aria-pressed={active}
+                    role="radio"
+                    aria-checked={active}
+                    disabled={isDisabled}
                     onClick={() => handleSelectQuality(tier)}
-                    className={`min-h-[44px] px-3 rounded-xl border text-xs font-semibold transition-colors ${
+                    className={`min-h-[44px] px-3 rounded-xl border text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                       active
                         ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]/12 text-[var(--jx-text)]'
                         : 'border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-[var(--jx-text-2)]'
                     }`}
                   >
-                    {label}
+                    {tier === 'high' ? `Best (${label})` : `Fast (${label})`}
                   </button>
                 );
               })}
             </div>
-          )}
+            {!support1080p && supported !== false && (
+              <p className="text-[11px] text-[var(--jx-text-3)]">
+                1080p encoding isn&apos;t supported on this device — using 720p.
+              </p>
+            )}
+          </div>
 
           <button
             type="button"
@@ -769,23 +776,19 @@ export function ExportCard({
             className="w-full min-h-[46px] px-4 rounded-xl jexra-gradient text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
           >
             <Download className="w-4 h-4" />
-            <span>Export MP4</span>
+            <span>Download MP4</span>
           </button>
 
           <p className="text-center text-[11px] text-[var(--jx-text-3)]">
             {currentPlan.width}×{currentPlan.height} · {currentPlan.fps} fps
             {calibrating
-              ? ' · estimating speed…'
+              ? ' · checking device…'
               : estimateText
-                ? ` · ${estimateText} on this phone`
-                : ' · rendered on this device'}
+                ? ` · ${estimateText} on this device`
+                : hasVoice
+                  ? ' · rendered with voice on this device'
+                  : ' · silent video rendered on this device'}
           </p>
-
-          {!hasVoice && (
-            <p className="text-center text-[11px] text-[var(--jx-text-3)]">
-              No voice added — the video will be silent.
-            </p>
-          )}
         </div>
       )}
     </section>

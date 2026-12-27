@@ -2,12 +2,14 @@ import { lintPlan } from './lint';
 import { normalizePlan } from './normalize';
 import { parsePlanJson } from './parse';
 import { buildPlanPrompts, buildRepairPrompts, buildRevisePrompts } from './prompts';
+import { checkScriptCoverage } from './script';
 import {
   DurationPref,
   PLAN_LIMITS,
   PlanError,
   PlanHost,
   PlanResult,
+  PlanVoice,
   VideoPlan,
   VideoPlanSchema,
 } from './types';
@@ -49,10 +51,19 @@ interface EvaluationResult {
   warnings: string[];
 }
 
+interface PlannerNormContext {
+  idea?: string;
+  durationPref?: DurationPref;
+  language?: string;
+  narrationScript?: string;
+  targetDurationSec?: number;
+  voiceMode?: PlanVoice;
+}
+
 function evaluateReply(
   rawText: string,
-  normCtx: { idea?: string; durationPref?: DurationPref; language?: string },
-  allowOnScreenTextWarning: boolean
+  normCtx: PlannerNormContext,
+  allowSoftWarnings: boolean
 ): EvaluationResult {
   const parsed = parsePlanJson(rawText);
   if (!parsed.ok) {
@@ -105,19 +116,43 @@ function evaluateReply(
 
   const lintWarnings = lintPlan(normalized.plan);
   const textViolations = lintWarnings.filter((w) => w.code === 'on_screen_text');
+  const scriptTrimmed = normCtx.narrationScript?.trim() ?? '';
+  const scriptCov = scriptTrimmed
+    ? checkScriptCoverage(scriptTrimmed, normalized.plan.beats)
+    : null;
+  const scriptAdjusted = Boolean(scriptCov && !scriptCov.ok);
+
   const mergedWarnings = Array.from(
-    new Set([...normalized.warnings, ...lintWarnings.map((w) => w.message)])
+    new Set([
+      ...normalized.warnings,
+      ...lintWarnings.map((w) => w.message),
+      ...(allowSoftWarnings && scriptAdjusted ? ['Script was adjusted slightly'] : []),
+    ])
   );
 
-  if (!allowOnScreenTextWarning && textViolations.length > 0) {
+  if (!allowSoftWarnings && (textViolations.length > 0 || scriptAdjusted)) {
+    const issues = [
+      ...textViolations.map((w) => `${w.beatId ?? 'style'}: ${w.message}`),
+      ...(scriptAdjusted && scriptCov
+        ? [
+            `beats[].narration: keep the user's exact script words in order (${scriptCov.missingWordsPct}% missing, ${scriptCov.extraWordsPct}% extra; target <= 3%).`,
+          ]
+        : []),
+    ];
     return {
       ok: true,
       needsRepair: true,
-      repairIssues: textViolations.map((w) => `${w.beatId ?? 'style'}: ${w.message}`),
+      repairIssues: issues,
       parsedValue: normalized.plan,
       plan: normalized.plan,
       fixed: normalized.fixed,
-      warnings: mergedWarnings,
+      warnings: Array.from(
+        new Set([
+          ...normalized.warnings,
+          ...lintWarnings.map((w) => w.message),
+          ...(scriptAdjusted ? ['Script was adjusted slightly'] : []),
+        ])
+      ),
     };
   }
 
@@ -135,7 +170,7 @@ function evaluateReply(
 async function runWithSingleRepair(
   initialPrompts: { system: string; user: string },
   temperature: number,
-  normCtx: { idea?: string; durationPref?: DurationPref; language?: string },
+  normCtx: PlannerNormContext,
   host: PlanHost
 ): Promise<PlanResult> {
   host.onStage?.('thinking');
@@ -220,6 +255,9 @@ export async function planVideo(
     durationPref: DurationPref;
     language?: string;
     packGuides?: string[];
+    narrationScript?: string;
+    targetDurationSec?: number;
+    voiceMode?: PlanVoice;
   },
   host: PlanHost
 ): Promise<PlanResult> {
@@ -228,11 +266,19 @@ export async function planVideo(
     throw new PlanError('empty_idea');
   }
   const clippedIdea = idea.slice(0, PLAN_LIMITS.ideaMaxChars);
+  const clippedScript = input.narrationScript?.trim()
+    ? input.narrationScript.trim().slice(0, PLAN_LIMITS.narrationScriptMaxChars)
+    : undefined;
+
   const prompts = buildPlanPrompts({
     idea: clippedIdea,
     durationPref: input.durationPref,
     language: input.language,
     packGuides: input.packGuides,
+    ...(clippedScript ? { narrationScript: clippedScript } : {}),
+    ...(input.targetDurationSec !== undefined
+      ? { targetDurationSec: input.targetDurationSec }
+      : {}),
   });
 
   return runWithSingleRepair(
@@ -242,6 +288,9 @@ export async function planVideo(
       idea: clippedIdea,
       durationPref: input.durationPref,
       language: input.language,
+      narrationScript: clippedScript,
+      targetDurationSec: input.targetDurationSec,
+      voiceMode: input.voiceMode,
     },
     host
   );

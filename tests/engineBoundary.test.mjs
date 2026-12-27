@@ -285,15 +285,26 @@ test('lib/render3d boundary allows only three, @/lib/engine, and relative import
   }
 });
 
-test('lib/gfx/previewSleep.ts is pure with no DOM, storage, fetch, Date, or Math.random', () => {
-  const file = path.join(ROOT, 'lib', 'gfx', 'previewSleep.ts');
-  assert.equal(fs.existsSync(file), true, 'lib/gfx/previewSleep.ts must exist');
-  const content = fs.readFileSync(file, 'utf8');
-  const rel = path.relative(ROOT, file).replace(/\\/g, '/');
+test('pure UI/flow policy modules have no DOM, storage, fetch, Date, or Math.random', () => {
+  const purePaths = [
+    'lib/gfx/previewSleep.ts',
+    'lib/newProject/voiceChoice.ts',
+    'lib/newProject/postBuildVoice.ts',
+    'lib/newProject/previewMenu.ts',
+    'lib/engine/plan/script.ts',
+  ];
 
-  assert.equal(/\bimport\s+/.test(content), false, `${rel} must not import external modules`);
-  for (const pat of FORBIDDEN_ENGINE_GLOBALS) {
-    assert.equal(pat.test(content), false, `${rel} contains forbidden global ${pat}`);
+  for (const rel of purePaths) {
+    const file = path.join(ROOT, rel);
+    assert.equal(fs.existsSync(file), true, `${rel} must exist`);
+    const content = fs.readFileSync(file, 'utf8');
+
+    for (const pat of FORBIDDEN_ENGINE_GLOBALS) {
+      assert.equal(pat.test(content), false, `${rel} contains forbidden global ${pat}`);
+    }
+    if (rel === 'lib/gfx/previewSleep.ts') {
+      assert.equal(/\bimport\s+/.test(content), false, `${rel} must not import external modules`);
+    }
   }
 });
 

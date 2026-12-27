@@ -12,6 +12,7 @@ import {
   KeyRound,
   Monitor,
   ShieldAlert,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { testSupabaseProjectRoundTrip } from '@/services/supabase';
 import { useAppStore } from '@/store/useAppStore';
@@ -29,6 +30,10 @@ import {
   readPreviewSleepEnabled,
   writePreviewSleepEnabled,
 } from '@/lib/gfx/previewSleepPref';
+import {
+  readAdvancedPreviewEnabled,
+  writeAdvancedPreviewEnabled,
+} from '@/lib/gfx/advancedPreviewPref';
 import {
   collectBrowserGraphicsInfo,
   formatGraphicsInfo,
@@ -55,6 +60,9 @@ export function SettingsDeveloperSection({
 
   const [safeGfx, setSafeGfx] = useState<boolean>(() => readSafeGfxMode());
   const [previewSleep, setPreviewSleep] = useState<boolean>(() => readPreviewSleepEnabled());
+  const [advancedPreview, setAdvancedPreview] = useState<boolean>(() =>
+    readAdvancedPreviewEnabled()
+  );
   const [gfxCopied, setGfxCopied] = useState(false);
 
   const graphicsText = useMemo(() => {
@@ -102,6 +110,21 @@ export function SettingsDeveloperSection({
       message: next
         ? '3D preview pauses and frees GPU memory during AI voice and export.'
         : '3D preview stays mounted while busy.',
+    });
+  };
+
+  const handleToggleAdvancedPreview = (next: boolean) => {
+    setAdvancedPreview(next);
+    writeAdvancedPreviewEnabled(next);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('jexra:advancedpreview'));
+    }
+    addToast({
+      type: 'success',
+      title: next ? 'Advanced preview controls shown' : 'Advanced preview controls hidden',
+      message: next
+        ? 'Stats HUD, Loop, 0.5x speed, quality/look selector, and export technical details are visible.'
+        : 'Preview stays minimal by default.',
     });
   };
 
@@ -183,6 +206,29 @@ export function SettingsDeveloperSection({
           checked={previewSleep}
           onChange={handleTogglePreviewSleep}
           ariaLabel="Preview GPU sleep"
+        />
+      </div>
+
+      {/* Advanced preview controls (visible to everyone, default OFF) */}
+      <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-3 flex items-center justify-between gap-3">
+        <div className="flex items-start gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] flex items-center justify-center shrink-0 mt-0.5">
+            <SlidersHorizontal className="w-4 h-4 text-[var(--jx-accent)]" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-[var(--jx-text)]">
+              Advanced preview controls
+            </p>
+            <p className="text-[11px] text-[var(--jx-text-2)] leading-relaxed mt-0.5">
+              Shows FPS/draw-call HUD stats, Loop, 0.5x speed, preview quality/look controls, and
+              export technical details.
+            </p>
+          </div>
+        </div>
+        <SpringSwitch
+          checked={advancedPreview}
+          onChange={handleToggleAdvancedPreview}
+          ariaLabel="Advanced preview controls"
         />
       </div>
 

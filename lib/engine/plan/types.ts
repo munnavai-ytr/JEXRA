@@ -6,6 +6,7 @@ export const PLAN_LIMITS = {
   minBeats: 2,
   maxBeats: 14,
   ideaMaxChars: 2000,
+  narrationScriptMaxChars: 6000,
 } as const;
 
 export const BeatSchema = z

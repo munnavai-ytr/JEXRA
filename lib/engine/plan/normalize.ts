@@ -14,6 +14,8 @@ export interface NormalizeContext {
   idea?: string;
   durationPref?: DurationPref;
   language?: string;
+  targetDurationSec?: number;
+  voiceMode?: PlanVoice;
 }
 
 export interface NormalizePlanResult {
@@ -297,14 +299,39 @@ export function normalizePlan(rawInput: unknown, ctx: NormalizeContext = {}): No
     }
   }
 
-  // Rescale when a numeric durationPref is requested or total falls outside [8, 60].
+  // Rescale when targetDurationSec (±15%), numeric durationPref, or out of [8, 60] range.
   let durationPref = ctx.durationPref;
   if (durationPref !== 15 && durationPref !== 30 && durationPref !== 60) {
     durationPref = 'auto';
   }
 
+  const hasVoiceTarget =
+    typeof ctx.targetDurationSec === 'number' &&
+    Number.isFinite(ctx.targetDurationSec) &&
+    ctx.targetDurationSec > 0;
+  const clampedVoiceTarget = hasVoiceTarget
+    ? roundOneDecimal(
+        Math.min(PLAN_LIMITS.maxSeconds, Math.max(PLAN_LIMITS.minSeconds, ctx.targetDurationSec!))
+      )
+    : null;
+
   let currentTotal = sumSeconds(workingBeats);
-  if (typeof durationPref === 'number' && Math.abs(currentTotal - durationPref) > 0.05) {
+  if (clampedVoiceTarget !== null) {
+    const deviationRatio = Math.abs(currentTotal - clampedVoiceTarget) / clampedVoiceTarget;
+    if (deviationRatio > 0.15) {
+      workingBeats = rescaleBeatsToTarget(workingBeats, clampedVoiceTarget);
+      currentTotal = sumSeconds(workingBeats);
+      fixed.push(`Adjusted beat durations to ${currentTotal}s to match voice (${clampedVoiceTarget}s)`);
+    } else if (currentTotal > PLAN_LIMITS.maxSeconds) {
+      workingBeats = rescaleBeatsToTarget(workingBeats, PLAN_LIMITS.maxSeconds);
+      currentTotal = sumSeconds(workingBeats);
+      fixed.push(`Capped total duration to ${PLAN_LIMITS.maxSeconds}s`);
+    } else if (currentTotal < PLAN_LIMITS.minSeconds) {
+      workingBeats = rescaleBeatsToTarget(workingBeats, PLAN_LIMITS.minSeconds);
+      currentTotal = sumSeconds(workingBeats);
+      fixed.push(`Extended total duration to ${PLAN_LIMITS.minSeconds}s minimum`);
+    }
+  } else if (typeof durationPref === 'number' && Math.abs(currentTotal - durationPref) > 0.05) {
     workingBeats = rescaleBeatsToTarget(workingBeats, durationPref);
     currentTotal = sumSeconds(workingBeats);
     fixed.push(`Rescaled beat durations to ${currentTotal}s for ${durationPref}s target`);
@@ -399,7 +426,7 @@ export function normalizePlan(rawInput: unknown, ctx: NormalizeContext = {}): No
     needs: {
       characters,
       ...(charactersNote ? { charactersNote } : {}),
-      voice: toVoice(rawNeeds.voice, hasNarration),
+      voice: ctx.voiceMode ?? toVoice(rawNeeds.voice, hasNarration),
     },
     assumptions,
     ...(questions.length > 0 ? { questions } : {}),

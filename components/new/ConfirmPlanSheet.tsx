@@ -12,12 +12,13 @@ interface ConfirmPlanSheetProps {
   activeModel?: string | null;
   elevenLabsConnected?: boolean;
   onConnectElevenLabs?: () => void;
+  onSwitchToNoVoice?: () => void;
   onConfirm: () => void;
   onClose: () => void;
 }
 
 const VOICE_LABEL: Record<VideoPlan['needs']['voice'], string> = {
-  user: 'Your own voice',
+  user: 'My voice',
   tts: 'AI voice',
   none: 'No voice',
 };
@@ -30,10 +31,12 @@ export function ConfirmPlanSheet({
   activeModel,
   elevenLabsConnected = false,
   onConnectElevenLabs,
+  onSwitchToNoVoice,
   onConfirm,
   onClose,
 }: ConfirmPlanSheetProps) {
   const blocked = blockingErrors.length > 0;
+  const needsElevenConnect = plan.needs.voice === 'tts' && !elevenLabsConnected;
   const minCalls = Math.max(1, Math.ceil(plan.beats.length / 3));
   const maxCalls = plan.beats.length * 2 + 2;
 
@@ -46,25 +49,59 @@ export function ConfirmPlanSheet({
       maxWidthClass="max-w-md"
       onClose={onClose}
       footer={
-        <div className="grid grid-cols-2 gap-2.5">
-          <button
-            type="button"
-            disabled={saving}
-            onClick={onClose}
-            className="min-h-[46px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-medium text-[var(--jx-text)] disabled:opacity-50"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            disabled={saving || blocked}
-            onClick={onConfirm}
-            className="min-h-[46px] rounded-xl jexra-gradient text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
-          >
-            {saving && <Loader2 className="w-4 h-4 animate-spin" />}
-            <span>Confirm &amp; build</span>
-          </button>
-        </div>
+        needsElevenConnect ? (
+          <div className="space-y-2">
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={onClose}
+                className="min-h-[46px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-medium text-[var(--jx-text)] disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={saving || !onConnectElevenLabs}
+                onClick={onConnectElevenLabs}
+                className="min-h-[46px] rounded-xl jexra-gradient text-sm font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+              >
+                <Link2 className="w-4 h-4" />
+                <span>Connect ElevenLabs</span>
+              </button>
+            </div>
+            {onSwitchToNoVoice && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={onSwitchToNoVoice}
+                className="w-full min-h-[40px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)]"
+              >
+                Switch to No voice
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              disabled={saving}
+              onClick={onClose}
+              className="min-h-[46px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-medium text-[var(--jx-text)] disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={saving || blocked}
+              onClick={onConfirm}
+              className="min-h-[46px] rounded-xl jexra-gradient text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
+            >
+              {saving && <Loader2 className="w-4 h-4 animate-spin" />}
+              <span>Confirm &amp; build</span>
+            </button>
+          </div>
+        )
       }
     >
       <div className="space-y-4">
@@ -123,25 +160,19 @@ export function ConfirmPlanSheet({
         </div>
 
         <p className="text-xs text-[var(--jx-text-2)] leading-[1.5]">
-          Your plan is saved first, then each scene is built using your API key. Caption timing is estimated until a voice is added.
+          {plan.needs.voice === 'tts'
+            ? 'Your plan is saved, each scene is built with your AI key, and AI voice + captions finish automatically before preview.'
+            : plan.needs.voice === 'user'
+              ? 'Your plan is saved, each scene is built with your AI key, and your voice recording is matched to captions automatically.'
+              : 'Your plan is saved first, then each scene is built using your AI key.'}
         </p>
 
-        {plan.needs.voice === 'tts' && !elevenLabsConnected && (
-          <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
-            <span className="text-[var(--jx-text-2)]">
-              Connect ElevenLabs before generating AI voice.
-            </span>
-            {onConnectElevenLabs && (
-              <button
-                type="button"
-                disabled={saving}
-                onClick={onConnectElevenLabs}
-                className="min-h-[36px] px-2.5 rounded-lg bg-[var(--jx-accent)]/15 text-[var(--jx-accent)] font-semibold inline-flex items-center gap-1 shrink-0"
-              >
-                <Link2 className="w-3.5 h-3.5" />
-                <span>Connect ElevenLabs</span>
-              </button>
-            )}
+        {needsElevenConnect && (
+          <div
+            role="alert"
+            className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300 leading-relaxed"
+          >
+            Connect ElevenLabs to generate AI voice, or switch this video to No voice.
           </div>
         )}
       </div>
