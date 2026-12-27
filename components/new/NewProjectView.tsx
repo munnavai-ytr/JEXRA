@@ -1499,6 +1499,7 @@ export function NewProjectView() {
           onEditPlan={() => dispatch({ type: 'GO_TO_STEP', step: 'plan' })}
           onRegenerateAll={handleRegenerateAll}
           onNewIdea={handleStartNew}
+          projectScopeId={currentVoiceScopeId}
         />
       )}
 

@@ -84,7 +84,7 @@ export function captionPopScale(
  * Shared by live preview and future frame-exact MP4 export.
  */
 export function drawCaptions(
-  ctx: CanvasRenderingContext2D,
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   words: readonly FrameCaptionWord[] | undefined,
   opts: { width: number; height: number; preset?: string }
 ): void {

@@ -49,6 +49,8 @@ export {
   drawCaptions,
 } from './captions';
 export type { CaptionPreset } from './captions';
+export { getCaptionDrawOptions } from './captionOptions';
+export type { CaptionDrawOptions } from './captionOptions';
 export { createProceduralAssetCanvas } from './env';
 export {
   ENV_INTENSITY,

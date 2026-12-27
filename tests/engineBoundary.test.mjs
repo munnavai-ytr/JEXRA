@@ -113,6 +113,39 @@ test('lib/engine/voice imports only zod and relative engine siblings with no for
   }
 });
 
+const EXPORT_DIR = path.join(ROOT, 'lib', 'export');
+
+test('lib/export pure modules (excluding browser/) have no DOM, Date, Math.random, or mp4-muxer imports', () => {
+  assert.equal(fs.existsSync(EXPORT_DIR), true, 'lib/export directory must exist');
+  const topFiles = fs
+    .readdirSync(EXPORT_DIR, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(entry.name))
+    .map((entry) => path.join(EXPORT_DIR, entry.name));
+
+  assert.ok(topFiles.length >= 6, 'lib/export must contain pure source files');
+
+  const forbiddenExportImports = [
+    /mp4-muxer/,
+    /\.\/browser(?:\/|['"])/,
+    /from\s+['"]three(?:\/|['"])/,
+    /@\/components(?:\/|['"])/,
+    /@\/store(?:\/|['"])/,
+    /@\/lib\/audio(?:\/|['"])/,
+  ];
+
+  for (const file of topFiles) {
+    const content = fs.readFileSync(file, 'utf8');
+    const rel = path.relative(ROOT, file).replace(/\\/g, '/');
+
+    for (const pat of forbiddenExportImports) {
+      assert.equal(pat.test(content), false, `${rel} contains forbidden import ${pat}`);
+    }
+    for (const pat of FORBIDDEN_ENGINE_GLOBALS) {
+      assert.equal(pat.test(content), false, `${rel} contains forbidden global ${pat}`);
+    }
+  }
+});
+
 const RENDER3D_DIR = path.join(ROOT, 'lib', 'render3d');
 
 const FORBIDDEN_RENDER3D_IMPORTS = [

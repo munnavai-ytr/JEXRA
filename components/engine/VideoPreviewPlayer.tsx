@@ -19,6 +19,7 @@ import type { FrameState, ModuleRegistry, VideoSpec } from '@/lib/engine';
 import {
   createVideoRenderer,
   drawCaptions,
+  getCaptionDrawOptions,
   QUALITY_TIERS,
   RendererInitError,
   type AssetResolver,
@@ -50,6 +51,7 @@ export interface VideoPreviewPlayerProps {
   voiceGain?: number;
   voiceOffsetSec?: number;
   muted?: boolean;
+  forcePause?: boolean;
 }
 
 interface HudStats {
@@ -86,6 +88,7 @@ export function VideoPreviewPlayer({
   voiceGain = 1,
   voiceOffsetSec = 0,
   muted: mutedProp = false,
+  forcePause = false,
 }: VideoPreviewPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -167,6 +170,17 @@ export function VideoPreviewPlayer({
       lastFrameTsRef.current = null;
     }
   }, [playing]);
+
+  useEffect(() => {
+    if (!forcePause) return;
+    if (audioRef.current && !audioRef.current.paused) {
+      audioRef.current.pause();
+    }
+    if (playingRef.current) {
+      playingRef.current = false;
+      Promise.resolve().then(() => setPlaying(false));
+    }
+  }, [forcePause]);
 
   useEffect(() => {
     loopRef.current = loop;
@@ -363,11 +377,11 @@ export function VideoPreviewPlayer({
         }
         const ctx = capCanvas.getContext('2d');
         if (ctx) {
-          drawCaptions(ctx, frame.caption, {
-            width: capCanvas.width,
-            height: capCanvas.height,
-            preset: specRef.current.captions.stylePreset,
-          });
+          drawCaptions(
+            ctx,
+            frame.caption,
+            getCaptionDrawOptions(capCanvas.width, capCanvas.height, specRef.current)
+          );
         }
       }
 

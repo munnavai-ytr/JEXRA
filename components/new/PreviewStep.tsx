@@ -6,7 +6,6 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronUp,
-  Download,
   Loader2,
   Pencil,
   Plus,
@@ -18,6 +17,7 @@ import type { VideoPlan } from '@/lib/engine/plan';
 import type { StoredBuildMeta } from '@/lib/newProject/projectVideo';
 import { BottomSheetFrame } from '@/components/ai/BottomSheetFrame';
 import { ConfirmBottomSheet } from '@/components/settings/SettingsPrimitives';
+import { ExportCard } from './ExportCard';
 import {
   VoiceCard,
   type VoiceErrorState,
@@ -66,6 +66,7 @@ interface PreviewStepProps {
   onEditPlan: () => void;
   onRegenerateAll: () => void;
   onNewIdea: () => void;
+  projectScopeId?: string;
 }
 
 export function PreviewStep({
@@ -89,6 +90,7 @@ export function PreviewStep({
   onEditPlan,
   onRegenerateAll,
   onNewIdea,
+  projectScopeId = 'draft',
 }: PreviewStepProps) {
   const registry = useMemo(() => {
     const r = createRegistry();
@@ -99,11 +101,13 @@ export function PreviewStep({
   const [selectedSceneIndex, setSelectedSceneIndex] = useState(0);
   const [seekTo, setSeekTo] = useState<{ t: number; nonce: number } | undefined>(undefined);
   const [reportOpen, setReportOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
   const [redoSheetOpen, setRedoSheetOpen] = useState(false);
   const [redoInstruction, setRedoInstruction] = useState('');
   const [editWarnOpen, setEditWarnOpen] = useState(false);
   const [regenConfirmOpen, setRegenConfirmOpen] = useState(false);
+  const busy = redoing || exporting;
 
   const safeSceneIdx = Math.min(selectedSceneIndex, Math.max(0, spec.scenes.length - 1));
   const selectedScene = spec.scenes[safeSceneIdx];
@@ -142,6 +146,7 @@ export function PreviewStep({
         voiceUrl={voiceMissing ? null : voiceUrl}
         voiceGain={spec.audio.voice?.gain ?? 1}
         voiceOffsetSec={spec.audio.voice?.offsetSec ?? 0}
+        forcePause={exporting}
       />
 
       {/* Caption timing notice (hidden once voice is attached) */}
@@ -163,12 +168,23 @@ export function PreviewStep({
         voiceMissing={voiceMissing}
         processingStage={voiceProcessingStage}
         error={voiceError}
-        disabled={redoing}
+        disabled={busy}
         onAttachFile={onAttachVoice}
         onResync={onResyncVoice}
         onSyncChange={onVoiceSyncChange}
         onRemove={onRemoveVoice}
         onClearError={onClearVoiceError}
+      />
+
+      {/* In-browser MP4 Export card */}
+      <ExportCard
+        plan={plan}
+        spec={spec}
+        registry={registry}
+        projectScopeId={projectScopeId}
+        voiceMissing={voiceMissing}
+        disabled={redoing || voiceProcessingStage !== null}
+        onExportingChange={setExporting}
       />
 
       {/* Scene jump strip */}
@@ -223,7 +239,7 @@ export function PreviewStep({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           <button
             type="button"
-            disabled={redoing || !selectedBeat}
+            disabled={busy || !selectedBeat}
             onClick={() => setRedoSheetOpen(true)}
             className="min-h-[46px] px-4 rounded-xl jexra-gradient text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
           >
@@ -237,7 +253,7 @@ export function PreviewStep({
 
           <button
             type="button"
-            disabled={redoing}
+            disabled={busy}
             onClick={() => setRegenConfirmOpen(true)}
             className="min-h-[46px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-medium text-[var(--jx-text)] inline-flex items-center justify-center gap-2 disabled:opacity-50"
           >
@@ -249,7 +265,7 @@ export function PreviewStep({
         <div className="grid grid-cols-2 gap-2.5">
           <button
             type="button"
-            disabled={redoing}
+            disabled={busy}
             onClick={() => setEditWarnOpen(true)}
             className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
           >
@@ -258,24 +274,12 @@ export function PreviewStep({
           </button>
           <button
             type="button"
-            disabled={redoing}
+            disabled={busy}
             onClick={onNewIdea}
             className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>New idea</span>
-          </button>
-        </div>
-
-        {/* Upcoming F6c stage action */}
-        <div className="pt-2 border-t border-[var(--jx-border)]">
-          <button
-            type="button"
-            disabled
-            className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)]/60 border border-dashed border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-3)] inline-flex items-center justify-center gap-1.5 cursor-not-allowed"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Export MP4 — next stage</span>
           </button>
         </div>
       </section>

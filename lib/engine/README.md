@@ -21,3 +21,5 @@ These rules are enforced by `tests/engineBoundary.test.mjs`.
 - `voice/` — pure voice envelope, speech/pause detection, narration alignment, and lossless `retimeSpec` / `clearVoice`.
 - `samples/` — deterministic sample specs for Inspector and testing.
 
+Related host modules: `lib/render3d/` (WebGL2 preview) and `lib/export/` (in-browser MP4 export, F6b).
+
