@@ -85,18 +85,28 @@ function createManualTimers() {
   let nextId = 1;
   const tasks = new Map();
   return {
-    setTimeoutFn(fn) {
+    setTimeoutFn(fn, ms = 0) {
       const id = nextId++;
-      tasks.set(id, fn);
+      tasks.set(id, { fn, ms });
       return id;
     },
     clearTimeoutFn(id) {
       tasks.delete(id);
     },
     flushAll() {
-      const fns = Array.from(tasks.values());
-      tasks.clear();
-      for (const fn of fns) fn();
+      if (tasks.size === 0) return;
+      let minMs = Infinity;
+      for (const entry of tasks.values()) {
+        if (entry.ms < minMs) minMs = entry.ms;
+      }
+      const due = [];
+      for (const [id, entry] of tasks.entries()) {
+        if (entry.ms === minMs) {
+          due.push(entry.fn);
+          tasks.delete(id);
+        }
+      }
+      for (const fn of due) fn();
     },
   };
 }

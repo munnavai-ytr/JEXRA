@@ -34,6 +34,7 @@ import {
   isElevenMetaConnected,
   useConnectionsStore,
 } from '@/lib/connections/useConnectionsStore';
+import { getSupabaseClient } from '@/services/supabase';
 import { useAppStore } from '@/store/useAppStore';
 
 interface ConnectedServicesScreenProps {
@@ -55,6 +56,7 @@ export function ConnectedServicesScreen({
   const setElevenLabsTokenExpiry = useConnectionsStore((s) => s.setElevenLabsTokenExpiry);
   const clearElevenLabs = useConnectionsStore((s) => s.clearElevenLabs);
   const addToast = useAppStore((s) => s.addToast);
+  const isAdminSessionActive = useAppStore((s) => s.isAdminSessionActive);
 
   const [testing, setTesting] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
@@ -63,20 +65,39 @@ export function ConnectedServicesScreen({
   const [switchOpen, setSwitchOpen] = useState(false);
   const [disconnectOpen, setDisconnectOpen] = useState(false);
   const [copiedDetails, setCopiedDetails] = useState(false);
+  const [verifiedAdmin, setVerifiedAdmin] = useState(false);
   const [signInGate, setSignInGate] = useState<{
     allowed: boolean;
-    reason: 'ok' | 'non_production_origin' | 'unsupported_24h';
-  }>({ allowed: false, reason: 'non_production_origin' });
+    reason: 'ok' | 'disabled' | 'non_production_origin' | 'unsupported_24h';
+  }>({ allowed: false, reason: 'disabled' });
 
   useEffect(() => {
     let active = true;
-    Promise.resolve().then(() => {
-      if (active) setSignInGate(canOfferElevenSignIn());
-    });
+    const resolveGate = async () => {
+      await Promise.resolve();
+      if (!active) return;
+
+      let adminOk = false;
+      if (isAdminSessionActive) {
+        const supabase = getSupabaseClient();
+        if (supabase) {
+          try {
+            const { data, error } = await supabase.rpc('is_current_user_admin');
+            adminOk = !error && data === true;
+          } catch {
+            adminOk = false;
+          }
+        }
+      }
+      if (!active) return;
+      setVerifiedAdmin(adminOk);
+      setSignInGate(canOfferElevenSignIn({ isAdmin: adminOk }));
+    };
+    void resolveGate();
     return () => {
       active = false;
     };
-  }, [oauthNotice, eleven.status]);
+  }, [oauthNotice, eleven.status, isAdminSessionActive]);
 
   const isConnected = isElevenMetaConnected(eleven);
   const hasProblem = eleven.status === 'problem';
@@ -106,7 +127,7 @@ export function ConnectedServicesScreen({
   const handleTrySignInAgain = () => {
     clearOAuthUnsupported();
     setSignInError(null);
-    setSignInGate(canOfferElevenSignIn());
+    setSignInGate(canOfferElevenSignIn({ isAdmin: verifiedAdmin }));
   };
 
   const handleTest = async () => {
@@ -205,11 +226,13 @@ export function ConnectedServicesScreen({
   const oauthBannerText =
     oauthNotice === 'unsupported'
       ? "One-tap sign-in isn't available yet. Use your API key instead (about 20 seconds)."
-      : oauthNotice === 'cancelled'
-        ? 'ElevenLabs sign-in was cancelled. You can try again or use an API key.'
-        : oauthNotice === 'network'
-          ? 'Could not finish ElevenLabs sign-in right now. Check your connection or use an API key.'
-          : null;
+      : oauthNotice === 'stalled'
+        ? 'Sign-in stalled. Use your API key instead (about 20 seconds).'
+        : oauthNotice === 'cancelled'
+          ? 'ElevenLabs sign-in was cancelled. You can try again or use an API key.'
+          : oauthNotice === 'network'
+            ? 'Could not finish ElevenLabs sign-in right now. Check your connection or use an API key.'
+            : null;
 
   return (
     <div className="space-y-4">
@@ -236,7 +259,7 @@ export function ConnectedServicesScreen({
           className="rounded-[16px] bg-amber-500/10 border border-amber-500/25 px-4 py-3 space-y-2 text-xs text-amber-700 dark:text-amber-300"
         >
           <p className="leading-relaxed">{oauthBannerText}</p>
-          {oauthNotice === 'unsupported' && (
+          {(oauthNotice === 'unsupported' || oauthNotice === 'stalled') && (
             <button
               type="button"
               onClick={onOpenConnectSheet}
@@ -407,7 +430,7 @@ export function ConnectedServicesScreen({
                   <p className="text-[11px] text-[var(--jx-text-3)] text-center">
                     Sign-in works on the main site
                   </p>
-                ) : (
+                ) : signInGate.reason === 'unsupported_24h' ? (
                   <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] text-[var(--jx-text-3)]">
                     <span>One-tap sign-in isn&apos;t available for your account yet.</span>
                     <button
@@ -418,7 +441,7 @@ export function ConnectedServicesScreen({
                       Try sign-in again
                     </button>
                   </div>
-                )}
+                ) : null}
               </>
             )}
           </div>
@@ -529,13 +552,13 @@ export function ConnectedServicesScreen({
               <LogIn className="w-4 h-4" />
               <span>Sign in with ElevenLabs</span>
             </button>
-          ) : (
+          ) : signInGate.reason !== 'disabled' ? (
             <p className="text-xs text-[var(--jx-text-3)] text-center py-1">
               {signInGate.reason === 'non_production_origin'
                 ? 'Sign-in works on the main site.'
                 : "One-tap sign-in isn't available for your account yet."}
             </p>
-          )}
+          ) : null}
           <button
             type="button"
             onClick={() => {

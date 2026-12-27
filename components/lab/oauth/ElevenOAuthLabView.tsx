@@ -10,6 +10,7 @@ import {
   Copy,
   ExternalLink,
   Loader2,
+  LogIn,
   Play,
   Shield,
   Trash2,
@@ -22,8 +23,10 @@ import {
   OAUTH_REDIRECT_URI,
 } from '@/lib/connections/config';
 import {
+  clearConnectReport,
   clearDiagReport,
   clearOAuthStash,
+  loadConnectReport,
   loadDiagReport,
   saveOAuthStash,
 } from '@/lib/connections/oauthStash';
@@ -49,6 +52,11 @@ import {
 } from '@/lib/connections/elevenlabs/browser/oauthTest';
 import { formatCapabilitySummary } from '@/lib/connections/elevenlabs/oauth/capability';
 import { verifyElevenCapabilities } from '@/lib/connections/elevenlabs/oauth/browser/capabilityCheck';
+import { startElevenSignIn } from '@/lib/connections/elevenlabs/oauth/browser/signIn';
+import {
+  formatConnectReportText,
+  type StoredConnectReport,
+} from '@/lib/connections/elevenlabs/oauth/signInPolicy';
 import { getSupabaseClient } from '@/services/supabase';
 import { useAppStore } from '@/store/useAppStore';
 
@@ -86,6 +94,8 @@ export function ElevenOAuthLabView() {
   const [reportUpdatedAt, setReportUpdatedAt] = useState<string | null>(null);
   const [storedVerdicts, setStoredVerdicts] = useState<OAuthDiagnosticVerdicts | null>(null);
   const [capabilityLine, setCapabilityLine] = useState<string | null>(null);
+  const [connectReport, setConnectReport] = useState<StoredConnectReport | null>(null);
+  const [testingConnectSignIn, setTestingConnectSignIn] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -159,6 +169,11 @@ export function ElevenOAuthLabView() {
             }
             return merged;
           });
+        }
+
+        const lastConnect = loadConnectReport<StoredConnectReport>();
+        if (lastConnect && Array.isArray(lastConnect.phases)) {
+          setConnectReport(lastConnect);
         }
 
         const rawCb = window.sessionStorage.getItem(OAUTH_DIAG_CALLBACK_STORAGE_KEY);
@@ -388,6 +403,26 @@ export function ElevenOAuthLabView() {
     addToast({ type: 'success', title: 'Scrubbed report copied' });
   };
 
+  const handleTestConnectSignIn = async () => {
+    setTestingConnectSignIn(true);
+    try {
+      const res = await startElevenSignIn({ returnPath: '/lab/eleven-oauth' });
+      if (!res.ok) {
+        addToast({ type: 'error', title: res.message });
+        setTestingConnectSignIn(false);
+      }
+    } catch {
+      addToast({ type: 'error', title: 'Could not start ElevenLabs sign-in.' });
+      setTestingConnectSignIn(false);
+    }
+  };
+
+  const handleCopyConnectReport = () => {
+    if (!connectReport) return;
+    navigator.clipboard?.writeText(formatConnectReportText(connectReport));
+    addToast({ type: 'success', title: 'Last sign-in report copied' });
+  };
+
   const handleClearSession = () => {
     setAccessToken('');
     setCallbackCode('');
@@ -396,8 +431,10 @@ export function ElevenOAuthLabView() {
     setReportUpdatedAt(null);
     setStoredVerdicts(null);
     setCapabilityLine(null);
+    setConnectReport(null);
     clearOAuthStash();
     clearDiagReport();
+    clearConnectReport();
     try {
       window.sessionStorage.removeItem(OAUTH_DIAG_CONFIG_STORAGE_KEY);
       window.sessionStorage.removeItem(OAUTH_DIAG_CALLBACK_STORAGE_KEY);
@@ -573,19 +610,35 @@ export function ElevenOAuthLabView() {
           </div>
 
           <div className="pt-2 border-t border-[var(--jx-border)] flex flex-wrap items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={() => void handleStep6TinyVoice()}
-              disabled={busyStep !== null || !accessToken}
-              className="min-h-[40px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40"
-            >
-              {busyStep === 6 ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Volume2 className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
-              )}
-              <span>Run tiny voice test (~22 chars)</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleStep6TinyVoice()}
+                disabled={busyStep !== null || !accessToken}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40"
+              >
+                {busyStep === 6 ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Volume2 className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+                )}
+                <span>Run tiny voice test (~22 chars)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleTestConnectSignIn()}
+                disabled={busyStep !== null || testingConnectSignIn}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold inline-flex items-center gap-1.5 hover:border-[var(--jx-accent)]/50 disabled:opacity-40"
+              >
+                {testingConnectSignIn ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <LogIn className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+                )}
+                <span>Test sign-in (admin)</span>
+              </button>
+            </div>
 
             <div className="flex items-center gap-2">
               <button
@@ -618,6 +671,45 @@ export function ElevenOAuthLabView() {
             Step 6 sends one ~22-character TTS request using your ElevenLabs credits.
           </p>
         </div>
+
+        {connectReport && (
+          <div className="rounded-2xl border border-[var(--jx-border)] bg-[var(--jx-surface)] p-4 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--jx-text-3)]">
+                Last sign-in report
+              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-mono text-[var(--jx-text-3)]">
+                  {connectReport.updatedAt}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCopyConnectReport}
+                  className="min-h-[32px] px-2.5 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[11px] font-medium inline-flex items-center gap-1"
+                >
+                  <Copy className="w-3 h-3" />
+                  <span>Copy</span>
+                </button>
+              </div>
+            </div>
+            <p className="text-xs font-mono text-[var(--jx-text)]">
+              outcome={connectReport.ok ? 'OK' : 'FAILED'} · reason={connectReport.reason}
+              {connectReport.failedPhase ? ` · phase=${connectReport.failedPhase}` : ''}
+            </p>
+            <ul className="space-y-1 text-[11px] font-mono text-[var(--jx-text-3)] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] rounded-xl p-2.5 break-all">
+              {connectReport.phases.length === 0 ? (
+                <li>(no phases recorded)</li>
+              ) : (
+                connectReport.phases.map((p, i) => (
+                  <li key={`${p.phase}-${i}`}>
+                    {p.phase}: {p.durationMs}ms
+                    {typeof p.httpStatus === 'number' ? ` HTTP ${p.httpStatus}` : ''}
+                  </li>
+                ))
+              )}
+            </ul>
+          </div>
+        )}
 
         {orderedSteps.length > 0 && (
           <div className="space-y-2.5">

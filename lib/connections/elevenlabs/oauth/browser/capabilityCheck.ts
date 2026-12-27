@@ -26,6 +26,8 @@ export interface VerifyCapabilitiesOptions extends TimeoutTimerDeps {
   timeoutMs?: number;
   outerSignal?: AbortSignal;
   onLog?: (line: string) => void;
+  onPhase?: (phase: 'capability_models' | 'capability_voices') => void;
+  onStatus?: (phase: 'capability_models' | 'capability_voices', status: number) => void;
 }
 
 function isLikelyNetworkOrCors(err: unknown): 'cors' | 'network' {
@@ -84,6 +86,7 @@ export async function verifyElevenCapabilities(
   let modelCount = 0;
 
   // 1. GET /v1/models
+  opts.onPhase?.('capability_models');
   try {
     const { response, text } = await fetchTextWithTimeout(
       fetchFn,
@@ -97,6 +100,7 @@ export async function verifyElevenCapabilities(
         clearTimeoutFn: opts.clearTimeoutFn,
       }
     );
+    opts.onStatus?.('capability_models', response.status);
 
     if (!response.ok) {
       const fail = classifyCapabilityFailure(response.status, text, isOAuth);
@@ -139,6 +143,7 @@ export async function verifyElevenCapabilities(
   }
 
   // 2. GET /v2/voices?page_size=1
+  opts.onPhase?.('capability_voices');
   try {
     const { response, text } = await fetchTextWithTimeout(
       fetchFn,
@@ -152,6 +157,7 @@ export async function verifyElevenCapabilities(
         clearTimeoutFn: opts.clearTimeoutFn,
       }
     );
+    opts.onStatus?.('capability_voices', response.status);
 
     if (!response.ok) {
       const fail = classifyCapabilityFailure(response.status, text, isOAuth);

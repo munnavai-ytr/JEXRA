@@ -8,6 +8,7 @@ export const OAUTH_STASH_COOKIE_NAME = 'jexra_oauth_stash';
 export const OAUTH_STASH_DEFAULT_TTL_MS = 10 * 60_000;
 
 export const OAUTH_REPORT_STORAGE_KEY = 'jexra_oauth_diag_report';
+export const OAUTH_CONNECT_REPORT_STORAGE_KEY = 'jexra_oauth_connect_report';
 export const OAUTH_REPORT_DEFAULT_TTL_MS = 30 * 60_000;
 
 export interface StorageLike {
@@ -667,6 +668,63 @@ export function clearDiagReport(env?: OAuthStashEnv): void {
   for (const store of [local, session]) {
     try {
       store?.removeItem?.(OAUTH_REPORT_STORAGE_KEY);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+}
+
+export function saveConnectReport<T>(report: T, env?: OAuthStashEnv): void {
+  const { local, session, now } = resolveEnv(env);
+  const ttlMs =
+    typeof env?.ttlMs === 'number' && env.ttlMs > 0
+      ? env.ttlMs
+      : OAUTH_REPORT_DEFAULT_TTL_MS;
+  const envelope: StoredReportEnvelope<T> = {
+    v: 1,
+    exp: now + ttlMs,
+    report,
+  };
+  const serialized = JSON.stringify(envelope);
+
+  for (const store of [local, session]) {
+    if (!store) continue;
+    try {
+      store.setItem(OAUTH_CONNECT_REPORT_STORAGE_KEY, serialized);
+    } catch {
+      // Ignore write failures
+    }
+  }
+}
+
+export function loadConnectReport<T>(env?: OAuthStashEnv): T | null {
+  const { local, session, now } = resolveEnv(env);
+
+  for (const store of [local, session]) {
+    if (!store) continue;
+    try {
+      const raw = store.getItem(OAUTH_CONNECT_REPORT_STORAGE_KEY);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as Partial<StoredReportEnvelope<T>>;
+      if (parsed && parsed.v === 1 && typeof parsed.exp === 'number' && 'report' in parsed) {
+        if (now > parsed.exp) {
+          store.removeItem?.(OAUTH_CONNECT_REPORT_STORAGE_KEY);
+          continue;
+        }
+        return parsed.report as T;
+      }
+    } catch {
+      // Ignore parse/read errors
+    }
+  }
+  return null;
+}
+
+export function clearConnectReport(env?: OAuthStashEnv): void {
+  const { local, session } = resolveEnv(env);
+  for (const store of [local, session]) {
+    try {
+      store?.removeItem?.(OAUTH_CONNECT_REPORT_STORAGE_KEY);
     } catch {
       // Ignore cleanup errors
     }

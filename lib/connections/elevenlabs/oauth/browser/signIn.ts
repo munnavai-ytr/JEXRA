@@ -1,8 +1,10 @@
 import { scrub } from '@/lib/ai/errorParse';
 import {
+  ELEVEN_SIGNIN_PUBLIC,
   ELEVENLABS_DISCOVERY_CACHE_KEY,
   ELEVENLABS_DISCOVERY_CACHE_TTL_MS,
   ELEVENLABS_MCP_DEFAULT_URL,
+  ELEVENLABS_STALL_COUNT_KEY,
   ELEVENLABS_UNSUPPORTED_STORAGE_KEY,
   ELEVENLABS_UNSUPPORTED_TTL_MS,
   OAUTH_CLIENT_METADATA_URL,
@@ -12,6 +14,7 @@ import {
 import {
   clearOAuthStash,
   loadOAuthStash,
+  saveConnectReport,
   saveOAuthStash,
   type CookieJarLike,
   type StorageLike,
@@ -34,12 +37,23 @@ import {
   type CapabilityFailureReason,
 } from '../capability';
 import {
+  formatConnectReportText,
+  shouldShowElevenSignInButton,
+  toConnectReportPhases,
+  type ElevenSignInPhase,
+  type SignInPhaseRecord,
+  type StoredConnectReport,
+} from '../signInPolicy';
+import {
   computeExpiresAt,
   isProductionOrigin,
   selectMinimumScopes,
 } from '../tokenPolicy';
 import { verifyElevenCapabilities } from './capabilityCheck';
 import { saveOAuthTokens, type VaultAdapter } from './tokenStore';
+
+export const ELEVEN_SIGNIN_WATCHDOG_MS = 40_000;
+export const ELEVEN_VAULT_SAVE_TIMEOUT_MS = 8_000;
 
 export interface CachedOAuthDiscovery {
   v: 1;
@@ -190,14 +204,46 @@ export function clearOAuthUnsupported(opts?: {
   }
 }
 
+function readStallCount(localStorage?: StorageLike | null): number {
+  const store = localStorage !== undefined ? localStorage : defaultLocalStorage();
+  if (!store) return 0;
+  try {
+    const n = Number(store.getItem(ELEVENLABS_STALL_COUNT_KEY) || '0');
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeStallCount(count: number, localStorage?: StorageLike | null): void {
+  const store = localStorage !== undefined ? localStorage : defaultLocalStorage();
+  if (!store) return;
+  try {
+    if (count <= 0) {
+      store.removeItem?.(ELEVENLABS_STALL_COUNT_KEY);
+    } else {
+      store.setItem(ELEVENLABS_STALL_COUNT_KEY, String(count));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function canOfferElevenSignIn(opts?: {
   origin?: string;
   localStorage?: StorageLike | null;
   now?: number;
+  isAdmin?: boolean;
+  publicFlag?: boolean;
 }): {
   allowed: boolean;
-  reason: 'ok' | 'non_production_origin' | 'unsupported_24h';
+  reason: 'ok' | 'disabled' | 'non_production_origin' | 'unsupported_24h';
 } {
+  const publicFlag = opts?.publicFlag ?? ELEVEN_SIGNIN_PUBLIC;
+  const isAdmin = Boolean(opts?.isAdmin);
+  if (!shouldShowElevenSignInButton({ publicFlag, isAdmin })) {
+    return { allowed: false, reason: 'disabled' };
+  }
   const origin =
     opts?.origin ?? (typeof window !== 'undefined' ? window.location.origin : '');
   if (!isProductionOrigin(origin, PRODUCTION_ORIGIN)) {
@@ -386,6 +432,8 @@ export type CompleteElevenSignInResult =
       scope: string[];
       expiresAt: number | null;
       connectedAt: string;
+      report: StoredConnectReport;
+      reportText: string;
     }
   | {
       ok: false;
@@ -397,11 +445,27 @@ export type CompleteElevenSignInResult =
         | 'state_mismatch'
         | 'discovery_failed'
         | 'token_failed'
+        | 'vault_unavailable'
+        | 'stalled'
         | CapabilityFailureReason;
+      phase?: ElevenSignInPhase;
       status?: number;
       message: string;
       redirectTo: string;
+      report: StoredConnectReport;
+      reportText: string;
     };
+
+function extractHttpStatusFromDetails(details: readonly string[]): number | undefined {
+  for (const line of details) {
+    const m = /\bHTTP\s+(\d{3})\b/.exec(line);
+    if (m) {
+      const code = Number(m[1]);
+      if (Number.isFinite(code)) return code;
+    }
+  }
+  return undefined;
+}
 
 export async function completeElevenSignIn(input: {
   search: string;
@@ -411,9 +475,13 @@ export async function completeElevenSignIn(input: {
   vault?: VaultAdapter;
   fetchFn?: typeof fetch;
   now?: number;
+  nowFn?: () => number;
   isHttps?: boolean;
   tokenTimeoutMs?: number;
   checkTimeoutMs?: number;
+  vaultTimeoutMs?: number;
+  watchdogMs?: number;
+  onPhase?: (phase: ElevenSignInPhase) => void;
   onConnected?: (meta: {
     scope: string[];
     expiresAt: number | null;
@@ -421,181 +489,384 @@ export async function completeElevenSignIn(input: {
   }) => void;
   onLog?: (line: string) => void;
 } & TimeoutTimerDeps): Promise<CompleteElevenSignInResult> {
+  const nowFn =
+    input.nowFn ?? (input.now !== undefined ? () => input.now! : () => Date.now());
+  const startNowMs = nowFn();
   const stashEnv = {
     localStorage: input.localStorage,
     sessionStorage: input.sessionStorage,
     cookies: input.cookies,
-    now: input.now,
+    now: startNowMs,
     isHttps: input.isHttps,
   };
-  const nowMs = input.now ?? Date.now();
   const fetchFn = input.fetchFn ?? globalThis.fetch;
+  const setT: (fn: () => void, ms: number) => unknown =
+    input.setTimeoutFn ?? ((fn, ms) => globalThis.setTimeout(fn, ms));
+  const clearT: (id: unknown) => void =
+    input.clearTimeoutFn ?? ((id) => globalThis.clearTimeout(id as ReturnType<typeof setTimeout>));
+  const watchdogMs = input.watchdogMs ?? ELEVEN_SIGNIN_WATCHDOG_MS;
+  const vaultTimeoutMs = input.vaultTimeoutMs ?? ELEVEN_VAULT_SAVE_TIMEOUT_MS;
 
-  const params = new URLSearchParams(
-    input.search.startsWith('?') ? input.search.slice(1) : input.search
-  );
-  const code = params.get('code') ?? undefined;
-  const state = params.get('state') ?? undefined;
-  const errorParam = params.get('error') ?? undefined;
+  const phaseRecords: SignInPhaseRecord[] = [];
+  let currentPhase: ElevenSignInPhase = 'stash';
+  let active = true;
 
-  if (errorParam) {
-    if (state) clearOAuthStash(state, stashEnv);
+  const closeCurrentPhase = (httpStatus?: number) => {
+    const last = phaseRecords[phaseRecords.length - 1];
+    if (!last) return;
+    if (last.endedAtMs === undefined) {
+      last.endedAtMs = nowFn();
+    }
+    if (typeof httpStatus === 'number') {
+      last.httpStatus = httpStatus;
+    }
+  };
+
+  const enterPhase = (phase: ElevenSignInPhase) => {
+    if (!active) return;
+    closeCurrentPhase();
+    currentPhase = phase;
+    phaseRecords.push({ phase, startedAtMs: nowFn() });
+    input.onPhase?.(phase);
+  };
+
+  const setPhaseStatus = (phase: ElevenSignInPhase, status: number) => {
+    for (let i = phaseRecords.length - 1; i >= 0; i -= 1) {
+      if (phaseRecords[i].phase === phase) {
+        phaseRecords[i].httpStatus = status;
+        return;
+      }
+    }
+  };
+
+  const finalizeReport = (
+    ok: boolean,
+    reason: string,
+    failedPhase?: ElevenSignInPhase,
+    persist = true
+  ): { report: StoredConnectReport; reportText: string } => {
+    const endNow = nowFn();
+    closeCurrentPhase();
+    const report: StoredConnectReport = {
+      updatedAt: new Date(endNow).toISOString(),
+      ok,
+      reason,
+      ...(failedPhase ? { failedPhase } : {}),
+      phases: toConnectReportPhases(phaseRecords, endNow),
+    };
+    if (persist) {
+      saveConnectReport(report, {
+        localStorage: input.localStorage,
+        sessionStorage: input.sessionStorage,
+        now: endNow,
+      });
+    }
+    const reportText = formatConnectReportText(report);
+    return { report, reportText };
+  };
+
+  const failWith = (
+    reason: Exclude<CompleteElevenSignInResult, { ok: true }>['reason'],
+    message: string,
+    redirectTo: string,
+    extra?: { phase?: ElevenSignInPhase; status?: number; fromWatchdog?: boolean }
+  ): CompleteElevenSignInResult => {
+    const failedPhase = extra?.phase ?? currentPhase;
+    const persist = Boolean(extra?.fromWatchdog || active);
+    const { report, reportText } = finalizeReport(false, reason, failedPhase, persist);
     return {
       ok: false,
-      reason: 'cancelled',
-      message:
+      reason,
+      phase: failedPhase,
+      ...(extra?.status !== undefined ? { status: extra.status } : {}),
+      message,
+      redirectTo,
+      report,
+      reportText,
+    };
+  };
+
+  const runWork = async (): Promise<CompleteElevenSignInResult> => {
+    enterPhase('stash');
+
+    const params = new URLSearchParams(
+      input.search.startsWith('?') ? input.search.slice(1) : input.search
+    );
+    const code = params.get('code') ?? undefined;
+    const state = params.get('state') ?? undefined;
+    const errorParam = params.get('error') ?? undefined;
+
+    if (errorParam) {
+      if (state) clearOAuthStash(state, stashEnv);
+      return failWith(
+        'cancelled',
         errorParam === 'access_denied'
           ? 'You cancelled the ElevenLabs sign-in.'
           : 'ElevenLabs sign-in was cancelled or declined.',
-      redirectTo: '/settings/connected?oauth=cancelled',
-    };
-  }
-
-  if (!code) {
-    return {
-      ok: false,
-      reason: 'missing_code',
-      message: 'ElevenLabs did not return a sign-in code. Try again.',
-      redirectTo: '/settings/connected?oauth=cancelled',
-    };
-  }
-
-  const loaded = loadOAuthStash({ state, ...stashEnv });
-  if (!loaded.ok) {
-    if (loaded.reason === 'expired' && state) {
-      clearOAuthStash(state, stashEnv);
+        '/settings/connected?oauth=cancelled'
+      );
     }
-    return {
-      ok: false,
-      reason:
+
+    if (!code) {
+      return failWith(
+        'missing_code',
+        'ElevenLabs did not return a sign-in code. Try again.',
+        '/settings/connected?oauth=cancelled'
+      );
+    }
+
+    const loaded = loadOAuthStash({ state, ...stashEnv });
+    if (!loaded.ok) {
+      if (loaded.reason === 'expired' && state) {
+        clearOAuthStash(state, stashEnv);
+      }
+      return failWith(
         loaded.reason === 'mismatch'
           ? 'state_mismatch'
           : loaded.reason === 'expired'
             ? 'stash_expired'
             : 'stash_missing',
-      message: 'The sign-in took too long or came back in another window — try again.',
-      redirectTo: '/settings/connected?oauth=cancelled',
-    };
-  }
+        'The sign-in took too long or came back in another window — try again.',
+        '/settings/connected?oauth=cancelled'
+      );
+    }
 
-  const stash = loaded.stash;
-  const safeReturn = sanitizeReturnPath(stash.returnPath, '/settings/connected');
-  let tokenEndpoint = stash.config.tokenEndpoint || '';
-  const resource = stash.config.resource;
-  const clientId = stash.config.clientId || OAUTH_CLIENT_METADATA_URL;
-  const redirectUri = stash.config.redirectUri || OAUTH_REDIRECT_URI;
-  const requestedScope = stash.config.scope || '';
+    const stash = loaded.stash;
+    const safeReturn = sanitizeReturnPath(stash.returnPath, '/settings/connected');
+    let tokenEndpoint = stash.config.tokenEndpoint || '';
+    const resource = stash.config.resource;
+    const clientId = stash.config.clientId || OAUTH_CLIENT_METADATA_URL;
+    const redirectUri = stash.config.redirectUri || OAUTH_REDIRECT_URI;
+    const requestedScope = stash.config.scope || '';
 
-  // Single-use: wipe stash immediately after reading verifier & config
-  clearOAuthStash(state, stashEnv);
+    // Single-use: wipe stash immediately after reading verifier & config
+    clearOAuthStash(state, stashEnv);
 
-  if (!tokenEndpoint) {
-    const rediscovered = await discoverElevenOAuthEndpoints({
-      mcpUrl: stash.config.mcpUrl || ELEVENLABS_MCP_DEFAULT_URL,
+    if (!tokenEndpoint) {
+      enterPhase('discovery');
+      const rediscovered = await discoverElevenOAuthEndpoints({
+        mcpUrl: stash.config.mcpUrl || ELEVENLABS_MCP_DEFAULT_URL,
+        fetchFn,
+        localStorage: input.localStorage,
+        now: startNowMs,
+        setTimeoutFn: input.setTimeoutFn,
+        clearTimeoutFn: input.clearTimeoutFn,
+      });
+      if (!active) {
+        return failWith(
+          'stalled',
+          `Sign-in stalled at: ${currentPhase}. Use an API key instead.`,
+          '/settings/connected?oauth=stalled'
+        );
+      }
+      if (!rediscovered.ok) {
+        return failWith(
+          'discovery_failed',
+          rediscovered.message,
+          '/settings/connected?oauth=network'
+        );
+      }
+      tokenEndpoint = rediscovered.discovery.tokenEndpoint;
+    }
+
+    enterPhase('token_exchange');
+    const step4 = await runStep4TokenExchange({
+      tokenEndpoint,
+      code,
+      codeVerifier: stash.codeVerifier,
+      clientId,
+      redirectUri,
+      resource,
       fetchFn,
-      localStorage: input.localStorage,
-      now: nowMs,
+      timeoutMs: input.tokenTimeoutMs ?? OAUTH_TOKEN_TIMEOUT_MS,
       setTimeoutFn: input.setTimeoutFn,
       clearTimeoutFn: input.clearTimeoutFn,
     });
-    if (!rediscovered.ok) {
-      return {
-        ok: false,
-        reason: 'discovery_failed',
-        message: rediscovered.message,
-        redirectTo: '/settings/connected?oauth=network',
-      };
+    const tokenHttpStatus = extractHttpStatusFromDetails(step4.outcome.details);
+    if (tokenHttpStatus !== undefined) {
+      setPhaseStatus('token_exchange', tokenHttpStatus);
     }
-    tokenEndpoint = rediscovered.discovery.tokenEndpoint;
-  }
+    if (!active) {
+      return failWith(
+        'stalled',
+        `Sign-in stalled at: ${currentPhase}. Use an API key instead.`,
+        '/settings/connected?oauth=stalled'
+      );
+    }
 
-  const step4 = await runStep4TokenExchange({
-    tokenEndpoint,
-    code,
-    codeVerifier: stash.codeVerifier,
-    clientId,
-    redirectUri,
-    resource,
-    fetchFn,
-    timeoutMs: input.tokenTimeoutMs ?? OAUTH_TOKEN_TIMEOUT_MS,
-    setTimeoutFn: input.setTimeoutFn,
-    clearTimeoutFn: input.clearTimeoutFn,
+    if (!step4.accessToken) {
+      return failWith(
+        'token_failed',
+        scrub(
+          step4.outcome.status === 'cors_blocked'
+            ? 'Could not finish ElevenLabs sign-in from this browser. Use an API key instead.'
+            : 'Could not finish ElevenLabs sign-in. Try again or use an API key.'
+        ),
+        '/settings/connected?oauth=network',
+        { phase: 'token_exchange', status: tokenHttpStatus }
+      );
+    }
+
+    // Verify the newly issued OAuth token works on REST API (0 credits) BEFORE storing anything
+    const cap = await verifyElevenCapabilities(
+      {
+        method: 'oauth',
+        accessToken: step4.accessToken,
+      },
+      {
+        fetchFn,
+        timeoutMs: input.checkTimeoutMs ?? OAUTH_CHECK_TIMEOUT_MS,
+        setTimeoutFn: input.setTimeoutFn,
+        clearTimeoutFn: input.clearTimeoutFn,
+        onLog: input.onLog,
+        onPhase: (capPhase) => enterPhase(capPhase),
+        onStatus: (capPhase, status) => setPhaseStatus(capPhase, status),
+      }
+    );
+    if (!active) {
+      return failWith(
+        'stalled',
+        `Sign-in stalled at: ${currentPhase}. Use an API key instead.`,
+        '/settings/connected?oauth=stalled'
+      );
+    }
+
+    if (!cap.ok) {
+      // Store NOTHING in the vault when capability check fails
+      if (shouldMarkOAuthUnsupported(cap.reason)) {
+        setOAuthUnsupported24h({ localStorage: input.localStorage, now: nowFn() });
+        return failWith(
+          cap.reason,
+          "One-tap sign-in isn't available yet. Use your API key instead (about 20 seconds).",
+          '/settings/connected?oauth=unsupported',
+          { phase: currentPhase, status: cap.status }
+        );
+      }
+      return failWith(
+        cap.reason,
+        'Could not verify your ElevenLabs account right now. Check your connection and try again.',
+        '/settings/connected?oauth=network',
+        { phase: currentPhase, status: cap.status }
+      );
+    }
+
+    const expiresAt = computeExpiresAt({ expiresInSec: step4.expiresIn, now: nowFn() });
+    const scopeStr = step4.scope?.trim() || requestedScope;
+    const scopeList = scopeStr ? scopeStr.split(/\s+/).filter(Boolean) : [];
+    const connectedAt = new Date(nowFn()).toISOString();
+
+    enterPhase('vault_save');
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let saveSettled = false;
+        const saveTimer = setT(() => {
+          if (saveSettled) return;
+          saveSettled = true;
+          reject(new Error('vault_timeout'));
+        }, vaultTimeoutMs);
+
+        Promise.resolve()
+          .then(() =>
+            saveOAuthTokens(
+              {
+                accessToken: step4.accessToken!,
+                refreshToken: step4.refreshToken,
+                expiresAt,
+                scope: scopeStr,
+                tokenEndpoint,
+              },
+              input.vault
+            )
+          )
+          .then(
+            () => {
+              if (saveSettled) return;
+              saveSettled = true;
+              clearT(saveTimer);
+              resolve();
+            },
+            (err) => {
+              if (saveSettled) return;
+              saveSettled = true;
+              clearT(saveTimer);
+              reject(err);
+            }
+          );
+      });
+    } catch {
+      if (!active) {
+        return failWith(
+          'stalled',
+          `Sign-in stalled at: ${currentPhase}. Use an API key instead.`,
+          '/settings/connected?oauth=stalled'
+        );
+      }
+      return failWith(
+        'vault_unavailable',
+        'Sign-in stalled at: vault_save. Use an API key instead.',
+        '/settings/connected?oauth=stalled',
+        { phase: 'vault_save' }
+      );
+    }
+
+    if (!active) {
+      return failWith(
+        'stalled',
+        `Sign-in stalled at: ${currentPhase}. Use an API key instead.`,
+        '/settings/connected?oauth=stalled'
+      );
+    }
+
+    enterPhase('finish');
+    writeStallCount(0, input.localStorage);
+    clearOAuthUnsupported({ localStorage: input.localStorage });
+    input.onConnected?.({ scope: scopeList, expiresAt, connectedAt });
+
+    const { report, reportText } = finalizeReport(true, 'ok');
+    return {
+      ok: true,
+      redirectTo: safeReturn,
+      scope: scopeList,
+      expiresAt,
+      connectedAt,
+      report,
+      reportText,
+    };
+  };
+
+  let watchdogTimer: unknown = null;
+  const watchdogPromise = new Promise<CompleteElevenSignInResult>((resolve) => {
+    if (watchdogMs > 0) {
+      watchdogTimer = setT(() => {
+        if (!active) return;
+        active = false;
+        const nextStalls = readStallCount(input.localStorage) + 1;
+        writeStallCount(nextStalls, input.localStorage);
+        if (nextStalls >= 2) {
+          setOAuthUnsupported24h({ localStorage: input.localStorage, now: nowFn() });
+        }
+        const stalledPhase = currentPhase;
+        resolve(
+          failWith(
+            'stalled',
+            `Sign-in stalled at: ${stalledPhase}. Use an API key instead.`,
+            '/settings/connected?oauth=stalled',
+            { phase: stalledPhase, fromWatchdog: true }
+          )
+        );
+      }, watchdogMs);
+    }
   });
 
-  if (!step4.accessToken) {
-    return {
-      ok: false,
-      reason: 'token_failed',
-      message: scrub(
-        step4.outcome.status === 'cors_blocked'
-          ? 'Could not finish ElevenLabs sign-in from this browser. Use an API key instead.'
-          : 'Could not finish ElevenLabs sign-in. Try again or use an API key.'
-      ),
-      redirectTo: '/settings/connected?oauth=network',
-    };
-  }
-
-  // Verify the newly issued OAuth token works on REST API (0 credits) BEFORE storing anything
-  const cap = await verifyElevenCapabilities(
-    {
-      method: 'oauth',
-      accessToken: step4.accessToken,
-    },
-    {
-      fetchFn,
-      timeoutMs: input.checkTimeoutMs ?? OAUTH_CHECK_TIMEOUT_MS,
-      setTimeoutFn: input.setTimeoutFn,
-      clearTimeoutFn: input.clearTimeoutFn,
-      onLog: input.onLog,
+  try {
+    const result = await Promise.race([runWork(), watchdogPromise]);
+    active = false;
+    return result;
+  } finally {
+    active = false;
+    if (watchdogTimer !== null) {
+      clearT(watchdogTimer);
+      watchdogTimer = null;
     }
-  );
-
-  if (!cap.ok) {
-    // Store NOTHING in the vault when capability check fails
-    if (shouldMarkOAuthUnsupported(cap.reason)) {
-      setOAuthUnsupported24h({ localStorage: input.localStorage, now: nowMs });
-      return {
-        ok: false,
-        reason: cap.reason,
-        status: cap.status,
-        message:
-          "One-tap sign-in isn't available yet. Use your API key instead (about 20 seconds).",
-        redirectTo: '/settings/connected?oauth=unsupported',
-      };
-    }
-    return {
-      ok: false,
-      reason: cap.reason,
-      status: cap.status,
-      message: 'Could not verify your ElevenLabs account right now. Check your connection and try again.',
-      redirectTo: '/settings/connected?oauth=network',
-    };
   }
-
-  const expiresAt = computeExpiresAt({ expiresInSec: step4.expiresIn, now: nowMs });
-  const scopeStr = step4.scope?.trim() || requestedScope;
-  const scopeList = scopeStr ? scopeStr.split(/\s+/).filter(Boolean) : [];
-  const connectedAt = new Date(nowMs).toISOString();
-
-  await saveOAuthTokens(
-    {
-      accessToken: step4.accessToken,
-      refreshToken: step4.refreshToken,
-      expiresAt,
-      scope: scopeStr,
-      tokenEndpoint,
-    },
-    input.vault
-  );
-
-  clearOAuthUnsupported({ localStorage: input.localStorage });
-  input.onConnected?.({ scope: scopeList, expiresAt, connectedAt });
-
-  return {
-    ok: true,
-    redirectTo: safeReturn,
-    scope: scopeList,
-    expiresAt,
-    connectedAt,
-  };
 }

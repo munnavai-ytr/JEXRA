@@ -30,6 +30,10 @@ import {
 import { verifyElevenCapabilities } from '@/lib/connections/elevenlabs/oauth/browser/capabilityCheck';
 import { completeElevenSignIn } from '@/lib/connections/elevenlabs/oauth/browser/signIn';
 import { formatCapabilitySummary } from '@/lib/connections/elevenlabs/oauth/capability';
+import {
+  describeSignInPhase,
+  type ElevenSignInPhase,
+} from '@/lib/connections/elevenlabs/oauth/signInPolicy';
 import { useConnectionsStore } from '@/lib/connections/useConnectionsStore';
 import {
   ELEVENLABS_MCP_DEFAULT_URL,
@@ -99,6 +103,10 @@ function OAuthCallbackInner() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [connectDoneMessage, setConnectDoneMessage] = useState<string | null>(null);
   const [connectFallbackUrl, setConnectFallbackUrl] = useState('/settings/connected');
+  const [connectPhase, setConnectPhase] = useState<ElevenSignInPhase>('stash');
+  const [connectReportText, setConnectReportText] = useState<string>('');
+  const [connectStalled, setConnectStalled] = useState(false);
+  const [connectCopied, setConnectCopied] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const [confirmVoiceOpen, setConfirmVoiceOpen] = useState(false);
@@ -148,6 +156,9 @@ function OAuthCallbackInner() {
         try {
           const res = await completeElevenSignIn({
             search: capturedSearch,
+            onPhase: (phase) => {
+              if (active) setConnectPhase(phase);
+            },
             onConnected: ({ scope, expiresAt, connectedAt }) => {
               useConnectionsStore.getState().setElevenLabsConnected({
                 method: 'oauth',
@@ -159,6 +170,7 @@ function OAuthCallbackInner() {
           });
           if (!active) return;
           setConnectFallbackUrl(res.redirectTo || '/settings/connected');
+          setConnectReportText(res.reportText || '');
           if (res.ok) {
             useAppStore.getState().addToast({
               type: 'success',
@@ -168,9 +180,11 @@ function OAuthCallbackInner() {
             setRunning(false);
             router.replace(appendOAuthStatus(res.redirectTo, 'connected'));
           } else {
+            const isStall = res.reason === 'stalled' || res.reason === 'vault_unavailable';
+            setConnectStalled(isStall);
             setErrorBanner(res.message);
             setRunning(false);
-            if (res.reason !== 'cancelled') {
+            if (!isStall && res.reason !== 'cancelled') {
               router.replace(res.redirectTo);
             }
           }
@@ -329,6 +343,17 @@ function OAuthCallbackInner() {
     }
   };
 
+  const handleCopyConnectReport = async () => {
+    if (!connectReportText) return;
+    try {
+      await navigator.clipboard.writeText(connectReportText);
+      setConnectCopied(true);
+      window.setTimeout(() => setConnectCopied(false), 1800);
+    } catch {
+      // Ignore clipboard failures
+    }
+  };
+
   if (mode === 'connect') {
     return (
       <div className="min-h-dvh bg-[var(--jx-bg)] text-[var(--jx-text)] flex items-center justify-center p-4">
@@ -345,23 +370,59 @@ function OAuthCallbackInner() {
             </div>
             <div className="min-w-0 space-y-1">
               <h1 className="text-base font-bold text-[var(--jx-text)]">
-                {running ? 'Finishing sign-in…' : errorBanner ? 'Sign-in not completed' : 'ElevenLabs connected'}
+                {running
+                  ? 'Finishing sign-in…'
+                  : connectStalled
+                    ? 'Sign-in stalled'
+                    : errorBanner
+                      ? 'Sign-in not completed'
+                      : 'ElevenLabs connected'}
               </h1>
               <p className="text-xs text-[var(--jx-text-2)] leading-relaxed">
                 {running
-                  ? `Checking your ElevenLabs access (${elapsedSec}s). Tokens stay encrypted on this device only.`
+                  ? `${describeSignInPhase(connectPhase)} (${elapsedSec}s). Tokens stay encrypted on this device only.`
                   : errorBanner || connectDoneMessage || 'Returning to JEXRA…'}
               </p>
             </div>
           </div>
 
-          <Link
-            href={connectFallbackUrl}
-            className="w-full min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-1.5"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>{running ? 'Cancel' : 'Back to Connected'}</span>
-          </Link>
+          {connectStalled && !running ? (
+            <div className="space-y-2">
+              <Link
+                href="/settings/connected"
+                className="w-full min-h-[44px] px-4 rounded-xl jexra-gradient text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+              >
+                <span>Use API key</span>
+              </Link>
+              {connectReportText && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyConnectReport()}
+                  className="w-full min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-1.5"
+                >
+                  {connectCopied ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Copied scrubbed report</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+                      <span>Copy scrubbed report</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+          ) : (
+            <Link
+              href={connectFallbackUrl}
+              className="w-full min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-1.5"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>{running ? 'Cancel' : 'Back to Connected'}</span>
+            </Link>
+          )}
         </div>
       </div>
     );
