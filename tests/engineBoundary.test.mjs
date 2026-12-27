@@ -285,6 +285,18 @@ test('lib/render3d boundary allows only three, @/lib/engine, and relative import
   }
 });
 
+test('lib/gfx/previewSleep.ts is pure with no DOM, storage, fetch, Date, or Math.random', () => {
+  const file = path.join(ROOT, 'lib', 'gfx', 'previewSleep.ts');
+  assert.equal(fs.existsSync(file), true, 'lib/gfx/previewSleep.ts must exist');
+  const content = fs.readFileSync(file, 'utf8');
+  const rel = path.relative(ROOT, file).replace(/\\/g, '/');
+
+  assert.equal(/\bimport\s+/.test(content), false, `${rel} must not import external modules`);
+  for (const pat of FORBIDDEN_ENGINE_GLOBALS) {
+    assert.equal(pat.test(content), false, `${rel} contains forbidden global ${pat}`);
+  }
+});
+
 test('source files contain no real-looking API keys', () => {
   const dirs = ['app', 'components', 'lib', 'hooks', 'services', 'store'];
   const keyPatterns = [

@@ -15,12 +15,20 @@ import {
 } from 'lucide-react';
 import { testSupabaseProjectRoundTrip } from '@/services/supabase';
 import { useAppStore } from '@/store/useAppStore';
-import { getContextEventCounts } from '@/lib/render3d';
+import {
+  getContextEventCounts,
+  getWebGLContextsAlive,
+  isPreviewSleepingNow,
+} from '@/lib/render3d';
 import {
   applySafeGfxToDocument,
   readSafeGfxMode,
   writeSafeGfxMode,
 } from '@/lib/gfx/safeMode';
+import {
+  readPreviewSleepEnabled,
+  writePreviewSleepEnabled,
+} from '@/lib/gfx/previewSleepPref';
 import {
   collectBrowserGraphicsInfo,
   formatGraphicsInfo,
@@ -46,12 +54,18 @@ export function SettingsDeveloperSection({
   const addToast = useAppStore((s) => s.addToast);
 
   const [safeGfx, setSafeGfx] = useState<boolean>(() => readSafeGfxMode());
+  const [previewSleep, setPreviewSleep] = useState<boolean>(() => readPreviewSleepEnabled());
   const [gfxCopied, setGfxCopied] = useState(false);
 
   const graphicsText = useMemo(() => {
     const snap = collectBrowserGraphicsInfo(getContextEventCounts(), safeGfx);
-    return formatGraphicsInfo(snap);
-  }, [safeGfx]);
+    return formatGraphicsInfo({
+      ...snap,
+      previewSleepEnabled: previewSleep,
+      previewSleeping: isPreviewSleepingNow(),
+      webglContextsAlive: getWebGLContextsAlive(),
+    });
+  }, [safeGfx, previewSleep]);
 
   const [testingInsert, setTestingInsert] = useState(false);
   const [testInsertResult, setTestInsertResult] = useState<{
@@ -73,6 +87,21 @@ export function SettingsDeveloperSection({
       message: next
         ? 'Animations, blur effects, and live preview loop are turned off.'
         : 'Standard preview playback restored.',
+    });
+  };
+
+  const handleTogglePreviewSleep = (next: boolean) => {
+    setPreviewSleep(next);
+    writePreviewSleepEnabled(next);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('jexra:previewsleep'));
+    }
+    addToast({
+      type: 'success',
+      title: next ? 'Preview GPU sleep enabled' : 'Preview GPU sleep disabled',
+      message: next
+        ? '3D preview pauses and frees GPU memory during AI voice and export.'
+        : '3D preview stays mounted while busy.',
     });
   };
 
@@ -133,6 +162,27 @@ export function SettingsDeveloperSection({
           checked={safeGfx}
           onChange={handleToggleSafeGfx}
           ariaLabel="Safe graphics mode"
+        />
+      </div>
+
+      {/* Preview GPU sleep (visible to everyone, default ON) */}
+      <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-3 flex items-center justify-between gap-3">
+        <div className="flex items-start gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] flex items-center justify-center shrink-0 mt-0.5">
+            <Cpu className="w-4 h-4 text-[var(--jx-accent)]" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-[var(--jx-text)]">Preview GPU sleep</p>
+            <p className="text-[11px] text-[var(--jx-text-2)] leading-relaxed mt-0.5">
+              Replaces the 3D preview with a still poster while generating AI voice, choosing a
+              voice, or exporting to reduce GPU memory pressure.
+            </p>
+          </div>
+        </div>
+        <SpringSwitch
+          checked={previewSleep}
+          onChange={handleTogglePreviewSleep}
+          ariaLabel="Preview GPU sleep"
         />
       </div>
 

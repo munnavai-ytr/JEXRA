@@ -400,7 +400,7 @@ export function VoiceCard({
   return (
     <section
       aria-label="Voice"
-      className="rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3"
+      className="jx-contain rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3"
     >
       <input
         ref={fileInputRef}
@@ -424,52 +424,61 @@ export function VoiceCard({
         </span>
       </div>
 
-      {/* Inline processing state */}
-      {processingStage && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2.5 space-y-2 text-xs text-[var(--jx-text-2)]"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <Sparkles className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />
-              <span className="truncate font-medium text-[var(--jx-text)]">
-                {processingStage === 'generating'
-                  ? 'Generating AI voice…'
-                  : processingStage === 'reading'
-                    ? 'Reading your voice…'
-                    : 'Matching captions…'}
-              </span>
-              <span className="font-mono tabular-nums text-[11px] text-[var(--jx-text-3)] shrink-0">
-                {formatElapsedSec(elapsedSec)}
-              </span>
-            </div>
-            {processingStage === 'generating' && (
-              <button
-                type="button"
-                onClick={onCancelAiVoice}
-                className="min-h-[36px] px-2.5 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] inline-flex items-center gap-1 shrink-0"
-              >
-                <X className="w-3.5 h-3.5" />
-                <span>Cancel</span>
-              </button>
-            )}
-          </div>
+      {/* Reserved fixed-height processing status slot (zero layout shift) */}
+      <div
+        className={`h-[64px] shrink-0 overflow-hidden rounded-xl border px-3 py-2 flex flex-col justify-center ${
+          processingStage
+            ? 'bg-[var(--jx-surface-2)] border-[var(--jx-border)]'
+            : 'border-transparent'
+        }`}
+        aria-hidden={processingStage === null}
+      >
+        {processingStage && (
           <div
-            role="progressbar"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={discreteProgressPct}
-            className="w-full h-1.5 rounded-full bg-[var(--jx-surface)] overflow-hidden border border-[var(--jx-border)]"
+            role="status"
+            aria-live="polite"
+            className="space-y-1.5 text-xs text-[var(--jx-text-2)]"
           >
+            <div className="flex items-center justify-between gap-2 min-h-[32px]">
+              <div className="flex items-center gap-2 min-w-0">
+                <Sparkles className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />
+                <span className="truncate font-medium text-[var(--jx-text)]">
+                  {processingStage === 'generating'
+                    ? 'Generating AI voice…'
+                    : processingStage === 'reading'
+                      ? 'Reading your voice…'
+                      : 'Matching captions…'}
+                </span>
+                <span className="font-mono tabular-nums text-[11px] text-[var(--jx-text-3)] shrink-0">
+                  {formatElapsedSec(elapsedSec)}
+                </span>
+              </div>
+              {processingStage === 'generating' && (
+                <button
+                  type="button"
+                  onClick={onCancelAiVoice}
+                  className="h-[32px] px-2.5 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] inline-flex items-center gap-1 shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>Cancel</span>
+                </button>
+              )}
+            </div>
             <div
-              className="h-full jexra-gradient"
-              style={{ width: `${discreteProgressPct}%` }}
-            />
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={discreteProgressPct}
+              className="w-full h-1.5 rounded-full bg-[var(--jx-surface)] overflow-hidden border border-[var(--jx-border)]"
+            >
+              <div
+                className="h-full jexra-gradient"
+                style={{ width: `${discreteProgressPct}%` }}
+              />
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </div>
 
       {/* OAuth session expired reconnect banner */}
       {elevenMeta.needsReconnect && !busy && (
@@ -732,7 +741,7 @@ export function VoiceCard({
                               type="button"
                               disabled={inputDisabled}
                               onClick={() => setSpeed(sp)}
-                              className={`min-h-[38px] rounded-lg border text-xs font-mono font-semibold transition-colors ${
+                              className={`min-h-[38px] rounded-lg border text-xs font-mono font-semibold disabled:opacity-50 ${
                                 active
                                   ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]/15 text-[var(--jx-accent)]'
                                   : 'border-[var(--jx-border)] bg-[var(--jx-surface)] text-[var(--jx-text-2)]'

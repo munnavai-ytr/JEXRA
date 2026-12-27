@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import dynamic from 'next/dynamic';
 import {
   AlertTriangle,
@@ -24,6 +24,8 @@ import type {
   ElevenLabsConnectionMeta,
   SavedVoicePref,
 } from '@/lib/connections/useConnectionsStore';
+import { shouldSleepPreview } from '@/lib/gfx/previewSleep';
+import { readPreviewSleepEnabled } from '@/lib/gfx/previewSleepPref';
 import { ExportCard } from './ExportCard';
 import {
   VoiceCard,
@@ -140,6 +142,16 @@ export function PreviewStep({
   const [regenConfirmOpen, setRegenConfirmOpen] = useState(false);
   const [voiceCardSheetOpen, setVoiceCardSheetOpen] = useState(false);
   const [trainSheetOpen, setTrainSheetOpen] = useState(false);
+  const [previewSleepEnabled, setPreviewSleepEnabled] = useState<boolean>(() =>
+    readPreviewSleepEnabled()
+  );
+
+  useEffect(() => {
+    const syncPref = () => setPreviewSleepEnabled(readPreviewSleepEnabled());
+    window.addEventListener('jexra:previewsleep', syncPref);
+    return () => window.removeEventListener('jexra:previewsleep', syncPref);
+  }, []);
+
   const videoDigest = useMemo(
     () => (trainSheetOpen ? digestProjectForTraining(plan, spec) : undefined),
     [trainSheetOpen, plan, spec]
@@ -153,6 +165,14 @@ export function PreviewStep({
     regenConfirmOpen ||
     voiceCardSheetOpen ||
     trainSheetOpen;
+  const shouldSleep = shouldSleepPreview({
+    aiVoiceBusy: voiceProcessingStage === 'generating',
+    voiceReading:
+      voiceProcessingStage === 'reading' || voiceProcessingStage === 'matching',
+    voicePickerOpen: voiceCardSheetOpen,
+    exporting,
+    userEnabled: previewSleepEnabled,
+  });
 
   const safeSceneIdx = Math.min(selectedSceneIndex, Math.max(0, spec.scenes.length - 1));
   const selectedScene = spec.scenes[safeSceneIdx];
@@ -181,7 +201,11 @@ export function PreviewStep({
   };
 
   return (
-    <div className="space-y-4">
+    <div
+      className={`space-y-4 ${
+        voiceProcessingStage !== null || exporting ? 'jx-no-anchor' : ''
+      }`}
+    >
       {/* Player */}
       <VideoPreviewPlayer
         spec={spec}
@@ -192,6 +216,7 @@ export function PreviewStep({
         voiceGain={spec.audio.voice?.gain ?? 1}
         voiceOffsetSec={spec.audio.voice?.offsetSec ?? 0}
         forcePause={shouldPausePreview}
+        sleep={shouldSleep}
       />
 
       {/* Caption timing notice (hidden once voice is attached) */}

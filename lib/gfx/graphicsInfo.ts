@@ -16,6 +16,9 @@ export interface GraphicsInfoSnapshot {
   contextLostCount: number;
   contextRestoredCount: number;
   safeModeEnabled: boolean;
+  previewSleepEnabled?: boolean;
+  previewSleeping?: boolean;
+  webglContextsAlive?: number;
 }
 
 export function parseBrowserFamily(ua: string): string {
@@ -68,6 +71,8 @@ export function formatGraphicsInfo(snap: GraphicsInfoSnapshot): string {
     `Limits: MAX_TEXTURE_SIZE=${snap.maxTextureSize ?? 'n/a'}, MAX_RENDERBUFFER_SIZE=${snap.maxRenderbufferSize ?? 'n/a'}`,
     `APIs: OffscreenCanvas=${snap.offscreenCanvasSupported ? 'yes' : 'no'}, VideoEncoder=${snap.videoEncoderSupported ? 'yes' : 'no'}, AudioEncoder=${snap.audioEncoderSupported ? 'yes' : 'no'}`,
     `Context events (session): lost=${snap.contextLostCount}, restored=${snap.contextRestoredCount}`,
+    `Preview GPU sleep: ${snap.previewSleepEnabled !== false ? 'ON' : 'OFF'} (currently sleeping: ${snap.previewSleeping ? 'yes' : 'no'})`,
+    `WebGL contexts alive: ${snap.webglContextsAlive ?? 0}`,
   ].join('\n');
 }
 

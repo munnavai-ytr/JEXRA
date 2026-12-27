@@ -455,7 +455,7 @@ export function ExportCard({
   return (
     <section
       aria-label="Export MP4"
-      className="rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3"
+      className="jx-contain rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3"
     >
       {/* Header row */}
       <div className="flex items-center justify-between gap-2">

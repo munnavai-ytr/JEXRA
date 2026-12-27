@@ -150,3 +150,12 @@ html[data-gfx="safe"] *::after {
   animation: jx-backdrop-enter 200ms ease-out forwards;
   will-change: opacity;
 }
+
+/* Paint/layout containment to minimize GPU compositor repaints on busy cards */
+.jx-contain {
+  contain: layout paint style;
+}
+
+.jx-no-anchor {
+  overflow-anchor: none;
+}

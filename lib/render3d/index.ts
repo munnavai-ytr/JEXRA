@@ -70,5 +70,8 @@ export {
   recordContextLost,
   recordContextRestored,
   getContextEventCounts,
+  getWebGLContextsAlive,
+  setPreviewSleepingState,
+  isPreviewSleepingNow,
 } from './gfxStats';
 

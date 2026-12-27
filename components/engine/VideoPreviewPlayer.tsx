@@ -22,11 +22,19 @@ import {
   getCaptionDrawOptions,
   QUALITY_TIERS,
   RendererInitError,
+  setPreviewSleepingState,
   type AssetResolver,
   type RenderLook,
   type RenderQuality,
   type VideoRenderer,
 } from '@/lib/render3d';
+import {
+  completeWake,
+  createPreviewSleepState,
+  requestSleep,
+  requestWake,
+  type PreviewSleepState,
+} from '@/lib/gfx/previewSleep';
 import { isSafeGfxActive } from '@/lib/gfx/safeMode';
 
 export interface PlaybackClock {
@@ -53,6 +61,7 @@ export interface VideoPreviewPlayerProps {
   voiceOffsetSec?: number;
   muted?: boolean;
   forcePause?: boolean;
+  sleep?: boolean;
 }
 
 interface HudStats {
@@ -73,6 +82,34 @@ function formatClock(sec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+function capturePosterDataUrl(
+  glCanvas: HTMLCanvasElement,
+  captionCanvas: HTMLCanvasElement | null
+): string | null {
+  try {
+    const srcW = glCanvas.width;
+    const srcH = glCanvas.height;
+    if (srcW > 0 && srcH > 0 && typeof document !== 'undefined') {
+      const targetW = Math.min(360, srcW);
+      const targetH = Math.max(1, Math.round((srcH / srcW) * targetW));
+      const off = document.createElement('canvas');
+      off.width = targetW;
+      off.height = targetH;
+      const ctx = off.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(glCanvas, 0, 0, targetW, targetH);
+        if (captionCanvas && captionCanvas.width > 0 && captionCanvas.height > 0) {
+          ctx.drawImage(captionCanvas, 0, 0, targetW, targetH);
+        }
+        return off.toDataURL('image/jpeg', 0.7);
+      }
+    }
+    return glCanvas.toDataURL('image/jpeg', 0.7);
+  } catch {
+    return null;
+  }
+}
+
 export function VideoPreviewPlayer({
   spec,
   registry,
@@ -90,6 +127,7 @@ export function VideoPreviewPlayer({
   voiceOffsetSec = 0,
   muted: mutedProp = false,
   forcePause = false,
+  sleep = false,
 }: VideoPreviewPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -117,6 +155,10 @@ export function VideoPreviewPlayer({
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [initError, setInitError] = useState<string | null>(null);
   const [contextLost, setContextLost] = useState<boolean>(false);
+  const [sleepState, setSleepState] = useState<PreviewSleepState>(() =>
+    createPreviewSleepState(sleep ? { phase: 'sleeping', posterDataUrl: null } : undefined)
+  );
+  const [gestureEndedNonce, setGestureEndedNonce] = useState<number>(0);
   const [stats, setStats] = useState<HudStats>({
     fps: 0,
     msPerFrame: 0,
@@ -126,6 +168,9 @@ export function VideoPreviewPlayer({
     scenePassTriangles: 0,
     diagnostics: 0,
   });
+
+  const isSleeping = sleepState.phase === 'sleeping';
+  const isWaking = sleepState.phase === 'waking';
 
   const effectiveMuted = mutedProp || localMuted;
   const playingRef = useRef<boolean>(playing);
@@ -143,6 +188,37 @@ export function VideoPreviewPlayer({
   const forcePauseRef = useRef<boolean>(forcePause);
   const safeGfxRef = useRef<boolean>(safeGfx);
   const hudExpandedRef = useRef<boolean>(hudExpanded);
+  const sleepStateRef = useRef<PreviewSleepState>(sleepState);
+  const isSleepingRef = useRef<boolean>(isSleeping);
+  const intentionalLossRef = useRef<boolean>(sleep);
+  const wakeRenderPendingRef = useRef<boolean>(false);
+  const gestureActiveRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    sleepStateRef.current = sleepState;
+    isSleepingRef.current = sleepState.phase === 'sleeping';
+  }, [sleepState]);
+
+  useEffect(() => {
+    setPreviewSleepingState(isSleepingRef.current);
+    return () => {
+      setPreviewSleepingState(false);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onPointerEnd = () => {
+      if (!gestureActiveRef.current) return;
+      gestureActiveRef.current = false;
+      setGestureEndedNonce((n) => n + 1);
+    };
+    window.addEventListener('pointerup', onPointerEnd);
+    window.addEventListener('pointercancel', onPointerEnd);
+    return () => {
+      window.removeEventListener('pointerup', onPointerEnd);
+      window.removeEventListener('pointercancel', onPointerEnd);
+    };
+  }, []);
 
   // Sync Safe graphics mode toggle events
   useEffect(() => {
@@ -386,9 +462,27 @@ export function VideoPreviewPlayer({
     };
   }, []);
 
+  const drawFrameToCaptionCanvas = useCallback((frame: FrameState) => {
+    const capCanvas = captionCanvasRef.current;
+    if (!capCanvas) return;
+    const tier = QUALITY_TIERS[qualityRef.current];
+    if (capCanvas.width !== tier.width || capCanvas.height !== tier.height) {
+      capCanvas.width = tier.width;
+      capCanvas.height = tier.height;
+    }
+    const ctx = capCanvas.getContext('2d');
+    if (ctx) {
+      drawCaptions(
+        ctx,
+        frame.caption,
+        getCaptionDrawOptions(capCanvas.width, capCanvas.height, specRef.current)
+      );
+    }
+  }, []);
+
   const paintFrame = useCallback(
     (t: number, measureMs: boolean) => {
-      if (forcePauseRef.current) return;
+      if (forcePauseRef.current && !wakeRenderPendingRef.current) return;
       const renderer = rendererRef.current;
       if (!renderer) return;
 
@@ -396,24 +490,9 @@ export function VideoPreviewPlayer({
       const frame = renderer.renderAt(t);
       const elapsed = measureMs ? performance.now() - t0 : 0;
 
-      const capCanvas = captionCanvasRef.current;
-      if (capCanvas) {
-        const tier = QUALITY_TIERS[qualityRef.current];
-        if (capCanvas.width !== tier.width || capCanvas.height !== tier.height) {
-          capCanvas.width = tier.width;
-          capCanvas.height = tier.height;
-        }
-        const ctx = capCanvas.getContext('2d');
-        if (ctx) {
-          drawCaptions(
-            ctx,
-            frame.caption,
-            getCaptionDrawOptions(capCanvas.width, capCanvas.height, specRef.current)
-          );
-        }
-      }
+      drawFrameToCaptionCanvas(frame);
 
-      if (renderer.contextLost !== contextLostRef.current) {
+      if (!intentionalLossRef.current && renderer.contextLost !== contextLostRef.current) {
         contextLostRef.current = renderer.contextLost;
         setContextLost(renderer.contextLost);
       }
@@ -450,7 +529,7 @@ export function VideoPreviewPlayer({
 
       onFrameRef.current?.(frame);
     },
-    []
+    [drawFrameToCaptionCanvas]
   );
 
   // Repaint current frame cleanly once forcePause clears
@@ -464,8 +543,88 @@ export function VideoPreviewPlayer({
     }
   }, [forcePause, paintFrame]);
 
-  // Create & dispose the Three.js renderer once per mount/registry change
+  // Transition between awake/sleeping/waking without tearing down mid-gesture
   useEffect(() => {
+    let cancelled = false;
+
+    if (sleep) {
+      if (sleepStateRef.current.phase === 'sleeping') {
+        setPreviewSleepingState(true);
+        return () => {
+          cancelled = true;
+        };
+      }
+      if (gestureActiveRef.current) {
+        return () => {
+          cancelled = true;
+        };
+      }
+
+      if (audioRef.current && !audioRef.current.paused) {
+        audioRef.current.pause();
+      }
+      clockRef.current?.pause();
+      playingRef.current = false;
+
+      const t = clockRef.current ? clockRef.current.now() : timeRef.current;
+      let posterDataUrl: string | null = sleepStateRef.current.posterDataUrl;
+      const renderer = rendererRef.current;
+      const glCanvas = glCanvasRef.current;
+      if (renderer && glCanvas && !contextLostRef.current) {
+        try {
+          const frame = renderer.renderAt(t);
+          drawFrameToCaptionCanvas(frame);
+          posterDataUrl = capturePosterDataUrl(glCanvas, captionCanvasRef.current);
+        } catch {
+          posterDataUrl = null;
+        }
+      }
+
+      intentionalLossRef.current = true;
+      setPreviewSleepingState(true);
+
+      Promise.resolve().then(() => {
+        if (cancelled) return;
+        const { nextState, action } = requestSleep(sleepStateRef.current, {
+          currentTimeSec: t,
+          posterDataUrl,
+        });
+        if (action !== 'sleep') return;
+        sleepStateRef.current = nextState;
+        isSleepingRef.current = true;
+        setPlaying(false);
+        setSleepState(nextState);
+      });
+    } else if (sleepStateRef.current.phase === 'sleeping') {
+      Promise.resolve().then(() => {
+        if (cancelled) return;
+        const { nextState, action, resumeTimeSec } = requestWake(sleepStateRef.current);
+        if (action !== 'wake') return;
+        intentionalLossRef.current = false;
+        setPreviewSleepingState(false);
+        contextLostRef.current = false;
+        setContextLost(false);
+        timeRef.current = resumeTimeSec;
+        clockRef.current?.seek(resumeTimeSec);
+        playingRef.current = false;
+        wakeRenderPendingRef.current = true;
+        sleepStateRef.current = nextState;
+        isSleepingRef.current = false;
+        setPlaying(false);
+        setSleepState(nextState);
+      });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [sleep, gestureEndedNonce, drawFrameToCaptionCanvas]);
+
+  // Create & dispose the Three.js renderer once per mount/registry change (unmounted while sleeping)
+  useEffect(() => {
+    if (isSleeping) {
+      return;
+    }
     const canvas = glCanvasRef.current;
     if (!canvas) return;
 
@@ -490,8 +649,15 @@ export function VideoPreviewPlayer({
         err instanceof RendererInitError
           ? err.message
           : 'WebGL2 could not be initialized on this device.';
+      wakeRenderPendingRef.current = false;
       Promise.resolve().then(() => {
-        if (active) setInitError(msg);
+        if (!active) return;
+        setInitError(msg);
+        if (sleepStateRef.current.phase === 'waking') {
+          const done = completeWake(sleepStateRef.current);
+          sleepStateRef.current = done;
+          setSleepState(done);
+        }
       });
       return () => {
         active = false;
@@ -515,6 +681,7 @@ export function VideoPreviewPlayer({
     }
 
     const handleLost = () => {
+      if (intentionalLossRef.current) return;
       contextLostRef.current = true;
       setContextLost(true);
     };
@@ -528,6 +695,14 @@ export function VideoPreviewPlayer({
     canvas.addEventListener('webglcontextrestored', handleRestored);
 
     paintFrame(timeRef.current, false);
+    wakeRenderPendingRef.current = false;
+    if (sleepStateRef.current.phase === 'waking') {
+      const done = completeWake(sleepStateRef.current);
+      sleepStateRef.current = done;
+      Promise.resolve().then(() => {
+        if (active) setSleepState(done);
+      });
+    }
 
     return () => {
       active = false;
@@ -536,7 +711,7 @@ export function VideoPreviewPlayer({
       renderer.dispose();
       rendererRef.current = null;
     };
-  }, [registry, paintFrame]);
+  }, [registry, paintFrame, isSleeping]);
 
   // Sync spec changes cleanly without tearing down WebGL context
   useEffect(() => {
@@ -649,9 +824,9 @@ export function VideoPreviewPlayer({
     };
   }, []);
 
-  // Main requestAnimationFrame loop (disabled in Safe graphics mode)
+  // Main requestAnimationFrame loop (disabled in Safe graphics mode or while sleeping)
   useEffect(() => {
-    if (!playing || initError || forcePause || safeGfx) {
+    if (!playing || initError || forcePause || safeGfx || isSleeping) {
       lastFrameTsRef.current = null;
       return;
     }
@@ -747,13 +922,14 @@ export function VideoPreviewPlayer({
       window.cancelAnimationFrame(rafId);
       lastFrameTsRef.current = null;
     };
-  }, [playing, initError, forcePause, safeGfx, paintFrame, playAudioForTime, seekAudioTo]);
+  }, [playing, initError, forcePause, safeGfx, isSleeping, paintFrame, playAudioForTime, seekAudioTo]);
 
   const durationSec = Math.max(0.05, spec.meta.durationSec);
   const clampedTime = Math.min(durationSec, Math.max(0, currentTime));
+  const controlsDisabled = Boolean(initError) || isSleeping;
 
   const handleTogglePlay = useCallback(() => {
-    if (forcePauseRef.current) return;
+    if (forcePauseRef.current || isSleepingRef.current) return;
     if (safeGfxRef.current) {
       // Safe graphics mode renders at most one frame per user action (no continuous rAF loop)
       const dur = Math.max(0.05, specRef.current.meta.durationSec);
@@ -783,7 +959,7 @@ export function VideoPreviewPlayer({
 
   const handleScrub = useCallback(
     (nextT: number) => {
-      if (forcePauseRef.current) return;
+      if (forcePauseRef.current || isSleepingRef.current) return;
       const clamped = Math.min(specRef.current.meta.durationSec, Math.max(0, nextT));
       timeRef.current = clamped;
       clockRef.current?.seek(clamped);
@@ -800,6 +976,9 @@ export function VideoPreviewPlayer({
   return (
     <div
       ref={containerRef}
+      onPointerDown={() => {
+        gestureActiveRef.current = true;
+      }}
       className={`w-full max-w-full overflow-x-hidden space-y-3 ${className}`}
     >
       {/* Hidden voice playback element (master clock when attached) */}
@@ -832,7 +1011,22 @@ export function VideoPreviewPlayer({
             maxWidth: 'calc(min(72dvh, 640px) * 9 / 16)',
           }}
         >
-          {initError ? (
+          {isSleeping ? (
+            sleepState.posterDataUrl ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={sleepState.posterDataUrl}
+                alt="3D preview paused"
+                className="block w-full h-full object-cover"
+              />
+            ) : (
+              <div
+                role="img"
+                aria-label="3D preview paused"
+                className="w-full h-full bg-black"
+              />
+            )
+          ) : initError ? (
             <div className="w-full h-full flex flex-col items-center justify-center p-5 text-center space-y-3 bg-[var(--jx-surface)]">
               <AlertTriangle className="w-8 h-8 text-amber-500" />
               <div className="space-y-1">
@@ -857,6 +1051,15 @@ export function VideoPreviewPlayer({
                 aria-hidden="true"
                 className="pointer-events-none absolute inset-0 w-full h-full"
               />
+              {isWaking && sleepState.posterDataUrl && (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={sleepState.posterDataUrl}
+                  alt=""
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 block w-full h-full object-cover"
+                />
+              )}
               {contextLost && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/80 text-white p-4 text-center">
                   <RefreshCw className="w-5 h-5" />
@@ -882,7 +1085,7 @@ export function VideoPreviewPlayer({
             max={durationSec}
             step={0.01}
             value={clampedTime}
-            disabled={Boolean(initError)}
+            disabled={controlsDisabled}
             onChange={(e) => handleScrub(Number(e.target.value))}
             className="w-full accent-[var(--jx-accent)] min-h-[44px] cursor-pointer disabled:opacity-40"
           />
@@ -900,7 +1103,7 @@ export function VideoPreviewPlayer({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            disabled={Boolean(initError)}
+            disabled={controlsDisabled}
             onClick={handleTogglePlay}
             className="min-h-[44px] min-w-[84px] px-4 rounded-xl jexra-gradient text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-40"
           >
@@ -919,9 +1122,10 @@ export function VideoPreviewPlayer({
 
           <button
             type="button"
+            disabled={isSleeping}
             aria-pressed={loop}
             onClick={() => setLoop((v) => !v)}
-            className={`min-h-[44px] min-w-[44px] px-3 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors ${
+            className={`min-h-[44px] min-w-[44px] px-3 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-40 ${
               loop
                 ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]/15 text-[var(--jx-text)]'
                 : 'border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-[var(--jx-text-2)]'
@@ -933,8 +1137,9 @@ export function VideoPreviewPlayer({
 
           <button
             type="button"
+            disabled={isSleeping}
             onClick={() => setSpeed((s) => (s === 1 ? 0.5 : 1))}
-            className="min-h-[44px] min-w-[52px] px-3 rounded-xl border border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-xs font-mono font-semibold text-[var(--jx-text)]"
+            className="min-h-[44px] min-w-[52px] px-3 rounded-xl border border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-xs font-mono font-semibold text-[var(--jx-text)] disabled:opacity-40"
           >
             {speed}×
           </button>
@@ -942,10 +1147,11 @@ export function VideoPreviewPlayer({
           {voiceUrl && (
             <button
               type="button"
+              disabled={isSleeping}
               aria-label={effectiveMuted ? 'Unmute voice' : 'Mute voice'}
               aria-pressed={effectiveMuted}
               onClick={() => setLocalMuted((m) => !m)}
-              className={`min-h-[44px] min-w-[44px] px-3 rounded-xl border text-xs font-medium inline-flex items-center justify-center transition-colors ${
+              className={`min-h-[44px] min-w-[44px] px-3 rounded-xl border text-xs font-medium inline-flex items-center justify-center disabled:opacity-40 ${
                 effectiveMuted
                   ? 'border-amber-500/40 bg-amber-500/10 text-amber-500'
                   : 'border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-[var(--jx-text)]'
@@ -963,9 +1169,10 @@ export function VideoPreviewPlayer({
             <span className="sr-only">Quality</span>
             <select
               aria-label="Render quality"
+              disabled={isSleeping}
               value={quality}
               onChange={(e) => setQuality(e.target.value as RenderQuality)}
-              className="min-h-[44px] rounded-xl border border-[var(--jx-border)] bg-[var(--jx-surface-2)] px-2.5 text-xs font-medium text-[var(--jx-text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              className="min-h-[44px] rounded-xl border border-[var(--jx-border)] bg-[var(--jx-surface-2)] px-2.5 text-xs font-medium text-[var(--jx-text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] disabled:opacity-40"
             >
               <option value="low">Low</option>
               <option value="medium">Medium</option>
@@ -977,9 +1184,10 @@ export function VideoPreviewPlayer({
             <span className="sr-only">Look</span>
             <select
               aria-label="Render look"
+              disabled={isSleeping}
               value={look}
               onChange={(e) => setLook(e.target.value as RenderLook)}
-              className="min-h-[44px] rounded-xl border border-[var(--jx-border)] bg-[var(--jx-surface-2)] px-2.5 text-xs font-medium text-[var(--jx-text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              className="min-h-[44px] rounded-xl border border-[var(--jx-border)] bg-[var(--jx-surface-2)] px-2.5 text-xs font-medium text-[var(--jx-text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] disabled:opacity-40"
             >
               <option value="standard">Standard</option>
               <option value="toon">Toon</option>

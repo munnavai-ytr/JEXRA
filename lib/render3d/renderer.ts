@@ -18,7 +18,12 @@ import {
   ENV_INTENSITY,
   FALLBACK_LIGHT_INTENSITY,
 } from './environment';
-import { recordContextLost, recordContextRestored } from './gfxStats';
+import {
+  recordContextCreated,
+  recordContextDisposed,
+  recordContextLost,
+  recordContextRestored,
+} from './gfxStats';
 import { applyFrameCamera, ASPECT_9_16, DEG2RAD, transitionParams } from './math';
 import { createRendererRegistry, type RendererRegistry } from './registry';
 import {
@@ -104,6 +109,7 @@ export function createVideoRenderer(
   renderer.shadowMap.enabled = tier().shadows;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.setSize(tier().width, tier().height, false);
+  recordContextCreated();
 
   const syncPixel = new Uint8Array(4);
 
@@ -674,6 +680,7 @@ export function createVideoRenderer(
       } catch {
         // Ignore if context already lost
       }
+      recordContextDisposed();
     },
   };
 }
