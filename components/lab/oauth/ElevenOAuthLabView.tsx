@@ -22,15 +22,18 @@ import {
   OAUTH_REDIRECT_URI,
 } from '@/lib/connections/config';
 import {
+  clearDiagReport,
+  clearOAuthStash,
+  loadDiagReport,
+  saveOAuthStash,
+} from '@/lib/connections/oauthStash';
+import {
   buildAuthorizeUrl,
   formatScrubbedOAuthReport,
   generateOAuthState,
   generatePkcePair,
   OAUTH_DIAG_CALLBACK_STORAGE_KEY,
   OAUTH_DIAG_CONFIG_STORAGE_KEY,
-  OAUTH_DIAG_REPORT_STORAGE_KEY,
-  OAUTH_DIAG_STATE_STORAGE_KEY,
-  OAUTH_DIAG_STEPS_STORAGE_KEY,
   OAUTH_DIAG_VERIFIER_STORAGE_KEY,
   runStep1McpProbe,
   runStep2AsMetadata,
@@ -128,20 +131,19 @@ export function ElevenOAuthLabView() {
           if (cfg.resource) setResource(cfg.resource);
         }
 
-        const rawReport = window.sessionStorage.getItem(OAUTH_DIAG_REPORT_STORAGE_KEY);
-        if (rawReport) {
-          const report = JSON.parse(rawReport) as StoredDiagReport;
-          if (Array.isArray(report.steps)) {
-            setSteps((prev) => {
-              const merged = { ...prev };
-              for (const s of report.steps) {
-                if (s && typeof s.step === 'number') {
-                  merged[s.step] = s;
-                }
+        const report = loadDiagReport<StoredDiagReport>();
+        if (report && Array.isArray(report.steps)) {
+          if (report.mcpUrl) setMcpUrl(report.mcpUrl);
+          if (report.clientId) setClientId(report.clientId);
+          setSteps((prev) => {
+            const merged = { ...prev };
+            for (const s of report.steps) {
+              if (s && typeof s.step === 'number') {
+                merged[s.step] = s;
               }
-              return merged;
-            });
-          }
+            }
+            return merged;
+          });
         }
 
         const rawCb = window.sessionStorage.getItem(OAUTH_DIAG_CALLBACK_STORAGE_KEY);
@@ -232,18 +234,21 @@ export function ElevenOAuthLabView() {
     try {
       const state = generateOAuthState();
       const { codeVerifier, codeChallenge } = await generatePkcePair();
-      const cfg: StoredDiagConfig = {
-        mcpUrl: mcpUrl.trim(),
-        clientId: clientId.trim(),
-        tokenEndpoint: tokenEndpoint.trim(),
-        resource,
-      };
       const priorSteps = [steps[1], steps[2]].filter(Boolean);
-      window.sessionStorage.setItem(OAUTH_DIAG_STATE_STORAGE_KEY, state);
-      window.sessionStorage.setItem(OAUTH_DIAG_VERIFIER_STORAGE_KEY, codeVerifier);
-      window.sessionStorage.setItem(OAUTH_DIAG_CONFIG_STORAGE_KEY, JSON.stringify(cfg));
-      window.sessionStorage.setItem(OAUTH_DIAG_STEPS_STORAGE_KEY, JSON.stringify(priorSteps));
-      window.sessionStorage.removeItem(OAUTH_DIAG_REPORT_STORAGE_KEY);
+      clearDiagReport();
+      saveOAuthStash({
+        state,
+        codeVerifier,
+        config: {
+          mcpUrl: mcpUrl.trim(),
+          clientId: clientId.trim(),
+          redirectUri: OAUTH_REDIRECT_URI,
+          tokenEndpoint: tokenEndpoint.trim(),
+          resource,
+          scope: scopeInput.trim() || undefined,
+        },
+        priorSteps,
+      });
 
       const authUrl = buildAuthorizeUrl({
         authorizationEndpoint,
@@ -273,15 +278,14 @@ export function ElevenOAuthLabView() {
     setBusyStep(4);
     try {
       const verifier = window.sessionStorage.getItem(OAUTH_DIAG_VERIFIER_STORAGE_KEY) || '';
-      window.sessionStorage.removeItem(OAUTH_DIAG_VERIFIER_STORAGE_KEY);
-      window.sessionStorage.removeItem(OAUTH_DIAG_STATE_STORAGE_KEY);
+      clearOAuthStash();
 
       if (!verifier) {
         setStepOutcome({
           step: 4,
           title: '4. Token exchange (PKCE, in-memory only)',
           status: 'fail',
-          summary: 'Missing PKCE code_verifier in sessionStorage.',
+          summary: 'Missing PKCE code_verifier.',
           details: ['Re-run Step 3 to generate a fresh PKCE pair.'],
         });
         return;
@@ -357,13 +361,11 @@ export function ElevenOAuthLabView() {
     setCallbackCode('');
     setCallbackStateMatch(false);
     setSteps({});
+    clearOAuthStash();
+    clearDiagReport();
     try {
-      window.sessionStorage.removeItem(OAUTH_DIAG_STATE_STORAGE_KEY);
-      window.sessionStorage.removeItem(OAUTH_DIAG_VERIFIER_STORAGE_KEY);
       window.sessionStorage.removeItem(OAUTH_DIAG_CONFIG_STORAGE_KEY);
       window.sessionStorage.removeItem(OAUTH_DIAG_CALLBACK_STORAGE_KEY);
-      window.sessionStorage.removeItem(OAUTH_DIAG_STEPS_STORAGE_KEY);
-      window.sessionStorage.removeItem(OAUTH_DIAG_REPORT_STORAGE_KEY);
     } catch {
       // ignore
     }
@@ -570,6 +572,11 @@ export function ElevenOAuthLabView() {
               </button>
             </div>
           </div>
+
+          <p className="text-[11px] text-[var(--jx-text-3)]">
+            If JEXRA is installed on your home screen, sign-in may open in your browser — that&apos;s
+            fine; the result appears there.
+          </p>
 
           <p className="text-[11px] text-[var(--jx-text-3)]">
             Redirect URI in CIMD: <span className="font-mono">{OAUTH_REDIRECT_URI}</span>. Running

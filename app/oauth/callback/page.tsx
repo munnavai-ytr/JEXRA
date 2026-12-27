@@ -12,13 +12,14 @@ import {
   ShieldCheck,
   Volume2,
 } from 'lucide-react';
+import { saveDiagReport } from '@/lib/connections/oauthStash';
 import {
   completeOAuthCallback,
   formatScrubbedOAuthReport,
-  OAUTH_DIAG_REPORT_STORAGE_KEY,
   runStep6TinyVoiceTest,
   type DiagStepOutcome,
   type DiagStepStatus,
+  type OAuthCallbackDiagnostics,
   type StoredDiagReport,
 } from '@/lib/connections/elevenlabs/browser/oauthTest';
 import {
@@ -69,6 +70,7 @@ function OAuthCallbackInner() {
   const [mcpUrl, setMcpUrl] = useState(ELEVENLABS_MCP_DEFAULT_URL);
   const [clientId, setClientId] = useState(OAUTH_CLIENT_METADATA_URL);
   const [redirectUri, setRedirectUri] = useState(OAUTH_REDIRECT_URI);
+  const [diagnostics, setDiagnostics] = useState<OAuthCallbackDiagnostics | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
@@ -96,17 +98,15 @@ function OAuthCallbackInner() {
     let active = true;
     const run = async () => {
       try {
-        const storage =
-          typeof window !== 'undefined' ? window.sessionStorage : undefined;
         const result = await completeOAuthCallback({
           search: capturedSearch,
-          storage,
         });
         if (!active) return;
         setMcpUrl(result.mcpUrl);
         setClientId(result.clientId);
         setRedirectUri(result.redirectUri);
         setSteps(result.steps);
+        setDiagnostics(result.diagnostics);
         setAccessToken(result.accessToken ?? '');
         setErrorBanner(result.errorBanner ?? null);
       } catch (err) {
@@ -134,6 +134,7 @@ function OAuthCallbackInner() {
       clientId,
       redirectUri,
       steps: orderedSteps,
+      diagnostics: diagnostics ?? undefined,
       secrets: accessToken ? [accessToken] : [],
     });
     try {
@@ -155,18 +156,16 @@ function OAuthCallbackInner() {
         const next = [...prev.filter((s) => s.step !== outcome.step), outcome].sort(
           (a, b) => a.step - b.step
         );
-        try {
-          const payload: StoredDiagReport = {
-            mcpUrl,
-            clientId,
-            redirectUri,
-            updatedAt: new Date().toISOString(),
-            steps: next,
-          };
-          window.sessionStorage.setItem(OAUTH_DIAG_REPORT_STORAGE_KEY, JSON.stringify(payload));
-        } catch {
-          // Ignore storage write errors
-        }
+        const payload: StoredDiagReport = {
+          mcpUrl,
+          clientId,
+          redirectUri,
+          updatedAt: new Date().toISOString(),
+          stashSource: diagnostics?.stashSource,
+          diagnostics: diagnostics ?? undefined,
+          steps: next,
+        };
+        saveDiagReport(payload);
         return next;
       });
     } finally {
@@ -265,6 +264,19 @@ function OAuthCallbackInner() {
             </div>
           )}
         </div>
+
+        {diagnostics && !running && (
+          <div className="rounded-2xl border border-[var(--jx-border)] bg-[var(--jx-surface)] p-4 space-y-1.5">
+            <h2 className="text-xs font-semibold text-[var(--jx-text)]">Callback diagnostics</h2>
+            <p className="text-[11px] font-mono text-[var(--jx-text-3)] break-all">
+              displayMode={diagnostics.displayMode} · stashSource={diagnostics.stashSource} ·
+              cookies={String(diagnostics.cookiesEnabled)} · localStorage=
+              {String(diagnostics.localStorageAvailable)} · sessionStorage=
+              {String(diagnostics.sessionStorageAvailable)} · referrerHost=
+              {diagnostics.referrerHost} · browser={diagnostics.userAgentFamily}
+            </p>
+          </div>
+        )}
 
         {orderedSteps.length > 0 && (
           <div className="space-y-2.5">

@@ -6,6 +6,17 @@ import {
   OAUTH_REDIRECT_URI,
 } from '../../config';
 
+import {
+  clearOAuthStash,
+  collectOAuthCallbackDiagnostics,
+  loadOAuthStash,
+  saveDiagReport,
+  type CookieJarLike,
+  type OAuthCallbackDiagnostics,
+  type OAuthStashSource,
+  type StorageLike,
+} from '../../oauthStash';
+
 export const OAUTH_DIAG_STATE_STORAGE_KEY = 'jexra_oauth_diag_state';
 export const OAUTH_DIAG_VERIFIER_STORAGE_KEY = 'jexra_oauth_diag_verifier';
 export const OAUTH_DIAG_CONFIG_STORAGE_KEY = 'jexra_oauth_diag_config';
@@ -13,11 +24,7 @@ export const OAUTH_DIAG_CALLBACK_STORAGE_KEY = 'jexra_oauth_diag_callback';
 export const OAUTH_DIAG_STEPS_STORAGE_KEY = 'jexra_oauth_diag_steps';
 export const OAUTH_DIAG_REPORT_STORAGE_KEY = 'jexra_oauth_diag_report';
 
-export interface StorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem?(key: string): void;
-}
+export type { CookieJarLike, OAuthCallbackDiagnostics, OAuthStashSource, StorageLike };
 
 export interface StoredDiagConfig {
   mcpUrl: string;
@@ -51,6 +58,8 @@ export interface StoredDiagReport {
   clientId: string;
   redirectUri: string;
   updatedAt: string;
+  stashSource?: OAuthStashSource | 'none';
+  diagnostics?: OAuthCallbackDiagnostics;
   steps: DiagStepOutcome[];
 }
 
@@ -60,6 +69,8 @@ export interface CompleteOAuthCallbackResult {
   redirectUri: string;
   steps: DiagStepOutcome[];
   accessToken?: string;
+  stashSource: OAuthStashSource | 'none';
+  diagnostics: OAuthCallbackDiagnostics;
   reportText: string;
   errorBanner?: string;
 }
@@ -926,13 +937,35 @@ export async function runStep6TinyVoiceTest(input: {
   }
 }
 
+const STASH_LOST_MESSAGE =
+  'The sign-in came back in a different window than the one that started it, or took longer than 10 minutes. Close this, open the test screen again and tap Start PKCE login once.';
+
+function formatStashSourceLabel(source: OAuthStashSource): string {
+  if (source === 'local') return 'localStorage';
+  if (source === 'session') return 'sessionStorage';
+  return 'cookie';
+}
+
 export async function completeOAuthCallback(input: {
   search: string;
-  storage?: StorageLike | null;
+  localStorage?: StorageLike | null;
+  sessionStorage?: StorageLike | null;
+  cookies?: CookieJarLike | null;
+  now?: number;
+  isHttps?: boolean;
   fetchFn?: typeof fetch;
   config?: Partial<StoredDiagConfig>;
+  diagnostics?: OAuthCallbackDiagnostics;
 }): Promise<CompleteOAuthCallbackResult> {
   const fetchFn = input.fetchFn ?? globalThis.fetch;
+  const stashEnv = {
+    localStorage: input.localStorage,
+    sessionStorage: input.sessionStorage,
+    cookies: input.cookies,
+    now: input.now,
+    isHttps: input.isHttps,
+  };
+
   const params = new URLSearchParams(
     input.search.startsWith('?') ? input.search.slice(1) : input.search
   );
@@ -942,82 +975,25 @@ export async function completeOAuthCallback(input: {
   const errorParam = params.get('error') ?? undefined;
   const errorDescription = params.get('error_description') ?? undefined;
 
-  let storedCfg: Partial<StoredDiagConfig> = {};
-  let priorSteps: DiagStepOutcome[] = [];
-  let expectedState: string | null = null;
-  let codeVerifier = '';
-
-  const readKey = (key: string): string | null => {
-    try {
-      return input.storage?.getItem(key) ?? null;
-    } catch {
-      return null;
-    }
-  };
-
-  const removeKey = (key: string) => {
-    try {
-      input.storage?.removeItem?.(key);
-    } catch {
-      // ignore storage cleanup failure
-    }
-  };
-
-  const rawCfg = readKey(OAUTH_DIAG_CONFIG_STORAGE_KEY);
-  if (rawCfg) {
-    try {
-      storedCfg = JSON.parse(rawCfg) as Partial<StoredDiagConfig>;
-    } catch {
-      storedCfg = {};
-    }
-  }
-
-  const rawPriorSteps = readKey(OAUTH_DIAG_STEPS_STORAGE_KEY);
-  if (rawPriorSteps) {
-    try {
-      const parsed = JSON.parse(rawPriorSteps) as unknown;
-      if (Array.isArray(parsed)) {
-        priorSteps = parsed.filter(
-          (item): item is DiagStepOutcome =>
-            Boolean(item) &&
-            typeof item === 'object' &&
-            typeof (item as DiagStepOutcome).step === 'number' &&
-            (item as DiagStepOutcome).step < 3
-        );
-      }
-    } catch {
-      priorSteps = [];
-    }
-  }
-
-  expectedState = readKey(OAUTH_DIAG_STATE_STORAGE_KEY);
-  codeVerifier = readKey(OAUTH_DIAG_VERIFIER_STORAGE_KEY) ?? '';
-
-  // Consume one-time PKCE secrets promptly after reading
-  removeKey(OAUTH_DIAG_STATE_STORAGE_KEY);
-  removeKey(OAUTH_DIAG_VERIFIER_STORAGE_KEY);
-
-  const mcpUrl = input.config?.mcpUrl || storedCfg.mcpUrl || ELEVENLABS_MCP_DEFAULT_URL;
-  const clientId = input.config?.clientId || storedCfg.clientId || OAUTH_CLIENT_METADATA_URL;
-  const redirectUri = input.config?.redirectUri || storedCfg.redirectUri || OAUTH_REDIRECT_URI;
-  const tokenEndpoint = input.config?.tokenEndpoint || storedCfg.tokenEndpoint || '';
-  const resource = input.config?.resource ?? storedCfg.resource;
+  let mcpUrl = input.config?.mcpUrl || ELEVENLABS_MCP_DEFAULT_URL;
+  let clientId = input.config?.clientId || OAUTH_CLIENT_METADATA_URL;
+  let redirectUri = input.config?.redirectUri || OAUTH_REDIRECT_URI;
+  let tokenEndpoint = input.config?.tokenEndpoint || '';
+  let resource = input.config?.resource;
 
   const secrets: string[] = [];
   if (code) secrets.push(code);
   if (state) secrets.push(state);
-  if (expectedState) secrets.push(expectedState);
-  if (codeVerifier) secrets.push(codeVerifier);
 
   const collectedSteps = new Map<number, DiagStepOutcome>();
-  for (const s of priorSteps) {
-    collectedSteps.set(s.step, scrubOutcome(s, secrets));
-  }
-
+  let stashSource: OAuthStashSource | 'none' = 'none';
   let errorBanner: string | undefined;
   let accessToken: string | undefined;
 
   if (errorParam) {
+    if (state) {
+      clearOAuthStash(state, stashEnv);
+    }
     const safeDesc = redactSecrets(errorDescription || 'No error_description returned.', secrets);
     collectedSteps.set(
       3,
@@ -1048,110 +1024,145 @@ export async function completeOAuthCallback(input: {
       )
     );
     errorBanner = 'Missing authorization code in callback URL.';
-  } else if (!expectedState) {
-    collectedSteps.set(
-      3,
-      scrubOutcome(
-        {
-          step: 3,
-          title: '3. Authorization Code Redirect',
-          status: 'fail',
-          summary: 'Saved PKCE state missing from sessionStorage.',
-          details: [
-            'stateMatch: false (expected state not found in storage)',
-            'Start Step 3 from the same browser tab so sessionStorage persists.',
-          ],
-        },
-        secrets
-      )
-    );
-    errorBanner = 'OAuth state missing from sessionStorage. Re-run from the test screen.';
-  } else if (!state || state !== expectedState) {
-    collectedSteps.set(
-      3,
-      scrubOutcome(
-        {
-          step: 3,
-          title: '3. Authorization Code Redirect',
-          status: 'fail',
-          summary: 'PKCE state mismatch on OAuth callback.',
-          details: ['stateMatch: false (returned state did not match saved session state)'],
-        },
-        secrets
-      )
-    );
-    errorBanner = 'OAuth state mismatch. Exchange was skipped for safety.';
   } else {
-    collectedSteps.set(
-      3,
-      scrubOutcome(
-        {
-          step: 3,
-          title: '3. Authorization Code Redirect',
-          status: 'pass',
-          summary: 'Authorization code received and PKCE state verified.',
-          details: [
-            'stateMatch: true',
-            'code received (kept strictly in memory for token exchange, never logged or stored)',
-          ],
-        },
-        secrets
-      )
-    );
-
-    if (!tokenEndpoint) {
-      collectedSteps.set(
-        4,
-        scrubOutcome(
-          {
-            step: 4,
-            title: '4. Token exchange (PKCE, in-memory only)',
-            status: 'fail',
-            summary: 'Missing token endpoint configuration in sessionStorage.',
-            details: ['Run Step 2 before Step 3 so token_endpoint is saved.'],
-          },
-          secrets
-        )
-      );
-      errorBanner = 'Missing token endpoint configuration.';
-    } else if (!codeVerifier) {
-      collectedSteps.set(
-        4,
-        scrubOutcome(
-          {
-            step: 4,
-            title: '4. Token exchange (PKCE, in-memory only)',
-            status: 'fail',
-            summary: 'Missing PKCE code_verifier in sessionStorage.',
-            details: ['code_verifier not found; start Step 3 again in the same tab.'],
-          },
-          secrets
-        )
-      );
-      errorBanner = 'Missing PKCE code_verifier in sessionStorage.';
-    } else {
-      const step4 = await runStep4TokenExchange({
-        tokenEndpoint,
-        code,
-        codeVerifier,
-        clientId,
-        redirectUri,
-        resource,
-        fetchFn,
-      });
-      if (step4.accessToken) {
-        secrets.push(step4.accessToken);
-        accessToken = step4.accessToken;
+    const loaded = loadOAuthStash({ state, ...stashEnv });
+    if (!loaded.ok) {
+      if (loaded.reason === 'expired' && state) {
+        clearOAuthStash(state, stashEnv);
       }
-      collectedSteps.set(4, scrubOutcome(step4.outcome, secrets));
+      collectedSteps.set(
+        3,
+        scrubOutcome(
+          {
+            step: 3,
+            title: '3. Authorization Code Redirect',
+            status: 'fail',
+            summary: STASH_LOST_MESSAGE,
+            details: [
+              `stateMatch: false (reason: ${loaded.reason})`,
+              STASH_LOST_MESSAGE,
+            ],
+          },
+          secrets
+        )
+      );
+      errorBanner = STASH_LOST_MESSAGE;
+    } else {
+      stashSource = loaded.source;
+      const stash = loaded.stash;
+      const codeVerifier = stash.codeVerifier;
+      secrets.push(stash.state, codeVerifier);
 
-      if (step4.accessToken) {
-        const step5 = await runStep5AuthenticatedCheck({
-          mcpUrl,
-          accessToken: step4.accessToken,
+      mcpUrl = input.config?.mcpUrl || stash.config.mcpUrl || mcpUrl;
+      clientId = input.config?.clientId || stash.config.clientId || clientId;
+      redirectUri = input.config?.redirectUri || stash.config.redirectUri || redirectUri;
+      tokenEndpoint = input.config?.tokenEndpoint || stash.config.tokenEndpoint || '';
+      resource = input.config?.resource ?? stash.config.resource;
+
+      for (const s of stash.priorSteps) {
+        if (s.step < 3) {
+          collectedSteps.set(s.step, scrubOutcome(s, secrets));
+        }
+      }
+
+      const step3Details = [
+        'stateMatch: true',
+        `PKCE state restored from: ${formatStashSourceLabel(stashSource)}`,
+        'code received (kept strictly in memory for token exchange, never logged or stored)',
+      ];
+      if (stashSource === 'cookie' && stash.priorSteps.length === 0) {
+        step3Details.push('Steps 1–2 not carried over (restored from compact cookie).');
+      }
+
+      collectedSteps.set(
+        3,
+        scrubOutcome(
+          {
+            step: 3,
+            title: '3. Authorization Code Redirect',
+            status: 'pass',
+            summary: `Authorization code received and PKCE state verified (${formatStashSourceLabel(stashSource)}).`,
+            details: step3Details,
+          },
+          secrets
+        )
+      );
+
+      // Consume the single-use stash before/after token exchange is attempted
+      clearOAuthStash(state, stashEnv);
+
+      if (!tokenEndpoint) {
+        try {
+          const rediscovered1 = await runStep1McpProbe(mcpUrl, fetchFn);
+          if (!resource && rediscovered1.resource) {
+            resource = rediscovered1.resource;
+          }
+          const rediscovered2 = await runStep2AsMetadata(
+            rediscovered1.authorizationServers,
+            ELEVENLABS_API_BASE_URL,
+            fetchFn
+          );
+          if (rediscovered2.tokenEndpoint) {
+            tokenEndpoint = rediscovered2.tokenEndpoint;
+            step3Details.push('token_endpoint rediscovered from metadata.');
+            collectedSteps.set(
+              3,
+              scrubOutcome(
+                {
+                  step: 3,
+                  title: '3. Authorization Code Redirect',
+                  status: 'pass',
+                  summary: `Authorization code received and PKCE state verified (${formatStashSourceLabel(stashSource)}).`,
+                  details: step3Details,
+                },
+                secrets
+              )
+            );
+          }
+        } catch {
+          // Handled by missing tokenEndpoint check below
+        }
+      }
+
+      if (!tokenEndpoint) {
+        collectedSteps.set(
+          4,
+          scrubOutcome(
+            {
+              step: 4,
+              title: '4. Token exchange (PKCE, in-memory only)',
+              status: 'fail',
+              summary: 'Could not determine token endpoint for exchange.',
+              details: ['Return to the test screen, run Step 2, then start PKCE login again.'],
+            },
+            secrets
+          )
+        );
+        errorBanner = 'Could not determine token endpoint for exchange.';
+      } else {
+        const step4 = await runStep4TokenExchange({
+          tokenEndpoint,
+          code,
+          codeVerifier,
+          clientId,
+          redirectUri,
+          resource,
           fetchFn,
         });
-        collectedSteps.set(5, scrubOutcome(step5, secrets));
+        if (step4.accessToken) {
+          secrets.push(step4.accessToken);
+          accessToken = step4.accessToken;
+        }
+        collectedSteps.set(4, scrubOutcome(step4.outcome, secrets));
+
+        if (step4.accessToken) {
+          const step5 = await runStep5AuthenticatedCheck({
+            mcpUrl,
+            accessToken: step4.accessToken,
+            fetchFn,
+          });
+          collectedSteps.set(5, scrubOutcome(step5, secrets));
+        }
       }
     }
   }
@@ -1160,25 +1171,31 @@ export async function completeOAuthCallback(input: {
     .sort((a, b) => a.step - b.step)
     .map((s) => scrubOutcome(s, secrets));
 
+  const diagnostics: OAuthCallbackDiagnostics =
+    input.diagnostics ?? collectOAuthCallbackDiagnostics(stashSource);
+
   const storedReport: StoredDiagReport = {
     mcpUrl,
     clientId,
     redirectUri,
-    updatedAt: new Date().toISOString(),
+    updatedAt: new Date(input.now ?? Date.now()).toISOString(),
+    stashSource,
+    diagnostics,
     steps: orderedSteps,
   };
 
-  try {
-    input.storage?.setItem(OAUTH_DIAG_REPORT_STORAGE_KEY, JSON.stringify(storedReport));
-  } catch {
-    // ignore storage write failures
-  }
+  saveDiagReport(storedReport, {
+    localStorage: input.localStorage,
+    sessionStorage: input.sessionStorage,
+    now: input.now,
+  });
 
   const reportText = formatScrubbedOAuthReport({
     mcpUrl,
     clientId,
     redirectUri,
     steps: orderedSteps,
+    diagnostics,
     secrets,
   });
 
@@ -1188,6 +1205,8 @@ export async function completeOAuthCallback(input: {
     redirectUri,
     steps: orderedSteps,
     accessToken,
+    stashSource,
+    diagnostics,
     reportText,
     errorBanner,
   };
@@ -1198,6 +1217,7 @@ export function formatScrubbedOAuthReport(input: {
   clientId: string;
   redirectUri: string;
   steps: DiagStepOutcome[];
+  diagnostics?: OAuthCallbackDiagnostics;
   secrets?: string[];
 }): string {
   const secrets = input.secrets ?? [];
@@ -1207,8 +1227,23 @@ export function formatScrubbedOAuthReport(input: {
     `MCP URL: ${input.mcpUrl}`,
     `Client ID: ${input.clientId}`,
     `Redirect URI: ${input.redirectUri}`,
-    '',
   ];
+
+  if (input.diagnostics) {
+    const d = input.diagnostics;
+    lines.push(
+      `displayMode: ${d.displayMode}`,
+      `stashSource: ${d.stashSource}`,
+      `cookiesEnabled: ${String(d.cookiesEnabled)}`,
+      `localStorageAvailable: ${String(d.localStorageAvailable)}`,
+      `sessionStorageAvailable: ${String(d.sessionStorageAvailable)}`,
+      `origin: ${d.origin}`,
+      `referrerHost: ${d.referrerHost}`,
+      `userAgentFamily: ${d.userAgentFamily}`
+    );
+  }
+
+  lines.push('');
 
   for (const step of input.steps) {
     lines.push(`[${step.status.toUpperCase()}] ${redactSecrets(step.title, secrets)}`);

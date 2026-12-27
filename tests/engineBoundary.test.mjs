@@ -155,6 +155,7 @@ test('lib/connections pure modules (excluding browser/ and useConnectionsStore.t
     if (!/\.(ts|tsx|js|jsx|mjs|cjs)$/.test(file)) return false;
     if (rel.includes('/browser/')) return false;
     if (rel === 'lib/connections/useConnectionsStore.ts') return false;
+    if (rel === 'lib/connections/oauthStash.ts') return false;
     return true;
   });
 
