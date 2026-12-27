@@ -28,7 +28,9 @@ import {
   generatePkcePair,
   OAUTH_DIAG_CALLBACK_STORAGE_KEY,
   OAUTH_DIAG_CONFIG_STORAGE_KEY,
+  OAUTH_DIAG_REPORT_STORAGE_KEY,
   OAUTH_DIAG_STATE_STORAGE_KEY,
+  OAUTH_DIAG_STEPS_STORAGE_KEY,
   OAUTH_DIAG_VERIFIER_STORAGE_KEY,
   runStep1McpProbe,
   runStep2AsMetadata,
@@ -37,6 +39,7 @@ import {
   runStep6TinyVoiceTest,
   type DiagStepOutcome,
   type OAuthDiagCallbackPayload,
+  type StoredDiagReport,
 } from '@/lib/connections/elevenlabs/browser/oauthTest';
 import { getSupabaseClient } from '@/services/supabase';
 import { useAppStore } from '@/store/useAppStore';
@@ -109,7 +112,7 @@ export function ElevenOAuthLabView() {
     };
   }, [isAdminSessionActive, router, setAdminSessionActive]);
 
-  // Restore any callback payload written by /oauth/callback
+  // Restore any callback report or legacy payload written by /oauth/callback
   useEffect(() => {
     if (!verified) return;
     let active = true;
@@ -124,6 +127,23 @@ export function ElevenOAuthLabView() {
           if (cfg.tokenEndpoint) setTokenEndpoint(cfg.tokenEndpoint);
           if (cfg.resource) setResource(cfg.resource);
         }
+
+        const rawReport = window.sessionStorage.getItem(OAUTH_DIAG_REPORT_STORAGE_KEY);
+        if (rawReport) {
+          const report = JSON.parse(rawReport) as StoredDiagReport;
+          if (Array.isArray(report.steps)) {
+            setSteps((prev) => {
+              const merged = { ...prev };
+              for (const s of report.steps) {
+                if (s && typeof s.step === 'number') {
+                  merged[s.step] = s;
+                }
+              }
+              return merged;
+            });
+          }
+        }
+
         const rawCb = window.sessionStorage.getItem(OAUTH_DIAG_CALLBACK_STORAGE_KEY);
         if (rawCb) {
           const cb = JSON.parse(rawCb) as OAuthDiagCallbackPayload;
@@ -218,9 +238,12 @@ export function ElevenOAuthLabView() {
         tokenEndpoint: tokenEndpoint.trim(),
         resource,
       };
+      const priorSteps = [steps[1], steps[2]].filter(Boolean);
       window.sessionStorage.setItem(OAUTH_DIAG_STATE_STORAGE_KEY, state);
       window.sessionStorage.setItem(OAUTH_DIAG_VERIFIER_STORAGE_KEY, codeVerifier);
       window.sessionStorage.setItem(OAUTH_DIAG_CONFIG_STORAGE_KEY, JSON.stringify(cfg));
+      window.sessionStorage.setItem(OAUTH_DIAG_STEPS_STORAGE_KEY, JSON.stringify(priorSteps));
+      window.sessionStorage.removeItem(OAUTH_DIAG_REPORT_STORAGE_KEY);
 
       const authUrl = buildAuthorizeUrl({
         authorizationEndpoint,
@@ -339,6 +362,8 @@ export function ElevenOAuthLabView() {
       window.sessionStorage.removeItem(OAUTH_DIAG_VERIFIER_STORAGE_KEY);
       window.sessionStorage.removeItem(OAUTH_DIAG_CONFIG_STORAGE_KEY);
       window.sessionStorage.removeItem(OAUTH_DIAG_CALLBACK_STORAGE_KEY);
+      window.sessionStorage.removeItem(OAUTH_DIAG_STEPS_STORAGE_KEY);
+      window.sessionStorage.removeItem(OAUTH_DIAG_REPORT_STORAGE_KEY);
     } catch {
       // ignore
     }

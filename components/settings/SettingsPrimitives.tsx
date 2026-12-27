@@ -301,12 +301,11 @@ export function SubScreenShell({
         transition: dragging
           ? 'none'
           : 'transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 240ms ease-out',
-        willChange: 'transform, opacity',
         touchAction: 'pan-y',
       }}
     >
       {/* Top Sub-screen Header */}
-      <header className="shrink-0 bg-[var(--jx-surface)]/95 backdrop-blur-md border-b border-[var(--jx-border)] px-3 sm:px-6 py-2.5 flex items-center justify-between gap-3">
+      <header className="shrink-0 bg-[var(--jx-surface)] border-b border-[var(--jx-border)] px-3 sm:px-6 py-2.5 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <button
             type="button"

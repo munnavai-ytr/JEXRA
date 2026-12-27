@@ -66,3 +66,9 @@ export {
 } from './benchmark';
 export type { BenchmarkSummary } from './benchmark';
 export { createVideoRenderer } from './renderer';
+export {
+  recordContextLost,
+  recordContextRestored,
+  getContextEventCounts,
+} from './gfxStats';
+

@@ -35,7 +35,7 @@ export function ToastContainer() {
           <div
             key={toast.id}
             role="status"
-            className="jx-toast-enter pointer-events-auto flex items-start gap-3 rounded-2xl bg-[var(--jx-surface)]/95 border border-[var(--jx-border)] p-3.5 shadow-xl shadow-black/20 backdrop-blur-md"
+            className="jx-toast-enter pointer-events-auto flex items-start gap-3 rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] p-3.5 shadow-xl shadow-black/20"
           >
             <Icon className={`w-5 h-5 shrink-0 mt-0.5 ${iconColor}`} />
             <div className="flex-1 min-w-0">

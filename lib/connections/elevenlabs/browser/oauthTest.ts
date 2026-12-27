@@ -1,6 +1,7 @@
 import { clipMessage, scrub } from '@/lib/ai/errorParse';
 import {
   ELEVENLABS_API_BASE_URL,
+  ELEVENLABS_MCP_DEFAULT_URL,
   OAUTH_CLIENT_METADATA_URL,
   OAUTH_REDIRECT_URI,
 } from '../../config';
@@ -9,6 +10,22 @@ export const OAUTH_DIAG_STATE_STORAGE_KEY = 'jexra_oauth_diag_state';
 export const OAUTH_DIAG_VERIFIER_STORAGE_KEY = 'jexra_oauth_diag_verifier';
 export const OAUTH_DIAG_CONFIG_STORAGE_KEY = 'jexra_oauth_diag_config';
 export const OAUTH_DIAG_CALLBACK_STORAGE_KEY = 'jexra_oauth_diag_callback';
+export const OAUTH_DIAG_STEPS_STORAGE_KEY = 'jexra_oauth_diag_steps';
+export const OAUTH_DIAG_REPORT_STORAGE_KEY = 'jexra_oauth_diag_report';
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
+}
+
+export interface StoredDiagConfig {
+  mcpUrl: string;
+  clientId: string;
+  redirectUri?: string;
+  tokenEndpoint?: string;
+  resource?: string;
+}
 
 export interface OAuthDiagCallbackPayload {
   code?: string;
@@ -27,6 +44,24 @@ export interface DiagStepOutcome {
   status: DiagStepStatus;
   summary: string;
   details: string[];
+}
+
+export interface StoredDiagReport {
+  mcpUrl: string;
+  clientId: string;
+  redirectUri: string;
+  updatedAt: string;
+  steps: DiagStepOutcome[];
+}
+
+export interface CompleteOAuthCallbackResult {
+  mcpUrl: string;
+  clientId: string;
+  redirectUri: string;
+  steps: DiagStepOutcome[];
+  accessToken?: string;
+  reportText: string;
+  errorBanner?: string;
 }
 
 export interface Step1Result {
@@ -109,7 +144,62 @@ function deriveOrigin(urlStr: string): string | null {
   }
 }
 
-export async function runStep1McpProbe(mcpUrl: string): Promise<Step1Result> {
+function safeHostAndPath(urlStr: string): string {
+  try {
+    const u = new URL(urlStr);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return scrub(clipMessage(urlStr, 120));
+  }
+}
+
+function redactSecrets(text: string, secrets: string[]): string {
+  let out = scrub(text);
+  for (const s of secrets) {
+    if (s && s.length >= 4) {
+      out = out.split(s).join('[REDACTED]');
+    }
+  }
+  return out;
+}
+
+function scrubOutcome(outcome: DiagStepOutcome, secrets: string[]): DiagStepOutcome {
+  return {
+    step: outcome.step,
+    title: redactSecrets(outcome.title, secrets),
+    status: outcome.status,
+    summary: redactSecrets(outcome.summary, secrets),
+    details: outcome.details.map((line) => redactSecrets(line, secrets)),
+  };
+}
+
+function parseMcpJsonOrSse(rawText: string): Record<string, unknown> | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    // Parse SSE `data: {...}` frames when MCP replies as text/event-stream
+    const lines = trimmed.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i].trim();
+      if (!line.startsWith('data:')) continue;
+      const jsonPart = line.slice(5).trim();
+      if (!jsonPart || jsonPart === '[DONE]') continue;
+      try {
+        return JSON.parse(jsonPart) as Record<string, unknown>;
+      } catch {
+        // continue checking earlier frames
+      }
+    }
+    return null;
+  }
+}
+
+export async function runStep1McpProbe(
+  mcpUrl: string,
+  fetchFn: typeof fetch = globalThis.fetch
+): Promise<Step1Result> {
   const details: string[] = [`Target MCP URL: ${mcpUrl}`];
   let wwwAuthenticate: string | undefined;
   let resourceMetadataUrl: string | undefined;
@@ -118,7 +208,7 @@ export async function runStep1McpProbe(mcpUrl: string): Promise<Step1Result> {
   let resource: string | undefined;
 
   try {
-    const res = await fetch(mcpUrl, {
+    const res = await fetchFn(mcpUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -164,7 +254,10 @@ export async function runStep1McpProbe(mcpUrl: string): Promise<Step1Result> {
     let fetchedPrm = false;
     for (const candidate of prmCandidates) {
       try {
-        const prmRes = await fetch(candidate, { method: 'GET', headers: { Accept: 'application/json' } });
+        const prmRes = await fetchFn(candidate, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        });
         details.push(`PRM GET ${candidate} -> HTTP ${prmRes.status}`);
         if (prmRes.ok) {
           const json = (await prmRes.json()) as Record<string, unknown>;
@@ -250,7 +343,8 @@ export async function runStep1McpProbe(mcpUrl: string): Promise<Step1Result> {
 
 export async function runStep2AsMetadata(
   authorizationServers: string[],
-  fallbackBase = ELEVENLABS_API_BASE_URL
+  fallbackBase = ELEVENLABS_API_BASE_URL,
+  fetchFn: typeof fetch = globalThis.fetch
 ): Promise<Step2Result> {
   const base = authorizationServers[0] || fallbackBase;
   const origin = deriveOrigin(base) || fallbackBase;
@@ -264,7 +358,7 @@ export async function runStep2AsMetadata(
 
   for (const url of unique) {
     try {
-      const res = await fetch(url, { method: 'GET', headers: { Accept: 'application/json' } });
+      const res = await fetchFn(url, { method: 'GET', headers: { Accept: 'application/json' } });
       details.push(`GET ${url} -> HTTP ${res.status}`);
       if (!res.ok) continue;
 
@@ -391,8 +485,11 @@ export async function runStep4TokenExchange(input: {
   clientId?: string;
   redirectUri?: string;
   resource?: string;
+  fetchFn?: typeof fetch;
 }): Promise<Step4Result> {
-  const details: string[] = [`POST ${input.tokenEndpoint}`];
+  const fetchFn = input.fetchFn ?? globalThis.fetch;
+  const secrets = [input.code, input.codeVerifier];
+  const details: string[] = [`POST ${safeHostAndPath(input.tokenEndpoint)}`];
   const form = new URLSearchParams();
   form.set('grant_type', 'authorization_code');
   form.set('code', input.code);
@@ -404,7 +501,7 @@ export async function runStep4TokenExchange(input: {
   }
 
   try {
-    const res = await fetch(input.tokenEndpoint, {
+    const res = await fetchFn(input.tokenEndpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
@@ -423,22 +520,30 @@ export async function runStep4TokenExchange(input: {
     }
 
     if (!res.ok) {
-      const safeBody = scrub(clipMessage(rawText, 240));
+      const safeBody = redactSecrets(clipMessage(rawText, 220), secrets);
       details.push(`Error body (scrubbed): ${safeBody || '(empty)'}`);
       return {
-        outcome: {
-          step: 4,
-          title: '4. Token exchange (PKCE, in-memory only)',
-          status: 'fail',
-          summary: `Token endpoint rejected request with HTTP ${res.status}.`,
-          details,
-        },
+        outcome: scrubOutcome(
+          {
+            step: 4,
+            title: '4. Token exchange (PKCE, in-memory only)',
+            status: 'fail',
+            summary: `Token endpoint rejected request with HTTP ${res.status}.`,
+            details,
+          },
+          secrets
+        ),
         hasRefreshToken: false,
       };
     }
 
     const accessToken =
       parsed && typeof parsed.access_token === 'string' ? parsed.access_token : undefined;
+    if (accessToken) secrets.push(accessToken);
+    if (parsed && typeof parsed.refresh_token === 'string') {
+      secrets.push(parsed.refresh_token);
+    }
+
     const tokenType =
       parsed && typeof parsed.token_type === 'string' ? parsed.token_type : undefined;
     const expiresIn =
@@ -448,22 +553,27 @@ export async function runStep4TokenExchange(input: {
       parsed && typeof parsed.refresh_token === 'string' && parsed.refresh_token.length > 0
     );
 
-    details.push(`access_token received (kept in React memory only, never logged): ${Boolean(accessToken)}`);
+    details.push(
+      `access_token received (kept in React memory only, never saved): ${Boolean(accessToken)}`
+    );
     details.push(`token_type: ${tokenType ?? '(none)'}`);
     details.push(`expires_in: ${expiresIn !== undefined ? `${expiresIn}s` : '(none)'}`);
     details.push(`scope: ${scope ?? '(none)'}`);
-    details.push(`refresh_token received: ${hasRefreshToken}`);
+    details.push(`refresh_token received: ${hasRefreshToken ? 'yes' : 'no'}`);
 
     return {
-      outcome: {
-        step: 4,
-        title: '4. Token exchange (PKCE, in-memory only)',
-        status: accessToken ? 'pass' : 'fail',
-        summary: accessToken
-          ? 'PKCE token exchange succeeded in browser. Token held strictly in memory.'
-          : 'Token endpoint returned 200 without access_token.',
-        details,
-      },
+      outcome: scrubOutcome(
+        {
+          step: 4,
+          title: '4. Token exchange (PKCE, in-memory only)',
+          status: accessToken ? 'pass' : 'fail',
+          summary: accessToken
+            ? 'PKCE token exchange succeeded in browser. Token held strictly in memory.'
+            : 'Token endpoint returned 200 without access_token.',
+          details,
+        },
+        secrets
+      ),
       accessToken,
       tokenType,
       expiresIn,
@@ -472,17 +582,24 @@ export async function runStep4TokenExchange(input: {
     };
   } catch (err) {
     const cors = isLikelyCorsBlock(err);
-    details.push(`Token fetch error: ${err instanceof Error ? err.message : String(err)}`);
+    details.push(
+      `Token fetch error: ${
+        cors ? 'CORS blocked' : redactSecrets(err instanceof Error ? err.message : String(err), secrets)
+      }`
+    );
     return {
-      outcome: {
-        step: 4,
-        title: '4. Token exchange (PKCE, in-memory only)',
-        status: cors ? 'cors_blocked' : 'fail',
-        summary: cors
-          ? 'Token endpoint blocked by CORS from browser origin.'
-          : 'Token exchange failed.',
-        details,
-      },
+      outcome: scrubOutcome(
+        {
+          step: 4,
+          title: '4. Token exchange (PKCE, in-memory only)',
+          status: cors ? 'cors_blocked' : 'fail',
+          summary: cors
+            ? 'Token endpoint blocked by CORS from browser origin.'
+            : 'Token exchange failed.',
+          details,
+        },
+        secrets
+      ),
       hasRefreshToken: false,
     };
   }
@@ -491,13 +608,21 @@ export async function runStep4TokenExchange(input: {
 export async function runStep5AuthenticatedCheck(input: {
   mcpUrl: string;
   accessToken: string;
+  fetchFn?: typeof fetch;
 }): Promise<DiagStepOutcome> {
+  const fetchFn = input.fetchFn ?? globalThis.fetch;
+  const secrets = [input.accessToken];
   const details: string[] = [];
-  let mcpOk = false;
+  let mcpInitOk = false;
+  let mcpToolsOk = false;
   let restOk = false;
+  let mcpCors = false;
+  let restCors = false;
+  let mcpSessionId: string | null = null;
 
+  // 5a. Authenticated MCP initialize
   try {
-    const mcpRes = await fetch(input.mcpUrl, {
+    const initRes = await fetchFn(input.mcpUrl, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${input.accessToken}`,
@@ -506,81 +631,186 @@ export async function runStep5AuthenticatedCheck(input: {
       },
       body: JSON.stringify({
         jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'jexra-diag', version: '1.0.0' },
+        },
+      }),
+    });
+
+    details.push(`MCP initialize (${safeHostAndPath(input.mcpUrl)}) -> HTTP ${initRes.status}`);
+    mcpSessionId = initRes.headers.get('mcp-session-id');
+
+    const rawInit = await initRes.text().catch(() => '');
+    if (initRes.ok) {
+      mcpInitOk = true;
+      const rpc = parseMcpJsonOrSse(rawInit);
+      const resultObj =
+        rpc && typeof rpc.result === 'object' && rpc.result !== null
+          ? (rpc.result as Record<string, unknown>)
+          : rpc;
+      const serverInfo =
+        resultObj && typeof resultObj.serverInfo === 'object' && resultObj.serverInfo !== null
+          ? (resultObj.serverInfo as Record<string, unknown>)
+          : null;
+      const serverName =
+        serverInfo && typeof serverInfo.name === 'string' ? serverInfo.name : 'unknown';
+      const serverVersion =
+        serverInfo && typeof serverInfo.version === 'string' ? serverInfo.version : 'unknown';
+      details.push(`MCP server: ${serverName} (${serverVersion})`);
+    } else {
+      details.push(
+        `MCP initialize error: ${redactSecrets(clipMessage(rawInit, 200), secrets) || '(empty)'}`
+      );
+    }
+  } catch (err) {
+    mcpCors = isLikelyCorsBlock(err);
+    details.push(
+      `MCP initialize failed: ${
+        mcpCors ? 'CORS / network blocked' : redactSecrets(String(err), secrets)
+      }`
+    );
+  }
+
+  // 5b. Authenticated MCP tools/list
+  try {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${input.accessToken}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    };
+    if (mcpSessionId) {
+      headers['Mcp-Session-Id'] = mcpSessionId;
+    }
+
+    const listRes = await fetchFn(input.mcpUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
         id: 2,
         method: 'tools/list',
         params: {},
       }),
     });
-    details.push(`MCP tools/list -> HTTP ${mcpRes.status}`);
-    if (mcpRes.ok) {
-      mcpOk = true;
-      const text = await mcpRes.text().catch(() => '');
-      details.push(`MCP response preview: ${clipMessage(scrub(text, input.accessToken), 200)}`);
+    details.push(`MCP tools/list -> HTTP ${listRes.status}`);
+    const rawTools = await listRes.text().catch(() => '');
+    if (listRes.ok) {
+      mcpToolsOk = true;
+      const rpc = parseMcpJsonOrSse(rawTools);
+      const resultObj =
+        rpc && typeof rpc.result === 'object' && rpc.result !== null
+          ? (rpc.result as Record<string, unknown>)
+          : rpc;
+      const rawList = resultObj && Array.isArray(resultObj.tools) ? resultObj.tools : [];
+      const speechTools = rawList
+        .map((t) => (typeof t === 'object' && t !== null ? (t as Record<string, unknown>) : null))
+        .filter((t): t is Record<string, unknown> => Boolean(t))
+        .filter((t) => {
+          const n = typeof t.name === 'string' ? t.name : '';
+          const d = typeof t.description === 'string' ? t.description : '';
+          return /text[-_\s]?to[-_\s]?speech|speech|voice|\btts\b/i.test(`${n} ${d}`);
+        })
+        .map((t) => (typeof t.name === 'string' ? t.name : '(unnamed)'));
+
+      details.push(`MCP tools returned: ${rawList.length}`);
+      details.push(
+        `MCP speech/voice tools: ${speechTools.length > 0 ? speechTools.join(', ') : '(none matching)'}`
+      );
     } else {
-      const errText = await mcpRes.text().catch(() => '');
-      details.push(`MCP error: ${clipMessage(scrub(errText, input.accessToken), 160)}`);
+      details.push(
+        `MCP tools/list error: ${redactSecrets(clipMessage(rawTools, 200), secrets) || '(empty)'}`
+      );
     }
   } catch (err) {
+    mcpCors = mcpCors || isLikelyCorsBlock(err);
     details.push(
-      `MCP Bearer call failed: ${
-        isLikelyCorsBlock(err) ? 'CORS / network blocked' : scrub(String(err), input.accessToken)
+      `MCP tools/list failed: ${
+        isLikelyCorsBlock(err) ? 'CORS / network blocked' : redactSecrets(String(err), secrets)
       }`
     );
   }
 
+  // 5c. Authenticated REST GET /v1/models
   try {
-    const modelsRes = await fetch(`${ELEVENLABS_API_BASE_URL}/v1/models`, {
+    const modelsUrl = `${ELEVENLABS_API_BASE_URL}/v1/models`;
+    const modelsRes = await fetchFn(modelsUrl, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${input.accessToken}`,
         Accept: 'application/json',
       },
     });
-    details.push(`REST GET /v1/models with Bearer -> HTTP ${modelsRes.status}`);
+    details.push(`REST GET ${safeHostAndPath(modelsUrl)} -> HTTP ${modelsRes.status}`);
+    const bodyText = await modelsRes.text().catch(() => '');
     if (modelsRes.ok) {
-      const json = (await modelsRes.json().catch(() => [])) as unknown;
-      const count = Array.isArray(json) ? json.length : 0;
+      let count = 0;
+      try {
+        const parsed = JSON.parse(bodyText) as unknown;
+        count = Array.isArray(parsed) ? parsed.length : 0;
+      } catch {
+        count = 0;
+      }
       restOk = true;
-      details.push(`REST /v1/models succeeded (${count} models visible).`);
+      details.push(`REST /v1/models succeeded (${count} models returned).`);
     } else {
-      const errText = await modelsRes.text().catch(() => '');
-      details.push(`REST /v1/models error: ${clipMessage(scrub(errText, input.accessToken), 160)}`);
+      details.push(
+        `REST /v1/models body: ${redactSecrets(clipMessage(bodyText, 200), secrets) || '(empty)'}`
+      );
     }
   } catch (err) {
+    restCors = isLikelyCorsBlock(err);
     details.push(
-      `REST /v1/models Bearer call failed: ${
-        isLikelyCorsBlock(err) ? 'CORS / network blocked' : scrub(String(err), input.accessToken)
+      `REST /v1/models failed: ${
+        restCors ? 'CORS / network blocked' : redactSecrets(String(err), secrets)
       }`
     );
   }
 
-  return {
-    step: 5,
-    title: '5. Authenticated MCP tools/list & REST /v1/models probe',
-    status: mcpOk || restOk ? 'pass' : 'fail',
-    summary:
-      mcpOk && restOk
-        ? 'OAuth Bearer token works on both MCP and REST /v1/models.'
-        : mcpOk
-          ? 'OAuth Bearer token works on MCP only (REST /v1/models rejected or blocked).'
-          : restOk
-            ? 'OAuth Bearer token works on REST /v1/models (MCP tools/list failed).'
-            : 'Neither MCP nor REST /v1/models accepted the OAuth Bearer token.',
-    details,
-  };
+  const mcpOk = mcpInitOk || mcpToolsOk;
+  const status: DiagStepStatus =
+    mcpOk || restOk ? 'pass' : mcpCors && restCors ? 'cors_blocked' : 'fail';
+
+  const summary =
+    mcpOk && restOk
+      ? 'OAuth Bearer token works on both MCP and REST /v1/models.'
+      : mcpOk
+        ? 'OAuth Bearer token works on MCP (REST /v1/models rejected or blocked).'
+        : restOk
+          ? 'OAuth Bearer token works on REST /v1/models (MCP check failed).'
+          : status === 'cors_blocked'
+            ? 'Authenticated MCP and REST probes were blocked by CORS.'
+            : 'Neither MCP nor REST /v1/models accepted the OAuth Bearer token.';
+
+  return scrubOutcome(
+    {
+      step: 5,
+      title: '5. Authenticated MCP (initialize + tools/list) & REST /v1/models',
+      status,
+      summary,
+      details,
+    },
+    secrets
+  );
 }
 
 export async function runStep6TinyVoiceTest(input: {
   accessToken: string;
   voiceId?: string;
   modelId?: string;
+  fetchFn?: typeof fetch;
 }): Promise<DiagStepOutcome> {
+  const fetchFn = input.fetchFn ?? globalThis.fetch;
+  const secrets = [input.accessToken];
   const details: string[] = [];
   let chosenVoiceId = input.voiceId?.trim() || '';
 
   try {
     if (!chosenVoiceId) {
-      const voicesRes = await fetch(`${ELEVENLABS_API_BASE_URL}/v2/voices?page_size=5`, {
+      const voicesRes = await fetchFn(`${ELEVENLABS_API_BASE_URL}/v2/voices?page_size=5`, {
         method: 'GET',
         headers: {
           Authorization: `Bearer ${input.accessToken}`,
@@ -589,7 +819,9 @@ export async function runStep6TinyVoiceTest(input: {
       });
       details.push(`GET /v2/voices?page_size=5 -> HTTP ${voicesRes.status}`);
       if (voicesRes.ok) {
-        const raw = (await voicesRes.json().catch(() => ({}))) as { voices?: Array<{ voice_id?: string }> };
+        const raw = (await voicesRes.json().catch(() => ({}))) as {
+          voices?: Array<{ voice_id?: string }>;
+        };
         chosenVoiceId = raw.voices?.[0]?.voice_id || '';
       }
     }
@@ -603,8 +835,8 @@ export async function runStep6TinyVoiceTest(input: {
       chosenVoiceId
     )}/with-timestamps?output_format=mp3_44100_128`;
 
-    details.push(`POST ${url} (${text.length} chars, model=${modelId})`);
-    const res = await fetch(url, {
+    details.push(`POST ${safeHostAndPath(url)} (${text.length} chars, model=${modelId})`);
+    const res = await fetchFn(url, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${input.accessToken}`,
@@ -617,48 +849,348 @@ export async function runStep6TinyVoiceTest(input: {
     details.push(`TTS HTTP ${res.status}`);
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      details.push(`TTS error: ${clipMessage(scrub(errText, input.accessToken), 200)}`);
-      return {
-        step: 6,
-        title: '6. Tiny TTS with-timestamps test (~22 chars)',
-        status: 'fail',
-        summary: `TTS endpoint returned HTTP ${res.status} with OAuth Bearer token.`,
-        details,
-      };
+      details.push(`TTS error: ${redactSecrets(clipMessage(errText, 200), secrets) || '(empty)'}`);
+      return scrubOutcome(
+        {
+          step: 6,
+          title: '6. Tiny TTS with-timestamps test (~25 chars)',
+          status: 'fail',
+          summary: `TTS endpoint returned HTTP ${res.status} with OAuth Bearer token.`,
+          details,
+        },
+        secrets
+      );
     }
 
     const json = (await res.json()) as Record<string, unknown>;
-    const audioLen = typeof json.audio_base64 === 'string' ? json.audio_base64.length : 0;
-    const hasAlign = Boolean(json.alignment && typeof json.alignment === 'object');
-    details.push(`audio_base64 length: ${audioLen}, alignment present: ${hasAlign}`);
+    const b64 = typeof json.audio_base64 === 'string' ? json.audio_base64 : '';
+    const audioUrl = typeof json.audio_url === 'string' ? json.audio_url : '';
+    const resourceObj =
+      typeof json.resource === 'object' && json.resource !== null
+        ? (json.resource as Record<string, unknown>)
+        : null;
 
-    return {
-      step: 6,
-      title: '6. Tiny TTS with-timestamps test (~22 chars)',
-      status: audioLen > 0 && hasAlign ? 'pass' : 'fail',
-      summary:
-        audioLen > 0 && hasAlign
-          ? 'OAuth Bearer token generated audio + character alignment timestamps.'
-          : 'TTS succeeded but audio_base64 or alignment was missing.',
-      details,
-    };
+    const deliveryMode = b64
+      ? 'inline base64'
+      : audioUrl
+        ? 'url'
+        : resourceObj
+          ? 'resource'
+          : 'none';
+    const approxBytes = b64 ? Math.floor((b64.length * 3) / 4) : 0;
+    const alignObj =
+      json.alignment && typeof json.alignment === 'object'
+        ? (json.alignment as Record<string, unknown>)
+        : null;
+    const alignFields = alignObj ? Object.keys(alignObj) : [];
+
+    details.push(
+      `audio delivery: ${deliveryMode}, format: mp3_44100_128 (audio/mpeg), bytes: ${approxBytes}`
+    );
+    details.push(
+      `alignment fields: ${alignFields.length > 0 ? alignFields.join(', ') : '(missing)'}`
+    );
+
+    const passed = (b64.length > 0 || audioUrl.length > 0 || Boolean(resourceObj)) && alignFields.length > 0;
+    return scrubOutcome(
+      {
+        step: 6,
+        title: '6. Tiny TTS with-timestamps test (~25 chars)',
+        status: passed ? 'pass' : 'fail',
+        summary: passed
+          ? 'OAuth Bearer token returned inline audio and character alignment fields.'
+          : 'TTS succeeded but audio payload or alignment fields were missing.',
+        details,
+      },
+      secrets
+    );
   } catch (err) {
     const cors = isLikelyCorsBlock(err);
     details.push(
       `Tiny TTS failed: ${
-        cors ? 'CORS / network blocked' : scrub(String(err), input.accessToken)
+        cors ? 'CORS / network blocked' : redactSecrets(String(err), secrets)
       }`
     );
-    return {
-      step: 6,
-      title: '6. Tiny TTS with-timestamps test (~22 chars)',
-      status: cors ? 'cors_blocked' : 'fail',
-      summary: cors
-        ? 'Tiny TTS Bearer request blocked by CORS.'
-        : 'Tiny TTS test threw an error.',
-      details,
-    };
+    return scrubOutcome(
+      {
+        step: 6,
+        title: '6. Tiny TTS with-timestamps test (~25 chars)',
+        status: cors ? 'cors_blocked' : 'fail',
+        summary: cors
+          ? 'Tiny TTS Bearer request blocked by CORS.'
+          : 'Tiny TTS test threw an error.',
+        details,
+      },
+      secrets
+    );
   }
+}
+
+export async function completeOAuthCallback(input: {
+  search: string;
+  storage?: StorageLike | null;
+  fetchFn?: typeof fetch;
+  config?: Partial<StoredDiagConfig>;
+}): Promise<CompleteOAuthCallbackResult> {
+  const fetchFn = input.fetchFn ?? globalThis.fetch;
+  const params = new URLSearchParams(
+    input.search.startsWith('?') ? input.search.slice(1) : input.search
+  );
+
+  const code = params.get('code') ?? undefined;
+  const state = params.get('state') ?? undefined;
+  const errorParam = params.get('error') ?? undefined;
+  const errorDescription = params.get('error_description') ?? undefined;
+
+  let storedCfg: Partial<StoredDiagConfig> = {};
+  let priorSteps: DiagStepOutcome[] = [];
+  let expectedState: string | null = null;
+  let codeVerifier = '';
+
+  const readKey = (key: string): string | null => {
+    try {
+      return input.storage?.getItem(key) ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  const removeKey = (key: string) => {
+    try {
+      input.storage?.removeItem?.(key);
+    } catch {
+      // ignore storage cleanup failure
+    }
+  };
+
+  const rawCfg = readKey(OAUTH_DIAG_CONFIG_STORAGE_KEY);
+  if (rawCfg) {
+    try {
+      storedCfg = JSON.parse(rawCfg) as Partial<StoredDiagConfig>;
+    } catch {
+      storedCfg = {};
+    }
+  }
+
+  const rawPriorSteps = readKey(OAUTH_DIAG_STEPS_STORAGE_KEY);
+  if (rawPriorSteps) {
+    try {
+      const parsed = JSON.parse(rawPriorSteps) as unknown;
+      if (Array.isArray(parsed)) {
+        priorSteps = parsed.filter(
+          (item): item is DiagStepOutcome =>
+            Boolean(item) &&
+            typeof item === 'object' &&
+            typeof (item as DiagStepOutcome).step === 'number' &&
+            (item as DiagStepOutcome).step < 3
+        );
+      }
+    } catch {
+      priorSteps = [];
+    }
+  }
+
+  expectedState = readKey(OAUTH_DIAG_STATE_STORAGE_KEY);
+  codeVerifier = readKey(OAUTH_DIAG_VERIFIER_STORAGE_KEY) ?? '';
+
+  // Consume one-time PKCE secrets promptly after reading
+  removeKey(OAUTH_DIAG_STATE_STORAGE_KEY);
+  removeKey(OAUTH_DIAG_VERIFIER_STORAGE_KEY);
+
+  const mcpUrl = input.config?.mcpUrl || storedCfg.mcpUrl || ELEVENLABS_MCP_DEFAULT_URL;
+  const clientId = input.config?.clientId || storedCfg.clientId || OAUTH_CLIENT_METADATA_URL;
+  const redirectUri = input.config?.redirectUri || storedCfg.redirectUri || OAUTH_REDIRECT_URI;
+  const tokenEndpoint = input.config?.tokenEndpoint || storedCfg.tokenEndpoint || '';
+  const resource = input.config?.resource ?? storedCfg.resource;
+
+  const secrets: string[] = [];
+  if (code) secrets.push(code);
+  if (state) secrets.push(state);
+  if (expectedState) secrets.push(expectedState);
+  if (codeVerifier) secrets.push(codeVerifier);
+
+  const collectedSteps = new Map<number, DiagStepOutcome>();
+  for (const s of priorSteps) {
+    collectedSteps.set(s.step, scrubOutcome(s, secrets));
+  }
+
+  let errorBanner: string | undefined;
+  let accessToken: string | undefined;
+
+  if (errorParam) {
+    const safeDesc = redactSecrets(errorDescription || 'No error_description returned.', secrets);
+    collectedSteps.set(
+      3,
+      scrubOutcome(
+        {
+          step: 3,
+          title: '3. Authorization Code Redirect',
+          status: 'fail',
+          summary: `ElevenLabs returned error: ${errorParam}`,
+          details: [safeDesc],
+        },
+        secrets
+      )
+    );
+    errorBanner = `Authorization was cancelled or denied (${errorParam}).`;
+  } else if (!code) {
+    collectedSteps.set(
+      3,
+      scrubOutcome(
+        {
+          step: 3,
+          title: '3. Authorization Code Redirect',
+          status: 'fail',
+          summary: 'Callback URL did not include an authorization code.',
+          details: ['Missing ?code= parameter in /oauth/callback URL.'],
+        },
+        secrets
+      )
+    );
+    errorBanner = 'Missing authorization code in callback URL.';
+  } else if (!expectedState) {
+    collectedSteps.set(
+      3,
+      scrubOutcome(
+        {
+          step: 3,
+          title: '3. Authorization Code Redirect',
+          status: 'fail',
+          summary: 'Saved PKCE state missing from sessionStorage.',
+          details: [
+            'stateMatch: false (expected state not found in storage)',
+            'Start Step 3 from the same browser tab so sessionStorage persists.',
+          ],
+        },
+        secrets
+      )
+    );
+    errorBanner = 'OAuth state missing from sessionStorage. Re-run from the test screen.';
+  } else if (!state || state !== expectedState) {
+    collectedSteps.set(
+      3,
+      scrubOutcome(
+        {
+          step: 3,
+          title: '3. Authorization Code Redirect',
+          status: 'fail',
+          summary: 'PKCE state mismatch on OAuth callback.',
+          details: ['stateMatch: false (returned state did not match saved session state)'],
+        },
+        secrets
+      )
+    );
+    errorBanner = 'OAuth state mismatch. Exchange was skipped for safety.';
+  } else {
+    collectedSteps.set(
+      3,
+      scrubOutcome(
+        {
+          step: 3,
+          title: '3. Authorization Code Redirect',
+          status: 'pass',
+          summary: 'Authorization code received and PKCE state verified.',
+          details: [
+            'stateMatch: true',
+            'code received (kept strictly in memory for token exchange, never logged or stored)',
+          ],
+        },
+        secrets
+      )
+    );
+
+    if (!tokenEndpoint) {
+      collectedSteps.set(
+        4,
+        scrubOutcome(
+          {
+            step: 4,
+            title: '4. Token exchange (PKCE, in-memory only)',
+            status: 'fail',
+            summary: 'Missing token endpoint configuration in sessionStorage.',
+            details: ['Run Step 2 before Step 3 so token_endpoint is saved.'],
+          },
+          secrets
+        )
+      );
+      errorBanner = 'Missing token endpoint configuration.';
+    } else if (!codeVerifier) {
+      collectedSteps.set(
+        4,
+        scrubOutcome(
+          {
+            step: 4,
+            title: '4. Token exchange (PKCE, in-memory only)',
+            status: 'fail',
+            summary: 'Missing PKCE code_verifier in sessionStorage.',
+            details: ['code_verifier not found; start Step 3 again in the same tab.'],
+          },
+          secrets
+        )
+      );
+      errorBanner = 'Missing PKCE code_verifier in sessionStorage.';
+    } else {
+      const step4 = await runStep4TokenExchange({
+        tokenEndpoint,
+        code,
+        codeVerifier,
+        clientId,
+        redirectUri,
+        resource,
+        fetchFn,
+      });
+      if (step4.accessToken) {
+        secrets.push(step4.accessToken);
+        accessToken = step4.accessToken;
+      }
+      collectedSteps.set(4, scrubOutcome(step4.outcome, secrets));
+
+      if (step4.accessToken) {
+        const step5 = await runStep5AuthenticatedCheck({
+          mcpUrl,
+          accessToken: step4.accessToken,
+          fetchFn,
+        });
+        collectedSteps.set(5, scrubOutcome(step5, secrets));
+      }
+    }
+  }
+
+  const orderedSteps = Array.from(collectedSteps.values())
+    .sort((a, b) => a.step - b.step)
+    .map((s) => scrubOutcome(s, secrets));
+
+  const storedReport: StoredDiagReport = {
+    mcpUrl,
+    clientId,
+    redirectUri,
+    updatedAt: new Date().toISOString(),
+    steps: orderedSteps,
+  };
+
+  try {
+    input.storage?.setItem(OAUTH_DIAG_REPORT_STORAGE_KEY, JSON.stringify(storedReport));
+  } catch {
+    // ignore storage write failures
+  }
+
+  const reportText = formatScrubbedOAuthReport({
+    mcpUrl,
+    clientId,
+    redirectUri,
+    steps: orderedSteps,
+    secrets,
+  });
+
+  return {
+    mcpUrl,
+    clientId,
+    redirectUri,
+    steps: orderedSteps,
+    accessToken,
+    reportText,
+    errorBanner,
+  };
 }
 
 export function formatScrubbedOAuthReport(input: {
@@ -668,6 +1200,7 @@ export function formatScrubbedOAuthReport(input: {
   steps: DiagStepOutcome[];
   secrets?: string[];
 }): string {
+  const secrets = input.secrets ?? [];
   const lines = [
     'JEXRA ElevenLabs OAuth Feasibility Diagnostic (Scrubbed)',
     `Timestamp: ${new Date().toISOString()}`,
@@ -678,20 +1211,13 @@ export function formatScrubbedOAuthReport(input: {
   ];
 
   for (const step of input.steps) {
-    lines.push(`[${step.status.toUpperCase()}] ${step.title}`);
-    lines.push(`  Summary: ${step.summary}`);
+    lines.push(`[${step.status.toUpperCase()}] ${redactSecrets(step.title, secrets)}`);
+    lines.push(`  Summary: ${redactSecrets(step.summary, secrets)}`);
     for (const d of step.details) {
-      lines.push(`  - ${d}`);
+      lines.push(`  - ${redactSecrets(d, secrets)}`);
     }
     lines.push('');
   }
 
-  let report = lines.join('\n');
-  report = scrub(report);
-  for (const secret of input.secrets ?? []) {
-    if (secret && secret.length >= 6) {
-      report = report.split(secret).join('[REDACTED]');
-    }
-  }
-  return report;
+  return redactSecrets(lines.join('\n'), secrets);
 }

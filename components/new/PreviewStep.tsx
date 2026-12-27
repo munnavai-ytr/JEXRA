@@ -6,7 +6,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronUp,
-  Loader2,
+  Film,
   Pencil,
   Plus,
   RefreshCw,
@@ -43,7 +43,7 @@ const VideoPreviewPlayer = dynamic(
             maxWidth: 'calc(min(72dvh, 640px) * 9 / 16)',
           }}
         >
-          <Loader2 className="w-5 h-5 animate-spin text-[var(--jx-accent)]" />
+          <Film className="w-5 h-5 text-[var(--jx-accent)]" />
           <span>Loading 3D preview…</span>
         </div>
       </div>
@@ -135,7 +135,15 @@ export function PreviewStep({
   const [redoInstruction, setRedoInstruction] = useState('');
   const [editWarnOpen, setEditWarnOpen] = useState(false);
   const [regenConfirmOpen, setRegenConfirmOpen] = useState(false);
+  const [voiceCardSheetOpen, setVoiceCardSheetOpen] = useState(false);
   const busy = redoing || exporting;
+  const shouldPausePreview =
+    exporting ||
+    voiceProcessingStage !== null ||
+    redoSheetOpen ||
+    editWarnOpen ||
+    regenConfirmOpen ||
+    voiceCardSheetOpen;
 
   const safeSceneIdx = Math.min(selectedSceneIndex, Math.max(0, spec.scenes.length - 1));
   const selectedScene = spec.scenes[safeSceneIdx];
@@ -174,7 +182,7 @@ export function PreviewStep({
         voiceUrl={voiceMissing ? null : voiceUrl}
         voiceGain={spec.audio.voice?.gain ?? 1}
         voiceOffsetSec={spec.audio.voice?.offsetSec ?? 0}
-        forcePause={exporting}
+        forcePause={shouldPausePreview}
       />
 
       {/* Caption timing notice (hidden once voice is attached) */}
@@ -216,6 +224,7 @@ export function PreviewStep({
         onGenerateAiVoice={onGenerateAiVoice}
         onCancelAiVoice={onCancelAiVoice}
         onClearAiVoiceError={onClearAiVoiceError}
+        onSheetOpenChange={setVoiceCardSheetOpen}
       />
 
       {/* In-browser MP4 Export card */}
@@ -285,11 +294,7 @@ export function PreviewStep({
             onClick={() => setRedoSheetOpen(true)}
             className="min-h-[46px] px-4 rounded-xl jexra-gradient text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
           >
-            {redoing ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <Sparkles className="w-4 h-4" />
-            )}
+            <Sparkles className="w-4 h-4" />
             <span>{redoing ? 'Redoing scene…' : `Redo scene ${safeSceneIdx + 1}`}</span>
           </button>
 

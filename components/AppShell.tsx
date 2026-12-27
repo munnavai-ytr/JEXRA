@@ -503,7 +503,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {/* Mobile Bottom Tab Bar (3 tabs only: Home, center "+", Profile) */}
         <nav
           aria-label="Mobile navigation"
-          className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 dark:bg-[#0d0e13]/95 backdrop-blur-md border-t border-zinc-200 dark:border-white/[0.08] pb-safe"
+          className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white dark:bg-[#0d0e13] border-t border-zinc-200 dark:border-white/[0.08] pb-safe"
         >
           <div className="grid grid-cols-3 items-center h-16 px-4 max-w-md mx-auto">
             <Link

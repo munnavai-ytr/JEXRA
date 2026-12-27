@@ -18,6 +18,7 @@ import {
   ENV_INTENSITY,
   FALLBACK_LIGHT_INTENSITY,
 } from './environment';
+import { recordContextLost, recordContextRestored } from './gfxStats';
 import { applyFrameCamera, ASPECT_9_16, DEG2RAD, transitionParams } from './math';
 import { createRendererRegistry, type RendererRegistry } from './registry';
 import {
@@ -407,11 +408,13 @@ export function createVideoRenderer(
   const onContextLost = (e: Event) => {
     e.preventDefault();
     contextLost = true;
+    recordContextLost();
     addDiagnostic('WebGL context lost');
   };
 
   const onContextRestored = () => {
     contextLost = false;
+    recordContextRestored();
     sceneCache.clear();
     allocateMainTargets();
     rebuildEnvironment();

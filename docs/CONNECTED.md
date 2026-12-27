@@ -23,3 +23,5 @@ Client-side service connections for external user-owned accounts. Zero server pr
 ## Hidden OAuth Diagnostic (`/lab/eleven-oauth`)
 - Admin-only diagnostic checking whether ElevenLabs hosted MCP OAuth + PKCE + CIMD (`public/oauth/jexra-client.json`, `/oauth/callback`) works from browser origins.
 - OAuth tokens stay strictly in React memory for the diagnostic test and are not wired into the user-facing Connected flow.
+- **`/oauth/callback` stays ungated and self-contained**: ElevenLabs' full-page OAuth redirect can reset in-memory admin session state, which previously looped `/oauth/callback -> /lab/eleven-oauth -> Home` before Steps 4–6 could run. `/oauth/callback` immediately strips query parameters (`history.replaceState`), validates PKCE `state`, completes Step 4 (token exchange) and Step 5 (MCP `initialize` + `tools/list` and REST `/v1/models`) in React memory, merges stored Steps 1–2 from `sessionStorage`, persists only the scrubbed report for `/lab/eleven-oauth`, and offers an optional confirmed Step 6 TTS check without auto-redirecting.
+

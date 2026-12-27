@@ -10,7 +10,6 @@ import {
   Copy,
   Download,
   Film,
-  Loader2,
   Share2,
   X,
 } from 'lucide-react';
@@ -617,7 +616,7 @@ export function ExportCard({
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2 text-xs">
               <span className="font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 min-w-0">
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--jx-accent)] shrink-0" />
+                <Film className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />
                 <span className="truncate">{phaseText}</span>
               </span>
               <span className="font-mono tabular-nums text-[var(--jx-text-3)] shrink-0">
@@ -632,8 +631,8 @@ export function ExportCard({
               className="w-full h-2.5 rounded-full bg-[var(--jx-surface-2)] overflow-hidden border border-[var(--jx-border)]"
             >
               <div
-                className="h-full jexra-gradient transition-[width] duration-150"
-                style={{ width: `${progressPct}%` }}
+                className="h-full jexra-gradient"
+                style={{ width: `${progressPct >= 100 ? 100 : Math.floor(progressPct / 5) * 5}%` }}
               />
             </div>
             <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--jx-text-3)]">

@@ -27,6 +27,7 @@ import {
   type RenderQuality,
   type VideoRenderer,
 } from '@/lib/render3d';
+import { isSafeGfxActive } from '@/lib/gfx/safeMode';
 
 export interface PlaybackClock {
   now(): number;
@@ -105,12 +106,14 @@ export function VideoPreviewPlayer({
   const assetsRef = useRef<AssetResolver | undefined>(assets);
   const clockRef = useRef<PlaybackClock | undefined>(clock);
 
+  const [safeGfx, setSafeGfx] = useState<boolean>(() => isSafeGfxActive());
+  const [hudExpanded, setHudExpanded] = useState<boolean>(() => !isSafeGfxActive());
   const [quality, setQuality] = useState<RenderQuality>(initialQuality);
   const [look, setLook] = useState<RenderLook>(initialLook);
   const [loop, setLoop] = useState<boolean>(initialLoop);
   const [speed, setSpeed] = useState<1 | 0.5>(1);
   const [localMuted, setLocalMuted] = useState<boolean>(false);
-  const [playing, setPlaying] = useState<boolean>(autoPlay);
+  const [playing, setPlaying] = useState<boolean>(() => autoPlay && !isSafeGfxActive());
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [initError, setInitError] = useState<string | null>(null);
   const [contextLost, setContextLost] = useState<boolean>(false);
@@ -138,6 +141,27 @@ export function VideoPreviewPlayer({
   const audioErrorRef = useRef<boolean>(false);
   const audioBlockedRef = useRef<boolean>(false);
   const forcePauseRef = useRef<boolean>(forcePause);
+  const safeGfxRef = useRef<boolean>(safeGfx);
+  const hudExpandedRef = useRef<boolean>(hudExpanded);
+
+  // Sync Safe graphics mode toggle events
+  useEffect(() => {
+    const syncSafe = () => {
+      const active = isSafeGfxActive();
+      safeGfxRef.current = active;
+      setSafeGfx(active);
+      if (active) {
+        setHudExpanded(false);
+        setPlaying(false);
+      }
+    };
+    window.addEventListener('jexra:safegfx', syncSafe);
+    return () => window.removeEventListener('jexra:safegfx', syncSafe);
+  }, []);
+
+  useEffect(() => {
+    hudExpandedRef.current = hudExpanded;
+  }, [hudExpanded]);
 
   // Default internal clock state (used when `clock` prop is not provided)
   const timeRef = useRef<number>(0);
@@ -409,16 +433,18 @@ export function VideoPreviewPlayer({
       const nowMs = performance.now();
       if (!measureMs || nowMs - lastHudTsRef.current >= 160) {
         lastHudTsRef.current = nowMs;
-        const info = renderer.info;
-        setStats({
-          fps: frameSamplesRef.current.length,
-          msPerFrame: smoothedMsRef.current,
-          calls: info.calls,
-          scenePassCalls: info.scenePassCalls,
-          triangles: info.triangles,
-          scenePassTriangles: info.scenePassTriangles,
-          diagnostics: renderer.diagnostics.length,
-        });
+        if (hudExpandedRef.current) {
+          const info = renderer.info;
+          setStats({
+            fps: frameSamplesRef.current.length,
+            msPerFrame: smoothedMsRef.current,
+            calls: info.calls,
+            scenePassCalls: info.scenePassCalls,
+            triangles: info.triangles,
+            scenePassTriangles: info.scenePassTriangles,
+            diagnostics: renderer.diagnostics.length,
+          });
+        }
         setCurrentTime(frame.t);
       }
 
@@ -426,6 +452,17 @@ export function VideoPreviewPlayer({
     },
     []
   );
+
+  // Repaint current frame cleanly once forcePause clears
+  const prevForcePauseRef = useRef<boolean>(forcePause);
+  useEffect(() => {
+    const wasPaused = prevForcePauseRef.current;
+    prevForcePauseRef.current = forcePause;
+    if (!forcePause && wasPaused && rendererRef.current) {
+      const t = clockRef.current ? clockRef.current.now() : timeRef.current;
+      paintFrame(t, false);
+    }
+  }, [forcePause, paintFrame]);
 
   // Create & dispose the Three.js renderer once per mount/registry change
   useEffect(() => {
@@ -612,9 +649,9 @@ export function VideoPreviewPlayer({
     };
   }, []);
 
-  // Main requestAnimationFrame loop
+  // Main requestAnimationFrame loop (disabled in Safe graphics mode)
   useEffect(() => {
-    if (!playing || initError || forcePause) {
+    if (!playing || initError || forcePause || safeGfx) {
       lastFrameTsRef.current = null;
       return;
     }
@@ -710,13 +747,24 @@ export function VideoPreviewPlayer({
       window.cancelAnimationFrame(rafId);
       lastFrameTsRef.current = null;
     };
-  }, [playing, initError, forcePause, paintFrame, playAudioForTime, seekAudioTo]);
+  }, [playing, initError, forcePause, safeGfx, paintFrame, playAudioForTime, seekAudioTo]);
 
   const durationSec = Math.max(0.05, spec.meta.durationSec);
   const clampedTime = Math.min(durationSec, Math.max(0, currentTime));
 
   const handleTogglePlay = useCallback(() => {
     if (forcePauseRef.current) return;
+    if (safeGfxRef.current) {
+      // Safe graphics mode renders at most one frame per user action (no continuous rAF loop)
+      const dur = Math.max(0.05, specRef.current.meta.durationSec);
+      const stepNext = timeRef.current + 0.5 >= dur ? 0 : Math.min(dur, timeRef.current + 0.5);
+      timeRef.current = stepNext;
+      clockRef.current?.seek(stepNext);
+      seekAudioTo(stepNext);
+      setCurrentTime(stepNext);
+      paintFrame(stepNext, false);
+      return;
+    }
     const next = !playingRef.current;
     if (next) {
       if (timeRef.current >= specRef.current.meta.durationSec - 0.001) {
@@ -731,7 +779,7 @@ export function VideoPreviewPlayer({
       audioRef.current.pause();
     }
     setPlaying(next);
-  }, [playAudioForTime, seekAudioTo]);
+  }, [paintFrame, playAudioForTime, seekAudioTo]);
 
   const handleScrub = useCallback(
     (nextT: number) => {
@@ -778,6 +826,8 @@ export function VideoPreviewPlayer({
           ref={stageRef}
           className="relative w-full aspect-[9/16] rounded-2xl overflow-hidden border border-[var(--jx-border)] bg-black"
           style={{
+            isolation: 'isolate',
+            contain: 'layout paint',
             maxHeight: 'min(72dvh, 640px)',
             maxWidth: 'calc(min(72dvh, 640px) * 9 / 16)',
           }}
@@ -854,8 +904,17 @@ export function VideoPreviewPlayer({
             onClick={handleTogglePlay}
             className="min-h-[44px] min-w-[84px] px-4 rounded-xl jexra-gradient text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-40"
           >
-            {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-            <span>{playing ? 'Pause' : 'Play'}</span>
+            {safeGfx ? (
+              <>
+                <Play className="w-4 h-4" />
+                <span>Step +0.5s</span>
+              </>
+            ) : (
+              <>
+                {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+                <span>{playing ? 'Pause' : 'Play'}</span>
+              </>
+            )}
           </button>
 
           <button
@@ -928,47 +987,71 @@ export function VideoPreviewPlayer({
           </label>
         </div>
 
-        {/* Static Stats HUD */}
-        <div className="grid grid-cols-3 sm:grid-cols-5 gap-2 pt-2 border-t border-[var(--jx-border)] text-[11px] font-mono tabular-nums">
-          <div className="min-w-0">
-            <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
-              FPS
-            </p>
-            <p className="text-[var(--jx-text)]">{stats.fps}</p>
-          </div>
-          <div className="min-w-0">
-            <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
-              cpu ms
-            </p>
-            <p className="text-[var(--jx-text)]">{stats.msPerFrame.toFixed(1)}</p>
-          </div>
-          <div className="min-w-0">
-            <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
-              Calls
-            </p>
-            <p className="text-[var(--jx-text)]" title="Total calls / incoming scene pass calls">
-              {stats.calls} / {stats.scenePassCalls}
-            </p>
-          </div>
-          <div className="min-w-0">
-            <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
-              Tris
-            </p>
-            <p
-              className="text-[var(--jx-text)]"
-              title={`Incoming scene pass: ${stats.scenePassTriangles.toLocaleString()} tris`}
+        {/* Collapsible Stats HUD (collapsed by default in Safe graphics mode) */}
+        <div className="pt-2 border-t border-[var(--jx-border)] space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            {safeGfx ? (
+              <span className="text-[11px] text-[var(--jx-text-3)]">
+                Safe graphics mode active (one frame per tap)
+              </span>
+            ) : (
+              <span className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
+                Render stats
+              </span>
+            )}
+            <button
+              type="button"
+              aria-expanded={hudExpanded}
+              onClick={() => setHudExpanded((v) => !v)}
+              className="text-[11px] font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] min-h-[28px] px-2 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)]"
             >
-              {stats.triangles.toLocaleString()}
-            </p>
+              {hudExpanded ? 'Hide stats' : 'Show stats'}
+            </button>
           </div>
-          <div className="min-w-0">
-            <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
-              Diag
-            </p>
-            <p className={stats.diagnostics > 0 ? 'text-amber-500' : 'text-[var(--jx-text)]'}>
-              {stats.diagnostics}
-            </p>
-          </div>
+
+          {hudExpanded && (
+            <div className="grid grid-cols-3 sm:grid-cols-5 gap-2 text-[11px] font-mono tabular-nums">
+              <div className="min-w-0">
+                <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
+                  FPS
+                </p>
+                <p className="text-[var(--jx-text)]">{stats.fps}</p>
+              </div>
+              <div className="min-w-0">
+                <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
+                  cpu ms
+                </p>
+                <p className="text-[var(--jx-text)]">{stats.msPerFrame.toFixed(1)}</p>
+              </div>
+              <div className="min-w-0">
+                <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
+                  Calls
+                </p>
+                <p className="text-[var(--jx-text)]" title="Total calls / incoming scene pass calls">
+                  {stats.calls} / {stats.scenePassCalls}
+                </p>
+              </div>
+              <div className="min-w-0">
+                <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
+                  Tris
+                </p>
+                <p
+                  className="text-[var(--jx-text)]"
+                  title={`Incoming scene pass: ${stats.scenePassTriangles.toLocaleString()} tris`}
+                >
+                  {stats.triangles.toLocaleString()}
+                </p>
+              </div>
+              <div className="min-w-0">
+                <p className="text-[10px] font-sans uppercase tracking-wider text-[var(--jx-text-3)]">
+                  Diag
+                </p>
+                <p className={stats.diagnostics > 0 ? 'text-amber-500' : 'text-[var(--jx-text)]'}>
+                  {stats.diagnostics}
+                </p>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </div>

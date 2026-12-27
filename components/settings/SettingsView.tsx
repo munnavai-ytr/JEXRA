@@ -491,7 +491,6 @@ export function SettingsView() {
           opacity: isSubOpen ? 0.45 : 1,
           transition:
             'transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 240ms ease-out',
-          willChange: 'transform, opacity',
         }}
       >
         {/* Header */}
@@ -602,60 +601,63 @@ export function SettingsView() {
           </SettingsGroup>
         )}
 
-        {/* Advanced section (admin-only developer tools) */}
-        {isAdminSessionActive && (
-          <section className="space-y-2">
-            <h2 className="px-2 text-[11px] font-semibold tracking-wider uppercase text-[var(--jx-text-3)]">
-              Advanced
-            </h2>
+        {/* Advanced section (Safe graphics mode + device info for all users; dev links admin-only) */}
+        <section className="space-y-2">
+          <h2 className="px-2 text-[11px] font-semibold tracking-wider uppercase text-[var(--jx-text-3)]">
+            Advanced
+          </h2>
 
-            <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden">
-              <button
-                type="button"
-                onClick={() => setDeveloperOpen((v) => !v)}
-                aria-expanded={developerOpen}
-                className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--jx-surface-2)]/60 active:scale-[0.985] transition-transform duration-100 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)]"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-8 h-8 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0">
-                    <Bug className="w-4 h-4 text-[var(--jx-text-3)]" />
-                  </div>
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-[var(--jx-text-2)] leading-[1.45]">
-                      Developer
-                    </p>
-                    <p className="text-xs text-[var(--jx-text-3)] leading-[1.4] truncate">
-                      Sync and connectivity diagnostics
-                    </p>
-                  </div>
+          <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setDeveloperOpen((v) => !v)}
+              aria-expanded={developerOpen}
+              className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--jx-surface-2)]/60 active:scale-[0.985] transition-transform duration-100 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)]"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0">
+                  <Bug className="w-4 h-4 text-[var(--jx-text-3)]" />
                 </div>
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-[var(--jx-text-2)] leading-[1.45]">
+                    Developer
+                  </p>
+                  <p className="text-xs text-[var(--jx-text-3)] leading-[1.4] truncate">
+                    {isAdminSessionActive
+                      ? 'Safe graphics mode, GPU info & dev tools'
+                      : 'Safe graphics mode & device graphics info'}
+                  </p>
+                </div>
+              </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-2 shrink-0">
+                {isAdminSessionActive && (
                   <span
                     className={`h-2 w-2 rounded-full ${
                       sessionStatus === 'Active session' ? 'bg-emerald-500' : 'bg-amber-500'
                     }`}
                   />
-                  {developerOpen ? (
-                    <ChevronUp className="w-4 h-4 text-[var(--jx-text-3)]" />
-                  ) : (
-                    <ChevronDown className="w-4 h-4 text-[var(--jx-text-3)]" />
-                  )}
-                </div>
-              </button>
+                )}
+                {developerOpen ? (
+                  <ChevronUp className="w-4 h-4 text-[var(--jx-text-3)]" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-[var(--jx-text-3)]" />
+                )}
+              </div>
+            </button>
 
-              <SmoothAccordion open={developerOpen}>
-                <SettingsDeveloperSection
-                  displayedUserId={displayedUserId}
-                  sessionStatus={sessionStatus}
-                  unsyncedLocalCount={unsyncedLocalCount}
-                  onAuthUserIdChange={setAuthUserId}
-                  onSessionStatusChange={setSessionStatus}
-                />
-              </SmoothAccordion>
-            </div>
-          </section>
-        )}
+            <SmoothAccordion open={developerOpen}>
+              <SettingsDeveloperSection
+                isAdmin={isAdminSessionActive}
+                displayedUserId={displayedUserId}
+                sessionStatus={sessionStatus}
+                unsyncedLocalCount={unsyncedLocalCount}
+                onAuthUserIdChange={setAuthUserId}
+                onSessionStatusChange={setSessionStatus}
+              />
+            </SmoothAccordion>
+          </div>
+        </section>
 
         {isAdminSessionActive && (
           <div className="pt-2 pb-safe">

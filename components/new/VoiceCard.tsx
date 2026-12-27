@@ -8,7 +8,6 @@ import {
   ChevronUp,
   Copy,
   Link2,
-  Loader2,
   Mic,
   RefreshCw,
   Sparkles,
@@ -20,6 +19,10 @@ import {
 import type { VideoSpec, VoiceRejectReason } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import { VOICE_ACCEPT_ATTR } from '@/lib/audio/voiceStore';
+import {
+  computeDiscreteProgressPct,
+  formatElapsedSec,
+} from '@/lib/gfx/safeMode';
 import { ConfirmBottomSheet } from '@/components/settings/SettingsPrimitives';
 import {
   buildNarrationScript,
@@ -83,6 +86,7 @@ interface VoiceCardProps {
   onGenerateAiVoice: (req: GenerateAiVoiceRequest) => void;
   onCancelAiVoice: () => void;
   onClearAiVoiceError: () => void;
+  onSheetOpenChange?: (open: boolean) => void;
 }
 
 function formatRejectMessage(err: VoiceErrorState): string {
@@ -218,6 +222,7 @@ export function VoiceCard({
   onGenerateAiVoice,
   onCancelAiVoice,
   onClearAiVoiceError,
+  onSheetOpenChange,
 }: VoiceCardProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [scriptOpen, setScriptOpen] = useState(false);
@@ -229,6 +234,37 @@ export function VoiceCard({
   const [voicePickerOpen, setVoicePickerOpen] = useState(false);
   const [speed, setSpeed] = useState<number>(1);
   const [regenConfirmOpen, setRegenConfirmOpen] = useState(false);
+  const [elapsedState, setElapsedState] = useState<{
+    stage: VoiceProcessingStage;
+    sec: number;
+  }>({ stage: null, sec: 0 });
+
+  useEffect(() => {
+    onSheetOpenChange?.(voicePickerOpen || regenConfirmOpen);
+  }, [voicePickerOpen, regenConfirmOpen, onSheetOpenChange]);
+
+  useEffect(() => {
+    if (!processingStage) return;
+    const timer = window.setInterval(() => {
+      setElapsedState((prev) => ({
+        stage: processingStage,
+        sec: prev.stage === processingStage ? prev.sec + 1 : 1,
+      }));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [processingStage]);
+
+  const elapsedSec =
+    processingStage !== null && elapsedState.stage === processingStage
+      ? elapsedState.sec
+      : 0;
+  const discreteProgressPct =
+    processingStage !== null
+      ? computeDiscreteProgressPct(
+          elapsedSec,
+          processingStage === 'generating' ? 18 : 6
+        )
+      : 0;
 
   const attachedVoice = spec.audio.voice;
   const voiceAsset = attachedVoice ? spec.assets?.[attachedVoice.assetId] : undefined;
@@ -389,28 +425,45 @@ export function VoiceCard({
         <div
           role="status"
           aria-live="polite"
-          className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2.5 flex items-center justify-between gap-2 text-xs text-[var(--jx-text-2)]"
+          className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2.5 space-y-2 text-xs text-[var(--jx-text-2)]"
         >
-          <div className="flex items-center gap-2 min-w-0">
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--jx-accent)] shrink-0" />
-            <span className="truncate">
-              {processingStage === 'generating'
-                ? 'Generating AI voice…'
-                : processingStage === 'reading'
-                  ? 'Reading your voice…'
-                  : 'Matching captions…'}
-            </span>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Sparkles className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />
+              <span className="truncate font-medium text-[var(--jx-text)]">
+                {processingStage === 'generating'
+                  ? 'Generating AI voice…'
+                  : processingStage === 'reading'
+                    ? 'Reading your voice…'
+                    : 'Matching captions…'}
+              </span>
+              <span className="font-mono tabular-nums text-[11px] text-[var(--jx-text-3)] shrink-0">
+                {formatElapsedSec(elapsedSec)}
+              </span>
+            </div>
+            {processingStage === 'generating' && (
+              <button
+                type="button"
+                onClick={onCancelAiVoice}
+                className="min-h-[36px] px-2.5 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] inline-flex items-center gap-1 shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Cancel</span>
+              </button>
+            )}
           </div>
-          {processingStage === 'generating' && (
-            <button
-              type="button"
-              onClick={onCancelAiVoice}
-              className="min-h-[36px] px-2.5 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] inline-flex items-center gap-1 shrink-0"
-            >
-              <X className="w-3.5 h-3.5" />
-              <span>Cancel</span>
-            </button>
-          )}
+          <div
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={discreteProgressPct}
+            className="w-full h-1.5 rounded-full bg-[var(--jx-surface)] overflow-hidden border border-[var(--jx-border)]"
+          >
+            <div
+              className="h-full jexra-gradient"
+              style={{ width: `${discreteProgressPct}%` }}
+            />
+          </div>
         </div>
       )}
 
@@ -599,12 +652,8 @@ export function VoiceCard({
                   onClick={onRefreshElevenCatalog}
                   className="text-[11px] font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1 disabled:opacity-50"
                 >
-                  {catalogRefreshing ? (
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                  ) : (
-                    <RefreshCw className="w-3 h-3" />
-                  )}
-                  <span>Refresh</span>
+                  <RefreshCw className="w-3 h-3" />
+                  <span>{catalogRefreshing ? 'Refreshing…' : 'Refresh'}</span>
                 </button>
               </div>
 

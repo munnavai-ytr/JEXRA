@@ -438,7 +438,7 @@ export function PlanStep({
 
       {/* Sticky Bottom Action Bar */}
       <div
-        className="fixed bottom-16 md:bottom-0 left-0 right-0 md:left-64 z-30 bg-[var(--jx-surface)]/95 backdrop-blur-md border-t border-[var(--jx-border)] px-4 py-3"
+        className="fixed bottom-16 md:bottom-0 left-0 right-0 md:left-64 z-30 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-4 py-3"
         style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}
       >
         <div className="max-w-3xl mx-auto grid grid-cols-[auto_1fr] gap-2.5">
