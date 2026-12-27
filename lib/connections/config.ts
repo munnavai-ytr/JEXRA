@@ -1,4 +1,5 @@
 export const JEXRA_PUBLIC_BASE_URL = 'https://jexra-ts.vercel.app';
+export const PRODUCTION_ORIGIN = JEXRA_PUBLIC_BASE_URL;
 export const OAUTH_CLIENT_METADATA_URL = `${JEXRA_PUBLIC_BASE_URL}/oauth/jexra-client.json`;
 export const OAUTH_REDIRECT_URI = `${JEXRA_PUBLIC_BASE_URL}/oauth/callback`;
 
@@ -7,6 +8,12 @@ export const ELEVENLABS_API_KEYS_URL = 'https://elevenlabs.io/app/developers/api
 export const ELEVENLABS_API_KEYS_LEGACY_URL = 'https://elevenlabs.io/app/settings/api-keys';
 export const ELEVENLABS_MCP_DEFAULT_URL = 'https://api.elevenlabs.io/v1/mcp';
 export const ELEVENLABS_MCP_CLAUDE_HINT_URL = 'https://api.elevenlabs.io/v1/mcp-claude-marketplace';
+export const ELEVENLABS_OAUTH_SETTINGS_URL = 'https://elevenlabs.io/app/settings';
+
+export const ELEVENLABS_DISCOVERY_CACHE_KEY = 'jexra_eleven_oauth_discovery_v1';
+export const ELEVENLABS_DISCOVERY_CACHE_TTL_MS = 6 * 60 * 60_000;
+export const ELEVENLABS_UNSUPPORTED_STORAGE_KEY = 'jexra_eleven_oauth_unsupported_until';
+export const ELEVENLABS_UNSUPPORTED_TTL_MS = 24 * 60 * 60_000;
 
 export const ELEVENLABS_DEFAULT_MAX_CHARS = 3000;
 export const VOICE_MAX_DURATION_SEC = 60;

@@ -29,7 +29,7 @@ import {
   getCachedAiVoice,
   putCachedAiVoice,
 } from '@/lib/connections/browser/aiVoiceCache';
-import { readConnectionSecret } from '@/lib/connections/browser/vault';
+import { ensureFreshCredentials } from '@/lib/connections/elevenlabs/oauth/browser/tokenStore';
 import {
   listModels,
   listVoices,
@@ -41,7 +41,11 @@ import {
   buildNewProjectResumeUrl,
   buildNewProjectReturnUrl,
 } from '@/lib/connections/redirect';
-import { useConnectionsStore } from '@/lib/connections/useConnectionsStore';
+import {
+  installConnectionsWindowSync,
+  isElevenMetaConnected,
+  useConnectionsStore,
+} from '@/lib/connections/useConnectionsStore';
 import {
   diffPlans,
   getBlockingPlanErrors,
@@ -124,6 +128,12 @@ export function NewProjectView() {
   const elevenMeta = useConnectionsStore((s) => s.elevenlabs);
   const setElevenLabsCatalog = useConnectionsStore((s) => s.setElevenLabsCatalog);
   const setElevenLabsProblem = useConnectionsStore((s) => s.setElevenLabsProblem);
+  const setElevenLabsNeedsReconnect = useConnectionsStore(
+    (s) => s.setElevenLabsNeedsReconnect
+  );
+  const setElevenLabsTokenExpiry = useConnectionsStore(
+    (s) => s.setElevenLabsTokenExpiry
+  );
   const setPreferredVoiceForLanguage = useConnectionsStore(
     (s) => s.setPreferredVoiceForLanguage
   );
@@ -236,6 +246,11 @@ export function NewProjectView() {
       hydratePacks();
     }
   }, [hydrated, hydrate, connectionsHydrated, hydrateConnections, packsHydrated, hydratePacks]);
+
+  // Sync ElevenLabs connection metadata across windows after OAuth callback completes
+  useEffect(() => {
+    return installConnectionsWindowSync();
+  }, []);
 
   // Restore last used pack only if it still exists
   useEffect(() => {
@@ -1308,21 +1323,42 @@ export function NewProjectView() {
     setCatalogRefreshing(true);
     setAiVoiceError(null);
     try {
-      const secret = await readConnectionSecret('elevenlabs');
-      if (!secret) {
-        setElevenLabsProblem({
-          message: 'Saved ElevenLabs key not found on this device. Connect again.',
-          details: 'Secret missing from IndexedDB vault',
-        });
+      const fresh = await ensureFreshCredentials({
+        onRefreshed: (creds) => setElevenLabsTokenExpiry(creds.expiresAt ?? null),
+        onNeedsReconnect: () => setElevenLabsNeedsReconnect(),
+      });
+      if (!fresh.ok) {
+        if (fresh.reason === 'needs_reconnect') {
+          setElevenLabsNeedsReconnect(fresh.message);
+        } else {
+          setElevenLabsProblem({
+            message: fresh.message,
+            details: fresh.reason,
+          });
+        }
         setAiVoiceError({
-          kind: 'auth',
-          message: 'Connect ElevenLabs in Settings first.',
+          kind: fresh.reason === 'network' ? 'network' : 'auth',
+          message: fresh.message,
         });
         return;
       }
+      const onUnauthorizedRefresh = async () => {
+        const retried = await ensureFreshCredentials({
+          forceRefresh: true,
+          onRefreshed: (creds) => setElevenLabsTokenExpiry(creds.expiresAt ?? null),
+          onNeedsReconnect: () => setElevenLabsNeedsReconnect(),
+        });
+        if (!retried.ok) {
+          if (retried.reason === 'needs_reconnect') {
+            setElevenLabsNeedsReconnect(retried.message);
+          }
+          return null;
+        }
+        return retried.creds;
+      };
       const [models, voices] = await Promise.all([
-        listModels(secret),
-        listVoices(secret),
+        listModels(fresh.creds, { onUnauthorizedRefresh }),
+        listVoices(fresh.creds, { onUnauthorizedRefresh }),
       ]);
       setElevenLabsCatalog({ models, voices });
     } catch (err) {
@@ -1345,7 +1381,12 @@ export function NewProjectView() {
     } finally {
       setCatalogRefreshing(false);
     }
-  }, [setElevenLabsCatalog, setElevenLabsProblem]);
+  }, [
+    setElevenLabsCatalog,
+    setElevenLabsProblem,
+    setElevenLabsNeedsReconnect,
+    setElevenLabsTokenExpiry,
+  ]);
 
   const handleCancelAiVoice = useCallback(() => {
     aiVoiceAbortRef.current?.abort();
@@ -1396,22 +1437,44 @@ export function NewProjectView() {
           normalizedAlignment = cached.normalizedAlignment;
           reused = true;
         } else {
-          const secret = await readConnectionSecret('elevenlabs');
-          if (!secret) {
-            setElevenLabsProblem({
-              message: 'ElevenLabs key is missing on this device. Connect again.',
-              details: 'Secret missing from device vault',
-            });
+          const fresh = await ensureFreshCredentials({
+            onRefreshed: (creds) => setElevenLabsTokenExpiry(creds.expiresAt ?? null),
+            onNeedsReconnect: () => setElevenLabsNeedsReconnect(),
+          });
+          if (!fresh.ok) {
+            if (fresh.reason === 'needs_reconnect') {
+              setElevenLabsNeedsReconnect(fresh.message);
+            } else {
+              setElevenLabsProblem({
+                message: fresh.message,
+                details: fresh.reason,
+              });
+            }
             setAiVoiceError({
-              kind: 'auth',
-              message: 'Your ElevenLabs key was not found on this device. Connect again in Settings.',
+              kind: fresh.reason === 'network' ? 'network' : 'auth',
+              message: fresh.message,
             });
             return;
           }
 
+          const onUnauthorizedRefresh = async () => {
+            const retried = await ensureFreshCredentials({
+              forceRefresh: true,
+              onRefreshed: (creds) => setElevenLabsTokenExpiry(creds.expiresAt ?? null),
+              onNeedsReconnect: () => setElevenLabsNeedsReconnect(),
+            });
+            if (!retried.ok) {
+              if (retried.reason === 'needs_reconnect') {
+                setElevenLabsNeedsReconnect(retried.message);
+              }
+              return null;
+            }
+            return retried.creds;
+          };
+
           setVoiceProcessingStage('generating');
           const tts = await textToSpeechWithTimestamps(
-            secret,
+            fresh.creds,
             {
               voiceId: req.voiceId,
               text: req.script,
@@ -1419,7 +1482,7 @@ export function NewProjectView() {
               languageCode: req.languageCode,
               speed: req.speed,
             },
-            { signal: controller.signal }
+            { signal: controller.signal, onUnauthorizedRefresh }
           );
           if (controller.signal.aborted) return;
 
@@ -1576,6 +1639,8 @@ export function NewProjectView() {
       replaceVoiceUrl,
       persistVoiceProject,
       setElevenLabsProblem,
+      setElevenLabsNeedsReconnect,
+      setElevenLabsTokenExpiry,
       addToast,
     ]
   );
@@ -1890,7 +1955,7 @@ export function NewProjectView() {
             fixedNotes={state.fixedNotes}
             firstBeatTitleRef={firstBeatTitleRef}
             packName={state.packSnapshot?.name ?? null}
-            elevenLabsConnected={elevenMeta.status === 'connected'}
+            elevenLabsConnected={isElevenMetaConnected(elevenMeta)}
             onConnectElevenLabs={handleConnectElevenLabsFromPlan}
             onUpdateMeta={(patch) => dispatch({ type: 'UPDATE_PLAN_META', patch })}
             onUpdatePacing={(pacing) => dispatch({ type: 'UPDATE_PACING', pacing })}
@@ -1986,7 +2051,7 @@ export function NewProjectView() {
           blockingErrors={blockingErrors}
           saving={savingConfirm}
           activeModel={activeModel}
-          elevenLabsConnected={elevenMeta.status === 'connected'}
+          elevenLabsConnected={isElevenMetaConnected(elevenMeta)}
           onConnectElevenLabs={handleConnectElevenLabsFromPlan}
           onConfirm={() => void handleConfirmAndBuild()}
           onClose={() => setConfirmOpen(false)}

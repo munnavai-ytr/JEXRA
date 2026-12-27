@@ -49,7 +49,11 @@ import { ConnectedServicesScreen } from './connections/ConnectedServicesScreen';
 import { ConnectElevenLabsSheet } from './connections/ConnectElevenLabsSheet';
 import { VideoTypesScreen } from './packs/VideoTypesScreen';
 import { useAiStore } from '@/lib/ai/useAiStore';
-import { useConnectionsStore } from '@/lib/connections/useConnectionsStore';
+import {
+  installConnectionsWindowSync,
+  isElevenMetaConnected,
+  useConnectionsStore,
+} from '@/lib/connections/useConnectionsStore';
 import { usePacksStore } from '@/lib/packs/usePacksStore';
 import { sanitizeReturnPath } from '@/lib/connections/redirect';
 
@@ -98,6 +102,7 @@ export function SettingsView() {
   const searchParams = useSearchParams();
   const connectParam = searchParams.get('connect');
   const sectionParam = searchParams.get('section');
+  const oauthParam = searchParams.get('oauth');
   const rawReturnParam = searchParams.get('return');
   const safeReturnPath = rawReturnParam ? sanitizeReturnPath(rawReturnParam, '/') : null;
 
@@ -240,14 +245,19 @@ export function SettingsView() {
   }, [aiHydrated, hydrateAi, connectionsHydrated, hydrateConnections, packsHydrated, hydratePacks]);
 
   useEffect(() => {
-    if (sectionParam !== 'packs') {
+    return installConnectionsWindowSync();
+  }, []);
+
+  useEffect(() => {
+    if (sectionParam !== 'packs' && sectionParam !== 'connected') {
       handledSectionParamRef.current = null;
       return;
     }
-    if (handledSectionParamRef.current === 'packs') return;
-    handledSectionParamRef.current = 'packs';
+    if (handledSectionParamRef.current === sectionParam) return;
+    handledSectionParamRef.current = sectionParam;
+    const target: SubScreenId = sectionParam === 'connected' ? 'connected' : 'packs';
     Promise.resolve().then(() => {
-      openSubScreen('packs');
+      openSubScreen(target);
     });
   }, [sectionParam, openSubScreen]);
 
@@ -493,9 +503,12 @@ export function SettingsView() {
       ? `${aiKeys.length} saved`
       : 'Not set';
 
-  const elevenSummaryValue =
-    elevenConnection.status === 'connected' && elevenConnection.last4
-      ? `Connected · •••• ${elevenConnection.last4}`
+  const elevenSummaryValue = isElevenMetaConnected(elevenConnection)
+    ? elevenConnection.method === 'oauth'
+      ? 'Connected · Sign-in'
+      : `Connected · •••• ${elevenConnection.last4}`
+    : elevenConnection.needsReconnect
+      ? 'Sign-in expired'
       : elevenConnection.status === 'problem'
         ? 'Problem'
         : 'Not connected';
@@ -830,6 +843,7 @@ export function SettingsView() {
         {renderedSubScreen === 'connected' && (
           <ConnectedServicesScreen
             returnPath={safeReturnPath}
+            oauthNotice={oauthParam}
             onOpenConnectSheet={() => setConnectSheetOpen(true)}
           />
         )}

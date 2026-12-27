@@ -5,7 +5,6 @@ import {
   OAUTH_CLIENT_METADATA_URL,
   OAUTH_REDIRECT_URI,
 } from '../../config';
-
 import {
   clearOAuthStash,
   collectOAuthCallbackDiagnostics,
@@ -16,6 +15,15 @@ import {
   type OAuthStashSource,
   type StorageLike,
 } from '../../oauthStash';
+import {
+  inspectModelsPayload,
+  inspectVoicesPayload,
+} from '../oauth/capability';
+import {
+  fetchTextWithTimeout,
+  NetTimeoutError,
+  type TimeoutTimerDeps,
+} from './netGuard';
 
 export const OAUTH_DIAG_STATE_STORAGE_KEY = 'jexra_oauth_diag_state';
 export const OAUTH_DIAG_VERIFIER_STORAGE_KEY = 'jexra_oauth_diag_verifier';
@@ -23,6 +31,12 @@ export const OAUTH_DIAG_CONFIG_STORAGE_KEY = 'jexra_oauth_diag_config';
 export const OAUTH_DIAG_CALLBACK_STORAGE_KEY = 'jexra_oauth_diag_callback';
 export const OAUTH_DIAG_STEPS_STORAGE_KEY = 'jexra_oauth_diag_steps';
 export const OAUTH_DIAG_REPORT_STORAGE_KEY = 'jexra_oauth_diag_report';
+
+export const OAUTH_DISCOVERY_TIMEOUT_MS = 10_000;
+export const OAUTH_TOKEN_TIMEOUT_MS = 20_000;
+export const OAUTH_CHECK_TIMEOUT_MS = 12_000;
+export const OAUTH_TTS_TIMEOUT_MS = 60_000;
+export const OAUTH_CALLBACK_HARD_CAP_MS = 60_000;
 
 export type { CookieJarLike, OAuthCallbackDiagnostics, OAuthStashSource, StorageLike };
 
@@ -53,6 +67,16 @@ export interface DiagStepOutcome {
   details: string[];
 }
 
+export type OAuthVerdictState = 'YES' | 'NO' | 'UNKNOWN';
+
+export interface OAuthDiagnosticVerdicts {
+  rest: OAuthVerdictState;
+  restReason?: string;
+  mcp: OAuthVerdictState;
+  mcpReason?: string;
+  capabilitySummary?: string;
+}
+
 export interface StoredDiagReport {
   mcpUrl: string;
   clientId: string;
@@ -60,6 +84,8 @@ export interface StoredDiagReport {
   updatedAt: string;
   stashSource?: OAuthStashSource | 'none';
   diagnostics?: OAuthCallbackDiagnostics;
+  verdicts?: OAuthDiagnosticVerdicts;
+  stoppedTooLong?: boolean;
   steps: DiagStepOutcome[];
 }
 
@@ -71,6 +97,8 @@ export interface CompleteOAuthCallbackResult {
   accessToken?: string;
   stashSource: OAuthStashSource | 'none';
   diagnostics: OAuthCallbackDiagnostics;
+  verdicts: OAuthDiagnosticVerdicts;
+  stoppedTooLong: boolean;
   reportText: string;
   errorBanner?: string;
 }
@@ -98,10 +126,17 @@ export interface Step2Result {
 export interface Step4Result {
   outcome: DiagStepOutcome;
   accessToken?: string;
+  /** Held strictly in memory for productised connect flow; never logged or put in reports. */
+  refreshToken?: string;
   tokenType?: string;
   expiresIn?: number;
   scope?: string;
   hasRefreshToken: boolean;
+}
+
+export interface StepNetworkOptions extends TimeoutTimerDeps {
+  timeoutMs?: number;
+  outerSignal?: AbortSignal;
 }
 
 function toBase64Url(bytes: Uint8Array): string {
@@ -142,6 +177,7 @@ export function parseWwwAuthenticate(header: string | null): Record<string, stri
 }
 
 function isLikelyCorsBlock(err: unknown): boolean {
+  if (err instanceof NetTimeoutError) return false;
   if (err instanceof TypeError) return true;
   const msg = err instanceof Error ? err.message : String(err ?? '');
   return /failed to fetch|networkerror|load failed|cors/i.test(msg);
@@ -190,7 +226,6 @@ function parseMcpJsonOrSse(rawText: string): Record<string, unknown> | null {
   try {
     return JSON.parse(trimmed) as Record<string, unknown>;
   } catch {
-    // Parse SSE `data: {...}` frames when MCP replies as text/event-stream
     const lines = trimmed.split(/\r?\n/);
     for (let i = lines.length - 1; i >= 0; i -= 1) {
       const line = lines[i].trim();
@@ -207,11 +242,134 @@ function parseMcpJsonOrSse(rawText: string): Record<string, unknown> | null {
   }
 }
 
+export function deriveOAuthVerdicts(
+  steps: readonly DiagStepOutcome[],
+  existing?: OAuthDiagnosticVerdicts
+): OAuthDiagnosticVerdicts {
+  const step5 = steps.find((s) => s.step === 5);
+  if (!step5) {
+    return existing ?? {
+      rest: 'UNKNOWN',
+      restReason: 'not completed',
+      mcp: 'UNKNOWN',
+      mcpReason: 'not completed',
+    };
+  }
+
+  let rest: OAuthVerdictState = existing?.rest ?? 'UNKNOWN';
+  let restReason: string | undefined = existing?.restReason;
+  let mcp: OAuthVerdictState = existing?.mcp ?? 'UNKNOWN';
+  let mcpReason: string | undefined = existing?.mcpReason;
+
+  let sawRestLine = false;
+  let sawRestOk = false;
+  let sawRestHttpFail: string | undefined;
+  let sawRestUnknown: string | undefined;
+
+  let sawMcpLine = false;
+  let sawMcpOk = false;
+  let sawMcpHttpFail: string | undefined;
+  let sawMcpUnknown: string | undefined;
+
+  for (const line of step5.details) {
+    if (line.startsWith('REST GET ') || line.startsWith('REST /')) {
+      sawRestLine = true;
+      const httpMatch = line.match(/HTTP\s+(\d{3})/);
+      if (httpMatch) {
+        const status = Number(httpMatch[1]);
+        if (status >= 200 && status < 300) {
+          sawRestOk = true;
+        } else {
+          sawRestHttpFail = sawRestHttpFail ?? `HTTP ${status}`;
+        }
+      } else if (/timed out/i.test(line)) {
+        const t = line.match(/timed out after \d+ s/i)?.[0] || 'timed out';
+        sawRestUnknown = sawRestUnknown ?? t;
+      } else if (/cors|network/i.test(line)) {
+        sawRestUnknown = sawRestUnknown ?? 'network/CORS blocked';
+      }
+    }
+
+    if (line.startsWith('MCP initialize') || line.startsWith('MCP tools/list')) {
+      sawMcpLine = true;
+      const httpMatch = line.match(/HTTP\s+(\d{3})/);
+      if (httpMatch) {
+        const status = Number(httpMatch[1]);
+        if (status >= 200 && status < 300) {
+          sawMcpOk = true;
+        } else {
+          sawMcpHttpFail = sawMcpHttpFail ?? `HTTP ${status}`;
+        }
+      } else if (/timed out/i.test(line)) {
+        const t = line.match(/timed out after \d+ s/i)?.[0] || 'timed out';
+        sawMcpUnknown = sawMcpUnknown ?? t;
+      } else if (/cors|network/i.test(line)) {
+        sawMcpUnknown = sawMcpUnknown ?? 'network/CORS blocked';
+      }
+    }
+  }
+
+  if (sawRestLine) {
+    if (sawRestOk && !sawRestHttpFail) {
+      rest = 'YES';
+      restReason = undefined;
+    } else if (sawRestOk && sawRestHttpFail) {
+      rest = 'NO';
+      restReason = `partial (${sawRestHttpFail})`;
+    } else if (sawRestHttpFail) {
+      rest = 'NO';
+      restReason = sawRestHttpFail;
+    } else {
+      rest = 'UNKNOWN';
+      restReason = sawRestUnknown || 'no response';
+    }
+  }
+
+  if (sawMcpLine) {
+    if (sawMcpOk) {
+      mcp = 'YES';
+      mcpReason = undefined;
+    } else if (sawMcpHttpFail) {
+      mcp = 'NO';
+      mcpReason = sawMcpHttpFail;
+    } else {
+      mcp = 'UNKNOWN';
+      mcpReason = sawMcpUnknown || 'no response';
+    }
+  }
+
+  return {
+    rest,
+    ...(restReason ? { restReason } : {}),
+    mcp,
+    ...(mcpReason ? { mcpReason } : {}),
+    ...(existing?.capabilitySummary ? { capabilitySummary: existing.capabilitySummary } : {}),
+  };
+}
+
+export function formatVerdictHeadline(verdicts: OAuthDiagnosticVerdicts): string[] {
+  const restLine =
+    verdicts.rest === 'YES'
+      ? 'REST accepts OAuth token: YES'
+      : `REST accepts OAuth token: ${verdicts.rest}${verdicts.restReason ? ` (${verdicts.restReason})` : ''}`;
+  const mcpLine =
+    verdicts.mcp === 'YES'
+      ? 'MCP accepts OAuth token: YES'
+      : `MCP accepts OAuth token: ${verdicts.mcp}${verdicts.mcpReason ? ` (${verdicts.mcpReason})` : ''}`;
+  const out = [restLine, mcpLine];
+  if (verdicts.capabilitySummary) {
+    out.push(verdicts.capabilitySummary);
+  }
+  return out;
+}
+
 export async function runStep1McpProbe(
   mcpUrl: string,
-  fetchFn: typeof fetch = globalThis.fetch
+  fetchFn: typeof fetch = globalThis.fetch,
+  netOpts: StepNetworkOptions = {}
 ): Promise<Step1Result> {
-  const details: string[] = [`Target MCP URL: ${mcpUrl}`];
+  const timeoutMs = netOpts.timeoutMs ?? OAUTH_DISCOVERY_TIMEOUT_MS;
+  const details: string[] = [`Target MCP URL: ${safeHostAndPath(mcpUrl)}`];
   let wwwAuthenticate: string | undefined;
   let resourceMetadataUrl: string | undefined;
   let authorizationServers: string[] = [];
@@ -219,23 +377,34 @@ export async function runStep1McpProbe(
   let resource: string | undefined;
 
   try {
-    const res = await fetchFn(mcpUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json, text/event-stream',
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'initialize',
-        params: {
-          protocolVersion: '2025-03-26',
-          capabilities: {},
-          clientInfo: { name: 'jexra-diag', version: '1.0.0' },
+    const { response: res } = await fetchTextWithTimeout(
+      fetchFn,
+      mcpUrl,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
         },
-      }),
-    });
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'jexra-diag', version: '1.0.0' },
+          },
+        }),
+      },
+      {
+        timeoutMs,
+        maxMs: timeoutMs,
+        outerSignal: netOpts.outerSignal,
+        setTimeoutFn: netOpts.setTimeoutFn,
+        clearTimeoutFn: netOpts.clearTimeoutFn,
+      }
+    );
 
     details.push(`POST initialize HTTP ${res.status} (${res.statusText || 'status'})`);
     wwwAuthenticate = res.headers.get('www-authenticate') ?? undefined;
@@ -265,13 +434,24 @@ export async function runStep1McpProbe(
     let fetchedPrm = false;
     for (const candidate of prmCandidates) {
       try {
-        const prmRes = await fetchFn(candidate, {
-          method: 'GET',
-          headers: { Accept: 'application/json' },
-        });
-        details.push(`PRM GET ${candidate} -> HTTP ${prmRes.status}`);
+        const { response: prmRes, text: prmText } = await fetchTextWithTimeout(
+          fetchFn,
+          candidate,
+          {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+          },
+          {
+            timeoutMs,
+            maxMs: timeoutMs,
+            outerSignal: netOpts.outerSignal,
+            setTimeoutFn: netOpts.setTimeoutFn,
+            clearTimeoutFn: netOpts.clearTimeoutFn,
+          }
+        );
+        details.push(`PRM GET ${safeHostAndPath(candidate)} -> HTTP ${prmRes.status}`);
         if (prmRes.ok) {
-          const json = (await prmRes.json()) as Record<string, unknown>;
+          const json = JSON.parse(prmText) as Record<string, unknown>;
           fetchedPrm = true;
           resourceMetadataUrl = candidate;
           if (typeof json.resource === 'string') resource = json.resource;
@@ -292,11 +472,17 @@ export async function runStep1McpProbe(
           break;
         }
       } catch (prmErr) {
-        details.push(
-          `PRM fetch failed (${candidate}): ${
-            isLikelyCorsBlock(prmErr) ? 'CORS / network blocked' : String(prmErr)
-          }`
-        );
+        if (prmErr instanceof NetTimeoutError) {
+          details.push(
+            `PRM fetch (${safeHostAndPath(candidate)}): timed out after ${prmErr.timeoutSec} s`
+          );
+        } else {
+          details.push(
+            `PRM fetch failed (${safeHostAndPath(candidate)}): ${
+              isLikelyCorsBlock(prmErr) ? 'CORS / network blocked' : scrub(String(prmErr))
+            }`
+          );
+        }
       }
     }
 
@@ -334,8 +520,22 @@ export async function runStep1McpProbe(
       resource,
     };
   } catch (err) {
+    if (err instanceof NetTimeoutError) {
+      details.push(`MCP probe: timed out after ${err.timeoutSec} s`);
+      return {
+        outcome: {
+          step: 1,
+          title: '1. MCP unauthenticated probe & Protected Resource Metadata',
+          status: 'fail',
+          summary: `MCP probe timed out after ${err.timeoutSec} s.`,
+          details,
+        },
+        authorizationServers,
+        scopesSupported,
+      };
+    }
     const cors = isLikelyCorsBlock(err);
-    details.push(`Fetch error: ${err instanceof Error ? err.message : String(err)}`);
+    details.push(`Fetch error: ${scrub(err instanceof Error ? err.message : String(err))}`);
     return {
       outcome: {
         step: 1,
@@ -355,8 +555,10 @@ export async function runStep1McpProbe(
 export async function runStep2AsMetadata(
   authorizationServers: string[],
   fallbackBase = ELEVENLABS_API_BASE_URL,
-  fetchFn: typeof fetch = globalThis.fetch
+  fetchFn: typeof fetch = globalThis.fetch,
+  netOpts: StepNetworkOptions = {}
 ): Promise<Step2Result> {
+  const timeoutMs = netOpts.timeoutMs ?? OAUTH_DISCOVERY_TIMEOUT_MS;
   const base = authorizationServers[0] || fallbackBase;
   const origin = deriveOrigin(base) || fallbackBase;
   const candidates = [
@@ -365,15 +567,26 @@ export async function runStep2AsMetadata(
     `${origin}/.well-known/openid-configuration`,
   ];
   const unique = Array.from(new Set(candidates));
-  const details: string[] = [`Authorization server base: ${base}`];
+  const details: string[] = [`Authorization server base: ${safeHostAndPath(base)}`];
 
   for (const url of unique) {
     try {
-      const res = await fetchFn(url, { method: 'GET', headers: { Accept: 'application/json' } });
-      details.push(`GET ${url} -> HTTP ${res.status}`);
+      const { response: res, text } = await fetchTextWithTimeout(
+        fetchFn,
+        url,
+        { method: 'GET', headers: { Accept: 'application/json' } },
+        {
+          timeoutMs,
+          maxMs: timeoutMs,
+          outerSignal: netOpts.outerSignal,
+          setTimeoutFn: netOpts.setTimeoutFn,
+          clearTimeoutFn: netOpts.clearTimeoutFn,
+        }
+      );
+      details.push(`GET ${safeHostAndPath(url)} -> HTTP ${res.status}`);
       if (!res.ok) continue;
 
-      const meta = (await res.json()) as Record<string, unknown>;
+      const meta = JSON.parse(text) as Record<string, unknown>;
       const issuer = typeof meta.issuer === 'string' ? meta.issuer : undefined;
       const authorizationEndpoint =
         typeof meta.authorization_endpoint === 'string' ? meta.authorization_endpoint : undefined;
@@ -431,9 +644,15 @@ export async function runStep2AsMetadata(
         scopesSupported,
       };
     } catch (err) {
+      if (err instanceof NetTimeoutError) {
+        details.push(
+          `GET ${safeHostAndPath(url)}: timed out after ${err.timeoutSec} s`
+        );
+        continue;
+      }
       const cors = isLikelyCorsBlock(err);
       details.push(
-        `GET ${url} failed: ${cors ? 'CORS / network blocked' : String(err)}`
+        `GET ${safeHostAndPath(url)} failed: ${cors ? 'CORS / network blocked' : scrub(String(err))}`
       );
       if (cors) {
         return {
@@ -497,8 +716,13 @@ export async function runStep4TokenExchange(input: {
   redirectUri?: string;
   resource?: string;
   fetchFn?: typeof fetch;
+  timeoutMs?: number;
+  outerSignal?: AbortSignal;
+  setTimeoutFn?: TimeoutTimerDeps['setTimeoutFn'];
+  clearTimeoutFn?: TimeoutTimerDeps['clearTimeoutFn'];
 }): Promise<Step4Result> {
   const fetchFn = input.fetchFn ?? globalThis.fetch;
+  const timeoutMs = input.timeoutMs ?? OAUTH_TOKEN_TIMEOUT_MS;
   const secrets = [input.code, input.codeVerifier];
   const details: string[] = [`POST ${safeHostAndPath(input.tokenEndpoint)}`];
   const form = new URLSearchParams();
@@ -512,17 +736,27 @@ export async function runStep4TokenExchange(input: {
   }
 
   try {
-    const res = await fetchFn(input.tokenEndpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
+    const { response: res, text: rawText } = await fetchTextWithTimeout(
+      fetchFn,
+      input.tokenEndpoint,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: form.toString(),
       },
-      body: form.toString(),
-    });
+      {
+        timeoutMs,
+        maxMs: timeoutMs,
+        outerSignal: input.outerSignal,
+        setTimeoutFn: input.setTimeoutFn,
+        clearTimeoutFn: input.clearTimeoutFn,
+      }
+    );
 
     details.push(`HTTP ${res.status} (${res.statusText || 'status'})`);
-    const rawText = await res.text().catch(() => '');
     let parsed: Record<string, unknown> | null = null;
     try {
       parsed = JSON.parse(rawText) as Record<string, unknown>;
@@ -550,19 +784,19 @@ export async function runStep4TokenExchange(input: {
 
     const accessToken =
       parsed && typeof parsed.access_token === 'string' ? parsed.access_token : undefined;
+    const refreshToken =
+      parsed && typeof parsed.refresh_token === 'string' && parsed.refresh_token.length > 0
+        ? parsed.refresh_token
+        : undefined;
     if (accessToken) secrets.push(accessToken);
-    if (parsed && typeof parsed.refresh_token === 'string') {
-      secrets.push(parsed.refresh_token);
-    }
+    if (refreshToken) secrets.push(refreshToken);
 
     const tokenType =
       parsed && typeof parsed.token_type === 'string' ? parsed.token_type : undefined;
     const expiresIn =
       parsed && typeof parsed.expires_in === 'number' ? parsed.expires_in : undefined;
     const scope = parsed && typeof parsed.scope === 'string' ? parsed.scope : undefined;
-    const hasRefreshToken = Boolean(
-      parsed && typeof parsed.refresh_token === 'string' && parsed.refresh_token.length > 0
-    );
+    const hasRefreshToken = Boolean(refreshToken);
 
     details.push(
       `access_token received (kept in React memory only, never saved): ${Boolean(accessToken)}`
@@ -586,12 +820,29 @@ export async function runStep4TokenExchange(input: {
         secrets
       ),
       accessToken,
+      refreshToken,
       tokenType,
       expiresIn,
       scope,
       hasRefreshToken,
     };
   } catch (err) {
+    if (err instanceof NetTimeoutError) {
+      details.push(`Token exchange: timed out after ${err.timeoutSec} s`);
+      return {
+        outcome: scrubOutcome(
+          {
+            step: 4,
+            title: '4. Token exchange (PKCE, in-memory only)',
+            status: 'fail',
+            summary: `Token exchange timed out after ${err.timeoutSec} s.`,
+            details,
+          },
+          secrets
+        ),
+        hasRefreshToken: false,
+      };
+    }
     const cors = isLikelyCorsBlock(err);
     details.push(
       `Token fetch error: ${
@@ -616,46 +867,187 @@ export async function runStep4TokenExchange(input: {
   }
 }
 
-export async function runStep5AuthenticatedCheck(input: {
+export interface Step5DetailedResult {
+  outcome: DiagStepOutcome;
+  verdicts: OAuthDiagnosticVerdicts;
+}
+
+export async function runStep5AuthenticatedCheckDetailed(input: {
   mcpUrl: string;
   accessToken: string;
   fetchFn?: typeof fetch;
-}): Promise<DiagStepOutcome> {
+  timeoutMs?: number;
+  outerSignal?: AbortSignal;
+  setTimeoutFn?: TimeoutTimerDeps['setTimeoutFn'];
+  clearTimeoutFn?: TimeoutTimerDeps['clearTimeoutFn'];
+}): Promise<Step5DetailedResult> {
   const fetchFn = input.fetchFn ?? globalThis.fetch;
+  const timeoutMs = input.timeoutMs ?? OAUTH_CHECK_TIMEOUT_MS;
   const secrets = [input.accessToken];
   const details: string[] = [];
+
+  let restModelsStatus: number | null = null;
+  let restModelsOk = false;
+  let restModelsTimeoutOrNet: string | undefined;
+  let restVoicesStatus: number | null = null;
+  let restVoicesOk = false;
+  let restVoicesTimeoutOrNet: string | undefined;
+  let restCors = false;
+
   let mcpInitOk = false;
   let mcpToolsOk = false;
-  let restOk = false;
+  let mcpHttpFail: string | undefined;
+  let mcpTimeoutOrNet: string | undefined;
   let mcpCors = false;
-  let restCors = false;
   let mcpSessionId: string | null = null;
 
-  // 5a. Authenticated MCP initialize
-  try {
-    const initRes = await fetchFn(input.mcpUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${input.accessToken}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json, text/event-stream',
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'initialize',
-        params: {
-          protocolVersion: '2025-03-26',
-          capabilities: {},
-          clientInfo: { name: 'jexra-diag', version: '1.0.0' },
-        },
-      }),
-    });
+  const netOpts: StepNetworkOptions = {
+    timeoutMs,
+    outerSignal: input.outerSignal,
+    setTimeoutFn: input.setTimeoutFn,
+    clearTimeoutFn: input.clearTimeoutFn,
+  };
 
-    details.push(`MCP initialize (${safeHostAndPath(input.mcpUrl)}) -> HTTP ${initRes.status}`);
+  // 5a. REST FIRST — GET /v1/models and GET /v2/voices?page_size=1
+  try {
+    const modelsUrl = `${ELEVENLABS_API_BASE_URL}/v1/models`;
+    const { response: modelsRes, text: bodyText } = await fetchTextWithTimeout(
+      fetchFn,
+      modelsUrl,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${input.accessToken}`,
+          Accept: 'application/json',
+        },
+      },
+      {
+        timeoutMs,
+        maxMs: timeoutMs,
+        outerSignal: netOpts.outerSignal,
+        setTimeoutFn: netOpts.setTimeoutFn,
+        clearTimeoutFn: netOpts.clearTimeoutFn,
+      }
+    );
+    restModelsStatus = modelsRes.status;
+    details.push(`REST GET ${safeHostAndPath(modelsUrl)} -> HTTP ${modelsRes.status}`);
+    if (modelsRes.ok) {
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(bodyText);
+      } catch {
+        parsed = null;
+      }
+      const inspected = inspectModelsPayload(parsed);
+      restModelsOk = true;
+      details.push(
+        `REST /v1/models succeeded (${inspected.count} models returned, hasTtsModel=${inspected.hasTtsModel}).`
+      );
+    }
+  } catch (err) {
+    if (err instanceof NetTimeoutError) {
+      restModelsTimeoutOrNet = `timed out after ${err.timeoutSec} s`;
+      details.push(`REST /v1/models: timed out after ${err.timeoutSec} s`);
+    } else {
+      restCors = isLikelyCorsBlock(err);
+      restModelsTimeoutOrNet = restCors ? 'CORS / network blocked' : 'request failed';
+      details.push(
+        `REST /v1/models failed: ${
+          restCors ? 'CORS / network blocked' : redactSecrets(err instanceof Error ? err.message : String(err), secrets)
+        }`
+      );
+    }
+  }
+
+  try {
+    const voicesUrl = `${ELEVENLABS_API_BASE_URL}/v2/voices?page_size=1`;
+    const { response: voicesRes, text: bodyText } = await fetchTextWithTimeout(
+      fetchFn,
+      voicesUrl,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${input.accessToken}`,
+          Accept: 'application/json',
+        },
+      },
+      {
+        timeoutMs,
+        maxMs: timeoutMs,
+        outerSignal: netOpts.outerSignal,
+        setTimeoutFn: netOpts.setTimeoutFn,
+        clearTimeoutFn: netOpts.clearTimeoutFn,
+      }
+    );
+    restVoicesStatus = voicesRes.status;
+    details.push(`REST GET ${safeHostAndPath(voicesUrl)} -> HTTP ${voicesRes.status}`);
+    if (voicesRes.ok) {
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(bodyText);
+      } catch {
+        parsed = null;
+      }
+      const info = inspectVoicesPayload(parsed);
+      restVoicesOk = info.ok;
+      details.push(`REST /v2/voices hasVoicesArray=${info.ok}.`);
+    }
+  } catch (err) {
+    if (err instanceof NetTimeoutError) {
+      restVoicesTimeoutOrNet = `timed out after ${err.timeoutSec} s`;
+      details.push(`REST /v2/voices: timed out after ${err.timeoutSec} s`);
+    } else {
+      const cors = isLikelyCorsBlock(err);
+      restCors = restCors || cors;
+      restVoicesTimeoutOrNet = cors ? 'CORS / network blocked' : 'request failed';
+      details.push(
+        `REST /v2/voices failed: ${
+          cors ? 'CORS / network blocked' : redactSecrets(err instanceof Error ? err.message : String(err), secrets)
+        }`
+      );
+    }
+  }
+
+  // 5b. MCP initialize (failure/timeout never hides 5a)
+  try {
+    const { response: initRes, text: rawInit, stoppedAtFirstSseMessage } =
+      await fetchTextWithTimeout(
+        fetchFn,
+        input.mcpUrl,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${input.accessToken}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: {
+              protocolVersion: '2025-03-26',
+              capabilities: {},
+              clientInfo: { name: 'jexra-diag', version: '1.0.0' },
+            },
+          }),
+        },
+        {
+          timeoutMs,
+          maxMs: timeoutMs,
+          outerSignal: netOpts.outerSignal,
+          setTimeoutFn: netOpts.setTimeoutFn,
+          clearTimeoutFn: netOpts.clearTimeoutFn,
+        }
+      );
+
+    details.push(
+      `MCP initialize (${safeHostAndPath(input.mcpUrl)}) -> HTTP ${initRes.status}${
+        stoppedAtFirstSseMessage ? ' (SSE first message)' : ''
+      }`
+    );
     mcpSessionId = initRes.headers.get('mcp-session-id');
 
-    const rawInit = await initRes.text().catch(() => '');
     if (initRes.ok) {
       mcpInitOk = true;
       const rpc = parseMcpJsonOrSse(rawInit);
@@ -673,20 +1065,29 @@ export async function runStep5AuthenticatedCheck(input: {
         serverInfo && typeof serverInfo.version === 'string' ? serverInfo.version : 'unknown';
       details.push(`MCP server: ${serverName} (${serverVersion})`);
     } else {
+      mcpHttpFail = `HTTP ${initRes.status}`;
       details.push(
         `MCP initialize error: ${redactSecrets(clipMessage(rawInit, 200), secrets) || '(empty)'}`
       );
     }
   } catch (err) {
-    mcpCors = isLikelyCorsBlock(err);
-    details.push(
-      `MCP initialize failed: ${
-        mcpCors ? 'CORS / network blocked' : redactSecrets(String(err), secrets)
-      }`
-    );
+    if (err instanceof NetTimeoutError) {
+      mcpTimeoutOrNet = `timed out after ${err.timeoutSec} s`;
+      details.push(
+        `MCP initialize: timed out after ${err.timeoutSec} s (server kept the connection open)`
+      );
+    } else {
+      mcpCors = isLikelyCorsBlock(err);
+      mcpTimeoutOrNet = mcpCors ? 'CORS / network blocked' : 'request failed';
+      details.push(
+        `MCP initialize failed: ${
+          mcpCors ? 'CORS / network blocked' : redactSecrets(err instanceof Error ? err.message : String(err), secrets)
+        }`
+      );
+    }
   }
 
-  // 5b. Authenticated MCP tools/list
+  // 5c. MCP tools/list (failure/timeout never hides 5a)
   try {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${input.accessToken}`,
@@ -697,18 +1098,33 @@ export async function runStep5AuthenticatedCheck(input: {
       headers['Mcp-Session-Id'] = mcpSessionId;
     }
 
-    const listRes = await fetchFn(input.mcpUrl, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'tools/list',
-        params: {},
-      }),
-    });
-    details.push(`MCP tools/list -> HTTP ${listRes.status}`);
-    const rawTools = await listRes.text().catch(() => '');
+    const { response: listRes, text: rawTools, stoppedAtFirstSseMessage } =
+      await fetchTextWithTimeout(
+        fetchFn,
+        input.mcpUrl,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/list',
+            params: {},
+          }),
+        },
+        {
+          timeoutMs,
+          maxMs: timeoutMs,
+          outerSignal: netOpts.outerSignal,
+          setTimeoutFn: netOpts.setTimeoutFn,
+          clearTimeoutFn: netOpts.clearTimeoutFn,
+        }
+      );
+    details.push(
+      `MCP tools/list -> HTTP ${listRes.status}${
+        stoppedAtFirstSseMessage ? ' (SSE first message)' : ''
+      }`
+    );
     if (listRes.ok) {
       mcpToolsOk = true;
       const rpc = parseMcpJsonOrSse(rawTools);
@@ -732,80 +1148,105 @@ export async function runStep5AuthenticatedCheck(input: {
         `MCP speech/voice tools: ${speechTools.length > 0 ? speechTools.join(', ') : '(none matching)'}`
       );
     } else {
+      mcpHttpFail = mcpHttpFail ?? `HTTP ${listRes.status}`;
       details.push(
         `MCP tools/list error: ${redactSecrets(clipMessage(rawTools, 200), secrets) || '(empty)'}`
       );
     }
   } catch (err) {
-    mcpCors = mcpCors || isLikelyCorsBlock(err);
-    details.push(
-      `MCP tools/list failed: ${
-        isLikelyCorsBlock(err) ? 'CORS / network blocked' : redactSecrets(String(err), secrets)
-      }`
-    );
-  }
-
-  // 5c. Authenticated REST GET /v1/models
-  try {
-    const modelsUrl = `${ELEVENLABS_API_BASE_URL}/v1/models`;
-    const modelsRes = await fetchFn(modelsUrl, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${input.accessToken}`,
-        Accept: 'application/json',
-      },
-    });
-    details.push(`REST GET ${safeHostAndPath(modelsUrl)} -> HTTP ${modelsRes.status}`);
-    const bodyText = await modelsRes.text().catch(() => '');
-    if (modelsRes.ok) {
-      let count = 0;
-      try {
-        const parsed = JSON.parse(bodyText) as unknown;
-        count = Array.isArray(parsed) ? parsed.length : 0;
-      } catch {
-        count = 0;
-      }
-      restOk = true;
-      details.push(`REST /v1/models succeeded (${count} models returned).`);
-    } else {
+    if (err instanceof NetTimeoutError) {
+      mcpTimeoutOrNet = mcpTimeoutOrNet ?? `timed out after ${err.timeoutSec} s`;
       details.push(
-        `REST /v1/models body: ${redactSecrets(clipMessage(bodyText, 200), secrets) || '(empty)'}`
+        `MCP tools/list: timed out after ${err.timeoutSec} s (server kept the connection open)`
+      );
+    } else {
+      const cors = isLikelyCorsBlock(err);
+      mcpCors = mcpCors || cors;
+      mcpTimeoutOrNet = mcpTimeoutOrNet ?? (cors ? 'CORS / network blocked' : 'request failed');
+      details.push(
+        `MCP tools/list failed: ${
+          cors ? 'CORS / network blocked' : redactSecrets(err instanceof Error ? err.message : String(err), secrets)
+        }`
       );
     }
-  } catch (err) {
-    restCors = isLikelyCorsBlock(err);
-    details.push(
-      `REST /v1/models failed: ${
-        restCors ? 'CORS / network blocked' : redactSecrets(String(err), secrets)
-      }`
-    );
   }
 
-  const mcpOk = mcpInitOk || mcpToolsOk;
+  let restVerdict: OAuthVerdictState = 'UNKNOWN';
+  let restReason: string | undefined;
+  if (restModelsOk && restVoicesOk) {
+    restVerdict = 'YES';
+  } else if (restModelsStatus !== null && !restModelsOk) {
+    restVerdict = 'NO';
+    restReason = `HTTP ${restModelsStatus}`;
+  } else if (restModelsOk && restVoicesStatus !== null && !restVoicesOk) {
+    restVerdict = 'NO';
+    restReason = `HTTP ${restVoicesStatus}`;
+  } else if (restModelsTimeoutOrNet || restVoicesTimeoutOrNet) {
+    restVerdict = 'UNKNOWN';
+    restReason = restModelsTimeoutOrNet || restVoicesTimeoutOrNet;
+  }
+
+  let mcpVerdict: OAuthVerdictState = 'UNKNOWN';
+  let mcpReason: string | undefined;
+  if (mcpInitOk || mcpToolsOk) {
+    mcpVerdict = 'YES';
+  } else if (mcpHttpFail) {
+    mcpVerdict = 'NO';
+    mcpReason = mcpHttpFail;
+  } else if (mcpTimeoutOrNet) {
+    mcpVerdict = 'UNKNOWN';
+    mcpReason = mcpTimeoutOrNet;
+  }
+
+  const verdicts: OAuthDiagnosticVerdicts = {
+    rest: restVerdict,
+    ...(restReason ? { restReason } : {}),
+    mcp: mcpVerdict,
+    ...(mcpReason ? { mcpReason } : {}),
+  };
+
+  const restOkAny = restVerdict === 'YES' || restModelsOk;
+  const mcpOk = mcpVerdict === 'YES';
   const status: DiagStepStatus =
-    mcpOk || restOk ? 'pass' : mcpCors && restCors ? 'cors_blocked' : 'fail';
+    restOkAny || mcpOk ? 'pass' : mcpCors && restCors ? 'cors_blocked' : 'fail';
 
   const summary =
-    mcpOk && restOk
-      ? 'OAuth Bearer token works on both MCP and REST /v1/models.'
-      : mcpOk
-        ? 'OAuth Bearer token works on MCP (REST /v1/models rejected or blocked).'
-        : restOk
-          ? 'OAuth Bearer token works on REST /v1/models (MCP check failed).'
+    restOkAny && mcpOk
+      ? 'OAuth Bearer token works on both REST and MCP.'
+      : restOkAny
+        ? `OAuth Bearer token works on REST (MCP: ${mcpVerdict}${mcpReason ? ` · ${mcpReason}` : ''}).`
+        : mcpOk
+          ? `OAuth Bearer token works on MCP (REST: ${restVerdict}${restReason ? ` · ${restReason}` : ''}).`
           : status === 'cors_blocked'
-            ? 'Authenticated MCP and REST probes were blocked by CORS.'
-            : 'Neither MCP nor REST /v1/models accepted the OAuth Bearer token.';
+            ? 'Authenticated REST and MCP probes were blocked by CORS.'
+            : `REST: ${restVerdict}${restReason ? ` (${restReason})` : ''} · MCP: ${mcpVerdict}${mcpReason ? ` (${mcpReason})` : ''}.`;
 
-  return scrubOutcome(
-    {
-      step: 5,
-      title: '5. Authenticated MCP (initialize + tools/list) & REST /v1/models',
-      status,
-      summary,
-      details,
-    },
-    secrets
-  );
+  return {
+    outcome: scrubOutcome(
+      {
+        step: 5,
+        title: '5. Authenticated REST (/v1/models, /v2/voices) & MCP check',
+        status,
+        summary,
+        details,
+      },
+      secrets
+    ),
+    verdicts,
+  };
+}
+
+export async function runStep5AuthenticatedCheck(input: {
+  mcpUrl: string;
+  accessToken: string;
+  fetchFn?: typeof fetch;
+  timeoutMs?: number;
+  outerSignal?: AbortSignal;
+  setTimeoutFn?: TimeoutTimerDeps['setTimeoutFn'];
+  clearTimeoutFn?: TimeoutTimerDeps['clearTimeoutFn'];
+}): Promise<DiagStepOutcome> {
+  const res = await runStep5AuthenticatedCheckDetailed(input);
+  return res.outcome;
 }
 
 export async function runStep6TinyVoiceTest(input: {
@@ -813,6 +1254,10 @@ export async function runStep6TinyVoiceTest(input: {
   voiceId?: string;
   modelId?: string;
   fetchFn?: typeof fetch;
+  timeoutMs?: number;
+  outerSignal?: AbortSignal;
+  setTimeoutFn?: TimeoutTimerDeps['setTimeoutFn'];
+  clearTimeoutFn?: TimeoutTimerDeps['clearTimeoutFn'];
 }): Promise<DiagStepOutcome> {
   const fetchFn = input.fetchFn ?? globalThis.fetch;
   const secrets = [input.accessToken];
@@ -821,16 +1266,27 @@ export async function runStep6TinyVoiceTest(input: {
 
   try {
     if (!chosenVoiceId) {
-      const voicesRes = await fetchFn(`${ELEVENLABS_API_BASE_URL}/v2/voices?page_size=5`, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${input.accessToken}`,
-          Accept: 'application/json',
+      const { response: voicesRes, text: voicesText } = await fetchTextWithTimeout(
+        fetchFn,
+        `${ELEVENLABS_API_BASE_URL}/v2/voices?page_size=5`,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${input.accessToken}`,
+            Accept: 'application/json',
+          },
         },
-      });
+        {
+          timeoutMs: OAUTH_CHECK_TIMEOUT_MS,
+          maxMs: OAUTH_CHECK_TIMEOUT_MS,
+          outerSignal: input.outerSignal,
+          setTimeoutFn: input.setTimeoutFn,
+          clearTimeoutFn: input.clearTimeoutFn,
+        }
+      );
       details.push(`GET /v2/voices?page_size=5 -> HTTP ${voicesRes.status}`);
       if (voicesRes.ok) {
-        const raw = (await voicesRes.json().catch(() => ({}))) as {
+        const raw = JSON.parse(voicesText || '{}') as {
           voices?: Array<{ voice_id?: string }>;
         };
         chosenVoiceId = raw.voices?.[0]?.voice_id || '';
@@ -845,22 +1301,34 @@ export async function runStep6TinyVoiceTest(input: {
     const url = `${ELEVENLABS_API_BASE_URL}/v1/text-to-speech/${encodeURIComponent(
       chosenVoiceId
     )}/with-timestamps?output_format=mp3_44100_128`;
+    const ttsTimeoutMs = input.timeoutMs ?? OAUTH_TTS_TIMEOUT_MS;
 
     details.push(`POST ${safeHostAndPath(url)} (${text.length} chars, model=${modelId})`);
-    const res = await fetchFn(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${input.accessToken}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
+    const { response: res, text: rawBody } = await fetchTextWithTimeout(
+      fetchFn,
+      url,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${input.accessToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ text, model_id: modelId }),
       },
-      body: JSON.stringify({ text, model_id: modelId }),
-    });
+      {
+        timeoutMs: ttsTimeoutMs,
+        maxMs: ttsTimeoutMs,
+        maxBytes: 16 * 1024 * 1024,
+        outerSignal: input.outerSignal,
+        setTimeoutFn: input.setTimeoutFn,
+        clearTimeoutFn: input.clearTimeoutFn,
+      }
+    );
 
     details.push(`TTS HTTP ${res.status}`);
     if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      details.push(`TTS error: ${redactSecrets(clipMessage(errText, 200), secrets) || '(empty)'}`);
+      details.push(`TTS error: ${redactSecrets(clipMessage(rawBody, 200), secrets) || '(empty)'}`);
       return scrubOutcome(
         {
           step: 6,
@@ -873,7 +1341,7 @@ export async function runStep6TinyVoiceTest(input: {
       );
     }
 
-    const json = (await res.json()) as Record<string, unknown>;
+    const json = JSON.parse(rawBody) as Record<string, unknown>;
     const b64 = typeof json.audio_base64 === 'string' ? json.audio_base64 : '';
     const audioUrl = typeof json.audio_url === 'string' ? json.audio_url : '';
     const resourceObj =
@@ -916,10 +1384,23 @@ export async function runStep6TinyVoiceTest(input: {
       secrets
     );
   } catch (err) {
+    if (err instanceof NetTimeoutError) {
+      details.push(`Tiny TTS: timed out after ${err.timeoutSec} s`);
+      return scrubOutcome(
+        {
+          step: 6,
+          title: '6. Tiny TTS with-timestamps test (~25 chars)',
+          status: 'fail',
+          summary: `Tiny TTS timed out after ${err.timeoutSec} s.`,
+          details,
+        },
+        secrets
+      );
+    }
     const cors = isLikelyCorsBlock(err);
     details.push(
       `Tiny TTS failed: ${
-        cors ? 'CORS / network blocked' : redactSecrets(String(err), secrets)
+        cors ? 'CORS / network blocked' : redactSecrets(err instanceof Error ? err.message : String(err), secrets)
       }`
     );
     return scrubOutcome(
@@ -956,8 +1437,25 @@ export async function completeOAuthCallback(input: {
   fetchFn?: typeof fetch;
   config?: Partial<StoredDiagConfig>;
   diagnostics?: OAuthCallbackDiagnostics;
+  hardCapMs?: number;
+  stepTimeouts?: {
+    discoveryMs?: number;
+    tokenMs?: number;
+    checkMs?: number;
+  };
+  setTimeoutFn?: TimeoutTimerDeps['setTimeoutFn'];
+  clearTimeoutFn?: TimeoutTimerDeps['clearTimeoutFn'];
+  onStep?: (outcome: DiagStepOutcome) => void;
+  onStatus?: (info: { step: number; label: string }) => void;
 }): Promise<CompleteOAuthCallbackResult> {
   const fetchFn = input.fetchFn ?? globalThis.fetch;
+  const hardCapMs = input.hardCapMs ?? OAUTH_CALLBACK_HARD_CAP_MS;
+  const setT =
+    input.setTimeoutFn ?? ((fn, ms) => globalThis.setTimeout(fn, ms));
+  const clearT =
+    input.clearTimeoutFn ??
+    ((id) => globalThis.clearTimeout(id as ReturnType<typeof setTimeout>));
+
   const stashEnv = {
     localStorage: input.localStorage,
     sessionStorage: input.sessionStorage,
@@ -989,187 +1487,221 @@ export async function completeOAuthCallback(input: {
   let stashSource: OAuthStashSource | 'none' = 'none';
   let errorBanner: string | undefined;
   let accessToken: string | undefined;
+  let verdicts: OAuthDiagnosticVerdicts = {
+    rest: 'UNKNOWN',
+    restReason: 'not completed',
+    mcp: 'UNKNOWN',
+    mcpReason: 'not completed',
+  };
+  let stoppedTooLong = false;
 
-  if (errorParam) {
-    if (state) {
-      clearOAuthStash(state, stashEnv);
+  const emitStep = (raw: DiagStepOutcome) => {
+    const clean = scrubOutcome(raw, secrets);
+    collectedSteps.set(clean.step, clean);
+    input.onStep?.(clean);
+  };
+
+  const capController = new AbortController();
+  let capTimerId: unknown = null;
+  const capPromise = new Promise<'cap'>((resolve) => {
+    if (hardCapMs > 0) {
+      capTimerId = setT(() => {
+        stoppedTooLong = true;
+        capController.abort(new NetTimeoutError(hardCapMs));
+        resolve('cap');
+      }, hardCapMs);
     }
-    const safeDesc = redactSecrets(errorDescription || 'No error_description returned.', secrets);
-    collectedSteps.set(
-      3,
-      scrubOutcome(
-        {
-          step: 3,
-          title: '3. Authorization Code Redirect',
-          status: 'fail',
-          summary: `ElevenLabs returned error: ${errorParam}`,
-          details: [safeDesc],
-        },
-        secrets
-      )
-    );
-    errorBanner = `Authorization was cancelled or denied (${errorParam}).`;
-  } else if (!code) {
-    collectedSteps.set(
-      3,
-      scrubOutcome(
-        {
-          step: 3,
-          title: '3. Authorization Code Redirect',
-          status: 'fail',
-          summary: 'Callback URL did not include an authorization code.',
-          details: ['Missing ?code= parameter in /oauth/callback URL.'],
-        },
-        secrets
-      )
-    );
-    errorBanner = 'Missing authorization code in callback URL.';
-  } else {
+  });
+
+  const executeFlow = async (): Promise<'done'> => {
+    if (errorParam) {
+      if (state) clearOAuthStash(state, stashEnv);
+      const safeDesc = redactSecrets(errorDescription || 'No error_description returned.', secrets);
+      emitStep({
+        step: 3,
+        title: '3. Authorization Code Redirect',
+        status: 'fail',
+        summary: `ElevenLabs returned error: ${errorParam}`,
+        details: [safeDesc],
+      });
+      errorBanner = `Authorization was cancelled or denied (${errorParam}).`;
+      return 'done';
+    }
+
+    if (!code) {
+      emitStep({
+        step: 3,
+        title: '3. Authorization Code Redirect',
+        status: 'fail',
+        summary: 'Callback URL did not include an authorization code.',
+        details: ['Missing ?code= parameter in /oauth/callback URL.'],
+      });
+      errorBanner = 'Missing authorization code in callback URL.';
+      return 'done';
+    }
+
     const loaded = loadOAuthStash({ state, ...stashEnv });
     if (!loaded.ok) {
       if (loaded.reason === 'expired' && state) {
         clearOAuthStash(state, stashEnv);
       }
-      collectedSteps.set(
-        3,
-        scrubOutcome(
-          {
-            step: 3,
-            title: '3. Authorization Code Redirect',
-            status: 'fail',
-            summary: STASH_LOST_MESSAGE,
-            details: [
-              `stateMatch: false (reason: ${loaded.reason})`,
-              STASH_LOST_MESSAGE,
-            ],
-          },
-          secrets
-        )
-      );
+      emitStep({
+        step: 3,
+        title: '3. Authorization Code Redirect',
+        status: 'fail',
+        summary: STASH_LOST_MESSAGE,
+        details: [
+          `stateMatch: false (reason: ${loaded.reason})`,
+          STASH_LOST_MESSAGE,
+        ],
+      });
       errorBanner = STASH_LOST_MESSAGE;
-    } else {
-      stashSource = loaded.source;
-      const stash = loaded.stash;
-      const codeVerifier = stash.codeVerifier;
-      secrets.push(stash.state, codeVerifier);
+      return 'done';
+    }
 
-      mcpUrl = input.config?.mcpUrl || stash.config.mcpUrl || mcpUrl;
-      clientId = input.config?.clientId || stash.config.clientId || clientId;
-      redirectUri = input.config?.redirectUri || stash.config.redirectUri || redirectUri;
-      tokenEndpoint = input.config?.tokenEndpoint || stash.config.tokenEndpoint || '';
-      resource = input.config?.resource ?? stash.config.resource;
+    stashSource = loaded.source;
+    const stash = loaded.stash;
+    const codeVerifier = stash.codeVerifier;
+    secrets.push(stash.state, codeVerifier);
 
-      for (const s of stash.priorSteps) {
-        if (s.step < 3) {
-          collectedSteps.set(s.step, scrubOutcome(s, secrets));
-        }
-      }
+    mcpUrl = input.config?.mcpUrl || stash.config.mcpUrl || mcpUrl;
+    clientId = input.config?.clientId || stash.config.clientId || clientId;
+    redirectUri = input.config?.redirectUri || stash.config.redirectUri || redirectUri;
+    tokenEndpoint = input.config?.tokenEndpoint || stash.config.tokenEndpoint || '';
+    resource = input.config?.resource ?? stash.config.resource;
 
-      const step3Details = [
-        'stateMatch: true',
-        `PKCE state restored from: ${formatStashSourceLabel(stashSource)}`,
-        'code received (kept strictly in memory for token exchange, never logged or stored)',
-      ];
-      if (stashSource === 'cookie' && stash.priorSteps.length === 0) {
-        step3Details.push('Steps 1–2 not carried over (restored from compact cookie).');
-      }
+    for (const s of stash.priorSteps) {
+      if (s.step < 3) emitStep(s);
+    }
 
-      collectedSteps.set(
-        3,
-        scrubOutcome(
+    const step3Details = [
+      'stateMatch: true',
+      `PKCE state restored from: ${formatStashSourceLabel(stashSource)}`,
+      'code received (kept strictly in memory for token exchange, never logged or stored)',
+    ];
+    if (stashSource === 'cookie' && stash.priorSteps.length === 0) {
+      step3Details.push('Steps 1–2 not carried over (restored from compact cookie).');
+    }
+
+    emitStep({
+      step: 3,
+      title: '3. Authorization Code Redirect',
+      status: 'pass',
+      summary: `Authorization code received and PKCE state verified (${formatStashSourceLabel(stashSource)}).`,
+      details: step3Details,
+    });
+
+    clearOAuthStash(state, stashEnv);
+
+    if (!tokenEndpoint && !capController.signal.aborted) {
+      input.onStatus?.({ step: 2, label: 'Rediscovering token endpoint' });
+      try {
+        const rediscovered1 = await runStep1McpProbe(mcpUrl, fetchFn, {
+          timeoutMs: input.stepTimeouts?.discoveryMs ?? OAUTH_DISCOVERY_TIMEOUT_MS,
+          outerSignal: capController.signal,
+          setTimeoutFn: input.setTimeoutFn,
+          clearTimeoutFn: input.clearTimeoutFn,
+        });
+        if (!resource && rediscovered1.resource) resource = rediscovered1.resource;
+        if (capController.signal.aborted) return 'done';
+
+        const rediscovered2 = await runStep2AsMetadata(
+          rediscovered1.authorizationServers,
+          ELEVENLABS_API_BASE_URL,
+          fetchFn,
           {
+            timeoutMs: input.stepTimeouts?.discoveryMs ?? OAUTH_DISCOVERY_TIMEOUT_MS,
+            outerSignal: capController.signal,
+            setTimeoutFn: input.setTimeoutFn,
+            clearTimeoutFn: input.clearTimeoutFn,
+          }
+        );
+        if (rediscovered2.tokenEndpoint) {
+          tokenEndpoint = rediscovered2.tokenEndpoint;
+          step3Details.push('token_endpoint rediscovered from metadata.');
+          emitStep({
             step: 3,
             title: '3. Authorization Code Redirect',
             status: 'pass',
             summary: `Authorization code received and PKCE state verified (${formatStashSourceLabel(stashSource)}).`,
             details: step3Details,
-          },
-          secrets
-        )
-      );
-
-      // Consume the single-use stash before/after token exchange is attempted
-      clearOAuthStash(state, stashEnv);
-
-      if (!tokenEndpoint) {
-        try {
-          const rediscovered1 = await runStep1McpProbe(mcpUrl, fetchFn);
-          if (!resource && rediscovered1.resource) {
-            resource = rediscovered1.resource;
-          }
-          const rediscovered2 = await runStep2AsMetadata(
-            rediscovered1.authorizationServers,
-            ELEVENLABS_API_BASE_URL,
-            fetchFn
-          );
-          if (rediscovered2.tokenEndpoint) {
-            tokenEndpoint = rediscovered2.tokenEndpoint;
-            step3Details.push('token_endpoint rediscovered from metadata.');
-            collectedSteps.set(
-              3,
-              scrubOutcome(
-                {
-                  step: 3,
-                  title: '3. Authorization Code Redirect',
-                  status: 'pass',
-                  summary: `Authorization code received and PKCE state verified (${formatStashSourceLabel(stashSource)}).`,
-                  details: step3Details,
-                },
-                secrets
-              )
-            );
-          }
-        } catch {
-          // Handled by missing tokenEndpoint check below
-        }
-      }
-
-      if (!tokenEndpoint) {
-        collectedSteps.set(
-          4,
-          scrubOutcome(
-            {
-              step: 4,
-              title: '4. Token exchange (PKCE, in-memory only)',
-              status: 'fail',
-              summary: 'Could not determine token endpoint for exchange.',
-              details: ['Return to the test screen, run Step 2, then start PKCE login again.'],
-            },
-            secrets
-          )
-        );
-        errorBanner = 'Could not determine token endpoint for exchange.';
-      } else {
-        const step4 = await runStep4TokenExchange({
-          tokenEndpoint,
-          code,
-          codeVerifier,
-          clientId,
-          redirectUri,
-          resource,
-          fetchFn,
-        });
-        if (step4.accessToken) {
-          secrets.push(step4.accessToken);
-          accessToken = step4.accessToken;
-        }
-        collectedSteps.set(4, scrubOutcome(step4.outcome, secrets));
-
-        if (step4.accessToken) {
-          const step5 = await runStep5AuthenticatedCheck({
-            mcpUrl,
-            accessToken: step4.accessToken,
-            fetchFn,
           });
-          collectedSteps.set(5, scrubOutcome(step5, secrets));
         }
+      } catch {
+        // Handled below
       }
     }
+
+    if (capController.signal.aborted) return 'done';
+
+    if (!tokenEndpoint) {
+      emitStep({
+        step: 4,
+        title: '4. Token exchange (PKCE, in-memory only)',
+        status: 'fail',
+        summary: 'Could not determine token endpoint for exchange.',
+        details: ['Return to the test screen, run Step 2, then start PKCE login again.'],
+      });
+      errorBanner = 'Could not determine token endpoint for exchange.';
+      return 'done';
+    }
+
+    input.onStatus?.({ step: 4, label: 'Exchanging authorization code' });
+    const step4 = await runStep4TokenExchange({
+      tokenEndpoint,
+      code,
+      codeVerifier,
+      clientId,
+      redirectUri,
+      resource,
+      fetchFn,
+      timeoutMs: input.stepTimeouts?.tokenMs ?? OAUTH_TOKEN_TIMEOUT_MS,
+      outerSignal: capController.signal,
+      setTimeoutFn: input.setTimeoutFn,
+      clearTimeoutFn: input.clearTimeoutFn,
+    });
+    if (step4.accessToken) {
+      secrets.push(step4.accessToken);
+      accessToken = step4.accessToken;
+    }
+    if (step4.refreshToken) {
+      secrets.push(step4.refreshToken);
+    }
+    emitStep(step4.outcome);
+
+    if (step4.accessToken && !capController.signal.aborted) {
+      input.onStatus?.({ step: 5, label: 'Testing REST & MCP access' });
+      const step5 = await runStep5AuthenticatedCheckDetailed({
+        mcpUrl,
+        accessToken: step4.accessToken,
+        fetchFn,
+        timeoutMs: input.stepTimeouts?.checkMs ?? OAUTH_CHECK_TIMEOUT_MS,
+        outerSignal: capController.signal,
+        setTimeoutFn: input.setTimeoutFn,
+        clearTimeoutFn: input.clearTimeoutFn,
+      });
+      verdicts = step5.verdicts;
+      emitStep(step5.outcome);
+    }
+
+    return 'done';
+  };
+
+  try {
+    const raceResult = await Promise.race([executeFlow(), capPromise]);
+    if (raceResult === 'cap') {
+      stoppedTooLong = true;
+      errorBanner = 'Stopped: took too long. Showing partial results below.';
+    }
+  } finally {
+    if (capTimerId !== null) clearT(capTimerId);
   }
 
   const orderedSteps = Array.from(collectedSteps.values())
     .sort((a, b) => a.step - b.step)
     .map((s) => scrubOutcome(s, secrets));
+
+  verdicts = deriveOAuthVerdicts(orderedSteps, verdicts);
 
   const diagnostics: OAuthCallbackDiagnostics =
     input.diagnostics ?? collectOAuthCallbackDiagnostics(stashSource);
@@ -1181,6 +1713,8 @@ export async function completeOAuthCallback(input: {
     updatedAt: new Date(input.now ?? Date.now()).toISOString(),
     stashSource,
     diagnostics,
+    verdicts,
+    stoppedTooLong,
     steps: orderedSteps,
   };
 
@@ -1196,6 +1730,8 @@ export async function completeOAuthCallback(input: {
     redirectUri,
     steps: orderedSteps,
     diagnostics,
+    verdicts,
+    stoppedTooLong,
     secrets,
   });
 
@@ -1207,6 +1743,8 @@ export async function completeOAuthCallback(input: {
     accessToken,
     stashSource,
     diagnostics,
+    verdicts,
+    stoppedTooLong,
     reportText,
     errorBanner,
   };
@@ -1218,16 +1756,27 @@ export function formatScrubbedOAuthReport(input: {
   redirectUri: string;
   steps: DiagStepOutcome[];
   diagnostics?: OAuthCallbackDiagnostics;
+  verdicts?: OAuthDiagnosticVerdicts;
+  stoppedTooLong?: boolean;
   secrets?: string[];
 }): string {
   const secrets = input.secrets ?? [];
+  const verdicts = deriveOAuthVerdicts(input.steps, input.verdicts);
+  const headline = formatVerdictHeadline(verdicts);
+
   const lines = [
+    ...headline,
+    '',
     'JEXRA ElevenLabs OAuth Feasibility Diagnostic (Scrubbed)',
     `Timestamp: ${new Date().toISOString()}`,
     `MCP URL: ${input.mcpUrl}`,
     `Client ID: ${input.clientId}`,
     `Redirect URI: ${input.redirectUri}`,
   ];
+
+  if (input.stoppedTooLong) {
+    lines.push('Status: Stopped: took too long (partial report)');
+  }
 
   if (input.diagnostics) {
     const d = input.diagnostics;

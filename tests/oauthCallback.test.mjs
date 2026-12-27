@@ -283,7 +283,7 @@ test('completeOAuthCallback merges prior steps, runs steps 4 & 5, holds token on
   const step5Joined = result.steps[4].details.join('\n');
   assert.match(step5Joined, /ElevenLabs MCP/);
   assert.match(step5Joined, /text_to_speech/);
-  assert.match(step5Joined, /REST \/v1\/models succeeded \(1 models returned\)/);
+  assert.match(step5Joined, /REST \/v1\/models succeeded \(1 models returned/);
 
   const serializedStorage =
     JSON.stringify(localStorage.dump()) +
@@ -535,3 +535,164 @@ test('runStep6TinyVoiceTest inspects inline audio + alignment keys and scrubs to
   assert.equal(res.details.some((d) => d.includes('character_start_times_seconds')), true);
   assert.equal(res.details.join('\n').includes('FAKE_step6_token_99'), false);
 });
+
+test('completeOAuthCallback runs REST before MCP, preserves REST verdict on MCP timeout, emits onStep progressively, and shows headline block', async () => {
+  const now = 1_700_000_000_000;
+  const localStorage = createMemoryStorage();
+  const emittedSteps = [];
+  const callOrder = [];
+
+  let nextId = 1;
+  const tasks = new Map();
+  const setTimeoutFn = (fn, ms) => {
+    const id = nextId++;
+    tasks.set(id, { fn, ms });
+    return id;
+  };
+  const clearTimeoutFn = (id) => {
+    tasks.delete(id);
+  };
+  const flushTimeoutsUnder = (maxMs) => {
+    for (const [id, task] of Array.from(tasks.entries())) {
+      if (task.ms <= maxMs) {
+        tasks.delete(id);
+        task.fn();
+      }
+    }
+  };
+
+  saveOAuthStash(
+    {
+      state: 'st_order_1',
+      codeVerifier: 'ver_order_1',
+      config: {
+        mcpUrl: 'https://mcp.elevenlabs.io/mcp',
+        clientId: 'https://jexra.app/oauth/jexra-client.json',
+        tokenEndpoint: 'https://api.us.elevenlabs.io/oauth/token',
+      },
+    },
+    { localStorage, sessionStorage: null, cookies: null, now, isHttps: true }
+  );
+
+  const promise = completeOAuthCallback({
+    search: '?code=FAKE_ord_code&state=st_order_1',
+    localStorage,
+    sessionStorage: null,
+    cookies: null,
+    now: now + 1000,
+    setTimeoutFn,
+    clearTimeoutFn,
+    onStep: (step) => emittedSteps.push(step.step),
+    fetchFn: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/oauth/token')) {
+        callOrder.push('token');
+        return new Response(JSON.stringify({ access_token: 'FAKE_ord_tok' }), { status: 200 });
+      }
+      if (u.endsWith('/v1/models')) {
+        callOrder.push('rest_models');
+        return new Response(
+          JSON.stringify([{ model_id: 'eleven_v3', can_do_text_to_speech: true }]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (u.includes('/v2/voices')) {
+        callOrder.push('rest_voices');
+        return new Response(JSON.stringify({ voices: [{ voice_id: 'v1' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('mcp.elevenlabs.io')) {
+        callOrder.push('mcp');
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () =>
+            reject(new DOMException('Aborted', 'AbortError'))
+          );
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    },
+  });
+
+  // Wait until MCP fetch is actually entered (its timeout timer is registered), then fire only step timeouts (<= 15s)
+  for (let i = 0; i < 60 && !callOrder.includes('mcp'); i += 1) {
+    await Promise.resolve();
+  }
+  flushTimeoutsUnder(15_000);
+  // In case MCP retries initialize->tools/list or another guarded fetch, flush step timeouts cleanly
+  for (let i = 0; i < 10; i += 1) {
+    await Promise.resolve();
+    flushTimeoutsUnder(15_000);
+  }
+
+  const res = await promise;
+  assert.deepEqual(callOrder.slice(0, 4), ['token', 'rest_models', 'rest_voices', 'mcp']);
+  assert.equal(callOrder.slice(3).every((c) => c === 'mcp'), true);
+  assert.equal(res.verdicts.rest, 'YES');
+  assert.equal(res.verdicts.mcp, 'UNKNOWN');
+  assert.match(res.reportText, /REST accepts OAuth token: YES/);
+  assert.match(res.reportText, /MCP accepts OAuth token: UNKNOWN/);
+  assert.equal(emittedSteps.includes(3), true);
+  assert.equal(emittedSteps.includes(4), true);
+  assert.equal(emittedSteps.includes(5), true);
+  assert.equal(res.reportText.includes('FAKE_ord_tok'), false);
+});
+
+test('completeOAuthCallback stops cleanly at 60s hard cap with partial report', async () => {
+  const now = 1_700_000_000_000;
+  const localStorage = createMemoryStorage();
+  const tasks = new Map();
+  let nextId = 1;
+
+  saveOAuthStash(
+    {
+      state: 'st_cap_1',
+      codeVerifier: 'ver_cap_1',
+      config: {
+        mcpUrl: 'https://mcp.elevenlabs.io/mcp',
+        clientId: 'https://jexra.app/oauth/jexra-client.json',
+        tokenEndpoint: 'https://api.us.elevenlabs.io/oauth/token',
+      },
+    },
+    { localStorage, sessionStorage: null, cookies: null, now, isHttps: true }
+  );
+
+  const promise = completeOAuthCallback({
+    search: '?code=FAKE_cap_code&state=st_cap_1',
+    localStorage,
+    sessionStorage: null,
+    cookies: null,
+    now: now + 1000,
+    hardCapMs: 60_000,
+    setTimeoutFn: (fn, ms) => {
+      const id = nextId++;
+      tasks.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeoutFn: (id) => tasks.delete(id),
+    fetchFn: async (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () =>
+          reject(new DOMException('Aborted', 'AbortError'))
+        );
+      }),
+  });
+
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+  }
+  // Trigger the 60s hard cap timer directly
+  for (const [id, task] of Array.from(tasks.entries())) {
+    if (task.ms === 60_000) {
+      tasks.delete(id);
+      task.fn();
+    }
+  }
+
+  const res = await promise;
+  assert.equal(res.stoppedTooLong, true);
+  assert.equal(res.steps.length >= 1, true);
+  assert.match(res.errorBanner || '', /took too long/i);
+});
+

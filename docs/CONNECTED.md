@@ -33,3 +33,27 @@ Client-side service connections for external user-owned accounts. Zero server pr
   3. Compact base64url cookie `jexra_oauth_stash` (`Path=/oauth; Max-Age=600; SameSite=Lax; Secure`, `< 1 KB`, `{ state, codeVerifier, exp }` only)
 - Read order on `/oauth/callback` is `localStorage` → `sessionStorage` → cookie, using constant-time `state` comparison. If only the cookie survives, `token_endpoint` is rediscovered via Steps 1–2 metadata before token exchange.
 - **TTL & single-use**: PKCE stash expires after **10 minutes**, stale entries are pruned, and `clearOAuthStash` wipes all three stores immediately once verified (single-use). Scrubbed diagnostic reports are stored separately for **30 minutes** (`jexra_oauth_diag_report`).
+
+## Timeouts & SSE Safety (`netGuard.ts`)
+- Every OAuth/API request runs through `fetchWithTimeout` / `fetchTextWithTimeout` with an `AbortController` covering headers and body read (`discovery 10s`, `token 20s`, `checks 12s`, `TTS 60s`).
+- `readBodyCapped` caps responses at 64 KB / 8 s and stops SSE (`text/event-stream`) after the first `\n\n`, cancelling the stream reader immediately.
+- `/oauth/callback` runs Step 5 **REST first** (`/v1/models`, `/v2/voices?page_size=1`), then MCP `initialize`, then MCP `tools/list`, with a 60 s hard cap and progressive step updates.
+
+## Sign in with ElevenLabs (OAuth + PKCE, F6d)
+Users can connect with **Sign in with ElevenLabs** (primary, production origin only) or **Use an API key instead** (always available):
+```text
+Connected -> Sign in with ElevenLabs -> startElevenSignIn (discovery 6h cache, PKCE S256, stash purpose='connect')
+  -> ElevenLabs consent -> /oauth/callback (ungated, strips URL, verifies state, exchanges code)
+  -> verifyElevenCapabilities (0 credits: /v1/models + /v2/voices?page_size=1)
+     - pass: AES-GCM vault save -> returnPath -> cross-window sync
+     - 401/403/no_tts_model: nothing stored -> 24h oauthUnsupportedUntil -> ?oauth=unsupported
+     - timeout/network: nothing stored -> no 24h flag -> ?oauth=network
+```
+- **Auth header adapter (`authHeaders.ts`)**: `xi-api-key` for API keys; `Authorization: Bearer` for OAuth.
+- **Encrypted storage & refresh (`oauth/browser/tokenStore.ts`)**: Tokens live in the same `jexra-connections-vault-v1` entry (`connections:elevenlabs`, legacy raw API key strings remain readable). `ensureFreshCredentials` uses a single-flight lock (60 s expiry skew, 20 s timeout). Rotated refresh tokens are kept; `invalid_grant`/400/401 wipes tokens and sets `needsReconnect`. Network/timeout errors keep existing tokens.
+- **No double-billing retries**: API calls retry **once** strictly on HTTP `401` after a successful OAuth refresh — never on non-401 TTS errors.
+- **Multi-window sync**: `installConnectionsWindowSync()` listens for `storage`, `focus`, and `visibilitychange` so the originating tab updates automatically after the callback finishes.
+- **Production origin restriction**: Sign-in is offered only when `location.origin === PRODUCTION_ORIGIN` (`https://jexra-ts.vercel.app`). On previews/localhost it is hidden with `"Sign-in works on the main site"`.
+- **Disconnect vs revoking access**: **Disconnect** clears JEXRA's local encrypted vault and metadata; to revoke the grant server-side, remove JEXRA from ElevenLabs' connected apps settings (`ELEVENLABS_OAUTH_SETTINGS_URL`).
+- **Owner notes**: Keep `public/oauth/jexra-client.json` hosted permanently at the CIMD URL, and update `PRODUCTION_ORIGIN` in `lib/connections/config.ts` if the production domain changes.
+

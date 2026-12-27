@@ -29,7 +29,9 @@ import {
 } from '@/lib/connections/oauthStash';
 import {
   buildAuthorizeUrl,
+  deriveOAuthVerdicts,
   formatScrubbedOAuthReport,
+  formatVerdictHeadline,
   generateOAuthState,
   generatePkcePair,
   OAUTH_DIAG_CALLBACK_STORAGE_KEY,
@@ -42,8 +44,11 @@ import {
   runStep6TinyVoiceTest,
   type DiagStepOutcome,
   type OAuthDiagCallbackPayload,
+  type OAuthDiagnosticVerdicts,
   type StoredDiagReport,
 } from '@/lib/connections/elevenlabs/browser/oauthTest';
+import { formatCapabilitySummary } from '@/lib/connections/elevenlabs/oauth/capability';
+import { verifyElevenCapabilities } from '@/lib/connections/elevenlabs/oauth/browser/capabilityCheck';
 import { getSupabaseClient } from '@/services/supabase';
 import { useAppStore } from '@/store/useAppStore';
 
@@ -78,6 +83,9 @@ export function ElevenOAuthLabView() {
 
   const [steps, setSteps] = useState<Record<number, DiagStepOutcome>>({});
   const [busyStep, setBusyStep] = useState<number | null>(null);
+  const [reportUpdatedAt, setReportUpdatedAt] = useState<string | null>(null);
+  const [storedVerdicts, setStoredVerdicts] = useState<OAuthDiagnosticVerdicts | null>(null);
+  const [capabilityLine, setCapabilityLine] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -135,6 +143,13 @@ export function ElevenOAuthLabView() {
         if (report && Array.isArray(report.steps)) {
           if (report.mcpUrl) setMcpUrl(report.mcpUrl);
           if (report.clientId) setClientId(report.clientId);
+          if (report.updatedAt) setReportUpdatedAt(report.updatedAt);
+          if (report.verdicts) {
+            setStoredVerdicts(report.verdicts);
+            if (report.verdicts.capabilitySummary) {
+              setCapabilityLine(report.verdicts.capabilitySummary);
+            }
+          }
           setSteps((prev) => {
             const merged = { ...prev };
             for (const s of report.steps) {
@@ -239,6 +254,7 @@ export function ElevenOAuthLabView() {
       saveOAuthStash({
         state,
         codeVerifier,
+        purpose: 'diag',
         config: {
           mcpUrl: mcpUrl.trim(),
           clientId: clientId.trim(),
@@ -313,11 +329,20 @@ export function ElevenOAuthLabView() {
     if (!accessToken) return;
     setBusyStep(5);
     try {
-      const out = await runStep5AuthenticatedCheck({
-        mcpUrl: mcpUrl.trim(),
-        accessToken,
-      });
+      const [out, cap] = await Promise.all([
+        runStep5AuthenticatedCheck({
+          mcpUrl: mcpUrl.trim(),
+          accessToken,
+        }),
+        verifyElevenCapabilities({
+          method: 'oauth',
+          accessToken,
+          expiresAt: null,
+        }),
+      ]);
       setStepOutcome(out);
+      setCapabilityLine(formatCapabilitySummary(cap));
+      setStoredVerdicts(null);
     } finally {
       setBusyStep(null);
     }
@@ -340,6 +365,12 @@ export function ElevenOAuthLabView() {
     [steps]
   );
 
+  const effectiveVerdicts = useMemo<OAuthDiagnosticVerdicts | null>(() => {
+    if (orderedSteps.length === 0) return null;
+    const base = storedVerdicts ?? deriveOAuthVerdicts(orderedSteps);
+    return capabilityLine ? { ...base, capabilitySummary: capabilityLine } : base;
+  }, [orderedSteps, storedVerdicts, capabilityLine]);
+
   const handleCopyReport = () => {
     const verifier =
       typeof window !== 'undefined'
@@ -350,6 +381,7 @@ export function ElevenOAuthLabView() {
       clientId,
       redirectUri: OAUTH_REDIRECT_URI,
       steps: orderedSteps,
+      verdicts: effectiveVerdicts ?? undefined,
       secrets: [accessToken, callbackCode, verifier],
     });
     navigator.clipboard?.writeText(report);
@@ -361,6 +393,9 @@ export function ElevenOAuthLabView() {
     setCallbackCode('');
     setCallbackStateMatch(false);
     setSteps({});
+    setReportUpdatedAt(null);
+    setStoredVerdicts(null);
+    setCapabilityLine(null);
     clearOAuthStash();
     clearDiagReport();
     try {
@@ -586,6 +621,31 @@ export function ElevenOAuthLabView() {
 
         {orderedSteps.length > 0 && (
           <div className="space-y-2.5">
+            {effectiveVerdicts && (
+              <div className="rounded-2xl border border-[var(--jx-border)] bg-[var(--jx-surface)] p-4 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--jx-text-3)]">
+                    Last test verdict
+                  </span>
+                  {reportUpdatedAt && (
+                    <span className="text-[10px] font-mono text-[var(--jx-text-3)]">
+                      {reportUpdatedAt}
+                    </span>
+                  )}
+                </div>
+                <div className="space-y-1 text-xs font-mono text-[var(--jx-text)]">
+                  {formatVerdictHeadline(effectiveVerdicts).map((line, i) => (
+                    <p key={i} className="break-words">{line}</p>
+                  ))}
+                </div>
+                {capabilityLine && (
+                  <p className="text-[11px] font-mono text-[var(--jx-text-2)] pt-1 border-t border-[var(--jx-border)]">
+                    Capability check (0 credits): {capabilityLine}
+                  </p>
+                )}
+              </div>
+            )}
+
             {orderedSteps.map((step) => {
               const ok = step.status === 'pass';
               return (

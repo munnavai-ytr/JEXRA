@@ -1,5 +1,6 @@
 import { scrub } from '@/lib/ai/errorParse';
 import { parseBrowserFamily } from '@/lib/gfx/graphicsInfo';
+import { sanitizeReturnPath } from './redirect';
 
 export const OAUTH_STASH_PREFIX = 'jexra_oauth_stash_';
 export const OAUTH_STASH_LAST_KEY = 'jexra_oauth_stash_last';
@@ -39,9 +40,13 @@ export interface OAuthStashStepSummary {
   details: string[];
 }
 
+export type OAuthPurpose = 'diag' | 'connect';
+
 export interface OAuthStashRecord {
   v: 1;
   exp: number;
+  purpose: OAuthPurpose;
+  returnPath?: string;
   state: string;
   codeVerifier: string;
   config: OAuthStashConfig;
@@ -51,6 +56,8 @@ export interface OAuthStashRecord {
 export type OAuthStashSource = 'local' | 'session' | 'cookie';
 
 export interface SaveOAuthStashPayload {
+  purpose?: OAuthPurpose;
+  returnPath?: string;
   state: string;
   codeVerifier: string;
   config: OAuthStashConfig;
@@ -102,6 +109,21 @@ interface CompactCookieRecord {
   state: string;
   codeVerifier: string;
   exp: number;
+  p?: 'c' | 'd';
+  r?: string;
+}
+
+function parsePurpose(raw: unknown): OAuthPurpose | null {
+  if (raw === undefined || raw === null) return 'diag';
+  if (raw === 'diag' || raw === 'connect') return raw;
+  return null;
+}
+
+function normalizeStashReturnPath(raw: unknown, purpose: OAuthPurpose): string | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return purpose === 'connect' ? '/settings/connected' : undefined;
+  }
+  return sanitizeReturnPath(raw, purpose === 'connect' ? '/settings/connected' : '/');
 }
 
 function getDefaultLocalStorage(): StorageLike | null {
@@ -259,6 +281,8 @@ function parseStashRecord(raw: string | null): OAuthStashRecord | null {
     ) {
       return null;
     }
+    const purpose = parsePurpose(obj.purpose);
+    if (!purpose) return null;
     const cfg =
       obj.config && typeof obj.config === 'object'
         ? (obj.config as OAuthStashConfig)
@@ -266,9 +290,12 @@ function parseStashRecord(raw: string | null): OAuthStashRecord | null {
     const priorSteps = Array.isArray(obj.priorSteps)
       ? (obj.priorSteps as OAuthStashStepSummary[])
       : [];
+    const returnPath = normalizeStashReturnPath(obj.returnPath, purpose);
     return {
       v: 1,
       exp: obj.exp,
+      purpose,
+      ...(returnPath ? { returnPath } : {}),
       state: obj.state,
       codeVerifier: obj.codeVerifier,
       config: sanitizeConfig(cfg),
@@ -309,10 +336,15 @@ function parseCompactCookie(cookieHeader: string): CompactCookieRecord | null {
     ) {
       return null;
     }
+    if (obj.p !== undefined && obj.p !== 'c' && obj.p !== 'd') {
+      return null;
+    }
     return {
       state: obj.state,
       codeVerifier: obj.codeVerifier,
       exp: obj.exp,
+      ...(obj.p ? { p: obj.p } : {}),
+      ...(typeof obj.r === 'string' && obj.r ? { r: obj.r } : {}),
     };
   } catch {
     return null;
@@ -398,10 +430,18 @@ export function saveOAuthStash(
   const exp = now + ttlMs;
   const ttlSec = Math.max(1, Math.floor(ttlMs / 1000));
 
+  const purpose = parsePurpose(payload.purpose);
+  if (!purpose) {
+    throw new Error('Invalid OAuth stash purpose.');
+  }
+  const returnPath = normalizeStashReturnPath(payload.returnPath, purpose);
+
   // Strictly pick allowlisted fields only — never persist authorization codes or tokens.
   const record: OAuthStashRecord = {
     v: 1,
     exp,
+    purpose,
+    ...(returnPath ? { returnPath } : {}),
     state: String(payload.state),
     codeVerifier: String(payload.codeVerifier),
     config: sanitizeConfig(payload.config),
@@ -438,11 +478,23 @@ export function saveOAuthStash(
     state: record.state,
     codeVerifier: record.codeVerifier,
     exp,
+    p: record.purpose === 'connect' ? 'c' : 'd',
+    ...(record.returnPath && record.returnPath.length <= 120
+      ? { r: record.returnPath }
+      : {}),
   };
-  const cookieValue = utf8ToBase64Url(JSON.stringify(compactPayload));
+  let cookieValue = utf8ToBase64Url(JSON.stringify(compactPayload));
   const secureAttr = isHttps ? '; Secure' : '';
-  const cookieStr = `${OAUTH_STASH_COOKIE_NAME}=${cookieValue}; Path=/oauth; Max-Age=${ttlSec}; SameSite=Lax${secureAttr}`;
-  const cookieBytes = new TextEncoder().encode(cookieStr).byteLength;
+  let cookieStr = `${OAUTH_STASH_COOKIE_NAME}=${cookieValue}; Path=/oauth; Max-Age=${ttlSec}; SameSite=Lax${secureAttr}`;
+  let cookieBytes = new TextEncoder().encode(cookieStr).byteLength;
+
+  // Drop returnPath if the cookie would exceed 1 KB
+  if (cookieBytes >= 1024 && compactPayload.r) {
+    delete compactPayload.r;
+    cookieValue = utf8ToBase64Url(JSON.stringify(compactPayload));
+    cookieStr = `${OAUTH_STASH_COOKIE_NAME}=${cookieValue}; Path=/oauth; Max-Age=${ttlSec}; SameSite=Lax${secureAttr}`;
+    cookieBytes = new TextEncoder().encode(cookieStr).byteLength;
+  }
 
   if (cookies && cookieBytes < 1024) {
     try {
@@ -494,12 +546,16 @@ export function loadOAuthStash(
         } else if (!constantTimeEqual(compact.state, state)) {
           sawMismatch = true;
         } else {
+          const cookiePurpose: OAuthPurpose = compact.p === 'c' ? 'connect' : 'diag';
+          const cookieReturn = normalizeStashReturnPath(compact.r, cookiePurpose);
           return {
             ok: true,
             source: 'cookie',
             stash: {
               v: 1,
               exp: compact.exp,
+              purpose: cookiePurpose,
+              ...(cookieReturn ? { returnPath: cookieReturn } : {}),
               state: compact.state,
               codeVerifier: compact.codeVerifier,
               config: { mcpUrl: '', clientId: '' },

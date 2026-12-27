@@ -357,3 +357,62 @@ test('compact cookie stays under 1 KB with a 128-char verifier and sets required
   assert.match(header, /;\s*SameSite=Lax\b/);
   assert.match(header, /;\s*Secure$/);
 });
+
+test('oauthStash round-trips purpose and sanitized returnPath and rejects unknown purpose', () => {
+  const now = 1_700_000_000_000;
+  const local = createMemoryStorage();
+  const cookies = createMemoryCookieJar();
+
+  saveOAuthStash(
+    {
+      purpose: 'connect',
+      returnPath: '/new?project=123',
+      state: 'st_purpose_1',
+      codeVerifier: 'ver_purpose_1',
+      config: SAMPLE_CONFIG,
+    },
+    { localStorage: local, sessionStorage: null, cookies, now, isHttps: true }
+  );
+
+  const fromLocal = loadOAuthStash({
+    state: 'st_purpose_1',
+    localStorage: local,
+    sessionStorage: null,
+    cookies: createMemoryCookieJar(),
+    now: now + 500,
+  });
+  assert.equal(fromLocal.ok, true);
+  if (fromLocal.ok) {
+    assert.equal(fromLocal.stash.purpose, 'connect');
+    assert.equal(fromLocal.stash.returnPath, '/new?project=123');
+  }
+
+  const fromCookie = loadOAuthStash({
+    state: 'st_purpose_1',
+    localStorage: createMemoryStorage(),
+    sessionStorage: null,
+    cookies,
+    now: now + 500,
+  });
+  assert.equal(fromCookie.ok, true);
+  if (fromCookie.ok) {
+    assert.equal(fromCookie.stash.purpose, 'connect');
+    assert.equal(fromCookie.stash.returnPath, '/new?project=123');
+  }
+
+  // Tampered/unknown purpose must be rejected on load
+  const key = `${OAUTH_STASH_PREFIX}st_purpose_1`;
+  const tampered = JSON.parse(local.getItem(key));
+  tampered.purpose = 'unknown_evil_purpose';
+  local.setItem(key, JSON.stringify(tampered));
+
+  const rejected = loadOAuthStash({
+    state: 'st_purpose_1',
+    localStorage: local,
+    sessionStorage: null,
+    cookies: createMemoryCookieJar(),
+    now: now + 500,
+  });
+  assert.equal(rejected.ok, false);
+});
+

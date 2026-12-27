@@ -32,7 +32,11 @@ import {
 import { detectLanguage } from '@/lib/connections/elevenlabs/language';
 import { pickTtsModel } from '@/lib/connections/elevenlabs/models';
 import type { ElevenLabsVoiceSummary } from '@/lib/connections/elevenlabs/browser/api';
-import type { ElevenLabsConnectionMeta, SavedVoicePref } from '@/lib/connections/useConnectionsStore';
+import {
+  isElevenMetaConnected,
+  type ElevenLabsConnectionMeta,
+  type SavedVoicePref,
+} from '@/lib/connections/useConnectionsStore';
 import { VoicePickerSheet } from './VoicePickerSheet';
 
 export type VoiceProcessingStage = 'reading' | 'matching' | 'generating' | null;
@@ -229,7 +233,7 @@ export function VoiceCard({
   const [copiedScript, setCopiedScript] = useState(false);
   const [copiedErrDetails, setCopiedErrDetails] = useState(false);
   const [aiPanelOpen, setAiPanelOpen] = useState(
-    plan.needs.voice === 'tts' && elevenMeta.status === 'connected'
+    plan.needs.voice === 'tts' && isElevenMetaConnected(elevenMeta)
   );
   const [voicePickerOpen, setVoicePickerOpen] = useState(false);
   const [speed, setSpeed] = useState<number>(1);
@@ -270,7 +274,7 @@ export function VoiceCard({
   const voiceAsset = attachedVoice ? spec.assets?.[attachedVoice.assetId] : undefined;
   const busy = processingStage !== null;
   const inputDisabled = disabled || busy;
-  const isConnected = elevenMeta.status === 'connected' && Boolean(elevenMeta.last4);
+  const isConnected = isElevenMetaConnected(elevenMeta);
 
   const scriptLines = useMemo(
     () =>
@@ -464,6 +468,25 @@ export function VoiceCard({
               style={{ width: `${discreteProgressPct}%` }}
             />
           </div>
+        </div>
+      )}
+
+      {/* OAuth session expired reconnect banner */}
+      {elevenMeta.needsReconnect && !busy && (
+        <div
+          role="alert"
+          className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-700 dark:text-amber-300"
+        >
+          <p className="leading-relaxed min-w-0 flex-1">
+            Your ElevenLabs sign-in expired — sign in again.
+          </p>
+          <button
+            type="button"
+            onClick={onConnectElevenLabs}
+            className="min-h-[36px] px-3 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[11px] font-semibold text-[var(--jx-text)] shrink-0"
+          >
+            Sign in again
+          </button>
         </div>
       )}
 
