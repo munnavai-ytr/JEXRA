@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'r
 import { useRouter, useSearchParams } from 'next/navigation';
 import { FileText, Sparkles } from 'lucide-react';
 import {
+  alignFromCharTimings,
   alignNarration,
   buildEnvelope,
   clearVoice,
@@ -19,10 +20,28 @@ import {
   type CaptionWord,
   type DirectedScene,
   type DirectorStage,
+  type ElevenCharAlignment,
   type VideoSpec,
 } from '@/lib/engine';
 import { decodeVoiceFile } from '@/lib/audio/decode';
 import { deleteVoice, getVoice, putVoice } from '@/lib/audio/voiceStore';
+import {
+  getCachedAiVoice,
+  putCachedAiVoice,
+} from '@/lib/connections/browser/aiVoiceCache';
+import { readConnectionSecret } from '@/lib/connections/browser/vault';
+import {
+  listModels,
+  listVoices,
+  textToSpeechWithTimestamps,
+} from '@/lib/connections/elevenlabs/browser/api';
+import { ConnectionError } from '@/lib/connections/elevenlabs/errors';
+import {
+  buildConnectSettingsUrl,
+  buildNewProjectResumeUrl,
+  buildNewProjectReturnUrl,
+} from '@/lib/connections/redirect';
+import { useConnectionsStore } from '@/lib/connections/useConnectionsStore';
 import {
   diffPlans,
   getBlockingPlanErrors,
@@ -62,7 +81,12 @@ import { PlanningCard } from './PlanningCard';
 import { PlanStep } from './PlanStep';
 import { PlanStepper } from './PlanStepper';
 import { PreviewStep } from './PreviewStep';
-import type { VoiceErrorState, VoiceProcessingStage } from './VoiceCard';
+import type {
+  AiVoiceErrorState,
+  GenerateAiVoiceRequest,
+  VoiceErrorState,
+  VoiceProcessingStage,
+} from './VoiceCard';
 
 function isAbortLike(err: unknown): boolean {
   if (!err) return false;
@@ -75,6 +99,7 @@ export function NewProjectView() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const projectParam = searchParams.get('project');
+  const resumeParam = searchParams.get('resume');
 
   const user = useAppStore((s) => s.user);
   const addToast = useAppStore((s) => s.addToast);
@@ -90,6 +115,15 @@ export function NewProjectView() {
   const setModel = useAiStore((s) => s.setModel);
   const toggleFavorite = useAiStore((s) => s.toggleFavorite);
   const refreshModels = useAiStore((s) => s.refreshModels);
+
+  const connectionsHydrated = useConnectionsStore((s) => s.hydrated);
+  const hydrateConnections = useConnectionsStore((s) => s.hydrate);
+  const elevenMeta = useConnectionsStore((s) => s.elevenlabs);
+  const setElevenLabsCatalog = useConnectionsStore((s) => s.setElevenLabsCatalog);
+  const setElevenLabsProblem = useConnectionsStore((s) => s.setElevenLabsProblem);
+  const setPreferredVoiceForLanguage = useConnectionsStore(
+    (s) => s.setPreferredVoiceForLanguage
+  );
 
   const registry = useMemo(() => {
     const r = createRegistry();
@@ -129,15 +163,20 @@ export function NewProjectView() {
   } | null>(null);
   const [resumeCompletedCount, setResumeCompletedCount] = useState(0);
 
-  // Device-local voice state (blob stays strictly in IndexedDB)
+  // Device-local voice & AI voice state (blobs stay strictly in IndexedDB)
   const [voiceUrl, setVoiceUrl] = useState<string | null>(null);
   const [voicePeaks, setVoicePeaks] = useState<Float32Array | null>(null);
   const [voiceMissing, setVoiceMissing] = useState(false);
   const [voiceProcessingStage, setVoiceProcessingStage] =
     useState<VoiceProcessingStage>(null);
   const [voiceError, setVoiceError] = useState<VoiceErrorState | null>(null);
+  const [aiVoiceError, setAiVoiceError] = useState<AiVoiceErrorState | null>(null);
+  const [aiVoiceReused, setAiVoiceReused] = useState(false);
+  const [aiOverDurationSec, setAiOverDurationSec] = useState<number | null>(null);
+  const [catalogRefreshing, setCatalogRefreshing] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const aiVoiceAbortRef = useRef<AbortController | null>(null);
   const buildingGuardRef = useRef(false);
   const resumeScenesRef = useRef<Record<string, DirectedScene>>({});
   const firstBeatTitleRef = useRef<HTMLInputElement | null>(null);
@@ -171,17 +210,21 @@ export function NewProjectView() {
     setVoiceUrl(nextUrl);
   }, []);
 
-  // Hydrate BYOK store on mount
+  // Hydrate BYOK & Connections stores on mount
   useEffect(() => {
     if (!hydrated) {
       hydrate();
     }
-  }, [hydrated, hydrate]);
+    if (!connectionsHydrated) {
+      hydrateConnections();
+    }
+  }, [hydrated, hydrate, connectionsHydrated, hydrateConnections]);
 
   // Abort any in-flight AI call, clear timers, and revoke object URL on unmount
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      aiVoiceAbortRef.current?.abort();
       if (voiceSaveTimerRef.current !== null) {
         window.clearTimeout(voiceSaveTimerRef.current);
       }
@@ -335,7 +378,13 @@ export function NewProjectView() {
       const saved = readPersistedDraft();
       if (!saved) return;
       const hasContent = Boolean(saved.idea.trim() || saved.plan);
-      if (hasContent && !saved.confirmedAt) {
+      if (!hasContent) return;
+      if (resumeParam === '1') {
+        dispatch({ type: 'LOAD_DRAFT', draft: saved });
+        router.replace('/new');
+        return;
+      }
+      if (!saved.confirmedAt) {
         setResumeCandidate(saved);
       }
     });
@@ -343,7 +392,7 @@ export function NewProjectView() {
     return () => {
       active = false;
     };
-  }, [projectParam, user?.id, addToast]);
+  }, [projectParam, resumeParam, router, user?.id, addToast]);
 
   // Hydrate voice blob from IndexedDB when previewing a project with an attached voice asset
   const attachedVoiceAssetId = builtSpec?.audio.voice?.assetId ?? null;
@@ -921,6 +970,9 @@ export function NewProjectView() {
           ...(buildMeta?.voiceConfidence !== undefined
             ? { voiceConfidence: buildMeta.voiceConfidence }
             : {}),
+          ...(buildMeta?.voiceSource ? { voiceSource: buildMeta.voiceSource } : {}),
+          ...(buildMeta?.voiceModelId ? { voiceModelId: buildMeta.voiceModelId } : {}),
+          ...(buildMeta?.voiceLanguage ? { voiceLanguage: buildMeta.voiceLanguage } : {}),
         };
 
         const ownerId = user?.id || 'local-device';
@@ -1112,6 +1164,7 @@ export function NewProjectView() {
         originalDurations,
         voiceFileName: fileName,
         voiceConfidence: alignment.confidence,
+        voiceSource: 'upload',
       };
 
       voiceBaseWordsRef.current = alignment.words;
@@ -1120,6 +1173,9 @@ export function NewProjectView() {
       replaceVoiceUrl(nextUrl);
       setVoicePeaks(decoded.peaks);
       setVoiceMissing(false);
+      setAiVoiceError(null);
+      setAiVoiceReused(false);
+      setAiOverDurationSec(null);
       setBuiltSpec(finalSpec);
       setBuildMeta(nextMeta);
       setVoiceProcessingStage(null);
@@ -1141,6 +1197,318 @@ export function NewProjectView() {
       void runVoiceAlignment(file, file.name || 'Voice recording');
     },
     [runVoiceAlignment]
+  );
+
+  const handleConnectElevenLabsFromPlan = useCallback(() => {
+    setConfirmOpen(false);
+    writePersistedDraft({
+      projectId: state.projectId,
+      idea: state.idea,
+      durationPref: state.durationPref,
+      plan: state.plan,
+      history: state.history,
+      answers: state.answers,
+      modelUsed: state.modelUsed,
+      confirmedAt: state.confirmedAt,
+      updatedAt: Date.now(),
+    });
+    router.push(buildConnectSettingsUrl('elevenlabs', buildNewProjectResumeUrl()));
+  }, [
+    state.projectId,
+    state.idea,
+    state.durationPref,
+    state.plan,
+    state.history,
+    state.answers,
+    state.modelUsed,
+    state.confirmedAt,
+    router,
+  ]);
+
+  const handleConnectElevenLabsFromPreview = useCallback(() => {
+    if (!state.projectId) {
+      handleConnectElevenLabsFromPlan();
+      return;
+    }
+    router.push(
+      buildConnectSettingsUrl('elevenlabs', buildNewProjectReturnUrl(state.projectId))
+    );
+  }, [state.projectId, handleConnectElevenLabsFromPlan, router]);
+
+  const handleRefreshElevenCatalog = useCallback(async () => {
+    setCatalogRefreshing(true);
+    setAiVoiceError(null);
+    try {
+      const secret = await readConnectionSecret('elevenlabs');
+      if (!secret) {
+        setElevenLabsProblem({
+          message: 'Saved ElevenLabs key not found on this device. Connect again.',
+          details: 'Secret missing from IndexedDB vault',
+        });
+        setAiVoiceError({
+          kind: 'auth',
+          message: 'Connect ElevenLabs in Settings first.',
+        });
+        return;
+      }
+      const [models, voices] = await Promise.all([
+        listModels(secret),
+        listVoices(secret),
+      ]);
+      setElevenLabsCatalog({ models, voices });
+    } catch (err) {
+      const ce =
+        err instanceof ConnectionError
+          ? err
+          : new ConnectionError({
+              kind: 'unknown',
+              userMessage: 'Could not refresh ElevenLabs models and voices.',
+              details: err instanceof Error ? err.message : 'Refresh failed',
+            });
+      if (ce.kind === 'auth' || ce.kind === 'missing_permission') {
+        setElevenLabsProblem({ message: ce.userMessage, details: ce.details });
+      }
+      setAiVoiceError({
+        kind: ce.kind,
+        message: ce.userMessage,
+        details: ce.details,
+      });
+    } finally {
+      setCatalogRefreshing(false);
+    }
+  }, [setElevenLabsCatalog, setElevenLabsProblem]);
+
+  const handleCancelAiVoice = useCallback(() => {
+    aiVoiceAbortRef.current?.abort();
+    aiVoiceAbortRef.current = null;
+    setVoiceProcessingStage(null);
+  }, []);
+
+  const handleGenerateAiVoice = useCallback(
+    async (req: GenerateAiVoiceRequest) => {
+      const currentSpec = builtSpecRef.current;
+      const currentPlan = state.plan;
+      if (!currentSpec || !currentPlan) return;
+
+      const scopeId = state.projectId || 'draft';
+      const prevAssetId = currentSpec.audio.voice?.assetId;
+      const prevMeta = buildMetaRef.current;
+
+      setVoiceError(null);
+      setAiVoiceError(null);
+      setAiVoiceReused(false);
+      setAiOverDurationSec(null);
+
+      aiVoiceAbortRef.current?.abort();
+      const controller = new AbortController();
+      aiVoiceAbortRef.current = controller;
+
+      try {
+        const cacheParams = {
+          projectId: scopeId,
+          script: req.script,
+          voiceId: req.voiceId,
+          modelId: req.modelId,
+          languageCode: req.languageCode,
+          speed: req.speed,
+        };
+
+        let audioBlob: Blob;
+        let alignment: ElevenCharAlignment | null = null;
+        let normalizedAlignment: ElevenCharAlignment | null = null;
+        let reused = false;
+
+        const cached = await getCachedAiVoice(cacheParams);
+        if (controller.signal.aborted) return;
+
+        if (cached) {
+          audioBlob = cached.blob;
+          alignment = cached.alignment;
+          normalizedAlignment = cached.normalizedAlignment;
+          reused = true;
+        } else {
+          const secret = await readConnectionSecret('elevenlabs');
+          if (!secret) {
+            setElevenLabsProblem({
+              message: 'ElevenLabs key is missing on this device. Connect again.',
+              details: 'Secret missing from device vault',
+            });
+            setAiVoiceError({
+              kind: 'auth',
+              message: 'Your ElevenLabs key was not found on this device. Connect again in Settings.',
+            });
+            return;
+          }
+
+          setVoiceProcessingStage('generating');
+          const tts = await textToSpeechWithTimestamps(
+            secret,
+            {
+              voiceId: req.voiceId,
+              text: req.script,
+              modelId: req.modelId,
+              languageCode: req.languageCode,
+              speed: req.speed,
+            },
+            { signal: controller.signal }
+          );
+          if (controller.signal.aborted) return;
+
+          audioBlob = tts.audioBlob;
+          alignment = tts.alignment;
+          normalizedAlignment = tts.normalizedAlignment;
+
+          await putCachedAiVoice(cacheParams, {
+            blob: audioBlob,
+            mime: tts.mime,
+            alignment,
+            normalizedAlignment,
+            voiceId: req.voiceId,
+            voiceName: req.voiceName,
+            modelId: req.modelId,
+            languageCode: req.languageCode,
+            speed: req.speed,
+          });
+        }
+
+        setVoiceProcessingStage('reading');
+        const decoded = await decodeVoiceFile(audioBlob);
+        if (controller.signal.aborted) return;
+
+        if (!decoded.ok) {
+          setVoiceProcessingStage(null);
+          if (decoded.reason === 'too_long' && decoded.durationSec !== undefined) {
+            setAiOverDurationSec(decoded.durationSec);
+          } else {
+            setAiVoiceError({
+              kind: 'unknown',
+              message: 'Generated audio could not be decoded on this browser.',
+            });
+          }
+          return;
+        }
+
+        setVoiceProcessingStage('matching');
+
+        const charAligned = alignFromCharTimings({
+          beats: currentPlan.beats.map((b) => ({ id: b.id, narration: b.narration })),
+          text: req.script,
+          alignment,
+          normalizedAlignment,
+          audioDurationSec: decoded.durationSec,
+          locale: req.languageCode,
+        });
+
+        const originalDurations =
+          prevMeta?.originalDurations &&
+          prevMeta.originalDurations.length === currentSpec.scenes.length
+            ? prevMeta.originalDurations
+            : currentSpec.scenes.map((s) => s.dur);
+
+        const retimed = retimeSpec(currentSpec, charAligned, {
+          assetId: decoded.assetId,
+          mime: decoded.mime,
+          bytes: decoded.bytes,
+          audioDurationSec: decoded.durationSec,
+          offsetSec: 0,
+          gain: currentSpec.audio.voice?.gain ?? 1,
+        });
+
+        const validated = validateSpec(retimed.spec, registry);
+        const finalSpec = validated.spec ?? retimed.spec;
+
+        const fileLabel = `AI voice · ${req.voiceName}`;
+        const stored = await putVoice(scopeId, decoded.assetId, audioBlob, {
+          fileName: fileLabel,
+          mime: decoded.mime,
+          bytes: decoded.bytes,
+          durationSec: decoded.durationSec,
+          updatedAt: Date.now(),
+        });
+
+        if (prevAssetId && prevAssetId !== decoded.assetId) {
+          await deleteVoice(scopeId, prevAssetId);
+        }
+
+        const nextMeta: StoredBuildMeta = {
+          callsUsed: prevMeta?.callsUsed ?? 0,
+          maxCalls: prevMeta?.maxCalls ?? 0,
+          fixed: prevMeta?.fixed ?? [],
+          warnings: prevMeta?.warnings ?? [],
+          lintWarnings: prevMeta?.lintWarnings ?? [],
+          fallbackBeatIds: prevMeta?.fallbackBeatIds ?? [],
+          model: prevMeta?.model ?? activeModel,
+          builtAt: prevMeta?.builtAt ?? new Date().toISOString(),
+          promptVersion: prevMeta?.promptVersion ?? DIRECTOR_PROMPT_VERSION,
+          originalDurations,
+          voiceFileName: fileLabel,
+          voiceConfidence: charAligned.confidence,
+          voiceSource: 'ai',
+          voiceModelId: req.modelId,
+          voiceLanguage: req.languageCode,
+        };
+
+        voiceBaseWordsRef.current = charAligned.words;
+        loadedVoiceKeyRef.current = `${scopeId}::${decoded.assetId}`;
+        const nextUrl = URL.createObjectURL(audioBlob);
+        replaceVoiceUrl(nextUrl);
+        setVoicePeaks(decoded.peaks);
+        setVoiceMissing(false);
+        setAiVoiceReused(reused);
+        setBuiltSpec(finalSpec);
+        setBuildMeta(nextMeta);
+        setVoiceProcessingStage(null);
+
+        await persistVoiceProject(finalSpec, nextMeta);
+
+        addToast({
+          type: stored ? 'success' : 'warning',
+          title: reused
+            ? 'Reused last AI voice (0 credits)'
+            : 'AI voice ready with exact captions',
+        });
+      } catch (err) {
+        if (controller.signal.aborted) {
+          setVoiceProcessingStage(null);
+          return;
+        }
+        const ce =
+          err instanceof ConnectionError
+            ? err
+            : new ConnectionError({
+                kind: 'unknown',
+                userMessage: 'Could not generate AI voice. Please try again.',
+                details: err instanceof Error ? err.message : 'Unknown error',
+              });
+        if (ce.kind === 'abort') {
+          setVoiceProcessingStage(null);
+          return;
+        }
+        if (ce.kind === 'auth' || ce.kind === 'missing_permission') {
+          setElevenLabsProblem({ message: ce.userMessage, details: ce.details });
+        }
+        setVoiceProcessingStage(null);
+        setAiVoiceError({
+          kind: ce.kind,
+          message: ce.userMessage,
+          details: ce.details,
+        });
+      } finally {
+        if (aiVoiceAbortRef.current === controller) {
+          aiVoiceAbortRef.current = null;
+        }
+      }
+    },
+    [
+      state.plan,
+      state.projectId,
+      registry,
+      activeModel,
+      replaceVoiceUrl,
+      persistVoiceProject,
+      setElevenLabsProblem,
+      addToast,
+    ]
   );
 
   const handleResyncVoice = useCallback(async () => {
@@ -1224,6 +1592,9 @@ export function NewProjectView() {
     setVoicePeaks(null);
     setVoiceMissing(false);
     setVoiceError(null);
+    setAiVoiceError(null);
+    setAiVoiceReused(false);
+    setAiOverDurationSec(null);
     setBuiltSpec(cleared);
     setBuildMeta(nextMeta);
 
@@ -1431,6 +1802,8 @@ export function NewProjectView() {
             lastChanges={state.lastChanges}
             fixedNotes={state.fixedNotes}
             firstBeatTitleRef={firstBeatTitleRef}
+            elevenLabsConnected={elevenMeta.status === 'connected'}
+            onConnectElevenLabs={handleConnectElevenLabsFromPlan}
             onUpdateMeta={(patch) => dispatch({ type: 'UPDATE_PLAN_META', patch })}
             onUpdatePacing={(pacing) => dispatch({ type: 'UPDATE_PACING', pacing })}
             onUpdateVoice={(voice) => dispatch({ type: 'UPDATE_VOICE', voice })}
@@ -1490,11 +1863,25 @@ export function NewProjectView() {
           voiceMissing={voiceMissing}
           voiceProcessingStage={voiceProcessingStage}
           voiceError={voiceError}
+          elevenMeta={elevenMeta}
+          aiVoiceError={aiVoiceError}
+          aiVoiceReused={aiVoiceReused}
+          aiOverDurationSec={aiOverDurationSec}
+          catalogRefreshing={catalogRefreshing}
           onAttachVoice={handleAttachVoice}
           onResyncVoice={() => void handleResyncVoice()}
           onVoiceSyncChange={handleVoiceSyncChange}
           onRemoveVoice={() => void handleRemoveVoice()}
           onClearVoiceError={() => setVoiceError(null)}
+          onConnectElevenLabs={handleConnectElevenLabsFromPreview}
+          onRefreshElevenCatalog={() => void handleRefreshElevenCatalog()}
+          onSelectVoiceForLanguage={setPreferredVoiceForLanguage}
+          onGenerateAiVoice={(req) => void handleGenerateAiVoice(req)}
+          onCancelAiVoice={handleCancelAiVoice}
+          onClearAiVoiceError={() => {
+            setAiVoiceError(null);
+            setAiOverDurationSec(null);
+          }}
           onRedoScene={(beatId, instruction) => void handleRedoScene(beatId, instruction)}
           onEditPlan={() => dispatch({ type: 'GO_TO_STEP', step: 'plan' })}
           onRegenerateAll={handleRegenerateAll}
@@ -1511,6 +1898,8 @@ export function NewProjectView() {
           blockingErrors={blockingErrors}
           saving={savingConfirm}
           activeModel={activeModel}
+          elevenLabsConnected={elevenMeta.status === 'connected'}
+          onConnectElevenLabs={handleConnectElevenLabsFromPlan}
           onConfirm={() => void handleConfirmAndBuild()}
           onClose={() => setConfirmOpen(false)}
         />

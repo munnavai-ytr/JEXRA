@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import {
   ArrowLeft,
   Bug,
@@ -13,6 +13,7 @@ import {
   Film,
   HardDrive,
   KeyRound,
+  Link2,
   Loader2,
   LogOut,
   Palette,
@@ -43,7 +44,11 @@ import {
   SubScreenShell,
 } from './SettingsPrimitives';
 import { ApiKeysScreen } from './keys/ApiKeysScreen';
+import { ConnectedServicesScreen } from './connections/ConnectedServicesScreen';
+import { ConnectElevenLabsSheet } from './connections/ConnectElevenLabsSheet';
 import { useAiStore } from '@/lib/ai/useAiStore';
+import { useConnectionsStore } from '@/lib/connections/useConnectionsStore';
+import { sanitizeReturnPath } from '@/lib/connections/redirect';
 
 const SettingsDeveloperSection = dynamic(
   () => import('./SettingsDeveloperSection').then((mod) => mod.SettingsDeveloperSection),
@@ -61,6 +66,7 @@ const SettingsDeveloperSection = dynamic(
 type SubScreenId =
   | 'account'
   | 'keys'
+  | 'connected'
   | 'video'
   | 'appearance'
   | 'storage'
@@ -75,6 +81,7 @@ function formatBytes(bytes: number): string {
 const SUB_SCREEN_META: Record<SubScreenId, { title: string; subtitle?: string }> = {
   account: { title: 'Account & Profile', subtitle: 'Profile details and connected accounts' },
   keys: { title: 'API Keys', subtitle: 'Encrypted keys and default models on this device' },
+  connected: { title: 'Connected', subtitle: 'External voice and creative services' },
   video: { title: 'Video defaults', subtitle: 'Resolution, frame rate, and device mode' },
   appearance: { title: 'Appearance', subtitle: 'Theme on this device' },
   storage: { title: 'Data & Storage', subtitle: 'Local cache, sync, and app install' },
@@ -83,6 +90,11 @@ const SUB_SCREEN_META: Record<SubScreenId, { title: string; subtitle?: string }>
 
 export function SettingsView() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const connectParam = searchParams.get('connect');
+  const rawReturnParam = searchParams.get('return');
+  const safeReturnPath = rawReturnParam ? sanitizeReturnPath(rawReturnParam, '/') : null;
+
   const user = useAppStore((s) => s.user);
   const profile = useAppStore((s) => s.profile);
   const settings = useAppStore((s) => s.settings);
@@ -99,6 +111,13 @@ export function SettingsView() {
   const aiKeys = useAiStore((s) => s.keys);
   const aiActiveKeyId = useAiStore((s) => s.activeKeyId);
   const hydrateAi = useAiStore((s) => s.hydrate);
+
+  const connectionsHydrated = useConnectionsStore((s) => s.hydrated);
+  const hydrateConnections = useConnectionsStore((s) => s.hydrate);
+  const elevenConnection = useConnectionsStore((s) => s.elevenlabs);
+
+  const [connectSheetOpen, setConnectSheetOpen] = useState(false);
+  const handledConnectParamRef = useRef<string | null>(null);
 
   // Telegram-style sub-screen stack + browser/Android back button integration
   const [activeSubScreen, setActiveSubScreen] = useState<SubScreenId | null>(null);
@@ -200,7 +219,25 @@ export function SettingsView() {
     if (!aiHydrated) {
       hydrateAi();
     }
-  }, [aiHydrated, hydrateAi]);
+    if (!connectionsHydrated) {
+      hydrateConnections();
+    }
+  }, [aiHydrated, hydrateAi, connectionsHydrated, hydrateConnections]);
+
+  useEffect(() => {
+    if (connectParam !== 'elevenlabs') {
+      handledConnectParamRef.current = null;
+      return;
+    }
+    if (handledConnectParamRef.current === `${connectParam}:${safeReturnPath || ''}`) {
+      return;
+    }
+    handledConnectParamRef.current = `${connectParam}:${safeReturnPath || ''}`;
+    Promise.resolve().then(() => {
+      openSubScreen('connected');
+      setConnectSheetOpen(true);
+    });
+  }, [connectParam, safeReturnPath, openSubScreen]);
 
   useEffect(() => {
     getStorageMetrics().then((m) =>
@@ -429,6 +466,13 @@ export function SettingsView() {
       ? `${aiKeys.length} saved`
       : 'Not set';
 
+  const elevenSummaryValue =
+    elevenConnection.status === 'connected' && elevenConnection.last4
+      ? `Connected · •••• ${elevenConnection.last4}`
+      : elevenConnection.status === 'problem'
+        ? 'Problem'
+        : 'Not connected';
+
   const storagePercent =
     storageInfo && storageInfo.quotaBytes > 0
       ? Math.min(100, Math.max(1, (storageInfo.usedBytes / storageInfo.quotaBytes) * 100))
@@ -500,6 +544,17 @@ export function SettingsView() {
             icon={<KeyRound className="w-4 h-4 text-[var(--jx-accent)]" />}
             title="API Keys"
             value={apiKeysSummaryValue}
+          />
+        </SettingsGroup>
+
+        {/* Connected Services Group */}
+        <SettingsGroup label="Connected">
+          <SettingsRow
+            onClick={() => openSubScreen('connected')}
+            icon={<Link2 className="w-4 h-4 text-[var(--jx-accent)]" />}
+            title="ElevenLabs"
+            subtitle="AI voice & exact word captions"
+            value={elevenSummaryValue}
           />
         </SettingsGroup>
 
@@ -729,6 +784,13 @@ export function SettingsView() {
         )}
 
         {renderedSubScreen === 'keys' && <ApiKeysScreen />}
+
+        {renderedSubScreen === 'connected' && (
+          <ConnectedServicesScreen
+            returnPath={safeReturnPath}
+            onOpenConnectSheet={() => setConnectSheetOpen(true)}
+          />
+        )}
 
         {renderedSubScreen === 'video' && (
           <div className="space-y-5">
@@ -1001,6 +1063,18 @@ export function SettingsView() {
         destructive={false}
         onConfirm={() => void handleClearCacheConfirmed()}
         onCancel={() => setConfirmClearCacheOpen(false)}
+      />
+
+      <ConnectElevenLabsSheet
+        open={connectSheetOpen}
+        onClose={() => setConnectSheetOpen(false)}
+        onConnected={() => {
+          setConnectSheetOpen(false);
+          addToast({ type: 'success', title: 'ElevenLabs connected' });
+          if (safeReturnPath && safeReturnPath !== '/') {
+            router.replace(safeReturnPath);
+          }
+        }}
       />
     </div>
   );

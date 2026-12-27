@@ -18,8 +18,8 @@ These rules are enforced by `tests/engineBoundary.test.mjs`.
 - `validate/` — schema validation and deterministic per-field auto-repair.
 - `plan/` — idea → editable `VideoPlan` schema, prompts, normalization, and planner.
 - `director/` — confirmed `VideoPlan` → validated `VideoSpec`, caption estimation, and framing lint.
-- `voice/` — pure voice envelope, speech/pause detection, narration alignment, and lossless `retimeSpec` / `clearVoice`.
+- `voice/` — pure voice envelope, speech/pause detection, narration alignment (`align.ts`), exact character-timing alignment (`charAlign.ts`), and lossless `retimeSpec` / `clearVoice`.
 - `samples/` — deterministic sample specs for Inspector and testing.
 
-Related host modules: `lib/render3d/` (WebGL2 preview) and `lib/export/` (in-browser MP4 export, F6b).
+Related host modules: `lib/render3d/` (WebGL2 preview), `lib/export/` (in-browser MP4 export), and `lib/connections/` (Connected ElevenLabs AI voice).
 

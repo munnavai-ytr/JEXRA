@@ -146,6 +146,40 @@ test('lib/export pure modules (excluding browser/) have no DOM, Date, Math.rando
   }
 });
 
+const CONNECTIONS_DIR = path.join(ROOT, 'lib', 'connections');
+
+test('lib/connections pure modules (excluding browser/ and useConnectionsStore.ts) have no DOM, fetch, storage, Date, or Math.random', () => {
+  assert.equal(fs.existsSync(CONNECTIONS_DIR), true, 'lib/connections directory must exist');
+  const pureFiles = walkFiles(CONNECTIONS_DIR).filter((file) => {
+    const rel = path.relative(ROOT, file).replace(/\\/g, '/');
+    if (!/\.(ts|tsx|js|jsx|mjs|cjs)$/.test(file)) return false;
+    if (rel.includes('/browser/')) return false;
+    if (rel === 'lib/connections/useConnectionsStore.ts') return false;
+    return true;
+  });
+
+  assert.ok(pureFiles.length >= 7, 'lib/connections must contain pure source files');
+
+  const forbiddenConnImports = [
+    /\/browser(?:\/|['"])/,
+    /from\s+['"]three(?:\/|['"])/,
+    /@\/components(?:\/|['"])/,
+    /@\/store(?:\/|['"])/,
+  ];
+
+  for (const file of pureFiles) {
+    const content = fs.readFileSync(file, 'utf8');
+    const rel = path.relative(ROOT, file).replace(/\\/g, '/');
+
+    for (const pat of forbiddenConnImports) {
+      assert.equal(pat.test(content), false, `${rel} contains forbidden import ${pat}`);
+    }
+    for (const pat of FORBIDDEN_ENGINE_GLOBALS) {
+      assert.equal(pat.test(content), false, `${rel} contains forbidden global ${pat}`);
+    }
+  }
+});
+
 const RENDER3D_DIR = path.join(ROOT, 'lib', 'render3d');
 
 const FORBIDDEN_RENDER3D_IMPORTS = [

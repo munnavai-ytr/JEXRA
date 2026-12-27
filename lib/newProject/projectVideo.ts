@@ -23,6 +23,9 @@ export interface StoredBuildMeta {
   originalDurations?: number[];
   voiceFileName?: string;
   voiceConfidence?: number;
+  voiceSource?: 'upload' | 'ai';
+  voiceModelId?: string;
+  voiceLanguage?: string;
 }
 
 export interface StoredVideoScene {
@@ -90,6 +93,15 @@ function sanitizeBuildMeta(raw: unknown): StoredBuildMeta | undefined {
       : {}),
     ...(typeof obj.voiceConfidence === 'number' && Number.isFinite(obj.voiceConfidence)
       ? { voiceConfidence: Math.max(0, Math.min(1, obj.voiceConfidence)) }
+      : {}),
+    ...(obj.voiceSource === 'upload' || obj.voiceSource === 'ai'
+      ? { voiceSource: obj.voiceSource }
+      : {}),
+    ...(typeof obj.voiceModelId === 'string' && obj.voiceModelId.trim()
+      ? { voiceModelId: obj.voiceModelId.slice(0, 80) }
+      : {}),
+    ...(typeof obj.voiceLanguage === 'string' && obj.voiceLanguage.trim()
+      ? { voiceLanguage: obj.voiceLanguage.slice(0, 24) }
       : {}),
   };
 }

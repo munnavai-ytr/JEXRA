@@ -1,6 +1,6 @@
 'use client';
 
-import { AlertCircle, Loader2 } from 'lucide-react';
+import { AlertCircle, Link2, Loader2 } from 'lucide-react';
 import type { VideoPlan } from '@/lib/engine/plan';
 import { BottomSheetFrame } from '@/components/ai/BottomSheetFrame';
 
@@ -10,6 +10,8 @@ interface ConfirmPlanSheetProps {
   blockingErrors: string[];
   saving: boolean;
   activeModel?: string | null;
+  elevenLabsConnected?: boolean;
+  onConnectElevenLabs?: () => void;
   onConfirm: () => void;
   onClose: () => void;
 }
@@ -26,6 +28,8 @@ export function ConfirmPlanSheet({
   blockingErrors,
   saving,
   activeModel,
+  elevenLabsConnected = false,
+  onConnectElevenLabs,
   onConfirm,
   onClose,
 }: ConfirmPlanSheetProps) {
@@ -121,6 +125,25 @@ export function ConfirmPlanSheet({
         <p className="text-xs text-[var(--jx-text-2)] leading-[1.5]">
           Your plan is saved first, then each scene is built using your API key. Caption timing is estimated until a voice is added.
         </p>
+
+        {plan.needs.voice === 'tts' && !elevenLabsConnected && (
+          <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+            <span className="text-[var(--jx-text-2)]">
+              Connect ElevenLabs before generating AI voice.
+            </span>
+            {onConnectElevenLabs && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={onConnectElevenLabs}
+                className="min-h-[36px] px-2.5 rounded-lg bg-[var(--jx-accent)]/15 text-[var(--jx-accent)] font-semibold inline-flex items-center gap-1 shrink-0"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                <span>Connect ElevenLabs</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </BottomSheetFrame>
   );

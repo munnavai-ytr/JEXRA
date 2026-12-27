@@ -4,6 +4,8 @@ import { useMemo } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  CheckCircle2,
+  Link2,
   RotateCcw,
   Sparkles,
   Undo2,
@@ -35,6 +37,8 @@ interface PlanStepProps {
   lastChanges: string[];
   fixedNotes: string[];
   firstBeatTitleRef?: React.Ref<HTMLInputElement>;
+  elevenLabsConnected?: boolean;
+  onConnectElevenLabs?: () => void;
   onUpdateMeta: (patch: Partial<Pick<VideoPlan, 'title' | 'logline' | 'tone'>>) => void;
   onUpdatePacing: (pacing: PlanPacing) => void;
   onUpdateVoice: (voice: PlanVoice) => void;
@@ -61,6 +65,8 @@ export function PlanStep({
   lastChanges,
   fixedNotes,
   firstBeatTitleRef,
+  elevenLabsConnected = false,
+  onConnectElevenLabs,
   onUpdateMeta,
   onUpdatePacing,
   onUpdateVoice,
@@ -295,6 +301,32 @@ export function PlanStep({
               );
             })}
           </div>
+          {plan.needs.voice === 'tts' && (
+            <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2.5 flex items-center justify-between gap-2 text-xs">
+              {elevenLabsConnected ? (
+                <span className="text-[var(--jx-text-2)] inline-flex items-center gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                  <span>ElevenLabs connected — ready in Preview</span>
+                </span>
+              ) : (
+                <>
+                  <span className="text-[var(--jx-text-2)]">
+                    Requires ElevenLabs connected on this device
+                  </span>
+                  {onConnectElevenLabs && (
+                    <button
+                      type="button"
+                      onClick={onConnectElevenLabs}
+                      className="min-h-[36px] px-3 rounded-lg bg-[var(--jx-accent)]/15 text-[var(--jx-accent)] font-semibold inline-flex items-center gap-1 shrink-0"
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>Connect ElevenLabs</span>
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          )}
         </div>
       </section>
 

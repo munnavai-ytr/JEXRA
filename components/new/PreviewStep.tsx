@@ -17,9 +17,15 @@ import type { VideoPlan } from '@/lib/engine/plan';
 import type { StoredBuildMeta } from '@/lib/newProject/projectVideo';
 import { BottomSheetFrame } from '@/components/ai/BottomSheetFrame';
 import { ConfirmBottomSheet } from '@/components/settings/SettingsPrimitives';
+import type {
+  ElevenLabsConnectionMeta,
+  SavedVoicePref,
+} from '@/lib/connections/useConnectionsStore';
 import { ExportCard } from './ExportCard';
 import {
   VoiceCard,
+  type AiVoiceErrorState,
+  type GenerateAiVoiceRequest,
   type VoiceErrorState,
   type VoiceProcessingStage,
 } from './VoiceCard';
@@ -57,11 +63,22 @@ interface PreviewStepProps {
   voiceMissing: boolean;
   voiceProcessingStage: VoiceProcessingStage;
   voiceError: VoiceErrorState | null;
+  elevenMeta: ElevenLabsConnectionMeta;
+  aiVoiceError: AiVoiceErrorState | null;
+  aiVoiceReused: boolean;
+  aiOverDurationSec: number | null;
+  catalogRefreshing: boolean;
   onAttachVoice: (file: File) => void;
   onResyncVoice: () => void;
   onVoiceSyncChange: (offsetSec: number, gain: number) => void;
   onRemoveVoice: () => void;
   onClearVoiceError: () => void;
+  onConnectElevenLabs: () => void;
+  onRefreshElevenCatalog: () => void;
+  onSelectVoiceForLanguage: (languageCode: string, voice: SavedVoicePref) => void;
+  onGenerateAiVoice: (req: GenerateAiVoiceRequest) => void;
+  onCancelAiVoice: () => void;
+  onClearAiVoiceError: () => void;
   onRedoScene: (beatId: string, instruction: string) => void;
   onEditPlan: () => void;
   onRegenerateAll: () => void;
@@ -81,11 +98,22 @@ export function PreviewStep({
   voiceMissing,
   voiceProcessingStage,
   voiceError,
+  elevenMeta,
+  aiVoiceError,
+  aiVoiceReused,
+  aiOverDurationSec,
+  catalogRefreshing,
   onAttachVoice,
   onResyncVoice,
   onVoiceSyncChange,
   onRemoveVoice,
   onClearVoiceError,
+  onConnectElevenLabs,
+  onRefreshElevenCatalog,
+  onSelectVoiceForLanguage,
+  onGenerateAiVoice,
+  onCancelAiVoice,
+  onClearAiVoiceError,
   onRedoScene,
   onEditPlan,
   onRegenerateAll,
@@ -158,22 +186,36 @@ export function PreviewStep({
         </p>
       )}
 
-      {/* Voice upload & sync card */}
+      {/* Voice upload, AI voice & sync card */}
       <VoiceCard
         plan={plan}
         spec={spec}
         fileName={buildMeta?.voiceFileName}
+        voiceSource={buildMeta?.voiceSource}
+        voiceModelId={buildMeta?.voiceModelId}
+        voiceLanguage={buildMeta?.voiceLanguage}
         confidence={buildMeta?.voiceConfidence}
         peaks={voicePeaks}
         voiceMissing={voiceMissing}
         processingStage={voiceProcessingStage}
         error={voiceError}
+        elevenMeta={elevenMeta}
+        aiVoiceError={aiVoiceError}
+        aiVoiceReused={aiVoiceReused}
+        aiOverDurationSec={aiOverDurationSec}
+        catalogRefreshing={catalogRefreshing}
         disabled={busy}
         onAttachFile={onAttachVoice}
         onResync={onResyncVoice}
         onSyncChange={onVoiceSyncChange}
         onRemove={onRemoveVoice}
         onClearError={onClearVoiceError}
+        onConnectElevenLabs={onConnectElevenLabs}
+        onRefreshElevenCatalog={onRefreshElevenCatalog}
+        onSelectVoiceForLanguage={onSelectVoiceForLanguage}
+        onGenerateAiVoice={onGenerateAiVoice}
+        onCancelAiVoice={onCancelAiVoice}
+        onClearAiVoiceError={onClearAiVoiceError}
       />
 
       {/* In-browser MP4 Export card */}
