@@ -13,6 +13,7 @@ import {
   Film,
   HardDrive,
   KeyRound,
+  Layers,
   Link2,
   Loader2,
   LogOut,
@@ -46,8 +47,10 @@ import {
 import { ApiKeysScreen } from './keys/ApiKeysScreen';
 import { ConnectedServicesScreen } from './connections/ConnectedServicesScreen';
 import { ConnectElevenLabsSheet } from './connections/ConnectElevenLabsSheet';
+import { VideoTypesScreen } from './packs/VideoTypesScreen';
 import { useAiStore } from '@/lib/ai/useAiStore';
 import { useConnectionsStore } from '@/lib/connections/useConnectionsStore';
+import { usePacksStore } from '@/lib/packs/usePacksStore';
 import { sanitizeReturnPath } from '@/lib/connections/redirect';
 
 const SettingsDeveloperSection = dynamic(
@@ -67,6 +70,7 @@ type SubScreenId =
   | 'account'
   | 'keys'
   | 'connected'
+  | 'packs'
   | 'video'
   | 'appearance'
   | 'storage'
@@ -82,6 +86,7 @@ const SUB_SCREEN_META: Record<SubScreenId, { title: string; subtitle?: string }>
   account: { title: 'Account & Profile', subtitle: 'Profile details and connected accounts' },
   keys: { title: 'API Keys', subtitle: 'Encrypted keys and default models on this device' },
   connected: { title: 'Connected', subtitle: 'External voice and creative services' },
+  packs: { title: 'Video types', subtitle: 'Style and structure guides for planning and directing' },
   video: { title: 'Video defaults', subtitle: 'Resolution, frame rate, and device mode' },
   appearance: { title: 'Appearance', subtitle: 'Theme on this device' },
   storage: { title: 'Data & Storage', subtitle: 'Local cache, sync, and app install' },
@@ -92,6 +97,7 @@ export function SettingsView() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const connectParam = searchParams.get('connect');
+  const sectionParam = searchParams.get('section');
   const rawReturnParam = searchParams.get('return');
   const safeReturnPath = rawReturnParam ? sanitizeReturnPath(rawReturnParam, '/') : null;
 
@@ -116,8 +122,14 @@ export function SettingsView() {
   const hydrateConnections = useConnectionsStore((s) => s.hydrate);
   const elevenConnection = useConnectionsStore((s) => s.elevenlabs);
 
+  const packsHydrated = usePacksStore((s) => s.hydrated);
+  const hydratePacks = usePacksStore((s) => s.hydrate);
+  const allPacks = usePacksStore((s) => s.packs);
+  const userPacks = usePacksStore((s) => s.userPacks);
+
   const [connectSheetOpen, setConnectSheetOpen] = useState(false);
   const handledConnectParamRef = useRef<string | null>(null);
+  const handledSectionParamRef = useRef<string | null>(null);
 
   // Telegram-style sub-screen stack + browser/Android back button integration
   const [activeSubScreen, setActiveSubScreen] = useState<SubScreenId | null>(null);
@@ -222,7 +234,22 @@ export function SettingsView() {
     if (!connectionsHydrated) {
       hydrateConnections();
     }
-  }, [aiHydrated, hydrateAi, connectionsHydrated, hydrateConnections]);
+    if (!packsHydrated) {
+      hydratePacks();
+    }
+  }, [aiHydrated, hydrateAi, connectionsHydrated, hydrateConnections, packsHydrated, hydratePacks]);
+
+  useEffect(() => {
+    if (sectionParam !== 'packs') {
+      handledSectionParamRef.current = null;
+      return;
+    }
+    if (handledSectionParamRef.current === 'packs') return;
+    handledSectionParamRef.current = 'packs';
+    Promise.resolve().then(() => {
+      openSubScreen('packs');
+    });
+  }, [sectionParam, openSubScreen]);
 
   useEffect(() => {
     if (connectParam !== 'elevenlabs') {
@@ -473,6 +500,12 @@ export function SettingsView() {
         ? 'Problem'
         : 'Not connected';
 
+  const builtinCount = allPacks.length - userPacks.length;
+  const packsSummaryValue =
+    userPacks.length > 0
+      ? `${builtinCount} built-in · ${userPacks.length} yours`
+      : `${builtinCount} built-in`;
+
   const storagePercent =
     storageInfo && storageInfo.quotaBytes > 0
       ? Math.min(100, Math.max(1, (storageInfo.usedBytes / storageInfo.quotaBytes) * 100))
@@ -554,6 +587,13 @@ export function SettingsView() {
             title="ElevenLabs"
             subtitle="AI voice & exact word captions"
             value={elevenSummaryValue}
+          />
+          <SettingsRow
+            onClick={() => openSubScreen('packs')}
+            icon={<Layers className="w-4 h-4 text-[var(--jx-accent)]" />}
+            title="Video types"
+            subtitle="Style & structure packs for planning"
+            value={packsSummaryValue}
           />
         </SettingsGroup>
 
@@ -793,6 +833,8 @@ export function SettingsView() {
             onOpenConnectSheet={() => setConnectSheetOpen(true)}
           />
         )}
+
+        {renderedSubScreen === 'packs' && <VideoTypesScreen />}
 
         {renderedSubScreen === 'video' && (
           <div className="space-y-5">

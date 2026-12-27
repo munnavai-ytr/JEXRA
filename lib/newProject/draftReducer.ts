@@ -6,6 +6,7 @@ import {
   roundOneDecimal,
   VideoPlan,
 } from '@/lib/engine/plan';
+import { PackSnapshotSchema, type PackSnapshot } from '@/lib/packs/types';
 
 export const DRAFT_STORAGE_KEY = 'jexra_new_project_draft_v1';
 export const MAX_UNDO_VERSIONS = 3;
@@ -26,6 +27,7 @@ export interface PersistedDraft {
   answers: Record<number, string>;
   modelUsed: string | null;
   confirmedAt?: string;
+  packSnapshot?: PackSnapshot | null;
   updatedAt: number;
 }
 
@@ -43,6 +45,7 @@ export interface NewProjectState {
   reviseInput: string;
   modelUsed: string | null;
   confirmedAt?: string;
+  packSnapshot: PackSnapshot | null;
 
   planning: boolean;
   revising: boolean;
@@ -64,6 +67,7 @@ export const INITIAL_NEW_PROJECT_STATE: NewProjectState = {
   answers: {},
   reviseInput: '',
   modelUsed: null,
+  packSnapshot: null,
   planning: false,
   revising: false,
   planStage: 'thinking',
@@ -136,7 +140,9 @@ export type NewProjectAction =
       fixed: string[];
       warnings: string[];
       model: string | null;
+      packSnapshot?: PackSnapshot | null;
     }
+  | { type: 'SET_PACK_SNAPSHOT'; packSnapshot: PackSnapshot | null }
   | { type: 'START_REVISING' }
   | {
       type: 'REVISE_SUCCEEDED';
@@ -221,8 +227,12 @@ export function newProjectReducer(
         answers: {},
         reviseInput: '',
         modelUsed: action.model,
+        packSnapshot:
+          action.packSnapshot !== undefined ? action.packSnapshot : state.packSnapshot,
         confirmedAt: undefined,
       };
+    case 'SET_PACK_SNAPSHOT':
+      return { ...state, packSnapshot: action.packSnapshot };
     case 'START_REVISING':
       return {
         ...state,
@@ -409,6 +419,7 @@ export function newProjectReducer(
         history: action.draft.history.slice(0, MAX_UNDO_VERSIONS),
         answers: action.draft.answers ?? {},
         modelUsed: action.draft.modelUsed ?? null,
+        packSnapshot: action.draft.packSnapshot ?? null,
         confirmedAt: action.draft.confirmedAt,
       };
     case 'RESET':
@@ -466,6 +477,11 @@ export function readPersistedDraft(): PersistedDraft | null {
           : {},
       modelUsed: typeof obj.modelUsed === 'string' ? obj.modelUsed : null,
       confirmedAt: typeof obj.confirmedAt === 'string' ? obj.confirmedAt : undefined,
+      packSnapshot: (() => {
+        if (!obj.packSnapshot || typeof obj.packSnapshot !== 'object') return null;
+        const parsed = PackSnapshotSchema.safeParse(obj.packSnapshot);
+        return parsed.success ? parsed.data : null;
+      })(),
       updatedAt: typeof obj.updatedAt === 'number' ? obj.updatedAt : Date.now(),
     };
   } catch {

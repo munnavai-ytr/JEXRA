@@ -51,6 +51,9 @@ import {
   type VideoPlan,
 } from '@/lib/engine/plan';
 import { useAiStore } from '@/lib/ai/useAiStore';
+import { makePackSnapshot } from '@/lib/packs/compose';
+import { usePacksStore } from '@/lib/packs/usePacksStore';
+import type { PackSnapshot } from '@/lib/packs/types';
 import {
   clearPersistedDraft,
   composeReviseInstruction,
@@ -125,6 +128,12 @@ export function NewProjectView() {
     (s) => s.setPreferredVoiceForLanguage
   );
 
+  const packsHydrated = usePacksStore((s) => s.hydrated);
+  const hydratePacks = usePacksStore((s) => s.hydrate);
+  const allPacks = usePacksStore((s) => s.packs);
+  const lastUsedPackId = usePacksStore((s) => s.lastUsedId);
+  const setLastUsedPackId = usePacksStore((s) => s.setLastUsed);
+
   const registry = useMemo(() => {
     const r = createRegistry();
     registerCoreModules(r);
@@ -175,6 +184,11 @@ export function NewProjectView() {
   const [aiOverDurationSec, setAiOverDurationSec] = useState<number | null>(null);
   const [catalogRefreshing, setCatalogRefreshing] = useState(false);
 
+  const [selectedPackId, setSelectedPackId] = useState<string | null>(null);
+  const durationTouchedRef = useRef(false);
+  const selectedPackTouchedRef = useRef(false);
+  const restoredLastPackRef = useRef(false);
+
   const abortRef = useRef<AbortController | null>(null);
   const aiVoiceAbortRef = useRef<AbortController | null>(null);
   const buildingGuardRef = useRef(false);
@@ -210,7 +224,7 @@ export function NewProjectView() {
     setVoiceUrl(nextUrl);
   }, []);
 
-  // Hydrate BYOK & Connections stores on mount
+  // Hydrate BYOK, Connections & Packs stores on mount
   useEffect(() => {
     if (!hydrated) {
       hydrate();
@@ -218,7 +232,23 @@ export function NewProjectView() {
     if (!connectionsHydrated) {
       hydrateConnections();
     }
-  }, [hydrated, hydrate, connectionsHydrated, hydrateConnections]);
+    if (!packsHydrated) {
+      hydratePacks();
+    }
+  }, [hydrated, hydrate, connectionsHydrated, hydrateConnections, packsHydrated, hydratePacks]);
+
+  // Restore last used pack only if it still exists
+  useEffect(() => {
+    if (!packsHydrated || restoredLastPackRef.current || selectedPackTouchedRef.current) return;
+    restoredLastPackRef.current = true;
+    if (!lastUsedPackId) return;
+    const exists = allPacks.find((item) => item.pack.id === lastUsedPackId);
+    if (!exists) return;
+    Promise.resolve().then(() => {
+      if (selectedPackTouchedRef.current) return;
+      setSelectedPackId(exists.pack.id);
+    });
+  }, [packsHydrated, lastUsedPackId, allPacks]);
 
   // Abort any in-flight AI call, clear timers, and revoke object URL on unmount
   useEffect(() => {
@@ -318,6 +348,7 @@ export function NewProjectView() {
                 answers: {},
                 modelUsed: found.model,
                 confirmedAt: storedVideo.confirmedAt,
+                packSnapshot: storedVideo.pack ?? null,
                 updatedAt: Date.now(),
               },
             });
@@ -348,6 +379,7 @@ export function NewProjectView() {
               answers: {},
               modelUsed: found.model,
               confirmedAt: stored.confirmedAt,
+              packSnapshot: stored.pack ?? null,
               updatedAt: Date.now(),
             },
           });
@@ -476,6 +508,7 @@ export function NewProjectView() {
         answers: state.answers,
         modelUsed: state.modelUsed,
         confirmedAt: state.confirmedAt,
+        packSnapshot: state.packSnapshot,
         updatedAt: Date.now(),
       });
     }, 600);
@@ -493,6 +526,7 @@ export function NewProjectView() {
     state.answers,
     state.modelUsed,
     state.confirmedAt,
+    state.packSnapshot,
   ]);
 
   const activeKeyMeta = useMemo(
@@ -569,10 +603,20 @@ export function NewProjectView() {
         onNotice: (notice) => dispatch({ type: 'SET_RETRY_NOTICE', notice }),
       });
 
+      const chosenPack = selectedPackId
+        ? allPacks.find((p) => p.pack.id === selectedPackId) ?? null
+        : null;
+      const packSnapshot: PackSnapshot | null = chosenPack
+        ? makePackSnapshot(chosenPack.pack)
+        : null;
+
       const result = await planVideo(
         {
           idea: trimmedIdea,
           durationPref: state.durationPref,
+          ...(packSnapshot && packSnapshot.planGuides.length > 0
+            ? { packGuides: packSnapshot.planGuides }
+            : {}),
         },
         {
           llm: adapter.llm,
@@ -591,6 +635,7 @@ export function NewProjectView() {
         fixed: result.fixed,
         warnings: result.warnings,
         model: adapter.model,
+        packSnapshot,
       });
     } catch (err) {
       if (controller.signal.aborted || isAbortLike(err)) {
@@ -615,7 +660,7 @@ export function NewProjectView() {
         abortRef.current = null;
       }
     }
-  }, [state.idea, state.durationPref, activeKeyId, activeModel]);
+  }, [state.idea, state.durationPref, selectedPackId, allPacks, activeKeyId, activeModel]);
 
   const handleRunRevise = useCallback(async () => {
     if (!state.plan) return;
@@ -644,6 +689,9 @@ export function NewProjectView() {
         {
           plan: previousPlan,
           instruction,
+          ...(state.packSnapshot && state.packSnapshot.planGuides.length > 0
+            ? { packGuides: state.packSnapshot.planGuides }
+            : {}),
         },
         {
           llm: adapter.llm,
@@ -687,7 +735,7 @@ export function NewProjectView() {
         abortRef.current = null;
       }
     }
-  }, [state.plan, state.reviseInput, state.answers, activeKeyId, activeModel]);
+  }, [state.plan, state.reviseInput, state.answers, state.packSnapshot, activeKeyId, activeModel]);
 
   const runDirectorBuild = useCallback(
     async (input: {
@@ -695,6 +743,7 @@ export function NewProjectView() {
       projectId: string;
       confirmedAt: string;
       fresh: boolean;
+      packSnapshot?: PackSnapshot | null;
     }) => {
       if (buildingGuardRef.current) return;
       buildingGuardRef.current = true;
@@ -751,6 +800,9 @@ export function NewProjectView() {
           {
             maxCalls,
             resume: input.fresh ? undefined : resumeScenesRef.current,
+            ...(input.packSnapshot && input.packSnapshot.directorSections.length > 0
+              ? { extraPromptSections: input.packSnapshot.directorSections }
+              : {}),
             onSceneDone: (directed) => {
               resumeScenesRef.current = {
                 ...resumeScenesRef.current,
@@ -786,6 +838,7 @@ export function NewProjectView() {
           model: adapter.model ?? activeModel,
           confirmedAt: input.confirmedAt,
           build: nextMeta,
+          pack: input.packSnapshot ?? undefined,
         });
         const saved = await saveProjectWithLocalMirror(ownerId, videoPayload);
         syncProjectRecordToStore(saved.record, input.projectId);
@@ -853,6 +906,7 @@ export function NewProjectView() {
         durationPref: state.durationPref,
         model: state.modelUsed ?? activeModel,
         confirmedAt,
+        pack: state.packSnapshot ?? undefined,
       });
 
       const ownerId = user?.id || 'local-device';
@@ -872,6 +926,7 @@ export function NewProjectView() {
         projectId: saved.record.id,
         confirmedAt,
         fresh: true,
+        packSnapshot: state.packSnapshot,
       });
     } catch {
       addToast({
@@ -888,6 +943,7 @@ export function NewProjectView() {
     state.projectId,
     state.idea,
     state.modelUsed,
+    state.packSnapshot,
     activeModel,
     user,
     syncProjectRecordToStore,
@@ -903,8 +959,9 @@ export function NewProjectView() {
       projectId: state.projectId,
       confirmedAt: state.confirmedAt ?? new Date().toISOString(),
       fresh: false,
+      packSnapshot: state.packSnapshot,
     });
-  }, [state.plan, state.projectId, state.durationPref, state.confirmedAt, runDirectorBuild]);
+  }, [state.plan, state.projectId, state.durationPref, state.confirmedAt, state.packSnapshot, runDirectorBuild]);
 
   const handleRegenerateAll = useCallback(() => {
     if (!state.plan || !state.projectId) return;
@@ -916,8 +973,9 @@ export function NewProjectView() {
       projectId: state.projectId,
       confirmedAt,
       fresh: true,
+      packSnapshot: state.packSnapshot,
     });
-  }, [state.plan, state.projectId, state.durationPref, state.confirmedAt, runDirectorBuild]);
+  }, [state.plan, state.projectId, state.durationPref, state.confirmedAt, state.packSnapshot, runDirectorBuild]);
 
   const handleRedoScene = useCallback(
     async (beatId: string, instruction: string) => {
@@ -945,7 +1003,12 @@ export function NewProjectView() {
             registry,
             signal: controller.signal,
           },
-          { instruction: instruction || undefined }
+          {
+            instruction: instruction || undefined,
+            ...(state.packSnapshot && state.packSnapshot.directorSections.length > 0
+              ? { extraPromptSections: state.packSnapshot.directorSections }
+              : {}),
+          }
         );
 
         if (controller.signal.aborted) return;
@@ -988,6 +1051,7 @@ export function NewProjectView() {
             model: adapter.model ?? activeModel,
             confirmedAt,
             build: nextMeta,
+            pack: state.packSnapshot ?? undefined,
           })
         );
         syncProjectRecordToStore(saved.record, state.projectId);
@@ -1028,6 +1092,7 @@ export function NewProjectView() {
       state.idea,
       state.durationPref,
       state.confirmedAt,
+      state.packSnapshot,
       redoing,
       buildMeta,
       activeModel,
@@ -1062,6 +1127,7 @@ export function NewProjectView() {
           model: metaToSave?.model ?? activeModel,
           confirmedAt,
           build: metaToSave,
+          pack: state.packSnapshot ?? undefined,
         })
       );
       syncProjectRecordToStore(saved.record, state.projectId);
@@ -1077,6 +1143,7 @@ export function NewProjectView() {
       state.projectId,
       state.idea,
       state.durationPref,
+      state.packSnapshot,
       activeModel,
       user,
       syncProjectRecordToStore,
@@ -1210,6 +1277,7 @@ export function NewProjectView() {
       answers: state.answers,
       modelUsed: state.modelUsed,
       confirmedAt: state.confirmedAt,
+      packSnapshot: state.packSnapshot,
       updatedAt: Date.now(),
     });
     router.push(buildConnectSettingsUrl('elevenlabs', buildNewProjectResumeUrl()));
@@ -1222,6 +1290,7 @@ export function NewProjectView() {
     state.answers,
     state.modelUsed,
     state.confirmedAt,
+    state.packSnapshot,
     router,
   ]);
 
@@ -1619,6 +1688,7 @@ export function NewProjectView() {
     setResumeCandidate(null);
     setLastSyncNote(null);
     setBuildError(null);
+    durationTouchedRef.current = false;
     dispatch({ type: 'RESET' });
     if (projectParam) {
       lastLoadedParamRef.current = null;
@@ -1749,14 +1819,31 @@ export function NewProjectView() {
           <IdeaStep
             idea={state.idea}
             durationPref={state.durationPref}
+            packs={allPacks.map((item) => ({ id: item.pack.id, name: item.pack.name }))}
+            selectedPackId={selectedPackId}
             activeKeyLabel={activeKeyMeta?.label ?? null}
             activeModel={activeModel}
             hasKey={keys.length > 0 && Boolean(activeKeyId)}
             planning={state.planning}
             onIdeaChange={(val) => dispatch({ type: 'SET_IDEA', idea: val })}
-            onDurationPrefChange={(pref) =>
-              dispatch({ type: 'SET_DURATION_PREF', durationPref: pref })
-            }
+            onDurationPrefChange={(pref) => {
+              durationTouchedRef.current = true;
+              dispatch({ type: 'SET_DURATION_PREF', durationPref: pref });
+            }}
+            onSelectPackId={(id) => {
+              selectedPackTouchedRef.current = true;
+              setSelectedPackId(id);
+              setLastUsedPackId(id);
+              if (id && !durationTouchedRef.current) {
+                const chosen = allPacks.find((item) => item.pack.id === id);
+                if (chosen?.pack.defaults.durationSec) {
+                  dispatch({
+                    type: 'SET_DURATION_PREF',
+                    durationPref: chosen.pack.defaults.durationSec,
+                  });
+                }
+              }
+            }}
             onOpenKeyPicker={() => setKeyPickerOpen(true)}
             onOpenModelPicker={handleOpenModelPicker}
             onPlan={() => void handleRunPlan()}
@@ -1802,6 +1889,7 @@ export function NewProjectView() {
             lastChanges={state.lastChanges}
             fixedNotes={state.fixedNotes}
             firstBeatTitleRef={firstBeatTitleRef}
+            packName={state.packSnapshot?.name ?? null}
             elevenLabsConnected={elevenMeta.status === 'connected'}
             onConnectElevenLabs={handleConnectElevenLabsFromPlan}
             onUpdateMeta={(patch) => dispatch({ type: 'UPDATE_PLAN_META', patch })}

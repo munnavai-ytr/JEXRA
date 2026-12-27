@@ -573,3 +573,32 @@ test('directVideo stops immediately on fatal/outage LlmError during repair or mi
   assert.equal(repairCalls, 2);
 });
 
+test('directVideo injects <EXTRA_GUIDE> with pack directorSections and stays byte-identical without them', async () => {
+  const { makePackSnapshot } = await import('../lib/packs/compose.ts');
+  const { PACK_EXPLAINER } = await import('../lib/packs/builtin/explainer.ts');
+  const snap = makePackSnapshot(PACK_EXPLAINER);
+
+  const registry = makeRegistry();
+  const plan = makePlan(1);
+  const reply = (req) => {
+    const matches = Array.from(req.user.matchAll(/exact beatId values: ([^.]+)\./g));
+    const ids = matches.length ? matches[0][1].split(',').map((s) => s.trim()) : [];
+    return { text: JSON.stringify({ scenes: ids.map((id) => makeValidSceneJson(id)) }) };
+  };
+
+  const fakeBaseA = makeFakeLlm(reply);
+  await directVideo(plan, { llm: fakeBaseA.llm, registry }, { seed: 42 });
+  const fakeBaseB = makeFakeLlm(reply);
+  await directVideo(plan, { llm: fakeBaseB.llm, registry }, { seed: 42, extraPromptSections: undefined });
+  assert.equal(fakeBaseA.calls[0].user, fakeBaseB.calls[0].user);
+  assert.equal(fakeBaseA.calls[0].user.includes('<EXTRA_GUIDE>'), false);
+
+  const fakePack = makeFakeLlm(reply);
+  await directVideo(
+    plan,
+    { llm: fakePack.llm, registry },
+    { seed: 42, extraPromptSections: snap.directorSections }
+  );
+  assert.equal(fakePack.calls[0].user.includes('<EXTRA_GUIDE>'), true);
+  assert.equal(fakePack.calls[0].user.includes('cartoon-shaded 3D'), true);
+});

@@ -181,6 +181,44 @@ test('lib/connections pure modules (excluding browser/ and useConnectionsStore.t
   }
 });
 
+const PACKS_DIR = path.join(ROOT, 'lib', 'packs');
+
+test('lib/packs pure modules (excluding storage.ts and usePacksStore.ts) have no DOM, fetch, storage, Date, or Math.random', () => {
+  assert.equal(fs.existsSync(PACKS_DIR), true, 'lib/packs directory must exist');
+  const pureFiles = walkFiles(PACKS_DIR).filter((file) => {
+    const rel = path.relative(ROOT, file).replace(/\\/g, '/');
+    if (!/\.(ts|tsx|js|jsx|mjs|cjs)$/.test(file)) return false;
+    if (rel === 'lib/packs/storage.ts') return false;
+    if (rel === 'lib/packs/usePacksStore.ts') return false;
+    if (rel === 'lib/packs/index.ts') return false;
+    return true;
+  });
+
+  assert.ok(pureFiles.length >= 6, 'lib/packs must contain pure source files');
+
+  const importSpecRegex = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g;
+  for (const file of pureFiles) {
+    const content = fs.readFileSync(file, 'utf8');
+    const rel = path.relative(ROOT, file).replace(/\\/g, '/');
+
+    let match;
+    importSpecRegex.lastIndex = 0;
+    while ((match = importSpecRegex.exec(content)) !== null) {
+      const spec = match[1];
+      const allowed =
+        spec === 'zod' ||
+        spec.startsWith('./') ||
+        spec.startsWith('../') ||
+        spec.startsWith('@/lib/engine');
+      assert.equal(allowed, true, `${rel} imports disallowed module '${spec}'`);
+    }
+
+    for (const pat of FORBIDDEN_ENGINE_GLOBALS) {
+      assert.equal(pat.test(content), false, `${rel} contains forbidden global ${pat}`);
+    }
+  }
+});
+
 const RENDER3D_DIR = path.join(ROOT, 'lib', 'render3d');
 
 const FORBIDDEN_RENDER3D_IMPORTS = [

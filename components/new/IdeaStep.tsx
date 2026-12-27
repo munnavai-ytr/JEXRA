@@ -30,12 +30,15 @@ const DURATION_OPTIONS: { value: DurationPref; label: string }[] = [
 interface IdeaStepProps {
   idea: string;
   durationPref: DurationPref;
+  packs: Array<{ id: string; name: string }>;
+  selectedPackId: string | null;
   activeKeyLabel: string | null;
   activeModel: string | null;
   hasKey: boolean;
   planning: boolean;
   onIdeaChange: (val: string) => void;
   onDurationPrefChange: (pref: DurationPref) => void;
+  onSelectPackId: (id: string | null) => void;
   onOpenKeyPicker: () => void;
   onOpenModelPicker: () => void;
   onPlan: () => void;
@@ -44,12 +47,15 @@ interface IdeaStepProps {
 export function IdeaStep({
   idea,
   durationPref,
+  packs,
+  selectedPackId,
   activeKeyLabel,
   activeModel,
   hasKey,
   planning,
   onIdeaChange,
   onDurationPrefChange,
+  onSelectPackId,
   onOpenKeyPicker,
   onOpenModelPicker,
   onPlan,
@@ -169,6 +175,59 @@ export function IdeaStep({
                   }`}
                 >
                   {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Video type chip row */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[11px] font-semibold tracking-wider uppercase text-[var(--jx-text-3)]">
+              Video type
+            </p>
+            <Link
+              href="/settings?section=packs"
+              className="text-xs font-medium text-[var(--jx-accent)] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded"
+            >
+              Manage
+            </Link>
+          </div>
+          <div
+            role="radiogroup"
+            aria-label="Video type"
+            className="flex items-center gap-2 overflow-x-auto pb-1 -mx-1 px-1"
+          >
+            <button
+              type="button"
+              role="radio"
+              aria-checked={selectedPackId === null}
+              onClick={() => onSelectPackId(null)}
+              className={`min-h-[40px] px-3.5 rounded-xl border text-xs font-semibold whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                selectedPackId === null
+                  ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]/12 text-[var(--jx-accent)]'
+                  : 'border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-[var(--jx-text-2)]'
+              }`}
+            >
+              General
+            </button>
+            {packs.map((p) => {
+              const active = selectedPackId === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  onClick={() => onSelectPackId(p.id)}
+                  className={`min-h-[40px] px-3.5 rounded-xl border text-xs font-semibold whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                    active
+                      ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]/12 text-[var(--jx-accent)]'
+                      : 'border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-[var(--jx-text-2)]'
+                  }`}
+                >
+                  {p.name}
                 </button>
               );
             })}

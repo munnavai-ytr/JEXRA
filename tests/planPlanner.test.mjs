@@ -140,3 +140,34 @@ test('buildPlanPrompts neutralizes delimiter injection, stays <= 14000 chars, an
   // Idea cap respected
   assert.equal(PLAN_LIMITS.ideaMaxChars, 2000);
 });
+
+test('planVideo injects <PACK_GUIDE_1> when packGuides are passed and stays byte-identical without them', async () => {
+  const { makePackSnapshot } = await import('../lib/packs/compose.ts');
+  const { PACK_EXPLAINER } = await import('../lib/packs/builtin/explainer.ts');
+  const snap = makePackSnapshot(PACK_EXPLAINER);
+
+  const fakeNoneA = createScriptedLlm([{ text: VALID_PLAN_JSON }]);
+  await planVideo(
+    { idea: 'How a bicycle brake stops the wheel', durationPref: 30 },
+    { llm: fakeNoneA.llm }
+  );
+  const fakeNoneB = createScriptedLlm([{ text: VALID_PLAN_JSON }]);
+  await planVideo(
+    { idea: 'How a bicycle brake stops the wheel', durationPref: 30, packGuides: undefined },
+    { llm: fakeNoneB.llm }
+  );
+  assert.equal(fakeNoneA.requests[0].user, fakeNoneB.requests[0].user);
+  assert.equal(fakeNoneA.requests[0].user.includes('<PACK_GUIDE_1>'), false);
+
+  const fakeWithPack = createScriptedLlm([{ text: VALID_PLAN_JSON }]);
+  await planVideo(
+    {
+      idea: 'How a bicycle brake stops the wheel',
+      durationPref: 30,
+      packGuides: snap.planGuides,
+    },
+    { llm: fakeWithPack.llm }
+  );
+  assert.equal(fakeWithPack.requests[0].user.includes('<PACK_GUIDE_1>'), true);
+  assert.equal(fakeWithPack.requests[0].user.includes('<PACK_GUIDE_2>'), true);
+});

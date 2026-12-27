@@ -6,7 +6,8 @@ import {
   type VideoSpec,
 } from '@/lib/engine';
 import { ProjectRecord, readProjectScene } from '@/lib/types';
-import { getPlanStatusLabel, PLAN_ENGINE_ID } from './projectPlan';
+import type { PackSnapshot } from '@/lib/packs/types';
+import { getPlanStatusLabel, parseStoredPackSnapshot, PLAN_ENGINE_ID } from './projectPlan';
 
 export const VIDEO_ENGINE_ID = 'spec-v1' as const;
 
@@ -37,6 +38,7 @@ export interface StoredVideoScene {
   durationPref: DurationPref;
   confirmedAt: string;
   build?: StoredBuildMeta;
+  pack?: PackSnapshot;
 }
 
 function sanitizeBuildMeta(raw: unknown): StoredBuildMeta | undefined {
@@ -113,6 +115,7 @@ export function buildVideoScene(input: {
   durationPref: DurationPref;
   confirmedAt: string;
   build?: StoredBuildMeta;
+  pack?: PackSnapshot;
 }): StoredVideoScene {
   const scene: StoredVideoScene = {
     kind: 'video',
@@ -125,6 +128,10 @@ export function buildVideoScene(input: {
   };
   if (input.build) {
     scene.build = input.build;
+  }
+  const validPack = parseStoredPackSnapshot(input.pack);
+  if (validPack) {
+    scene.pack = validPack;
   }
   return scene;
 }
@@ -152,6 +159,7 @@ export function readVideoFromProject(project: ProjectRecord): StoredVideoScene |
     typeof raw.confirmedAt === 'string' && raw.confirmedAt ? raw.confirmedAt : project.created_at;
 
   const build = sanitizeBuildMeta(raw.build);
+  const validPack = parseStoredPackSnapshot(raw.pack);
 
   return {
     kind: 'video',
@@ -162,6 +170,7 @@ export function readVideoFromProject(project: ProjectRecord): StoredVideoScene |
     durationPref,
     confirmedAt,
     ...(build ? { build } : {}),
+    ...(validPack ? { pack: validPack } : {}),
   };
 }
 
@@ -174,6 +183,7 @@ export function buildVideoProjectPayload(input: {
   model: string | null;
   confirmedAt: string;
   build?: StoredBuildMeta;
+  pack?: PackSnapshot;
 }) {
   return {
     id: input.id,
@@ -189,6 +199,7 @@ export function buildVideoProjectPayload(input: {
       durationPref: input.durationPref,
       confirmedAt: input.confirmedAt,
       build: input.build,
+      pack: input.pack,
     }) as unknown as Record<string, unknown>,
     status: 'ready' as const,
   };

@@ -37,6 +37,7 @@ interface PlanStepProps {
   lastChanges: string[];
   fixedNotes: string[];
   firstBeatTitleRef?: React.Ref<HTMLInputElement>;
+  packName?: string | null;
   elevenLabsConnected?: boolean;
   onConnectElevenLabs?: () => void;
   onUpdateMeta: (patch: Partial<Pick<VideoPlan, 'title' | 'logline' | 'tone'>>) => void;
@@ -65,6 +66,7 @@ export function PlanStep({
   lastChanges,
   fixedNotes,
   firstBeatTitleRef,
+  packName = null,
   elevenLabsConnected = false,
   onConnectElevenLabs,
   onUpdateMeta,
@@ -178,6 +180,11 @@ export function PlanStep({
           <span className="px-2.5 py-1.5 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs text-[var(--jx-text-2)]">
             {plan.tone}
           </span>
+          {packName && (
+            <span className="px-2.5 py-1.5 rounded-lg bg-[var(--jx-accent)]/12 border border-[var(--jx-accent)]/30 text-xs font-medium text-[var(--jx-accent)]">
+              Video type: {packName}
+            </span>
+          )}
           <div
             role="radiogroup"
             aria-label="Pacing"

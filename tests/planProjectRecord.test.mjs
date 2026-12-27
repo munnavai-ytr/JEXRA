@@ -81,3 +81,38 @@ test('legacy projects stay backwards compatible and return null for readPlanFrom
   assert.equal(readPlanFromProject(legacy), null);
   assert.equal(getPlanStatusLabel(legacy), null);
 });
+
+test('PackSnapshot round-trips in project plans and invalid snapshots are dropped silently', async () => {
+  const { makePackSnapshot } = await import('../lib/packs/compose.ts');
+  const { PACK_EXPLAINER } = await import('../lib/packs/builtin/explainer.ts');
+  const plan = makePlan();
+  const snap = makePackSnapshot(PACK_EXPLAINER);
+
+  const payload = buildPlanProjectPayload({
+    id: 'with_pack_1',
+    plan,
+    idea: 'How solar panels work',
+    durationPref: 30,
+    model: 'test-model',
+    pack: snap,
+  });
+  const record = {
+    ...payload,
+    id: 'with_pack_1',
+    user_id: 'u1',
+    created_at: '2026-01-01T00:00:00.000Z',
+  };
+
+  const read = readPlanFromProject(record);
+  assert.ok(read);
+  assert.deepEqual(read.pack, snap);
+
+  const corrupted = {
+    ...record,
+    scene: { ...record.scene, pack: { id: 'BAD', rev: -1, extra: true } },
+  };
+  const readCorrupt = readPlanFromProject(corrupted);
+  assert.ok(readCorrupt);
+  assert.equal(readCorrupt.pack, undefined);
+  assert.equal(readCorrupt.plan.title, plan.title);
+});

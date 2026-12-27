@@ -1,4 +1,5 @@
 import { DurationPref, VideoPlan, VideoPlanSchema } from '@/lib/engine/plan';
+import { PackSnapshotSchema, type PackSnapshot } from '@/lib/packs/types';
 import { ProjectRecord, readProjectScene } from '@/lib/types';
 
 export const PLAN_ENGINE_ID = 'plan-v1' as const;
@@ -11,6 +12,13 @@ export interface StoredPlanScene {
   idea: string;
   durationPref: DurationPref;
   confirmedAt?: string;
+  pack?: PackSnapshot;
+}
+
+export function parseStoredPackSnapshot(raw: unknown): PackSnapshot | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const parsed = PackSnapshotSchema.safeParse(raw);
+  return parsed.success ? parsed.data : undefined;
 }
 
 export function buildPlanScene(input: {
@@ -18,6 +26,7 @@ export function buildPlanScene(input: {
   idea: string;
   durationPref: DurationPref;
   confirmedAt?: string;
+  pack?: PackSnapshot;
 }): StoredPlanScene {
   const scene: StoredPlanScene = {
     kind: 'video',
@@ -28,6 +37,10 @@ export function buildPlanScene(input: {
   };
   if (input.confirmedAt) {
     scene.confirmedAt = input.confirmedAt;
+  }
+  const validPack = parseStoredPackSnapshot(input.pack);
+  if (validPack) {
+    scene.pack = validPack;
   }
   return scene;
 }
@@ -43,6 +56,8 @@ export function readPlanFromProject(project: ProjectRecord): StoredPlanScene | n
   const durationPref: DurationPref =
     rawPref === 15 || rawPref === 30 || rawPref === 60 ? rawPref : 'auto';
 
+  const validPack = parseStoredPackSnapshot(raw.pack);
+
   return {
     kind: 'video',
     engine: raw.engine,
@@ -50,6 +65,7 @@ export function readPlanFromProject(project: ProjectRecord): StoredPlanScene | n
     idea: typeof raw.idea === 'string' ? raw.idea : '',
     durationPref,
     confirmedAt: typeof raw.confirmedAt === 'string' && raw.confirmedAt ? raw.confirmedAt : undefined,
+    ...(validPack ? { pack: validPack } : {}),
   };
 }
 
@@ -66,6 +82,7 @@ export function buildPlanProjectPayload(input: {
   durationPref: DurationPref;
   model: string | null;
   confirmedAt?: string;
+  pack?: PackSnapshot;
 }) {
   return {
     id: input.id,
@@ -79,6 +96,7 @@ export function buildPlanProjectPayload(input: {
       idea: input.idea,
       durationPref: input.durationPref,
       confirmedAt: input.confirmedAt,
+      pack: input.pack,
     }) as unknown as Record<string, unknown>,
     status: 'draft' as const,
   };
