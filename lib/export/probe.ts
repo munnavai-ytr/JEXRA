@@ -183,3 +183,34 @@ export function formatProbeSummary(probe: ProbeClassification): string {
   const status = probe.blank ? 'blank' : 'ok';
   return `${status}(max=${probe.maxChannel},c=${probe.distinctColors})`;
 }
+
+export interface FinalizeCompositeFrameInput<TCtx> {
+  ctx: TCtx;
+  drawCaptionsFn: (ctx: TCtx) => void;
+  sampleSentinel?: boolean;
+  readSentinelProbe: (ctx: TCtx) => ProbeClassification;
+}
+
+export interface FinalizeCompositeFrameResult {
+  sentinelBlank: boolean | null;
+  sentinelProbe: ProbeClassification | null;
+}
+
+/**
+ * Pure helper coordinating composite finalization order:
+ * 1. Draw captions onto the already-populated composite context (`clear: false`)
+ * 2. Run the sentinel probe strictly AFTER captions are drawn so any wipe is caught
+ */
+export function finalizeCompositeFrame<TCtx>(
+  input: FinalizeCompositeFrameInput<TCtx>
+): FinalizeCompositeFrameResult {
+  input.drawCaptionsFn(input.ctx);
+  if (!input.sampleSentinel) {
+    return { sentinelBlank: null, sentinelProbe: null };
+  }
+  const probe = input.readSentinelProbe(input.ctx);
+  return {
+    sentinelBlank: probe.blank,
+    sentinelProbe: probe,
+  };
+}

@@ -51,10 +51,10 @@ ExportCard (Preview step, lazy-loads browser modules on open/start)
 
 ## Copy Strategy & Picture Verification
 - Export WebGL→2D frame capture uses `lib/export/browser/frameSource.ts` with a 4-step fallback chain (`S1` attached `1px×1px` GL canvas + `drawImage` → `S2` detached canvas + `drawImage` → `S3` `createImageBitmap` → `S4` `gl.readPixels` Y-flip).
-- Pre-export probes sample a 7×9 grid in the top 62% of frames at `firstSceneMid` and `durationSec / 2` before drawing captions; if a copy strategy reads blank while `S4` or `palette.bg` confirms picture exists, that context is explicitly disposed (`WEBGL_lose_context`) and the chain steps forward, caching the working strategy per tier for the session.
-- Every 45th exported frame checks a 15-point pre-caption sentinel; ≥ 80% blank sentinels or all-blank strategies abort with `ExportError('render_blank')` so an empty MP4 is never delivered as success.
+- Preview draws captions onto a separate transparent overlay canvas (`clear: true`), whereas export draws directly onto the rendered composite canvas (`clear: false`) so `clearRect` never wipes the copied 3D scene.
+- Pre-export probes sample a 7×9 top-62% grid pre-caption (`S1`–`S4` check), while export sentinels run post-caption on frame 0 and every 45th frame before `new VideoFrame(...)`; blank frames abort with `ExportError('render_blank')`.
 - Calibration shares `createExportFrameSource` and a global GPU serializer so on-screen preview (paused via `forcePause`), calibration, and export never overlap excess WebGL contexts.
-- Both completed and failed cards offer collapsible, copy-ready diagnostics (`Details`) containing codec, strategy, probe/sentinel summary, frame timing, and browser family (never prompts, script text, or keys).
+- Both completed and failed cards offer collapsible, copy-ready diagnostics (`Details`) containing codec, strategy, pre-caption probe, `sentinel: post-caption`, frame timing, and browser family.
 
 ## Privacy & What's Next
 - Rendering, encoding, muxing, and saving happen 100% on-device. Filenames use Unicode-safe slugs (preserving Bengali).

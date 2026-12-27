@@ -12,6 +12,7 @@ import { ExportError } from '../errors';
 import type { ExportTier } from '../plan';
 import {
   classifyProbe,
+  finalizeCompositeFrame,
   hexColorLuma,
   sampleGridCoords,
   sentinelCoords,
@@ -236,7 +237,8 @@ export async function createExportFrameSource(
 
   const probePoints = sampleGridCoords(width, height);
   const sentinelPoints = sentinelCoords(width, height);
-  const captionOpts = getCaptionDrawOptions(width, height, spec);
+  // Composite canvas must NOT clearRect before drawing captions (clear: false)
+  const captionOpts = getCaptionDrawOptions(width, height, spec, false);
 
   const firstScene = spec.scenes[0];
   const firstSceneMid = firstScene
@@ -445,15 +447,16 @@ export async function createExportFrameSource(
       const frameState = active.renderer.renderAt(t);
       await active.copyToComposite();
 
-      let sentinelBlank: boolean | null = null;
-      if (wantSentinel) {
-        const sentinelSamples = readCompositePoints(active.compCtx, sentinelPoints);
-        sentinelBlank = classifyProbe(sentinelSamples).blank;
-      }
-
-      if (frameOpts?.drawCaptions !== false) {
-        drawCaptions(active.compCtx, frameState.caption, captionOpts);
-      }
+      const { sentinelBlank } = finalizeCompositeFrame({
+        ctx: active.compCtx,
+        drawCaptionsFn: (ctx) => {
+          if (frameOpts?.drawCaptions !== false) {
+            drawCaptions(ctx, frameState.caption, captionOpts);
+          }
+        },
+        sampleSentinel: wantSentinel,
+        readSentinelProbe: (ctx) => classifyProbe(readCompositePoints(ctx, sentinelPoints)),
+      });
 
       return {
         frameState,

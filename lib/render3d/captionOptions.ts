@@ -4,6 +4,7 @@ export interface CaptionDrawOptions {
   width: number;
   height: number;
   preset?: string;
+  clear?: boolean;
 }
 
 /**
@@ -13,11 +14,13 @@ export interface CaptionDrawOptions {
 export function getCaptionDrawOptions(
   width: number,
   height: number,
-  spec: Pick<VideoSpec, 'captions'>
+  spec: Pick<VideoSpec, 'captions'>,
+  clear?: boolean
 ): CaptionDrawOptions {
   return {
     width,
     height,
     preset: spec.captions.stylePreset,
+    ...(clear !== undefined ? { clear } : {}),
   };
 }

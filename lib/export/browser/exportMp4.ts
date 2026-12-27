@@ -50,6 +50,7 @@ export interface ExportMp4Input {
 export interface ExportDiagnostics {
   strategy: CopyStrategyId | 'none';
   probeText: string;
+  sentinelText: string;
   tier: ExportTier;
   resolution: string;
   fps: number;
@@ -91,6 +92,7 @@ function formatDiagnosticsSummary(d: Omit<ExportDiagnostics, 'summaryText'>): st
   const lines = [
     `strategy: ${d.strategy}`,
     `probe: ${d.probeText}`,
+    `sentinel: ${d.sentinelText}`,
     `tier: ${d.tier} (${d.resolution} @ ${d.fps} fps, ${d.frames} frames)`,
     `video: ${d.videoCodec} (${d.hardwareAcceleration})`,
     `audio: ${d.audioCodec}`,
@@ -129,7 +131,6 @@ function decodeAudioBuffer(ctx: AudioContext, buf: ArrayBuffer): Promise<AudioBu
 }
 
 async function warmCaptionFonts(
-  ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null,
   spec: VideoSpec,
   width: number,
   height: number
@@ -141,15 +142,34 @@ async function warmCaptionFonts(
       // ignore font loading failures
     }
   }
-  if (!ctx) return;
   const sampleText =
     spec.captions.words?.find((w) => w.text.trim().length > 0)?.text ?? 'Sample বাংলা';
+
+  // Warm up on a scratch 2D canvas so no stray text can remain on the composite canvas
+  let scratch: OffscreenCanvas | HTMLCanvasElement | null = null;
+  let scratchCtx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null = null;
+  if (typeof OffscreenCanvas !== 'undefined') {
+    scratch = new OffscreenCanvas(width, height);
+    scratchCtx = scratch.getContext('2d');
+  } else if (typeof document !== 'undefined') {
+    const el = document.createElement('canvas');
+    el.width = width;
+    el.height = height;
+    scratch = el;
+    scratchCtx = el.getContext('2d');
+  }
+  if (!scratchCtx) return;
+
   drawCaptions(
-    ctx,
+    scratchCtx,
     [{ text: sampleText, progress: 1, wordIndex: 0 }],
-    getCaptionDrawOptions(width, height, spec)
+    getCaptionDrawOptions(width, height, spec, false)
   );
-  ctx.clearRect(0, 0, width, height);
+  scratchCtx.clearRect(0, 0, width, height);
+  if (scratch && 'width' in scratch) {
+    scratch.width = 0;
+    scratch.height = 0;
+  }
 }
 
 interface PreparedAudio {
@@ -306,11 +326,13 @@ async function runSingleTierExport(
     const buildDiagnostics = (muxerBytes: number): ExportDiagnostics => {
       const probeText =
         firstProbe && midProbe
-          ? `first=${formatProbeSummary(firstProbe)} mid=${formatProbeSummary(midProbe)} blankSentinels=${blankSentinels}/${totalSentinels}`
-          : `blankSentinels=${blankSentinels}/${totalSentinels}`;
+          ? `pre-caption first=${formatProbeSummary(firstProbe)} mid=${formatProbeSummary(midProbe)}`
+          : 'pre-caption none';
+      const sentinelText = `post-caption blank=${blankSentinels}/${totalSentinels}`;
       const base: Omit<ExportDiagnostics, 'summaryText'> = {
         strategy: usedStrategy,
         probeText,
+        sentinelText,
         tier,
         resolution: `${plan.width}x${plan.height}`,
         fps: plan.fps,
@@ -351,7 +373,7 @@ async function runSingleTierExport(
         fallbacks = [...fallbacks, ...source.fallbacks];
       }
 
-      await warmCaptionFonts(source.compCtx, spec, plan.width, plan.height);
+      await warmCaptionFonts(spec, plan.width, plan.height);
       if (signal?.aborted) {
         throw new ExportError('cancelled');
       }
@@ -381,7 +403,7 @@ async function runSingleTierExport(
         getEncoderError: () => videoError,
         renderFrame: async (idx, t, timestampUs, durationUs) => {
           const r0 = performance.now();
-          const isSentinel = idx % SENTINEL_INTERVAL === 0;
+          const isSentinel = idx === 0 || idx % SENTINEL_INTERVAL === 0;
           const rendered = await source!.renderFrame(t, {
             drawCaptions: true,
             sampleSentinel: isSentinel,
@@ -390,6 +412,14 @@ async function runSingleTierExport(
             totalSentinels += 1;
             if (rendered.sentinelBlank) {
               blankSentinels += 1;
+            }
+            if (idx === 0 && rendered.sentinelBlank) {
+              const diag = buildDiagnostics(0);
+              throw new ExportError(
+                'render_blank',
+                'First frame became blank after compositing captions',
+                diag.summaryText
+              );
             }
           }
           renderSumMs += performance.now() - r0;
@@ -503,7 +533,7 @@ async function runSingleTierExport(
       const diagnostics = buildDiagnostics(blob.size);
 
       console.info(
-        `[jexra-export] ok strategy=${diagnostics.strategy} tier=${diagnostics.tier} size=${blob.size} renderMs=${measuredRenderMs.toFixed(1)} encodeMs=${measuredEncodeMs.toFixed(1)} sentinels=${blankSentinels}/${totalSentinels} codec=${diagnostics.videoCodec}`
+        `[jexra-export] ok strategy=${diagnostics.strategy} tier=${diagnostics.tier} size=${blob.size} renderMs=${measuredRenderMs.toFixed(1)} encodeMs=${measuredEncodeMs.toFixed(1)} sentinel=post-caption:${blankSentinels}/${totalSentinels} codec=${diagnostics.videoCodec}`
       );
 
       recordExportTimings(tier, measuredRenderMs, measuredEncodeMs);
@@ -528,7 +558,7 @@ async function runSingleTierExport(
       const diag = buildDiagnostics(0);
       if (classified.kind !== 'cancelled') {
         console.info(
-          `[jexra-export] fail kind=${classified.kind} strategy=${diag.strategy} tier=${diag.tier} sentinels=${blankSentinels}/${totalSentinels} fallbacks=${diag.fallbacks.join('|') || 'none'}`
+          `[jexra-export] fail kind=${classified.kind} strategy=${diag.strategy} tier=${diag.tier} sentinel=post-caption:${blankSentinels}/${totalSentinels} fallbacks=${diag.fallbacks.join('|') || 'none'}`
         );
       }
       if (!classified.diagnostics && classified.kind !== 'cancelled') {

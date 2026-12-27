@@ -80,16 +80,19 @@ export function captionPopScale(
 }
 
 /**
- * Draws active caption word onto a separate 2D overlay canvas context.
- * Shared by live preview and future frame-exact MP4 export.
+ * Draws active caption word onto a 2D canvas context.
+ * Defaults to clearing the canvas (`clear !== false`) for Preview overlay canvases;
+ * pass `clear: false` when compositing onto an already-rendered export frame.
  */
 export function drawCaptions(
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   words: readonly FrameCaptionWord[] | undefined,
-  opts: { width: number; height: number; preset?: string }
+  opts: { width: number; height: number; preset?: string; clear?: boolean }
 ): void {
-  const { width, height } = opts;
-  ctx.clearRect(0, 0, width, height);
+  const { width, height, clear = true } = opts;
+  if (clear !== false) {
+    ctx.clearRect(0, 0, width, height);
+  }
   if (!words || words.length === 0 || width <= 0 || height <= 0) return;
 
   const active = words[0];
