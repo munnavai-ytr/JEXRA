@@ -1,7 +1,7 @@
 'use client';
 
 import { useRef, useState } from 'react';
-import { ChevronRight, Layers, Upload } from 'lucide-react';
+import { ChevronRight, Layers, Sparkles, Upload } from 'lucide-react';
 import { ConfirmBottomSheet } from '@/components/settings/SettingsPrimitives';
 import { parsePackFile, serializePackFile, suggestPackFileName } from '@/lib/packs/file';
 import { CORE_KNOWN_MODULE_IDS } from '@/lib/packs/lint';
@@ -10,6 +10,7 @@ import type { PackV1, StoredPack } from '@/lib/packs/types';
 import { useAppStore } from '@/store/useAppStore';
 import { PackDetailSheet } from './PackDetailSheet';
 import { PackImportSheet } from './PackImportSheet';
+import { TrainPackSheet } from './TrainPackSheet';
 
 function badgeLabel(origin: StoredPack['origin']): string {
   if (origin === 'builtin') return 'Built-in';
@@ -38,6 +39,7 @@ export function VideoTypesScreen() {
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<StoredPack | null>(null);
+  const [trainOpen, setTrainOpen] = useState(false);
   const [importPreview, setImportPreview] = useState<{
     rawText: string;
     pack: PackV1;
@@ -178,6 +180,15 @@ export function VideoTypesScreen() {
 
   return (
     <div className="space-y-5">
+      <button
+        type="button"
+        onClick={() => setTrainOpen(true)}
+        className="w-full min-h-[48px] px-4 rounded-2xl jexra-gradient text-sm font-bold inline-flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+      >
+        <Sparkles className="w-4 h-4" />
+        <span>Train a new video type</span>
+      </button>
+
       <div className="flex items-center justify-between gap-3">
         <p className="text-xs text-[var(--jx-text-2)] leading-relaxed">
           Video types guide how the AI plans and directs your video. Stored on this device only.
@@ -212,12 +223,17 @@ export function VideoTypesScreen() {
         </h2>
         {userPacks.length === 0 ? (
           <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 text-xs text-[var(--jx-text-2)] leading-relaxed">
-            Make your own video types in the next update — for now you can import or duplicate.
+            No custom video types yet. Train one above, import a file, or duplicate a built-in type.
           </div>
         ) : (
           <div className="space-y-2.5">{userPacks.map(renderCard)}</div>
         )}
       </section>
+
+      <TrainPackSheet
+        open={trainOpen}
+        onClose={() => setTrainOpen(false)}
+      />
 
       <PackDetailSheet
         open={Boolean(selectedStored)}

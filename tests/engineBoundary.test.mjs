@@ -195,6 +195,10 @@ test('lib/packs pure modules (excluding storage.ts and usePacksStore.ts) have no
   });
 
   assert.ok(pureFiles.length >= 6, 'lib/packs must contain pure source files');
+  const trainFiles = pureFiles.filter((f) =>
+    path.relative(ROOT, f).replace(/\\/g, '/').startsWith('lib/packs/train/')
+  );
+  assert.ok(trainFiles.length >= 6, 'lib/packs/train must contain pure source files');
 
   const importSpecRegex = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g;
   for (const file of pureFiles) {

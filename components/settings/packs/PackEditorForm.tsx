@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Plus, Trash2, X } from 'lucide-react';
 import { CORE_KNOWN_MODULE_IDS, lintPack } from '@/lib/packs/lint';
 import {
@@ -15,6 +15,10 @@ interface PackEditorFormProps {
   initialPack: PackV1;
   onSave: (pack: PackV1) => { ok: boolean; error?: string; errors?: string[] };
   onCancel: () => void;
+  submitLabel?: string;
+  hideFooter?: boolean;
+  formId?: string;
+  onDraftChange?: (pack: PackV1, dirty: boolean) => void;
 }
 
 const DURATION_CHOICES: { value: PackDuration; label: string }[] = [
@@ -31,7 +35,15 @@ const PACING_CHOICES: { value: PackPacing; label: string }[] = [
   { value: 'fast', label: 'Fast' },
 ];
 
-export function PackEditorForm({ initialPack, onSave, onCancel }: PackEditorFormProps) {
+export function PackEditorForm({
+  initialPack,
+  onSave,
+  onCancel,
+  submitLabel = 'Save changes',
+  hideFooter = false,
+  formId,
+  onDraftChange,
+}: PackEditorFormProps) {
   const [name, setName] = useState(initialPack.name);
   const [summary, setSummary] = useState(initialPack.summary);
   const [whenToUse, setWhenToUse] = useState(initialPack.whenToUse);
@@ -48,6 +60,9 @@ export function PackEditorForm({ initialPack, onSave, onCancel }: PackEditorForm
   const [avoid, setAvoid] = useState<string[]>([...initialPack.director.avoid]);
   const [avoidDraft, setAvoidDraft] = useState('');
   const [submitErrors, setSubmitErrors] = useState<string[]>([]);
+  const onDraftChangeRef = useRef(onDraftChange);
+  const initialJsonRef = useRef<string | null>(null);
+  const lastEmittedRef = useRef<string | null>(null);
 
   const candidatePack: PackV1 = useMemo(
     () => ({
@@ -84,6 +99,26 @@ export function PackEditorForm({ initialPack, onSave, onCancel }: PackEditorForm
     () => lintPack(candidatePack, CORE_KNOWN_MODULE_IDS),
     [candidatePack]
   );
+
+  const candidateJson = useMemo(() => JSON.stringify(candidatePack), [candidatePack]);
+
+  useEffect(() => {
+    onDraftChangeRef.current = onDraftChange;
+  }, [onDraftChange]);
+
+  useEffect(() => {
+    if (initialJsonRef.current === null) {
+      initialJsonRef.current = candidateJson;
+      lastEmittedRef.current = candidateJson;
+      return;
+    }
+    if (lastEmittedRef.current === candidateJson) return;
+    lastEmittedRef.current = candidateJson;
+    onDraftChangeRef.current?.(
+      JSON.parse(candidateJson) as PackV1,
+      candidateJson !== initialJsonRef.current
+    );
+  }, [candidateJson]);
 
   const handleAddPaletteColor = () => {
     if (palette.length >= 5) return;
@@ -130,7 +165,7 @@ export function PackEditorForm({ initialPack, onSave, onCancel }: PackEditorForm
   };
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-4">
+    <form id={formId} onSubmit={handleSubmit} className="space-y-4">
       <div className="space-y-1.5">
         <label htmlFor="pack-edit-name" className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--jx-text-3)]">
           Name
@@ -511,21 +546,23 @@ export function PackEditorForm({ initialPack, onSave, onCancel }: PackEditorForm
         </div>
       )}
 
-      <div className="grid grid-cols-2 gap-2.5 pt-2">
-        <button
-          type="button"
-          onClick={onCancel}
-          className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-medium text-[var(--jx-text)]"
-        >
-          Cancel
-        </button>
-        <button
-          type="submit"
-          className="min-h-[44px] px-4 rounded-xl jexra-gradient text-sm font-semibold"
-        >
-          Save changes
-        </button>
-      </div>
+      {!hideFooter && (
+        <div className="grid grid-cols-2 gap-2.5 pt-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-medium text-[var(--jx-text)]"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="min-h-[44px] px-4 rounded-xl jexra-gradient text-sm font-semibold"
+          >
+            {submitLabel}
+          </button>
+        </div>
+      )}
     </form>
   );
 }

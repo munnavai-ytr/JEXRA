@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   Film,
+  Layers,
   Pencil,
   Plus,
   RefreshCw,
@@ -17,6 +18,8 @@ import type { VideoPlan } from '@/lib/engine/plan';
 import type { StoredBuildMeta } from '@/lib/newProject/projectVideo';
 import { BottomSheetFrame } from '@/components/ai/BottomSheetFrame';
 import { ConfirmBottomSheet } from '@/components/settings/SettingsPrimitives';
+import { TrainPackSheet } from '@/components/settings/packs/TrainPackSheet';
+import { digestProjectForTraining } from '@/lib/packs/train/digest';
 import type {
   ElevenLabsConnectionMeta,
   SavedVoicePref,
@@ -136,6 +139,11 @@ export function PreviewStep({
   const [editWarnOpen, setEditWarnOpen] = useState(false);
   const [regenConfirmOpen, setRegenConfirmOpen] = useState(false);
   const [voiceCardSheetOpen, setVoiceCardSheetOpen] = useState(false);
+  const [trainSheetOpen, setTrainSheetOpen] = useState(false);
+  const videoDigest = useMemo(
+    () => (trainSheetOpen ? digestProjectForTraining(plan, spec) : undefined),
+    [trainSheetOpen, plan, spec]
+  );
   const busy = redoing || exporting;
   const shouldPausePreview =
     exporting ||
@@ -143,7 +151,8 @@ export function PreviewStep({
     redoSheetOpen ||
     editWarnOpen ||
     regenConfirmOpen ||
-    voiceCardSheetOpen;
+    voiceCardSheetOpen ||
+    trainSheetOpen;
 
   const safeSceneIdx = Math.min(selectedSceneIndex, Math.max(0, spec.scenes.length - 1));
   const selectedScene = spec.scenes[safeSceneIdx];
@@ -329,6 +338,16 @@ export function PreviewStep({
             <span>New idea</span>
           </button>
         </div>
+
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => setTrainSheetOpen(true)}
+          className="w-full min-h-[42px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+        >
+          <Layers className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+          <span>Save this style as a video type</span>
+        </button>
       </section>
 
       {/* Collapsible Build Report */}
@@ -503,6 +522,13 @@ export function PreviewStep({
           setRegenConfirmOpen(false);
           onRegenerateAll();
         }}
+      />
+
+      <TrainPackSheet
+        open={trainSheetOpen}
+        prefillDigest={videoDigest}
+        prefillTitle={plan.title}
+        onClose={() => setTrainSheetOpen(false)}
       />
     </div>
   );

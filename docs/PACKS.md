@@ -40,5 +40,11 @@ Packs are **untrusted input**. `parsePackFile` enforces a **64 KB** file limit, 
 2. Add it to `BUILTIN_PACKS` / `BUILTIN_STORED_PACKS` in `lib/packs/builtinPacks.ts`.
 3. Run `bun test tests/builtinPacks.test.mjs` — every built-in must pass schema + lint with **0 errors and 0 warnings**.
 
-## Next: F7b
-Train custom video-type packs inside the app from a short description, references, or a finished JEXRA video.
+## Training a video type (F7b)
+Users can create a `trained` pack inside **Settings → Video types → Train a new video type** (or from a finished video's **Save this style as a video type** button on Preview). Training always outputs validated `PackV1` data — never code.
+
+- **How it works**: **Teach** (description + up to 3 optional reference notes + optional finished-video digest) → **Review** (editable draft, AI-learned notes, prompt preview, up to 3 note-based refinements) → **Test** (runs `planVideo` on an editable sample idea and scores fit without saving a project) → **Save** (`origin: 'trained'`).
+- **What the AI sees**: untrusted inputs are wrapped in `<UNTRUSTED_*>` tags with angle brackets neutralized, paired with a compact summary of registered engine modules (`<= 2500` chars) and capped at **14,000** total prompt characters (references clip first).
+- **What is checked**: strict `PackDraftSchema`, `lintPack` (hard errors block, warnings shown in amber), `findVerbatimCopy` (blocks 8+ consecutive words copied from references/digests without echoing them), plus test scores (`duration ±25%`, pacing vs avg beat length, opening hook, structure shares `±12` pts, no on-screen text).
+- **AI call cost**: **1–2 calls** to train or refine (1 draft + at most 1 targeted repair), **1 call** to test.
+- **Promoting a trained pack to built-in**: open the pack in Settings → Video types → **Export** JSON, copy its `pack` object into a new file in `lib/packs/builtin/<name>.ts` (`origin: 'builtin'`), register it in `lib/packs/builtinPacks.ts`, and verify with `bun test tests/builtinPacks.test.mjs` (0 errors, 0 warnings).
