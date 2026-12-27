@@ -18,7 +18,12 @@ export interface RunExportFrameLoopInput<TFrame extends FrameLike> {
   signal?: AbortSignal;
   queueHighWater?: number;
   yieldEvery?: number;
-  renderFrame(index: number, t: number, timestampUs: number, durationUs: number): TFrame;
+  renderFrame(
+    index: number,
+    t: number,
+    timestampUs: number,
+    durationUs: number
+  ): TFrame | Promise<TFrame>;
   onProgress?: (done: number, total: number) => void;
   yieldTick: () => Promise<void>;
   onCleanup?: () => void;
@@ -71,7 +76,7 @@ export async function runExportFrameLoop<TFrame extends FrameLike>(
 
       const t = plan.frameTimes(i);
       const timestampUs = plan.timestampUs(i);
-      const frame = renderFrame(i, t, timestampUs, plan.frameDurationUs);
+      const frame = await renderFrame(i, t, timestampUs, plan.frameDurationUs);
 
       try {
         encoder.encode(frame, { keyFrame: i % plan.keyframeEvery === 0 });

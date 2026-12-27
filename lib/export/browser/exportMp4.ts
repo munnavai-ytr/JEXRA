@@ -1,10 +1,5 @@
 import type { ModuleRegistry, VideoSpec } from '@/lib/engine';
-import {
-  createVideoRenderer,
-  drawCaptions,
-  getCaptionDrawOptions,
-  type RenderLook,
-} from '@/lib/render3d';
+import { drawCaptions, getCaptionDrawOptions, type RenderLook } from '@/lib/render3d';
 import {
   applyGainAndLimit,
   packPlanarFloat32,
@@ -12,11 +7,23 @@ import {
   resampleLinear,
   splitIntoChunks,
 } from '../audioMix';
+import type { CopyStrategyId } from '../chain';
 import { classifyExportRuntimeError, ExportError } from '../errors';
 import { runExportFrameLoop } from '../loop';
 import { fallbackExportTier, planExport, type ExportTier } from '../plan';
+import {
+  formatProbeSummary,
+  SENTINEL_INTERVAL,
+  shouldFailSentinels,
+  type ProbeClassification,
+} from '../probe';
 import { recordExportTimings } from './calibrate';
-import { pickAudioEncoderConfig, pickVideoEncoderConfig } from './support';
+import { createExportFrameSource, runSerializedGpuWork } from './frameSource';
+import {
+  getUserAgentFamily,
+  pickAudioEncoderConfig,
+  pickVideoEncoderConfig,
+} from './support';
 
 export type ExportPhase = 'preparing' | 'rendering' | 'audio' | 'finishing';
 
@@ -40,6 +47,24 @@ export interface ExportMp4Input {
   onProgress?: (p: ExportProgress) => void;
 }
 
+export interface ExportDiagnostics {
+  strategy: CopyStrategyId | 'none';
+  probeText: string;
+  tier: ExportTier;
+  resolution: string;
+  fps: number;
+  frames: number;
+  videoCodec: string;
+  hardwareAcceleration: string;
+  audioCodec: 'aac' | 'opus' | 'none';
+  muxerBytes: number;
+  measuredRenderMs: number;
+  measuredEncodeMs: number;
+  uaFamily: string;
+  fallbacks: string[];
+  summaryText: string;
+}
+
 export interface ExportMp4Result {
   blob: Blob;
   width: number;
@@ -52,12 +77,31 @@ export interface ExportMp4Result {
   audioMissing: boolean;
   measuredRenderMs: number;
   measuredEncodeMs: number;
+  verifiedPictureOk: boolean;
+  diagnostics: ExportDiagnostics;
 }
 
 function yieldTick(): Promise<void> {
   return new Promise((resolve) => {
     window.setTimeout(resolve, 0);
   });
+}
+
+function formatDiagnosticsSummary(d: Omit<ExportDiagnostics, 'summaryText'>): string {
+  const lines = [
+    `strategy: ${d.strategy}`,
+    `probe: ${d.probeText}`,
+    `tier: ${d.tier} (${d.resolution} @ ${d.fps} fps, ${d.frames} frames)`,
+    `video: ${d.videoCodec} (${d.hardwareAcceleration})`,
+    `audio: ${d.audioCodec}`,
+    `muxerBytes: ${d.muxerBytes}`,
+    `timing: render=${d.measuredRenderMs.toFixed(1)}ms encode=${d.measuredEncodeMs.toFixed(1)}ms`,
+    `browser: ${d.uaFamily}`,
+  ];
+  if (d.fallbacks.length > 0) {
+    lines.push(`fallbacks: ${d.fallbacks.join(' -> ')}`);
+  }
+  return lines.join('\n');
 }
 
 function decodeAudioBuffer(ctx: AudioContext, buf: ArrayBuffer): Promise<AudioBuffer> {
@@ -84,20 +128,6 @@ function decodeAudioBuffer(ctx: AudioContext, buf: ArrayBuffer): Promise<AudioBu
   });
 }
 
-function createCompositeCanvas(width: number, height: number): {
-  canvas: OffscreenCanvas | HTMLCanvasElement;
-  ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null;
-} {
-  if (typeof OffscreenCanvas !== 'undefined') {
-    const oc = new OffscreenCanvas(width, height);
-    return { canvas: oc, ctx: oc.getContext('2d') };
-  }
-  const el = document.createElement('canvas');
-  el.width = width;
-  el.height = height;
-  return { canvas: el, ctx: el.getContext('2d') };
-}
-
 async function warmCaptionFonts(
   ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null,
   spec: VideoSpec,
@@ -114,7 +144,11 @@ async function warmCaptionFonts(
   if (!ctx) return;
   const sampleText =
     spec.captions.words?.find((w) => w.text.trim().length > 0)?.text ?? 'Sample বাংলা';
-  drawCaptions(ctx, [{ text: sampleText, progress: 1, wordIndex: 0 }], getCaptionDrawOptions(width, height, spec));
+  drawCaptions(
+    ctx,
+    [{ text: sampleText, progress: 1, wordIndex: 0 }],
+    getCaptionDrawOptions(width, height, spec)
+  );
   ctx.clearRect(0, 0, width, height);
 }
 
@@ -193,7 +227,10 @@ async function runSingleTierExport(
 
   const videoSupport = await pickVideoEncoderConfig(plan);
   if (!videoSupport) {
-    throw new ExportError('encoder_config', `No supported H.264 encoder for ${plan.width}x${plan.height}`);
+    throw new ExportError(
+      'encoder_config',
+      `No supported H.264 encoder for ${plan.width}x${plan.height}`
+    );
   }
   if (signal?.aborted) {
     throw new ExportError('cancelled');
@@ -246,217 +283,283 @@ async function runSingleTierExport(
       : {}),
   });
 
-  let videoEncoder: VideoEncoder | null = null;
-  let audioEncoder: AudioEncoder | null = null;
-  let videoError: unknown = null;
-  let audioError: unknown = null;
-
-  const glCanvas = document.createElement('canvas');
-  glCanvas.width = plan.width;
-  glCanvas.height = plan.height;
-  let renderer: ReturnType<typeof createVideoRenderer> | null = null;
-  const { canvas: compCanvas, ctx: compCtx } = createCompositeCanvas(plan.width, plan.height);
-  const captionOpts = getCaptionDrawOptions(plan.width, plan.height, spec);
-
-  const handleContextLost = (e: Event) => {
-    e.preventDefault();
-    videoError = new ExportError('context_lost');
-  };
-  glCanvas.addEventListener('webglcontextlost', handleContextLost);
-
-  let measuredRenderMs = 0;
-  let measuredEncodeMs = 0;
-
-  try {
-    renderer = createVideoRenderer({
-      canvas: glCanvas,
-      registry,
-      quality: tier,
-      look,
-    });
-    renderer.setSpec(spec);
-    renderer.resize(plan.width, plan.height, 1);
-
-    await warmCaptionFonts(compCtx, spec, plan.width, plan.height);
+  return runSerializedGpuWork(async () => {
     if (signal?.aborted) {
       throw new ExportError('cancelled');
     }
 
-    videoEncoder = new VideoEncoder({
-      output: (chunk, meta) => {
-        muxer.addVideoChunk(chunk, meta);
-      },
-      error: (err) => {
-        videoError = classifyExportRuntimeError(err);
-      },
-    });
+    let videoEncoder: VideoEncoder | null = null;
+    let audioEncoder: AudioEncoder | null = null;
+    let videoError: unknown = null;
+    let audioError: unknown = null;
+    let source: Awaited<ReturnType<typeof createExportFrameSource>> | null = null;
+
+    let measuredRenderMs = 0;
+    let measuredEncodeMs = 0;
+    let blankSentinels = 0;
+    let totalSentinels = 0;
+    let usedStrategy: CopyStrategyId | 'none' = 'none';
+    let fallbacks: string[] = fellBackFrom ? [`tier_fallback:${fellBackFrom}->${tier}`] : [];
+    let firstProbe: ProbeClassification | null = null;
+    let midProbe: ProbeClassification | null = null;
+
+    const buildDiagnostics = (muxerBytes: number): ExportDiagnostics => {
+      const probeText =
+        firstProbe && midProbe
+          ? `first=${formatProbeSummary(firstProbe)} mid=${formatProbeSummary(midProbe)} blankSentinels=${blankSentinels}/${totalSentinels}`
+          : `blankSentinels=${blankSentinels}/${totalSentinels}`;
+      const base: Omit<ExportDiagnostics, 'summaryText'> = {
+        strategy: usedStrategy,
+        probeText,
+        tier,
+        resolution: `${plan.width}x${plan.height}`,
+        fps: plan.fps,
+        frames: plan.frames,
+        videoCodec: videoSupport.codec,
+        hardwareAcceleration: videoSupport.hardwareAcceleration,
+        audioCodec: preparedAudio ? preparedAudio.muxerCodec : 'none',
+        muxerBytes,
+        measuredRenderMs,
+        measuredEncodeMs,
+        uaFamily: getUserAgentFamily(),
+        fallbacks,
+      };
+      return {
+        ...base,
+        summaryText: formatDiagnosticsSummary(base),
+      };
+    };
+
     try {
-      videoEncoder.configure(videoSupport.config);
-    } catch (err) {
-      throw new ExportError('encoder_config', err instanceof Error ? err.message : undefined);
-    }
-
-    const startMs = performance.now();
-    let renderSumMs = 0;
-
-    await runExportFrameLoop({
-      plan,
-      encoder: videoEncoder,
-      signal,
-      yieldTick,
-      getEncoderError: () => {
-        if (renderer?.contextLost) return new ExportError('context_lost');
-        return videoError;
-      },
-      renderFrame: (_idx, t, timestampUs, durationUs) => {
-        const r0 = performance.now();
-        const frame = renderer!.renderAt(t);
-        if (compCtx) {
-          compCtx.drawImage(glCanvas, 0, 0, plan.width, plan.height);
-          drawCaptions(compCtx, frame.caption, captionOpts);
-        }
-        renderSumMs += performance.now() - r0;
-        return new VideoFrame(compCanvas as CanvasImageSource, {
-          timestamp: timestampUs,
-          duration: durationUs,
-        });
-      },
-      onProgress: (done, total) => {
-        const elapsedSec = Math.max(0.05, (performance.now() - startMs) / 1000);
-        const rate = done / elapsedSec;
-        const remaining = total - done;
-        const etaSec = rate > 0 ? Math.ceil(remaining / rate) : null;
-        const videoShare = preparedAudio ? 0.82 : 0.92;
-        onProgress?.({
-          phase: 'rendering',
-          done,
-          total,
-          ratio: 0.05 + (done / Math.max(1, total)) * videoShare,
-          etaSec,
-        });
-      },
-    });
-
-    await videoEncoder.flush();
-    if (videoError) throw videoError;
-
-    const totalLoopMs = Math.max(1, performance.now() - startMs);
-    measuredRenderMs = renderSumMs / Math.max(1, plan.frames);
-    measuredEncodeMs = Math.max(0, (totalLoopMs - renderSumMs) / Math.max(1, plan.frames));
-
-    // Encode voice audio track in 1 s chunks
-    if (preparedAudio) {
-      if (signal?.aborted) throw new ExportError('cancelled');
-      onProgress?.({ phase: 'audio', done: 0, total: 1, ratio: 0.88, etaSec: 2 });
-
-      audioEncoder = new AudioEncoder({
-        output: (chunk, meta) => {
-          muxer.addAudioChunk(chunk, meta);
-        },
-        error: (err) => {
-          audioError = classifyExportRuntimeError(err);
+      source = await createExportFrameSource({
+        spec,
+        registry,
+        tier,
+        width: plan.width,
+        height: plan.height,
+        look,
+        signal,
+        onContextLost: () => {
+          videoError = new ExportError('context_lost');
         },
       });
-      audioEncoder.configure(preparedAudio.encoderConfig);
 
-      const channelChunks = preparedAudio.channels.map((ch) =>
-        splitIntoChunks(ch, preparedAudio!.sampleRate, 1)
-      );
-      const chunkCount = channelChunks[0]?.length ?? 0;
-      let frameCursor = 0;
+      usedStrategy = source.strategy;
+      firstProbe = source.initialProbes.first;
+      midProbe = source.initialProbes.mid;
+      if (source.fallbacks.length > 0) {
+        fallbacks = [...fallbacks, ...source.fallbacks];
+      }
 
-      for (let i = 0; i < chunkCount; i += 1) {
-        if (signal?.aborted) throw new ExportError('cancelled');
-        if (audioError) throw audioError;
+      await warmCaptionFonts(source.compCtx, spec, plan.width, plan.height);
+      if (signal?.aborted) {
+        throw new ExportError('cancelled');
+      }
 
-        const slicePerChannel = channelChunks.map((cc) => cc[i]);
-        const numberOfFrames = slicePerChannel[0].length;
-        const planar = packPlanarFloat32(slicePerChannel);
-        const timestampUs = Math.round((frameCursor * 1_000_000) / preparedAudio.sampleRate);
+      videoEncoder = new VideoEncoder({
+        output: (chunk, meta) => {
+          muxer.addVideoChunk(chunk, meta);
+        },
+        error: (err) => {
+          videoError = classifyExportRuntimeError(err);
+        },
+      });
+      try {
+        videoEncoder.configure(videoSupport.config);
+      } catch (err) {
+        throw new ExportError('encoder_config', err instanceof Error ? err.message : undefined);
+      }
 
-        const audioBuf = new ArrayBuffer(planar.byteLength);
-        new Uint8Array(audioBuf).set(
-          new Uint8Array(planar.buffer, planar.byteOffset, planar.byteLength)
+      const startMs = performance.now();
+      let renderSumMs = 0;
+
+      await runExportFrameLoop({
+        plan,
+        encoder: videoEncoder,
+        signal,
+        yieldTick,
+        getEncoderError: () => videoError,
+        renderFrame: async (idx, t, timestampUs, durationUs) => {
+          const r0 = performance.now();
+          const isSentinel = idx % SENTINEL_INTERVAL === 0;
+          const rendered = await source!.renderFrame(t, {
+            drawCaptions: true,
+            sampleSentinel: isSentinel,
+          });
+          if (isSentinel && rendered.sentinelBlank !== null) {
+            totalSentinels += 1;
+            if (rendered.sentinelBlank) {
+              blankSentinels += 1;
+            }
+          }
+          renderSumMs += performance.now() - r0;
+          return new VideoFrame(rendered.canvas, {
+            timestamp: timestampUs,
+            duration: durationUs,
+          });
+        },
+        onProgress: (done, total) => {
+          const elapsedSec = Math.max(0.05, (performance.now() - startMs) / 1000);
+          const rate = done / elapsedSec;
+          const remaining = total - done;
+          const etaSec = rate > 0 ? Math.ceil(remaining / rate) : null;
+          const videoShare = preparedAudio ? 0.82 : 0.92;
+          onProgress?.({
+            phase: 'rendering',
+            done,
+            total,
+            ratio: 0.05 + (done / Math.max(1, total)) * videoShare,
+            etaSec,
+          });
+        },
+      });
+
+      await videoEncoder.flush();
+      if (videoError) throw videoError;
+
+      const totalLoopMs = Math.max(1, performance.now() - startMs);
+      measuredRenderMs = renderSumMs / Math.max(1, plan.frames);
+      measuredEncodeMs = Math.max(0, (totalLoopMs - renderSumMs) / Math.max(1, plan.frames));
+
+      // Mid-export blank collapse check: never deliver an empty file as success
+      const initialNonBlank = !firstProbe.blank || !midProbe.blank;
+      if (shouldFailSentinels(blankSentinels, totalSentinels, initialNonBlank)) {
+        const diag = buildDiagnostics(0);
+        throw new ExportError(
+          'render_blank',
+          `Export sentinels failed (${blankSentinels}/${totalSentinels} blank)`,
+          diag.summaryText
         );
-        const audioData = new AudioData({
-          format: 'f32-planar',
-          sampleRate: preparedAudio.sampleRate,
-          numberOfFrames,
-          numberOfChannels: preparedAudio.numberOfChannels,
-          timestamp: timestampUs,
-          data: audioBuf,
+      }
+
+      // Encode voice audio track in 1 s chunks
+      if (preparedAudio) {
+        if (signal?.aborted) throw new ExportError('cancelled');
+        onProgress?.({ phase: 'audio', done: 0, total: 1, ratio: 0.88, etaSec: 2 });
+
+        audioEncoder = new AudioEncoder({
+          output: (chunk, meta) => {
+            muxer.addAudioChunk(chunk, meta);
+          },
+          error: (err) => {
+            audioError = classifyExportRuntimeError(err);
+          },
         });
-        try {
-          audioEncoder.encode(audioData);
-        } finally {
-          audioData.close();
+        audioEncoder.configure(preparedAudio.encoderConfig);
+
+        const channelChunks = preparedAudio.channels.map((ch) =>
+          splitIntoChunks(ch, preparedAudio!.sampleRate, 1)
+        );
+        const chunkCount = channelChunks[0]?.length ?? 0;
+        let frameCursor = 0;
+
+        for (let i = 0; i < chunkCount; i += 1) {
+          if (signal?.aborted) throw new ExportError('cancelled');
+          if (audioError) throw audioError;
+
+          const slicePerChannel = channelChunks.map((cc) => cc[i]);
+          const numberOfFrames = slicePerChannel[0].length;
+          const planar = packPlanarFloat32(slicePerChannel);
+          const timestampUs = Math.round((frameCursor * 1_000_000) / preparedAudio.sampleRate);
+
+          const audioBuf = new ArrayBuffer(planar.byteLength);
+          new Uint8Array(audioBuf).set(
+            new Uint8Array(planar.buffer, planar.byteOffset, planar.byteLength)
+          );
+          const audioData = new AudioData({
+            format: 'f32-planar',
+            sampleRate: preparedAudio.sampleRate,
+            numberOfFrames,
+            numberOfChannels: preparedAudio.numberOfChannels,
+            timestamp: timestampUs,
+            data: audioBuf,
+          });
+          try {
+            audioEncoder.encode(audioData);
+          } finally {
+            audioData.close();
+          }
+          frameCursor += numberOfFrames;
+          onProgress?.({
+            phase: 'audio',
+            done: i + 1,
+            total: chunkCount,
+            ratio: 0.88 + ((i + 1) / Math.max(1, chunkCount)) * 0.08,
+            etaSec: 1,
+          });
+          await yieldTick();
         }
-        frameCursor += numberOfFrames;
-        onProgress?.({
-          phase: 'audio',
-          done: i + 1,
-          total: chunkCount,
-          ratio: 0.88 + ((i + 1) / Math.max(1, chunkCount)) * 0.08,
-          etaSec: 1,
-        });
-        await yieldTick();
+
+        await audioEncoder.flush();
+        if (audioError) throw audioError;
       }
 
-      await audioEncoder.flush();
-      if (audioError) throw audioError;
-    }
+      if (signal?.aborted) throw new ExportError('cancelled');
+      onProgress?.({ phase: 'finishing', done: 1, total: 1, ratio: 0.98, etaSec: 0 });
+      await yieldTick();
 
-    if (signal?.aborted) throw new ExportError('cancelled');
-    onProgress?.({ phase: 'finishing', done: 1, total: 1, ratio: 0.98, etaSec: 0 });
-    await yieldTick();
+      muxer.finalize();
+      const blob = new Blob([target.buffer], { type: 'video/mp4' });
+      const diagnostics = buildDiagnostics(blob.size);
 
-    muxer.finalize();
-    const blob = new Blob([target.buffer], { type: 'video/mp4' });
+      console.info(
+        `[jexra-export] ok strategy=${diagnostics.strategy} tier=${diagnostics.tier} size=${blob.size} renderMs=${measuredRenderMs.toFixed(1)} encodeMs=${measuredEncodeMs.toFixed(1)} sentinels=${blankSentinels}/${totalSentinels} codec=${diagnostics.videoCodec}`
+      );
 
-    recordExportTimings(tier, measuredRenderMs, measuredEncodeMs);
+      recordExportTimings(tier, measuredRenderMs, measuredEncodeMs);
 
-    return {
-      blob,
-      width: plan.width,
-      height: plan.height,
-      fps: plan.fps,
-      durationSec: plan.durationSec,
-      qualityUsed: tier,
-      fellBackFrom,
-      audioCodec: preparedAudio ? preparedAudio.muxerCodec : null,
-      audioMissing,
-      measuredRenderMs,
-      measuredEncodeMs,
-    };
-  } finally {
-    glCanvas.removeEventListener('webglcontextlost', handleContextLost);
-    if (videoEncoder) {
-      try {
-        if (videoEncoder.state !== 'closed') videoEncoder.close();
-      } catch {
-        // ignore
+      return {
+        blob,
+        width: plan.width,
+        height: plan.height,
+        fps: plan.fps,
+        durationSec: plan.durationSec,
+        qualityUsed: tier,
+        fellBackFrom,
+        audioCodec: preparedAudio ? preparedAudio.muxerCodec : null,
+        audioMissing,
+        measuredRenderMs,
+        measuredEncodeMs,
+        verifiedPictureOk: true,
+        diagnostics,
+      };
+    } catch (err) {
+      const classified = err instanceof ExportError ? err : classifyExportRuntimeError(err);
+      const diag = buildDiagnostics(0);
+      if (classified.kind !== 'cancelled') {
+        console.info(
+          `[jexra-export] fail kind=${classified.kind} strategy=${diag.strategy} tier=${diag.tier} sentinels=${blankSentinels}/${totalSentinels} fallbacks=${diag.fallbacks.join('|') || 'none'}`
+        );
       }
-    }
-    if (audioEncoder) {
-      try {
-        if (audioEncoder.state !== 'closed') audioEncoder.close();
-      } catch {
-        // ignore
+      if (!classified.diagnostics && classified.kind !== 'cancelled') {
+        throw new ExportError(classified.kind, classified.message, diag.summaryText);
       }
+      throw classified;
+    } finally {
+      if (videoEncoder) {
+        try {
+          if (videoEncoder.state !== 'closed') videoEncoder.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (audioEncoder) {
+        try {
+          if (audioEncoder.state !== 'closed') audioEncoder.close();
+        } catch {
+          // ignore
+        }
+      }
+      source?.dispose();
     }
-    renderer?.dispose();
-    glCanvas.width = 0;
-    glCanvas.height = 0;
-    if ('width' in compCanvas) {
-      compCanvas.width = 0;
-      compCanvas.height = 0;
-    }
-  }
+  });
 }
 
 /**
- * Full in-browser MP4 export pipeline with automatic one-step resolution fallback
- * (1080p -> 720p -> 540p) when encoder configuration fails on a device.
+ * Full in-browser MP4 export pipeline with:
+ * - Self-verifying 4-strategy WebGL -> 2D copy chain (`S1 -> S2 -> S3 -> S4`)
+ * - Periodic mid-export blank sentinels (never delivers a blank file)
+ * - Automatic one-step resolution fallback (`1080p -> 720p -> 540p`) on encoder config error
  */
 export async function exportVideoToMp4(input: ExportMp4Input): Promise<ExportMp4Result> {
   try {

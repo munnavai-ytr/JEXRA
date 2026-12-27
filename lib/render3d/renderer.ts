@@ -595,6 +595,10 @@ export function createVideoRenderer(
       }
     },
 
+    getContext(): WebGL2RenderingContext | null {
+      return disposed || contextLost ? null : gl;
+    },
+
     resize(cssW: number, cssH: number) {
       // Internal resolution comes strictly from quality tier; canvas CSS scales maintaining 9:16
       if (cssW <= 0 || cssH <= 0 || disposed) return;

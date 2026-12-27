@@ -69,6 +69,7 @@ export interface VideoRenderer {
   setSpec(spec: VideoSpec): void;
   renderAt(t: number): FrameState;
   syncGpu(): void;
+  getContext(): WebGL2RenderingContext | null;
   resize(cssW: number, cssH: number, dpr?: number): void;
   setQuality(q: RenderQuality): void;
   setLook(l: RenderLook): void;

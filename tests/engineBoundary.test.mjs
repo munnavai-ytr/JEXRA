@@ -122,7 +122,7 @@ test('lib/export pure modules (excluding browser/) have no DOM, Date, Math.rando
     .filter((entry) => entry.isFile() && /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(entry.name))
     .map((entry) => path.join(EXPORT_DIR, entry.name));
 
-  assert.ok(topFiles.length >= 6, 'lib/export must contain pure source files');
+  assert.ok(topFiles.length >= 8, 'lib/export must contain pure source files');
 
   const forbiddenExportImports = [
     /mp4-muxer/,

@@ -12,3 +12,5 @@ export * from './audioMix';
 export * from './errors';
 export * from './fileName';
 export * from './loop';
+export * from './probe';
+export * from './chain';

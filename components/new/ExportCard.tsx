@@ -3,9 +3,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   Download,
   Film,
   Loader2,
@@ -50,6 +52,8 @@ interface ExportDoneInfo {
   audioCodec: 'aac' | 'opus' | null;
   audioMissing: boolean;
   canShareFile: boolean;
+  verifiedPictureOk: boolean;
+  diagnosticsText: string;
 }
 
 function formatBytes(bytes: number): string {
@@ -109,6 +113,8 @@ export function ExportCard({
   const [wentBackground, setWentBackground] = useState(false);
   const [error, setError] = useState<DescribedExportError | null>(null);
   const [doneInfo, setDoneInfo] = useState<ExportDoneInfo | null>(null);
+  const [showDetails, setShowDetails] = useState(false);
+  const [copiedDiag, setCopiedDiag] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const calAbortRef = useRef<AbortController | null>(null);
@@ -277,6 +283,8 @@ export function ExportCard({
       calAbortRef.current?.abort();
       setCalibrating(false);
       setError(null);
+      setShowDetails(false);
+      setCopiedDiag(false);
       setWentBackground(false);
       revokeDoneUrl();
       setDoneInfo(null);
@@ -353,6 +361,8 @@ export function ExportCard({
           audioCodec: result.audioCodec,
           audioMissing: result.audioMissing,
           canShareFile: checkCanShareFile(file),
+          verifiedPictureOk: result.verifiedPictureOk,
+          diagnosticsText: result.diagnostics.summaryText,
         });
         setExpanded(true);
 
@@ -365,6 +375,8 @@ export function ExportCard({
         });
         setEstimateText(formatEstimateRange(est.lowSec, est.highSec));
       } catch (err) {
+        revokeDoneUrl();
+        setDoneInfo(null);
         const desc = describeExportError(err, { quality: targetTier });
         if (desc) {
           setError(desc);
@@ -410,15 +422,27 @@ export function ExportCard({
     }
   };
 
-  const handleErrorAction = () => {
-    if (!error?.action) {
+  const handleErrorAction = (actionLabel: string | null | undefined) => {
+    if (!actionLabel) {
       setError(null);
       return;
     }
-    if (error.action.includes('720p')) {
+    if (actionLabel.includes('720p')) {
       void handleStartExport('medium');
     } else {
       void handleStartExport(quality);
+    }
+  };
+
+  const handleCopyDiagnostics = async (text: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        setCopiedDiag(true);
+        window.setTimeout(() => setCopiedDiag(false), 1800);
+      }
+    } catch {
+      // ignore clipboard errors
     }
   };
 
@@ -470,6 +494,11 @@ export function ExportCard({
               {doneInfo.width}×{doneInfo.height} · {doneInfo.fps} fps
               {doneInfo.audioCodec === 'opus' ? ' · audio encoded as Opus' : ''}
             </p>
+            {doneInfo.verifiedPictureOk && (
+              <p className="text-[11px] font-medium text-[var(--jx-accent)]">
+                Checked: picture OK
+              </p>
+            )}
             {doneInfo.fellBackFrom && (
               <p className="text-[11px] text-amber-600 dark:text-amber-400">
                 Adjusted to {doneInfo.width}×{doneInfo.height} for this device.
@@ -479,6 +508,47 @@ export function ExportCard({
               <p className="text-[11px] text-amber-600 dark:text-amber-400">
                 Voice file wasn&apos;t on this device — exported without sound.
               </p>
+            )}
+            {doneInfo.diagnosticsText && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  aria-expanded={showDetails}
+                  onClick={() => setShowDetails((prev) => !prev)}
+                  className="min-h-[32px] text-[11px] font-medium text-[var(--jx-text-3)] inline-flex items-center gap-1"
+                >
+                  <span>Details</span>
+                  {showDetails ? (
+                    <ChevronUp className="w-3 h-3" />
+                  ) : (
+                    <ChevronDown className="w-3 h-3" />
+                  )}
+                </button>
+                {showDetails && (
+                  <div className="mt-1.5 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] p-2.5 space-y-2">
+                    <pre className="text-[10px] font-mono text-[var(--jx-text-2)] whitespace-pre-wrap break-all leading-relaxed">
+                      {doneInfo.diagnosticsText}
+                    </pre>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyDiagnostics(doneInfo.diagnosticsText)}
+                      className="min-h-[32px] px-2.5 rounded-md bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[11px] font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5"
+                    >
+                      {copiedDiag ? (
+                        <>
+                          <Check className="w-3 h-3 text-[var(--jx-accent)]" />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" />
+                          <span>Copy details</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
+              </div>
             )}
           </div>
 
@@ -516,6 +586,7 @@ export function ExportCard({
                 onClick={() => {
                   revokeDoneUrl();
                   setDoneInfo(null);
+                  setShowDetails(false);
                 }}
                 className="min-h-[46px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-medium text-[var(--jx-text)] inline-flex items-center justify-center gap-2"
               >
@@ -530,6 +601,7 @@ export function ExportCard({
               onClick={() => {
                 revokeDoneUrl();
                 setDoneInfo(null);
+                setShowDetails(false);
               }}
               className="w-full min-h-[40px] text-xs font-medium text-[var(--jx-text-2)]"
             >
@@ -601,14 +673,68 @@ export function ExportCard({
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                 <p className="leading-relaxed">{error.message}</p>
               </div>
-              {error.action && (
-                <button
-                  type="button"
-                  onClick={handleErrorAction}
-                  className="min-h-[40px] px-3 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)]"
-                >
-                  {error.action}
-                </button>
+              {(error.action || error.secondaryAction) && (
+                <div className="flex flex-wrap gap-2">
+                  {error.action && (
+                    <button
+                      type="button"
+                      onClick={() => handleErrorAction(error.action)}
+                      className="min-h-[40px] px-3 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)]"
+                    >
+                      {error.action}
+                    </button>
+                  )}
+                  {error.secondaryAction && (
+                    <button
+                      type="button"
+                      onClick={() => handleErrorAction(error.secondaryAction)}
+                      className="min-h-[40px] px-3 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)]"
+                    >
+                      {error.secondaryAction}
+                    </button>
+                  )}
+                </div>
+              )}
+              {error.diagnostics && (
+                <div>
+                  <button
+                    type="button"
+                    aria-expanded={showDetails}
+                    onClick={() => setShowDetails((prev) => !prev)}
+                    className="min-h-[32px] text-[11px] font-medium text-[var(--jx-text-3)] inline-flex items-center gap-1"
+                  >
+                    <span>Details</span>
+                    {showDetails ? (
+                      <ChevronUp className="w-3 h-3" />
+                    ) : (
+                      <ChevronDown className="w-3 h-3" />
+                    )}
+                  </button>
+                  {showDetails && (
+                    <div className="mt-1.5 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] p-2.5 space-y-2">
+                      <pre className="text-[10px] font-mono text-[var(--jx-text-2)] whitespace-pre-wrap break-all leading-relaxed">
+                        {error.diagnostics}
+                      </pre>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyDiagnostics(error.diagnostics!)}
+                        className="min-h-[32px] px-2.5 rounded-md bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[11px] font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5"
+                      >
+                        {copiedDiag ? (
+                          <>
+                            <Check className="w-3 h-3 text-[var(--jx-accent)]" />
+                            <span>Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            <span>Copy details</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           )}

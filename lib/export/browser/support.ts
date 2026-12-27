@@ -2,6 +2,7 @@ import type { ExportPlan } from '../plan';
 
 export interface SelectedVideoConfig {
   codec: string;
+  hardwareAcceleration: HardwareAcceleration;
   config: VideoEncoderConfig;
 }
 
@@ -12,6 +13,33 @@ export interface SelectedAudioConfig {
   numberOfChannels: number;
   bitrate: number;
   config: AudioEncoderConfig;
+}
+
+/**
+ * Extracts a short, privacy-safe browser/platform family label (e.g. "Chrome 131 Android")
+ * for export diagnostics without exposing the full User-Agent string.
+ */
+export function getUserAgentFamily(ua?: string): string {
+  const raw = ua ?? (typeof navigator !== 'undefined' ? navigator.userAgent : '');
+  if (!raw) return 'unknown';
+
+  const isAndroid = /Android/i.test(raw);
+  const isIOS = /iPhone|iPad|iPod/i.test(raw);
+  const os = isAndroid ? 'Android' : isIOS ? 'iOS' : /Windows/i.test(raw) ? 'Windows' : /Mac OS/i.test(raw) ? 'macOS' : 'Linux';
+
+  const edgeMatch = /EdgA?\/(\d+)/i.exec(raw);
+  if (edgeMatch) return `Edge ${edgeMatch[1]} ${os}`;
+
+  const chromeMatch = /(?:Chrome|CriOS)\/(\d+)/i.exec(raw);
+  if (chromeMatch) return `Chrome ${chromeMatch[1]} ${os}`;
+
+  const firefoxMatch = /(?:Firefox|FxiOS)\/(\d+)/i.exec(raw);
+  if (firefoxMatch) return `Firefox ${firefoxMatch[1]} ${os}`;
+
+  const safariMatch = /Version\/(\d+).*Safari/i.exec(raw);
+  if (safariMatch) return `Safari ${safariMatch[1]} ${os}`;
+
+  return `Browser ${os}`;
 }
 
 export function hasWebCodecsVideo(): boolean {
@@ -57,7 +85,7 @@ export async function pickVideoEncoderConfig(
       try {
         const res = await VideoEncoder.isConfigSupported(candidate);
         if (res.supported) {
-          return { codec, config: res.config ?? candidate };
+          return { codec, hardwareAcceleration, config: res.config ?? candidate };
         }
       } catch {
         // Try next codec candidate

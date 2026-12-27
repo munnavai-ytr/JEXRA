@@ -137,6 +137,7 @@ export function VideoPreviewPlayer({
   const mutedRef = useRef<boolean>(effectiveMuted);
   const audioErrorRef = useRef<boolean>(false);
   const audioBlockedRef = useRef<boolean>(false);
+  const forcePauseRef = useRef<boolean>(forcePause);
 
   // Default internal clock state (used when `clock` prop is not provided)
   const timeRef = useRef<number>(0);
@@ -172,10 +173,12 @@ export function VideoPreviewPlayer({
   }, [playing]);
 
   useEffect(() => {
+    forcePauseRef.current = forcePause;
     if (!forcePause) return;
     if (audioRef.current && !audioRef.current.paused) {
       audioRef.current.pause();
     }
+    clockRef.current?.pause();
     if (playingRef.current) {
       playingRef.current = false;
       Promise.resolve().then(() => setPlaying(false));
@@ -361,6 +364,7 @@ export function VideoPreviewPlayer({
 
   const paintFrame = useCallback(
     (t: number, measureMs: boolean) => {
+      if (forcePauseRef.current) return;
       const renderer = rendererRef.current;
       if (!renderer) return;
 
@@ -610,7 +614,7 @@ export function VideoPreviewPlayer({
 
   // Main requestAnimationFrame loop
   useEffect(() => {
-    if (!playing || initError) {
+    if (!playing || initError || forcePause) {
       lastFrameTsRef.current = null;
       return;
     }
@@ -618,7 +622,7 @@ export function VideoPreviewPlayer({
     let rafId = 0;
 
     const tick = (ts: number) => {
-      if (!playingRef.current) return;
+      if (!playingRef.current || forcePauseRef.current) return;
 
       const dur = Math.max(0.001, specRef.current.meta.durationSec);
       const extClock = clockRef.current;
@@ -706,12 +710,13 @@ export function VideoPreviewPlayer({
       window.cancelAnimationFrame(rafId);
       lastFrameTsRef.current = null;
     };
-  }, [playing, initError, paintFrame, playAudioForTime, seekAudioTo]);
+  }, [playing, initError, forcePause, paintFrame, playAudioForTime, seekAudioTo]);
 
   const durationSec = Math.max(0.05, spec.meta.durationSec);
   const clampedTime = Math.min(durationSec, Math.max(0, currentTime));
 
   const handleTogglePlay = useCallback(() => {
+    if (forcePauseRef.current) return;
     const next = !playingRef.current;
     if (next) {
       if (timeRef.current >= specRef.current.meta.durationSec - 0.001) {
@@ -730,6 +735,7 @@ export function VideoPreviewPlayer({
 
   const handleScrub = useCallback(
     (nextT: number) => {
+      if (forcePauseRef.current) return;
       const clamped = Math.min(specRef.current.meta.durationSec, Math.max(0, nextT));
       timeRef.current = clamped;
       clockRef.current?.seek(clamped);
