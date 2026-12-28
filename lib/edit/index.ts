@@ -8,3 +8,5 @@ export * from './captionOps';
 export * from './fixContext';
 export * from './changeLog';
 export * from './userReport';
+export * from './noop';
+export * from './patchOps';

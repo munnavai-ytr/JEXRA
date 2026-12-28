@@ -1,5 +1,12 @@
 import { z } from 'zod';
 import type { VideoPlan } from '@/lib/engine/plan';
+import {
+  CAPTION_COLORS,
+  CAPTION_POSITIONS,
+  CAPTION_SIZES,
+  MAX_CAPTION_STYLE_ID_LEN,
+} from '@/lib/render3d/captions';
+import { MAX_PATCH_OPS, PatchOpSchema } from './patchOps';
 
 export const EDIT_LIMITS = {
   maxSceneIds: 8,
@@ -19,6 +26,7 @@ export const EDIT_LIMITS = {
 } as const;
 
 export const EditActionSchema = z.enum([
+  'patch_spec',
   'redo_scenes',
   'global_look',
   'rewrite_narration',
@@ -47,6 +55,17 @@ export const EditNarrationPatchSchema = z
   })
   .strict();
 
+export const EditCaptionStylePatchSchema = z
+  .object({
+    size: z.enum(CAPTION_SIZES).optional(),
+    color: z.enum(CAPTION_COLORS).optional(),
+    position: z.enum(CAPTION_POSITIONS).optional(),
+    sizeDelta: z
+      .union([z.literal(-2), z.literal(-1), z.literal(1), z.literal(2)])
+      .optional(),
+  })
+  .strict();
+
 export const EditCaptionOpSchema = z
   .object({
     op: z.enum(['replace', 'add', 'remove', 'style', 'mode']),
@@ -54,7 +73,8 @@ export const EditCaptionOpSchema = z
     t0: z.number().finite().min(0).max(60).optional(),
     t1: z.number().finite().min(0).max(60).optional(),
     text: z.string().max(EDIT_LIMITS.maxCaptionTextChars).optional(),
-    preset: z.string().min(1).max(40).optional(),
+    preset: z.string().min(1).max(MAX_CAPTION_STYLE_ID_LEN).optional(),
+    style: EditCaptionStylePatchSchema.optional(),
     mode: z.enum(['none', 'words']).optional(),
   })
   .strict();
@@ -64,6 +84,7 @@ export const EditIntentSchema = z
     action: EditActionSchema,
     sceneIds: z.array(z.string().min(1).max(16)).max(EDIT_LIMITS.maxSceneIds),
     instruction: z.string().max(EDIT_LIMITS.maxInstructionChars),
+    ops: z.array(PatchOpSchema).max(MAX_PATCH_OPS).optional(),
     voice: EditVoiceSpecSchema.optional(),
     narration: z.array(EditNarrationPatchSchema).max(EDIT_LIMITS.maxNarrationEdits).optional(),
     captions: z.array(EditCaptionOpSchema).max(EDIT_LIMITS.maxCaptionOps).optional(),
@@ -77,11 +98,13 @@ export const EditIntentSchema = z
 export type EditIntent = z.infer<typeof EditIntentSchema>;
 export type EditNarrationPatch = z.infer<typeof EditNarrationPatchSchema>;
 export type EditVoiceSpec = z.infer<typeof EditVoiceSpecSchema>;
+export type EditCaptionStylePatch = z.infer<typeof EditCaptionStylePatchSchema>;
 export type EditCaptionOp = z.infer<typeof EditCaptionOpSchema>;
 
 export function validateEditIntentIds(
   intent: EditIntent,
-  validBeatIds: ReadonlySet<string>
+  validBeatIds: ReadonlySet<string>,
+  validSceneIds?: ReadonlySet<string>
 ): string[] {
   const issues: string[] = [];
 
@@ -95,6 +118,24 @@ export function validateEditIntentIds(
     for (const patch of intent.narration) {
       if (!validBeatIds.has(patch.beatId)) {
         issues.push(`Unknown narration beatId "${patch.beatId}" — must match a beat id in the plan.`);
+      }
+    }
+  }
+
+  if (intent.action === 'patch_spec') {
+    if (!intent.ops || intent.ops.length === 0) {
+      issues.push('patch_spec requires at least one valid op in ops.');
+    } else {
+      for (const op of intent.ops) {
+        if (op.sceneId !== 'all') {
+          const matchesBeat = validBeatIds.has(op.sceneId);
+          const matchesScene = validSceneIds ? validSceneIds.has(op.sceneId) : false;
+          if (!matchesBeat && !matchesScene) {
+            issues.push(
+              `Unknown op sceneId "${op.sceneId}" — use "all" or a valid scene/beat id.`
+            );
+          }
+        }
       }
     }
   }

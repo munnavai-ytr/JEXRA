@@ -77,7 +77,7 @@ export function sanitizeEditIntent(intent: EditIntent): EditIntent {
               ? { text: stripControlAndAngles(c.text).slice(0, 160) }
               : {}),
             ...(c.preset !== undefined
-              ? { preset: stripControlAndAngles(c.preset).slice(0, 40) }
+              ? { preset: stripControlAndAngles(c.preset).slice(0, 48) }
               : {}),
           })),
         }

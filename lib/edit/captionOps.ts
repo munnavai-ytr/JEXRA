@@ -4,7 +4,17 @@ import {
   type Captions,
   type CaptionWord,
 } from '@/lib/engine';
-import { CAPTION_PRESETS } from '@/lib/render3d/captions';
+import {
+  CAPTION_PRESETS,
+  captionStyleId,
+  clampCaptionSizeStep,
+  DEFAULT_CAPTION_STYLE,
+  parseCaptionStyleId,
+  type CaptionColor,
+  type CaptionPosition,
+  type CaptionSize,
+  type CaptionStyleSpec,
+} from '@/lib/render3d/captions';
 
 export const CAPTION_LINE_GAP_SEC = 0.45;
 export const CAPTION_LINE_MAX_WORDS = 7;
@@ -338,6 +348,13 @@ export function setStylePreset(
   return { ok: true, preset: clean };
 }
 
+export interface CaptionStylePatch {
+  size?: CaptionSize;
+  color?: CaptionColor;
+  position?: CaptionPosition;
+  sizeDelta?: -2 | -1 | 1 | 2;
+}
+
 export interface CaptionEditOp {
   op: 'replace' | 'add' | 'remove' | 'style' | 'mode';
   lineIndex?: number;
@@ -345,6 +362,7 @@ export interface CaptionEditOp {
   t1?: number;
   text?: string;
   preset?: string;
+  style?: CaptionStylePatch;
   mode?: 'none' | 'words';
 }
 
@@ -354,6 +372,40 @@ export interface ApplyCaptionOpsResult {
   error?: string;
   overlap?: boolean;
   firstChangedTime?: number;
+  redundantCount?: number;
+  totalCount?: number;
+  redundantReason?: string;
+}
+
+export function resolveMergedCaptionStyleId(
+  currentPreset: string | undefined,
+  patch: CaptionStylePatch
+): string {
+  const base: CaptionStyleSpec =
+    parseCaptionStyleId(currentPreset) ?? { ...DEFAULT_CAPTION_STYLE };
+  const nextSize = patch.size
+    ? patch.size
+    : patch.sizeDelta
+      ? clampCaptionSizeStep(base.size, patch.sizeDelta)
+      : base.size;
+  const nextColor = patch.color ?? base.color;
+  const nextPosition = patch.position ?? base.position;
+  return captionStyleId({ size: nextSize, color: nextColor, position: nextPosition });
+}
+
+export function isValidCaptionPresetOrId(
+  name: string,
+  presets: Record<string, unknown> = CAPTION_PRESETS
+): boolean {
+  const clean = name.trim();
+  if (!clean) return false;
+  if (Object.prototype.hasOwnProperty.call(presets, clean)) return true;
+  return parseCaptionStyleId(clean) !== null;
+}
+
+export function formatCaptionStyleSummary(styleId?: string): string {
+  const s = parseCaptionStyleId(styleId) ?? DEFAULT_CAPTION_STYLE;
+  return `${s.size.toUpperCase()} · ${s.color} · ${s.position}`;
 }
 
 export function applyCaptionOps(
@@ -369,24 +421,55 @@ export function applyCaptionOps(
   let mode: 'none' | 'words' = current.mode;
   let stylePreset = current.stylePreset;
   let firstChangedTime: number | undefined;
+  let redundantCount = 0;
+  let redundantReason: string | undefined;
 
   for (const op of ops) {
     if (op.op === 'mode') {
       const res = setCaptionMode(op.mode ?? '');
       if (!res.ok) return { ok: false, captions: current, error: res.error };
+      if (mode === res.mode) {
+        redundantCount += 1;
+        redundantReason =
+          res.mode === 'words'
+            ? 'captions are already turned on'
+            : 'captions are already turned off';
+      }
       mode = res.mode;
     } else if (op.op === 'style') {
-      const res = setStylePreset(op.preset ?? '', opts.presets);
-      if (!res.ok) return { ok: false, captions: current, error: res.error };
-      stylePreset = res.preset;
+      let nextPreset: string | undefined;
+      if (op.style) {
+        nextPreset = resolveMergedCaptionStyleId(stylePreset, op.style);
+      } else if (op.preset) {
+        const clean = op.preset.trim();
+        if (!isValidCaptionPresetOrId(clean, opts.presets)) {
+          return { ok: false, captions: current, error: 'That caption style is not available.' };
+        }
+        nextPreset = clean;
+      } else {
+        return { ok: false, captions: current, error: 'No caption style was provided.' };
+      }
+
+      const curCanonical = captionStyleId(parseCaptionStyleId(stylePreset) ?? DEFAULT_CAPTION_STYLE);
+      const nextCanonical = captionStyleId(parseCaptionStyleId(nextPreset) ?? DEFAULT_CAPTION_STYLE);
+      if (curCanonical === nextCanonical) {
+        redundantCount += 1;
+        redundantReason = 'the captions already use that style';
+      }
+      stylePreset = nextPreset === 'm-white-lower' ? 'default' : nextPreset;
     } else if (op.op === 'replace') {
       const idx = op.lineIndex ?? -1;
       const lines = groupCaptionLines(words);
-      if (firstChangedTime === undefined && lines[idx]) {
-        firstChangedTime = lines[idx].t0;
+      const prevLine = lines[idx];
+      if (firstChangedTime === undefined && prevLine) {
+        firstChangedTime = prevLine.t0;
       }
       const res = replaceLineText(words, idx, op.text ?? '');
       if (!res.ok) return { ok: false, captions: current, error: res.error };
+      if (prevLine && prevLine.text === (op.text ?? '').replace(/\s+/g, ' ').trim()) {
+        redundantCount += 1;
+        redundantReason = 'that caption line already says the same text';
+      }
       words = res.words;
       mode = 'words';
     } else if (op.op === 'add') {
@@ -431,6 +514,9 @@ export function applyCaptionOps(
   return {
     ok: true,
     captions: check.data,
+    redundantCount,
+    totalCount: ops.length,
+    ...(redundantReason ? { redundantReason } : {}),
     ...(firstChangedTime !== undefined ? { firstChangedTime } : {}),
   };
 }

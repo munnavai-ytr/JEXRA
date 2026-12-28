@@ -4,14 +4,51 @@ import { useMemo, useState } from 'react';
 import { Check, Plus, Send, Trash2 } from 'lucide-react';
 import type { VideoSpec } from '@/lib/engine';
 import {
+  formatCaptionStyleSummary,
   formatFixClock,
-  getCaptionPresetChoices,
   groupCaptionLines,
   type CaptionEditOp,
 } from '@/lib/edit';
-import { CAPTION_PRESETS } from '@/lib/render3d/captions';
+import {
+  CAPTION_COLOR_HEX,
+  CAPTION_COLORS,
+  CAPTION_POSITION_Y,
+  CAPTION_POSITIONS,
+  CAPTION_SIZE_RATIOS,
+  CAPTION_SIZES,
+  captionStyleId,
+  DEFAULT_CAPTION_STYLE,
+  getCaptionPreset,
+  parseCaptionStyleId,
+  type CaptionColor,
+  type CaptionPosition,
+  type CaptionSize,
+} from '@/lib/render3d/captions';
 import { BottomSheetFrame } from '@/components/ai/BottomSheetFrame';
 import { SpringSwitch } from '@/components/settings/SettingsPrimitives';
+
+const SIZE_LABELS: Record<CaptionSize, string> = {
+  s: 'S',
+  m: 'M',
+  l: 'L',
+  xl: 'XL',
+};
+
+const COLOR_LABELS: Record<CaptionColor, string> = {
+  white: 'White',
+  yellow: 'Yellow',
+  cyan: 'Cyan',
+  green: 'Green',
+  pink: 'Pink',
+  orange: 'Orange',
+};
+
+const POSITION_LABELS: Record<CaptionPosition, string> = {
+  top: 'Top',
+  middle: 'Middle',
+  lower: 'Lower',
+  bottom: 'Bottom',
+};
 
 interface EditCaptionsSheetProps {
   open: boolean;
@@ -46,17 +83,40 @@ export function EditCaptionsSheet({
     () => groupCaptionLines(spec.captions.words),
     [spec.captions.words]
   );
-  const presetChoices = useMemo(
-    () => getCaptionPresetChoices(CAPTION_PRESETS),
-    []
+  const currentStyle = useMemo(
+    () => parseCaptionStyleId(spec.captions.stylePreset) ?? DEFAULT_CAPTION_STYLE,
+    [spec.captions.stylePreset]
   );
 
+  const [draftSize, setDraftSize] = useState<CaptionSize | null>(null);
+  const [draftColor, setDraftColor] = useState<CaptionColor | null>(null);
+  const [draftPosition, setDraftPosition] = useState<CaptionPosition | null>(null);
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [editingText, setEditingText] = useState('');
   const [addText, setAddText] = useState('');
   const [addDuration, setAddDuration] = useState(1.5);
   const [replaceExisting, setReplaceExisting] = useState(false);
   const [askText, setAskText] = useState('');
+
+  const selectedSize = draftSize ?? currentStyle.size;
+  const selectedColor = draftColor ?? currentStyle.color;
+  const selectedPosition = draftPosition ?? currentStyle.position;
+
+  const currentStyleId = captionStyleId(currentStyle);
+  const selectedStyleId = captionStyleId({
+    size: selectedSize,
+    color: selectedColor,
+    position: selectedPosition,
+  });
+  const styleChanged = selectedStyleId !== currentStyleId;
+  const previewPreset = useMemo(
+    () => getCaptionPreset(selectedStyleId),
+    [selectedStyleId]
+  );
+  const previewFontPx = Math.round(
+    (CAPTION_SIZE_RATIOS[selectedSize] / CAPTION_SIZE_RATIOS.m) * 16
+  );
+  const previewTopPct = Math.round(CAPTION_POSITION_Y[selectedPosition] * 100);
 
   const addStart = Math.max(0, Math.min(Math.max(0, durationSec - 0.5), currentTimeSec));
   const addEnd = Math.min(durationSec, Math.round((addStart + addDuration) * 10) / 10);
@@ -67,23 +127,36 @@ export function EditCaptionsSheet({
   }, [spec.captions.words, addStart, addEnd]);
 
   const captionsOn = spec.captions.mode === 'words';
-  const activePreset = spec.captions.stylePreset || 'default';
+
+  const resetStyleDraft = () => {
+    setDraftSize(null);
+    setDraftColor(null);
+    setDraftPosition(null);
+  };
+
+  const handleClose = () => {
+    resetStyleDraft();
+    onClose();
+  };
 
   const handleToggleCaptions = (nextOn: boolean) => {
-    onClose();
+    handleClose();
     onReviewCaptionOps(
       [{ op: 'mode', mode: nextOn ? 'words' : 'none' }],
       nextOn ? 'Turn captions on' : 'Turn captions off'
     );
   };
 
-  const handlePickPreset = (presetKey: string, label: string) => {
-    if (presetKey === activePreset) return;
-    onClose();
-    onReviewCaptionOps(
-      [{ op: 'style', preset: presetKey }],
-      `Switch caption style to ${label}`
-    );
+  const handleApplyStyle = () => {
+    if (!styleChanged) return;
+    const summary = `Caption look — ${formatCaptionStyleSummary(selectedStyleId)}`;
+    const stylePatch = {
+      size: selectedSize,
+      color: selectedColor,
+      position: selectedPosition,
+    };
+    handleClose();
+    onReviewCaptionOps([{ op: 'style', style: stylePatch }], summary);
   };
 
   const handleSaveLine = (idx: number) => {
@@ -129,7 +202,7 @@ export function EditCaptionsSheet({
   return (
     <BottomSheetFrame
       open={open}
-      onClose={onClose}
+      onClose={handleClose}
       title="Edit captions"
       subtitle={
         hasVoice
@@ -153,36 +226,125 @@ export function EditCaptionsSheet({
           />
         </div>
 
-        {/* Style chips */}
-        <div className="space-y-2">
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--jx-text-3)]">
-            Caption style
-          </p>
-          <div className="flex flex-wrap gap-2">
-            {presetChoices.map((choice) => {
-              const active = activePreset === choice.key;
-              return (
-                <button
-                  key={choice.key}
-                  type="button"
-                  disabled={disabled}
-                  onClick={() => handlePickPreset(choice.key, choice.label)}
-                  className={`min-h-[38px] px-3 rounded-xl text-xs font-semibold border transition-colors ${
-                    active
-                      ? 'bg-[var(--jx-accent)]/15 border-[var(--jx-accent)] text-[var(--jx-accent)]'
-                      : 'bg-[var(--jx-surface-2)] border-[var(--jx-border)] text-[var(--jx-text)]'
-                  }`}
-                >
-                  {choice.label}
-                </button>
-              );
-            })}
-          </div>
-          <div className="rounded-xl bg-[#0b0b10] border border-[var(--jx-border)] py-3 text-center">
-            <span className="text-base font-extrabold tracking-tight text-white">
-              Sample caption
+        {/* Caption look: size / colour / position */}
+        <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--jx-text-3)]">
+              Caption look
+            </p>
+            <span className="text-[11px] text-[var(--jx-text-3)] tabular-nums">
+              {formatCaptionStyleSummary(selectedStyleId)}
             </span>
           </div>
+
+          {/* Size */}
+          <div className="space-y-1.5">
+            <p className="text-[11px] font-medium text-[var(--jx-text-2)]">Size</p>
+            <div className="grid grid-cols-4 gap-1.5">
+              {CAPTION_SIZES.map((sz) => {
+                const active = selectedSize === sz;
+                return (
+                  <button
+                    key={sz}
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => setDraftSize(sz)}
+                    className={`min-h-[36px] rounded-lg text-xs font-semibold border transition-colors ${
+                      active
+                        ? 'bg-[var(--jx-accent)]/15 border-[var(--jx-accent)] text-[var(--jx-accent)]'
+                        : 'bg-[var(--jx-surface)] border-[var(--jx-border)] text-[var(--jx-text)]'
+                    }`}
+                  >
+                    {SIZE_LABELS[sz]}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Colour */}
+          <div className="space-y-1.5">
+            <p className="text-[11px] font-medium text-[var(--jx-text-2)]">Colour</p>
+            <div className="flex items-center justify-between gap-2">
+              {CAPTION_COLORS.map((col) => {
+                const active = selectedColor === col;
+                return (
+                  <button
+                    key={col}
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => setDraftColor(col)}
+                    aria-label={COLOR_LABELS[col]}
+                    aria-pressed={active}
+                    className={`h-9 flex-1 rounded-lg border flex items-center justify-center transition-colors ${
+                      active
+                        ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]/15'
+                        : 'border-[var(--jx-border)] bg-[var(--jx-surface)]'
+                    }`}
+                  >
+                    <span
+                      className="w-5 h-5 rounded-full border border-black/30"
+                      style={{ backgroundColor: CAPTION_COLOR_HEX[col] }}
+                    />
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Position */}
+          <div className="space-y-1.5">
+            <p className="text-[11px] font-medium text-[var(--jx-text-2)]">Position</p>
+            <div className="grid grid-cols-4 gap-1.5">
+              {CAPTION_POSITIONS.map((pos) => {
+                const active = selectedPosition === pos;
+                return (
+                  <button
+                    key={pos}
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => setDraftPosition(pos)}
+                    className={`min-h-[36px] rounded-lg text-[11px] font-semibold border transition-colors ${
+                      active
+                        ? 'bg-[var(--jx-accent)]/15 border-[var(--jx-accent)] text-[var(--jx-accent)]'
+                        : 'bg-[var(--jx-surface)] border-[var(--jx-border)] text-[var(--jx-text)]'
+                    }`}
+                  >
+                    {POSITION_LABELS[pos]}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Live sample preview */}
+          <div className="relative h-28 rounded-xl bg-[#0b0b10] border border-[var(--jx-border)] overflow-hidden">
+            <div
+              className="absolute inset-x-2 text-center pointer-events-none select-none"
+              style={{ top: `${previewTopPct}%`, transform: 'translateY(-50%)' }}
+            >
+              <span
+                className="font-extrabold tracking-tight leading-none"
+                style={{
+                  fontSize: `${previewFontPx}px`,
+                  color: previewPreset.fillColor,
+                  WebkitTextStroke: `2px ${previewPreset.strokeColor}`,
+                  paintOrder: 'stroke fill',
+                }}
+              >
+                Sample caption
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={disabled || !styleChanged}
+            onClick={handleApplyStyle}
+            className="w-full min-h-[38px] rounded-xl bg-[var(--jx-accent)] text-white text-xs font-semibold disabled:opacity-45"
+          >
+            {styleChanged ? 'Apply caption look (free)' : 'Matches current caption look'}
+          </button>
         </div>
 
         {/* Add caption at current time */}

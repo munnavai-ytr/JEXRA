@@ -44,12 +44,14 @@ import { pickTtsModel } from '@/lib/connections/elevenlabs/models';
 import {
   appendChangeLogEntry,
   applyCaptionOps,
+  applyPatchOps,
   buildChangePlan,
   buildEditContext,
   createChangeLogEntry,
   createEditHistoryBuffer,
   formatFixRequestText,
   getPreservedAssetIdsFromHistory,
+  isNoopChange,
   popLastEditSnapshot,
   pushEditSnapshot,
   routeEdit,
@@ -240,6 +242,9 @@ function deriveChangeLogMeta(
   const firstId =
     changePlan.firstChangedBeatId ??
     intent.sceneIds[0] ??
+    (intent.ops?.[0]?.sceneId && intent.ops[0].sceneId !== 'all'
+      ? intent.ops[0].sceneId
+      : undefined) ??
     (fixContext ? videoPlan.beats[fixContext.sceneIndex]?.id : undefined);
   return {
     kind: 'look',
@@ -485,6 +490,19 @@ async function runChangeSheetSteps(params: {
         onSpecUpdate(currentSpec);
       }
 
+      await persistVoiceProject(currentSpec, currentMeta, {
+        plan: currentPlan,
+        projectId,
+        confirmedAt,
+        changeLog,
+      });
+    } else if (step.kind === 'patch_spec') {
+      const res = applyPatchOps(currentSpec, ctx.intent.ops ?? [], registry);
+      if (!res.ok) {
+        throw new Error(res.error || 'Could not apply direct scene edits.');
+      }
+      currentSpec = res.spec;
+      onSpecUpdate(currentSpec);
       await persistVoiceProject(currentSpec, currentMeta, {
         plan: currentPlan,
         projectId,
@@ -2688,9 +2706,10 @@ export function NewProjectView() {
         currentVoiceId: langVoice?.voiceId,
         currentVoiceName: langVoice?.voiceName,
         skipReviseForPlanChange,
+        registry,
       };
     },
-    [elevenMeta, aiVoiceSpeed]
+    [elevenMeta, aiVoiceSpeed, registry]
   );
 
   const handleAskAiEdit = useCallback(
@@ -2721,14 +2740,19 @@ export function NewProjectView() {
           currentPlan.language
         );
         const langVoice = elevenMeta.voiceByLanguage[detected.code.toLowerCase()];
-        const context = buildEditContext(currentPlan, currentSpec, {
-          mode: voiceMode,
-          language: currentPlan.language,
-          speed: aiVoiceSpeed,
-          voiceName: langVoice?.voiceName,
-          hasPack: Boolean(state.packSnapshot),
-          packName: state.packSnapshot?.name,
-        });
+        const context = buildEditContext(
+          currentPlan,
+          currentSpec,
+          {
+            mode: voiceMode,
+            language: currentPlan.language,
+            speed: aiVoiceSpeed,
+            voiceName: langVoice?.voiceName,
+            hasPack: Boolean(state.packSnapshot),
+            packName: state.packSnapshot?.name,
+          },
+          { fixContext, requestText }
+        );
 
         const result = await routeEdit(
           requestText,
@@ -3095,6 +3119,28 @@ export function NewProjectView() {
                 onAction: () => void handleUndoLastEdit(),
               }
             : {}),
+        });
+        return;
+      }
+
+      if (isNoopChange(
+        { spec: startSpec, plan: startPlan },
+        { spec: outcome.lastSpec, plan: outcome.lastPlan }
+      )) {
+        if (ctx.snapshotPushed) {
+          const rollback = popLastEditSnapshot(editHistoryRef.current);
+          editHistoryRef.current = rollback.buffer;
+          setEditHistory(rollback.buffer);
+          ctx.snapshotPushed = false;
+        }
+        setChangeSheet(null);
+        if (ctx.requestText) {
+          setAiEditInput(ctx.requestText);
+        }
+        activeEditRef.current = null;
+        addToast({
+          type: 'info',
+          title: 'Nothing changed — the video already matches that request.',
         });
         return;
       }

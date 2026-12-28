@@ -186,3 +186,61 @@ test('routeEdit gracefully falls back to unsupported when both attempts fail', a
   assert.equal(res.calls, 2);
   assert.equal(res.intent.action, 'unsupported');
 });
+
+test('buildEditContext caps focusNodes per scene and routes picked nodeId to patch_spec', async () => {
+  const bigSpec = sampleSpec();
+  bigSpec.scenes[0].nodes = Array.from({ length: 60 }, (_, i) => ({
+    id: `node_${i + 1}`,
+    module: 'prim',
+    props: { shape: 'box', size: [1, 1, 1], color: '#38bdf8' },
+  }));
+  const ctx = buildEditContext(
+    samplePlan(),
+    bigSpec,
+    { mode: 'none', language: 'en', speed: 1 },
+    {
+      fixContext: {
+        sceneIndex: 0,
+        timeSec: 1.2,
+        category: 'looks_wrong',
+        nodeId: 'node_1',
+      },
+      requestText: 'Make it red',
+    }
+  );
+  assert.ok(ctx.focusNodes && ctx.focusNodes.length >= 1);
+  assert.ok(ctx.focusNodes[0].nodes.length <= 40);
+  assert.ok(JSON.stringify(ctx.focusNodes).length <= 3600);
+  assert.ok(JSON.stringify(ctx).length <= MAX_EDIT_CONTEXT_CHARS);
+
+  const res = await routeEdit(
+    'Make it red',
+    ctx,
+    {
+      llm: {
+        async complete() {
+          return {
+            text: JSON.stringify({
+              action: 'patch_spec',
+              sceneIds: ['b1'],
+              instruction: 'Make picked box red',
+              ops: [{ op: 'set_color', sceneId: 's1', target: 'node', nodeId: 'node_1', color: '#ef4444' }],
+              summary: 'Make node_1 red',
+            }),
+          };
+        },
+      },
+    },
+    {
+      fixContext: {
+        sceneIndex: 0,
+        timeSec: 1.2,
+        category: 'looks_wrong',
+        nodeId: 'node_1',
+      },
+    }
+  );
+  assert.equal(res.calls, 1);
+  assert.equal(res.intent.action, 'patch_spec');
+  assert.equal(res.intent.ops?.[0]?.op, 'set_color');
+});

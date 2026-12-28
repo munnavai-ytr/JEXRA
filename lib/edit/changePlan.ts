@@ -1,12 +1,15 @@
 import { buildNarrationScript, clampVoiceSpeed, estimateCredits } from '@/lib/connections/elevenlabs/cost';
-import type { VideoSpec } from '@/lib/engine';
+import { createRegistry, registerCoreModules, type ModuleRegistry, type VideoSpec } from '@/lib/engine';
 import { estimateSpeechSeconds, type VideoPlan } from '@/lib/engine/plan';
 import type { VoiceChoiceMode } from '@/lib/newProject/voiceChoice';
 import { findNarrationSafetyIssue } from './safety';
 import { applyCaptionOps } from './captionOps';
+import { isNoopChange } from './noop';
+import { applyPatchOps, describePatchOp } from './patchOps';
 import { EDIT_LIMITS, type EditIntent } from './types';
 
 export type ChangeStepKind =
+  | 'patch_spec'
   | 'redo_scene'
   | 'rewrite_narration'
   | 'update_voice'
@@ -45,6 +48,7 @@ export interface BuildChangePlanState {
   currentVoiceId?: string;
   currentVoiceName?: string;
   skipReviseForPlanChange?: boolean;
+  registry?: ModuleRegistry;
 }
 
 function formatAiCallsText(minCalls: number, maxCalls: number): string {
@@ -98,6 +102,102 @@ export function buildChangePlan(
       voiceCreditsCount: 0,
       voiceCostText: 'No credits used yet',
       warnings: [],
+      blocked: false,
+    };
+  }
+
+  if (intent.action === 'patch_spec') {
+    const ops = intent.ops ?? [];
+    if (ops.length === 0) {
+      return {
+        title: 'Nothing changed',
+        summaryLine: intent.summary || 'No direct edits to apply',
+        steps: [],
+        executionSteps: [],
+        aiCallsRange: [0, 0],
+        aiCallsText: 'No rebuild · free',
+        voiceCreditsCount: 0,
+        voiceCostText: 'free',
+        warnings: [],
+        blocked: true,
+        blockedReason: 'No valid direct edits were found for that request.',
+      };
+    }
+
+    let reg = state.registry;
+    if (!reg) {
+      reg = createRegistry();
+      registerCoreModules(reg);
+    }
+    const preview = applyPatchOps(state.spec, ops, reg);
+    if (!preview.ok) {
+      return {
+        title: "Can't apply this edit",
+        summaryLine: intent.summary,
+        steps: [],
+        executionSteps: [],
+        aiCallsRange: [0, 0],
+        aiCallsText: 'No rebuild · free',
+        voiceCreditsCount: 0,
+        voiceCostText: 'free',
+        warnings: [],
+        blocked: true,
+        blockedReason: preview.error || 'That edit could not be applied to this scene.',
+      };
+    }
+
+    if (isNoopChange({ spec: state.spec }, { spec: preview.spec })) {
+      return {
+        title: 'Nothing changed',
+        summaryLine: intent.summary,
+        steps: [],
+        executionSteps: [],
+        aiCallsRange: [0, 0],
+        aiCallsText: 'No rebuild · free',
+        voiceCreditsCount: 0,
+        voiceCostText: 'free',
+        warnings: [],
+        blocked: true,
+        blockedReason: 'Nothing changed — the scene already matches that setting.',
+      };
+    }
+
+    const stepLines = ops.map((op) => describePatchOp(op, state.spec, state.plan)).slice(0, 4);
+    if (ops.length > 4) {
+      stepLines[3] = `${stepLines[3]} (+${ops.length - 4} more)`;
+    }
+    const patchWarnings = [...preview.warnings];
+    if (preview.skipped.length > 0) {
+      patchWarnings.unshift(
+        `${preview.skipped.length} edit${preview.skipped.length === 1 ? '' : 's'} skipped: ${preview.skipped[0].reason}`
+      );
+    }
+
+    const firstSceneId = preview.touchedSceneIds[0];
+    const firstScene = firstSceneId
+      ? state.spec.scenes.find((s) => s.id === firstSceneId)
+      : undefined;
+    const firstChangedBeatId =
+      firstScene?.beatId ??
+      (firstSceneId && beatById.has(firstSceneId) ? firstSceneId : undefined);
+
+    return {
+      title: preview.applied.length === 1 ? preview.applied[0] : `Apply ${preview.applied.length} direct edits`,
+      summaryLine: intent.summary,
+      steps: stepLines,
+      executionSteps: [
+        {
+          kind: 'patch_spec',
+          ...(firstChangedBeatId ? { beatId: firstChangedBeatId } : {}),
+          label: 'Applying direct edits…',
+        },
+      ],
+      ...(firstChangedBeatId ? { firstChangedBeatId } : {}),
+      aiCallsRange: [0, 0],
+      aiCallsText: 'No rebuild · free',
+      voiceCreditsCount: 0,
+      voiceCostText: 'free',
+      warnings: patchWarnings.slice(0, 4),
       blocked: false,
     };
   }
@@ -576,6 +676,34 @@ export function buildChangePlan(
         blocked: true,
         blockedReason: preview.error || 'Caption change could not be validated.',
       };
+    }
+
+    const allRedundant =
+      (preview.redundantCount ?? 0) >= (preview.totalCount ?? ops.length) &&
+      isNoopChange(
+        { spec: state.spec },
+        { spec: { ...state.spec, captions: preview.captions } }
+      );
+    if (allRedundant) {
+      return {
+        title: 'Nothing changed',
+        summaryLine: intent.summary,
+        steps: [],
+        executionSteps: [],
+        aiCallsRange: [0, 0],
+        aiCallsText: formatAiCallsText(0, 0),
+        voiceCreditsCount: 0,
+        voiceCostText: 'free',
+        warnings: [],
+        blocked: true,
+        blockedReason: preview.redundantReason
+          ? `Nothing changed — ${preview.redundantReason}.`
+          : 'Nothing changed — those captions already match.',
+      };
+    }
+
+    if ((preview.redundantCount ?? 0) > 0) {
+      warnings.push('Some edits already match the current captions.');
     }
 
     if (state.voiceMode !== 'none') {

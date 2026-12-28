@@ -55,6 +55,7 @@ function buildUnsupportedIntent(reason: string, request: string): EditIntent {
 function evaluateRouteReply(
   rawText: string,
   validBeatIds: ReadonlySet<string>,
+  validSceneIds: ReadonlySet<string>,
   allowClarify: boolean
 ): { ok: true; intent: EditIntent } | { ok: false; issues: string[] } {
   const parsed = parsePlanJson(rawText);
@@ -71,7 +72,7 @@ function evaluateRouteReply(
   }
 
   const clean = sanitizeEditIntent(zodRes.data);
-  const issues = validateEditIntentIds(clean, validBeatIds);
+  const issues = validateEditIntentIds(clean, validBeatIds, validSceneIds);
 
   if (!allowClarify && clean.action === 'clarify') {
     issues.push('clarify is not allowed after clarification; choose one concrete action.');
@@ -130,6 +131,7 @@ export async function routeEdit(
   }
 
   const validBeatIds = new Set(context.beats.map((b) => b.id));
+  const validSceneIds = new Set((context.focusNodes ?? []).map((f) => f.sceneId));
   const prompt = buildEditRoutePrompts({
     request: trimmed,
     context,
@@ -148,7 +150,7 @@ export async function routeEdit(
   });
 
   if (!first.truncated) {
-    const checked = evaluateRouteReply(first.text, validBeatIds, allowClarify);
+    const checked = evaluateRouteReply(first.text, validBeatIds, validSceneIds, allowClarify);
     if (checked.ok) {
       return { intent: checked.intent, calls: 1, precheckBlocked: false };
     }
@@ -176,7 +178,7 @@ export async function routeEdit(
       signal: host.signal,
     });
     if (!repaired.truncated) {
-      const rechecked = evaluateRouteReply(repaired.text, validBeatIds, allowClarify);
+      const rechecked = evaluateRouteReply(repaired.text, validBeatIds, validSceneIds, allowClarify);
       if (rechecked.ok) {
         return { intent: rechecked.intent, calls: 2, precheckBlocked: false };
       }
@@ -205,7 +207,7 @@ export async function routeEdit(
     signal: host.signal,
   });
   if (!repaired.truncated) {
-    const rechecked = evaluateRouteReply(repaired.text, validBeatIds, allowClarify);
+    const rechecked = evaluateRouteReply(repaired.text, validBeatIds, validSceneIds, allowClarify);
     if (rechecked.ok) {
       return { intent: rechecked.intent, calls: 2, precheckBlocked: false };
     }

@@ -43,12 +43,29 @@ export {
 export {
   CAPTION_FONT_STACK,
   CAPTION_PRESETS,
+  CAPTION_SIZES,
+  CAPTION_COLORS,
+  CAPTION_POSITIONS,
+  CAPTION_SIZE_RATIOS,
+  CAPTION_COLOR_HEX,
+  CAPTION_POSITION_Y,
+  DEFAULT_CAPTION_STYLE,
+  MAX_CAPTION_STYLE_ID_LEN,
+  clampCaptionSizeStep,
+  parseCaptionStyleId,
+  captionStyleId,
   getCaptionPreset,
   fitFontSize,
   captionPopScale,
   drawCaptions,
 } from './captions';
-export type { CaptionPreset } from './captions';
+export type {
+  CaptionPreset,
+  CaptionSize,
+  CaptionColor,
+  CaptionPosition,
+  CaptionStyleSpec,
+} from './captions';
 export { getCaptionDrawOptions } from './captionOptions';
 export type { CaptionDrawOptions } from './captionOptions';
 export { createProceduralAssetCanvas } from './env';

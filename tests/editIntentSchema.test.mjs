@@ -135,4 +135,59 @@ test('validateEditIntentIds enforces real beat ids and action-required fields', 
     validIds
   );
   assert.equal(missingOps.length, 1);
+
+  const validStylePatch = EditIntentSchema.safeParse({
+    action: 'caption_edit',
+    sceneIds: [],
+    instruction: 'Make captions bigger and yellow',
+    captions: [{ op: 'style', style: { sizeDelta: 1, color: 'yellow' } }],
+    summary: 'Make captions bigger and yellow',
+  });
+  assert.equal(validStylePatch.success, true);
+
+  const badStylePatch = EditIntentSchema.safeParse({
+    action: 'caption_edit',
+    sceneIds: [],
+    instruction: 'Huge rainbow captions',
+    captions: [{ op: 'style', style: { color: 'rainbow' } }],
+    summary: 'Invalid caption style',
+  });
+  assert.equal(badStylePatch.success, false);
+
+  const validPatchSpec = EditIntentSchema.safeParse({
+    action: 'patch_spec',
+    sceneIds: ['b2'],
+    instruction: 'Make hero box red',
+    ops: [{ op: 'set_color', sceneId: 'b2', target: 'node', nodeId: 'hero', color: '#ef4444' }],
+    summary: 'Make hero box red',
+  });
+  assert.equal(validPatchSpec.success, true);
+
+  assert.equal(
+    validateEditIntentIds(
+      {
+        action: 'patch_spec',
+        sceneIds: ['b2'],
+        instruction: 'No ops',
+        summary: 'Missing ops',
+      },
+      validIds
+    ).length,
+    1
+  );
+
+  assert.deepEqual(
+    validateEditIntentIds(
+      {
+        action: 'patch_spec',
+        sceneIds: [],
+        instruction: 'Make scene 1 night',
+        ops: [{ op: 'set_light', sceneId: 's1', mood: 'night' }],
+        summary: 'Set scene 1 to night',
+      },
+      validIds,
+      new Set(['s1', 's2'])
+    ),
+    []
+  );
 });

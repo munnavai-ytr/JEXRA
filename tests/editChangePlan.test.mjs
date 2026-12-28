@@ -177,3 +177,96 @@ test('buildChangePlan handles caption_add as free update_captions and blocks ove
   assert.equal(overlapPlan.blocked, true);
   assert.match(overlapPlan.blockedReason ?? '', /already a caption/i);
 });
+
+test('buildChangePlan treats patch_spec as free with no rebuild and blocks redundant caption style edits', () => {
+  const spec = sampleSpec(2, false);
+  spec.scenes = [
+    {
+      id: 's1',
+      beatId: 'b1',
+      start: 0,
+      dur: 4,
+      background: '#0f172a',
+      camera: { pos: [0, 1.5, 5], lookAt: [0, 0.5, 0], fov: 42 },
+      nodes: [
+        { id: 'amb', module: 'light', props: { kind: 'ambient', color: '#ffffff', intensity: 0.7 } },
+        { id: 'hero', module: 'prim', props: { shape: 'box', size: [1, 1, 1], color: '#38bdf8' } },
+      ],
+    },
+    {
+      id: 's2',
+      beatId: 'b2',
+      start: 4,
+      dur: 4,
+      background: '#0f172a',
+      camera: { pos: [0, 1.5, 5], lookAt: [0, 0.5, 0], fov: 42 },
+      nodes: [
+        { id: 'amb2', module: 'light', props: { kind: 'ambient', color: '#ffffff', intensity: 0.7 } },
+        { id: 'hero2', module: 'prim', props: { shape: 'sphere', size: [1, 1, 1], color: '#f59e0b' } },
+      ],
+    },
+  ];
+  spec.captions = { mode: 'words', stylePreset: 'default', words: [{ t0: 0, t1: 0.5, text: 'Hello' }] };
+
+  const patchPlan = buildChangePlan(
+    {
+      action: 'patch_spec',
+      sceneIds: ['b1'],
+      instruction: 'Make box red',
+      ops: [{ op: 'set_color', sceneId: 'b1', target: 'node', nodeId: 'hero', color: '#ef4444' }],
+      summary: 'Make box red',
+    },
+    {
+      plan: samplePlan('none', 2),
+      spec,
+      voiceMode: 'none',
+      elevenConnected: false,
+      aiVoiceSpeed: 1,
+    }
+  );
+  assert.equal(patchPlan.blocked, false);
+  assert.equal(patchPlan.executionSteps[0]?.kind, 'patch_spec');
+  assert.match(patchPlan.aiCallsText, /No rebuild · free/i);
+  assert.equal(patchPlan.voiceCostText, 'free');
+
+  const redundantStyle = buildChangePlan(
+    {
+      action: 'caption_edit',
+      sceneIds: [],
+      instruction: 'Use default captions',
+      captions: [{ op: 'style', preset: 'default' }],
+      summary: 'Use default captions',
+    },
+    {
+      plan: samplePlan('none', 2),
+      spec,
+      voiceMode: 'none',
+      elevenConnected: false,
+      aiVoiceSpeed: 1,
+    }
+  );
+  assert.equal(redundantStyle.blocked, true);
+  assert.match(redundantStyle.blockedReason ?? '', /Nothing changed/i);
+
+  const partialRedundant = buildChangePlan(
+    {
+      action: 'caption_edit',
+      sceneIds: [],
+      instruction: 'Default and turn off',
+      captions: [
+        { op: 'style', preset: 'default' },
+        { op: 'mode', mode: 'none' },
+      ],
+      summary: 'Update captions',
+    },
+    {
+      plan: samplePlan('none', 2),
+      spec,
+      voiceMode: 'none',
+      elevenConnected: false,
+      aiVoiceSpeed: 1,
+    }
+  );
+  assert.equal(partialRedundant.blocked, false);
+  assert.ok(partialRedundant.warnings.some((w) => /already match/i.test(w)));
+});
