@@ -12,6 +12,7 @@ import {
   detectSpeech,
   DIRECTOR_PROMPT_VERSION,
   directVideo,
+  estimateCaptionWords,
   redoScene,
   registerCoreModules,
   retimeSpec,
@@ -36,10 +37,22 @@ import {
   listVoices,
   textToSpeechWithTimestamps,
 } from '@/lib/connections/elevenlabs/browser/api';
-import { buildNarrationScript } from '@/lib/connections/elevenlabs/cost';
+import { buildNarrationScript, clampVoiceSpeed } from '@/lib/connections/elevenlabs/cost';
 import { ConnectionError } from '@/lib/connections/elevenlabs/errors';
 import { detectLanguage } from '@/lib/connections/elevenlabs/language';
 import { pickTtsModel } from '@/lib/connections/elevenlabs/models';
+import {
+  buildChangePlan,
+  buildEditContext,
+  createEditHistoryBuffer,
+  getPreservedAssetIdsFromHistory,
+  popLastEditSnapshot,
+  pushEditSnapshot,
+  routeEdit,
+  type ChangePlan,
+  type EditHistoryBuffer,
+  type EditIntent,
+} from '@/lib/edit';
 import {
   buildConnectSettingsUrl,
   buildNewProjectResumeUrl,
@@ -56,6 +69,7 @@ import {
   normalizePlan,
   planVideo,
   revisePlan,
+  type DurationPref,
   type VideoPlan,
 } from '@/lib/engine/plan';
 import { useAiStore } from '@/lib/ai/useAiStore';
@@ -106,6 +120,7 @@ import { PlanningCard } from './PlanningCard';
 import { PlanStep } from './PlanStep';
 import { PlanStepper } from './PlanStepper';
 import { PreviewStep } from './PreviewStep';
+import type { ChangeSheetState } from './ChangeSheet';
 import type {
   AiVoiceErrorState,
   GenerateAiVoiceRequest,
@@ -135,6 +150,399 @@ function formatVoiceRejectText(reason: VoiceRejectReason, durationSec?: number):
     default:
       return "This audio format isn't supported on this device. Try m4a, mp3 or wav.";
   }
+}
+
+type ActiveEditContext = {
+  requestText?: string;
+  clarifyAnswer?: string;
+  intent: EditIntent;
+  plan: ChangePlan;
+  destructive?: boolean;
+  skipRevise?: boolean;
+  snapshotPushed: boolean;
+  completedSteps: number;
+};
+
+async function runChangeSheetSteps(params: {
+  ctx: ActiveEditContext;
+  startPlan: VideoPlan;
+  startSpec: VideoSpec;
+  startMeta: StoredBuildMeta | undefined;
+  signal: AbortSignal;
+  projectId: string;
+  confirmedAt: string;
+  packSnapshot: PackSnapshot | null;
+  durationPref: DurationPref;
+  aiVoiceSpeed: number;
+  activeModel: string | null;
+  registry: ReturnType<typeof createRegistry>;
+  syncProgress: (
+    activeIdx: number,
+    completedSteps: number,
+    statusDetail?: string,
+    retryNotice?: string | null
+  ) => void;
+  onSpecMetaUpdate: (spec: VideoSpec, meta: StoredBuildMeta | undefined) => void;
+  onSpecUpdate: (spec: VideoSpec) => void;
+  onPlanUpdate: (plan: VideoPlan) => void;
+  onVoiceAttached: (info: {
+    baseWords: CaptionWord[];
+    loadedVoiceKey: string;
+    blobUrl: string;
+    peaks: Float32Array;
+    reused: boolean;
+    targetSpeed: number;
+    voiceId?: string;
+    languageCode: string;
+    resolvedVoiceId: string;
+    resolvedVoiceName: string;
+  }) => void;
+  persistVoiceProject: (
+    specToSave: VideoSpec,
+    metaToSave: StoredBuildMeta | undefined,
+    override?: { plan: VideoPlan; projectId: string; confirmedAt: string }
+  ) => Promise<void>;
+  resolveAutoAiVoiceRequest: (
+    plan: VideoPlan,
+    signal?: AbortSignal,
+    overrides?: { speed?: number; overrideVoiceId?: string }
+  ) => Promise<{ ok: true; req: GenerateAiVoiceRequest } | { ok: false; reason: string }>;
+  attachAiVoiceToTarget: (args: {
+    spec: VideoSpec;
+    plan: VideoPlan;
+    scopeId: string;
+    prevMeta: StoredBuildMeta | undefined;
+    req: GenerateAiVoiceRequest;
+    signal: AbortSignal;
+    onStage: (stage: 'generating' | 'reading' | 'matching') => void;
+  }) => Promise<
+    | {
+        ok: true;
+        spec: VideoSpec;
+        meta: StoredBuildMeta;
+        peaks: Float32Array;
+        baseWords: CaptionWord[];
+        assetId: string;
+        blob: Blob;
+        reused: boolean;
+        stored: boolean;
+      }
+    | {
+        ok: false;
+        aborted?: boolean;
+        reason: string;
+        kind: string;
+        details?: string;
+        overDurationSec?: number;
+      }
+  >;
+  executePostBuildVoice: (args: {
+    spec: VideoSpec;
+    plan: VideoPlan;
+    projectId: string;
+    confirmedAt: string;
+    meta: StoredBuildMeta;
+    signal: AbortSignal;
+  }) => Promise<{ aborted: boolean; spec: VideoSpec; meta: StoredBuildMeta }>;
+}): Promise<{ aborted: boolean; completedSteps: number; lastPlan: VideoPlan }> {
+  const {
+    ctx,
+    startPlan,
+    startSpec,
+    startMeta,
+    signal,
+    projectId,
+    confirmedAt,
+    packSnapshot,
+    durationPref,
+    aiVoiceSpeed,
+    activeModel,
+    registry,
+    syncProgress,
+    onSpecMetaUpdate,
+    onSpecUpdate,
+    onPlanUpdate,
+    onVoiceAttached,
+    persistVoiceProject,
+    resolveAutoAiVoiceRequest,
+    attachAiVoiceToTarget,
+    executePostBuildVoice,
+  } = params;
+
+  const totalSteps = ctx.plan.executionSteps.length;
+  let currentPlan = startPlan;
+  let currentSpec = startSpec;
+  let currentMeta = startMeta;
+  const startIndex = ctx.completedSteps;
+  let sceneAdapterCache: Awaited<ReturnType<typeof createPlanLlmAdapter>> | null = null;
+
+  const getSceneAdapter = async () => {
+    if (!sceneAdapterCache) {
+      sceneAdapterCache = await createPlanLlmAdapter({
+        purpose: 'scene',
+        onNotice: (notice) =>
+          syncProgress(ctx.completedSteps, ctx.completedSteps, undefined, notice),
+      });
+    }
+    return sceneAdapterCache;
+  };
+
+  for (let i = startIndex; i < totalSteps; i += 1) {
+    if (signal.aborted) break;
+    const step = ctx.plan.executionSteps[i];
+    syncProgress(i, i, step.label);
+
+    if (step.kind === 'redo_scene' && step.beatId) {
+      const sceneAdapter = await getSceneAdapter();
+      const redoStepsTotal = ctx.plan.executionSteps.filter(
+        (s) => s.kind === 'redo_scene'
+      ).length;
+      const sceneOrder = ctx.plan.executionSteps
+        .slice(0, i + 1)
+        .filter((s) => s.kind === 'redo_scene').length;
+      syncProgress(
+        i,
+        i,
+        redoStepsTotal > 1 ? `Scene ${sceneOrder} of ${redoStepsTotal}…` : step.label
+      );
+
+      const res = await redoScene(
+        currentSpec,
+        currentPlan,
+        step.beatId,
+        {
+          llm: sceneAdapter.llm,
+          registry,
+          signal,
+        },
+        {
+          instruction: ctx.intent.instruction || undefined,
+          ...(packSnapshot && packSnapshot.directorSections.length > 0
+            ? { extraPromptSections: packSnapshot.directorSections }
+            : {}),
+        }
+      );
+      if (signal.aborted) break;
+
+      const nextFallbackIds =
+        res.sceneReport.source === 'fallback'
+          ? Array.from(new Set([...(currentMeta?.fallbackBeatIds ?? []), step.beatId]))
+          : (currentMeta?.fallbackBeatIds ?? []).filter((id) => id !== step.beatId);
+
+      const nextMeta: StoredBuildMeta = {
+        callsUsed: (currentMeta?.callsUsed ?? 0) + res.callsUsed,
+        maxCalls: (currentMeta?.maxCalls ?? 0) + 2,
+        fixed: Array.from(new Set([...(currentMeta?.fixed ?? []), ...res.fixed])),
+        warnings: Array.from(new Set([...(currentMeta?.warnings ?? []), ...res.warnings])),
+        lintWarnings: res.lintWarnings,
+        fallbackBeatIds: nextFallbackIds,
+        model: sceneAdapter.model ?? activeModel,
+        builtAt: new Date().toISOString(),
+        promptVersion: DIRECTOR_PROMPT_VERSION,
+        ...(currentMeta?.originalDurations ? { originalDurations: currentMeta.originalDurations } : {}),
+        ...(currentMeta?.voiceFileName ? { voiceFileName: currentMeta.voiceFileName } : {}),
+        ...(currentMeta?.voiceConfidence !== undefined
+          ? { voiceConfidence: currentMeta.voiceConfidence }
+          : {}),
+        ...(currentMeta?.voiceSource ? { voiceSource: currentMeta.voiceSource } : {}),
+        ...(currentMeta?.voiceModelId ? { voiceModelId: currentMeta.voiceModelId } : {}),
+        ...(currentMeta?.voiceLanguage ? { voiceLanguage: currentMeta.voiceLanguage } : {}),
+      };
+
+      currentSpec = res.spec;
+      currentMeta = nextMeta;
+      onSpecMetaUpdate(currentSpec, currentMeta);
+      await persistVoiceProject(currentSpec, currentMeta, {
+        plan: currentPlan,
+        projectId,
+        confirmedAt,
+      });
+    } else if (step.kind === 'rewrite_narration') {
+      const patchMap = new Map(
+        (ctx.intent.narration ?? []).map((p) => [p.beatId, p.text.trim()])
+      );
+      const nextPlan: VideoPlan = {
+        ...currentPlan,
+        beats: currentPlan.beats.map((b) =>
+          patchMap.has(b.id) ? { ...b, narration: patchMap.get(b.id)! } : b
+        ),
+      };
+      currentPlan = nextPlan;
+      onPlanUpdate(nextPlan);
+
+      if (fromPlanVoice(nextPlan.needs.voice) === 'none') {
+        const nextWords = estimateCaptionWords(nextPlan);
+        const updatedSpec: VideoSpec = {
+          ...currentSpec,
+          captions: {
+            ...currentSpec.captions,
+            mode: 'words',
+            words: nextWords,
+          },
+        };
+        const validated = validateSpec(updatedSpec, registry);
+        currentSpec = validated.spec ?? updatedSpec;
+        onSpecUpdate(currentSpec);
+      }
+
+      await persistVoiceProject(currentSpec, currentMeta, {
+        plan: currentPlan,
+        projectId,
+        confirmedAt,
+      });
+    } else if (step.kind === 'update_voice') {
+      const targetSpeed = clampVoiceSpeed(ctx.intent.voice?.speed ?? aiVoiceSpeed);
+      const resolved = await resolveAutoAiVoiceRequest(currentPlan, signal, {
+        speed: targetSpeed,
+        overrideVoiceId: ctx.intent.voice?.voiceId,
+      });
+      if (signal.aborted) break;
+      if (!resolved.ok) {
+        throw new Error(resolved.reason);
+      }
+      const aiRes = await attachAiVoiceToTarget({
+        spec: currentSpec,
+        plan: currentPlan,
+        scopeId: projectId,
+        prevMeta: currentMeta,
+        req: resolved.req,
+        signal,
+        onStage: (st) =>
+          syncProgress(
+            i,
+            i,
+            st === 'generating'
+              ? 'Generating AI voice…'
+              : st === 'reading'
+                ? 'Reading voice timing…'
+                : 'Matching voice & captions…'
+          ),
+      });
+      if (signal.aborted) break;
+      if (!aiRes.ok) {
+        if (aiRes.aborted) break;
+        throw new Error(aiRes.reason);
+      }
+      onVoiceAttached({
+        baseWords: aiRes.baseWords,
+        loadedVoiceKey: `${projectId}::${aiRes.assetId}`,
+        blobUrl: URL.createObjectURL(aiRes.blob),
+        peaks: aiRes.peaks,
+        reused: aiRes.reused,
+        targetSpeed,
+        voiceId: ctx.intent.voice?.voiceId,
+        languageCode: resolved.req.languageCode,
+        resolvedVoiceId: resolved.req.voiceId,
+        resolvedVoiceName: resolved.req.voiceName,
+      });
+
+      currentSpec = aiRes.spec;
+      currentMeta = aiRes.meta;
+      onSpecMetaUpdate(currentSpec, currentMeta);
+
+      await persistVoiceProject(currentSpec, currentMeta, {
+        plan: currentPlan,
+        projectId,
+        confirmedAt,
+      });
+    } else if (step.kind === 'revise_plan') {
+      const reviseAdapter = await createPlanLlmAdapter({
+        purpose: 'revise',
+        onNotice: (notice) => syncProgress(i, i, undefined, notice),
+      });
+      const revised = await revisePlan(
+        {
+          plan: currentPlan,
+          instruction: ctx.intent.instruction,
+          ...(packSnapshot && packSnapshot.planGuides.length > 0
+            ? { packGuides: packSnapshot.planGuides }
+            : {}),
+        },
+        {
+          llm: reviseAdapter.llm,
+          signal,
+        }
+      );
+      if (signal.aborted) break;
+      currentPlan = normalizePlan(revised.plan, { durationPref }).plan;
+      onPlanUpdate(currentPlan);
+      await persistVoiceProject(currentSpec, currentMeta, {
+        plan: currentPlan,
+        projectId,
+        confirmedAt,
+      });
+    } else if (step.kind === 'rebuild_video') {
+      const sceneAdapter = await getSceneAdapter();
+      const planForBuild = currentPlan;
+      const maxCalls = planForBuild.beats.length * 2 + 2;
+      const result = await directVideo(
+        planForBuild,
+        {
+          llm: sceneAdapter.llm,
+          registry,
+          signal,
+          onProgress: (ev) => {
+            const idx = Math.max(
+              1,
+              planForBuild.beats.findIndex((b) => b.id === ev.beatId) + 1
+            );
+            syncProgress(
+              i,
+              i,
+              `Scene ${idx} of ${planForBuild.beats.length}…`,
+              ev.retryNotice ?? null
+            );
+          },
+        },
+        {
+          maxCalls,
+          ...(packSnapshot && packSnapshot.directorSections.length > 0
+            ? { extraPromptSections: packSnapshot.directorSections }
+            : {}),
+        }
+      );
+      if (signal.aborted) break;
+
+      const baseMeta: StoredBuildMeta = {
+        callsUsed: result.callsUsed,
+        maxCalls: result.maxCalls,
+        fixed: result.fixed,
+        warnings: result.warnings,
+        lintWarnings: result.lintWarnings,
+        fallbackBeatIds: result.fallbackBeatIds,
+        model: sceneAdapter.model ?? activeModel,
+        builtAt: new Date().toISOString(),
+        promptVersion: DIRECTOR_PROMPT_VERSION,
+        originalDurations: result.spec.scenes.map((s) => s.dur),
+      };
+      await persistVoiceProject(result.spec, baseMeta, {
+        plan: currentPlan,
+        projectId,
+        confirmedAt,
+      });
+      const postVoice = await executePostBuildVoice({
+        spec: result.spec,
+        plan: currentPlan,
+        projectId,
+        confirmedAt,
+        meta: baseMeta,
+        signal,
+      });
+      if (postVoice.aborted || signal.aborted) break;
+
+      currentSpec = postVoice.spec;
+      currentMeta = postVoice.meta;
+      onSpecMetaUpdate(currentSpec, currentMeta);
+    }
+
+    ctx.completedSteps = i + 1;
+  }
+
+  return {
+    aborted: signal.aborted,
+    completedSteps: ctx.completedSteps,
+    lastPlan: currentPlan,
+  };
 }
 
 export function NewProjectView() {
@@ -213,6 +621,15 @@ export function NewProjectView() {
   const [buildMeta, setBuildMeta] = useState<StoredBuildMeta | undefined>(undefined);
   const [building, setBuilding] = useState(false);
   const [redoing, setRedoing] = useState(false);
+  const [aiEditInput, setAiEditInput] = useState('');
+  const [changeSheet, setChangeSheet] = useState<ChangeSheetState | null>(null);
+  const [editHistory, setEditHistory] = useState<EditHistoryBuffer>(() =>
+    createEditHistoryBuffer()
+  );
+  const [previewSeekRequest, setPreviewSeekRequest] = useState<{
+    beatId: string;
+    nonce: number;
+  } | null>(null);
   const [sceneStatuses, setSceneStatuses] = useState<Record<string, DirectorStage>>({});
   const [buildCallsUsed, setBuildCallsUsed] = useState(0);
   const [buildMaxCalls, setBuildMaxCalls] = useState(0);
@@ -247,6 +664,7 @@ export function NewProjectView() {
 
   const abortRef = useRef<AbortController | null>(null);
   const aiVoiceAbortRef = useRef<AbortController | null>(null);
+  const editAbortRef = useRef<AbortController | null>(null);
   const buildingGuardRef = useRef(false);
   const resumeScenesRef = useRef<Record<string, DirectedScene>>({});
   const firstBeatTitleRef = useRef<HTMLInputElement | null>(null);
@@ -259,6 +677,9 @@ export function NewProjectView() {
   const voiceSaveTimerRef = useRef<number | null>(null);
   const builtSpecRef = useRef<VideoSpec | null>(null);
   const buildMetaRef = useRef<StoredBuildMeta | undefined>(undefined);
+  const editHistoryRef = useRef<EditHistoryBuffer>(editHistory);
+  const seekNonceRef = useRef(0);
+  const activeEditRef = useRef<ActiveEditContext | null>(null);
   const hydratedDraftVoiceIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -268,6 +689,10 @@ export function NewProjectView() {
   useEffect(() => {
     buildMetaRef.current = buildMeta;
   }, [buildMeta]);
+
+  useEffect(() => {
+    editHistoryRef.current = editHistory;
+  }, [editHistory]);
 
   const replaceVoiceUrl = useCallback((nextUrl: string | null) => {
     if (voiceUrlRef.current && voiceUrlRef.current !== nextUrl) {
@@ -337,6 +762,7 @@ export function NewProjectView() {
     return () => {
       abortRef.current?.abort();
       aiVoiceAbortRef.current?.abort();
+      editAbortRef.current?.abort();
       if (voiceSaveTimerRef.current !== null) {
         window.clearTimeout(voiceSaveTimerRef.current);
       }
@@ -417,6 +843,11 @@ export function NewProjectView() {
           if (storedVideo) {
             setBuiltSpec(storedVideo.spec);
             setBuildMeta(storedVideo.build);
+            const clearedHistory = createEditHistoryBuffer();
+            editHistoryRef.current = clearedHistory;
+            setEditHistory(clearedHistory);
+            setChangeSheet(null);
+            setAiEditInput('');
             resumeScenesRef.current = {};
             setResumeCompletedCount(0);
             const restoredChoice: VoiceChoiceMode =
@@ -1153,7 +1584,8 @@ export function NewProjectView() {
       });
 
       const prevAssetId = params.spec.audio.voice?.assetId;
-      if (prevAssetId && prevAssetId !== decoded.assetId) {
+      const preservedIds = getPreservedAssetIdsFromHistory(editHistoryRef.current);
+      if (prevAssetId && prevAssetId !== decoded.assetId && !preservedIds.has(prevAssetId)) {
         await deleteVoice(params.scopeId, prevAssetId);
       }
 
@@ -1369,7 +1801,8 @@ export function NewProjectView() {
         });
 
         const prevAssetId = params.spec.audio.voice?.assetId;
-        if (prevAssetId && prevAssetId !== decoded.assetId) {
+        const preservedIds = getPreservedAssetIdsFromHistory(editHistoryRef.current);
+        if (prevAssetId && prevAssetId !== decoded.assetId && !preservedIds.has(prevAssetId)) {
           await deleteVoice(params.scopeId, prevAssetId);
         }
 
@@ -1439,7 +1872,11 @@ export function NewProjectView() {
 
   // Resolves catalog & auto picks ElevenLabs voice + model for Build or Preview retry
   const resolveAutoAiVoiceRequest = useCallback(
-    async (plan: VideoPlan, signal?: AbortSignal): Promise<
+    async (
+      plan: VideoPlan,
+      signal?: AbortSignal,
+      overrides?: { speed?: number; overrideVoiceId?: string }
+    ): Promise<
       | { ok: true; req: GenerateAiVoiceRequest }
       | { ok: false; reason: string }
     > => {
@@ -1502,21 +1939,32 @@ export function NewProjectView() {
       }
 
       const voices = connMeta.voicesCache;
+      const requestedVoice = overrides?.overrideVoiceId
+        ? voices.find(
+            (v) =>
+              v.voice_id === overrides.overrideVoiceId ||
+              v.name.toLowerCase() === overrides.overrideVoiceId?.toLowerCase()
+          )
+        : undefined;
       const remembered = connMeta.voiceByLanguage[detected.code.toLowerCase()];
-      const activeVoice = remembered
-        ? (() => {
-            const still = voices.find((v) => v.voice_id === remembered.voiceId);
-            return still
-              ? { voiceId: still.voice_id, voiceName: still.name }
-              : { voiceId: remembered.voiceId, voiceName: remembered.voiceName };
-          })()
-        : voices.length > 0
-          ? { voiceId: voices[0].voice_id, voiceName: voices[0].name }
-          : null;
+      const activeVoice = requestedVoice
+        ? { voiceId: requestedVoice.voice_id, voiceName: requestedVoice.name }
+        : remembered
+          ? (() => {
+              const still = voices.find((v) => v.voice_id === remembered.voiceId);
+              return still
+                ? { voiceId: still.voice_id, voiceName: still.name }
+                : { voiceId: remembered.voiceId, voiceName: remembered.voiceName };
+            })()
+          : voices.length > 0
+            ? { voiceId: voices[0].voice_id, voiceName: voices[0].name }
+            : null;
 
       if (!activeVoice) {
         return { ok: false, reason: 'No ElevenLabs voice is available on this account.' };
       }
+
+      const targetSpeed = clampVoiceSpeed(overrides?.speed ?? aiVoiceSpeed);
 
       return {
         ok: true,
@@ -1526,7 +1974,7 @@ export function NewProjectView() {
           voiceName: activeVoice.voiceName,
           modelId: modelPick.modelId,
           languageCode: detected.code,
-          speed: modelPick.supportsSpeed ? aiVoiceSpeed : 1,
+          speed: modelPick.supportsSpeed ? targetSpeed : 1,
         },
       };
     },
@@ -1994,160 +2442,545 @@ export function NewProjectView() {
     runDirectorBuild,
   ]);
 
-  const handleRegenerateAll = useCallback(() => {
-    if (!state.plan || !state.projectId) return;
-    const normalized = normalizePlan(state.plan, { durationPref: state.durationPref }).plan;
-    const confirmedAt = state.confirmedAt ?? new Date().toISOString();
-    dispatch({ type: 'GO_TO_STEP', step: 'build' });
-    void runDirectorBuild({
-      plan: normalized,
-      projectId: state.projectId,
-      confirmedAt,
-      fresh: true,
-      packSnapshot: state.packSnapshot,
+  const handleUndoLastEdit = useCallback(async () => {
+    const popped = popLastEditSnapshot(editHistoryRef.current);
+    if (!popped.snapshot) return;
+
+    editHistoryRef.current = popped.buffer;
+    setEditHistory(popped.buffer);
+
+    const snap = popped.snapshot;
+    const scopeId = state.projectId || 'draft';
+
+    builtSpecRef.current = snap.spec;
+    buildMetaRef.current = snap.buildMeta;
+    setBuiltSpec(snap.spec);
+    setBuildMeta(snap.buildMeta);
+    dispatch({ type: 'SET_PREVIEW_PLAN', plan: snap.plan });
+    if (snap.voiceRef) {
+      setAiVoiceSpeed(snap.voiceRef.aiVoiceSpeed);
+    }
+
+    const restoredAssetId = snap.spec.audio.voice?.assetId;
+    if (restoredAssetId) {
+      const rec = await getVoice(scopeId, restoredAssetId);
+      if (rec) {
+        loadedVoiceKeyRef.current = `${scopeId}::${restoredAssetId}`;
+        replaceVoiceUrl(URL.createObjectURL(rec.blob));
+        setVoiceMissing(false);
+        const off = snap.spec.audio.voice?.offsetSec ?? 0;
+        voiceBaseWordsRef.current = (snap.spec.captions.words ?? []).map((w) => ({
+          t0: Math.max(0, w.t0 - off),
+          t1: Math.max(0.001, w.t1 - off),
+          text: w.text,
+        }));
+        const decoded = await decodeVoiceFile(rec.blob);
+        setVoicePeaks(decoded.ok ? decoded.peaks : null);
+      } else {
+        loadedVoiceKeyRef.current = null;
+        replaceVoiceUrl(null);
+        setVoicePeaks(null);
+        setVoiceMissing(true);
+      }
+    } else {
+      loadedVoiceKeyRef.current = null;
+      voiceBaseWordsRef.current = [];
+      replaceVoiceUrl(null);
+      setVoicePeaks(null);
+      setVoiceMissing(false);
+    }
+
+    await persistVoiceProject(snap.spec, snap.buildMeta, {
+      plan: snap.plan,
+      projectId: state.projectId || 'draft',
+      confirmedAt: state.confirmedAt ?? new Date().toISOString(),
+    });
+
+    seekNonceRef.current += 1;
+    setPreviewSeekRequest({
+      beatId: snap.plan.beats[0]?.id ?? '',
+      nonce: seekNonceRef.current,
+    });
+
+    addToast({
+      type: 'info',
+      title: `Undid: ${snap.label}`,
     });
   }, [
-    state.plan,
     state.projectId,
-    state.durationPref,
     state.confirmedAt,
-    state.packSnapshot,
-    runDirectorBuild,
+    replaceVoiceUrl,
+    persistVoiceProject,
+    addToast,
   ]);
 
-  const handleRedoScene = useCallback(
-    async (beatId: string, instruction: string) => {
-      if (!builtSpec || !state.plan || redoing) return;
+  const buildCurrentChangePlanState = useCallback(
+    (plan: VideoPlan, spec: VideoSpec, skipReviseForPlanChange?: boolean) => {
+      const voiceMode = fromPlanVoice(plan.needs.voice);
+      const detected = detectLanguage(buildNarrationScript(plan.beats), plan.language);
+      const langVoice = elevenMeta.voiceByLanguage[detected.code.toLowerCase()];
+      const modelPick = pickTtsModel({
+        models: elevenMeta.modelsCache,
+        languageCode: detected.code,
+      });
+      return {
+        plan,
+        spec,
+        voiceMode,
+        elevenConnected: isElevenMetaConnected(elevenMeta),
+        elevenMaxChars: modelPick.ok ? modelPick.maxChars : undefined,
+        aiVoiceSpeed,
+        currentVoiceId: langVoice?.voiceId,
+        currentVoiceName: langVoice?.voiceName,
+        skipReviseForPlanChange,
+      };
+    },
+    [elevenMeta, aiVoiceSpeed]
+  );
 
-      abortRef.current?.abort();
+  const handleAskAiEdit = useCallback(
+    async (requestText: string, clarifyAnswer?: string) => {
+      const currentSpec = builtSpecRef.current;
+      const currentPlan = state.plan;
+      if (!currentSpec || !currentPlan) return;
+
+      editAbortRef.current?.abort();
       const controller = new AbortController();
-      abortRef.current = controller;
+      editAbortRef.current = controller;
 
-      setRedoing(true);
+      setChangeSheet({ phase: 'routing', requestText });
+
       try {
         const adapter = await createPlanLlmAdapter({
-          purpose: 'scene',
+          purpose: 'revise',
           onNotice: (notice) => {
-            if (notice) addToast({ type: 'info', title: notice });
+            if (notice && controller.signal.aborted === false) {
+              addToast({ type: 'info', title: notice });
+            }
           },
         });
 
-        const res = await redoScene(
-          builtSpec,
-          state.plan,
-          beatId,
-          {
-            llm: adapter.llm,
-            registry,
-            signal: controller.signal,
-          },
-          {
-            instruction: instruction || undefined,
-            ...(state.packSnapshot && state.packSnapshot.directorSections.length > 0
-              ? { extraPromptSections: state.packSnapshot.directorSections }
-              : {}),
-          }
+        const voiceMode = fromPlanVoice(currentPlan.needs.voice);
+        const detected = detectLanguage(
+          buildNarrationScript(currentPlan.beats),
+          currentPlan.language
+        );
+        const langVoice = elevenMeta.voiceByLanguage[detected.code.toLowerCase()];
+        const context = buildEditContext(currentPlan, currentSpec, {
+          mode: voiceMode,
+          language: currentPlan.language,
+          speed: aiVoiceSpeed,
+          voiceName: langVoice?.voiceName,
+          hasPack: Boolean(state.packSnapshot),
+          packName: state.packSnapshot?.name,
+        });
+
+        const result = await routeEdit(
+          requestText,
+          context,
+          { llm: adapter.llm, signal: controller.signal },
+          { allowClarify: !clarifyAnswer, clarifyAnswer }
         );
 
         if (controller.signal.aborted) return;
 
-        const nextFallbackIds =
-          res.sceneReport.source === 'fallback'
-            ? Array.from(new Set([...(buildMeta?.fallbackBeatIds ?? []), beatId]))
-            : (buildMeta?.fallbackBeatIds ?? []).filter((id) => id !== beatId);
+        if (result.intent.action === 'clarify' && !clarifyAnswer) {
+          setChangeSheet({
+            phase: 'clarify',
+            requestText,
+            intent: result.intent,
+          });
+          return;
+        }
 
-        const nextMeta: StoredBuildMeta = {
-          callsUsed: (buildMeta?.callsUsed ?? 0) + res.callsUsed,
-          maxCalls: (buildMeta?.maxCalls ?? 0) + 2,
-          fixed: Array.from(new Set([...(buildMeta?.fixed ?? []), ...res.fixed])),
-          warnings: Array.from(new Set([...(buildMeta?.warnings ?? []), ...res.warnings])),
-          lintWarnings: res.lintWarnings,
-          fallbackBeatIds: nextFallbackIds,
-          model: adapter.model ?? activeModel,
-          builtAt: new Date().toISOString(),
-          promptVersion: DIRECTOR_PROMPT_VERSION,
-          ...(buildMeta?.originalDurations ? { originalDurations: buildMeta.originalDurations } : {}),
-          ...(buildMeta?.voiceFileName ? { voiceFileName: buildMeta.voiceFileName } : {}),
-          ...(buildMeta?.voiceConfidence !== undefined
-            ? { voiceConfidence: buildMeta.voiceConfidence }
-            : {}),
-          ...(buildMeta?.voiceSource ? { voiceSource: buildMeta.voiceSource } : {}),
-          ...(buildMeta?.voiceModelId ? { voiceModelId: buildMeta.voiceModelId } : {}),
-          ...(buildMeta?.voiceLanguage ? { voiceLanguage: buildMeta.voiceLanguage } : {}),
-        };
-
-        const ownerId = user?.id || 'local-device';
-        const confirmedAt = state.confirmedAt ?? new Date().toISOString();
-        const voiceMode = fromPlanVoice(state.plan.needs.voice);
-        const saved = await saveProjectWithLocalMirror(
-          ownerId,
-          buildVideoProjectPayload({
-            id: state.projectId,
-            plan: state.plan,
-            spec: res.spec,
-            idea: state.idea,
-            durationPref: state.durationPref,
-            model: adapter.model ?? activeModel,
-            confirmedAt,
-            build: nextMeta,
-            pack: state.packSnapshot ?? undefined,
-            voicePlan: {
-              mode: voiceMode,
-              ...(state.narrationScript.trim() ? { hasScript: true } : {}),
-            },
-            narrationScript: voiceMode === 'upload' ? state.narrationScript : undefined,
-          })
+        const plan = buildChangePlan(
+          result.intent,
+          buildCurrentChangePlanState(currentPlan, currentSpec)
         );
-        syncProjectRecordToStore(saved.record, state.projectId);
-
-        setBuiltSpec(res.spec);
-        setBuildMeta(nextMeta);
-        addToast({
-          type: 'success',
-          title:
-            res.sceneReport.source === 'fallback'
-              ? 'Scene updated (simple scene used)'
-              : 'Scene updated',
+        const destructive = result.intent.action === 'plan_change';
+        activeEditRef.current = {
+          requestText,
+          clarifyAnswer,
+          intent: result.intent,
+          plan,
+          destructive,
+          snapshotPushed: false,
+          completedSteps: 0,
+        };
+        setChangeSheet({
+          phase: 'confirm',
+          requestText,
+          intent: result.intent,
+          plan,
+          destructive,
         });
       } catch (err) {
-        if (controller.signal.aborted || isAbortLike(err)) return;
-        const mapped = mapLlmErrorToUiError(err);
-        addToast({
-          type: 'error',
-          title: 'Could not redo scene',
-          message: mapped.message,
+        if (controller.signal.aborted || isAbortLike(err)) {
+          setChangeSheet(null);
+          return;
+        }
+        const mapped = mapLlmErrorToUiError(err, {
+          keyId: activeKeyId,
+          currentModel: activeModel,
+        });
+        activeEditRef.current = {
+          requestText,
+          clarifyAnswer,
+          intent: {
+            action: 'unsupported',
+            sceneIds: [],
+            instruction: '',
+            summary: 'Retry request',
+          },
+          plan: {
+            title: 'Retry request',
+            summaryLine: 'Retry request',
+            steps: [],
+            executionSteps: [],
+            aiCallsRange: [0, 0],
+            aiCallsText: '',
+            voiceCreditsCount: 0,
+            voiceCostText: '',
+            warnings: [],
+            blocked: true,
+          },
+          snapshotPushed: false,
+          completedSteps: 0,
+        };
+        setChangeSheet({
+          phase: 'error',
+          title: 'Could not read that request',
+          error: {
+            message: mapped.message,
+            action: mapped.action,
+            details: mapped.details,
+            lastWorkingModel: mapped.lastWorkingModel,
+          },
+          completedSteps: 0,
         });
       } finally {
-        setRedoing(false);
-        if (abortRef.current === controller) {
-          abortRef.current = null;
+        if (editAbortRef.current === controller) {
+          editAbortRef.current = null;
         }
       }
     },
     [
-      builtSpec,
       state.plan,
-      state.projectId,
-      state.idea,
-      state.durationPref,
-      state.confirmedAt,
       state.packSnapshot,
-      state.narrationScript,
-      redoing,
-      buildMeta,
+      elevenMeta.voiceByLanguage,
+      aiVoiceSpeed,
+      activeKeyId,
       activeModel,
-      registry,
-      user,
-      syncProjectRecordToStore,
+      buildCurrentChangePlanState,
       addToast,
     ]
   );
+
+  const handleOpenChangeSheetForRedo = useCallback(
+    (beatId: string, instruction: string) => {
+      const currentSpec = builtSpecRef.current;
+      const currentPlan = state.plan;
+      if (!currentSpec || !currentPlan) return;
+
+      const intent: EditIntent = {
+        action: 'redo_scenes',
+        sceneIds: [beatId],
+        instruction: instruction || 'Refresh this scene with a stronger shot and motion',
+        summary: instruction
+          ? `Redo scene: ${instruction}`
+          : 'Rebuild selected scene cleanly',
+      };
+      const plan = buildChangePlan(
+        intent,
+        buildCurrentChangePlanState(currentPlan, currentSpec)
+      );
+      activeEditRef.current = {
+        requestText: instruction || undefined,
+        intent,
+        plan,
+        destructive: false,
+        snapshotPushed: false,
+        completedSteps: 0,
+      };
+      setChangeSheet({
+        phase: 'confirm',
+        requestText: instruction || undefined,
+        intent,
+        plan,
+      });
+    },
+    [state.plan, buildCurrentChangePlanState]
+  );
+
+  const handleOpenChangeSheetForRegenerateAll = useCallback(() => {
+    const currentSpec = builtSpecRef.current;
+    const currentPlan = state.plan;
+    if (!currentSpec || !currentPlan) return;
+
+    const intent: EditIntent = {
+      action: 'plan_change',
+      sceneIds: currentPlan.beats.map((b) => b.id).slice(0, 8),
+      instruction: 'Rebuild all scenes from the current plan',
+      summary: 'Rebuild all scenes from the current plan',
+    };
+    const plan = buildChangePlan(
+      intent,
+      buildCurrentChangePlanState(currentPlan, currentSpec, true)
+    );
+    activeEditRef.current = {
+      intent,
+      plan,
+      destructive: true,
+      skipRevise: true,
+      snapshotPushed: false,
+      completedSteps: 0,
+    };
+    setChangeSheet({
+      phase: 'confirm',
+      intent,
+      plan,
+      destructive: true,
+    });
+  }, [state.plan, buildCurrentChangePlanState]);
+
+  const handleApplyChangeSheet = useCallback(async () => {
+    const ctx = activeEditRef.current;
+    const startPlan = state.plan;
+    const startSpec = builtSpec;
+    if (!ctx || !startPlan || !startSpec || ctx.plan.blocked) return;
+
+    editAbortRef.current?.abort();
+    const controller = new AbortController();
+    editAbortRef.current = controller;
+
+    const projectId = state.projectId || 'draft';
+    const confirmedAt = state.confirmedAt ?? new Date().toISOString();
+
+    if (!ctx.snapshotPushed) {
+      const snapRes = pushEditSnapshot(editHistoryRef.current, {
+        label: ctx.plan.title,
+        plan: startPlan,
+        spec: startSpec,
+        buildMeta,
+        voiceRef: {
+          mode: fromPlanVoice(startPlan.needs.voice),
+          assetId: startSpec.audio.voice?.assetId,
+          aiVoiceSpeed,
+        },
+      });
+      if (snapRes.pushed) {
+        editHistoryRef.current = snapRes.buffer;
+        setEditHistory(snapRes.buffer);
+        ctx.snapshotPushed = true;
+      } else if (snapRes.skippedReason === 'snapshot_too_large') {
+        addToast({
+          type: 'warning',
+          title: 'Undo skipped (project data is over 3 MB)',
+        });
+      }
+    }
+
+    const syncProgress = (
+      activeIdx: number,
+      completedSteps: number,
+      statusDetail?: string,
+      retryNotice?: string | null
+    ) => {
+      setChangeSheet({
+        phase: 'applying',
+        title: ctx.plan.title,
+        requestText: ctx.requestText,
+        steps: ctx.plan.executionSteps,
+        activeStepIndex: activeIdx,
+        completedSteps,
+        statusDetail,
+        retryNotice,
+      });
+    };
+
+    try {
+      setRedoing(true);
+
+      const outcome = await runChangeSheetSteps({
+        ctx,
+        startPlan,
+        startSpec,
+        startMeta: buildMeta,
+        signal: controller.signal,
+        projectId,
+        confirmedAt,
+        packSnapshot: state.packSnapshot,
+        durationPref: state.durationPref,
+        aiVoiceSpeed,
+        activeModel,
+        registry,
+        syncProgress,
+        onSpecMetaUpdate: (nextSpec, nextMeta) => {
+          setBuiltSpec(nextSpec);
+          setBuildMeta(nextMeta);
+        },
+        onSpecUpdate: (nextSpec) => {
+          setBuiltSpec(nextSpec);
+        },
+        onPlanUpdate: (nextPlan) => {
+          dispatch({ type: 'SET_PREVIEW_PLAN', plan: nextPlan });
+        },
+        onVoiceAttached: (info) => {
+          voiceBaseWordsRef.current = info.baseWords;
+          loadedVoiceKeyRef.current = info.loadedVoiceKey;
+          replaceVoiceUrl(info.blobUrl);
+          setVoicePeaks(info.peaks);
+          setVoiceMissing(false);
+          setVoiceError(null);
+          setAiVoiceError(null);
+          setAiVoiceReused(info.reused);
+          setAiOverDurationSec(null);
+          setAiVoiceSpeed(info.targetSpeed);
+          if (info.voiceId) {
+            setPreferredVoiceForLanguage(info.languageCode, {
+              voiceId: info.resolvedVoiceId,
+              voiceName: info.resolvedVoiceName,
+            });
+          }
+        },
+        persistVoiceProject,
+        resolveAutoAiVoiceRequest,
+        attachAiVoiceToTarget,
+        executePostBuildVoice,
+      });
+
+      if (outcome.aborted) {
+        if (outcome.completedSteps === 0 && ctx.snapshotPushed) {
+          const rollback = popLastEditSnapshot(editHistoryRef.current);
+          editHistoryRef.current = rollback.buffer;
+          setEditHistory(rollback.buffer);
+          ctx.snapshotPushed = false;
+        }
+        setChangeSheet(null);
+        addToast({
+          type: 'info',
+          title:
+            outcome.completedSteps > 0
+              ? `Stopped — kept ${outcome.completedSteps} finished step${
+                  outcome.completedSteps === 1 ? '' : 's'
+                }`
+              : 'Change canceled',
+          ...(outcome.completedSteps > 0 && ctx.snapshotPushed
+            ? {
+                actionLabel: 'Undo',
+                onAction: () => void handleUndoLastEdit(),
+              }
+            : {}),
+        });
+        return;
+      }
+
+      setChangeSheet(null);
+      setAiEditInput('');
+      activeEditRef.current = null;
+      seekNonceRef.current += 1;
+      setPreviewSeekRequest({
+        beatId: ctx.plan.firstChangedBeatId ?? outcome.lastPlan.beats[0]?.id ?? '',
+        nonce: seekNonceRef.current,
+      });
+
+      addToast({
+        type: 'success',
+        title: `Changed — ${ctx.plan.title}`,
+        ...(ctx.snapshotPushed
+          ? {
+              actionLabel: 'Undo',
+              onAction: () => void handleUndoLastEdit(),
+            }
+          : {}),
+      });
+    } catch (err) {
+      if (controller.signal.aborted || isAbortLike(err)) {
+        if (ctx.completedSteps === 0 && ctx.snapshotPushed) {
+          const rollback = popLastEditSnapshot(editHistoryRef.current);
+          editHistoryRef.current = rollback.buffer;
+          setEditHistory(rollback.buffer);
+          ctx.snapshotPushed = false;
+        }
+        setChangeSheet(null);
+        return;
+      }
+      if (ctx.completedSteps === 0 && ctx.snapshotPushed) {
+        const rollback = popLastEditSnapshot(editHistoryRef.current);
+        editHistoryRef.current = rollback.buffer;
+        setEditHistory(rollback.buffer);
+        ctx.snapshotPushed = false;
+      }
+      const mapped = mapLlmErrorToUiError(err, {
+        keyId: activeKeyId,
+        currentModel: activeModel,
+      });
+      setChangeSheet({
+        phase: 'error',
+        title: `Could not finish ${ctx.plan.title.toLowerCase()}`,
+        error: {
+          message: mapped.message,
+          action: mapped.action,
+          details: mapped.details,
+          lastWorkingModel: mapped.lastWorkingModel,
+        },
+        completedSteps: ctx.completedSteps,
+      });
+    } finally {
+      setRedoing(false);
+      if (editAbortRef.current === controller) {
+        editAbortRef.current = null;
+      }
+    }
+  }, [
+    state.plan,
+    state.projectId,
+    state.confirmedAt,
+    state.packSnapshot,
+    state.durationPref,
+    builtSpec,
+    buildMeta,
+    aiVoiceSpeed,
+    activeKeyId,
+    activeModel,
+    registry,
+    persistVoiceProject,
+    resolveAutoAiVoiceRequest,
+    attachAiVoiceToTarget,
+    replaceVoiceUrl,
+    setPreferredVoiceForLanguage,
+    executePostBuildVoice,
+    handleUndoLastEdit,
+    addToast,
+  ]);
+
+  const handleRetryChangeSheet = useCallback(() => {
+    const ctx = activeEditRef.current;
+    if (!ctx) return;
+    if (ctx.plan.executionSteps.length === 0 && ctx.requestText) {
+      void handleAskAiEdit(ctx.requestText, ctx.clarifyAnswer);
+      return;
+    }
+    void handleApplyChangeSheet();
+  }, [handleAskAiEdit, handleApplyChangeSheet]);
+
+  const handleCancelChangeSheet = useCallback(() => {
+    editAbortRef.current?.abort();
+  }, []);
+
+  const handleCloseChangeSheet = useCallback(() => {
+    editAbortRef.current?.abort();
+    editAbortRef.current = null;
+    setChangeSheet(null);
+  }, []);
 
   const handleCancelActive = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
     aiVoiceAbortRef.current?.abort();
     aiVoiceAbortRef.current = null;
+    editAbortRef.current?.abort();
+    editAbortRef.current = null;
     setBuilding(false);
     setBuildRetryNotice(null);
     setVoiceProcessingStage(null);
@@ -2543,7 +3376,8 @@ export function NewProjectView() {
 
     const assetId = currentSpec.audio.voice?.assetId;
     const scopeId = state.projectId || 'draft';
-    if (assetId) {
+    const preservedIds = getPreservedAssetIdsFromHistory(editHistoryRef.current);
+    if (assetId && !preservedIds.has(assetId)) {
       await deleteVoice(scopeId, assetId);
     }
 
@@ -2587,6 +3421,7 @@ export function NewProjectView() {
   const handleStartNew = useCallback(() => {
     abortRef.current?.abort();
     aiVoiceAbortRef.current?.abort();
+    editAbortRef.current?.abort();
     if (state.draftVoiceMeta?.assetId) {
       void deleteVoice('draft', state.draftVoiceMeta.assetId);
     }
@@ -2607,6 +3442,12 @@ export function NewProjectView() {
     setResumeCompletedCount(0);
     setBuiltSpec(null);
     setBuildMeta(undefined);
+    const clearedHistory = createEditHistoryBuffer();
+    editHistoryRef.current = clearedHistory;
+    setEditHistory(clearedHistory);
+    setChangeSheet(null);
+    setAiEditInput('');
+    activeEditRef.current = null;
     setResumeCandidate(null);
     setBuildError(null);
     durationTouchedRef.current = false;
@@ -2934,6 +3775,31 @@ export function NewProjectView() {
           aiVoiceReused={aiVoiceReused}
           aiOverDurationSec={aiOverDurationSec}
           catalogRefreshing={catalogRefreshing}
+          aiEditInput={aiEditInput}
+          changeSheet={changeSheet}
+          undoCount={editHistory.entries.length}
+          lastUndoLabel={editHistory.entries[0]?.label}
+          previewSeekBeatId={previewSeekRequest?.beatId}
+          previewSeekNonce={previewSeekRequest?.nonce}
+          onAiEditInputChange={setAiEditInput}
+          onAskAiEdit={(text) => void handleAskAiEdit(text)}
+          onCloseChangeSheet={handleCloseChangeSheet}
+          onCancelChangeSheet={handleCancelChangeSheet}
+          onClarifyAnswer={(ans) => {
+            const reqText = activeEditRef.current?.requestText || aiEditInput.trim();
+            if (changeSheet?.phase === 'clarify') {
+              void handleAskAiEdit(changeSheet.requestText, ans);
+            } else if (reqText) {
+              void handleAskAiEdit(reqText, ans);
+            }
+          }}
+          onApplyChangeSheet={() => void handleApplyChangeSheet()}
+          onRetryChangeSheet={handleRetryChangeSheet}
+          onOpenModelPicker={handleOpenModelPicker}
+          onSwitchModel={activeKeyId ? handleSwitchModelOneTap : undefined}
+          onUndoLastChange={() => void handleUndoLastEdit()}
+          onOpenChangeSheetForRedo={handleOpenChangeSheetForRedo}
+          onOpenChangeSheetForRegenerateAll={handleOpenChangeSheetForRegenerateAll}
           onRetryPostBuildVoice={() => void handleRetryPostBuildVoice()}
           onDismissPostBuildVoice={() =>
             postBuildVoiceDispatch({ type: 'CONTINUE_WITHOUT_VOICE' })
@@ -2952,9 +3818,7 @@ export function NewProjectView() {
             setAiVoiceError(null);
             setAiOverDurationSec(null);
           }}
-          onRedoScene={(beatId, instruction) => void handleRedoScene(beatId, instruction)}
           onEditPlan={() => dispatch({ type: 'GO_TO_STEP', step: 'plan' })}
-          onRegenerateAll={handleRegenerateAll}
           onNewIdea={handleStartNew}
           projectScopeId={currentVoiceScopeId}
         />

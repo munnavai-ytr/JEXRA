@@ -1,4 +1,5 @@
 export type PreviewMenuItemId =
+  | 'undo_last'
   | 'edit_plan'
   | 'redo_scene'
   | 'regenerate_all'
@@ -15,6 +16,8 @@ export interface PreviewMenuContext {
   callsUsed?: number;
   fallbackCount?: number;
   hasVoice?: boolean;
+  hasUndo?: boolean;
+  lastUndoLabel?: string;
 }
 
 export interface PreviewMenuItem {
@@ -34,7 +37,7 @@ export function previewMenuItems(ctx: PreviewMenuContext): PreviewMenuItem[] {
   const maxCalls = Math.max(2, ctx.sceneCount * 2 + 2);
   const modelSuffix = ctx.activeModel ? ` on ${ctx.activeModel}` : '';
 
-  return [
+  const baseItems: PreviewMenuItem[] = [
     {
       id: 'edit_plan',
       label: 'Edit plan',
@@ -116,4 +119,22 @@ export function previewMenuItems(ctx: PreviewMenuContext): PreviewMenuItem[] {
       visible: true,
     },
   ];
+
+  if (ctx.hasUndo) {
+    return [
+      {
+        id: 'undo_last',
+        label: 'Undo last change',
+        subtitle: ctx.lastUndoLabel ? `Undo: ${ctx.lastUndoLabel}` : 'Restore previous version',
+        summary: 'Restore the video exactly as it was before your last edit without making any AI calls.',
+        costLine: 'free (0 AI calls)',
+        confirmLabel: 'Undo change',
+        enabled: !ctx.busy,
+        visible: true,
+      },
+      ...baseItems,
+    ];
+  }
+
+  return baseItems;
 }

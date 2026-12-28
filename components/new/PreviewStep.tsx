@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import {
   AlertTriangle,
@@ -13,10 +13,12 @@ import {
   RefreshCw,
   RotateCcw,
   Sparkles,
+  Undo2,
   Wrench,
 } from 'lucide-react';
 import { createRegistry, registerCoreModules, type VideoSpec } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
+import { buildEditSuggestionChips } from '@/lib/edit';
 import type { StoredBuildMeta } from '@/lib/newProject/projectVideo';
 import {
   previewMenuItems,
@@ -24,6 +26,8 @@ import {
   type PreviewMenuItemId,
 } from '@/lib/newProject/previewMenu';
 import type { PostBuildVoiceState } from '@/lib/newProject/postBuildVoice';
+import { fromPlanVoice } from '@/lib/newProject/voiceChoice';
+import { isElevenMetaConnected } from '@/lib/connections/useConnectionsStore';
 import { BottomSheetFrame } from '@/components/ai/BottomSheetFrame';
 import { TrainPackSheet } from '@/components/settings/packs/TrainPackSheet';
 import { digestProjectForTraining } from '@/lib/packs/train/digest';
@@ -34,6 +38,8 @@ import type {
 import { readAdvancedPreviewEnabled } from '@/lib/gfx/advancedPreviewPref';
 import { shouldSleepPreview } from '@/lib/gfx/previewSleep';
 import { readPreviewSleepEnabled } from '@/lib/gfx/previewSleepPref';
+import { AiEditBar } from './AiEditBar';
+import { ChangeSheet, type ChangeSheetState } from './ChangeSheet';
 import { ExportCard } from './ExportCard';
 import {
   VoiceCard,
@@ -81,6 +87,24 @@ interface PreviewStepProps {
   aiVoiceReused: boolean;
   aiOverDurationSec: number | null;
   catalogRefreshing: boolean;
+  aiEditInput: string;
+  changeSheet: ChangeSheetState | null;
+  undoCount: number;
+  lastUndoLabel?: string;
+  previewSeekBeatId?: string;
+  previewSeekNonce?: number;
+  onAiEditInputChange: (val: string) => void;
+  onAskAiEdit: (requestText: string) => void;
+  onCloseChangeSheet: () => void;
+  onCancelChangeSheet: () => void;
+  onClarifyAnswer: (answer: string) => void;
+  onApplyChangeSheet: () => void;
+  onRetryChangeSheet: () => void;
+  onOpenModelPicker: () => void;
+  onSwitchModel?: (modelId: string) => void;
+  onUndoLastChange: () => void;
+  onOpenChangeSheetForRedo: (beatId: string, instruction: string) => void;
+  onOpenChangeSheetForRegenerateAll: () => void;
   onRetryPostBuildVoice: () => void;
   onDismissPostBuildVoice: () => void;
   onAttachVoice: (file: File) => void;
@@ -94,15 +118,15 @@ interface PreviewStepProps {
   onGenerateAiVoice: (req: GenerateAiVoiceRequest) => void;
   onCancelAiVoice: () => void;
   onClearAiVoiceError: () => void;
-  onRedoScene: (beatId: string, instruction: string) => void;
   onEditPlan: () => void;
-  onRegenerateAll: () => void;
   onNewIdea: () => void;
   projectScopeId?: string;
 }
 
 function renderMenuIcon(id: PreviewMenuItemId) {
   switch (id) {
+    case 'undo_last':
+      return <Undo2 className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />;
     case 'edit_plan':
       return <Pencil className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />;
     case 'redo_scene':
@@ -137,6 +161,24 @@ export function PreviewStep({
   aiVoiceReused,
   aiOverDurationSec,
   catalogRefreshing,
+  aiEditInput,
+  changeSheet,
+  undoCount,
+  lastUndoLabel,
+  previewSeekBeatId,
+  previewSeekNonce,
+  onAiEditInputChange,
+  onAskAiEdit,
+  onCloseChangeSheet,
+  onCancelChangeSheet,
+  onClarifyAnswer,
+  onApplyChangeSheet,
+  onRetryChangeSheet,
+  onOpenModelPicker,
+  onSwitchModel,
+  onUndoLastChange,
+  onOpenChangeSheetForRedo,
+  onOpenChangeSheetForRegenerateAll,
   onRetryPostBuildVoice,
   onDismissPostBuildVoice,
   onAttachVoice,
@@ -150,9 +192,7 @@ export function PreviewStep({
   onGenerateAiVoice,
   onCancelAiVoice,
   onClearAiVoiceError,
-  onRedoScene,
   onEditPlan,
-  onRegenerateAll,
   onNewIdea,
   projectScopeId = 'draft',
 }: PreviewStepProps) {
@@ -171,6 +211,8 @@ export function PreviewStep({
   const [redoInstruction, setRedoInstruction] = useState('');
   const [voiceCardSheetOpen, setVoiceCardSheetOpen] = useState(false);
   const [trainSheetOpen, setTrainSheetOpen] = useState(false);
+  const aiEditInputRef = useRef<HTMLInputElement | null>(null);
+  const lastHandledSeekNonceRef = useRef<number>(0);
 
   const [previewSleepEnabled, setPreviewSleepEnabled] = useState<boolean>(() =>
     readPreviewSleepEnabled()
@@ -190,28 +232,70 @@ export function PreviewStep({
     };
   }, []);
 
+  // Seek preview player cleanly to the first changed beat after AI change or Undo
+  useEffect(() => {
+    if (!previewSeekNonce || previewSeekNonce === lastHandledSeekNonceRef.current) return;
+    lastHandledSeekNonceRef.current = previewSeekNonce;
+    const idx = previewSeekBeatId
+      ? spec.scenes.findIndex((sc) => sc.beatId === previewSeekBeatId)
+      : 0;
+    const resolvedIdx = idx >= 0 ? idx : 0;
+    const targetScene = spec.scenes[resolvedIdx];
+    if (!targetScene) return;
+    Promise.resolve().then(() => {
+      setSelectedSceneIndex(resolvedIdx);
+      setSeekTo((prev) => ({ t: targetScene.start, nonce: (prev?.nonce ?? 0) + 1 }));
+    });
+  }, [previewSeekNonce, previewSeekBeatId, spec.scenes]);
+
   const videoDigest = useMemo(
     () => (trainSheetOpen ? digestProjectForTraining(plan, spec) : undefined),
     [trainSheetOpen, plan, spec]
   );
 
-  const busy = redoing || exporting || voiceProcessingStage !== null;
+  const voiceMode = fromPlanVoice(plan.needs.voice);
+  const elevenConnected = isElevenMetaConnected(elevenMeta);
+  const suggestionChips = useMemo(
+    () =>
+      buildEditSuggestionChips({
+        plan,
+        voiceMode,
+        elevenConnected,
+      }),
+    [plan, voiceMode, elevenConnected]
+  );
+
+  const applyingChange = changeSheet !== null;
+  const busy = redoing || exporting || voiceProcessingStage !== null || applyingChange;
+
+  const applyingVoiceInChangeSheet =
+    changeSheet?.phase === 'applying' &&
+    changeSheet.steps[changeSheet.activeStepIndex]?.kind === 'update_voice';
+
   const shouldPausePreview =
     exporting ||
     voiceProcessingStage !== null ||
     moreMenuOpen ||
     activeSheet !== null ||
     voiceCardSheetOpen ||
-    trainSheetOpen;
+    trainSheetOpen ||
+    changeSheet !== null;
 
   const shouldSleep = shouldSleepPreview({
-    aiVoiceBusy: voiceProcessingStage === 'generating',
+    aiVoiceBusy: voiceProcessingStage === 'generating' || applyingVoiceInChangeSheet,
     voiceReading:
       voiceProcessingStage === 'reading' || voiceProcessingStage === 'matching',
     voicePickerOpen: activeSheet === 'voice_settings' || voiceCardSheetOpen,
     exporting,
     userEnabled: previewSleepEnabled,
   });
+
+  const disabledEditReason = useMemo(() => {
+    if (exporting) return 'Waiting for video export to finish…';
+    if (voiceProcessingStage !== null) return 'Voice update in progress…';
+    if (redoing || applyingChange) return 'Applying edit…';
+    return undefined;
+  }, [exporting, voiceProcessingStage, redoing, applyingChange]);
 
   const safeSceneIdx = Math.min(selectedSceneIndex, Math.max(0, spec.scenes.length - 1));
   const selectedScene = spec.scenes[safeSceneIdx];
@@ -232,8 +316,19 @@ export function PreviewStep({
         callsUsed: buildMeta?.callsUsed,
         fallbackCount: buildMeta?.fallbackBeatIds.length,
         hasVoice: Boolean(spec.audio.voice) && !voiceMissing,
+        hasUndo: undoCount > 0,
+        lastUndoLabel,
       }),
-    [busy, buildMeta, spec.scenes.length, activeModel, spec.audio.voice, voiceMissing]
+    [
+      busy,
+      buildMeta,
+      spec.scenes.length,
+      activeModel,
+      spec.audio.voice,
+      voiceMissing,
+      undoCount,
+      lastUndoLabel,
+    ]
   );
 
   const menuItemById = useMemo(() => {
@@ -251,19 +346,32 @@ export function PreviewStep({
 
   const handleSubmitRedo = () => {
     if (!selectedBeat) return;
+    const note = redoInstruction.trim();
     setActiveSheet(null);
-    onRedoScene(selectedBeat.id, redoInstruction.trim());
     setRedoInstruction('');
+    onOpenChangeSheetForRedo(selectedBeat.id, note);
   };
 
   const openMenuAction = (id: PreviewMenuItemId) => {
     setMoreMenuOpen(false);
+    if (id === 'regenerate_all') {
+      onOpenChangeSheetForRegenerateAll();
+      return;
+    }
     setActiveSheet(id);
   };
 
+  const handleEditMyRequest = (requestText: string) => {
+    onCloseChangeSheet();
+    onAiEditInputChange(requestText);
+    window.requestAnimationFrame(() => {
+      aiEditInputRef.current?.focus();
+    });
+  };
+
+  const undoItem = menuItemById.get('undo_last');
   const editItem = menuItemById.get('edit_plan')!;
   const redoItem = menuItemById.get('redo_scene')!;
-  const regenItem = menuItemById.get('regenerate_all')!;
   const voiceSettingsItem = menuItemById.get('voice_settings')!;
   const saveStyleItem = menuItemById.get('save_style')!;
   const reportItem = menuItemById.get('build_report')!;
@@ -345,8 +453,18 @@ export function PreviewStep({
         </section>
       )}
 
-      {/* Reserved empty slot for future AI edit bar (F8b) */}
-      <div data-slot="ai-edit-bar" />
+      {/* Ask AI to change anything bar */}
+      <div data-slot="ai-edit-bar">
+        <AiEditBar
+          value={aiEditInput}
+          chips={suggestionChips}
+          disabled={busy}
+          disabledReason={disabledEditReason}
+          inputRef={aiEditInputRef}
+          onChange={onAiEditInputChange}
+          onSubmit={onAskAiEdit}
+        />
+      </div>
 
       {/* Simple Export (1080p / 720p) */}
       <ExportCard
@@ -355,7 +473,7 @@ export function PreviewStep({
         registry={registry}
         projectScopeId={projectScopeId}
         voiceMissing={voiceMissing}
-        disabled={redoing || voiceProcessingStage !== null}
+        disabled={redoing || voiceProcessingStage !== null || applyingChange}
         advancedDetails={advancedPreview}
         onExportingChange={setExporting}
       />
@@ -402,11 +520,56 @@ export function PreviewStep({
         </div>
       </BottomSheetFrame>
 
+      {/* 0. Undo last change sheet */}
+      {undoItem && (
+        <BottomSheetFrame
+          open={activeSheet === 'undo_last'}
+          title={undoItem.label}
+          subtitle={lastUndoLabel ? `Undo: ${lastUndoLabel}` : undefined}
+          maxWidthClass="max-w-md"
+          onClose={() => setActiveSheet(null)}
+          footer={
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setActiveSheet(null)}
+                className="min-h-[46px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-medium text-[var(--jx-text)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveSheet(null);
+                  onUndoLastChange();
+                }}
+                className="min-h-[46px] rounded-xl jexra-gradient text-sm font-semibold"
+              >
+                {undoItem.confirmLabel}
+              </button>
+            </div>
+          }
+        >
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--jx-text-3)]">
+                What I&apos;ll do
+              </p>
+              <p className="text-xs sm:text-sm text-[var(--jx-text)] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5 leading-relaxed">
+                {undoItem.summary}
+              </p>
+            </div>
+            <p className="text-xs font-mono text-[var(--jx-text-2)] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5">
+              Cost: {undoItem.costLine}
+            </p>
+          </div>
+        </BottomSheetFrame>
+      )}
+
       {/* 1. Edit plan sheet */}
       <BottomSheetFrame
         open={activeSheet === 'edit_plan'}
         title={editItem.label}
-        subtitle={editItem.summary}
         maxWidthClass="max-w-md"
         onClose={() => setActiveSheet(null)}
         footer={
@@ -431,12 +594,22 @@ export function PreviewStep({
           </div>
         }
       >
-        <p className="text-xs font-mono text-[var(--jx-text-2)] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5">
-          Cost: {editItem.costLine}
-        </p>
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--jx-text-3)]">
+              What I&apos;ll do
+            </p>
+            <p className="text-xs sm:text-sm text-[var(--jx-text)] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5 leading-relaxed">
+              {editItem.summary}
+            </p>
+          </div>
+          <p className="text-xs font-mono text-[var(--jx-text-2)] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5">
+            Cost: {editItem.costLine}
+          </p>
+        </div>
       </BottomSheetFrame>
 
-      {/* 2. Redo a scene sheet */}
+      {/* 2. Redo a scene picker sheet (hands off to ChangeSheet for confirmation & execution) */}
       <BottomSheetFrame
         open={activeSheet === 'redo_scene'}
         title={redoItem.label}
@@ -459,7 +632,7 @@ export function PreviewStep({
               onClick={handleSubmitRedo}
               className="min-h-[46px] rounded-xl jexra-gradient text-sm font-semibold disabled:opacity-50"
             >
-              {redoItem.confirmLabel}
+              Review change
             </button>
           </div>
         }
@@ -531,40 +704,6 @@ export function PreviewStep({
         </div>
       </BottomSheetFrame>
 
-      {/* 3. Regenerate all sheet */}
-      <BottomSheetFrame
-        open={activeSheet === 'regenerate_all'}
-        title={regenItem.label}
-        subtitle={regenItem.summary}
-        maxWidthClass="max-w-md"
-        onClose={() => setActiveSheet(null)}
-        footer={
-          <div className="grid grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              onClick={() => setActiveSheet(null)}
-              className="min-h-[46px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-medium text-[var(--jx-text)]"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveSheet(null);
-                onRegenerateAll();
-              }}
-              className="min-h-[46px] rounded-xl bg-rose-600 text-white text-sm font-semibold"
-            >
-              {regenItem.confirmLabel}
-            </button>
-          </div>
-        }
-      >
-        <p className="text-xs font-mono text-[var(--jx-text-2)] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5">
-          Cost: {regenItem.costLine}
-        </p>
-      </BottomSheetFrame>
-
       {/* 4. Voice settings sheet (wraps existing VoiceCard cleanly) */}
       <BottomSheetFrame
         open={activeSheet === 'voice_settings'}
@@ -609,7 +748,7 @@ export function PreviewStep({
             aiVoiceReused={aiVoiceReused}
             aiOverDurationSec={aiOverDurationSec}
             catalogRefreshing={catalogRefreshing}
-            disabled={redoing || exporting}
+            disabled={redoing || exporting || applyingChange}
             onAttachFile={onAttachVoice}
             onResync={onResyncVoice}
             onSyncChange={onVoiceSyncChange}
@@ -630,7 +769,6 @@ export function PreviewStep({
       <BottomSheetFrame
         open={activeSheet === 'save_style'}
         title={saveStyleItem.label}
-        subtitle={saveStyleItem.summary}
         maxWidthClass="max-w-md"
         onClose={() => setActiveSheet(null)}
         footer={
@@ -655,9 +793,19 @@ export function PreviewStep({
           </div>
         }
       >
-        <p className="text-xs font-mono text-[var(--jx-text-2)] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5">
-          Cost: {saveStyleItem.costLine}
-        </p>
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--jx-text-3)]">
+              What I&apos;ll do
+            </p>
+            <p className="text-xs sm:text-sm text-[var(--jx-text)] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5 leading-relaxed">
+              {saveStyleItem.summary}
+            </p>
+          </div>
+          <p className="text-xs font-mono text-[var(--jx-text-2)] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5">
+            Cost: {saveStyleItem.costLine}
+          </p>
+        </div>
       </BottomSheetFrame>
 
       {/* 6. Build report sheet */}
@@ -764,7 +912,6 @@ export function PreviewStep({
       <BottomSheetFrame
         open={activeSheet === 'new_idea'}
         title={newIdeaItem.label}
-        subtitle={newIdeaItem.summary}
         maxWidthClass="max-w-md"
         onClose={() => setActiveSheet(null)}
         footer={
@@ -789,10 +936,33 @@ export function PreviewStep({
           </div>
         }
       >
-        <p className="text-xs font-mono text-[var(--jx-text-2)] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5">
-          Cost: {newIdeaItem.costLine}
-        </p>
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--jx-text-3)]">
+              What I&apos;ll do
+            </p>
+            <p className="text-xs sm:text-sm text-[var(--jx-text)] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5 leading-relaxed">
+              {newIdeaItem.summary}
+            </p>
+          </div>
+          <p className="text-xs font-mono text-[var(--jx-text-2)] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5">
+            Cost: {newIdeaItem.costLine}
+          </p>
+        </div>
       </BottomSheetFrame>
+
+      {/* Unified ChangeSheet for AI edit bar, Redo a scene, and Regenerate all */}
+      <ChangeSheet
+        state={changeSheet}
+        onClose={onCloseChangeSheet}
+        onCancelActive={onCancelChangeSheet}
+        onEditRequest={handleEditMyRequest}
+        onClarifyAnswer={onClarifyAnswer}
+        onApply={onApplyChangeSheet}
+        onRetry={onRetryChangeSheet}
+        onOpenModelPicker={onOpenModelPicker}
+        onSwitchModel={onSwitchModel}
+      />
 
       {/* Train pack sheet (opened from Save this style confirmation) */}
       <TrainPackSheet

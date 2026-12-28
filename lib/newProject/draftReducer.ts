@@ -183,6 +183,7 @@ export type NewProjectAction =
   | { type: 'DELETE_BEAT'; index: number }
   | { type: 'ADD_BEAT_AFTER'; index: number }
   | { type: 'FIT_TO_60' }
+  | { type: 'SET_PREVIEW_PLAN'; plan: VideoPlan }
   | { type: 'GO_TO_STEP'; step: 'idea' | 'plan' | 'build' | 'preview' }
   | { type: 'CONFIRM_SAVED'; projectId: string; confirmedAt: string }
   | { type: 'ENTER_PREVIEW'; projectId?: string }
@@ -426,6 +427,12 @@ export function newProjectReducer(
         ...state,
         plan: fitPlanBeatsToCap(state.plan, PLAN_LIMITS.maxSeconds),
         confirmedAt: undefined,
+      };
+    }
+    case 'SET_PREVIEW_PLAN': {
+      return {
+        ...state,
+        plan: action.plan,
       };
     }
     case 'GO_TO_STEP': {

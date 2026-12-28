@@ -52,3 +52,16 @@ test('previewMenuItems disables actions while busy and hides build_report when a
     assert.equal(item.enabled, false);
   }
 });
+
+test('previewMenuItems includes undo_last at top only when hasUndo is true', () => {
+  const withUndo = previewMenuItems({
+    busy: false,
+    hasBuildMeta: false,
+    sceneCount: 3,
+    hasUndo: true,
+    lastUndoLabel: 'Redo 1 scene',
+  });
+  assert.equal(withUndo[0]?.id, 'undo_last');
+  assert.match(withUndo[0]?.subtitle ?? '', /Redo 1 scene/);
+  assert.match(withUndo[0]?.costLine ?? '', /free/i);
+});

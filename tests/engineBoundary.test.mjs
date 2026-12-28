@@ -308,6 +308,35 @@ test('pure UI/flow policy modules have no DOM, storage, fetch, Date, or Math.ran
   }
 });
 
+const EDIT_DIR = path.join(ROOT, 'lib', 'edit');
+
+test('lib/edit pure modules have no DOM, fetch, storage, Date, Math.random, or UI/store/ai imports', () => {
+  assert.equal(fs.existsSync(EDIT_DIR), true, 'lib/edit directory must exist');
+  const codeFiles = walkFiles(EDIT_DIR).filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f));
+  assert.ok(codeFiles.length >= 6, 'lib/edit must contain source files');
+
+  const forbiddenEditImports = [
+    /@\/app(?:\/|['"])/,
+    /@\/components(?:\/|['"])/,
+    /@\/store(?:\/|['"])/,
+    /@\/lib\/ai(?:\/|['"])/,
+    /@\/services(?:\/|['"])/,
+    /\/browser(?:\/|['"])/,
+  ];
+
+  for (const file of codeFiles) {
+    const content = fs.readFileSync(file, 'utf8');
+    const rel = path.relative(ROOT, file).replace(/\\/g, '/');
+
+    for (const pat of forbiddenEditImports) {
+      assert.equal(pat.test(content), false, `${rel} contains forbidden import ${pat}`);
+    }
+    for (const pat of FORBIDDEN_ENGINE_GLOBALS) {
+      assert.equal(pat.test(content), false, `${rel} contains forbidden global ${pat}`);
+    }
+  }
+});
+
 test('source files contain no real-looking API keys', () => {
   const dirs = ['app', 'components', 'lib', 'hooks', 'services', 'store'];
   const keyPatterns = [
