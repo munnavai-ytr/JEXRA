@@ -42,16 +42,24 @@ import { ConnectionError } from '@/lib/connections/elevenlabs/errors';
 import { detectLanguage } from '@/lib/connections/elevenlabs/language';
 import { pickTtsModel } from '@/lib/connections/elevenlabs/models';
 import {
+  appendChangeLogEntry,
+  applyCaptionOps,
   buildChangePlan,
   buildEditContext,
+  createChangeLogEntry,
   createEditHistoryBuffer,
+  formatFixRequestText,
   getPreservedAssetIdsFromHistory,
   popLastEditSnapshot,
   pushEditSnapshot,
   routeEdit,
+  type CaptionEditOp,
+  type ChangeLogEntry,
+  type ChangeLogKind,
   type ChangePlan,
   type EditHistoryBuffer,
   type EditIntent,
+  type FixContext,
 } from '@/lib/edit';
 import {
   buildConnectSettingsUrl,
@@ -155,6 +163,8 @@ function formatVoiceRejectText(reason: VoiceRejectReason, durationSec?: number):
 type ActiveEditContext = {
   requestText?: string;
   clarifyAnswer?: string;
+  fixContext?: FixContext;
+  replaceExistingOnAdd?: boolean;
   intent: EditIntent;
   plan: ChangePlan;
   destructive?: boolean;
@@ -162,6 +172,80 @@ type ActiveEditContext = {
   snapshotPushed: boolean;
   completedSteps: number;
 };
+
+function computeSceneRange(
+  plan: VideoPlan,
+  spec: VideoSpec,
+  beatId?: string
+): { t0: number; t1: number; sceneIndex: number } | undefined {
+  if (!beatId) return undefined;
+  const idx = plan.beats.findIndex((b) => b.id === beatId);
+  if (idx < 0 || !spec.scenes[idx]) return undefined;
+  let t0 = 0;
+  for (let i = 0; i < idx; i += 1) {
+    t0 += spec.scenes[i]?.dur ?? 0;
+  }
+  const dur = Math.max(0.1, spec.scenes[idx]?.dur ?? 0.5);
+  return { t0, t1: t0 + dur, sceneIndex: idx };
+}
+
+function deriveChangeLogMeta(
+  intent: EditIntent,
+  changePlan: ChangePlan,
+  videoPlan: VideoPlan,
+  spec: VideoSpec,
+  fixContext?: FixContext,
+  firstCaptionTime?: number
+): {
+  kind: ChangeLogKind;
+  range?: { t0: number; t1: number; sceneIndex?: number };
+} {
+  const totalDur = spec.scenes.reduce((sum, s) => sum + s.dur, 0);
+  if (intent.action === 'voice_settings') {
+    return { kind: 'voice' };
+  }
+  if (intent.action === 'caption_edit' || intent.action === 'caption_add') {
+    if (firstCaptionTime !== undefined && totalDur > 0) {
+      const t0 = Math.max(0, Math.min(totalDur, firstCaptionTime));
+      const t1 = Math.min(totalDur, Math.max(t0 + 0.5, t0 + 1.8));
+      return {
+        kind: 'caption',
+        range: {
+          t0,
+          t1,
+          ...(fixContext ? { sceneIndex: fixContext.sceneIndex } : {}),
+        },
+      };
+    }
+    if (fixContext) {
+      const t0 = Math.max(0, Math.min(totalDur || fixContext.timeSec + 1, fixContext.timeSec));
+      return {
+        kind: 'caption',
+        range: {
+          t0,
+          t1: Math.min(totalDur || t0 + 1.5, t0 + 1.5),
+          sceneIndex: fixContext.sceneIndex,
+        },
+      };
+    }
+    return { kind: 'caption' };
+  }
+  if (intent.action === 'rewrite_narration') {
+    const firstId = changePlan.firstChangedBeatId ?? intent.narration?.[0]?.beatId;
+    return { kind: 'voice', range: computeSceneRange(videoPlan, spec, firstId) };
+  }
+  if (intent.action === 'plan_change') {
+    return { kind: 'plan' };
+  }
+  const firstId =
+    changePlan.firstChangedBeatId ??
+    intent.sceneIds[0] ??
+    (fixContext ? videoPlan.beats[fixContext.sceneIndex]?.id : undefined);
+  return {
+    kind: 'look',
+    range: computeSceneRange(videoPlan, spec, firstId),
+  };
+}
 
 async function runChangeSheetSteps(params: {
   ctx: ActiveEditContext;
@@ -197,10 +281,16 @@ async function runChangeSheetSteps(params: {
     resolvedVoiceId: string;
     resolvedVoiceName: string;
   }) => void;
+  changeLog?: ChangeLogEntry[];
   persistVoiceProject: (
     specToSave: VideoSpec,
     metaToSave: StoredBuildMeta | undefined,
-    override?: { plan: VideoPlan; projectId: string; confirmedAt: string }
+    override?: {
+      plan: VideoPlan;
+      projectId: string;
+      confirmedAt: string;
+      changeLog?: ChangeLogEntry[];
+    }
   ) => Promise<void>;
   resolveAutoAiVoiceRequest: (
     plan: VideoPlan,
@@ -244,7 +334,14 @@ async function runChangeSheetSteps(params: {
     meta: StoredBuildMeta;
     signal: AbortSignal;
   }) => Promise<{ aborted: boolean; spec: VideoSpec; meta: StoredBuildMeta }>;
-}): Promise<{ aborted: boolean; completedSteps: number; lastPlan: VideoPlan }> {
+}): Promise<{
+  aborted: boolean;
+  completedSteps: number;
+  lastPlan: VideoPlan;
+  lastSpec: VideoSpec;
+  lastMeta: StoredBuildMeta | undefined;
+  firstCaptionTime?: number;
+}> {
   const {
     ctx,
     startPlan,
@@ -263,6 +360,7 @@ async function runChangeSheetSteps(params: {
     onSpecUpdate,
     onPlanUpdate,
     onVoiceAttached,
+    changeLog,
     persistVoiceProject,
     resolveAutoAiVoiceRequest,
     attachAiVoiceToTarget,
@@ -273,6 +371,7 @@ async function runChangeSheetSteps(params: {
   let currentPlan = startPlan;
   let currentSpec = startSpec;
   let currentMeta = startMeta;
+  let firstCaptionTime: number | undefined;
   const startIndex = ctx.completedSteps;
   let sceneAdapterCache: Awaited<ReturnType<typeof createPlanLlmAdapter>> | null = null;
 
@@ -356,6 +455,7 @@ async function runChangeSheetSteps(params: {
         plan: currentPlan,
         projectId,
         confirmedAt,
+        changeLog,
       });
     } else if (step.kind === 'rewrite_narration') {
       const patchMap = new Map(
@@ -389,6 +489,32 @@ async function runChangeSheetSteps(params: {
         plan: currentPlan,
         projectId,
         confirmedAt,
+        changeLog,
+      });
+    } else if (step.kind === 'update_captions') {
+      const totalDur = currentSpec.scenes.reduce((sum, s) => sum + s.dur, 0);
+      const res = applyCaptionOps(currentSpec.captions, ctx.intent.captions ?? [], {
+        durationSec: totalDur,
+        replaceExistingOnAdd: ctx.replaceExistingOnAdd,
+      });
+      if (!res.ok) {
+        throw new Error(res.error || 'Could not apply caption changes.');
+      }
+      if (firstCaptionTime === undefined && res.firstChangedTime !== undefined) {
+        firstCaptionTime = res.firstChangedTime;
+      }
+      const updatedSpec: VideoSpec = {
+        ...currentSpec,
+        captions: res.captions,
+      };
+      const validated = validateSpec(updatedSpec, registry);
+      currentSpec = validated.spec ?? updatedSpec;
+      onSpecUpdate(currentSpec);
+      await persistVoiceProject(currentSpec, currentMeta, {
+        plan: currentPlan,
+        projectId,
+        confirmedAt,
+        changeLog,
       });
     } else if (step.kind === 'update_voice') {
       const targetSpeed = clampVoiceSpeed(ctx.intent.voice?.speed ?? aiVoiceSpeed);
@@ -444,6 +570,7 @@ async function runChangeSheetSteps(params: {
         plan: currentPlan,
         projectId,
         confirmedAt,
+        changeLog,
       });
     } else if (step.kind === 'revise_plan') {
       const reviseAdapter = await createPlanLlmAdapter({
@@ -470,6 +597,7 @@ async function runChangeSheetSteps(params: {
         plan: currentPlan,
         projectId,
         confirmedAt,
+        changeLog,
       });
     } else if (step.kind === 'rebuild_video') {
       const sceneAdapter = await getSceneAdapter();
@@ -519,6 +647,7 @@ async function runChangeSheetSteps(params: {
         plan: currentPlan,
         projectId,
         confirmedAt,
+        changeLog,
       });
       const postVoice = await executePostBuildVoice({
         spec: result.spec,
@@ -542,6 +671,9 @@ async function runChangeSheetSteps(params: {
     aborted: signal.aborted,
     completedSteps: ctx.completedSteps,
     lastPlan: currentPlan,
+    lastSpec: currentSpec,
+    lastMeta: currentMeta,
+    firstCaptionTime,
   };
 }
 
@@ -626,6 +758,7 @@ export function NewProjectView() {
   const [editHistory, setEditHistory] = useState<EditHistoryBuffer>(() =>
     createEditHistoryBuffer()
   );
+  const [changeLog, setChangeLog] = useState<ChangeLogEntry[]>([]);
   const [previewSeekRequest, setPreviewSeekRequest] = useState<{
     beatId: string;
     nonce: number;
@@ -678,6 +811,7 @@ export function NewProjectView() {
   const builtSpecRef = useRef<VideoSpec | null>(null);
   const buildMetaRef = useRef<StoredBuildMeta | undefined>(undefined);
   const editHistoryRef = useRef<EditHistoryBuffer>(editHistory);
+  const changeLogRef = useRef<ChangeLogEntry[]>(changeLog);
   const seekNonceRef = useRef(0);
   const activeEditRef = useRef<ActiveEditContext | null>(null);
   const hydratedDraftVoiceIdRef = useRef<string | null>(null);
@@ -693,6 +827,10 @@ export function NewProjectView() {
   useEffect(() => {
     editHistoryRef.current = editHistory;
   }, [editHistory]);
+
+  useEffect(() => {
+    changeLogRef.current = changeLog;
+  }, [changeLog]);
 
   const replaceVoiceUrl = useCallback((nextUrl: string | null) => {
     if (voiceUrlRef.current && voiceUrlRef.current !== nextUrl) {
@@ -846,6 +984,9 @@ export function NewProjectView() {
             const clearedHistory = createEditHistoryBuffer();
             editHistoryRef.current = clearedHistory;
             setEditHistory(clearedHistory);
+            const restoredLog = storedVideo.changeLog ?? [];
+            changeLogRef.current = restoredLog;
+            setChangeLog(restoredLog);
             setChangeSheet(null);
             setAiEditInput('');
             resumeScenesRef.current = {};
@@ -1447,13 +1588,19 @@ export function NewProjectView() {
     async (
       specToSave: VideoSpec,
       metaToSave: StoredBuildMeta | undefined,
-      override?: { plan: VideoPlan; projectId: string; confirmedAt: string }
+      override?: {
+        plan: VideoPlan;
+        projectId: string;
+        confirmedAt: string;
+        changeLog?: ChangeLogEntry[];
+      }
     ) => {
       const targetPlan = override?.plan ?? state.plan;
       if (!targetPlan) return;
       const targetProjectId = override?.projectId ?? state.projectId;
       const targetConfirmedAt =
         override?.confirmedAt ?? state.confirmedAt ?? new Date().toISOString();
+      const targetLog = override?.changeLog ?? changeLogRef.current;
       const ownerId = user?.id || 'local-device';
       const voiceMode = fromPlanVoice(targetPlan.needs.voice);
       const saved = await saveProjectWithLocalMirror(
@@ -1473,6 +1620,7 @@ export function NewProjectView() {
             ...(state.narrationScript.trim() ? { hasScript: true } : {}),
           },
           narrationScript: voiceMode === 'upload' ? state.narrationScript : undefined,
+          changeLog: targetLog.length > 0 ? targetLog : undefined,
         })
       );
       syncProjectRecordToStore(saved.record, targetProjectId);
@@ -2287,6 +2435,8 @@ export function NewProjectView() {
 
         resumeScenesRef.current = {};
         setResumeCompletedCount(0);
+        changeLogRef.current = [];
+        setChangeLog([]);
         setBuiltSpec(postVoice.spec);
         setBuildMeta(postVoice.meta);
         setBuildRetryNotice(null);
@@ -2490,10 +2640,15 @@ export function NewProjectView() {
       setVoiceMissing(false);
     }
 
+    const restoredLog = snap.changeLog ?? [];
+    changeLogRef.current = restoredLog;
+    setChangeLog(restoredLog);
+
     await persistVoiceProject(snap.spec, snap.buildMeta, {
       plan: snap.plan,
       projectId: state.projectId || 'draft',
       confirmedAt: state.confirmedAt ?? new Date().toISOString(),
+      changeLog: restoredLog,
     });
 
     seekNonceRef.current += 1;
@@ -2539,7 +2694,7 @@ export function NewProjectView() {
   );
 
   const handleAskAiEdit = useCallback(
-    async (requestText: string, clarifyAnswer?: string) => {
+    async (requestText: string, clarifyAnswer?: string, fixContext?: FixContext) => {
       const currentSpec = builtSpecRef.current;
       const currentPlan = state.plan;
       if (!currentSpec || !currentPlan) return;
@@ -2579,12 +2734,32 @@ export function NewProjectView() {
           requestText,
           context,
           { llm: adapter.llm, signal: controller.signal },
-          { allowClarify: !clarifyAnswer, clarifyAnswer }
+          { allowClarify: !clarifyAnswer, clarifyAnswer, fixContext }
         );
 
         if (controller.signal.aborted) return;
 
         if (result.intent.action === 'clarify' && !clarifyAnswer) {
+          activeEditRef.current = {
+            requestText,
+            clarifyAnswer,
+            fixContext,
+            intent: result.intent,
+            plan: {
+              title: 'Quick question',
+              summaryLine: result.intent.summary,
+              steps: [],
+              executionSteps: [],
+              aiCallsRange: [0, 0],
+              aiCallsText: '0 AI calls (free)',
+              voiceCreditsCount: 0,
+              voiceCostText: 'No credits used yet',
+              warnings: [],
+              blocked: false,
+            },
+            snapshotPushed: false,
+            completedSteps: 0,
+          };
           setChangeSheet({
             phase: 'clarify',
             requestText,
@@ -2601,6 +2776,7 @@ export function NewProjectView() {
         activeEditRef.current = {
           requestText,
           clarifyAnswer,
+          fixContext,
           intent: result.intent,
           plan,
           destructive,
@@ -2626,6 +2802,7 @@ export function NewProjectView() {
         activeEditRef.current = {
           requestText,
           clarifyAnswer,
+          fixContext,
           intent: {
             action: 'unsupported',
             sceneIds: [],
@@ -2674,6 +2851,51 @@ export function NewProjectView() {
       buildCurrentChangePlanState,
       addToast,
     ]
+  );
+
+  const handleSendFixMistake = useCallback(
+    (fixContext: FixContext) => {
+      void handleAskAiEdit(formatFixRequestText(fixContext), undefined, fixContext);
+    },
+    [handleAskAiEdit]
+  );
+
+  const handleReviewCaptionOps = useCallback(
+    (ops: CaptionEditOp[], summary: string, replaceExistingOnAdd?: boolean) => {
+      const currentSpec = builtSpecRef.current;
+      const currentPlan = state.plan;
+      if (!currentSpec || !currentPlan || ops.length === 0) return;
+
+      const hasAdd = ops.some((o) => o.op === 'add');
+      const intent: EditIntent = {
+        action: hasAdd ? 'caption_add' : 'caption_edit',
+        sceneIds: [],
+        instruction: summary,
+        summary,
+        captions: ops,
+      };
+      const plan = buildChangePlan(
+        intent,
+        buildCurrentChangePlanState(currentPlan, currentSpec)
+      );
+      activeEditRef.current = {
+        requestText: summary,
+        replaceExistingOnAdd,
+        intent,
+        plan,
+        destructive: false,
+        snapshotPushed: false,
+        completedSteps: 0,
+      };
+      setChangeSheet({
+        phase: 'confirm',
+        requestText: summary,
+        intent,
+        plan,
+        destructive: false,
+      });
+    },
+    [state.plan, buildCurrentChangePlanState]
   );
 
   const handleOpenChangeSheetForRedo = useCallback(
@@ -2762,6 +2984,7 @@ export function NewProjectView() {
         plan: startPlan,
         spec: startSpec,
         buildMeta,
+        changeLog: changeLogRef.current,
         voiceRef: {
           mode: fromPlanVoice(startPlan.needs.voice),
           assetId: startSpec.audio.voice?.assetId,
@@ -2843,6 +3066,7 @@ export function NewProjectView() {
             });
           }
         },
+        changeLog: changeLogRef.current,
         persistVoiceProject,
         resolveAutoAiVoiceRequest,
         attachAiVoiceToTarget,
@@ -2874,6 +3098,34 @@ export function NewProjectView() {
         });
         return;
       }
+
+      const logMeta = deriveChangeLogMeta(
+        ctx.intent,
+        ctx.plan,
+        outcome.lastPlan,
+        outcome.lastSpec,
+        ctx.fixContext,
+        outcome.firstCaptionTime
+      );
+      const nextLog = appendChangeLogEntry(
+        changeLogRef.current,
+        createChangeLogEntry({
+          id: `chg_${Date.now()}_${changeLogRef.current.length + 1}`,
+          atIso: new Date().toISOString(),
+          kind: logMeta.kind,
+          title: ctx.plan.title,
+          request: ctx.requestText || ctx.intent.summary || ctx.plan.title,
+          range: logMeta.range,
+        })
+      );
+      changeLogRef.current = nextLog;
+      setChangeLog(nextLog);
+      await persistVoiceProject(outcome.lastSpec, outcome.lastMeta, {
+        plan: outcome.lastPlan,
+        projectId,
+        confirmedAt,
+        changeLog: nextLog,
+      });
 
       setChangeSheet(null);
       setAiEditInput('');
@@ -2958,7 +3210,7 @@ export function NewProjectView() {
     const ctx = activeEditRef.current;
     if (!ctx) return;
     if (ctx.plan.executionSteps.length === 0 && ctx.requestText) {
-      void handleAskAiEdit(ctx.requestText, ctx.clarifyAnswer);
+      void handleAskAiEdit(ctx.requestText, ctx.clarifyAnswer, ctx.fixContext);
       return;
     }
     void handleApplyChangeSheet();
@@ -3445,6 +3697,8 @@ export function NewProjectView() {
     const clearedHistory = createEditHistoryBuffer();
     editHistoryRef.current = clearedHistory;
     setEditHistory(clearedHistory);
+    changeLogRef.current = [];
+    setChangeLog([]);
     setChangeSheet(null);
     setAiEditInput('');
     activeEditRef.current = null;
@@ -3762,6 +4016,7 @@ export function NewProjectView() {
           plan={state.plan}
           spec={builtSpec}
           buildMeta={buildMeta}
+          changeLog={changeLog}
           activeModel={activeModel}
           redoing={redoing}
           postBuildVoice={postBuildVoice}
@@ -3783,14 +4038,17 @@ export function NewProjectView() {
           previewSeekNonce={previewSeekRequest?.nonce}
           onAiEditInputChange={setAiEditInput}
           onAskAiEdit={(text) => void handleAskAiEdit(text)}
+          onSendFixMistake={handleSendFixMistake}
+          onReviewCaptionOps={handleReviewCaptionOps}
           onCloseChangeSheet={handleCloseChangeSheet}
           onCancelChangeSheet={handleCancelChangeSheet}
           onClarifyAnswer={(ans) => {
-            const reqText = activeEditRef.current?.requestText || aiEditInput.trim();
+            const ctx = activeEditRef.current;
+            const reqText = ctx?.requestText || aiEditInput.trim();
             if (changeSheet?.phase === 'clarify') {
-              void handleAskAiEdit(changeSheet.requestText, ans);
+              void handleAskAiEdit(changeSheet.requestText, ans, ctx?.fixContext);
             } else if (reqText) {
-              void handleAskAiEdit(reqText, ans);
+              void handleAskAiEdit(reqText, ans, ctx?.fixContext);
             }
           }}
           onApplyChangeSheet={() => void handleApplyChangeSheet()}

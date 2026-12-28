@@ -11,7 +11,6 @@ import {
   Cpu,
   KeyRound,
   Monitor,
-  ShieldAlert,
   SlidersHorizontal,
 } from 'lucide-react';
 import { testSupabaseProjectRoundTrip } from '@/services/supabase';
@@ -21,11 +20,7 @@ import {
   getWebGLContextsAlive,
   isPreviewSleepingNow,
 } from '@/lib/render3d';
-import {
-  applySafeGfxToDocument,
-  readSafeGfxMode,
-  writeSafeGfxMode,
-} from '@/lib/gfx/safeMode';
+import { readSafeGfxMode } from '@/lib/gfx/safeMode';
 import {
   readPreviewSleepEnabled,
   writePreviewSleepEnabled,
@@ -39,6 +34,7 @@ import {
   formatGraphicsInfo,
 } from '@/lib/gfx/graphicsInfo';
 import { SpringSwitch } from './SettingsPrimitives';
+import { FeatureHealthPanel } from './FeatureHealthPanel';
 
 export function SettingsDeveloperSection({
   isAdmin = false,
@@ -58,7 +54,7 @@ export function SettingsDeveloperSection({
   const lastSaveError = useAppStore((s) => s.lastSaveError);
   const addToast = useAppStore((s) => s.addToast);
 
-  const [safeGfx, setSafeGfx] = useState<boolean>(() => readSafeGfxMode());
+  const safeGfx = readSafeGfxMode();
   const [previewSleep, setPreviewSleep] = useState<boolean>(() => readPreviewSleepEnabled());
   const [advancedPreview, setAdvancedPreview] = useState<boolean>(() =>
     readAdvancedPreviewEnabled()
@@ -81,22 +77,6 @@ export function SettingsDeveloperSection({
     message: string;
     code?: string;
   } | null>(null);
-
-  const handleToggleSafeGfx = (next: boolean) => {
-    setSafeGfx(next);
-    writeSafeGfxMode(next);
-    applySafeGfxToDocument(next);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new Event('jexra:safegfx'));
-    }
-    addToast({
-      type: 'success',
-      title: next ? 'Safe graphics mode enabled' : 'Safe graphics mode disabled',
-      message: next
-        ? 'Animations, blur effects, and live preview loop are turned off.'
-        : 'Standard preview playback restored.',
-    });
-  };
 
   const handleTogglePreviewSleep = (next: boolean) => {
     setPreviewSleep(next);
@@ -165,30 +145,13 @@ export function SettingsDeveloperSection({
     }
   };
 
+  if (!isAdmin) return null;
+
   return (
     <div className="px-4 pb-4 pt-3 border-t border-[var(--jx-border)] space-y-3.5">
-      {/* Safe graphics mode (visible to everyone) */}
-      <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-3 flex items-center justify-between gap-3">
-        <div className="flex items-start gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] flex items-center justify-center shrink-0 mt-0.5">
-            <ShieldAlert className="w-4 h-4 text-[var(--jx-accent)]" />
-          </div>
-          <div className="min-w-0">
-            <p className="text-xs font-semibold text-[var(--jx-text)]">Safe graphics mode</p>
-            <p className="text-[11px] text-[var(--jx-text-2)] leading-relaxed mt-0.5">
-              Disables animations and limits 3D preview to one frame per tap to prevent screen
-              corruption on affected phone GPUs.
-            </p>
-          </div>
-        </div>
-        <SpringSwitch
-          checked={safeGfx}
-          onChange={handleToggleSafeGfx}
-          ariaLabel="Safe graphics mode"
-        />
-      </div>
+      <FeatureHealthPanel />
 
-      {/* Preview GPU sleep (visible to everyone, default ON) */}
+      {/* Preview GPU sleep (admin only, default ON) */}
       <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-3 flex items-center justify-between gap-3">
         <div className="flex items-start gap-2.5 min-w-0">
           <div className="w-8 h-8 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] flex items-center justify-center shrink-0 mt-0.5">

@@ -24,6 +24,7 @@ import {
   recordContextLost,
   recordContextRestored,
 } from './gfxStats';
+import { formatPickLabel, normalizedToNdc, type PickResult } from './picking';
 import { applyFrameCamera, ASPECT_9_16, DEG2RAD, transitionParams } from './math';
 import { createRendererRegistry, type RendererRegistry } from './registry';
 import {
@@ -115,6 +116,9 @@ export function createVideoRenderer(
 
   const maxSamples = gl.getParameter(gl.MAX_SAMPLES) || 0;
   const camera = new THREE.PerspectiveCamera(40, ASPECT_9_16, 0.1, 200);
+  const pickCamera = new THREE.PerspectiveCamera(40, ASPECT_9_16, 0.1, 200);
+  const raycaster = new THREE.Raycaster();
+  let lastIncomingGraph: BuiltSceneGraph | null = null;
   const quadCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   const quadGeo = new THREE.PlaneGeometry(2, 2);
 
@@ -332,6 +336,16 @@ export function createVideoRenderer(
         continue;
       }
       const obj = def.create(node, ctx);
+      const shapeProp =
+        typeof node.props?.shape === 'string' ? node.props.shape : undefined;
+      obj.userData.nodeId = node.id;
+      obj.userData.nodeModule = node.module;
+      obj.userData.nodeLabel = formatPickLabel(node.id, node.module, shapeProp);
+      obj.traverse((child) => {
+        if (!child.userData.nodeId) child.userData.nodeId = node.id;
+        if (!child.userData.nodeModule) child.userData.nodeModule = node.module;
+        if (!child.userData.nodeLabel) child.userData.nodeLabel = obj.userData.nodeLabel;
+      });
       if (node.module === 'light') {
         hasLight = true;
         const target = (obj.userData as { target?: THREE.Object3D } | undefined)?.target;
@@ -470,6 +484,8 @@ export function createVideoRenderer(
         // Apply incoming camera BEFORE building/syncing so billboards face this frame's camera
         applyFrameCamera(camera, frame.camera, ASPECT_9_16);
         const inGraph = getOrBuildScene(frame.sceneIndex, frame);
+        lastIncomingGraph = inGraph;
+        pickCamera.copy(camera);
         renderSceneToTarget(inGraph, frame, rtA);
         const scenePassCalls = renderer.info.render.calls;
         const scenePassTriangles = renderer.info.render.triangles;
@@ -637,6 +653,40 @@ export function createVideoRenderer(
       assetVersion += 1;
     },
 
+    pickAt(nx: number, ny: number): PickResult | null {
+      if (disposed || contextLost || !lastIncomingGraph) return null;
+      const ndc = normalizedToNdc(nx, ny);
+      lastIncomingGraph.scene.updateMatrixWorld(true);
+      pickCamera.updateMatrixWorld(true);
+      raycaster.setFromCamera(new THREE.Vector2(ndc.x, ndc.y), pickCamera);
+      const hits = raycaster.intersectObjects(lastIncomingGraph.scene.children, true);
+      for (const hit of hits) {
+        let cur: THREE.Object3D | null = hit.object;
+        let visible = true;
+        while (cur) {
+          if (!cur.visible) {
+            visible = false;
+            break;
+          }
+          cur = cur.parent;
+        }
+        if (!visible) continue;
+        const mod = hit.object.userData?.nodeModule as string | undefined;
+        if (mod === 'light') continue;
+        const nodeId = hit.object.userData?.nodeId as string | undefined;
+        if (!nodeId) continue;
+        const label =
+          (hit.object.userData?.nodeLabel as string | undefined) || formatPickLabel(nodeId, mod);
+        return {
+          nodeId,
+          label,
+          distance: hit.distance,
+          point: { x: hit.point.x, y: hit.point.y, z: hit.point.z },
+        };
+      }
+      return null;
+    },
+
     get info(): RenderInfo {
       return { ...renderInfo };
     },
@@ -652,6 +702,7 @@ export function createVideoRenderer(
     dispose() {
       if (disposed) return;
       disposed = true;
+      lastIncomingGraph = null;
       opts.canvas.removeEventListener('webglcontextlost', onContextLost);
       opts.canvas.removeEventListener('webglcontextrestored', onContextRestored);
 

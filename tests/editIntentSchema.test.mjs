@@ -101,4 +101,38 @@ test('validateEditIntentIds enforces real beat ids and action-required fields', 
     validIds
   );
   assert.equal(emptyClarify.length, 1);
+
+  const validCaptionEdit = EditIntentSchema.safeParse({
+    action: 'caption_edit',
+    sceneIds: ['b1'],
+    instruction: 'Fix typo in line 1',
+    captions: [{ op: 'replace', lineIndex: 0, text: 'Corrected line.' }],
+    summary: 'Fix caption wording on line 1',
+  });
+  assert.equal(validCaptionEdit.success, true);
+
+  const tooManyOps = EditIntentSchema.safeParse({
+    action: 'caption_add',
+    sceneIds: [],
+    instruction: 'Add captions',
+    captions: Array.from({ length: EDIT_LIMITS.maxCaptionOps + 1 }, (_, i) => ({
+      op: 'add',
+      t0: i,
+      t1: i + 0.8,
+      text: 'Hi',
+    })),
+    summary: 'Too many caption ops',
+  });
+  assert.equal(tooManyOps.success, false);
+
+  const missingOps = validateEditIntentIds(
+    {
+      action: 'caption_edit',
+      sceneIds: [],
+      instruction: 'Edit caption',
+      summary: 'Edit caption',
+    },
+    validIds
+  );
+  assert.equal(missingOps.length, 1);
 });

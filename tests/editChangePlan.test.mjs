@@ -132,3 +132,48 @@ test('buildChangePlan marks unchanged voice_settings as Free (voice already gene
   assert.equal(cp.voiceCreditsCount, 0);
   assert.match(cp.voiceCostText, /Free/i);
 });
+
+test('buildChangePlan handles caption_add as free update_captions and blocks overlaps', () => {
+  const spec = sampleSpec(3, true);
+  spec.captions.words = [{ t0: 1, t1: 2, text: 'Existing' }];
+
+  const freePlan = buildChangePlan(
+    {
+      action: 'caption_add',
+      sceneIds: [],
+      instruction: 'Add a caption at 4s',
+      captions: [{ op: 'add', t0: 4, t1: 5.5, text: 'New line here' }],
+      summary: 'Add caption at 4s',
+    },
+    {
+      plan: samplePlan('tts', 3),
+      spec,
+      voiceMode: 'ai',
+      elevenConnected: true,
+      aiVoiceSpeed: 1,
+    }
+  );
+  assert.equal(freePlan.blocked, false);
+  assert.equal(freePlan.voiceCreditsCount, 0);
+  assert.match(freePlan.voiceCostText, /Free/i);
+  assert.equal(freePlan.executionSteps[0]?.kind, 'update_captions');
+
+  const overlapPlan = buildChangePlan(
+    {
+      action: 'caption_add',
+      sceneIds: [],
+      instruction: 'Add overlapping caption',
+      captions: [{ op: 'add', t0: 1.2, t1: 2.2, text: 'Overlap' }],
+      summary: 'Add caption at 1.2s',
+    },
+    {
+      plan: samplePlan('tts', 3),
+      spec,
+      voiceMode: 'ai',
+      elevenConnected: true,
+      aiVoiceSpeed: 1,
+    }
+  );
+  assert.equal(overlapPlan.blocked, true);
+  assert.match(overlapPlan.blockedReason ?? '', /already a caption/i);
+});

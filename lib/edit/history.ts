@@ -2,6 +2,7 @@ import type { VideoSpec } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import type { StoredBuildMeta } from '@/lib/newProject/projectVideo';
 import type { VoiceChoiceMode } from '@/lib/newProject/voiceChoice';
+import type { ChangeLogEntry } from './changeLog';
 
 export const MAX_EDIT_HISTORY = 3;
 export const MAX_SNAPSHOT_BYTES = 3 * 1024 * 1024;
@@ -26,6 +27,7 @@ export interface EditSnapshotInput {
   spec: VideoSpec;
   buildMeta?: StoredBuildMeta;
   voiceRef?: EditSnapshotVoiceRef;
+  changeLog?: ChangeLogEntry[];
 }
 
 export interface EditSnapshot extends EditSnapshotInput {
@@ -90,6 +92,7 @@ export function pushEditSnapshot(
     spec: input.spec,
     buildMeta: input.buildMeta,
     voiceRef: input.voiceRef,
+    changeLog: input.changeLog,
   });
   const approxBytes = utf8ByteLength(serialized);
 
@@ -109,6 +112,7 @@ export function pushEditSnapshot(
     spec: input.spec,
     ...(input.buildMeta ? { buildMeta: input.buildMeta } : {}),
     ...(input.voiceRef ? { voiceRef: input.voiceRef } : {}),
+    ...(input.changeLog ? { changeLog: input.changeLog } : {}),
     approxBytes,
   };
 

@@ -74,4 +74,6 @@ export {
   setPreviewSleepingState,
   isPreviewSleepingNow,
 } from './gfxStats';
+export { normalizedToNdc, formatPickLabel } from './picking';
+export type { PickResult } from './picking';
 

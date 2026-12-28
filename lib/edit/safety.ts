@@ -69,6 +69,19 @@ export function sanitizeEditIntent(intent: EditIntent): EditIntent {
           })),
         }
       : {}),
+    ...(intent.captions
+      ? {
+          captions: intent.captions.slice(0, 6).map((c) => ({
+            ...c,
+            ...(c.text !== undefined
+              ? { text: stripControlAndAngles(c.text).slice(0, 160) }
+              : {}),
+            ...(c.preset !== undefined
+              ? { preset: stripControlAndAngles(c.preset).slice(0, 40) }
+              : {}),
+          })),
+        }
+      : {}),
   };
 }
 

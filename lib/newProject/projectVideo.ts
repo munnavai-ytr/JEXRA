@@ -15,6 +15,7 @@ import {
   PLAN_ENGINE_ID,
 } from './projectPlan';
 import type { VoicePlanChoice } from './voiceChoice';
+import { parseStoredChangeLog, type ChangeLogEntry } from '@/lib/edit/changeLog';
 
 export const VIDEO_ENGINE_ID = 'spec-v1' as const;
 
@@ -48,6 +49,7 @@ export interface StoredVideoScene {
   pack?: PackSnapshot;
   voicePlan?: VoicePlanChoice;
   narrationScript?: string;
+  changeLog?: ChangeLogEntry[];
 }
 
 function sanitizeBuildMeta(raw: unknown): StoredBuildMeta | undefined {
@@ -127,6 +129,7 @@ export function buildVideoScene(input: {
   pack?: PackSnapshot;
   voicePlan?: VoicePlanChoice;
   narrationScript?: string;
+  changeLog?: ChangeLogEntry[];
 }): StoredVideoScene {
   const scene: StoredVideoScene = {
     kind: 'video',
@@ -151,6 +154,10 @@ export function buildVideoScene(input: {
   const validScript = parseStoredNarrationScript(input.narrationScript);
   if (validScript) {
     scene.narrationScript = validScript;
+  }
+  const validChangeLog = parseStoredChangeLog(input.changeLog);
+  if (validChangeLog) {
+    scene.changeLog = validChangeLog;
   }
   return scene;
 }
@@ -181,6 +188,7 @@ export function readVideoFromProject(project: ProjectRecord): StoredVideoScene |
   const validPack = parseStoredPackSnapshot(raw.pack);
   const validVoicePlan = parseStoredVoicePlan(raw.voicePlan);
   const validScript = parseStoredNarrationScript(raw.narrationScript);
+  const validChangeLog = parseStoredChangeLog(raw.changeLog);
 
   return {
     kind: 'video',
@@ -194,6 +202,7 @@ export function readVideoFromProject(project: ProjectRecord): StoredVideoScene |
     ...(validPack ? { pack: validPack } : {}),
     ...(validVoicePlan ? { voicePlan: validVoicePlan } : {}),
     ...(validScript ? { narrationScript: validScript } : {}),
+    ...(validChangeLog ? { changeLog: validChangeLog } : {}),
   };
 }
 
@@ -209,6 +218,7 @@ export function buildVideoProjectPayload(input: {
   pack?: PackSnapshot;
   voicePlan?: VoicePlanChoice;
   narrationScript?: string;
+  changeLog?: ChangeLogEntry[];
 }) {
   return {
     id: input.id,
@@ -227,6 +237,7 @@ export function buildVideoProjectPayload(input: {
       pack: input.pack,
       voicePlan: input.voicePlan,
       narrationScript: input.narrationScript,
+      changeLog: input.changeLog,
     }) as unknown as Record<string, unknown>,
     status: 'ready' as const,
   };

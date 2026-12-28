@@ -2,29 +2,31 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { previewMenuItems } from '../lib/newProject/previewMenu.ts';
 
-test('previewMenuItems returns all 7 expected actions with uniform summaries and cost lines', () => {
+test('previewMenuItems returns final F9a actions without removed items', () => {
   const items = previewMenuItems({
     busy: false,
     hasBuildMeta: true,
     sceneCount: 5,
-    activeModel: 'gemini-2.5-flash',
-    callsUsed: 6,
-    fallbackCount: 1,
     hasVoice: true,
+    captionsOn: true,
+    changeCount: 2,
   });
 
   assert.deepEqual(
     items.map((i) => i.id),
     [
+      'fix_mistake',
+      'edit_voice',
+      'edit_captions',
       'edit_plan',
-      'redo_scene',
-      'regenerate_all',
-      'voice_settings',
-      'save_style',
-      'build_report',
+      'report',
       'new_idea',
     ]
   );
+
+  for (const removed of ['redo_scene', 'regenerate_all', 'save_style', 'build_report', 'voice_settings']) {
+    assert.equal(items.some((i) => i.id === removed), false);
+  }
 
   for (const item of items) {
     assert.ok(item.label.trim().length > 0);
@@ -36,19 +38,20 @@ test('previewMenuItems returns all 7 expected actions with uniform summaries and
   }
 });
 
-test('previewMenuItems disables actions while busy and hides build_report when absent', () => {
+test('previewMenuItems disables editing actions while busy but keeps report enabled', () => {
   const items = previewMenuItems({
     busy: true,
     hasBuildMeta: false,
     sceneCount: 3,
   });
 
-  const report = items.find((i) => i.id === 'build_report');
+  const report = items.find((i) => i.id === 'report');
   assert.ok(report);
-  assert.equal(report.visible, false);
-  assert.equal(report.enabled, false);
+  assert.equal(report.visible, true);
+  assert.equal(report.enabled, true);
 
   for (const item of items) {
+    if (item.id === 'report') continue;
     assert.equal(item.enabled, false);
   }
 });

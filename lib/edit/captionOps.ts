@@ -1,0 +1,436 @@
+import {
+  CaptionsSchema,
+  ENGINE_LIMITS,
+  type Captions,
+  type CaptionWord,
+} from '@/lib/engine';
+import { CAPTION_PRESETS } from '@/lib/render3d/captions';
+
+export const CAPTION_LINE_GAP_SEC = 0.45;
+export const CAPTION_LINE_MAX_WORDS = 7;
+
+export interface CaptionLine {
+  index: number;
+  startWordIndex: number;
+  endWordIndex: number;
+  t0: number;
+  t1: number;
+  text: string;
+  wordCount: number;
+}
+
+export interface CaptionWordsResult {
+  ok: boolean;
+  words: CaptionWord[];
+  error?: string;
+  overlap?: boolean;
+}
+
+export interface CaptionModeResult {
+  ok: boolean;
+  mode: 'none' | 'words';
+  error?: string;
+}
+
+export interface CaptionStyleResult {
+  ok: boolean;
+  preset?: string;
+  error?: string;
+}
+
+export interface CaptionPresetChoice {
+  key: string;
+  label: string;
+}
+
+const FRIENDLY_PRESET_LABELS: Record<string, string> = {
+  default: 'Bold',
+  clean: 'Clean',
+  soft: 'Soft',
+  neon: 'Neon',
+  minimal: 'Minimal',
+};
+
+function round3(n: number): number {
+  return Math.round(n * 1000) / 1000;
+}
+
+function charWeight(token: string): number {
+  // Use Unicode code points so Bengali/Hindi/CJK characters weigh accurately
+  const count = Array.from(token).length;
+  return Math.max(1, count);
+}
+
+function splitCaptionText(raw: string): string[] {
+  return raw
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/[<>]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .map((w) => w.trim())
+    .filter(Boolean);
+}
+
+function isSentenceEnding(text: string): boolean {
+  return /[.!?।॥。！？]$/.test(text.trim());
+}
+
+function sanitizeWord(w: CaptionWord): CaptionWord | null {
+  if (!w || typeof w.text !== 'string') return null;
+  const text = w.text.trim();
+  if (!text || !Number.isFinite(w.t0) || !Number.isFinite(w.t1)) return null;
+  const t0 = Math.max(0, round3(w.t0));
+  const t1 = Math.max(round3(t0 + 0.01), round3(w.t1));
+  return { t0, t1, text };
+}
+
+function sortAndFixOverlaps(words: readonly CaptionWord[]): CaptionWord[] {
+  const cleaned = words
+    .map(sanitizeWord)
+    .filter((w): w is CaptionWord => w !== null)
+    .sort((a, b) => a.t0 - b.t0 || a.t1 - b.t1);
+
+  const out: CaptionWord[] = [];
+  for (const w of cleaned) {
+    const prev = out[out.length - 1];
+    if (prev && w.t0 < prev.t1) {
+      const nextT0 = prev.t1;
+      const nextT1 = Math.max(round3(nextT0 + 0.01), w.t1);
+      out.push({ t0: nextT0, t1: nextT1, text: w.text });
+    } else {
+      out.push(w);
+    }
+  }
+  return out;
+}
+
+function validateCaptionsOutput(
+  words: CaptionWord[],
+  mode: 'none' | 'words' = 'words',
+  stylePreset?: string
+): { ok: true; words: CaptionWord[] } | { ok: false; error: string } {
+  if (words.length > ENGINE_LIMITS.captionWords) {
+    return {
+      ok: false,
+      error: `Too many caption words (limit ${ENGINE_LIMITS.captionWords}).`,
+    };
+  }
+  const candidate: Captions = {
+    mode,
+    words,
+    ...(stylePreset ? { stylePreset } : {}),
+  };
+  const parsed = CaptionsSchema.safeParse(candidate);
+  if (!parsed.success) {
+    const first = parsed.error.issues[0];
+    return {
+      ok: false,
+      error: first ? first.message : 'Captions could not be validated.',
+    };
+  }
+  return { ok: true, words: parsed.data.words ?? [] };
+}
+
+export function friendlyCaptionPresetLabel(key: string): string {
+  const mapped = FRIENDLY_PRESET_LABELS[key.toLowerCase()];
+  if (mapped) return mapped;
+  return key
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+export function getCaptionPresetChoices(
+  presets: Record<string, unknown> = CAPTION_PRESETS
+): CaptionPresetChoice[] {
+  return Object.keys(presets).map((key) => ({
+    key,
+    label: friendlyCaptionPresetLabel(key),
+  }));
+}
+
+/**
+ * Groups timed caption words into readable lines.
+ * Splits on time gaps >= 0.45s, sentence punctuation (incl. Bengali/Hindi danda),
+ * or >= 7 words per line.
+ */
+export function groupCaptionLines(words: readonly CaptionWord[] | undefined): CaptionLine[] {
+  if (!words || words.length === 0) return [];
+  const valid = words
+    .map((w) => sanitizeWord(w))
+    .filter((w): w is CaptionWord => w !== null);
+  if (valid.length === 0) return [];
+
+  const lines: CaptionLine[] = [];
+  let start = 0;
+
+  for (let i = 0; i < valid.length; i += 1) {
+    const cur = valid[i];
+    const next = valid[i + 1];
+    const lineLen = i - start + 1;
+    const gapSplit = next !== undefined && next.t0 - cur.t1 >= CAPTION_LINE_GAP_SEC;
+    const punctSplit = isSentenceEnding(cur.text);
+    const lenSplit = lineLen >= CAPTION_LINE_MAX_WORDS;
+    const isLast = i === valid.length - 1;
+
+    if (isLast || gapSplit || punctSplit || lenSplit) {
+      const slice = valid.slice(start, i + 1);
+      lines.push({
+        index: lines.length,
+        startWordIndex: start,
+        endWordIndex: i + 1,
+        t0: slice[0].t0,
+        t1: slice[slice.length - 1].t1,
+        text: slice.map((w) => w.text).join(' '),
+        wordCount: slice.length,
+      });
+      start = i + 1;
+    }
+  }
+
+  return lines;
+}
+
+function distributeWordsInRange(
+  tokens: readonly string[],
+  t0: number,
+  t1: number
+): CaptionWord[] {
+  const safeT0 = Math.max(0, round3(t0));
+  const safeT1 = Math.max(round3(safeT0 + 0.08 * tokens.length), round3(t1));
+  const span = Math.max(0.05, safeT1 - safeT0);
+  const weights = tokens.map(charWeight);
+  const totalWeight = weights.reduce((a, b) => a + b, 0) || tokens.length;
+
+  const out: CaptionWord[] = [];
+  let cursor = safeT0;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const share = (weights[i] / totalWeight) * span;
+    const nextEnd = i === tokens.length - 1 ? safeT1 : Math.min(safeT1, cursor + share);
+    const wT0 = round3(cursor);
+    const wT1 = round3(Math.max(wT0 + 0.01, nextEnd));
+    out.push({
+      t0: wT0,
+      t1: wT1,
+      text: tokens[i],
+    });
+    cursor = wT1;
+  }
+  return out;
+}
+
+export function replaceLineText(
+  words: readonly CaptionWord[],
+  lineIndex: number,
+  newText: string
+): CaptionWordsResult {
+  try {
+    const base = words.map(sanitizeWord).filter((w): w is CaptionWord => w !== null);
+    const lines = groupCaptionLines(base);
+    const target = lines[lineIndex];
+    if (!target) {
+      return { ok: false, words: base, error: 'That caption line could not be found.' };
+    }
+    const tokens = splitCaptionText(newText);
+    if (tokens.length === 0) {
+      return { ok: false, words: base, error: 'Enter some caption text or remove the line.' };
+    }
+    const replacement = distributeWordsInRange(tokens, target.t0, target.t1);
+    const next = sortAndFixOverlaps([
+      ...base.slice(0, target.startWordIndex),
+      ...replacement,
+      ...base.slice(target.endWordIndex),
+    ]);
+    const check = validateCaptionsOutput(next);
+    if (!check.ok) {
+      return { ok: false, words: base, error: check.error };
+    }
+    return { ok: true, words: check.words };
+  } catch {
+    return { ok: false, words: [...words], error: 'Could not update caption line.' };
+  }
+}
+
+export function addCaptionLine(
+  words: readonly CaptionWord[],
+  line: { t0: number; t1: number; text: string },
+  opts: { durationSec: number; replaceExisting?: boolean }
+): CaptionWordsResult {
+  try {
+    const base = words.map(sanitizeWord).filter((w): w is CaptionWord => w !== null);
+    const tokens = splitCaptionText(line.text);
+    if (tokens.length === 0) {
+      return { ok: false, words: base, error: 'Enter caption text to add.' };
+    }
+    if (!Number.isFinite(line.t0) || !Number.isFinite(line.t1)) {
+      return { ok: false, words: base, error: 'Invalid caption time.' };
+    }
+    const maxDur = Number.isFinite(opts.durationSec) && opts.durationSec > 0 ? opts.durationSec : 60;
+    const t0 = round3(Math.max(0, Math.min(maxDur - 0.1, line.t0)));
+    const t1 = round3(Math.max(t0 + 0.2, Math.min(maxDur, line.t1)));
+
+    const overlapping = base.filter((w) => w.t0 < t1 - 0.01 && w.t1 > t0 + 0.01);
+    if (overlapping.length > 0 && !opts.replaceExisting) {
+      return {
+        ok: false,
+        words: base,
+        overlap: true,
+        error: 'There is already a caption at that time.',
+      };
+    }
+
+    const kept = opts.replaceExisting
+      ? base.filter((w) => w.t1 <= t0 + 0.01 || w.t0 >= t1 - 0.01)
+      : base;
+
+    const added = distributeWordsInRange(tokens, t0, t1);
+    const next = sortAndFixOverlaps([...kept, ...added]);
+    const check = validateCaptionsOutput(next);
+    if (!check.ok) {
+      return { ok: false, words: base, error: check.error };
+    }
+    return { ok: true, words: check.words };
+  } catch {
+    return { ok: false, words: [...words], error: 'Could not add caption line.' };
+  }
+}
+
+export function removeCaptionLine(
+  words: readonly CaptionWord[],
+  lineIndex: number
+): CaptionWordsResult {
+  try {
+    const base = words.map(sanitizeWord).filter((w): w is CaptionWord => w !== null);
+    const lines = groupCaptionLines(base);
+    const target = lines[lineIndex];
+    if (!target) {
+      return { ok: false, words: base, error: 'That caption line could not be found.' };
+    }
+    const next = [
+      ...base.slice(0, target.startWordIndex),
+      ...base.slice(target.endWordIndex),
+    ];
+    const check = validateCaptionsOutput(next);
+    if (!check.ok) {
+      return { ok: false, words: base, error: check.error };
+    }
+    return { ok: true, words: check.words };
+  } catch {
+    return { ok: false, words: [...words], error: 'Could not remove caption line.' };
+  }
+}
+
+export function setCaptionMode(mode: string): CaptionModeResult {
+  if (mode === 'none' || mode === 'words') {
+    return { ok: true, mode };
+  }
+  return { ok: false, mode: 'words', error: 'Choose captions on or off.' };
+}
+
+export function setStylePreset(
+  name: string,
+  presets: Record<string, unknown> = CAPTION_PRESETS
+): CaptionStyleResult {
+  const clean = name.trim();
+  if (!clean || !Object.prototype.hasOwnProperty.call(presets, clean)) {
+    return { ok: false, error: 'That caption style is not available.' };
+  }
+  return { ok: true, preset: clean };
+}
+
+export interface CaptionEditOp {
+  op: 'replace' | 'add' | 'remove' | 'style' | 'mode';
+  lineIndex?: number;
+  t0?: number;
+  t1?: number;
+  text?: string;
+  preset?: string;
+  mode?: 'none' | 'words';
+}
+
+export interface ApplyCaptionOpsResult {
+  ok: boolean;
+  captions: Captions;
+  error?: string;
+  overlap?: boolean;
+  firstChangedTime?: number;
+}
+
+export function applyCaptionOps(
+  current: Captions,
+  ops: readonly CaptionEditOp[],
+  opts: {
+    durationSec: number;
+    replaceExistingOnAdd?: boolean;
+    presets?: Record<string, unknown>;
+  }
+): ApplyCaptionOpsResult {
+  let words: CaptionWord[] = [...(current.words ?? [])];
+  let mode: 'none' | 'words' = current.mode;
+  let stylePreset = current.stylePreset;
+  let firstChangedTime: number | undefined;
+
+  for (const op of ops) {
+    if (op.op === 'mode') {
+      const res = setCaptionMode(op.mode ?? '');
+      if (!res.ok) return { ok: false, captions: current, error: res.error };
+      mode = res.mode;
+    } else if (op.op === 'style') {
+      const res = setStylePreset(op.preset ?? '', opts.presets);
+      if (!res.ok) return { ok: false, captions: current, error: res.error };
+      stylePreset = res.preset;
+    } else if (op.op === 'replace') {
+      const idx = op.lineIndex ?? -1;
+      const lines = groupCaptionLines(words);
+      if (firstChangedTime === undefined && lines[idx]) {
+        firstChangedTime = lines[idx].t0;
+      }
+      const res = replaceLineText(words, idx, op.text ?? '');
+      if (!res.ok) return { ok: false, captions: current, error: res.error };
+      words = res.words;
+      mode = 'words';
+    } else if (op.op === 'add') {
+      const t0 = op.t0 ?? 0;
+      const t1 = op.t1 ?? t0 + 1.5;
+      if (firstChangedTime === undefined) firstChangedTime = Math.max(0, t0);
+      const res = addCaptionLine(
+        words,
+        { t0, t1, text: op.text ?? '' },
+        { durationSec: opts.durationSec, replaceExisting: opts.replaceExistingOnAdd }
+      );
+      if (!res.ok) {
+        return { ok: false, captions: current, error: res.error, overlap: res.overlap };
+      }
+      words = res.words;
+      mode = 'words';
+    } else if (op.op === 'remove') {
+      const idx = op.lineIndex ?? -1;
+      const lines = groupCaptionLines(words);
+      if (firstChangedTime === undefined && lines[idx]) {
+        firstChangedTime = lines[idx].t0;
+      }
+      const res = removeCaptionLine(words, idx);
+      if (!res.ok) return { ok: false, captions: current, error: res.error };
+      words = res.words;
+    }
+  }
+
+  const next: Captions = {
+    mode,
+    words,
+    ...(stylePreset ? { stylePreset } : {}),
+  };
+  const check = CaptionsSchema.safeParse(next);
+  if (!check.success) {
+    return {
+      ok: false,
+      captions: current,
+      error: check.error.issues[0]?.message || 'Captions could not be validated.',
+    };
+  }
+  return {
+    ok: true,
+    captions: check.data,
+    ...(firstChangedTime !== undefined ? { firstChangedTime } : {}),
+  };
+}

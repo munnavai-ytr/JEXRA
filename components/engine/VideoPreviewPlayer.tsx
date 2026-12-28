@@ -24,10 +24,12 @@ import {
   RendererInitError,
   setPreviewSleepingState,
   type AssetResolver,
+  type PickResult,
   type RenderLook,
   type RenderQuality,
   type VideoRenderer,
 } from '@/lib/render3d';
+import type { SeekBarMarker } from '@/lib/edit/changeLog';
 import {
   completeWake,
   createPreviewSleepState,
@@ -63,6 +65,13 @@ export interface VideoPreviewPlayerProps {
   forcePause?: boolean;
   sleep?: boolean;
   minimalControls?: boolean;
+  fixMode?: boolean;
+  pickMarker?: { nx: number; ny: number; label: string } | null;
+  onPick?: (hit: PickResult | null, nx: number, ny: number) => void;
+  markers?: readonly SeekBarMarker[];
+  showVoiceChangedChip?: boolean;
+  onMarkerClick?: (marker: SeekBarMarker) => void;
+  onTimeChange?: (t: number) => void;
 }
 
 interface HudStats {
@@ -130,6 +139,13 @@ export function VideoPreviewPlayer({
   forcePause = false,
   sleep = false,
   minimalControls = false,
+  fixMode = false,
+  pickMarker = null,
+  onPick,
+  markers,
+  showVoiceChangedChip = false,
+  onMarkerClick,
+  onTimeChange,
 }: VideoPreviewPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -1005,7 +1021,18 @@ export function VideoPreviewPlayer({
       <div className="w-full flex justify-center">
         <div
           ref={stageRef}
-          className="relative w-full aspect-[9/16] rounded-2xl overflow-hidden border border-[var(--jx-border)] bg-black"
+          onClick={(e) => {
+            if (!fixMode || !onPick || isSleeping || initError) return;
+            const rect = stageRef.current?.getBoundingClientRect();
+            if (!rect || rect.width <= 0 || rect.height <= 0) return;
+            const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+            const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+            const hit = rendererRef.current?.pickAt?.(nx, ny) ?? null;
+            onPick(hit, nx, ny);
+          }}
+          className={`relative w-full aspect-[9/16] rounded-2xl overflow-hidden border bg-black ${
+            fixMode ? 'border-[var(--jx-accent)] cursor-crosshair' : 'border-[var(--jx-border)]'
+          }`}
           style={{
             isolation: 'isolate',
             contain: 'layout paint',
@@ -1071,6 +1098,21 @@ export function VideoPreviewPlayer({
                   </p>
                 </div>
               )}
+              {fixMode && pickMarker && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute w-7 h-7 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-rose-500"
+                  style={{
+                    left: `${pickMarker.nx * 100}%`,
+                    top: `${pickMarker.ny * 100}%`,
+                  }}
+                />
+              )}
+              {fixMode && (
+                <div className="pointer-events-none absolute top-2 left-2 rounded-md bg-black/80 px-2 py-1 text-[10px] font-semibold text-white">
+                  Tap an object to pick it
+                </div>
+              )}
             </>
           )}
         </div>
@@ -1088,13 +1130,57 @@ export function VideoPreviewPlayer({
             step={0.01}
             value={clampedTime}
             disabled={controlsDisabled}
-            onChange={(e) => handleScrub(Number(e.target.value))}
+            onChange={(e) => {
+              const nextT = Number(e.target.value);
+              handleScrub(nextT);
+              onTimeChange?.(nextT);
+            }}
             className="w-full accent-[var(--jx-accent)] min-h-[44px] cursor-pointer disabled:opacity-40"
           />
+          {markers && markers.length > 0 && (
+            <div
+              className="relative h-4 w-full -mt-1"
+              aria-label="Edit marks on timeline"
+            >
+              <div className="absolute inset-x-0 top-1.5 h-1 rounded-full bg-[var(--jx-surface-2)]" />
+              {markers.map((marker) => (
+                <button
+                  key={marker.id}
+                  type="button"
+                  aria-label={marker.ariaLabel}
+                  onClick={() => {
+                    handleScrub(marker.entry.range?.t0 ?? 0);
+                    onTimeChange?.(marker.entry.range?.t0 ?? 0);
+                    onMarkerClick?.(marker);
+                  }}
+                  style={{
+                    left: `${marker.leftPct}%`,
+                    width: `${marker.widthPct}%`,
+                  }}
+                  className="absolute top-0.5 h-3 flex items-start justify-center cursor-pointer"
+                >
+                  <span className="block w-full h-1 mt-1 rounded-full bg-rose-500" />
+                  <span
+                    aria-hidden="true"
+                    className="absolute -top-1 left-0 text-[9px] leading-none text-rose-500"
+                  >
+                    ▾
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
           <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-[var(--jx-text-2)]">
-            <span>
-              {formatClock(clampedTime)} / {formatClock(spec.meta.durationSec)}
-            </span>
+            <div className="flex items-center gap-2">
+              <span>
+                {formatClock(clampedTime)} / {formatClock(spec.meta.durationSec)}
+              </span>
+              {showVoiceChangedChip && (
+                <span className="rounded-md bg-rose-500/15 border border-rose-500/30 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-rose-500">
+                  Voice changed
+                </span>
+              )}
+            </div>
             {!minimalControls && (
               <span>
                 {QUALITY_TIERS[quality].width}×{QUALITY_TIERS[quality].height}

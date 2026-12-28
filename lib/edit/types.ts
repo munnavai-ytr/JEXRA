@@ -14,6 +14,8 @@ export const EDIT_LIMITS = {
   minSpeed: 0.7,
   maxSpeed: 1.2,
   maxRequestChars: 500,
+  maxCaptionOps: 6,
+  maxCaptionTextChars: 160,
 } as const;
 
 export const EditActionSchema = z.enum([
@@ -21,6 +23,8 @@ export const EditActionSchema = z.enum([
   'global_look',
   'rewrite_narration',
   'voice_settings',
+  'caption_edit',
+  'caption_add',
   'plan_change',
   'unsupported',
   'clarify',
@@ -43,6 +47,18 @@ export const EditNarrationPatchSchema = z
   })
   .strict();
 
+export const EditCaptionOpSchema = z
+  .object({
+    op: z.enum(['replace', 'add', 'remove', 'style', 'mode']),
+    lineIndex: z.number().int().min(0).max(400).optional(),
+    t0: z.number().finite().min(0).max(60).optional(),
+    t1: z.number().finite().min(0).max(60).optional(),
+    text: z.string().max(EDIT_LIMITS.maxCaptionTextChars).optional(),
+    preset: z.string().min(1).max(40).optional(),
+    mode: z.enum(['none', 'words']).optional(),
+  })
+  .strict();
+
 export const EditIntentSchema = z
   .object({
     action: EditActionSchema,
@@ -50,6 +66,7 @@ export const EditIntentSchema = z
     instruction: z.string().max(EDIT_LIMITS.maxInstructionChars),
     voice: EditVoiceSpecSchema.optional(),
     narration: z.array(EditNarrationPatchSchema).max(EDIT_LIMITS.maxNarrationEdits).optional(),
+    captions: z.array(EditCaptionOpSchema).max(EDIT_LIMITS.maxCaptionOps).optional(),
     question: z.string().max(EDIT_LIMITS.maxQuestionChars).optional(),
     options: z.array(z.string().min(1).max(EDIT_LIMITS.maxOptionChars)).max(EDIT_LIMITS.maxOptions).optional(),
     reason: z.string().max(EDIT_LIMITS.maxReasonChars).optional(),
@@ -60,6 +77,7 @@ export const EditIntentSchema = z
 export type EditIntent = z.infer<typeof EditIntentSchema>;
 export type EditNarrationPatch = z.infer<typeof EditNarrationPatchSchema>;
 export type EditVoiceSpec = z.infer<typeof EditVoiceSpecSchema>;
+export type EditCaptionOp = z.infer<typeof EditCaptionOpSchema>;
 
 export function validateEditIntentIds(
   intent: EditIntent,
@@ -89,6 +107,12 @@ export function validateEditIntentIds(
   }
   if (intent.action === 'voice_settings' && !intent.voice) {
     issues.push('voice_settings requires a voice object.');
+  }
+  if (
+    (intent.action === 'caption_edit' || intent.action === 'caption_add') &&
+    (!intent.captions || intent.captions.length === 0)
+  ) {
+    issues.push(`${intent.action} requires at least one entry in captions.`);
   }
   if (intent.action === 'clarify' && !intent.question?.trim()) {
     issues.push('clarify requires a short question.');

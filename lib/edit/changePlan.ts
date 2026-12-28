@@ -3,12 +3,14 @@ import type { VideoSpec } from '@/lib/engine';
 import { estimateSpeechSeconds, type VideoPlan } from '@/lib/engine/plan';
 import type { VoiceChoiceMode } from '@/lib/newProject/voiceChoice';
 import { findNarrationSafetyIssue } from './safety';
+import { applyCaptionOps } from './captionOps';
 import { EDIT_LIMITS, type EditIntent } from './types';
 
 export type ChangeStepKind =
   | 'redo_scene'
   | 'rewrite_narration'
   | 'update_voice'
+  | 'update_captions'
   | 'revise_plan'
   | 'rebuild_video';
 
@@ -533,6 +535,72 @@ export function buildChangePlan(
       voiceCostText: sameAsCurrent
         ? 'Free (voice already generated)'
         : `Uses ElevenLabs credits (${creditEst.label})`,
+      warnings,
+      blocked: false,
+    };
+  }
+
+  if (intent.action === 'caption_edit' || intent.action === 'caption_add') {
+    const ops = intent.captions ?? [];
+    if (ops.length === 0) {
+      return {
+        title: 'No caption changes',
+        summaryLine: intent.summary,
+        steps: [],
+        executionSteps: [],
+        aiCallsRange: [0, 0],
+        aiCallsText: formatAiCallsText(0, 0),
+        voiceCreditsCount: 0,
+        voiceCostText: 'free',
+        warnings: [],
+        blocked: true,
+        blockedReason: 'Could not find which caption to update.',
+      };
+    }
+
+    const totalDur = state.spec.scenes.reduce((sum, s) => sum + s.dur, 0);
+    const preview = applyCaptionOps(state.spec.captions, ops, {
+      durationSec: totalDur > 0 ? totalDur : state.spec.meta.durationSec,
+    });
+    if (!preview.ok) {
+      return {
+        title: preview.overlap ? 'Caption overlaps existing text' : "Can't update captions",
+        summaryLine: intent.summary,
+        steps: [],
+        executionSteps: [],
+        aiCallsRange: [0, 0],
+        aiCallsText: formatAiCallsText(0, 0),
+        voiceCreditsCount: 0,
+        voiceCostText: 'free',
+        warnings: [],
+        blocked: true,
+        blockedReason: preview.error || 'Caption change could not be validated.',
+      };
+    }
+
+    if (state.voiceMode !== 'none') {
+      warnings.push('If you re-sync or regenerate voice later, manual caption edits may reset.');
+    }
+
+    return {
+      title: intent.action === 'caption_add' ? 'Add caption' : 'Update captions',
+      summaryLine: intent.summary,
+      steps: [
+        ops.length === 1
+          ? 'Apply 1 caption update directly'
+          : `Apply ${ops.length} caption updates directly`,
+        'Keep voice audio and 3D scenes untouched',
+      ],
+      executionSteps: [
+        {
+          kind: 'update_captions',
+          label: 'Updating captions…',
+        },
+      ],
+      aiCallsRange: [0, 0],
+      aiCallsText: formatAiCallsText(0, 0),
+      voiceCreditsCount: 0,
+      voiceCostText: 'free',
       warnings,
       blocked: false,
     };

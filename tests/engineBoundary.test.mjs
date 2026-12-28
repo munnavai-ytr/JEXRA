@@ -292,6 +292,7 @@ test('pure UI/flow policy modules have no DOM, storage, fetch, Date, or Math.ran
     'lib/newProject/postBuildVoice.ts',
     'lib/newProject/previewMenu.ts',
     'lib/engine/plan/script.ts',
+    'lib/diagnostics/featureHealth.ts',
   ];
 
   for (const rel of purePaths) {

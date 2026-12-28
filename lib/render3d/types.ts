@@ -1,5 +1,6 @@
 import type * as THREE from 'three';
 import type { FrameNode, FrameState, ModuleRegistry, VideoSpec } from '@/lib/engine';
+import type { PickResult } from './picking';
 
 export type RenderQuality = 'low' | 'medium' | 'high';
 export type RenderLook = 'standard' | 'toon';
@@ -74,6 +75,7 @@ export interface VideoRenderer {
   setQuality(q: RenderQuality): void;
   setLook(l: RenderLook): void;
   invalidateAssets(): void;
+  pickAt?(nx: number, ny: number): PickResult | null;
   readonly info: RenderInfo;
   readonly diagnostics: string[];
   readonly contextLost: boolean;

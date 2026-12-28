@@ -1,5 +1,6 @@
 import { parsePlanJson } from '@/lib/engine/plan';
 import type { PlanLlm } from '@/lib/engine/plan';
+import type { FixContext } from './fixContext';
 import {
   buildEditRepairPrompts,
   buildEditRoutePrompts,
@@ -28,6 +29,7 @@ export interface RouteEditHost {
 export interface RouteEditOptions {
   allowClarify?: boolean;
   clarifyAnswer?: string;
+  fixContext?: FixContext;
 }
 
 export interface RouteEditResult {
@@ -133,6 +135,7 @@ export async function routeEdit(
     context,
     allowClarify,
     clarifyAnswer,
+    fixContext: options.fixContext,
   });
 
   const first = await host.llm.complete({

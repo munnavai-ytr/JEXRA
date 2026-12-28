@@ -4,3 +4,7 @@ export * from './prompts';
 export * from './route';
 export * from './changePlan';
 export * from './history';
+export * from './captionOps';
+export * from './fixContext';
+export * from './changeLog';
+export * from './userReport';

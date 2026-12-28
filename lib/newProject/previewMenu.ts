@@ -1,23 +1,21 @@
 export type PreviewMenuItemId =
   | 'undo_last'
+  | 'fix_mistake'
+  | 'edit_voice'
+  | 'edit_captions'
   | 'edit_plan'
-  | 'redo_scene'
-  | 'regenerate_all'
-  | 'voice_settings'
-  | 'save_style'
-  | 'build_report'
+  | 'report'
   | 'new_idea';
 
 export interface PreviewMenuContext {
   busy: boolean;
   hasBuildMeta: boolean;
   sceneCount: number;
-  activeModel?: string | null;
-  callsUsed?: number;
-  fallbackCount?: number;
   hasVoice?: boolean;
   hasUndo?: boolean;
   lastUndoLabel?: string;
+  captionsOn?: boolean;
+  changeCount?: number;
 }
 
 export interface PreviewMenuItem {
@@ -33,80 +31,69 @@ export interface PreviewMenuItem {
 }
 
 export function previewMenuItems(ctx: PreviewMenuContext): PreviewMenuItem[] {
-  const minCalls = Math.max(1, Math.ceil(ctx.sceneCount / 3));
-  const maxCalls = Math.max(2, ctx.sceneCount * 2 + 2);
-  const modelSuffix = ctx.activeModel ? ` on ${ctx.activeModel}` : '';
-
   const baseItems: PreviewMenuItem[] = [
+    {
+      id: 'fix_mistake',
+      label: 'Fix a mistake',
+      subtitle: 'Tap the part that looks wrong and describe the fix',
+      summary:
+        'Pause on this frame, point at an object (optional), and let AI review the smallest fix.',
+      costLine: '1 AI call to check · shows cost before applying',
+      confirmLabel: 'Review fix',
+      enabled: !ctx.busy && ctx.sceneCount > 0,
+      visible: true,
+    },
+    {
+      id: 'edit_voice',
+      label: 'Edit voice',
+      subtitle: ctx.hasVoice
+        ? 'Change voice, speed, sync, or regenerate'
+        : 'Add AI voice or upload your recording',
+      summary:
+        'Adjust voice, speed, volume, or sync — any change that uses credits asks first.',
+      costLine: ctx.hasVoice
+        ? 'free to sync · regenerating AI voice uses voice credits'
+        : 'AI voice uses voice credits · upload is free',
+      confirmLabel: 'Done',
+      enabled: !ctx.busy,
+      visible: true,
+    },
+    {
+      id: 'edit_captions',
+      label: 'Edit captions',
+      subtitle: ctx.captionsOn
+        ? 'Change style, edit wording, or add a caption'
+        : 'Turn captions on, pick a style, or add text',
+      summary: 'Edit on-screen caption lines, add a timed caption, or change the look.',
+      costLine: 'free',
+      confirmLabel: 'Done',
+      enabled: !ctx.busy,
+      visible: true,
+    },
     {
       id: 'edit_plan',
       label: 'Edit plan',
-      subtitle: 'Adjust beats, script, or voice choice',
-      summary: 'Go back to the Plan step to edit beats or text. Your current preview stays until you rebuild.',
+      subtitle: 'Adjust scenes, script, or voice choice',
+      summary:
+        'Go back to the Plan step to edit scenes or text. Your current preview stays until you rebuild.',
       costLine: 'free until you rebuild',
       confirmLabel: 'Go to plan',
       enabled: !ctx.busy,
       visible: true,
     },
     {
-      id: 'redo_scene',
-      label: 'Redo a scene…',
-      subtitle: `Pick any of ${ctx.sceneCount} scenes to rebuild`,
-      summary: 'Replace a single scene with a fresh AI version while keeping all other scenes unchanged.',
-      costLine: '1–2 AI calls',
-      confirmLabel: 'Redo scene',
-      enabled: !ctx.busy && ctx.sceneCount > 0,
-      visible: true,
-    },
-    {
-      id: 'regenerate_all',
-      label: 'Regenerate all',
-      subtitle: `Rebuild all ${ctx.sceneCount} scenes from the plan`,
-      summary: `Replaces all ${ctx.sceneCount} scenes${modelSuffix} using your current plan.`,
-      costLine: `${minCalls}–${maxCalls} AI calls`,
-      confirmLabel: 'Regenerate all',
-      destructive: true,
-      enabled: !ctx.busy,
-      visible: true,
-    },
-    {
-      id: 'voice_settings',
-      label: 'Voice settings',
-      subtitle: ctx.hasVoice
-        ? 'Adjust sync, volume, replace, or regenerate'
-        : 'Add AI voice or upload a recording',
-      summary: 'Open voice controls to add, replace, sync, or regenerate the narration track.',
-      costLine: ctx.hasVoice ? 'free to sync · regenerating AI voice uses ElevenLabs credits' : 'AI voice uses ElevenLabs credits · upload is free',
-      confirmLabel: 'Done',
-      enabled: !ctx.busy,
-      visible: true,
-    },
-    {
-      id: 'save_style',
-      label: 'Save this style as a video type',
-      subtitle: 'Turn this video into a reusable type',
-      summary: 'Analyze this finished video and draft a reusable video type pack you can pick next time.',
-      costLine: '1–2 AI calls',
-      confirmLabel: 'Draft video type',
-      enabled: !ctx.busy,
-      visible: true,
-    },
-    {
-      id: 'build_report',
-      label: 'Build report',
+      id: 'report',
+      label: 'Report',
       subtitle:
-        ctx.callsUsed !== undefined
-          ? `${ctx.callsUsed} call${ctx.callsUsed === 1 ? '' : 's'}${
-              ctx.fallbackCount && ctx.fallbackCount > 0
-                ? ` · ${ctx.fallbackCount} simple`
-                : ''
-            }`
-          : 'Inspect AI calls and framing notes',
-      summary: 'View AI calls used, auto-fixes, framing notes, and simple fallback scenes.',
+        ctx.changeCount && ctx.changeCount > 0
+          ? `${ctx.sceneCount} scenes · ${ctx.changeCount} change${ctx.changeCount === 1 ? '' : 's'}`
+          : `${ctx.sceneCount} scenes · summary & usage`,
+      summary:
+        'See a plain-language summary of your video, edited scenes, and changes made.',
       costLine: 'free',
       confirmLabel: 'Close',
-      enabled: ctx.hasBuildMeta,
-      visible: ctx.hasBuildMeta,
+      enabled: true,
+      visible: true,
     },
     {
       id: 'new_idea',
@@ -125,8 +112,11 @@ export function previewMenuItems(ctx: PreviewMenuContext): PreviewMenuItem[] {
       {
         id: 'undo_last',
         label: 'Undo last change',
-        subtitle: ctx.lastUndoLabel ? `Undo: ${ctx.lastUndoLabel}` : 'Restore previous version',
-        summary: 'Restore the video exactly as it was before your last edit without making any AI calls.',
+        subtitle: ctx.lastUndoLabel
+          ? `Undo: ${ctx.lastUndoLabel}`
+          : 'Restore previous version',
+        summary:
+          'Restore the video exactly as it was before your last edit without making any AI calls.',
         costLine: 'free (0 AI calls)',
         confirmLabel: 'Undo change',
         enabled: !ctx.busy,
