@@ -1,22 +1,20 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import {
   AlertTriangle,
   Crosshair,
+  Download,
   FileText,
   Film,
-  Mic,
   MoreHorizontal,
   Pencil,
   Plus,
   RotateCcw,
-  Subtitles,
-  Undo2,
   X,
 } from 'lucide-react';
-import { createRegistry, registerCoreModules, type VideoSpec } from '@/lib/engine';
+import { createRegistry, registerCoreModules, type FrameState, type VideoSpec } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import {
   buildEditSuggestionChips,
@@ -30,6 +28,7 @@ import {
   type FixContext,
   type SeekBarMarker,
 } from '@/lib/edit';
+import type { ExportTier } from '@/lib/export';
 import type { StoredBuildMeta } from '@/lib/newProject/projectVideo';
 import {
   previewMenuItems,
@@ -47,13 +46,13 @@ import { readAdvancedPreviewEnabled } from '@/lib/gfx/advancedPreviewPref';
 import { shouldSleepPreview } from '@/lib/gfx/previewSleep';
 import { readPreviewSleepEnabled } from '@/lib/gfx/previewSleepPref';
 import { useAppStore } from '@/store/useAppStore';
-import { AiEditBar } from './AiEditBar';
 import { ChangeSheet, type ChangeSheetState } from './ChangeSheet';
 import { EditCaptionsSheet } from './EditCaptionsSheet';
 import { EditVoiceSheet } from './EditVoiceSheet';
-import { ExportCard } from './ExportCard';
-import { FixMistakePanel, type ActivePick } from './FixMistakePanel';
+import { ExportSheet } from './ExportSheet';
+import type { ActivePick } from './FixMistakePanel';
 import { ReportSheet } from './ReportSheet';
+import { EditorScreen } from './editor/EditorScreen';
 import type {
   AiVoiceErrorState,
   GenerateAiVoiceRequest,
@@ -81,6 +80,8 @@ const VideoPreviewPlayer = dynamic(
     ),
   }
 );
+
+type EditorToolSheet = 'voice' | 'captions' | null;
 
 interface PreviewStepProps {
   plan: VideoPlan;
@@ -144,14 +145,8 @@ interface PreviewStepProps {
 
 function renderMenuIcon(id: PreviewMenuItemId) {
   switch (id) {
-    case 'undo_last':
-      return <Undo2 className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />;
     case 'fix_mistake':
       return <Crosshair className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />;
-    case 'edit_voice':
-      return <Mic className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />;
-    case 'edit_captions':
-      return <Subtitles className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />;
     case 'edit_plan':
       return <Pencil className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />;
     case 'report':
@@ -176,7 +171,6 @@ export function PreviewStep({
   spec,
   buildMeta,
   changeLog,
-  activeModel,
   redoing,
   postBuildVoice,
   voiceUrl,
@@ -233,12 +227,17 @@ export function PreviewStep({
   }, []);
 
   const [exporting, setExporting] = useState(false);
+  const [exportSheetOpen, setExportSheetOpen] = useState(false);
+  const [sessionExportQuality, setSessionExportQuality] = useState<ExportTier | undefined>(undefined);
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editorToolSheet, setEditorToolSheet] = useState<EditorToolSheet>(null);
   const [voicePickerOpen, setVoicePickerOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [activeSheet, setActiveSheet] = useState<PreviewMenuItemId | null>(null);
   const [fixMode, setFixMode] = useState(false);
   const [activePick, setActivePick] = useState<ActivePick | null>(null);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
+  const [localSeek, setLocalSeek] = useState<{ t: number; nonce: number } | undefined>(undefined);
   const [activeMarker, setActiveMarker] = useState<SeekBarMarker | null>(null);
   const [sleepPrefEnabled, setSleepPrefEnabled] = useState<boolean>(() =>
     readPreviewSleepEnabled()
@@ -248,6 +247,8 @@ export function PreviewStep({
   );
 
   const aiEditInputRef = useRef<HTMLInputElement | null>(null);
+  const livePreviewTimeRef = useRef<number>(0);
+  const localSeekNonceRef = useRef<number>(10_000);
 
   useEffect(() => {
     const syncSleep = () => setSleepPrefEnabled(readPreviewSleepEnabled());
@@ -265,7 +266,7 @@ export function PreviewStep({
     [spec]
   );
 
-  const seekTo = useMemo(() => {
+  const externalSeekTo = useMemo(() => {
     if (!previewSeekBeatId || previewSeekNonce === undefined) return undefined;
     const idx = plan.beats.findIndex((b) => b.id === previewSeekBeatId);
     if (idx < 0) return undefined;
@@ -275,6 +276,12 @@ export function PreviewStep({
     }
     return { t, nonce: previewSeekNonce };
   }, [plan.beats, spec.scenes, previewSeekBeatId, previewSeekNonce]);
+
+  const effectiveSeekTo = useMemo(() => {
+    if (!localSeek) return externalSeekTo;
+    if (!externalSeekTo) return localSeek;
+    return localSeek.nonce >= externalSeekTo.nonce ? localSeek : externalSeekTo;
+  }, [localSeek, externalSeekTo]);
 
   const applyingChange =
     changeSheet?.phase === 'routing' || changeSheet?.phase === 'applying';
@@ -295,8 +302,8 @@ export function PreviewStep({
     redoing ||
     voiceProcessingStage !== null ||
     applyingChange ||
-    activeSheet === 'edit_voice' ||
-    activeSheet === 'edit_captions';
+    exportSheetOpen ||
+    editorToolSheet !== null;
 
   const voiceMode = fromPlanVoice(plan.needs.voice);
   const elevenConnected = isElevenMetaConnected(elevenMeta);
@@ -369,18 +376,73 @@ export function PreviewStep({
   );
 
   const disabledEditReason = exporting
-    ? 'Finish exporting before making changes.'
+    ? 'Export in progress'
     : voiceProcessingStage !== null
       ? 'Finish updating voice before making changes.'
       : redoing
         ? 'Applying change…'
         : undefined;
 
+  const issueLocalSeek = useCallback((t: number) => {
+    localSeekNonceRef.current += 1;
+    setLocalSeek({ t, nonce: localSeekNonceRef.current });
+  }, []);
+
+  const openEditor = useCallback(
+    (withFix: boolean) => {
+      if (exporting) return;
+      const t = livePreviewTimeRef.current;
+      setCurrentTimeSec(t);
+      issueLocalSeek(t);
+      setFixMode(withFix);
+      setActivePick(null);
+      setEditorOpen(true);
+    },
+    [exporting, issueLocalSeek]
+  );
+
+  const closeEditor = useCallback(
+    (latestTimeSec: number) => {
+      livePreviewTimeRef.current = latestTimeSec;
+      setCurrentTimeSec(latestTimeSec);
+      issueLocalSeek(latestTimeSec);
+      setFixMode(false);
+      setActivePick(null);
+      setEditorToolSheet(null);
+      setEditorOpen(false);
+    },
+    [issueLocalSeek]
+  );
+
+  const handlePreviewFrame = useCallback((frame: FrameState) => {
+    livePreviewTimeRef.current = frame.t;
+  }, []);
+
+  const handlePick = useCallback(
+    (hit: { nodeId: string; label: string } | null, nx: number, ny: number) => {
+      if (hit) {
+        setActivePick({
+          nodeId: hit.nodeId,
+          label: hit.label,
+          nx,
+          ny,
+        });
+      } else {
+        setActivePick({
+          nodeId: `spot_${Math.round(nx * 100)}_${Math.round(ny * 100)}`,
+          label: 'Selected spot',
+          nx,
+          ny,
+        });
+      }
+    },
+    []
+  );
+
   const openMenuAction = (id: PreviewMenuItemId) => {
     setMoreMenuOpen(false);
     if (id === 'fix_mistake') {
-      setFixMode(true);
-      setActivePick(null);
+      openEditor(true);
       return;
     }
     setActiveSheet(id);
@@ -389,14 +451,17 @@ export function PreviewStep({
   const handleEditMyRequest = (requestText: string) => {
     onCloseChangeSheet();
     onAiEditInputChange(requestText);
+    if (!editorOpen) {
+      openEditor(false);
+    }
     window.requestAnimationFrame(() => {
       aiEditInputRef.current?.focus();
     });
   };
 
-  const undoItem = menuItemById.get('undo_last');
   const editPlanItem = menuItemById.get('edit_plan')!;
   const newIdeaItem = menuItemById.get('new_idea')!;
+  const displayedExportQuality: ExportTier = sessionExportQuality ?? 'medium';
 
   return (
     <div
@@ -420,52 +485,51 @@ export function PreviewStep({
           type="button"
           aria-label="More options"
           onClick={() => setMoreMenuOpen(true)}
-          className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-1.5 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
         >
           <MoreHorizontal className="w-4 h-4" />
           <span>More</span>
         </button>
       </div>
 
-      {/* Video player with optional fix-mode picking & seek-bar edit marks */}
-      <VideoPreviewPlayer
-        spec={spec}
-        registry={registry}
-        quality="medium"
-        seekTo={seekTo}
-        voiceUrl={voiceMissing ? null : voiceUrl}
-        voiceGain={spec.audio.voice?.gain ?? 1}
-        voiceOffsetSec={spec.audio.voice?.offsetSec ?? 0}
-        forcePause={shouldPausePreview}
-        sleep={shouldSleep}
-        minimalControls={!advancedPreview}
-        fixMode={fixMode}
-        pickMarker={activePick}
-        onPick={(hit, nx, ny) => {
-          if (hit) {
-            setActivePick({
-              nodeId: hit.nodeId,
-              label: hit.label,
-              nx,
-              ny,
-            });
-          } else {
-            setActivePick({
-              nodeId: `spot_${Math.round(nx * 100)}_${Math.round(ny * 100)}`,
-              label: 'Selected spot',
-              nx,
-              ny,
-            });
-          }
-        }}
-        markers={markers}
-        showVoiceChangedChip={showVoiceChangedChip}
-        onMarkerClick={(marker) => setActiveMarker(marker)}
-        onTimeChange={(t) => setCurrentTimeSec(t)}
-      />
+      {/* GPU SAFETY: At most ONE VideoPreviewPlayer (one WebGL context) is mounted at any moment.
+          When editorOpen is true, Preview's player is unmounted and replaced by a lightweight placeholder
+          while EditorScreen mounts the single active player. Closing Editor remounts Preview at the same time. */}
+      {!editorOpen ? (
+        <VideoPreviewPlayer
+          spec={spec}
+          registry={registry}
+          quality="medium"
+          seekTo={effectiveSeekTo}
+          voiceUrl={voiceMissing ? null : voiceUrl}
+          voiceGain={spec.audio.voice?.gain ?? 1}
+          voiceOffsetSec={spec.audio.voice?.offsetSec ?? 0}
+          forcePause={shouldPausePreview}
+          sleep={shouldSleep}
+          minimalControls={!advancedPreview}
+          markers={markers}
+          showVoiceChangedChip={showVoiceChangedChip}
+          onMarkerClick={(marker) => setActiveMarker(marker)}
+          onFrame={handlePreviewFrame}
+          onTimeChange={(t) => {
+            livePreviewTimeRef.current = t;
+            setCurrentTimeSec(t);
+          }}
+        />
+      ) : (
+        <div className="w-full flex justify-center" aria-hidden="true">
+          <div
+            className="w-full aspect-[9/16] rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)]"
+            style={{
+              maxHeight: 'min(72dvh, 640px)',
+              maxWidth: 'calc(min(72dvh, 640px) * 9 / 16)',
+            }}
+          />
+        </div>
+      )}
 
       {/* Selected seek-bar marker card */}
-      {activeMarker && (
+      {activeMarker && !editorOpen && (
         <div className="rounded-xl bg-[var(--jx-surface)] border border-rose-500/30 px-3.5 py-2.5 flex items-start justify-between gap-2 text-xs">
           <div className="min-w-0 space-y-0.5">
             <p className="font-semibold text-[var(--jx-text)] truncate">
@@ -518,7 +582,7 @@ export function PreviewStep({
               type="button"
               disabled={busy}
               onClick={onRetryPostBuildVoice}
-              className="min-h-[40px] px-3.5 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-50"
+              className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-50"
             >
               <RotateCcw className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
               <span>Try again</span>
@@ -526,7 +590,7 @@ export function PreviewStep({
             <button
               type="button"
               onClick={onDismissPostBuildVoice}
-              className="min-h-[40px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)]"
+              className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)]"
             >
               Continue without voice
             </button>
@@ -534,57 +598,101 @@ export function PreviewStep({
         </section>
       )}
 
-      {/* Inline Fix-a-mistake panel OR AI Edit Bar + Fix button */}
-      {fixMode ? (
-        <FixMistakePanel
-          sceneIndex={activeSceneIndex}
-          timeSec={currentTimeSec}
+      {/* Preview v2 primary bottom actions: Edit + Export */}
+      <div className="space-y-1.5">
+        <div className="grid grid-cols-2 gap-3">
+          <button
+            type="button"
+            disabled={exporting}
+            onClick={() => openEditor(false)}
+            className="h-12 rounded-2xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-2 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          >
+            <Pencil className="w-4 h-4 text-[var(--jx-accent)]" />
+            <span>Edit</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setExportSheetOpen(true)}
+            className="h-12 rounded-2xl bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-sm font-semibold inline-flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          >
+            <Download className="w-4 h-4" />
+            <span>Export</span>
+          </button>
+        </div>
+        {exporting && (
+          <p className="text-center text-[11px] text-[var(--jx-text-3)]">
+            Export in progress
+          </p>
+        )}
+      </div>
+
+      {/* Full-screen Editor overlay (z-40 above app bottom nav) */}
+      {editorOpen && (
+        <EditorScreen
+          plan={plan}
+          spec={spec}
+          registry={registry}
+          changeLog={changeLog}
+          voiceUrl={voiceUrl}
+          voicePeaks={voicePeaks}
+          voiceMissing={voiceMissing}
+          durationSec={totalDurationSec}
+          initialTimeSec={currentTimeSec}
+          seekTo={effectiveSeekTo}
+          forcePause={shouldPausePreview}
+          sleep={shouldSleep}
+          minimalControls={!advancedPreview}
+          markers={markers}
+          showVoiceChangedChip={showVoiceChangedChip}
+          undoCount={undoCount}
+          lastUndoLabel={lastUndoLabel}
+          exportQuality={displayedExportQuality}
+          busy={busy}
+          disabledEditReason={disabledEditReason}
+          fixMode={fixMode}
+          activePick={activePick}
+          activeSceneIndex={activeSceneIndex}
           nearbyCaption={nearbyCaption}
-          pick={activePick}
-          disabled={busy}
-          onClearPick={() => setActivePick(null)}
-          onClose={() => {
+          currentTimeSec={currentTimeSec}
+          aiEditInput={aiEditInput}
+          aiEditInputRef={aiEditInputRef}
+          suggestionChips={suggestionChips}
+          onClose={closeEditor}
+          onUndo={onUndoLastChange}
+          onOpenExport={() => setExportSheetOpen(true)}
+          onOpenCaptions={() => setEditorToolSheet('captions')}
+          onOpenVoice={() => setEditorToolSheet('voice')}
+          onEnterFix={() => {
+            setFixMode(true);
+            setActivePick(null);
+          }}
+          onExitFix={() => {
             setFixMode(false);
             setActivePick(null);
           }}
-          onSend={(ctx) => {
+          onPick={handlePick}
+          onClearPick={() => setActivePick(null)}
+          onSendFixMistake={(ctx) => {
             setFixMode(false);
             setActivePick(null);
             onSendFixMistake(ctx);
           }}
+          onSeekTime={issueLocalSeek}
+          onTimeChange={(t) => {
+            livePreviewTimeRef.current = t;
+            setCurrentTimeSec(t);
+          }}
+          onMarkerClick={(m) => setActiveMarker(m)}
+          onOpenReport={() => setActiveSheet('report')}
+          onAiEditInputChange={onAiEditInputChange}
+          onAskAiEdit={onAskAiEdit}
         />
-      ) : (
-        <div className="space-y-2">
-          <div className="flex items-center justify-end">
-            <button
-              type="button"
-              disabled={busy || spec.scenes.length === 0}
-              onClick={() => {
-                setFixMode(true);
-                setActivePick(null);
-              }}
-              className="min-h-[36px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-45"
-            >
-              <Crosshair className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
-              <span>Fix a mistake</span>
-            </button>
-          </div>
-          <div data-slot="ai-edit-bar">
-            <AiEditBar
-              value={aiEditInput}
-              chips={suggestionChips}
-              disabled={busy}
-              disabledReason={disabledEditReason}
-              inputRef={aiEditInputRef}
-              onChange={onAiEditInputChange}
-              onSubmit={onAskAiEdit}
-            />
-          </div>
-        </div>
       )}
 
-      {/* Simple Export (1080p / 720p) */}
-      <ExportCard
+      {/* Hosted once above both Preview and Editor so exports stay alive across open/close */}
+      <ExportSheet
+        open={exportSheetOpen}
+        exporting={exporting}
         plan={plan}
         spec={spec}
         registry={registry}
@@ -592,14 +700,17 @@ export function PreviewStep({
         voiceMissing={voiceMissing}
         disabled={redoing || voiceProcessingStage !== null || applyingChange}
         advancedDetails={advancedPreview}
+        quality={displayedExportQuality}
+        onQualityChange={setSessionExportQuality}
         onExportingChange={setExporting}
+        onClose={() => setExportSheetOpen(false)}
       />
 
-      {/* ⋯ More Menu Sheet */}
+      {/* ⋯ More Menu Sheet (exactly 4 items) */}
       <BottomSheetFrame
         open={moreMenuOpen}
-        title="More actions"
-        subtitle="Tools and edits for this video"
+        title="More"
+        subtitle="Tools for this video"
         maxWidthClass="max-w-md"
         onClose={() => setMoreMenuOpen(false)}
         footer={
@@ -621,7 +732,7 @@ export function PreviewStep({
                 type="button"
                 disabled={!item.enabled}
                 onClick={() => openMenuAction(item.id)}
-                className="w-full min-h-[54px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5 flex items-center gap-3 text-left transition-colors hover:border-[var(--jx-accent)]/40 disabled:opacity-45"
+                className="w-full min-h-[56px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5 flex items-center gap-3 text-left transition-colors hover:border-[var(--jx-accent)]/40 disabled:opacity-45"
               >
                 {renderMenuIcon(item.id)}
                 <div className="min-w-0 flex-1">
@@ -637,50 +748,9 @@ export function PreviewStep({
         </div>
       </BottomSheetFrame>
 
-      {/* Undo last change sheet */}
-      {undoItem && (
-        <BottomSheetFrame
-          open={activeSheet === 'undo_last'}
-          title={undoItem.label}
-          subtitle={lastUndoLabel ? `Undo: ${lastUndoLabel}` : undefined}
-          maxWidthClass="max-w-md"
-          onClose={() => setActiveSheet(null)}
-          footer={
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                onClick={() => setActiveSheet(null)}
-                className="min-h-[46px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-medium text-[var(--jx-text)]"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveSheet(null);
-                  onUndoLastChange();
-                }}
-                className="min-h-[46px] rounded-xl jexra-gradient text-sm font-semibold"
-              >
-                {undoItem.confirmLabel}
-              </button>
-            </div>
-          }
-        >
-          <div className="space-y-3">
-            <p className="text-xs sm:text-sm text-[var(--jx-text)] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5 leading-relaxed">
-              {undoItem.summary}
-            </p>
-            <p className="text-xs font-mono text-[var(--jx-text-2)] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5">
-              Cost: {undoItem.costLine}
-            </p>
-          </div>
-        </BottomSheetFrame>
-      )}
-
-      {/* Edit voice sheet */}
+      {/* Edit voice sheet (opened from Editor toolbar) */}
       <EditVoiceSheet
-        open={activeSheet === 'edit_voice'}
+        open={editorToolSheet === 'voice'}
         plan={plan}
         spec={spec}
         fileName={buildMeta?.voiceFileName}
@@ -697,7 +767,7 @@ export function PreviewStep({
         aiOverDurationSec={aiOverDurationSec}
         catalogRefreshing={catalogRefreshing}
         disabled={redoing || exporting || applyingChange}
-        onClose={() => setActiveSheet(null)}
+        onClose={() => setEditorToolSheet(null)}
         onAttachFile={onAttachVoice}
         onResync={onResyncVoice}
         onSyncChange={onVoiceSyncChange}
@@ -713,14 +783,14 @@ export function PreviewStep({
         onAskAiEdit={onAskAiEdit}
       />
 
-      {/* Edit captions sheet */}
+      {/* Edit captions sheet (opened from Editor toolbar) */}
       <EditCaptionsSheet
-        open={activeSheet === 'edit_captions'}
+        open={editorToolSheet === 'captions'}
         spec={spec}
         currentTimeSec={currentTimeSec}
         hasVoice={Boolean(spec.audio.voice)}
         disabled={busy}
-        onClose={() => setActiveSheet(null)}
+        onClose={() => setEditorToolSheet(null)}
         onReviewCaptionOps={onReviewCaptionOps}
         onAskAiEdit={onAskAiEdit}
       />

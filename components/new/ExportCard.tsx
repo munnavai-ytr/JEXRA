@@ -36,6 +36,10 @@ interface ExportCardProps {
   voiceMissing: boolean;
   disabled?: boolean;
   advancedDetails?: boolean;
+  variant?: 'card' | 'sheet';
+  initialQuality?: ExportTier;
+  onQualityChange?: (tier: ExportTier) => void;
+  onBackToVideo?: () => void;
   onExportingChange: (exporting: boolean) => void;
 }
 
@@ -95,9 +99,13 @@ export function ExportCard({
   voiceMissing,
   disabled = false,
   advancedDetails = false,
+  variant = 'card',
+  initialQuality,
+  onQualityChange,
+  onBackToVideo,
   onExportingChange,
 }: ExportCardProps) {
-  const [quality, setQuality] = useState<ExportTier>('medium');
+  const [quality, setQuality] = useState<ExportTier>(initialQuality ?? 'medium');
   const [supported, setSupported] = useState<boolean | null>(null);
   const [support1080p, setSupport1080p] = useState<boolean>(true);
   const [calibrating, setCalibrating] = useState(false);
@@ -121,7 +129,7 @@ export function ExportCard({
   const calAbortRef = useRef<AbortController | null>(null);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const doneUrlRef = useRef<string | null>(null);
-  const qualityProbedRef = useRef(false);
+  const qualityProbedRef = useRef(Boolean(initialQuality));
 
   const currentPlan = useMemo(
     () =>
@@ -228,13 +236,20 @@ export function ExportCard({
           if (!can1080) {
             chosenTier = 'medium';
             setQuality('medium');
+            onQualityChange?.('medium');
           } else if (cachedHigh) {
             chosenTier = defaultExportQuality(cachedHigh.achievableFps);
             setQuality(chosenTier);
+            onQualityChange?.(chosenTier);
           } else {
             chosenTier = 'medium';
             setQuality('medium');
+            onQualityChange?.('medium');
           }
+        } else if (tier === 'high' && !can1080) {
+          chosenTier = 'medium';
+          setQuality('medium');
+          onQualityChange?.('medium');
         }
 
         const cal = getCachedExportTimings(chosenTier);
@@ -262,7 +277,7 @@ export function ExportCard({
         }
       }
     },
-    [spec.meta.durationSec, spec.meta.fps, hasVoice]
+    [spec.meta.durationSec, spec.meta.fps, hasVoice, onQualityChange]
   );
 
   useEffect(() => {
@@ -282,6 +297,7 @@ export function ExportCard({
     if (exporting || nextTier === quality) return;
     if (nextTier === 'high' && !support1080p) return;
     setQuality(nextTier);
+    onQualityChange?.(nextTier);
     setError(null);
   };
 
@@ -289,7 +305,10 @@ export function ExportCard({
     async (overrideQuality?: ExportTier) => {
       if (exporting || disabled) return;
       const targetTier = overrideQuality ?? quality;
-      if (overrideQuality) setQuality(overrideQuality);
+      if (overrideQuality) {
+        setQuality(overrideQuality);
+        onQualityChange?.(overrideQuality);
+      }
 
       calAbortRef.current?.abort();
       setCalibrating(false);
@@ -409,6 +428,7 @@ export function ExportCard({
       plan.title,
       hasVoice,
       releaseWakeLock,
+      onQualityChange,
     ]
   );
 
@@ -459,21 +479,29 @@ export function ExportCard({
       ? formatEstimateRange(progress.etaSec, Math.ceil(progress.etaSec * 1.25))
       : null;
 
+  const isSheet = variant === 'sheet';
+
   return (
     <section
       aria-label="Export MP4"
-      className="jx-contain rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3"
+      className={
+        isSheet
+          ? 'jx-contain space-y-3'
+          : 'jx-contain rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3'
+      }
     >
-      {/* Header row */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <Film className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />
-          <h2 className="text-sm font-semibold text-[var(--jx-text)] truncate">Export</h2>
+      {/* Header row (card variant only; sheet uses BottomSheetFrame title) */}
+      {!isSheet && (
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Film className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />
+            <h2 className="text-sm font-semibold text-[var(--jx-text)] truncate">Export</h2>
+          </div>
+          <span className="text-[11px] font-mono text-[var(--jx-text-3)] shrink-0">
+            {currentPlan.width}×{currentPlan.height}
+          </span>
         </div>
-        <span className="text-[11px] font-mono text-[var(--jx-text-3)] shrink-0">
-          {currentPlan.width}×{currentPlan.height}
-        </span>
-      </div>
+      )}
 
       {/* Done state */}
       {doneInfo && !exporting && (
@@ -600,6 +628,15 @@ export function ExportCard({
               className="w-full min-h-[40px] text-xs font-medium text-[var(--jx-text-2)]"
             >
               Export again
+            </button>
+          )}
+          {onBackToVideo && (
+            <button
+              type="button"
+              onClick={onBackToVideo}
+              className="w-full min-h-[44px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)]"
+            >
+              Back to video
             </button>
           )}
         </div>
@@ -737,10 +774,10 @@ export function ExportCard({
             <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Export quality">
               {(
                 [
-                  { tier: 'high', label: '1080p' },
-                  { tier: 'medium', label: '720p' },
+                  { tier: 'high', text: '1080p (Best)' },
+                  { tier: 'medium', text: '720p (Fast)' },
                 ] as const
-              ).map(({ tier, label }) => {
+              ).map(({ tier, text }) => {
                 const active = quality === tier;
                 const isDisabled = tier === 'high' && !support1080p;
                 return (
@@ -757,7 +794,7 @@ export function ExportCard({
                         : 'border-[var(--jx-border)] bg-[var(--jx-surface-2)] text-[var(--jx-text-2)]'
                     }`}
                   >
-                    {tier === 'high' ? `Best (${label})` : `Fast (${label})`}
+                    {text}
                   </button>
                 );
               })}
