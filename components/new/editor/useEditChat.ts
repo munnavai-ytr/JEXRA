@@ -40,7 +40,7 @@ function writeStoredChat(projectScopeId: string, items: readonly ChatItem[]): vo
 
 export interface UseEditChatReturn {
   items: ChatItem[];
-  addUser: (text: string) => string;
+  addUser: (text: string, selectionTag?: string) => string;
   addAiText: (text: string) => string;
   addAiProposal: (
     proposal: Omit<ChatAiProposalItem, 'id' | 'ts' | 'role' | 'kind'>
@@ -115,7 +115,7 @@ export function useEditChat(projectScopeId: string): UseEditChatReturn {
   }, []);
 
   const addUser = useCallback(
-    (text: string): string => {
+    (text: string, selectionTag?: string): string => {
       const id = nextId('u');
       const now = Date.now();
       commit((prev) =>
@@ -124,6 +124,7 @@ export function useEditChat(projectScopeId: string): UseEditChatReturn {
           ts: now,
           role: 'user',
           text,
+          ...(selectionTag ? { selectionTag } : {}),
         })
       );
       return id;

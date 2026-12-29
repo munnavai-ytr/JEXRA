@@ -11,4 +11,4 @@ export * from './userReport';
 export * from './noop';
 export * from './patchOps';
 export * from './chatLog';
-export * from './videoTool';
+export * from './selectRegion';

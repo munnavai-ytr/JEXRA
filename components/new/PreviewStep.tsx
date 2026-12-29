@@ -18,16 +18,21 @@ import { createRegistry, registerCoreModules, type FrameState, type VideoSpec } 
 import type { VideoPlan } from '@/lib/engine/plan';
 import {
   buildEditSuggestionChips,
+  buildFixContext,
   buildSeekBarMarkers,
   buildUserReport,
   changeKindLabel,
   findNearbyCaptionAt,
+  formatSelectionTag,
   hasWholeVideoVoiceChange,
+  rectToPercentBox,
   type CaptionEditOp,
   type ChangeLogEntry,
   type EditChatEvent,
   type FixContext,
-  type PatchOp,
+  type NormalizedRect,
+  type RegionHit,
+  type RegionSelection,
   type SeekBarMarker,
 } from '@/lib/edit';
 import type { ExportTier } from '@/lib/export';
@@ -50,10 +55,8 @@ import { readPreviewSleepEnabled } from '@/lib/gfx/previewSleepPref';
 import { useAppStore } from '@/store/useAppStore';
 import { ChangeSheet, type ChangeSheetState } from './ChangeSheet';
 import { EditCaptionsSheet } from './EditCaptionsSheet';
-import { EditVideoSheet } from './EditVideoSheet';
 import { EditVoiceSheet } from './EditVoiceSheet';
 import { ExportSheet } from './ExportSheet';
-import type { ActivePick } from './FixMistakePanel';
 import { ReportSheet } from './ReportSheet';
 import { EditorScreen } from './editor/EditorScreen';
 import { useEditChat } from './editor/useEditChat';
@@ -85,7 +88,7 @@ const VideoPreviewPlayer = dynamic(
   }
 );
 
-type EditorToolSheet = 'video' | 'voice' | 'captions' | null;
+type EditorToolSheet = 'voice' | 'captions' | null;
 
 interface PreviewStepProps {
   plan: VideoPlan;
@@ -116,9 +119,7 @@ interface PreviewStepProps {
   previewSeekBeatId?: string;
   previewSeekNonce?: number;
   onAiEditInputChange: (val: string) => void;
-  onAskAiEdit: (requestText: string) => void;
-  onSendFixMistake: (fixContext: FixContext) => void;
-  onApplyVideoOps: (ops: PatchOp[], summary: string) => void;
+  onAskAiEdit: (requestText: string, fixContext?: FixContext) => void;
   onReviewCaptionOps: (
     ops: CaptionEditOp[],
     summary: string,
@@ -208,8 +209,6 @@ export function PreviewStep({
   previewSeekNonce,
   onAiEditInputChange,
   onAskAiEdit,
-  onSendFixMistake,
-  onApplyVideoOps,
   onReviewCaptionOps,
   onCloseChangeSheet,
   onCancelChangeSheet,
@@ -259,7 +258,8 @@ export function PreviewStep({
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [activeSheet, setActiveSheet] = useState<PreviewMenuItemId | null>(null);
   const [fixMode, setFixMode] = useState(false);
-  const [activePick, setActivePick] = useState<ActivePick | null>(null);
+  const [selection, setSelection] = useState<RegionSelection | null>(null);
+  const selectionInFlightRef = useRef<boolean>(false);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
   const [localSeek, setLocalSeek] = useState<{ t: number; nonce: number } | undefined>(undefined);
   const [activeMarker, setActiveMarker] = useState<SeekBarMarker | null>(null);
@@ -285,6 +285,12 @@ export function PreviewStep({
     if (changeSheet !== null) return;
     chatRequestActiveRef.current = false;
     pendingClarifyQuestionRef.current = null;
+    if (selectionInFlightRef.current) {
+      selectionInFlightRef.current = false;
+      Promise.resolve().then(() => {
+        setSelection(null);
+      });
+    }
     Promise.resolve().then(() => {
       setChatRequestActive(false);
     });
@@ -321,6 +327,10 @@ export function PreviewStep({
             status: 'applied',
             undoable: event.undoable,
           });
+          if (selectionInFlightRef.current) {
+            selectionInFlightRef.current = false;
+            setSelection(null);
+          }
           break;
         case 'cancel':
           if (event.phase === 'routing') {
@@ -364,6 +374,10 @@ export function PreviewStep({
           break;
         case 'error':
           editChat.markLatestPending({ status: 'failed' });
+          if (selectionInFlightRef.current) {
+            selectionInFlightRef.current = false;
+            setSelection(null);
+          }
           break;
         case 'undo':
           editChat.clearUndoableOnUndo(event.remainingUndoCount);
@@ -528,7 +542,8 @@ export function PreviewStep({
       setCurrentTimeSec(t);
       issueLocalSeek(t);
       setFixMode(withFix);
-      setActivePick(null);
+      setSelection(null);
+      selectionInFlightRef.current = false;
       setEditorOpen(true);
     },
     [exporting, issueLocalSeek]
@@ -540,7 +555,8 @@ export function PreviewStep({
       setCurrentTimeSec(latestTimeSec);
       issueLocalSeek(latestTimeSec);
       setFixMode(false);
-      setActivePick(null);
+      setSelection(null);
+      selectionInFlightRef.current = false;
       setEditorToolSheet(null);
       setAiPanelOpen(false);
       setEditorOpen(false);
@@ -552,10 +568,42 @@ export function PreviewStep({
     (text: string) => {
       chatRequestActiveRef.current = true;
       setChatRequestActive(true);
+      if (selection) {
+        selectionInFlightRef.current = true;
+        const primary = selection.isTap ? selection.objects[0] : undefined;
+        const fixCtx = buildFixContext({
+          sceneIndex: selection.sceneIndex,
+          timeSec: selection.timeSec,
+          category: 'other',
+          note: text,
+          nearbyCaption: selection.nearbyCaption,
+          ...(primary
+            ? {
+                pick: {
+                  nodeId: primary.nodeId,
+                  label: primary.label,
+                  nx: selection.rect.nx0,
+                  ny: selection.rect.ny0,
+                },
+              }
+            : {
+                picks: selection.objects.map((o) => ({
+                  nodeId: o.nodeId,
+                  label: o.label,
+                  nx: (selection.rect.nx0 + selection.rect.nx1) / 2,
+                  ny: (selection.rect.ny0 + selection.rect.ny1) / 2,
+                })),
+                region: rectToPercentBox(selection.rect),
+              }),
+        });
+        editChat.addUser(text, formatSelectionTag(selection.objects));
+        onAskAiEdit(text, fixCtx);
+        return;
+      }
       editChat.addUser(text);
       onAskAiEdit(text);
     },
-    [editChat, onAskAiEdit]
+    [editChat, onAskAiEdit, selection]
   );
 
   const handleChatClarifyAnswer = useCallback(
@@ -579,23 +627,38 @@ export function PreviewStep({
 
   const handlePick = useCallback(
     (hit: { nodeId: string; label: string } | null, nx: number, ny: number) => {
-      if (hit) {
-        setActivePick({
-          nodeId: hit.nodeId,
-          label: hit.label,
-          nx,
-          ny,
-        });
-      } else {
-        setActivePick({
-          nodeId: `spot_${Math.round(nx * 100)}_${Math.round(ny * 100)}`,
-          label: 'Selected spot',
-          nx,
-          ny,
-        });
-      }
+      setSelection({
+        rect: { nx0: nx, ny0: ny, nx1: nx, ny1: ny },
+        objects: hit ? [{ nodeId: hit.nodeId, label: hit.label }] : [],
+        sceneIndex: activeSceneIndex,
+        timeSec: currentTimeSec,
+        nearbyCaption,
+        isTap: true,
+      });
+      selectionInFlightRef.current = false;
+      setFixMode(false);
+      setAiPanelOpen(true);
+      setOpenAiSheetNonce((n) => n + 1);
     },
-    []
+    [activeSceneIndex, currentTimeSec, nearbyCaption]
+  );
+
+  const handlePickRegion = useCallback(
+    (result: { rect: NormalizedRect; hits: RegionHit[] }) => {
+      setSelection({
+        rect: result.rect,
+        objects: result.hits,
+        sceneIndex: activeSceneIndex,
+        timeSec: currentTimeSec,
+        nearbyCaption,
+        isTap: false,
+      });
+      selectionInFlightRef.current = false;
+      setFixMode(false);
+      setAiPanelOpen(true);
+      setOpenAiSheetNonce((n) => n + 1);
+    },
+    [activeSceneIndex, currentTimeSec, nearbyCaption]
   );
 
   const openMenuAction = (id: PreviewMenuItemId) => {
@@ -822,10 +885,8 @@ export function PreviewStep({
           busy={busy}
           disabledEditReason={disabledEditReason}
           fixMode={fixMode}
-          activePick={activePick}
+          selection={selection}
           activeSceneIndex={activeSceneIndex}
-          nearbyCaption={nearbyCaption}
-          currentTimeSec={currentTimeSec}
           aiEditInput={aiEditInput}
           suggestionChips={suggestionChips}
           openAiSheetNonce={openAiSheetNonce}
@@ -841,23 +902,24 @@ export function PreviewStep({
           onUndo={onUndoLastChange}
           onRedo={onRedo}
           onOpenExport={() => setExportSheetOpen(true)}
-          onOpenVideo={() => setEditorToolSheet('video')}
           onOpenCaptions={() => setEditorToolSheet('captions')}
           onOpenVoice={() => setEditorToolSheet('voice')}
           onEnterFix={() => {
+            setAiPanelOpen(false);
             setFixMode(true);
-            setActivePick(null);
           }}
           onExitFix={() => {
             setFixMode(false);
-            setActivePick(null);
           }}
           onPick={handlePick}
-          onClearPick={() => setActivePick(null)}
-          onSendFixMistake={(ctx) => {
-            setFixMode(false);
-            setActivePick(null);
-            onSendFixMistake(ctx);
+          onPickRegion={handlePickRegion}
+          onClearSelection={() => {
+            selectionInFlightRef.current = false;
+            setSelection(null);
+          }}
+          onSelectAgain={() => {
+            setAiPanelOpen(false);
+            setFixMode(true);
           }}
           onSeekTime={issueLocalSeek}
           onTimeChange={(t) => {
@@ -971,16 +1033,6 @@ export function PreviewStep({
         onClearAiVoiceError={onClearAiVoiceError}
         onSheetOpenChange={setVoicePickerOpen}
         onAskAiEdit={onAskAiEdit}
-      />
-
-      {/* Edit video sheet (opened from Editor toolbar) */}
-      <EditVideoSheet
-        open={editorToolSheet === 'video'}
-        spec={spec}
-        activeSceneIndex={activeSceneIndex}
-        disabled={busy}
-        onClose={() => setEditorToolSheet(null)}
-        onApplyVideoOps={onApplyVideoOps}
       />
 
       {/* Edit captions sheet (opened from Editor toolbar) */}

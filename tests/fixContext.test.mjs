@@ -117,3 +117,48 @@ test('buildEditRoutePrompts includes neutralized FIX_CONTEXT block when provided
   assert.match(prompts.user, /Scene 2 at 0:06/);
   assert.equal((prompts.user.match(/<\/FIX_CONTEXT>/g) ?? []).length, 1);
 });
+
+test('fixContext supports multiple picks and region with injection-safe labels and length cap', () => {
+  const ctx = buildFixContext({
+    sceneIndex: 2,
+    timeSec: 4.1,
+    category: 'other',
+    note: 'Make these warmer',
+    picks: [
+      { nodeId: 'car_1', label: 'Car <script>', nx: 0.2, ny: 0.5 },
+      { nodeId: 'tree_2', label: 'Tree ```bad```', nx: 0.6, ny: 0.4 },
+      { nodeId: 'lamp_3', label: 'Lamp', nx: 0.8, ny: 0.3 },
+    ],
+    region: { x0: -5, y0: 12.4, x1: 105, y1: 88.9 },
+    nearbyCaption: 'Watch this corner',
+  });
+
+  assert.equal(ctx.picks?.length, 3);
+  assert.equal(ctx.picks?.[0].label.includes('<'), false);
+  assert.equal(ctx.picks?.[1].label.includes('```'), false);
+  assert.deepEqual(ctx.region, { x0: 0, y0: 12, x1: 100, y1: 89 });
+
+  const block = formatFixContextBlock(ctx);
+  assert.ok(block.length <= MAX_FIX_CONTEXT_CHARS);
+  assert.match(block, /Picked objects: Car script \[id=car_1\], Tree bad \[id=tree_2\], Lamp \[id=lamp_3\]/);
+  assert.match(block, /Selected region: x 0-100%, y 12-89%/);
+
+  const req = formatFixRequestText(ctx);
+  assert.match(req, /Car script, Tree bad \+1/);
+
+  // Long pick list stays bounded by MAX_FIX_CONTEXT_CHARS
+  const bigCtx = buildFixContext({
+    sceneIndex: 0,
+    timeSec: 0,
+    category: 'other',
+    note: 'z'.repeat(300),
+    picks: Array.from({ length: 12 }, (_, i) => ({
+      nodeId: `id_${i}_abcdef`,
+      label: `ObjectWithVeryLongLabel_${i}_1234567890`,
+      nx: 0.5,
+      ny: 0.5,
+    })),
+    region: { x0: 10, y0: 10, x1: 90, y1: 90 },
+  });
+  assert.ok(formatFixContextBlock(bigCtx).length <= MAX_FIX_CONTEXT_CHARS);
+});

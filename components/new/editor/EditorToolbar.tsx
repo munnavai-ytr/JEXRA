@@ -1,14 +1,12 @@
 'use client';
 
-import { Clapperboard, Mic, ScanSearch, Subtitles } from 'lucide-react';
+import { Mic, ScanSearch, Subtitles } from 'lucide-react';
 
 interface EditorToolbarProps {
   disabled?: boolean;
-  videoActive?: boolean;
   fixActive?: boolean;
   captionsActive?: boolean;
   voiceActive?: boolean;
-  onOpenVideo: () => void;
   onOpenCaptions: () => void;
   onOpenVoice: () => void;
   onOpenFix: () => void;
@@ -16,23 +14,14 @@ interface EditorToolbarProps {
 
 export function EditorToolbar({
   disabled = false,
-  videoActive = false,
   fixActive = false,
   captionsActive = false,
   voiceActive = false,
-  onOpenVideo,
   onOpenCaptions,
   onOpenVoice,
   onOpenFix,
 }: EditorToolbarProps) {
   const items = [
-    {
-      id: 'video',
-      label: 'Video',
-      active: videoActive,
-      onClick: onOpenVideo,
-      Icon: Clapperboard,
-    },
     {
       id: 'captions',
       label: 'Captions',
@@ -48,8 +37,8 @@ export function EditorToolbar({
       Icon: Mic,
     },
     {
-      id: 'fix',
-      label: 'Fix',
+      id: 'select',
+      label: 'Select',
       active: fixActive,
       onClick: onOpenFix,
       Icon: ScanSearch,

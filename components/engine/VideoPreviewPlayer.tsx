@@ -32,6 +32,13 @@ import {
 } from '@/lib/render3d';
 import type { SeekBarMarker } from '@/lib/edit/changeLog';
 import {
+  aggregateHits,
+  gridSamplePoints,
+  isTapGesture,
+  rectFromPoints,
+  type NormalizedRect,
+} from '@/lib/edit/selectRegion';
+import {
   completeWake,
   createPreviewSleepState,
   requestSleep,
@@ -69,6 +76,11 @@ export interface VideoPreviewPlayerProps {
   fixMode?: boolean;
   pickMarker?: { nx: number; ny: number; label: string } | null;
   onPick?: (hit: PickResult | null, nx: number, ny: number) => void;
+  onPickRegion?: (result: {
+    rect: NormalizedRect;
+    hits: Array<{ nodeId: string; label: string }>;
+  }) => void;
+  selectionRect?: NormalizedRect | null;
   markers?: readonly SeekBarMarker[];
   showVoiceChangedChip?: boolean;
   onMarkerClick?: (marker: SeekBarMarker) => void;
@@ -151,6 +163,8 @@ export function VideoPreviewPlayer({
   fixMode = false,
   pickMarker = null,
   onPick,
+  onPickRegion,
+  selectionRect = null,
   markers,
   showVoiceChangedChip = false,
   onMarkerClick,
@@ -1129,6 +1143,9 @@ export function VideoPreviewPlayer({
   );
 
   const capHeight = maxVideoHeight ?? 'min(72dvh, 640px)';
+  const [dragRect, setDragRect] = useState<NormalizedRect | null>(null);
+  const dragStartRef = useRef<{ nx: number; ny: number; pointerId: number } | null>(null);
+
   const showPausedOverlay =
     minimalControls && !hideControls && !playing && !isSleeping && !initError && !fixMode;
   const tapToToggle = minimalControls && !hideControls && !fixMode;
@@ -1175,17 +1192,80 @@ export function VideoPreviewPlayer({
       >
         <div
           ref={stageRef}
-          onClick={(e) => {
-            if (fixMode) {
-              if (!onPick || isSleeping || initError) return;
-              const rect = stageRef.current?.getBoundingClientRect();
-              if (!rect || rect.width <= 0 || rect.height <= 0) return;
-              const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-              const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-              const hit = rendererRef.current?.pickAt?.(nx, ny) ?? null;
-              onPick(hit, nx, ny);
+          onPointerDown={(e) => {
+            if (!fixMode || isSleeping || initError) return;
+            const bounds = stageRef.current?.getBoundingClientRect();
+            if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
+            e.stopPropagation();
+            e.preventDefault();
+            const nx = Math.max(0, Math.min(1, (e.clientX - bounds.left) / bounds.width));
+            const ny = Math.max(0, Math.min(1, (e.clientY - bounds.top) / bounds.height));
+            dragStartRef.current = { nx, ny, pointerId: e.pointerId };
+            setDragRect({ nx0: nx, ny0: ny, nx1: nx, ny1: ny });
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              // Ignore capture failures on synthetic events
+            }
+          }}
+          onPointerMove={(e) => {
+            const start = dragStartRef.current;
+            if (!fixMode || !start || start.pointerId !== e.pointerId) return;
+            const bounds = stageRef.current?.getBoundingClientRect();
+            if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
+            e.preventDefault();
+            const cur = {
+              nx: Math.max(0, Math.min(1, (e.clientX - bounds.left) / bounds.width)),
+              ny: Math.max(0, Math.min(1, (e.clientY - bounds.top) / bounds.height)),
+            };
+            setDragRect(rectFromPoints(start, cur));
+          }}
+          onPointerUp={(e) => {
+            const start = dragStartRef.current;
+            if (!start || start.pointerId !== e.pointerId) return;
+            dragStartRef.current = null;
+            try {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            } catch {
+              // Ignore release failures
+            }
+            const bounds = stageRef.current?.getBoundingClientRect();
+            setDragRect(null);
+            if (!fixMode || isSleeping || initError || !bounds || bounds.width <= 0 || bounds.height <= 0) {
               return;
             }
+            const cur = {
+              nx: Math.max(0, Math.min(1, (e.clientX - bounds.left) / bounds.width)),
+              ny: Math.max(0, Math.min(1, (e.clientY - bounds.top) / bounds.height)),
+            };
+            const region = rectFromPoints(start, cur);
+            if (isTapGesture(region, bounds.width, bounds.height)) {
+              if (!onPick) return;
+              const hit = rendererRef.current?.pickAt?.(cur.nx, cur.ny) ?? null;
+              onPick(hit, cur.nx, cur.ny);
+              return;
+            }
+            if (!onPickRegion) return;
+            const pts = gridSamplePoints(region);
+            const rawHits: Array<PickResult | null> = [];
+            for (const p of pts) {
+              rawHits.push(rendererRef.current?.pickAt?.(p.nx, p.ny) ?? null);
+            }
+            onPickRegion({ rect: region, hits: aggregateHits(rawHits) });
+          }}
+          onPointerCancel={(e) => {
+            const start = dragStartRef.current;
+            if (!start || start.pointerId !== e.pointerId) return;
+            dragStartRef.current = null;
+            setDragRect(null);
+            try {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            } catch {
+              // Ignore release failures
+            }
+          }}
+          onClick={() => {
+            if (fixMode) return;
             if (tapToToggle && !controlsDisabled) {
               handleTogglePlay();
             }
@@ -1208,6 +1288,7 @@ export function VideoPreviewPlayer({
               ? {
                   isolation: 'isolate',
                   contain: 'layout paint',
+                  ...(fixMode ? { touchAction: 'none' as const } : {}),
                   height: '100%',
                   maxHeight: '100%',
                   maxWidth: '100%',
@@ -1216,6 +1297,7 @@ export function VideoPreviewPlayer({
               : {
                   isolation: 'isolate',
                   contain: 'layout paint',
+                  ...(fixMode ? { touchAction: 'none' as const } : {}),
                   maxHeight: capHeight,
                   maxWidth: `calc(${capHeight} * 9 / 16)`,
                 }
@@ -1279,21 +1361,35 @@ export function VideoPreviewPlayer({
                   </p>
                 </div>
               )}
-              {fixMode && pickMarker && (
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute w-7 h-7 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-rose-500"
-                  style={{
-                    left: `${pickMarker.nx * 100}%`,
-                    top: `${pickMarker.ny * 100}%`,
-                  }}
-                />
-              )}
-              {fixMode && (
-                <div className="pointer-events-none absolute top-2 left-2 rounded-md bg-black/80 px-2 py-1 text-[10px] font-semibold text-white">
-                  Tap an object to pick it
-                </div>
-              )}
+              {(() => {
+                const activeRect = fixMode && dragRect ? dragRect : selectionRect;
+                if (!activeRect) return null;
+                const isPoint = activeRect.nx0 === activeRect.nx1 && activeRect.ny0 === activeRect.ny1;
+                if (isPoint) {
+                  return (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute w-7 h-7 -translate-x-1/2 -translate-y-1/2 rounded-[6px] border-2 border-[var(--jx-accent)] bg-[var(--jx-accent)]/15"
+                      style={{
+                        left: `${activeRect.nx0 * 100}%`,
+                        top: `${activeRect.ny0 * 100}%`,
+                      }}
+                    />
+                  );
+                }
+                return (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute rounded-[6px] border-2 border-[var(--jx-accent)] bg-[var(--jx-accent)]/15"
+                    style={{
+                      left: `${activeRect.nx0 * 100}%`,
+                      top: `${activeRect.ny0 * 100}%`,
+                      width: `${(activeRect.nx1 - activeRect.nx0) * 100}%`,
+                      height: `${(activeRect.ny1 - activeRect.ny0) * 100}%`,
+                    }}
+                  />
+                );
+              })()}
               {showPausedOverlay && (
                 <div
                   aria-hidden="true"

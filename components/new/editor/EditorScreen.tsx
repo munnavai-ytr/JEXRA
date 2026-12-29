@@ -10,13 +10,14 @@ import {
   type ChangeLogEntry,
   type ChatItem,
   type EditSuggestionChip,
-  type FixContext,
+  type NormalizedRect,
+  type RegionHit,
+  type RegionSelection,
   type SeekBarMarker,
 } from '@/lib/edit';
 import type { ExportTier } from '@/lib/export';
 import { formatTime } from '@/lib/editor/timeline';
 import type { ChangeSheetState } from '@/components/new/ChangeSheet';
-import { FixMistakePanel, type ActivePick } from '@/components/new/FixMistakePanel';
 import { AiEditPanel } from './AiEditPanel';
 import { EditorTimeline, type EditorTimelineHandle } from './EditorTimeline';
 import { EditorToolbar } from './EditorToolbar';
@@ -70,10 +71,8 @@ interface EditorScreenProps {
   busy: boolean;
   disabledEditReason?: string;
   fixMode: boolean;
-  activePick: ActivePick | null;
+  selection: RegionSelection | null;
   activeSceneIndex: number;
-  nearbyCaption?: string;
-  currentTimeSec: number;
   aiEditInput: string;
   suggestionChips: EditSuggestionChip[];
   openAiSheetNonce?: number;
@@ -81,7 +80,7 @@ interface EditorScreenProps {
   chatItems: readonly ChatItem[];
   activeChatState: ChangeSheetState | null;
   isAdmin: boolean;
-  activeToolSheet?: 'video' | 'voice' | 'captions' | null;
+  activeToolSheet?: 'voice' | 'captions' | null;
   anySheetOpen?: boolean;
   aiPending?: boolean;
   onAiPanelOpenChange: (open: boolean) => void;
@@ -89,14 +88,14 @@ interface EditorScreenProps {
   onUndo: () => void;
   onRedo: () => void;
   onOpenExport: () => void;
-  onOpenVideo: () => void;
   onOpenCaptions: () => void;
   onOpenVoice: () => void;
   onEnterFix: () => void;
   onExitFix: () => void;
   onPick: VideoPickHandler;
-  onClearPick: () => void;
-  onSendFixMistake: (ctx: FixContext) => void;
+  onPickRegion: (result: { rect: NormalizedRect; hits: RegionHit[] }) => void;
+  onClearSelection: () => void;
+  onSelectAgain: () => void;
   onSeekTime: (t: number) => void;
   onTimeChange: (t: number) => void;
   onMarkerClick: (marker: SeekBarMarker) => void;
@@ -143,10 +142,8 @@ export function EditorScreen({
   busy,
   disabledEditReason,
   fixMode,
-  activePick,
+  selection,
   activeSceneIndex,
-  nearbyCaption,
-  currentTimeSec,
   aiEditInput,
   suggestionChips,
   openAiSheetNonce,
@@ -162,14 +159,14 @@ export function EditorScreen({
   onUndo,
   onRedo,
   onOpenExport,
-  onOpenVideo,
   onOpenCaptions,
   onOpenVoice,
   onEnterFix,
   onExitFix,
   onPick,
-  onClearPick,
-  onSendFixMistake,
+  onPickRegion,
+  onClearSelection,
+  onSelectAgain,
   onSeekTime,
   onTimeChange,
   onMarkerClick,
@@ -397,8 +394,9 @@ export function EditorScreen({
             onPlayingChange={handlePlayingChange}
             frameCaptureRef={frameCaptureRef}
             fixMode={fixMode}
-            pickMarker={activePick}
+            selectionRect={selection?.rect ?? null}
             onPick={onPick}
+            onPickRegion={onPickRegion}
             markers={markers}
             showVoiceChangedChip={showVoiceChangedChip}
             onMarkerClick={(m) => {
@@ -556,25 +554,25 @@ export function EditorScreen({
         </div>
       </div>
 
-      {/* 4 & 5. Timeline + Toolbar OR Fix mode bottom panel (max 42dvh) */}
+      {/* 4 & 5. Timeline + Toolbar OR Select mode slim bar */}
       {fixMode ? (
         <div
-          className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-3 pt-2 overflow-y-auto overscroll-contain"
+          className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-4 pt-3 flex items-center justify-between gap-3"
           style={{
-            maxHeight: '42dvh',
-            paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))',
+            minHeight: 'calc(64px + env(safe-area-inset-bottom))',
+            paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))',
           }}
         >
-          <FixMistakePanel
-            sceneIndex={activeSceneIndex}
-            timeSec={currentTimeSec}
-            nearbyCaption={nearbyCaption}
-            pick={activePick}
-            disabled={busy}
-            onClearPick={onClearPick}
-            onClose={onExitFix}
-            onSend={onSendFixMistake}
-          />
+          <p className="text-[13px] text-[var(--jx-text)] leading-snug min-w-0">
+            Drag over what you want to change
+          </p>
+          <button
+            type="button"
+            onClick={onExitFix}
+            className="shrink-0 min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[13px] font-medium text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          >
+            Cancel
+          </button>
         </div>
       ) : (
         <>
@@ -605,11 +603,9 @@ export function EditorScreen({
 
           <EditorToolbar
             disabled={busy}
-            videoActive={activeToolSheet === 'video'}
             fixActive={fixMode}
             captionsActive={activeToolSheet === 'captions'}
             voiceActive={activeToolSheet === 'voice'}
-            onOpenVideo={onOpenVideo}
             onOpenCaptions={onOpenCaptions}
             onOpenVoice={onOpenVoice}
             onOpenFix={onEnterFix}
@@ -629,6 +625,9 @@ export function EditorScreen({
         undoCount={undoCount}
         isAdmin={isAdmin}
         autoFocusNonce={openAiSheetNonce}
+        selection={selection}
+        onClearSelection={onClearSelection}
+        onSelectAgain={onSelectAgain}
         onDraftChange={onAiEditInputChange}
         onSubmitPrompt={onAskAiEdit}
         onClarifyAnswer={onClarifyAnswer}

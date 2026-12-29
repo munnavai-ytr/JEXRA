@@ -51,7 +51,6 @@ import {
   computeEditHistoryKey,
   createChangeLogEntry,
   createEditHistoryBuffer,
-  formatFixRequestText,
   getPreservedAssetIdsFromHistory,
   isNoopChange,
   popLastEditRedoSnapshot,
@@ -69,7 +68,6 @@ import {
   type EditSnapshot,
   type EditSnapshotInput,
   type FixContext,
-  type PatchOp,
 } from '@/lib/edit';
 import {
   buildConnectSettingsUrl,
@@ -3062,13 +3060,6 @@ export function NewProjectView() {
     ]
   );
 
-  const handleSendFixMistake = useCallback(
-    (fixContext: FixContext) => {
-      void handleAskAiEdit(formatFixRequestText(fixContext), undefined, fixContext);
-    },
-    [handleAskAiEdit]
-  );
-
   const handleReviewCaptionOps = useCallback(
     (ops: CaptionEditOp[], summary: string, replaceExistingOnAdd?: boolean) => {
       const currentSpec = builtSpecRef.current;
@@ -3512,62 +3503,6 @@ export function NewProjectView() {
     addToast,
     emitEditEvent,
   ]);
-
-  const handleApplyVideoOps = useCallback(
-    (ops: PatchOp[], summary: string) => {
-      const currentSpec = builtSpecRef.current;
-      const currentPlan = state.plan;
-      if (!currentSpec || !currentPlan || ops.length === 0) return;
-
-      const sceneIds: string[] = [];
-      const seen = new Set<string>();
-      for (const op of ops) {
-        const scene = currentSpec.scenes.find((s) => s.id === op.sceneId);
-        const mappedId = scene?.beatId ?? op.sceneId;
-        if (!mappedId || seen.has(mappedId)) continue;
-        seen.add(mappedId);
-        sceneIds.push(mappedId);
-        if (sceneIds.length >= 8) break;
-      }
-
-      const intent: EditIntent = {
-        action: 'patch_spec',
-        sceneIds,
-        instruction: summary,
-        summary,
-        ops,
-      };
-      const plan = buildChangePlan(
-        intent,
-        buildCurrentChangePlanState(currentPlan, currentSpec)
-      );
-      if (plan.blocked) {
-        const reason = plan.blockedReason || '';
-        const alreadySame =
-          plan.title === 'Nothing changed' ||
-          reason.toLowerCase().includes('already matches');
-        addToast({
-          type: alreadySame ? 'info' : 'error',
-          title: alreadySame
-            ? 'Already like that'
-            : reason || 'Could not apply video changes',
-        });
-        return;
-      }
-
-      activeEditRef.current = {
-        requestText: summary,
-        intent,
-        plan,
-        destructive: false,
-        quiet: true,
-        snapshotPushed: false,
-        completedSteps: 0,
-      };
-      void handleApplyChangeSheet();
-    },
-    [state.plan, buildCurrentChangePlanState, addToast, handleApplyChangeSheet]
-  );
 
   const handleRetryChangeSheet = useCallback(() => {
     const ctx = activeEditRef.current;
@@ -4405,9 +4340,7 @@ export function NewProjectView() {
           previewSeekBeatId={previewSeekRequest?.beatId}
           previewSeekNonce={previewSeekRequest?.nonce}
           onAiEditInputChange={setAiEditInput}
-          onAskAiEdit={(text) => void handleAskAiEdit(text)}
-          onSendFixMistake={handleSendFixMistake}
-          onApplyVideoOps={handleApplyVideoOps}
+          onAskAiEdit={(text, fixContext) => void handleAskAiEdit(text, undefined, fixContext)}
           onReviewCaptionOps={handleReviewCaptionOps}
           onCloseChangeSheet={handleCloseChangeSheet}
           onCancelChangeSheet={handleCancelChangeSheet}

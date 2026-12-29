@@ -15,6 +15,7 @@ import {
   Info,
   Moon,
   MoreHorizontal,
+  ScanSearch,
   Send,
   Sparkles,
   Trash2,
@@ -24,9 +25,11 @@ import {
 } from 'lucide-react';
 import {
   EDIT_LIMITS,
+  formatSelectionLabel,
   type ChatAiProposalItem,
   type ChatItem,
   type EditSuggestionChip,
+  type RegionSelection,
 } from '@/lib/edit';
 import type { ChangeSheetState } from '@/components/new/ChangeSheet';
 import { ChangeSteps } from '@/components/new/ChangeSteps';
@@ -70,6 +73,9 @@ interface AiEditPanelProps {
   undoCount: number;
   isAdmin: boolean;
   autoFocusNonce?: number;
+  selection?: RegionSelection | null;
+  onClearSelection?: () => void;
+  onSelectAgain?: () => void;
   onDraftChange: (val: string) => void;
   onSubmitPrompt: (text: string) => void;
   onClarifyAnswer: (answer: string) => void;
@@ -96,6 +102,9 @@ export function AiEditPanel({
   undoCount,
   isAdmin,
   autoFocusNonce,
+  selection = null,
+  onClearSelection,
+  onSelectAgain,
   onDraftChange,
   onSubmitPrompt,
   onClarifyAnswer,
@@ -609,6 +618,11 @@ export function AiEditPanel({
                 return (
                   <div key={item.id} className="jx-ai-msg flex justify-end">
                     <div className="max-w-[85%] rounded-[12px] bg-[var(--jx-accent)]/12 border border-[var(--jx-accent)]/25 px-3 py-2 text-[13px] text-[var(--jx-text)] leading-relaxed break-words">
+                      {item.selectionTag && (
+                        <p className="text-[11px] font-medium text-[var(--jx-accent)] mb-0.5 truncate">
+                          {item.selectionTag}
+                        </p>
+                      )}
                       {item.text}
                     </div>
                   </div>
@@ -890,6 +904,33 @@ export function AiEditPanel({
               : 'max(0.5rem, env(safe-area-inset-bottom))',
         }}
       >
+        {selection && (
+          <div className="mb-2 flex items-center gap-2 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-2.5 py-1.5 min-w-0">
+            <ScanSearch className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />
+            <span className="flex-1 min-w-0 truncate text-[12px] text-[var(--jx-text)]">
+              {formatSelectionLabel(selection)}
+            </span>
+            {onSelectAgain && (
+              <button
+                type="button"
+                onClick={onSelectAgain}
+                className="jx-ai-tap shrink-0 whitespace-nowrap px-1 text-[11px] font-semibold text-[var(--jx-accent)] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded"
+              >
+                Select again
+              </button>
+            )}
+            {onClearSelection && (
+              <button
+                type="button"
+                onClick={onClearSelection}
+                aria-label="Clear selection"
+                className="jx-ai-tap w-6 h-6 rounded-md flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
         {disabledEditReason && (
           <p className="text-[11px] text-[var(--jx-text-3)] pb-1.5">{disabledEditReason}</p>
         )}

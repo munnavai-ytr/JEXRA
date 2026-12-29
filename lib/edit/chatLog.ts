@@ -20,6 +20,7 @@ export interface ChatUserItem {
   ts: number;
   role: 'user';
   text: string;
+  selectionTag?: string;
 }
 
 export interface ChatAiTextItem {
@@ -144,6 +145,7 @@ const RawUserSchema = z
     ts: z.number().finite(),
     role: z.literal('user'),
     text: z.string(),
+    selectionTag: z.string().optional(),
   })
   .strict();
 
@@ -192,11 +194,15 @@ function normalizeChatItem(raw: unknown): ChatItem | null {
   if (r.role === 'user') {
     const res = RawUserSchema.safeParse(raw);
     if (!res.success) return null;
+    const selectionTag = res.data.selectionTag
+      ? clampChatText(res.data.selectionTag, 100)
+      : undefined;
     return {
       id: res.data.id,
       ts: res.data.ts,
       role: 'user',
       text: clampChatText(res.data.text),
+      ...(selectionTag ? { selectionTag } : {}),
     };
   }
 
@@ -260,9 +266,13 @@ function normalizeChatItem(raw: unknown): ChatItem | null {
 
 function clampNormalizedItem(item: ChatItem): ChatItem {
   if (item.role === 'user') {
+    const selectionTag = item.selectionTag
+      ? clampChatText(item.selectionTag, 100)
+      : undefined;
     return {
       ...item,
       text: clampChatText(item.text),
+      ...(selectionTag ? { selectionTag } : {}),
     };
   }
   if (item.kind === 'text') {
