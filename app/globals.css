@@ -105,20 +105,26 @@ html[data-gfx="safe"] *::after {
   will-change: transform;
 }
 
-@keyframes jx-toast-enter {
-  0% {
+@keyframes jx-toast-in {
+  from {
     opacity: 0;
-    transform: translate3d(0, -14px, 0) scale(0.98);
-  }
-  100% {
-    opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 14px, 0);
   }
 }
 
-.jx-toast-enter {
-  animation: jx-toast-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
-  will-change: transform, opacity;
+.jx-toast-in {
+  animation: jx-toast-in 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+@keyframes jx-toast-out {
+  to {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+}
+
+.jx-toast-out {
+  animation: jx-toast-out 140ms ease-in forwards;
 }
 
 @keyframes jx-sheet-enter {

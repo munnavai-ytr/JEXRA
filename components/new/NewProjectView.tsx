@@ -69,6 +69,7 @@ import {
   type EditSnapshot,
   type EditSnapshotInput,
   type FixContext,
+  type PatchOp,
 } from '@/lib/edit';
 import {
   buildConnectSettingsUrl,
@@ -178,6 +179,7 @@ type ActiveEditContext = {
   plan: ChangePlan;
   destructive?: boolean;
   skipRevise?: boolean;
+  quiet?: boolean;
   snapshotPushed: boolean;
   completedSteps: number;
 };
@@ -3216,6 +3218,7 @@ export function NewProjectView() {
       statusDetail?: string,
       retryNotice?: string | null
     ) => {
+      if (ctx.quiet) return;
       setChangeSheet({
         phase: 'applying',
         title: ctx.plan.title,
@@ -3293,7 +3296,9 @@ export function NewProjectView() {
           setEditHistory(rollback.buffer);
           ctx.snapshotPushed = false;
         }
-        setChangeSheet(null);
+        if (!ctx.quiet) {
+          setChangeSheet(null);
+        }
         addToast({
           type: 'info',
           title:
@@ -3309,11 +3314,13 @@ export function NewProjectView() {
               }
             : {}),
         });
-        emitEditEvent({
-          type: 'cancel',
-          phase: 'applying',
-          completedSteps: outcome.completedSteps,
-        });
+        if (!ctx.quiet) {
+          emitEditEvent({
+            type: 'cancel',
+            phase: 'applying',
+            completedSteps: outcome.completedSteps,
+          });
+        }
         return;
       }
 
@@ -3327,19 +3334,25 @@ export function NewProjectView() {
           setEditHistory(rollback.buffer);
           ctx.snapshotPushed = false;
         }
-        setChangeSheet(null);
-        if (ctx.requestText) {
-          setAiEditInput(ctx.requestText);
+        if (!ctx.quiet) {
+          setChangeSheet(null);
+          if (ctx.requestText) {
+            setAiEditInput(ctx.requestText);
+          }
         }
         activeEditRef.current = null;
         addToast({
           type: 'info',
-          title: 'Nothing changed — the video already matches that request.',
+          title: ctx.quiet
+            ? 'Already like that'
+            : 'Nothing changed — the video already matches that request.',
         });
-        emitEditEvent({
-          type: 'noop',
-          reason: 'Nothing changed — the video already matches that request.',
-        });
+        if (!ctx.quiet) {
+          emitEditEvent({
+            type: 'noop',
+            reason: 'Nothing changed — the video already matches that request.',
+          });
+        }
         return;
       }
 
@@ -3377,8 +3390,10 @@ export function NewProjectView() {
         changeLog: nextLog,
       });
 
-      setChangeSheet(null);
-      setAiEditInput('');
+      if (!ctx.quiet) {
+        setChangeSheet(null);
+        setAiEditInput('');
+      }
       activeEditRef.current = null;
       seekNonceRef.current += 1;
       setPreviewSeekRequest({
@@ -3388,7 +3403,9 @@ export function NewProjectView() {
 
       addToast({
         type: 'success',
-        title: `Changed — ${ctx.plan.title}`,
+        title: ctx.quiet
+          ? `Applied: ${ctx.requestText || ctx.plan.title}`
+          : `Changed — ${ctx.plan.title}`,
         ...(ctx.snapshotPushed
           ? {
               actionLabel: 'Undo',
@@ -3396,11 +3413,13 @@ export function NewProjectView() {
             }
           : {}),
       });
-      emitEditEvent({
-        type: 'applied',
-        title: ctx.plan.title,
-        undoable: ctx.snapshotPushed,
-      });
+      if (!ctx.quiet) {
+        emitEditEvent({
+          type: 'applied',
+          title: ctx.plan.title,
+          undoable: ctx.snapshotPushed,
+        });
+      }
     } catch (err) {
       if (controller.signal.aborted || isAbortLike(err)) {
         if (ctx.completedSteps > 0) {
@@ -3415,12 +3434,14 @@ export function NewProjectView() {
           setEditHistory(rollback.buffer);
           ctx.snapshotPushed = false;
         }
-        setChangeSheet(null);
-        emitEditEvent({
-          type: 'cancel',
-          phase: 'applying',
-          completedSteps: ctx.completedSteps,
-        });
+        if (!ctx.quiet) {
+          setChangeSheet(null);
+          emitEditEvent({
+            type: 'cancel',
+            phase: 'applying',
+            completedSteps: ctx.completedSteps,
+          });
+        }
         return;
       }
       if (ctx.completedSteps > 0) {
@@ -3439,22 +3460,30 @@ export function NewProjectView() {
         keyId: activeKeyId,
         currentModel: activeModel,
       });
-      setChangeSheet({
-        phase: 'error',
-        title: `Could not finish ${ctx.plan.title.toLowerCase()}`,
-        error: {
+      if (ctx.quiet) {
+        activeEditRef.current = null;
+        addToast({
+          type: 'error',
+          title: mapped.message,
+        });
+      } else {
+        setChangeSheet({
+          phase: 'error',
+          title: `Could not finish ${ctx.plan.title.toLowerCase()}`,
+          error: {
+            message: mapped.message,
+            action: mapped.action,
+            details: mapped.details,
+            lastWorkingModel: mapped.lastWorkingModel,
+          },
+          completedSteps: ctx.completedSteps,
+        });
+        emitEditEvent({
+          type: 'error',
           message: mapped.message,
-          action: mapped.action,
-          details: mapped.details,
-          lastWorkingModel: mapped.lastWorkingModel,
-        },
-        completedSteps: ctx.completedSteps,
-      });
-      emitEditEvent({
-        type: 'error',
-        message: mapped.message,
-        completedSteps: ctx.completedSteps,
-      });
+          completedSteps: ctx.completedSteps,
+        });
+      }
     } finally {
       setRedoing(false);
       if (editAbortRef.current === controller) {
@@ -3483,6 +3512,62 @@ export function NewProjectView() {
     addToast,
     emitEditEvent,
   ]);
+
+  const handleApplyVideoOps = useCallback(
+    (ops: PatchOp[], summary: string) => {
+      const currentSpec = builtSpecRef.current;
+      const currentPlan = state.plan;
+      if (!currentSpec || !currentPlan || ops.length === 0) return;
+
+      const sceneIds: string[] = [];
+      const seen = new Set<string>();
+      for (const op of ops) {
+        const scene = currentSpec.scenes.find((s) => s.id === op.sceneId);
+        const mappedId = scene?.beatId ?? op.sceneId;
+        if (!mappedId || seen.has(mappedId)) continue;
+        seen.add(mappedId);
+        sceneIds.push(mappedId);
+        if (sceneIds.length >= 8) break;
+      }
+
+      const intent: EditIntent = {
+        action: 'patch_spec',
+        sceneIds,
+        instruction: summary,
+        summary,
+        ops,
+      };
+      const plan = buildChangePlan(
+        intent,
+        buildCurrentChangePlanState(currentPlan, currentSpec)
+      );
+      if (plan.blocked) {
+        const reason = plan.blockedReason || '';
+        const alreadySame =
+          plan.title === 'Nothing changed' ||
+          reason.toLowerCase().includes('already matches');
+        addToast({
+          type: alreadySame ? 'info' : 'error',
+          title: alreadySame
+            ? 'Already like that'
+            : reason || 'Could not apply video changes',
+        });
+        return;
+      }
+
+      activeEditRef.current = {
+        requestText: summary,
+        intent,
+        plan,
+        destructive: false,
+        quiet: true,
+        snapshotPushed: false,
+        completedSteps: 0,
+      };
+      void handleApplyChangeSheet();
+    },
+    [state.plan, buildCurrentChangePlanState, addToast, handleApplyChangeSheet]
+  );
 
   const handleRetryChangeSheet = useCallback(() => {
     const ctx = activeEditRef.current;
@@ -4322,6 +4407,7 @@ export function NewProjectView() {
           onAiEditInputChange={setAiEditInput}
           onAskAiEdit={(text) => void handleAskAiEdit(text)}
           onSendFixMistake={handleSendFixMistake}
+          onApplyVideoOps={handleApplyVideoOps}
           onReviewCaptionOps={handleReviewCaptionOps}
           onCloseChangeSheet={handleCloseChangeSheet}
           onCancelChangeSheet={handleCancelChangeSheet}

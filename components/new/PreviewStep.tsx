@@ -27,6 +27,7 @@ import {
   type ChangeLogEntry,
   type EditChatEvent,
   type FixContext,
+  type PatchOp,
   type SeekBarMarker,
 } from '@/lib/edit';
 import type { ExportTier } from '@/lib/export';
@@ -49,6 +50,7 @@ import { readPreviewSleepEnabled } from '@/lib/gfx/previewSleepPref';
 import { useAppStore } from '@/store/useAppStore';
 import { ChangeSheet, type ChangeSheetState } from './ChangeSheet';
 import { EditCaptionsSheet } from './EditCaptionsSheet';
+import { EditVideoSheet } from './EditVideoSheet';
 import { EditVoiceSheet } from './EditVoiceSheet';
 import { ExportSheet } from './ExportSheet';
 import type { ActivePick } from './FixMistakePanel';
@@ -83,7 +85,7 @@ const VideoPreviewPlayer = dynamic(
   }
 );
 
-type EditorToolSheet = 'voice' | 'captions' | null;
+type EditorToolSheet = 'video' | 'voice' | 'captions' | null;
 
 interface PreviewStepProps {
   plan: VideoPlan;
@@ -116,6 +118,7 @@ interface PreviewStepProps {
   onAiEditInputChange: (val: string) => void;
   onAskAiEdit: (requestText: string) => void;
   onSendFixMistake: (fixContext: FixContext) => void;
+  onApplyVideoOps: (ops: PatchOp[], summary: string) => void;
   onReviewCaptionOps: (
     ops: CaptionEditOp[],
     summary: string,
@@ -206,6 +209,7 @@ export function PreviewStep({
   onAiEditInputChange,
   onAskAiEdit,
   onSendFixMistake,
+  onApplyVideoOps,
   onReviewCaptionOps,
   onCloseChangeSheet,
   onCancelChangeSheet,
@@ -837,6 +841,7 @@ export function PreviewStep({
           onUndo={onUndoLastChange}
           onRedo={onRedo}
           onOpenExport={() => setExportSheetOpen(true)}
+          onOpenVideo={() => setEditorToolSheet('video')}
           onOpenCaptions={() => setEditorToolSheet('captions')}
           onOpenVoice={() => setEditorToolSheet('voice')}
           onEnterFix={() => {
@@ -966,6 +971,16 @@ export function PreviewStep({
         onClearAiVoiceError={onClearAiVoiceError}
         onSheetOpenChange={setVoicePickerOpen}
         onAskAiEdit={onAskAiEdit}
+      />
+
+      {/* Edit video sheet (opened from Editor toolbar) */}
+      <EditVideoSheet
+        open={editorToolSheet === 'video'}
+        spec={spec}
+        activeSceneIndex={activeSceneIndex}
+        disabled={busy}
+        onClose={() => setEditorToolSheet(null)}
+        onApplyVideoOps={onApplyVideoOps}
       />
 
       {/* Edit captions sheet (opened from Editor toolbar) */}

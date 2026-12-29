@@ -344,9 +344,6 @@ export function SettingsView() {
     addToast({
       type: 'success',
       title: next ? 'Performance mode on' : 'Performance mode off',
-      message: next
-        ? 'Smoother on weak phones. You can turn it off any time.'
-        : 'Full quality preview restored.',
     });
   };
 
@@ -358,10 +355,7 @@ export function SettingsView() {
     }
     addToast({
       type: 'success',
-      title: next ? 'Timeline thumbnails enabled' : 'Timeline thumbnails disabled',
-      message: next
-        ? 'Editor Video track will show small preview frames.'
-        : 'Editor Video track will use solid scene blocks.',
+      title: next ? 'Timeline thumbnails on' : 'Timeline thumbnails off',
     });
   };
 

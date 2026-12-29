@@ -81,7 +81,7 @@ interface EditorScreenProps {
   chatItems: readonly ChatItem[];
   activeChatState: ChangeSheetState | null;
   isAdmin: boolean;
-  activeToolSheet?: 'voice' | 'captions' | null;
+  activeToolSheet?: 'video' | 'voice' | 'captions' | null;
   anySheetOpen?: boolean;
   aiPending?: boolean;
   onAiPanelOpenChange: (open: boolean) => void;
@@ -89,6 +89,7 @@ interface EditorScreenProps {
   onUndo: () => void;
   onRedo: () => void;
   onOpenExport: () => void;
+  onOpenVideo: () => void;
   onOpenCaptions: () => void;
   onOpenVoice: () => void;
   onEnterFix: () => void;
@@ -161,6 +162,7 @@ export function EditorScreen({
   onUndo,
   onRedo,
   onOpenExport,
+  onOpenVideo,
   onOpenCaptions,
   onOpenVoice,
   onEnterFix,
@@ -432,7 +434,7 @@ export function EditorScreen({
         {activeMarker && (
           <div
             onClick={(e) => e.stopPropagation()}
-            className="jx-toast-enter absolute left-3 right-16 bottom-3 max-w-sm rounded-xl bg-[var(--jx-surface)] border border-rose-500/40 px-3 py-2 flex items-start justify-between gap-2 text-xs z-10"
+            className="jx-toast-in absolute left-3 right-16 bottom-3 max-w-sm rounded-xl bg-[var(--jx-surface)] border border-rose-500/40 px-3 py-2 flex items-start justify-between gap-2 text-xs z-10"
           >
             <div className="min-w-0">
               <p className="font-semibold text-[var(--jx-text)] truncate">
@@ -603,9 +605,11 @@ export function EditorScreen({
 
           <EditorToolbar
             disabled={busy}
+            videoActive={activeToolSheet === 'video'}
             fixActive={fixMode}
             captionsActive={activeToolSheet === 'captions'}
             voiceActive={activeToolSheet === 'voice'}
+            onOpenVideo={onOpenVideo}
             onOpenCaptions={onOpenCaptions}
             onOpenVoice={onOpenVoice}
             onOpenFix={onEnterFix}
