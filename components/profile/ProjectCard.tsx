@@ -1,12 +1,13 @@
 'use client';
 
-import { memo } from 'react';
+import React, { memo } from 'react';
 import { CloudOff, Film, Loader2, MoreVertical } from 'lucide-react';
 import { getProjectKind, ProjectRecord, ProjectStatus } from '@/lib/types';
 import { getProjectStatusLabel } from '@/lib/newProject/projectVideo';
 
 interface ProjectCardProps {
   project: ProjectRecord;
+  staggerIndex?: number;
   isDuplicating: boolean;
   isMenuOpen: boolean;
   onOpen: (project: ProjectRecord) => void;
@@ -83,6 +84,7 @@ function getStatusBadge(
 
 export const ProjectCard = memo(function ProjectCard({
   project,
+  staggerIndex,
   isDuplicating,
   isMenuOpen,
   onOpen,
@@ -92,14 +94,24 @@ export const ProjectCard = memo(function ProjectCard({
   const relDate = formatProjectRelativeDate(project.created_at);
   const kind = getProjectKind(project);
   const kindLabel = kind === 'music' ? 'Music' : 'Video';
+  const staggerStyle: React.CSSProperties | undefined =
+    staggerIndex !== undefined
+      ? ({
+          contentVisibility: 'auto',
+          containIntrinsicSize: 'auto 236px',
+          '--i': staggerIndex,
+        } as React.CSSProperties)
+      : {
+          contentVisibility: 'auto',
+          containIntrinsicSize: 'auto 236px',
+        };
 
   return (
     <article
-      style={{
-        contentVisibility: 'auto',
-        containIntrinsicSize: 'auto 236px',
-      }}
-      className="group rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden flex flex-col transition-transform duration-150 ease-out motion-reduce:transition-none has-[.jx-card-open:active]:scale-[0.98] has-[.jx-card-open:active]:bg-[var(--jx-surface-2)]"
+      style={staggerStyle}
+      className={`${
+        staggerIndex !== undefined ? 'jx-stagger ' : ''
+      }group rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden flex flex-col transition-transform duration-150 ease-out has-[.jx-card-open:active]:scale-[0.98] has-[.jx-card-open:active]:bg-[var(--jx-surface-2)]`}
     >
       {/* Card Tap Area: Thumbnail + Title */}
       <button

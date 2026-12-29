@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Copy,
   FolderOpen,
@@ -10,6 +10,26 @@ import {
   X,
 } from 'lucide-react';
 import { ProjectRecord } from '@/lib/types';
+import { isUiMotionActive } from '@/lib/gfx/uiMotionPref';
+
+function useSheetExit(open: boolean) {
+  const [exiting, setExiting] = useState(false);
+  const [prevOpen, setPrevOpen] = useState(open);
+
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    setExiting(!open);
+  }
+
+  useEffect(() => {
+    if (!exiting) return;
+    const delay = isUiMotionActive() ? 165 : 0;
+    const t = window.setTimeout(() => setExiting(false), delay);
+    return () => window.clearTimeout(t);
+  }, [exiting]);
+
+  return { visible: open || exiting, exiting };
+}
 
 interface ProjectMenuSheetProps {
   project: ProjectRecord | null;
@@ -30,6 +50,13 @@ export function ProjectMenuSheet({
   onRename,
   onRequestDelete,
 }: ProjectMenuSheetProps) {
+  const [lastProject, setLastProject] = useState<ProjectRecord | null>(project);
+  if (project && project !== lastProject) {
+    setLastProject(project);
+  }
+  const { visible, exiting } = useSheetExit(Boolean(project));
+  const activeProject = project || lastProject;
+
   useEffect(() => {
     if (!project) return;
     const onKey = (e: KeyboardEvent) => {
@@ -39,18 +66,24 @@ export function ProjectMenuSheet({
     return () => window.removeEventListener('keydown', onKey);
   }, [project, onClose]);
 
-  if (!project) return null;
+  if (!visible || !activeProject) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 p-0 sm:p-4 transition-opacity duration-200 ease-out motion-reduce:transition-none"
+      className={`${
+        exiting ? 'jx-backdrop-exit pointer-events-none' : 'jx-backdrop-enter'
+      } fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 p-0 sm:p-4`}
       role="dialog"
       aria-modal="true"
-      aria-label={`Actions for ${project.title}`}
-      onClick={onClose}
+      aria-label={`Actions for ${activeProject.title}`}
+      onClick={() => {
+        if (!exiting) onClose();
+      }}
     >
       <div
-        className="w-full max-w-md rounded-t-[24px] sm:rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden transition-transform duration-200 ease-out motion-reduce:transition-none"
+        className={`${
+          exiting ? 'jx-sheet-exit' : 'jx-sheet-enter'
+        } w-full max-w-md rounded-t-[24px] sm:rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden`}
         style={{ paddingBottom: 'max(12px, env(safe-area-inset-bottom))' }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -62,7 +95,7 @@ export function ProjectMenuSheet({
         {/* Header */}
         <div className="px-4 sm:px-5 py-3 border-b border-[var(--jx-border)] flex items-center justify-between gap-3">
           <h2 className="text-sm font-display font-semibold text-[var(--jx-text)] leading-[1.45] line-clamp-2 min-w-0">
-            {project.title || 'Untitled Project'}
+            {activeProject.title || 'Untitled Project'}
           </h2>
           <button
             type="button"
@@ -79,11 +112,12 @@ export function ProjectMenuSheet({
           <button
             type="button"
             role="menuitem"
+            style={{ '--i': 0 } as React.CSSProperties}
             onClick={() => {
               onClose();
-              onOpen(project);
+              onOpen(activeProject);
             }}
-            className="w-full min-h-[44px] px-3.5 rounded-xl text-left text-sm font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] flex items-center gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="jx-stagger w-full min-h-[44px] px-3.5 rounded-xl text-left text-sm font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] flex items-center gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
             <FolderOpen className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />
             <span>Open in Studio</span>
@@ -92,12 +126,13 @@ export function ProjectMenuSheet({
           <button
             type="button"
             role="menuitem"
+            style={{ '--i': 1 } as React.CSSProperties}
             disabled={isDuplicating}
             onClick={() => {
               onClose();
-              onDuplicate(project);
+              onDuplicate(activeProject);
             }}
-            className="w-full min-h-[44px] px-3.5 rounded-xl text-left text-sm font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] flex items-center gap-3 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="jx-stagger w-full min-h-[44px] px-3.5 rounded-xl text-left text-sm font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] flex items-center gap-3 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
             <Copy className="w-4 h-4 text-[var(--jx-text-2)] shrink-0" />
             <span>Duplicate</span>
@@ -106,11 +141,12 @@ export function ProjectMenuSheet({
           <button
             type="button"
             role="menuitem"
+            style={{ '--i': 2 } as React.CSSProperties}
             onClick={() => {
               onClose();
-              onRename(project);
+              onRename(activeProject);
             }}
-            className="w-full min-h-[44px] px-3.5 rounded-xl text-left text-sm font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] flex items-center gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="jx-stagger w-full min-h-[44px] px-3.5 rounded-xl text-left text-sm font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] flex items-center gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
             <Pencil className="w-4 h-4 text-[var(--jx-text-2)] shrink-0" />
             <span>Rename</span>
@@ -121,11 +157,12 @@ export function ProjectMenuSheet({
           <button
             type="button"
             role="menuitem"
+            style={{ '--i': 3 } as React.CSSProperties}
             onClick={() => {
               onClose();
-              onRequestDelete(project);
+              onRequestDelete(activeProject);
             }}
-            className="w-full min-h-[44px] px-3.5 rounded-xl text-left text-sm font-medium text-rose-500 dark:text-rose-400 hover:bg-rose-500/10 flex items-center gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="jx-stagger w-full min-h-[44px] px-3.5 rounded-xl text-left text-sm font-medium text-rose-500 dark:text-rose-400 hover:bg-rose-500/10 flex items-center gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
             <Trash2 className="w-4 h-4 shrink-0" />
             <span>Delete</span>
@@ -149,6 +186,13 @@ export function DeleteProjectSheet({
   onCancel,
   onConfirm,
 }: DeleteProjectSheetProps) {
+  const [lastProject, setLastProject] = useState<ProjectRecord | null>(project);
+  if (project && project !== lastProject) {
+    setLastProject(project);
+  }
+  const { visible, exiting } = useSheetExit(Boolean(project));
+  const activeProject = project || lastProject;
+
   useEffect(() => {
     if (!project) return;
     const onKey = (e: KeyboardEvent) => {
@@ -158,20 +202,24 @@ export function DeleteProjectSheet({
     return () => window.removeEventListener('keydown', onKey);
   }, [project, deleting, onCancel]);
 
-  if (!project) return null;
+  if (!visible || !activeProject) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 p-0 sm:p-4 transition-opacity duration-200 ease-out motion-reduce:transition-none"
+      className={`${
+        exiting ? 'jx-backdrop-exit pointer-events-none' : 'jx-backdrop-enter'
+      } fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 p-0 sm:p-4`}
       role="dialog"
       aria-modal="true"
       aria-label="Confirm project deletion"
       onClick={() => {
-        if (!deleting) onCancel();
+        if (!deleting && !exiting) onCancel();
       }}
     >
       <div
-        className="w-full max-w-sm rounded-t-[24px] sm:rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden transition-transform duration-200 ease-out motion-reduce:transition-none"
+        className={`${
+          exiting ? 'jx-sheet-exit' : 'jx-sheet-enter'
+        } w-full max-w-sm rounded-t-[24px] sm:rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden`}
         style={{ paddingBottom: 'max(16px, env(safe-area-inset-bottom))' }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -185,14 +233,14 @@ export function DeleteProjectSheet({
               Delete project?
             </h2>
             <p className="text-xs sm:text-sm text-[var(--jx-text-2)] leading-[1.5] break-words">
-              &ldquo;{project.title}&rdquo; will be removed permanently.
+              &ldquo;{activeProject.title}&rdquo; will be removed permanently.
             </p>
           </div>
 
           <div className="grid grid-cols-2 gap-2.5">
             <button
               type="button"
-              disabled={deleting}
+              disabled={deleting || exiting}
               onClick={onCancel}
               className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-medium text-[var(--jx-text)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
@@ -200,8 +248,8 @@ export function DeleteProjectSheet({
             </button>
             <button
               type="button"
-              disabled={deleting}
-              onClick={() => onConfirm(project.id)}
+              disabled={deleting || exiting}
+              onClick={() => onConfirm(activeProject.id)}
               className="min-h-[44px] px-4 rounded-xl bg-rose-500/15 border border-rose-500/30 text-sm font-semibold text-rose-500 dark:text-rose-400 inline-flex items-center justify-center gap-2 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
               {deleting && <Loader2 className="w-4 h-4 animate-spin" />}
@@ -228,6 +276,13 @@ export function RenameProjectSheet({
   onSubmit,
 }: RenameProjectSheetProps) {
   const [draftTitle, setDraftTitle] = useState(project?.title ?? '');
+  const [lastProject, setLastProject] = useState<ProjectRecord | null>(project);
+  if (project && project !== lastProject) {
+    setLastProject(project);
+    setDraftTitle(project.title ?? '');
+  }
+  const { visible, exiting } = useSheetExit(Boolean(project));
+  const activeProject = project || lastProject;
 
   useEffect(() => {
     if (!project) return;
@@ -238,20 +293,24 @@ export function RenameProjectSheet({
     return () => window.removeEventListener('keydown', onKey);
   }, [project, saving, onCancel]);
 
-  if (!project) return null;
+  if (!visible || !activeProject) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 p-0 sm:p-4 transition-opacity duration-200 ease-out motion-reduce:transition-none"
+      className={`${
+        exiting ? 'jx-backdrop-exit pointer-events-none' : 'jx-backdrop-enter'
+      } fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 p-0 sm:p-4`}
       role="dialog"
       aria-modal="true"
       aria-label="Rename project"
       onClick={() => {
-        if (!saving) onCancel();
+        if (!saving && !exiting) onCancel();
       }}
     >
       <div
-        className="w-full max-w-sm rounded-t-[24px] sm:rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden transition-transform duration-200 ease-out motion-reduce:transition-none"
+        className={`${
+          exiting ? 'jx-sheet-exit' : 'jx-sheet-enter'
+        } w-full max-w-sm rounded-t-[24px] sm:rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden`}
         style={{ paddingBottom: 'max(16px, env(safe-area-inset-bottom))' }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -262,7 +321,7 @@ export function RenameProjectSheet({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            onSubmit(project, draftTitle);
+            onSubmit(activeProject, draftTitle);
           }}
           className="p-5 space-y-4"
         >
@@ -293,7 +352,7 @@ export function RenameProjectSheet({
           <div className="grid grid-cols-2 gap-2.5">
             <button
               type="button"
-              disabled={saving}
+              disabled={saving || exiting}
               onClick={onCancel}
               className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-medium text-[var(--jx-text)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
@@ -301,7 +360,7 @@ export function RenameProjectSheet({
             </button>
             <button
               type="submit"
-              disabled={saving || !draftTitle.trim()}
+              disabled={saving || exiting || !draftTitle.trim()}
               className="min-h-[44px] px-4 rounded-xl jexra-gradient text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
               {saving && <Loader2 className="w-4 h-4 animate-spin" />}

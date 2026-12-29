@@ -431,7 +431,7 @@ export function ProfileView() {
             </div>
 
             {filtersExpanded && (
-              <div className="rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] p-2.5 flex items-center gap-1.5 overflow-x-auto">
+              <div className="jx-slide-down rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] p-2.5 flex items-center gap-1.5 overflow-x-auto">
                 {(['all', 'draft', 'ready', 'failed'] as const).map((status) => {
                   const active = statusFilter === status;
                   return (
@@ -526,8 +526,8 @@ export function ProfileView() {
             </button>
           </div>
         ) : projects.length === 0 ? (
-          <div className="rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-5 py-10 text-center space-y-4">
-            <div className="w-11 h-11 rounded-2xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center mx-auto">
+          <div className="jx-enter rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-5 py-10 text-center space-y-4">
+            <div className="jx-pop w-11 h-11 rounded-2xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center mx-auto">
               <Film className="w-5 h-5 text-[var(--jx-accent)]" />
             </div>
             <p className="text-xs sm:text-sm text-[var(--jx-text-2)] max-w-xs mx-auto leading-[1.6]">
@@ -535,14 +535,15 @@ export function ProfileView() {
             </p>
             <Link
               href="/new"
-              className="min-h-[44px] px-5 rounded-xl jexra-gradient text-sm font-semibold inline-flex items-center justify-center gap-2 transition-transform duration-150 ease-out active:scale-[0.98] motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              data-jx-press="true"
+              className="min-h-[44px] px-5 rounded-xl jexra-gradient text-sm font-semibold inline-flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
               <Plus className="w-4 h-4" />
               <span>Create your first video</span>
             </Link>
           </div>
         ) : filteredProjects.length === 0 ? (
-          <div className="rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-5 py-9 text-center space-y-3">
+          <div className="jx-fade rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-5 py-9 text-center space-y-3">
             <p className="text-sm font-semibold text-[var(--jx-text)]">No matching projects</p>
             <p className="text-xs text-[var(--jx-text-2)]">
               Try clearing your search or filters.
@@ -562,12 +563,13 @@ export function ProfileView() {
             </button>
           </div>
         ) : (
-          <div className="space-y-4">
+          <div className="jx-fade space-y-4">
             <div className="grid grid-cols-2 gap-3 sm:gap-4">
-              {visibleProjects.map((project) => (
+              {visibleProjects.map((project, index) => (
                 <ProjectCard
                   key={project.id}
                   project={project}
+                  staggerIndex={index < 8 ? index : undefined}
                   isDuplicating={duplicatingId === project.id}
                   isMenuOpen={menuProject?.id === project.id}
                   onOpen={handleOpenProject}

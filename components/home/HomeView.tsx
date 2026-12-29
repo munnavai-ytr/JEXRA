@@ -16,7 +16,10 @@ export function HomeView() {
   return (
     <div className="space-y-8">
       {/* Top Bar: App Logo + PWA Install + Profile Avatar (top right) */}
-      <header className="flex items-center justify-between gap-4 py-1">
+      <header
+        className="jx-stagger flex items-center justify-between gap-4 py-1"
+        style={{ '--i': 0 } as React.CSSProperties}
+      >
         <div className="flex items-center gap-3 min-w-0">
           <div className="md:hidden">
             <BrandMark size="sm" />
@@ -38,6 +41,7 @@ export function HomeView() {
           <Link
             href="/profile"
             aria-label="Open Profile"
+            data-jx-press="true"
             className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]"
           >
             <div className="w-10 h-10 rounded-full jexra-gradient text-zinc-950 text-xs font-bold flex items-center justify-center shadow-sm">
@@ -48,7 +52,10 @@ export function HomeView() {
       </header>
 
       {/* Hero Section */}
-      <section className="rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.07] p-6 sm:p-8 shadow-sm">
+      <section
+        className="jx-stagger rounded-[20px] bg-white dark:bg-[#13141a] border border-zinc-200 dark:border-white/[0.07] p-6 sm:p-8 shadow-sm"
+        style={{ '--i': 1 } as React.CSSProperties}
+      >
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
           <div className="max-w-xl">
             <h2 className="text-2xl sm:text-4xl font-display font-bold tracking-tight text-zinc-900 dark:text-zinc-50 text-balance">
@@ -62,6 +69,7 @@ export function HomeView() {
           <div className="flex flex-wrap items-center gap-3 shrink-0">
             <Link
               href="/new"
+              data-jx-press="true"
               className="min-h-[46px] px-5 py-2.5 rounded-xl jexra-gradient text-zinc-950 text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 shadow-md shadow-[#F5C451]/15 transition-opacity duration-150 hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5C451]"
             >
               <Plus className="w-4 h-4 stroke-[2.5]" />

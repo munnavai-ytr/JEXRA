@@ -34,18 +34,18 @@ export function PlanStepper({ step, hasPlan, disabled = false, onBackTo }: PlanS
         const inner = (
           <span className="inline-flex items-center justify-center gap-1 text-[11px] sm:text-xs font-semibold min-w-0">
             <span
-              className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-mono shrink-0 ${
+              className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-mono shrink-0 transition-colors duration-150 ${
                 isCurrent
-                  ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
+                  ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)] jx-pop'
                   : isPast
                     ? 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-400'
                     : 'bg-[var(--jx-surface-2)] text-[var(--jx-text-3)]'
               }`}
             >
-              {isPast ? <Check className="w-3 h-3" /> : idx + 1}
+              {isPast ? <Check className="w-3 h-3 jx-pop" /> : idx + 1}
             </span>
             <span
-              className={`truncate ${
+              className={`truncate transition-colors duration-150 ${
                 isCurrent
                   ? 'text-[var(--jx-text)]'
                   : isPast
@@ -64,7 +64,7 @@ export function PlanStepper({ step, hasPlan, disabled = false, onBackTo }: PlanS
               key={item.id}
               type="button"
               onClick={() => onBackTo(item.id === 'idea' ? 'idea' : 'plan')}
-              className="flex-1 min-w-0 min-h-[44px] rounded-xl px-1.5 flex items-center justify-center hover:bg-[var(--jx-surface-2)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              className="flex-1 min-w-0 min-h-[44px] rounded-xl px-1.5 flex items-center justify-center hover:bg-[var(--jx-surface-2)] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
               {inner}
             </button>
@@ -75,7 +75,7 @@ export function PlanStepper({ step, hasPlan, disabled = false, onBackTo }: PlanS
           <div
             key={item.id}
             aria-current={isCurrent ? 'step' : undefined}
-            className={`flex-1 min-w-0 min-h-[44px] rounded-xl px-1.5 flex items-center justify-center ${
+            className={`flex-1 min-w-0 min-h-[44px] rounded-xl px-1.5 flex items-center justify-center transition-colors duration-150 ${
               isCurrent ? 'bg-[var(--jx-surface-2)]' : ''
             }`}
           >

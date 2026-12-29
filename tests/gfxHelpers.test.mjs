@@ -17,6 +17,11 @@ import {
   TIMELINE_THUMBS_STORAGE_KEY,
   writeTimelineThumbsEnabled,
 } from '../lib/gfx/timelineThumbsPref.ts';
+import {
+  readUiMotionEnabled,
+  UI_MOTION_STORAGE_KEY,
+  writeUiMotionEnabled,
+} from '../lib/gfx/uiMotionPref.ts';
 
 test('formatElapsedSec formats non-negative whole seconds cleanly', () => {
   assert.equal(formatElapsedSec(0), '0 s');
@@ -123,4 +128,31 @@ test('readTimelineThumbsEnabled and writeTimelineThumbsEnabled default ON and ha
   };
   assert.equal(readTimelineThumbsEnabled(broken), true);
   assert.equal(writeTimelineThumbsEnabled(false, broken), false);
+});
+
+test('readUiMotionEnabled and writeUiMotionEnabled default ON and handle storage errors safely', () => {
+  const map = new Map();
+  const store = {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, v),
+  };
+
+  assert.equal(readUiMotionEnabled(store), true);
+  assert.equal(writeUiMotionEnabled(false, store), true);
+  assert.equal(map.get(UI_MOTION_STORAGE_KEY), '0');
+  assert.equal(readUiMotionEnabled(store), false);
+  assert.equal(writeUiMotionEnabled(true, store), true);
+  assert.equal(map.get(UI_MOTION_STORAGE_KEY), '1');
+  assert.equal(readUiMotionEnabled(store), true);
+
+  const broken = {
+    getItem: () => {
+      throw new Error('blocked');
+    },
+    setItem: () => {
+      throw new Error('quota');
+    },
+  };
+  assert.equal(readUiMotionEnabled(broken), true);
+  assert.equal(writeUiMotionEnabled(false, broken), false);
 });

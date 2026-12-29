@@ -594,6 +594,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                       key={mark.id}
                       type="button"
                       data-tl-button="true"
+                      data-no-press="true"
                       aria-label={mark.ariaLabel}
                       onClick={() => {
                         onRequestPause();
@@ -629,6 +630,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                         key={block.id}
                         type="button"
                         data-tl-button="true"
+                        data-no-press="true"
                         onClick={() => onSelectScene(block.index)}
                         style={{
                           left: `${leftPx}px`,
@@ -701,6 +703,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                         key={key}
                         type="button"
                         data-tl-button="true"
+                        data-no-press="true"
                         onClick={() => setSelectedCaptionKey(key)}
                         aria-pressed={selected}
                         style={{
@@ -765,6 +768,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
             {/* White 1.5px playhead with 44px transparent hit zone */}
             <div
               data-tl-playhead="true"
+              data-no-press="true"
               aria-hidden="true"
               className="pointer-events-auto absolute top-0 bottom-0 left-1/2 -translate-x-1/2 w-11 flex justify-center z-20 cursor-grab active:cursor-grabbing"
             >

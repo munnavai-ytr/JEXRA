@@ -12,6 +12,10 @@ import {
   syncUnsyncedProjects,
 } from '@/services/supabase';
 import { purgeLegacyApiKey } from '@/lib/cryptoVault';
+import {
+  applyUiMotionToDocument,
+  readUiMotionEnabled,
+} from '@/lib/gfx/uiMotionPref';
 import { SetupScreen } from './SetupScreen';
 import { BrandMark } from './BrandMark';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -178,12 +182,23 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
     applyTheme();
     root.classList.toggle('low-end-mode', settings.lowEndMode);
+    applyUiMotionToDocument(readUiMotionEnabled());
 
+    const onUiMotionChange = () => {
+      applyUiMotionToDocument(readUiMotionEnabled());
+    };
+    window.addEventListener('jexra:uimotion', onUiMotionChange);
+
+    let mq: MediaQueryList | null = null;
     if (settings.theme === 'system') {
-      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      mq = window.matchMedia('(prefers-color-scheme: dark)');
       mq.addEventListener('change', applyTheme);
-      return () => mq.removeEventListener('change', applyTheme);
     }
+
+    return () => {
+      window.removeEventListener('jexra:uimotion', onUiMotionChange);
+      if (mq) mq.removeEventListener('change', applyTheme);
+    };
   }, [hydrated, settings.theme, settings.lowEndMode]);
 
   const ensureAnonymousSession = useCallback(async () => {
@@ -448,7 +463,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
             <Link
               href="/new"
-              className={`min-h-[44px] px-3.5 py-2.5 rounded-xl flex items-center gap-3 text-sm font-semibold transition-all duration-150 ${
+              data-jx-press="true"
+              className={`min-h-[44px] px-3.5 py-2.5 rounded-xl flex items-center gap-3 text-sm font-semibold transition-colors duration-150 ${
                 isNew
                   ? 'jexra-gradient text-zinc-950 shadow-md shadow-[#F5C451]/10'
                   : 'bg-zinc-900/5 dark:bg-white/[0.06] text-zinc-900 dark:text-zinc-100 hover:bg-zinc-900/10 dark:hover:bg-white/[0.1]'
@@ -460,6 +476,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
             <Link
               href="/profile"
+              data-jx-press="true"
               className={`min-h-[44px] px-3.5 py-2.5 rounded-xl flex items-center gap-3 text-sm font-medium transition-colors duration-150 ${
                 isProfile
                   ? 'bg-zinc-900/5 dark:bg-white/[0.08] text-zinc-900 dark:text-white'
@@ -476,6 +493,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
             <Link
               href="/profile"
+              data-jx-press="true"
               className="min-h-[44px] p-2 rounded-xl flex items-center gap-3 hover:bg-zinc-900/5 dark:hover:bg-white/[0.05] transition-colors duration-150"
             >
               <div className="w-9 h-9 rounded-xl jexra-gradient text-zinc-950 text-xs font-bold flex items-center justify-center shrink-0">
@@ -495,7 +513,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
         {/* Main Content Area */}
         <main className="flex-1 min-w-0 pb-24 md:pb-10">
-          <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-4 sm:py-8">
+          <div
+            key={isNew ? 'new-flow' : pathname}
+            className={`${isNew ? '' : 'jx-route-enter '}max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-4 sm:py-8`}
+          >
             {children}
           </div>
         </main>
@@ -508,13 +529,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <div className="grid grid-cols-3 items-center h-16 px-4 max-w-md mx-auto">
             <Link
               href="/"
+              data-jx-press="true"
               className={`min-h-[44px] flex flex-col items-center justify-center gap-1 rounded-xl transition-colors duration-150 ${
                 isHome
                   ? 'text-zinc-950 dark:text-white'
                   : 'text-zinc-500 dark:text-zinc-400'
               }`}
             >
-              <Home className={`w-5 h-5 ${isHome ? 'text-[#F5C451]' : ''}`} />
+              <Home
+                key={isHome ? 'home-active' : 'home-idle'}
+                className={`w-5 h-5 ${isHome ? 'text-[#F5C451] jx-pop' : ''}`}
+              />
               <span className="text-[11px] font-medium tracking-tight">Home</span>
             </Link>
 
@@ -522,7 +547,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <Link
                 href="/new"
                 aria-label="New Project"
-                className="w-12 h-12 rounded-full jexra-gradient flex items-center justify-center transition-transform duration-150 active:scale-95"
+                data-no-press="true"
+                className="jx-nav-plus w-12 h-12 rounded-full jexra-gradient flex items-center justify-center"
               >
                 <Plus className="w-6 h-6 stroke-[2.5]" />
               </Link>
@@ -530,13 +556,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
             <Link
               href="/profile"
+              data-jx-press="true"
               className={`min-h-[44px] flex flex-col items-center justify-center gap-1 rounded-xl transition-colors duration-150 ${
                 isProfile
                   ? 'text-zinc-950 dark:text-white'
                   : 'text-zinc-500 dark:text-zinc-400'
               }`}
             >
-              <UserIcon className={`w-5 h-5 ${isProfile ? 'text-[#60A5FA]' : ''}`} />
+              <UserIcon
+                key={isProfile ? 'profile-active' : 'profile-idle'}
+                className={`w-5 h-5 ${isProfile ? 'text-[#60A5FA] jx-pop' : ''}`}
+              />
               <span className="text-[11px] font-medium tracking-tight">Profile</span>
             </Link>
           </div>

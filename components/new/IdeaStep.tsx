@@ -219,7 +219,7 @@ export function IdeaStep({
                 key={ex.label}
                 type="button"
                 onClick={() => onIdeaChange(ex.text)}
-                className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] active:scale-[0.98] transition-transform focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
               >
                 {ex.label}
               </button>
@@ -262,10 +262,10 @@ export function IdeaStep({
           </div>
 
           {voiceChoice === 'ai' && (
-            <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="jx-fade rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
               {elevenLabsConnected ? (
                 <span className="text-[var(--jx-text-2)] inline-flex items-start gap-2 leading-relaxed">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                  <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5 jx-pop" />
                   <span>
                     Ready · voice picked automatically for your language (change in the next step)
                   </span>
@@ -526,7 +526,7 @@ export function IdeaStep({
           type="button"
           disabled={!canSubmit}
           onClick={onPlan}
-          className="w-full min-h-[50px] px-5 rounded-2xl jexra-gradient text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-50 active:scale-[0.99] transition-transform focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          className="w-full min-h-[50px] px-5 rounded-2xl jexra-gradient text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
         >
           <Sparkles className="w-4 h-4" />
           <span>Generate plan</span>

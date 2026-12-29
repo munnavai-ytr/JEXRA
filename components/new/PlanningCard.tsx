@@ -38,11 +38,11 @@ export function PlanningCard({
     <div
       role="status"
       aria-live="polite"
-      className="rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-5 space-y-4"
+      className="jx-enter rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-5 space-y-4"
     >
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-start gap-3 min-w-0">
-          <Loader2 className="w-5 h-5 text-[var(--jx-accent)] animate-spin shrink-0 mt-0.5 motion-reduce:animate-none" />
+          <Loader2 className="w-5 h-5 text-[var(--jx-accent)] animate-spin shrink-0 mt-0.5" />
           <div className="min-w-0 space-y-1">
             <p className="text-sm font-display font-bold text-[var(--jx-text)]">{label}</p>
             <p className="text-xs text-[var(--jx-text-2)]">{STAGE_TEXT[stage]}</p>
@@ -58,16 +58,17 @@ export function PlanningCard({
 
       <div className="h-1.5 rounded-full bg-[var(--jx-surface-2)] overflow-hidden">
         <div
-          className="h-full rounded-full bg-[var(--jx-accent)] transition-all duration-300 motion-reduce:transition-none"
+          className="h-full w-full origin-left rounded-full bg-[var(--jx-accent)] transition-transform duration-200 ease-linear"
           style={{
-            width:
+            transform: `scaleX(${
               stage === 'thinking'
-                ? '35%'
+                ? 0.35
                 : stage === 'checking'
-                  ? '70%'
+                  ? 0.7
                   : stage === 'repairing'
-                    ? '85%'
-                    : '100%',
+                    ? 0.85
+                    : 1
+            })`,
           }}
         />
       </div>

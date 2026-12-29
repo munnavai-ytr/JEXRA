@@ -1,0 +1,337 @@
+/* JEXRA Motion System (M1) — compositor-only, Telegram-style UI motion */
+
+:root {
+  --jx-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --jx-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --jx-ease-in: cubic-bezier(0.4, 0, 1, 1);
+}
+
+/* Global tactile press on interactive controls (opt out with data-no-press="true") */
+:where(button, [role='button'], summary, a[data-jx-press]) {
+  transition: scale 140ms var(--jx-ease-out);
+}
+
+:where(button, [role='button'], summary, a[data-jx-press]):not(:disabled):not([aria-disabled='true']):not([data-no-press='true']):not([data-tl-button='true']):not([data-tl-playhead='true']):active {
+  scale: 0.96;
+  transition-duration: 100ms;
+}
+
+.jx-nav-plus {
+  transition: transform 140ms var(--jx-ease-spring);
+}
+
+.jx-nav-plus:active {
+  transform: scale(0.92) rotate(90deg);
+}
+
+/* Basic enter / fade */
+@keyframes jx-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.jx-enter {
+  animation: jx-enter 200ms var(--jx-ease-out) both;
+}
+
+.jx-stagger {
+  animation: jx-enter 220ms var(--jx-ease-out) both;
+  animation-delay: calc(min(var(--i, 0), 8) * 35ms);
+}
+
+@keyframes jx-fade {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.jx-fade {
+  animation: jx-fade 150ms var(--jx-ease-out) both;
+}
+
+@keyframes jx-route-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.jx-route-enter {
+  animation: jx-route-enter 190ms var(--jx-ease-out) both;
+}
+
+/* Horizontal step transitions inside /new */
+@keyframes jx-slide-x-fwd {
+  0% {
+    opacity: 0;
+    transform: translate3d(20px, 0, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.jx-slide-x-fwd {
+  animation: jx-slide-x-fwd 180ms var(--jx-ease-out) both;
+}
+
+@keyframes jx-slide-x-back {
+  0% {
+    opacity: 0;
+    transform: translate3d(-20px, 0, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.jx-slide-x-back {
+  animation: jx-slide-x-back 180ms var(--jx-ease-out) both;
+}
+
+/* Slide down / exit for banners and filter bars */
+@keyframes jx-slide-down {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.jx-slide-down {
+  animation: jx-slide-down 180ms var(--jx-ease-out) both;
+}
+
+@keyframes jx-slide-down-exit {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0);
+  }
+}
+
+.jx-slide-down-exit {
+  animation: jx-slide-down-exit 140ms var(--jx-ease-in) forwards;
+}
+
+/* Compositor-only accordion reveal */
+@keyframes jx-accordion-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.jx-accordion-enter {
+  animation: jx-accordion-enter 180ms var(--jx-ease-out) both;
+}
+
+/* Spring pop for active icons, badges, checkmarks */
+@keyframes jx-pop {
+  0% {
+    opacity: 0.4;
+    transform: scale(0.86);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.jx-pop {
+  animation: jx-pop 200ms var(--jx-ease-spring) both;
+}
+
+@keyframes jx-icon-swap {
+  0% {
+    opacity: 0.4;
+    transform: scale(0.88);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.jx-icon-swap {
+  animation: jx-icon-swap 120ms var(--jx-ease-out);
+}
+
+/* SVG checkmark stroke draw */
+@keyframes jx-check-draw {
+  0% {
+    stroke-dashoffset: 28;
+    opacity: 0.2;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+.jx-check-draw {
+  stroke-dasharray: 28;
+  animation: jx-check-draw 260ms var(--jx-ease-out) both;
+}
+
+/* Chevron disclosure rotation */
+.jx-chevron {
+  transition: transform 200ms var(--jx-ease-out);
+}
+
+.jx-chevron[data-open='true'] {
+  transform: rotate(90deg);
+}
+
+/* Bottom sheets & backdrops */
+@keyframes jx-sheet-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.jx-sheet-enter {
+  animation: jx-sheet-enter 200ms var(--jx-ease-out) forwards;
+}
+
+@keyframes jx-sheet-exit {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 24px, 0);
+  }
+}
+
+.jx-sheet-exit {
+  animation: jx-sheet-exit 160ms var(--jx-ease-in) forwards;
+}
+
+@keyframes jx-backdrop-enter {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.jx-backdrop-enter {
+  animation: jx-backdrop-enter 180ms var(--jx-ease-out) forwards;
+}
+
+@keyframes jx-backdrop-exit {
+  0% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.jx-backdrop-exit {
+  animation: jx-backdrop-exit 150ms var(--jx-ease-in) forwards;
+}
+
+/* Toasts */
+@keyframes jx-toast-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -14px, 0) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.jx-toast-enter {
+  animation: jx-toast-enter 220ms var(--jx-ease-out) forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes jx-toast-exit {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0) scale(0.97);
+  }
+}
+
+.jx-toast-exit {
+  animation: jx-toast-exit 140ms var(--jx-ease-in) forwards;
+}
+
+/* One-shot error shake */
+@keyframes jx-shake {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  20% {
+    transform: translate3d(-6px, 0, 0);
+  }
+  40% {
+    transform: translate3d(5px, 0, 0);
+  }
+  60% {
+    transform: translate3d(-4px, 0, 0);
+  }
+  80% {
+    transform: translate3d(2px, 0, 0);
+  }
+}
+
+.jx-shake {
+  animation: jx-shake 360ms var(--jx-ease-out) both;
+}
+
+/* Shimmer (only allowed infinite GPU sweep along with spinners) */
+@keyframes jx-shimmer {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
+.jx-shimmer {
+  animation: jx-shimmer 1.6s ease-in-out infinite;
+  will-change: transform;
+}

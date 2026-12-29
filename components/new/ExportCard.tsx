@@ -663,8 +663,12 @@ export function ExportCard({
               className="w-full h-2.5 rounded-full bg-[var(--jx-surface-2)] overflow-hidden border border-[var(--jx-border)]"
             >
               <div
-                className="h-full jexra-gradient"
-                style={{ width: `${progressPct >= 100 ? 100 : Math.floor(progressPct / 5) * 5}%` }}
+                className="h-full w-full origin-left jexra-gradient transition-transform duration-200 ease-linear"
+                style={{
+                  transform: `scaleX(${
+                    (progressPct >= 100 ? 100 : Math.floor(progressPct / 5) * 5) / 100
+                  })`,
+                }}
               />
             </div>
             <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--jx-text-3)]">

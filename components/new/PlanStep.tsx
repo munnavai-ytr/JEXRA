@@ -245,10 +245,10 @@ export function PlanStep({
           </div>
           <div className="h-2 rounded-full bg-[var(--jx-surface-2)] overflow-hidden">
             <div
-              className={`h-full rounded-full transition-all duration-200 ${
+              className={`h-full w-full origin-left rounded-full transition-transform duration-200 ease-linear ${
                 overCap ? 'bg-rose-500' : 'bg-[var(--jx-accent)]'
               }`}
-              style={{ width: `${barPercent}%` }}
+              style={{ transform: `scaleX(${Math.max(0, Math.min(1, barPercent / 100))})` }}
             />
           </div>
           {overCap && (
@@ -480,7 +480,7 @@ export function PlanStep({
         </form>
 
         {lastChanges.length > 0 && (
-          <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3 space-y-1">
+          <div className="jx-fade rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3 space-y-1">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--jx-text-3)]">
               What changed
             </p>

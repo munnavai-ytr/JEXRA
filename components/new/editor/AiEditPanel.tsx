@@ -393,7 +393,7 @@ export function AiEditPanel({
       role="region"
       aria-label="AI Edit chat"
       onClick={(e) => e.stopPropagation()}
-      className="fixed inset-x-0 z-[45] flex flex-col bg-[var(--jx-surface)] border-t border-[var(--jx-border)] rounded-t-[16px] overflow-hidden md:left-auto md:right-0 md:bottom-0 md:w-[380px] md:max-h-none md:rounded-none md:border-t-0 md:border-l"
+      className="jx-video-zone jx-enter fixed inset-x-0 z-[45] flex flex-col bg-[var(--jx-surface)] border-t border-[var(--jx-border)] rounded-t-[16px] overflow-hidden md:left-auto md:right-0 md:bottom-0 md:w-[380px] md:max-h-none md:rounded-none md:border-t-0 md:border-l"
       style={
         vp.isDesktop
           ? {
