@@ -9,13 +9,17 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
+  Camera,
+  Captions,
   Check,
   Info,
+  Moon,
   MoreHorizontal,
   Send,
   Sparkles,
   Trash2,
   Undo2,
+  Wand2,
   X,
 } from 'lucide-react';
 import {
@@ -25,8 +29,9 @@ import {
   type EditSuggestionChip,
 } from '@/lib/edit';
 import type { ChangeSheetState } from '@/components/new/ChangeSheet';
-import { ChangeProgressSteps, ChangeSteps } from '@/components/new/ChangeSteps';
+import { ChangeSteps } from '@/components/new/ChangeSteps';
 import { PlanErrorCard } from '@/components/new/PlanErrorCard';
+import { AiEditProgress } from './AiEditProgress';
 
 const FIXED_STARTER_CHIPS: readonly EditSuggestionChip[] = [
   { id: 'starter-night', label: 'Make scene 3 night', prompt: 'Make scene 3 night' },
@@ -40,6 +45,19 @@ const FIXED_STARTER_CHIPS: readonly EditSuggestionChip[] = [
 
 const UNSUPPORTED_HELPER_LINE =
   'I can help with scene look, camera, lighting, captions and voice timing/volume.';
+
+function renderSuggestionIcon(chipId: string) {
+  if (chipId === 'starter-night') {
+    return <Moon className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />;
+  }
+  if (chipId === 'starter-camera') {
+    return <Camera className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />;
+  }
+  if (chipId === 'starter-captions') {
+    return <Captions className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />;
+  }
+  return <Wand2 className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />;
+}
 
 interface AiEditPanelProps {
   open: boolean;
@@ -96,12 +114,14 @@ export function AiEditPanel({
   const localTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const nearBottomRef = useRef<boolean>(true);
   const dragStartRef = useRef<{ y: number; t: number } | null>(null);
+  const applyingStartedAtRef = useRef<number | null>(null);
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [clarifyFreeText, setClarifyFreeText] = useState('');
   const [dragY, setDragY] = useState(0);
   const [dragging, setDragging] = useState(false);
+  const [applyingStartedAt, setApplyingStartedAt] = useState<number | null>(null);
   const [vp, setVp] = useState<{
     isDesktop: boolean;
     keyboardOffset: number;
@@ -111,6 +131,31 @@ export function AiEditPanel({
     keyboardOffset: 0,
     vvHeight: null,
   });
+
+  // Track applying start time while mounted so elapsed timer survives close/reopen
+  const applyingActive = activeState?.phase === 'applying';
+  useEffect(() => {
+    if (applyingActive) {
+      if (applyingStartedAtRef.current === null) {
+        const started = Date.now();
+        applyingStartedAtRef.current = started;
+        Promise.resolve().then(() => {
+          if (applyingStartedAtRef.current === started) {
+            setApplyingStartedAt(started);
+          }
+        });
+      }
+      return;
+    }
+    if (applyingStartedAtRef.current !== null) {
+      applyingStartedAtRef.current = null;
+      Promise.resolve().then(() => {
+        if (applyingStartedAtRef.current === null) {
+          setApplyingStartedAt(null);
+        }
+      });
+    }
+  }, [applyingActive]);
 
   // Merge fixed starter chips with up to 2 dynamic chips (excluding Redo scene / Regenerate all)
   const displayChips = useMemo(() => {
@@ -211,15 +256,37 @@ export function AiEditPanel({
 
   if (!open) return null;
 
-  // Identify the latest pending proposal id so live confirm/applying controls bind to it
+  // Identify latest proposal & latest pending proposal
   let livePendingProposalId: string | null = null;
+  let latestProposalStatus: ChatAiProposalItem['status'] | null = null;
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const entry = items[i];
-    if (entry.role === 'ai' && entry.kind === 'proposal' && entry.status === 'pending') {
-      livePendingProposalId = entry.id;
+    if (entry.role === 'ai' && entry.kind === 'proposal') {
+      if (latestProposalStatus === null) {
+        latestProposalStatus = entry.status;
+      }
+      if (livePendingProposalId === null && entry.status === 'pending') {
+        livePendingProposalId = entry.id;
+      }
+    }
+    if (latestProposalStatus !== null && livePendingProposalId !== null) {
       break;
     }
   }
+
+  const headerStatus: 'Working' | 'Done' | 'Ready' =
+    activeState?.phase === 'routing' || activeState?.phase === 'applying'
+      ? 'Working'
+      : !activeState && latestProposalStatus === 'applied'
+        ? 'Done'
+        : 'Ready';
+
+  const statusToneClass =
+    headerStatus === 'Working'
+      ? 'text-[var(--jx-accent)]'
+      : headerStatus === 'Done'
+        ? 'text-emerald-600 dark:text-emerald-400'
+        : 'text-[var(--jx-text-3)]';
 
   const inputLocked =
     busy ||
@@ -286,14 +353,14 @@ export function AiEditPanel({
           <button
             type="button"
             onClick={onCancelProposal}
-            className="min-h-[44px] rounded-[10px] bg-[var(--jx-page)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="jx-ai-tap h-9 rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
             Cancel
           </button>
           <button
             type="button"
             onClick={onApplyProposal}
-            className={`min-h-[44px] rounded-[10px] text-xs font-semibold jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+            className={`jx-ai-tap h-9 rounded-[10px] text-[12px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
               activeState.destructive
                 ? 'bg-rose-600 text-white'
                 : 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
@@ -307,19 +374,19 @@ export function AiEditPanel({
 
     if (isLivePending && activeState?.phase === 'applying') {
       return (
-        <div className="space-y-2 pt-1">
-          <ChangeProgressSteps
+        <div className="space-y-2.5 pt-0.5">
+          <AiEditProgress
             steps={activeState.steps}
             activeStepIndex={activeState.activeStepIndex}
             completedSteps={activeState.completedSteps}
             statusDetail={activeState.statusDetail}
             retryNotice={activeState.retryNotice}
-            compact
+            startedAt={applyingStartedAt}
           />
           <button
             type="button"
             onClick={onCancelActive}
-            className="w-full min-h-[44px] rounded-[10px] bg-[var(--jx-page)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="jx-ai-tap w-full h-9 rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
             Cancel
           </button>
@@ -330,8 +397,8 @@ export function AiEditPanel({
     if (item.status === 'applied') {
       const canShowUndo = Boolean(item.undoable) && undoCount > 0;
       return (
-        <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--jx-border)]">
-          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-500">
+        <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--jx-border)]">
+          <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-emerald-600 dark:text-emerald-400">
             <Check className="w-3.5 h-3.5" />
             <span>Applied</span>
           </span>
@@ -340,7 +407,7 @@ export function AiEditPanel({
               type="button"
               disabled={busy}
               onClick={onUndo}
-              className="min-h-[36px] px-2.5 rounded-[8px] bg-[var(--jx-page)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              className="jx-ai-tap h-9 px-2.5 rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
               <Undo2 className="w-3.5 h-3.5" />
               <span>Undo</span>
@@ -352,7 +419,7 @@ export function AiEditPanel({
 
     if (item.status === 'cancelled') {
       return (
-        <p className="text-[11px] text-[var(--jx-text-3)] pt-1 border-t border-[var(--jx-border)]">
+        <p className="text-[11px] text-[var(--jx-text-3)] pt-1.5 border-t border-[var(--jx-border)]">
           Cancelled
         </p>
       );
@@ -360,7 +427,7 @@ export function AiEditPanel({
 
     if (item.status === 'superseded') {
       return (
-        <p className="text-[11px] text-[var(--jx-text-3)] pt-1 border-t border-[var(--jx-border)]">
+        <p className="text-[11px] text-[var(--jx-text-3)] pt-1.5 border-t border-[var(--jx-border)]">
           Replaced by newer request
         </p>
       );
@@ -368,7 +435,7 @@ export function AiEditPanel({
 
     if (item.status === 'failed') {
       return (
-        <p className="text-[11px] text-rose-500 pt-1 border-t border-[var(--jx-border)]">
+        <p className="text-[11px] text-rose-500 pt-1.5 border-t border-[var(--jx-border)]">
           Not applied
         </p>
       );
@@ -377,7 +444,7 @@ export function AiEditPanel({
     // Orphans if reloaded with a stale pending status without an active live proposal
     if (!isLivePending) {
       return (
-        <p className="text-[11px] text-[var(--jx-text-3)] pt-1 border-t border-[var(--jx-border)]">
+        <p className="text-[11px] text-[var(--jx-text-3)] pt-1.5 border-t border-[var(--jx-border)]">
           Expired — ask again to apply
         </p>
       );
@@ -393,7 +460,7 @@ export function AiEditPanel({
       role="region"
       aria-label="AI Edit chat"
       onClick={(e) => e.stopPropagation()}
-      className="fixed inset-x-0 z-[45] flex flex-col bg-[var(--jx-surface)] border-t border-[var(--jx-border)] rounded-t-[16px] overflow-hidden md:left-auto md:right-0 md:bottom-0 md:w-[380px] md:max-h-none md:rounded-none md:border-t-0 md:border-l"
+      className="jx-ai jx-ai-panel fixed inset-x-0 z-[45] flex flex-col bg-[var(--jx-surface)] border-t border-[var(--jx-border)] rounded-t-[16px] overflow-hidden md:left-auto md:right-0 md:bottom-0 md:w-[380px] md:max-h-none md:rounded-none md:border-t-0 md:border-l"
       style={
         vp.isDesktop
           ? {
@@ -414,21 +481,28 @@ export function AiEditPanel({
         onPointerMove={handleDragMove}
         onPointerUp={handleDragEnd}
         onPointerCancel={handleDragEnd}
-        className="pt-2 pb-0.5 flex justify-center cursor-grab active:cursor-grabbing touch-none md:hidden shrink-0"
+        className="pt-2 pb-1 flex justify-center cursor-grab active:cursor-grabbing touch-none md:hidden shrink-0"
       >
-        <div className="w-9 h-1 rounded-full bg-[var(--jx-border)]" />
+        <div className="w-8 h-1 rounded-full bg-[var(--jx-border)]" />
       </div>
 
-      {/* Header — 48px */}
-      <header className="h-12 px-3 flex items-center justify-between gap-2 border-b border-[var(--jx-border)] shrink-0 relative">
-        <div className="flex items-center gap-2 min-w-0">
-          <Sparkles className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />
-          <h2 className="text-[14px] font-display font-semibold text-[var(--jx-text)] truncate">
-            AI Edit
-          </h2>
+      {/* Header */}
+      <header className="px-3 py-2 flex items-center justify-between gap-2 border-b border-[var(--jx-border)] shrink-0 relative">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-7 h-7 rounded-full bg-[var(--jx-accent)]/12 border border-[var(--jx-accent)]/25 flex items-center justify-center shrink-0">
+            <Sparkles className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+          </div>
+          <div className="min-w-0">
+            <h2 className="text-[13px] font-display font-semibold text-[var(--jx-text)] leading-tight truncate">
+              AI Edit
+            </h2>
+            <p className={`text-[11px] font-medium leading-tight ${statusToneClass}`}>
+              {headerStatus}
+            </p>
+          </div>
         </div>
 
-        <div className="flex items-center gap-0.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => {
@@ -437,7 +511,7 @@ export function AiEditPanel({
             }}
             aria-label="Chat options"
             aria-expanded={menuOpen}
-            className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-[10px] flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="jx-ai-tap w-9 h-9 rounded-[10px] flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
             <MoreHorizontal className="w-4 h-4" />
           </button>
@@ -445,14 +519,14 @@ export function AiEditPanel({
             type="button"
             onClick={onClose}
             aria-label="Close AI Edit"
-            className="w-11 h-11 min-w-[44px] min-h-[44px] -mr-1 rounded-[10px] flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="jx-ai-tap w-9 h-9 rounded-[10px] flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {menuOpen && (
-          <div className="absolute right-3 top-11 z-10 w-44 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-1">
+          <div className="absolute right-3 top-12 z-10 w-44 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-1">
             <button
               type="button"
               disabled={items.length === 0}
@@ -460,7 +534,7 @@ export function AiEditPanel({
                 setMenuOpen(false);
                 setConfirmClearOpen(true);
               }}
-              className="w-full min-h-[44px] px-3 rounded-[8px] flex items-center gap-2 text-xs font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface)] disabled:opacity-45"
+              className="jx-ai-tap w-full h-9 px-2.5 rounded-[8px] flex items-center gap-2 text-[12px] font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface)] disabled:opacity-45"
             >
               <Trash2 className="w-3.5 h-3.5 text-rose-500" />
               <span>Clear chat</span>
@@ -471,13 +545,13 @@ export function AiEditPanel({
 
       {/* Inline confirm clear banner */}
       {confirmClearOpen && (
-        <div className="px-3.5 py-2.5 bg-[var(--jx-surface-2)] border-b border-[var(--jx-border)] flex items-center justify-between gap-2 shrink-0">
-          <p className="text-xs text-[var(--jx-text)]">Clear saved chat history?</p>
-          <div className="flex items-center gap-1.5 shrink-0">
+        <div className="px-3 py-2 bg-[var(--jx-surface-2)] border-b border-[var(--jx-border)] flex items-center justify-between gap-2 shrink-0">
+          <p className="text-[12px] text-[var(--jx-text)]">Clear saved chat history?</p>
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setConfirmClearOpen(false)}
-              className="min-h-[36px] px-2.5 rounded-[8px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)]"
+              className="jx-ai-tap h-9 px-2.5 rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text-2)]"
             >
               Cancel
             </button>
@@ -487,7 +561,7 @@ export function AiEditPanel({
                 setConfirmClearOpen(false);
                 onClearChat();
               }}
-              className="min-h-[36px] px-2.5 rounded-[8px] bg-rose-600 text-white text-xs font-semibold"
+              className="jx-ai-tap h-9 px-2.5 rounded-[10px] bg-rose-600 text-white text-[12px] font-semibold"
             >
               Clear
             </button>
@@ -503,19 +577,14 @@ export function AiEditPanel({
           if (!el) return;
           nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
         }}
-        className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3.5 py-3 space-y-3"
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-3 space-y-2.5"
       >
         {!hasConversation ? (
-          <div className="space-y-3 pt-1">
-            <div className="flex items-start gap-2.5">
-              <div className="w-5 h-5 rounded-full flex items-center justify-center shrink-0 mt-0.5">
-                <Sparkles className="w-4 h-4 text-[var(--jx-accent)]" />
-              </div>
-              <p className="text-[14px] text-[var(--jx-text)] leading-relaxed">
-                Tell me what to change in your video.
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-2 pl-7">
+          <div className="jx-ai-msg space-y-2.5">
+            <p className="text-[13px] text-[var(--jx-text-2)] leading-relaxed px-0.5">
+              Tell me what to change in your video.
+            </p>
+            <div className="flex flex-col gap-[6px]">
               {displayChips.map((chip) => (
                 <button
                   key={chip.id}
@@ -525,9 +594,10 @@ export function AiEditPanel({
                     nearBottomRef.current = true;
                     onSubmitPrompt(chip.prompt);
                   }}
-                  className="min-h-[40px] px-3 py-1.5 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] hover:border-[var(--jx-accent)]/50 disabled:opacity-45 text-left jx-press"
+                  className="jx-ai-tap-row w-full h-10 px-3 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] hover:border-[var(--jx-accent)]/45 text-[12px] font-medium text-[var(--jx-text)] flex items-center gap-2 text-left disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                 >
-                  {chip.label}
+                  {renderSuggestionIcon(chip.id)}
+                  <span className="truncate">{chip.label}</span>
                 </button>
               ))}
             </div>
@@ -537,8 +607,8 @@ export function AiEditPanel({
             {items.map((item) => {
               if (item.role === 'user') {
                 return (
-                  <div key={item.id} className="flex justify-end">
-                    <div className="max-w-[85%] rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2 text-[14px] text-[var(--jx-text)] leading-relaxed break-words">
+                  <div key={item.id} className="jx-ai-msg flex justify-end">
+                    <div className="max-w-[85%] rounded-[12px] bg-[var(--jx-accent)]/12 border border-[var(--jx-accent)]/25 px-3 py-2 text-[13px] text-[var(--jx-text)] leading-relaxed break-words">
                       {item.text}
                     </div>
                   </div>
@@ -547,29 +617,29 @@ export function AiEditPanel({
 
               if (item.kind === 'text') {
                 return (
-                  <div key={item.id} className="flex items-start gap-2.5">
-                    <div className="w-5 h-5 flex items-center justify-center shrink-0 mt-0.5">
-                      <Sparkles className="w-4 h-4 text-[var(--jx-accent)]" />
+                  <div key={item.id} className="jx-ai-msg flex items-start gap-2">
+                    <div className="w-5 h-5 rounded-full bg-[var(--jx-accent)]/10 border border-[var(--jx-accent)]/20 flex items-center justify-center shrink-0 mt-0.5">
+                      <Sparkles className="w-3 h-3 text-[var(--jx-accent)]" />
                     </div>
-                    <p className="text-[14px] text-[var(--jx-text)] leading-relaxed break-words min-w-0">
+                    <div className="flex-1 min-w-0 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2.5 text-[13px] text-[var(--jx-text)] leading-relaxed break-words">
                       {item.text}
-                    </p>
+                    </div>
                   </div>
                 );
               }
 
               if (item.kind === 'notice') {
                 return (
-                  <div key={item.id} className="flex items-start gap-2.5">
-                    <div className="w-5 h-5 flex items-center justify-center shrink-0 mt-0.5">
+                  <div key={item.id} className="jx-ai-msg flex items-start gap-2">
+                    <div className="w-5 h-5 rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0 mt-0.5">
                       <Info
-                        className={`w-4 h-4 ${
+                        className={`w-3 h-3 ${
                           item.tone === 'warn' ? 'text-amber-500' : 'text-[var(--jx-text-2)]'
                         }`}
                       />
                     </div>
                     <div
-                      className={`flex-1 min-w-0 rounded-[10px] px-3 py-2 text-[13px] leading-relaxed ${
+                      className={`flex-1 min-w-0 rounded-[12px] px-3 py-2.5 text-[13px] leading-relaxed ${
                         item.tone === 'warn'
                           ? 'bg-amber-500/10 border border-amber-500/30 text-[var(--jx-text)]'
                           : 'bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text-2)]'
@@ -587,17 +657,17 @@ export function AiEditPanel({
                 (activeState?.phase === 'confirm' || activeState?.phase === 'applying');
 
               return (
-                <div key={item.id} className="flex items-start gap-2.5">
-                  <div className="w-5 h-5 flex items-center justify-center shrink-0 mt-0.5">
-                    <Sparkles className="w-4 h-4 text-[var(--jx-accent)]" />
+                <div key={item.id} className="jx-ai-msg flex items-start gap-2">
+                  <div className="w-5 h-5 rounded-full bg-[var(--jx-accent)]/10 border border-[var(--jx-accent)]/20 flex items-center justify-center shrink-0 mt-0.5">
+                    <Sparkles className="w-3 h-3 text-[var(--jx-accent)]" />
                   </div>
                   <div className="flex-1 min-w-0 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3 space-y-2.5">
                     <div className="space-y-0.5">
-                      <p className="text-[14px] font-semibold text-[var(--jx-text)] leading-snug">
+                      <p className="text-[13px] font-semibold text-[var(--jx-text)] leading-snug">
                         {item.title}
                       </p>
                       {item.summary && item.summary !== item.title && (
-                        <p className="text-xs text-[var(--jx-text-2)] leading-relaxed">
+                        <p className="text-[12px] text-[var(--jx-text-2)] leading-relaxed">
                           {item.summary}
                         </p>
                       )}
@@ -628,18 +698,25 @@ export function AiEditPanel({
 
             {/* Live active non-proposal states from ChangeSheetState */}
             {activeState?.phase === 'routing' && (
-              <div className="flex items-start gap-2.5">
-                <div className="w-5 h-5 flex items-center justify-center shrink-0 mt-0.5">
-                  <Sparkles className="w-4 h-4 text-[var(--jx-accent)]" />
+              <div className="jx-ai-msg flex items-start gap-2">
+                <div className="w-5 h-5 rounded-full bg-[var(--jx-accent)]/10 border border-[var(--jx-accent)]/20 flex items-center justify-center shrink-0 mt-0.5">
+                  <Sparkles className="w-3 h-3 text-[var(--jx-accent)]" />
                 </div>
                 <div className="flex-1 min-w-0 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2.5 flex items-center justify-between gap-2">
-                  <span className="text-[13px] text-[var(--jx-text-2)]">
-                    Reading your request…
-                  </span>
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="inline-flex items-center gap-1 shrink-0" aria-hidden="true">
+                      <span className="jx-ai-dot w-1.5 h-1.5 rounded-full bg-[var(--jx-accent)]" />
+                      <span className="jx-ai-dot w-1.5 h-1.5 rounded-full bg-[var(--jx-accent)]" />
+                      <span className="jx-ai-dot w-1.5 h-1.5 rounded-full bg-[var(--jx-accent)]" />
+                    </span>
+                    <span className="text-[13px] text-[var(--jx-text-2)] truncate">
+                      Reading your request
+                    </span>
+                  </div>
                   <button
                     type="button"
                     onClick={onCancelActive}
-                    className="min-h-[36px] px-2.5 rounded-[8px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text)] shrink-0"
+                    className="jx-ai-tap h-9 px-2.5 rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text)] shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                   >
                     Cancel
                   </button>
@@ -648,23 +725,23 @@ export function AiEditPanel({
             )}
 
             {activeState?.phase === 'clarify' && (
-              <div className="flex items-start gap-2.5">
-                <div className="w-5 h-5 flex items-center justify-center shrink-0 mt-0.5">
-                  <Sparkles className="w-4 h-4 text-[var(--jx-accent)]" />
+              <div className="jx-ai-msg flex items-start gap-2">
+                <div className="w-5 h-5 rounded-full bg-[var(--jx-accent)]/10 border border-[var(--jx-accent)]/20 flex items-center justify-center shrink-0 mt-0.5">
+                  <Sparkles className="w-3 h-3 text-[var(--jx-accent)]" />
                 </div>
                 <div className="flex-1 min-w-0 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3 space-y-2.5">
-                  <p className="text-[14px] font-medium text-[var(--jx-text)] leading-relaxed">
+                  <p className="text-[13px] font-medium text-[var(--jx-text)] leading-relaxed">
                     {activeState.intent.question || 'Which change did you mean?'}
                   </p>
 
                   {activeState.intent.options && activeState.intent.options.length > 0 && (
-                    <div className="space-y-1.5">
+                    <div className="space-y-2">
                       {activeState.intent.options.map((opt) => (
                         <button
                           key={opt}
                           type="button"
                           onClick={() => onClarifyAnswer(opt)}
-                          className="w-full min-h-[44px] rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] hover:border-[var(--jx-accent)]/60 px-3 py-2 text-left text-xs font-medium text-[var(--jx-text)] jx-press"
+                          className="jx-ai-tap w-full min-h-[36px] rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] hover:border-[var(--jx-accent)]/55 px-3 py-1.5 text-left text-[12px] font-medium text-[var(--jx-text)]"
                         >
                           {opt}
                         </button>
@@ -672,7 +749,7 @@ export function AiEditPanel({
                     </div>
                   )}
 
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-2 pt-0.5">
                     <input
                       type="text"
                       maxLength={200}
@@ -686,8 +763,8 @@ export function AiEditPanel({
                           onClarifyAnswer(ans);
                         }
                       }}
-                      placeholder="Or type your answer…"
-                      className="flex-1 min-w-0 min-h-[44px] rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3 text-xs text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                      placeholder="Or type your answer..."
+                      className="flex-1 min-w-0 h-9 rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] px-2.5 text-[13px] text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                     />
                     <button
                       type="button"
@@ -699,7 +776,7 @@ export function AiEditPanel({
                         onClarifyAnswer(ans);
                       }}
                       aria-label="Send clarification"
-                      className="min-h-[44px] px-3 rounded-[10px] bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-xs font-semibold disabled:opacity-40"
+                      className="jx-ai-tap h-9 px-3 rounded-[10px] bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[12px] font-semibold disabled:opacity-40"
                     >
                       Send
                     </button>
@@ -708,7 +785,7 @@ export function AiEditPanel({
                   <button
                     type="button"
                     onClick={onCancelProposal}
-                    className="min-h-[36px] text-xs text-[var(--jx-text-3)] hover:text-[var(--jx-text)]"
+                    className="jx-ai-tap h-9 px-1 text-[12px] text-[var(--jx-text-3)] hover:text-[var(--jx-text)]"
                   >
                     Cancel
                   </button>
@@ -717,9 +794,9 @@ export function AiEditPanel({
             )}
 
             {activeState?.phase === 'confirm' && activeState.plan.blocked && (
-              <div className="flex items-start gap-2.5">
-                <div className="w-5 h-5 flex items-center justify-center shrink-0 mt-0.5">
-                  <Sparkles className="w-4 h-4 text-[var(--jx-accent)]" />
+              <div className="jx-ai-msg flex items-start gap-2">
+                <div className="w-5 h-5 rounded-full bg-[var(--jx-accent)]/10 border border-[var(--jx-accent)]/20 flex items-center justify-center shrink-0 mt-0.5">
+                  <Sparkles className="w-3 h-3 text-[var(--jx-accent)]" />
                 </div>
                 <div className="flex-1 min-w-0 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3 space-y-2 text-[13px] text-[var(--jx-text)] leading-relaxed">
                   {activeState.intent.action === 'unsupported' ? (
@@ -729,7 +806,7 @@ export function AiEditPanel({
                           activeState.intent.reason ||
                           "This change isn't supported yet."}
                       </p>
-                      <p className="text-xs text-[var(--jx-text-2)]">{UNSUPPORTED_HELPER_LINE}</p>
+                      <p className="text-[12px] text-[var(--jx-text-2)]">{UNSUPPORTED_HELPER_LINE}</p>
                     </>
                   ) : activeState.plan.title === 'Nothing changed' ? (
                     <p>
@@ -745,7 +822,7 @@ export function AiEditPanel({
                   <button
                     type="button"
                     onClick={onDismissBlockedOrError}
-                    className="min-h-[36px] px-2.5 rounded-[8px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-medium text-[var(--jx-text-2)]"
+                    className="jx-ai-tap h-9 px-3 rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text-2)]"
                   >
                     OK
                   </button>
@@ -754,13 +831,13 @@ export function AiEditPanel({
             )}
 
             {activeState?.phase === 'error' && (
-              <div className="flex items-start gap-2.5">
-                <div className="w-5 h-5 flex items-center justify-center shrink-0 mt-0.5">
-                  <Sparkles className="w-4 h-4 text-rose-500" />
+              <div className="jx-ai-msg flex items-start gap-2">
+                <div className="w-5 h-5 rounded-full bg-rose-500/12 border border-rose-500/25 flex items-center justify-center shrink-0 mt-0.5">
+                  <Sparkles className="w-3 h-3 text-rose-500" />
                 </div>
                 <div className="flex-1 min-w-0 space-y-2">
                   {activeState.completedSteps > 0 && (
-                    <p className="text-xs text-[var(--jx-text-2)] rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2">
+                    <p className="text-[12px] text-[var(--jx-text-2)] rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2">
                       Finished {activeState.completedSteps} step
                       {activeState.completedSteps === 1 ? '' : 's'} — those changes are saved.
                     </p>
@@ -785,7 +862,7 @@ export function AiEditPanel({
 
       {/* Horizontal suggestion strip once messages exist */}
       {hasConversation && displayChips.length > 0 && (
-        <div className="shrink-0 px-3 pt-1.5 pb-1 border-t border-[var(--jx-border)] flex items-center gap-1.5 overflow-x-auto">
+        <div className="shrink-0 px-3 py-1 border-t border-[var(--jx-border)] flex items-center gap-2 overflow-x-auto">
           {displayChips.map((chip) => (
             <button
               key={chip.id}
@@ -795,7 +872,7 @@ export function AiEditPanel({
                 nearBottomRef.current = true;
                 onSubmitPrompt(chip.prompt);
               }}
-              className="min-h-[36px] px-2.5 rounded-[8px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[11px] font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:border-[var(--jx-accent)]/50 whitespace-nowrap shrink-0 disabled:opacity-45"
+              className="jx-ai-tap h-9 px-2.5 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:border-[var(--jx-accent)]/45 whitespace-nowrap shrink-0 disabled:opacity-45"
             >
               {chip.label}
             </button>
@@ -803,7 +880,7 @@ export function AiEditPanel({
         </div>
       )}
 
-      {/* Input row (no mic) */}
+      {/* Input bar (textarea + send button inside one rounded bar) */}
       <div
         className="shrink-0 px-3 pt-2 border-t border-[var(--jx-border)] bg-[var(--jx-surface)]"
         style={{
@@ -814,9 +891,9 @@ export function AiEditPanel({
         }}
       >
         {disabledEditReason && (
-          <p className="text-[11px] text-[var(--jx-text-3)] pb-1">{disabledEditReason}</p>
+          <p className="text-[11px] text-[var(--jx-text-3)] pb-1.5">{disabledEditReason}</p>
         )}
-        <div className="flex items-end gap-2">
+        <div className="flex items-end gap-1.5 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] pl-3 pr-1.5 py-1 focus-within:border-[var(--jx-accent)]/60 focus-within:ring-2 focus-within:ring-[var(--jx-accent)]/25">
           <textarea
             ref={localTextareaRef}
             rows={1}
@@ -825,22 +902,22 @@ export function AiEditPanel({
             maxLength={EDIT_LIMITS.maxRequestChars}
             onChange={(e) => onDraftChange(e.target.value)}
             onKeyDown={handleTextareaKeyDown}
-            placeholder="Ask anything…"
+            placeholder="Ask anything..."
             aria-label="Ask AI to edit your video"
-            className="flex-1 min-w-0 min-h-[40px] max-h-[104px] resize-none rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2 text-[14px] text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] leading-snug"
+            className="flex-1 min-w-0 min-h-[40px] max-h-[104px] resize-none bg-transparent border-0 py-2 text-[14px] text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] disabled:opacity-50 focus:outline-none leading-snug"
           />
           <button
             type="button"
             disabled={!canSend}
             onClick={submitDraft}
             aria-label="Send edit request"
-            className={`w-11 h-11 min-w-[44px] min-h-[44px] rounded-[10px] flex items-center justify-center shrink-0 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+            className={`jx-ai-tap-send w-[34px] h-[34px] mb-[3px] rounded-[9px] flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
               canSend
                 ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
-                : 'bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text-3)] opacity-55'
+                : 'bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[var(--jx-text-3)] opacity-55'
             }`}
           >
-            <Send className="w-4 h-4" />
+            <Send className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>

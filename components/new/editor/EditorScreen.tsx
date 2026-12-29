@@ -466,7 +466,7 @@ export function EditorScreen({
           }}
           aria-label={aiPanelOpen ? 'Close AI Edit' : 'Open AI Edit'}
           aria-expanded={aiPanelOpen}
-          className="absolute right-3 bottom-3 w-10 h-10 rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text)] flex items-center justify-center jx-press z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] before:content-[''] before:absolute before:-inset-0.5"
+          className="absolute right-3 bottom-3 w-10 h-10 rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-accent)]/45 hover:border-[var(--jx-accent)]/70 text-[var(--jx-text)] flex items-center justify-center jx-press z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] before:content-[''] before:absolute before:-inset-0.5"
         >
           <Sparkles className="w-4 h-4" />
           {showAiPendingDot && (
