@@ -283,7 +283,7 @@ export function ProfileView() {
           });
           addToast({
             type: 'warning',
-            title: 'Duplicated locally (unsynced)',
+            title: 'Duplicated locally (waiting to sync)',
             message: res.error.formatted,
           });
         } else {

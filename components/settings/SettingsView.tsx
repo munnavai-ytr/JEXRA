@@ -11,6 +11,7 @@ import {
   ChevronUp,
   Copy,
   Film,
+  Gauge,
   HardDrive,
   Images,
   KeyRound,
@@ -19,7 +20,6 @@ import {
   Loader2,
   Palette,
   Shield,
-  ShieldAlert,
   Smartphone,
 } from 'lucide-react';
 import {
@@ -56,11 +56,6 @@ import {
 } from '@/lib/connections/useConnectionsStore';
 import { usePacksStore } from '@/lib/packs/usePacksStore';
 import { sanitizeReturnPath } from '@/lib/connections/redirect';
-import {
-  applySafeGfxToDocument,
-  readSafeGfxMode,
-  writeSafeGfxMode,
-} from '@/lib/gfx/safeMode';
 import {
   readTimelineThumbsEnabled,
   writeTimelineThumbsEnabled,
@@ -100,7 +95,7 @@ const SUB_SCREEN_META: Record<SubScreenId, { title: string; subtitle?: string }>
   keys: { title: 'API Keys', subtitle: 'Encrypted keys and default models on this device' },
   connected: { title: 'Connected', subtitle: 'External voice and creative services' },
   packs: { title: 'Video types', subtitle: 'Style and structure guides for planning and directing' },
-  video: { title: 'Video defaults', subtitle: 'Resolution, frame rate, and device mode' },
+  video: { title: 'Video defaults', subtitle: 'Resolution and frame rate' },
   appearance: { title: 'Appearance', subtitle: 'Theme on this device' },
   storage: { title: 'Data & Storage', subtitle: 'Local cache, sync, and app install' },
   diagnostics: { title: 'Diagnostics', subtitle: 'Image source test' },
@@ -157,7 +152,6 @@ export function SettingsView() {
   const [authUserId, setAuthUserId] = useState<string | null>(null);
   const [unsyncedLocalCount, setUnsyncedLocalCount] = useState(0);
   const [developerOpen, setDeveloperOpen] = useState(false);
-  const [safeGfx, setSafeGfx] = useState<boolean>(() => readSafeGfxMode());
   const [timelineThumbs, setTimelineThumbs] = useState<boolean>(() =>
     readTimelineThumbsEnabled()
   );
@@ -345,19 +339,14 @@ export function SettingsView() {
     });
   };
 
-  const handleToggleSafeGfx = (next: boolean) => {
-    setSafeGfx(next);
-    writeSafeGfxMode(next);
-    applySafeGfxToDocument(next);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new Event('jexra:safegfx'));
-    }
+  const handleTogglePerformanceMode = (next: boolean) => {
+    updateSettings({ lowEndMode: next });
     addToast({
       type: 'success',
-      title: next ? 'Safe graphics mode enabled' : 'Safe graphics mode disabled',
+      title: next ? 'Performance mode on' : 'Performance mode off',
       message: next
-        ? 'Animations, blur effects, and live preview loop are turned off.'
-        : 'Standard preview playback restored.',
+        ? 'Smoother on weak phones. You can turn it off any time.'
+        : 'Full quality preview restored.',
     });
   };
 
@@ -513,7 +502,7 @@ export function SettingsView() {
   const displayedUserId = authUserId || user?.id || '';
 
   const videoSummaryValue = `${settings.defaultResolution} · ${settings.defaultFps}fps${
-    settings.lowEndMode ? ' · Low-end' : ''
+    settings.lowEndMode ? ' · Performance mode' : ''
   }`;
 
   const themeLabel =
@@ -653,21 +642,28 @@ export function SettingsView() {
           >
             <div className="flex items-center gap-3 min-w-0 flex-1">
               <div className="w-8 h-8 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0">
-                <ShieldAlert className="w-4 h-4 text-[var(--jx-accent)]" />
+                <Gauge className="w-4 h-4 text-[var(--jx-accent)]" />
               </div>
               <div className="min-w-0">
-                <p className="text-sm font-medium text-[var(--jx-text)] leading-[1.4]">
-                  Safe graphics mode
-                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-sm font-medium text-[var(--jx-text)] leading-[1.4]">
+                    Performance mode
+                  </p>
+                  {settings.lowEndAutoDetected && (
+                    <span className="px-2 py-0.5 rounded-md bg-[var(--jx-accent)]/15 text-[10px] font-semibold text-[var(--jx-accent)]">
+                      Auto-detected
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-[var(--jx-text-2)] leading-[1.4]">
-                  Turn on if the screen flickers or shows stripes.
+                  Turn on if your phone lags, flickers or shows stripes. Blur is turned off, video screens stay still, and the 3D preview pauses while voice is created or the video is exported.
                 </p>
               </div>
             </div>
             <SpringSwitch
-              checked={safeGfx}
-              onChange={handleToggleSafeGfx}
-              ariaLabel="Safe graphics mode"
+              checked={settings.lowEndMode}
+              onChange={handleTogglePerformanceMode}
+              ariaLabel="Performance mode"
             />
           </div>
           <div
@@ -704,7 +700,7 @@ export function SettingsView() {
             value={
               storageInfo
                 ? `${formatBytes(storageInfo.usedBytes)}${
-                    unsyncedLocalCount > 0 ? ` · ${unsyncedLocalCount} unsynced` : ''
+                    unsyncedLocalCount > 0 ? ` · ${unsyncedLocalCount} waiting to sync` : ''
                   }`
                 : 'Calculating...'
             }
@@ -919,7 +915,7 @@ export function SettingsView() {
               </div>
             </SettingsGroup>
 
-            <SettingsGroup label="Frame Rate (FPS)">
+            <SettingsGroup label="Frame rate">
               <div role="listitem" className="p-4">
                 <div className="grid grid-cols-2 gap-2.5" role="radiogroup" aria-label="Default frame rate">
                   {([24, 30] as VideoFps[]).map((fps) => {
@@ -942,31 +938,6 @@ export function SettingsView() {
                     );
                   })}
                 </div>
-              </div>
-            </SettingsGroup>
-
-            <SettingsGroup label="Performance">
-              <div role="listitem" className="px-4 py-3.5 flex items-center justify-between gap-4">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <p className="text-sm font-medium text-[var(--jx-text)] leading-[1.45]">
-                      Low-End Device Mode
-                    </p>
-                    {settings.lowEndAutoDetected && (
-                      <span className="px-2 py-0.5 rounded-md bg-[var(--jx-accent)]/15 text-[10px] font-semibold text-[var(--jx-accent)]">
-                        Auto-detected
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-[var(--jx-text-2)] leading-[1.45] mt-0.5">
-                    Caps resolution to 720p / 24fps and reduces blur &amp; heavy motion
-                  </p>
-                </div>
-                <SpringSwitch
-                  checked={settings.lowEndMode}
-                  onChange={(next) => updateSettings({ lowEndMode: next })}
-                  ariaLabel="Low-End Device Mode"
-                />
               </div>
             </SettingsGroup>
           </div>
@@ -1028,7 +999,7 @@ export function SettingsView() {
             <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 sm:p-5 space-y-4">
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-xs font-mono tabular-nums text-[var(--jx-text-2)]">
-                  <span>IndexedDB Usage</span>
+                  <span>Storage used</span>
                   <span>
                     {storageInfo
                       ? `${formatBytes(storageInfo.usedBytes)}${
@@ -1047,7 +1018,7 @@ export function SettingsView() {
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--jx-border)]">
                 <div className="flex items-center gap-2 text-xs text-[var(--jx-text-2)]">
-                  <span>Unsynced projects:</span>
+                  <span>Waiting to sync:</span>
                   <span className="px-2 py-0.5 rounded-md bg-[var(--jx-surface-2)] font-mono text-[var(--jx-text)]">
                     {unsyncedLocalCount}
                   </span>
@@ -1070,7 +1041,7 @@ export function SettingsView() {
                 </div>
                 <div>
                   <p className="text-sm font-medium text-[var(--jx-text)] leading-[1.4]">
-                    Install App (PWA)
+                    Install app
                   </p>
                   <p className="text-xs text-[var(--jx-text-2)] leading-[1.4]">
                     Run JEXRA offline from your home screen

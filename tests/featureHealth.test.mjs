@@ -65,8 +65,8 @@ test('runFeatureHealthChecks isolates failures, enforces timeouts, and formats r
   assert.match(report.rows.find((r) => r.id === 'hang_probe')?.reason ?? '', /Timed out/);
 
   const text = formatFeatureHealthReport(report);
-  assert.match(text, /✓ Fast check/);
+  assert.match(text, /OK Fast check/);
   assert.match(text, /! Warn check/);
-  assert.match(text, /✗ Crash check/);
+  assert.match(text, /FAIL Crash check/);
   assert.match(text, /Last errors:/);
 });

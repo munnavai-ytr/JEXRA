@@ -155,7 +155,7 @@ export function ConnectedServicesScreen({
           setElevenLabsProblem({
             message:
               cap.reason === 'rest_rejected_token'
-                ? 'ElevenLabs rejected your sign-in token. Try signing in again or use an API key.'
+                ? 'ElevenLabs rejected your sign-in. Try signing in again or use an API key.'
                 : 'Could not verify your ElevenLabs connection right now.',
             details: `${cap.reason}${cap.status ? ` (HTTP ${cap.status})` : ''}`,
           });

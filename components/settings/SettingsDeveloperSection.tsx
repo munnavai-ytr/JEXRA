@@ -20,11 +20,6 @@ import {
   getWebGLContextsAlive,
   isPreviewSleepingNow,
 } from '@/lib/render3d';
-import { readSafeGfxMode } from '@/lib/gfx/safeMode';
-import {
-  readPreviewSleepEnabled,
-  writePreviewSleepEnabled,
-} from '@/lib/gfx/previewSleepPref';
 import {
   readAdvancedPreviewEnabled,
   writeAdvancedPreviewEnabled,
@@ -48,24 +43,24 @@ export function SettingsDeveloperSection({
   onSessionStatusChange: (status: string) => void;
 }) {
   const lastSaveError = useAppStore((s) => s.lastSaveError);
+  const performanceMode = useAppStore((s) => s.settings.lowEndMode);
   const addToast = useAppStore((s) => s.addToast);
 
-  const safeGfx = readSafeGfxMode();
-  const [previewSleep, setPreviewSleep] = useState<boolean>(() => readPreviewSleepEnabled());
   const [advancedPreview, setAdvancedPreview] = useState<boolean>(() =>
     readAdvancedPreviewEnabled()
   );
   const [gfxCopied, setGfxCopied] = useState(false);
 
   const graphicsText = useMemo(() => {
-    const snap = collectBrowserGraphicsInfo(getContextEventCounts(), safeGfx);
+    const snap = collectBrowserGraphicsInfo(getContextEventCounts(), performanceMode);
     return formatGraphicsInfo({
       ...snap,
-      previewSleepEnabled: previewSleep,
+      performanceModeEnabled: performanceMode,
+      previewSleepEnabled: performanceMode,
       previewSleeping: isPreviewSleepingNow(),
       webglContextsAlive: getWebGLContextsAlive(),
     });
-  }, [safeGfx, previewSleep]);
+  }, [performanceMode]);
 
   const [testingInsert, setTestingInsert] = useState(false);
   const [testInsertResult, setTestInsertResult] = useState<{
@@ -73,21 +68,6 @@ export function SettingsDeveloperSection({
     message: string;
     code?: string;
   } | null>(null);
-
-  const handleTogglePreviewSleep = (next: boolean) => {
-    setPreviewSleep(next);
-    writePreviewSleepEnabled(next);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new Event('jexra:previewsleep'));
-    }
-    addToast({
-      type: 'success',
-      title: next ? 'Preview GPU sleep enabled' : 'Preview GPU sleep disabled',
-      message: next
-        ? '3D preview pauses and frees GPU memory during AI voice and export.'
-        : '3D preview stays mounted while busy.',
-    });
-  };
 
   const handleToggleAdvancedPreview = (next: boolean) => {
     setAdvancedPreview(next);
@@ -146,27 +126,6 @@ export function SettingsDeveloperSection({
   return (
     <div className="px-4 pb-4 pt-3 border-t border-[var(--jx-border)] space-y-3.5">
       <FeatureHealthPanel />
-
-      {/* Preview GPU sleep (admin only, default ON) */}
-      <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-3 flex items-center justify-between gap-3">
-        <div className="flex items-start gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] flex items-center justify-center shrink-0 mt-0.5">
-            <Cpu className="w-4 h-4 text-[var(--jx-accent)]" />
-          </div>
-          <div className="min-w-0">
-            <p className="text-xs font-semibold text-[var(--jx-text)]">Preview GPU sleep</p>
-            <p className="text-[11px] text-[var(--jx-text-2)] leading-relaxed mt-0.5">
-              Replaces the 3D preview with a still poster while generating AI voice, choosing a
-              voice, or exporting to reduce GPU memory pressure.
-            </p>
-          </div>
-        </div>
-        <SpringSwitch
-          checked={previewSleep}
-          onChange={handleTogglePreviewSleep}
-          ariaLabel="Preview GPU sleep"
-        />
-      </div>
 
       {/* Advanced preview controls (visible to everyone, default OFF) */}
       <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-3 flex items-center justify-between gap-3">

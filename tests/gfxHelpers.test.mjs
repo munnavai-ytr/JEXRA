@@ -90,7 +90,8 @@ test('parseBrowserFamily and formatGraphicsInfo format device and GPU diagnostic
     safeModeEnabled: true,
   });
 
-  assert.match(text, /Safe graphics mode: ON/);
+  assert.match(text, /Performance mode: ON/);
+  assert.match(text, /Safe graphics: ON/);
   assert.match(text, /Chrome 135\.0\.0\.0/);
   assert.match(text, /Mali-G715/);
   assert.match(text, /MAX_TEXTURE_SIZE=16384/);

@@ -16,6 +16,7 @@ export interface GraphicsInfoSnapshot {
   contextLostCount: number;
   contextRestoredCount: number;
   safeModeEnabled: boolean;
+  performanceModeEnabled?: boolean;
   previewSleepEnabled?: boolean;
   previewSleeping?: boolean;
   webglContextsAlive?: number;
@@ -61,8 +62,11 @@ export function formatGraphicsInfo(snap: GraphicsInfoSnapshot): string {
       : 'n/a';
   const dpr = Number.isFinite(snap.devicePixelRatio) ? snap.devicePixelRatio.toFixed(2) : 'n/a';
 
+  const perfOn = snap.performanceModeEnabled ?? snap.safeModeEnabled;
+
   return [
-    `Safe graphics mode: ${snap.safeModeEnabled ? 'ON' : 'OFF'}`,
+    `Performance mode: ${perfOn ? 'ON' : 'OFF'}`,
+    `Safe graphics: ${snap.safeModeEnabled ? 'ON' : 'OFF'}`,
     `Browser: ${browser}`,
     `Hardware: memory=${mem}, cores=${cores}, dpr=${dpr}, screen=${snap.screenWidth}x${snap.screenHeight}`,
     `WebGL2: ${snap.webgl2Supported ? 'supported' : 'unavailable'}`,
@@ -71,7 +75,7 @@ export function formatGraphicsInfo(snap: GraphicsInfoSnapshot): string {
     `Limits: MAX_TEXTURE_SIZE=${snap.maxTextureSize ?? 'n/a'}, MAX_RENDERBUFFER_SIZE=${snap.maxRenderbufferSize ?? 'n/a'}`,
     `APIs: OffscreenCanvas=${snap.offscreenCanvasSupported ? 'yes' : 'no'}, VideoEncoder=${snap.videoEncoderSupported ? 'yes' : 'no'}, AudioEncoder=${snap.audioEncoderSupported ? 'yes' : 'no'}`,
     `Context events (session): lost=${snap.contextLostCount}, restored=${snap.contextRestoredCount}`,
-    `Preview GPU sleep: ${snap.previewSleepEnabled !== false ? 'ON' : 'OFF'} (currently sleeping: ${snap.previewSleeping ? 'yes' : 'no'})`,
+    `Preview sleep: ${snap.previewSleepEnabled !== false ? 'ON' : 'OFF'} (currently sleeping: ${snap.previewSleeping ? 'yes' : 'no'})`,
     `WebGL contexts alive: ${snap.webglContextsAlive ?? 0}`,
   ].join('\n');
 }

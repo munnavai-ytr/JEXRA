@@ -44,9 +44,9 @@ export function scrubHealthText(raw: string): string {
 }
 
 function statusSymbol(status: HealthStatus): string {
-  if (status === 'ok') return '✓';
+  if (status === 'ok') return 'OK';
   if (status === 'warn') return '!';
-  return '✗';
+  return 'FAIL';
 }
 
 export async function runFeatureHealthChecks(

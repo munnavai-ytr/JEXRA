@@ -4,6 +4,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { Home, Plus, RotateCcw, User as UserIcon, WifiOff } from 'lucide-react';
+import {
+  applyPerformanceMode,
+  runPerformanceModeMigration,
+} from '@/lib/gfx/performanceMode';
 import { useAppStore } from '@/store/useAppStore';
 import {
   fetchUserProfile,
@@ -34,6 +38,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const hydrateFromDevice = useAppStore((s) => s.hydrateFromDevice);
   const setAuthSession = useAppStore((s) => s.setAuthSession);
+  const updateSettings = useAppStore((s) => s.updateSettings);
   const addToast = useAppStore((s) => s.addToast);
 
   const [envReady, setEnvReady] = useState<boolean | null>(null);
@@ -177,14 +182,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     };
 
     applyTheme();
-    root.classList.toggle('low-end-mode', settings.lowEndMode);
+    const migratedTo = runPerformanceModeMigration(settings.lowEndMode);
+    if (migratedTo === true) {
+      updateSettings({ lowEndMode: true });
+      applyPerformanceMode(true);
+    } else {
+      applyPerformanceMode(settings.lowEndMode);
+    }
 
     if (settings.theme === 'system') {
       const mq = window.matchMedia('(prefers-color-scheme: dark)');
       mq.addEventListener('change', applyTheme);
       return () => mq.removeEventListener('change', applyTheme);
     }
-  }, [hydrated, settings.theme, settings.lowEndMode]);
+  }, [hydrated, settings.theme, settings.lowEndMode, updateSettings]);
 
   const ensureAnonymousSession = useCallback(async () => {
     const supabase = getSupabaseClient();

@@ -85,12 +85,12 @@ export function ProfileHeader({
           )}
         </div>
 
-        {/* Pending Cloud Sync Banner (uses toolbar ↻ button) */}
+        {/* Pending Cloud Sync Banner */}
         {unsyncedCount > 0 && (
           <div className="mt-4 w-full rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5 flex items-center gap-2 text-left">
             <CloudOff className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />
             <span className="text-xs text-[var(--jx-accent)]">
-              {unsyncedCount} local {unsyncedCount === 1 ? 'project' : 'projects'} pending sync — tap ↻ to sync
+              {unsyncedCount} local {unsyncedCount === 1 ? 'project' : 'projects'} waiting to sync — tap Refresh to sync
             </span>
           </div>
         )}
