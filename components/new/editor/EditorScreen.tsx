@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
-import { Film, Pause, Play, Sparkles, Undo2, X } from 'lucide-react';
+import { Film, Pause, Play, Redo2, Sparkles, Undo2, X } from 'lucide-react';
 import type { FrameState, ModuleRegistry, VideoSpec } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import {
@@ -62,6 +62,10 @@ interface EditorScreenProps {
   showVoiceChangedChip: boolean;
   undoCount: number;
   lastUndoLabel?: string;
+  redoCount: number;
+  canRedo: boolean;
+  lastRedoLabel?: string;
+  historyBusy?: boolean;
   exportQuality: ExportTier;
   busy: boolean;
   disabledEditReason?: string;
@@ -83,6 +87,7 @@ interface EditorScreenProps {
   onAiPanelOpenChange: (open: boolean) => void;
   onClose: (latestTimeSec: number) => void;
   onUndo: () => void;
+  onRedo: () => void;
   onOpenExport: () => void;
   onOpenCaptions: () => void;
   onOpenVoice: () => void;
@@ -129,6 +134,10 @@ export function EditorScreen({
   showVoiceChangedChip,
   undoCount,
   lastUndoLabel,
+  redoCount,
+  canRedo,
+  lastRedoLabel,
+  historyBusy = false,
   exportQuality,
   busy,
   disabledEditReason,
@@ -150,6 +159,7 @@ export function EditorScreen({
   onAiPanelOpenChange,
   onClose,
   onUndo,
+  onRedo,
   onOpenExport,
   onOpenCaptions,
   onOpenVoice,
@@ -478,9 +488,9 @@ export function EditorScreen({
         </button>
       </div>
 
-      {/* 3. Control row — 48px (tabular time left, filled white Play/Pause center, unboxed Undo right) */}
+      {/* 3. Control row — 48px (tabular time left, filled white Play/Pause center, unboxed Undo/Redo right) */}
       <div className="shrink-0 h-12 bg-[var(--jx-surface)] px-3 flex items-center justify-between gap-2">
-        <div className="min-w-[84px] text-[13px] font-mono tabular-nums">
+        <div className="flex-1 basis-0 min-w-0 text-[13px] font-mono tabular-nums whitespace-nowrap">
           <span ref={currentTimeSpanRef} className="text-[var(--jx-text)] font-medium">
             {formatTime(initialTimeSec)}
           </span>
@@ -492,7 +502,7 @@ export function EditorScreen({
           onClick={triggerTogglePlay}
           disabled={sleep || forcePause}
           aria-label={playing ? 'Pause video' : 'Play video'}
-          className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-[var(--jx-text)] text-[var(--jx-page)] flex items-center justify-center jx-press disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          className="shrink-0 w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-[var(--jx-text)] text-[var(--jx-page)] flex items-center justify-center jx-press disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
         >
           <span key={playing ? 'pause' : 'play'} className="jx-icon-swap flex items-center justify-center">
             {playing ? (
@@ -503,10 +513,10 @@ export function EditorScreen({
           </span>
         </button>
 
-        <div className="min-w-[84px] flex justify-end">
+        <div className="flex-1 basis-0 min-w-0 flex items-center justify-end gap-0.5">
           <button
             type="button"
-            disabled={busy || undoCount === 0}
+            disabled={busy || historyBusy || undoCount === 0}
             onClick={onUndo}
             aria-label={
               undoCount > 0 && lastUndoLabel
@@ -515,10 +525,29 @@ export function EditorScreen({
             }
             className="relative w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl text-[var(--jx-text)] flex items-center justify-center jx-press disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
-            <Undo2 className="w-[22px] h-[22px]" strokeWidth={1.75} />
+            <Undo2 className="w-5 h-5" strokeWidth={1.75} />
             {undoCount > 0 && (
               <span className="absolute top-1.5 right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[10px] font-bold leading-none flex items-center justify-center tabular-nums">
                 {undoCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            disabled={busy || historyBusy || !canRedo || redoCount === 0}
+            onClick={onRedo}
+            aria-label={
+              redoCount > 0 && lastRedoLabel
+                ? `Redo ${lastRedoLabel}`
+                : 'Redo last undone change'
+            }
+            className="relative w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl text-[var(--jx-text)] flex items-center justify-center jx-press disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          >
+            <Redo2 className="w-5 h-5" strokeWidth={1.75} />
+            {redoCount > 0 && (
+              <span className="absolute top-1.5 right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[10px] font-bold leading-none flex items-center justify-center tabular-nums">
+                {redoCount}
               </span>
             )}
           </button>

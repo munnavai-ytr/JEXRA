@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  clearEditRedoStack,
+  computeEditHistoryKey,
   createEditHistoryBuffer,
   getPreservedAssetIdsFromHistory,
   MAX_EDIT_HISTORY,
+  popLastEditRedoSnapshot,
   popLastEditSnapshot,
+  pushEditRedoSnapshot,
   pushEditSnapshot,
 } from '../lib/edit/history.ts';
 
@@ -92,4 +96,142 @@ test('pushEditSnapshot skips snapshots exceeding maxBytes cleanly without breaki
   assert.equal(res.pushed, false);
   assert.equal(res.skippedReason, 'snapshot_too_large');
   assert.equal(res.buffer.entries.length, 0);
+});
+
+test('undo then redo returns the same snapshot and preserves baseKey', () => {
+  const beforePlan = tinyPlan('Before');
+  const beforeSpec = tinySpec('asset_before');
+  const afterPlan = tinyPlan('After');
+  const afterSpec = tinySpec('asset_after');
+
+  let buf = createEditHistoryBuffer();
+  assert.equal(buf.redo.length, 0);
+
+  const pushedUndo = pushEditSnapshot(buf, {
+    label: 'Brighten scene',
+    plan: beforePlan,
+    spec: beforeSpec,
+    voiceRef: { mode: 'ai', assetId: 'asset_before', aiVoiceSpeed: 1 },
+  });
+  assert.equal(pushedUndo.pushed, true);
+  buf = pushedUndo.buffer;
+
+  // User undo: pop undo, push current ("after") onto redo with baseKey of restored ("before") state.
+  const undoPop = popLastEditSnapshot(buf);
+  assert.ok(undoPop.snapshot);
+  const baseKey = computeEditHistoryKey(undoPop.snapshot.spec, undoPop.snapshot.plan);
+  const redoPush = pushEditRedoSnapshot(
+    undoPop.buffer,
+    {
+      label: undoPop.snapshot.label,
+      plan: afterPlan,
+      spec: afterSpec,
+      voiceRef: { mode: 'ai', assetId: 'asset_after', aiVoiceSpeed: 1.1 },
+    },
+    baseKey
+  );
+  assert.equal(redoPush.pushed, true);
+  buf = redoPush.buffer;
+
+  assert.equal(buf.entries.length, 0);
+  assert.equal(buf.redo.length, 1);
+  assert.equal(buf.redo[0].baseKey, computeEditHistoryKey(beforeSpec, beforePlan));
+
+  // User redo: pop redo and push current ("before") back onto undo.
+  const redoPop = popLastEditRedoSnapshot(buf);
+  assert.ok(redoPop.entry);
+  assert.deepEqual(redoPop.entry.snapshot.plan, afterPlan);
+  assert.deepEqual(redoPop.entry.snapshot.spec, afterSpec);
+  assert.equal(redoPop.entry.snapshot.voiceRef?.aiVoiceSpeed, 1.1);
+  assert.equal(redoPop.entry.snapshot.label, 'Brighten scene');
+
+  const repushUndo = pushEditSnapshot(redoPop.buffer, {
+    label: redoPop.entry.snapshot.label,
+    plan: beforePlan,
+    spec: beforeSpec,
+    voiceRef: { mode: 'ai', assetId: 'asset_before', aiVoiceSpeed: 1 },
+  });
+  assert.equal(repushUndo.pushed, true);
+  assert.equal(repushUndo.buffer.entries.length, 1);
+  assert.equal(repushUndo.buffer.redo.length, 0);
+});
+
+test('rollback push/pop keeps redo stack intact without creating redo items', () => {
+  let buf = createEditHistoryBuffer();
+  const baseSpec = tinySpec('asset_base');
+  const basePlan = tinyPlan('Base');
+  const baseKey = computeEditHistoryKey(baseSpec, basePlan);
+
+  const rPush = pushEditRedoSnapshot(
+    buf,
+    {
+      label: 'Existing redo',
+      plan: tinyPlan('RedoTarget'),
+      spec: tinySpec('asset_redo'),
+    },
+    baseKey
+  );
+  buf = rPush.buffer;
+  assert.equal(buf.redo.length, 1);
+
+  // Speculative push before a canceled/no-op edit must keep redo intact.
+  const specPush = pushEditSnapshot(buf, {
+    label: 'Canceled edit',
+    plan: basePlan,
+    spec: baseSpec,
+  });
+  buf = specPush.buffer;
+  assert.equal(buf.entries.length, 1);
+  assert.equal(buf.redo.length, 1);
+
+  // Rollback pop must NOT create a redo item or drop the existing redo item.
+  const rollback = popLastEditSnapshot(buf);
+  buf = rollback.buffer;
+  assert.equal(rollback.snapshot?.label, 'Canceled edit');
+  assert.equal(buf.entries.length, 0);
+  assert.equal(buf.redo.length, 1);
+  assert.equal(buf.redo[0].snapshot.label, 'Existing redo');
+
+  // Clearing redo explicitly empties only redo.
+  const withUndo = pushEditSnapshot(buf, {
+    label: 'Applied edit',
+    plan: basePlan,
+    spec: baseSpec,
+  }).buffer;
+  const cleared = clearEditRedoStack(withUndo);
+  assert.equal(cleared.redo.length, 0);
+  assert.equal(cleared.entries.length, 1);
+});
+
+test('getPreservedAssetIdsFromHistory preserves voice asset ids from redo stack and caps redo at 3', () => {
+  let buf = createEditHistoryBuffer();
+
+  for (let i = 1; i <= 4; i += 1) {
+    const res = pushEditRedoSnapshot(
+      buf,
+      {
+        label: `Redo ${i}`,
+        plan: tinyPlan(`R${i}`),
+        spec: tinySpec(`redo_spec_${i}`),
+        voiceRef: { mode: 'ai', assetId: `redo_ref_${i}`, aiVoiceSpeed: 1 },
+      },
+      `base_${i}`
+    );
+    assert.equal(res.pushed, true);
+    buf = res.buffer;
+  }
+
+  assert.equal(buf.redo.length, MAX_EDIT_HISTORY);
+  assert.deepEqual(
+    buf.redo.map((e) => e.snapshot.label),
+    ['Redo 4', 'Redo 3', 'Redo 2']
+  );
+
+  const preserved = getPreservedAssetIdsFromHistory(buf);
+  assert.equal(preserved.has('redo_spec_1'), false);
+  assert.equal(preserved.has('redo_ref_1'), false);
+  for (let i = 2; i <= 4; i += 1) {
+    assert.equal(preserved.has(`redo_spec_${i}`), true);
+    assert.equal(preserved.has(`redo_ref_${i}`), true);
+  }
 });

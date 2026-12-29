@@ -35,9 +35,19 @@ export interface EditSnapshot extends EditSnapshotInput {
   approxBytes: number;
 }
 
+export interface EditRedoEntry {
+  snapshot: EditSnapshot;
+  baseKey: string;
+}
+
 export interface EditHistoryBuffer {
   seq: number;
   entries: EditSnapshot[];
+  redo: EditRedoEntry[];
+}
+
+export function computeEditHistoryKey(spec: VideoSpec, plan: VideoPlan): string {
+  return JSON.stringify({ spec, plan });
 }
 
 export function utf8ByteLength(text: string): number {
@@ -64,7 +74,7 @@ export function utf8ByteLength(text: string): number {
 }
 
 export function createEditHistoryBuffer(): EditHistoryBuffer {
-  return { seq: 0, entries: [] };
+  return { seq: 0, entries: [], redo: [] };
 }
 
 export function clipUndoLabel(raw: string): string {
@@ -72,6 +82,44 @@ export function clipUndoLabel(raw: string): string {
   if (!clean) return 'Recent edit';
   if (clean.length <= 60) return clean;
   return `${clean.slice(0, 59)}…`;
+}
+
+function buildSizedSnapshot(
+  input: EditSnapshotInput,
+  id: string,
+  maxBytes: number
+):
+  | { ok: true; snapshot: EditSnapshot }
+  | { ok: false; skippedReason: 'snapshot_too_large' } {
+  const serialized = JSON.stringify({
+    plan: input.plan,
+    spec: input.spec,
+    buildMeta: input.buildMeta,
+    voiceRef: input.voiceRef,
+    changeLog: input.changeLog,
+  });
+  const approxBytes = utf8ByteLength(serialized);
+
+  if (approxBytes > maxBytes) {
+    return {
+      ok: false,
+      skippedReason: 'snapshot_too_large',
+    };
+  }
+
+  return {
+    ok: true,
+    snapshot: {
+      id,
+      label: clipUndoLabel(input.label),
+      plan: input.plan,
+      spec: input.spec,
+      ...(input.buildMeta ? { buildMeta: input.buildMeta } : {}),
+      ...(input.voiceRef ? { voiceRef: input.voiceRef } : {}),
+      ...(input.changeLog ? { changeLog: input.changeLog } : {}),
+      approxBytes,
+    },
+  };
 }
 
 export function pushEditSnapshot(
@@ -87,40 +135,21 @@ export function pushEditSnapshot(
   const maxBytes = opts.maxBytes ?? MAX_SNAPSHOT_BYTES;
   const maxEntries = opts.maxEntries ?? MAX_EDIT_HISTORY;
 
-  const serialized = JSON.stringify({
-    plan: input.plan,
-    spec: input.spec,
-    buildMeta: input.buildMeta,
-    voiceRef: input.voiceRef,
-    changeLog: input.changeLog,
-  });
-  const approxBytes = utf8ByteLength(serialized);
-
-  if (approxBytes > maxBytes) {
+  const nextSeq = buffer.seq + 1;
+  const built = buildSizedSnapshot(input, `undo_${nextSeq}`, maxBytes);
+  if (!built.ok) {
     return {
       buffer,
       pushed: false,
-      skippedReason: 'snapshot_too_large',
+      skippedReason: built.skippedReason,
     };
   }
 
-  const nextSeq = buffer.seq + 1;
-  const snapshot: EditSnapshot = {
-    id: `undo_${nextSeq}`,
-    label: clipUndoLabel(input.label),
-    plan: input.plan,
-    spec: input.spec,
-    ...(input.buildMeta ? { buildMeta: input.buildMeta } : {}),
-    ...(input.voiceRef ? { voiceRef: input.voiceRef } : {}),
-    ...(input.changeLog ? { changeLog: input.changeLog } : {}),
-    approxBytes,
-  };
-
-  const nextEntries = [snapshot, ...buffer.entries].slice(0, maxEntries);
+  const nextEntries = [built.snapshot, ...buffer.entries].slice(0, maxEntries);
   return {
-    buffer: { seq: nextSeq, entries: nextEntries },
+    buffer: { seq: nextSeq, entries: nextEntries, redo: buffer.redo },
     pushed: true,
-    snapshot,
+    snapshot: built.snapshot,
   };
 }
 
@@ -133,20 +162,80 @@ export function popLastEditSnapshot(buffer: EditHistoryBuffer): {
   }
   const [snapshot, ...rest] = buffer.entries;
   return {
-    buffer: { seq: buffer.seq, entries: rest },
+    buffer: { seq: buffer.seq, entries: rest, redo: buffer.redo },
     snapshot,
   };
+}
+
+export function pushEditRedoSnapshot(
+  buffer: EditHistoryBuffer,
+  input: EditSnapshotInput,
+  baseKey: string,
+  opts: { maxBytes?: number; maxEntries?: number } = {}
+): {
+  buffer: EditHistoryBuffer;
+  pushed: boolean;
+  entry?: EditRedoEntry;
+  skippedReason?: 'snapshot_too_large';
+} {
+  const maxBytes = opts.maxBytes ?? MAX_SNAPSHOT_BYTES;
+  const maxEntries = opts.maxEntries ?? MAX_EDIT_HISTORY;
+
+  const nextSeq = buffer.seq + 1;
+  const built = buildSizedSnapshot(input, `redo_${nextSeq}`, maxBytes);
+  if (!built.ok) {
+    return {
+      buffer,
+      pushed: false,
+      skippedReason: built.skippedReason,
+    };
+  }
+
+  const entry: EditRedoEntry = { snapshot: built.snapshot, baseKey };
+  const nextRedo = [entry, ...buffer.redo].slice(0, maxEntries);
+  return {
+    buffer: { seq: nextSeq, entries: buffer.entries, redo: nextRedo },
+    pushed: true,
+    entry,
+  };
+}
+
+export function popLastEditRedoSnapshot(buffer: EditHistoryBuffer): {
+  buffer: EditHistoryBuffer;
+  entry: EditRedoEntry | null;
+} {
+  if (buffer.redo.length === 0) {
+    return { buffer, entry: null };
+  }
+  const [entry, ...rest] = buffer.redo;
+  return {
+    buffer: { seq: buffer.seq, entries: buffer.entries, redo: rest },
+    entry,
+  };
+}
+
+export function clearEditRedoStack(buffer: EditHistoryBuffer): EditHistoryBuffer {
+  if (buffer.redo.length === 0) {
+    return buffer;
+  }
+  return { seq: buffer.seq, entries: buffer.entries, redo: [] };
 }
 
 export function getPreservedAssetIdsFromHistory(
   buffer: EditHistoryBuffer
 ): Set<string> {
   const ids = new Set<string>();
-  for (const entry of buffer.entries) {
+  const collect = (entry: EditSnapshot) => {
     const a1 = entry.spec.audio.voice?.assetId;
     if (a1) ids.add(a1);
     const a2 = entry.voiceRef?.assetId;
     if (a2) ids.add(a2);
+  };
+  for (const entry of buffer.entries) {
+    collect(entry);
+  }
+  for (const redoItem of buffer.redo) {
+    collect(redoItem.snapshot);
   }
   return ids;
 }

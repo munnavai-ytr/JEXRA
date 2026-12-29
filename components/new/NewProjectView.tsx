@@ -47,12 +47,16 @@ import {
   applyPatchOps,
   buildChangePlan,
   buildEditContext,
+  clearEditRedoStack,
+  computeEditHistoryKey,
   createChangeLogEntry,
   createEditHistoryBuffer,
   formatFixRequestText,
   getPreservedAssetIdsFromHistory,
   isNoopChange,
+  popLastEditRedoSnapshot,
   popLastEditSnapshot,
+  pushEditRedoSnapshot,
   pushEditSnapshot,
   routeEdit,
   type CaptionEditOp,
@@ -62,6 +66,8 @@ import {
   type EditChatEvent,
   type EditHistoryBuffer,
   type EditIntent,
+  type EditSnapshot,
+  type EditSnapshotInput,
   type FixContext,
 } from '@/lib/edit';
 import {
@@ -772,6 +778,7 @@ export function NewProjectView() {
   const [buildMeta, setBuildMeta] = useState<StoredBuildMeta | undefined>(undefined);
   const [building, setBuilding] = useState(false);
   const [redoing, setRedoing] = useState(false);
+  const [restoringHistory, setRestoringHistory] = useState(false);
   const [aiEditInput, setAiEditInput] = useState('');
   const [changeSheet, setChangeSheet] = useState<ChangeSheetState | null>(null);
   const [editHistory, setEditHistory] = useState<EditHistoryBuffer>(() =>
@@ -830,6 +837,7 @@ export function NewProjectView() {
   const builtSpecRef = useRef<VideoSpec | null>(null);
   const buildMetaRef = useRef<StoredBuildMeta | undefined>(undefined);
   const editHistoryRef = useRef<EditHistoryBuffer>(editHistory);
+  const historyOpLockRef = useRef(false);
   const changeLogRef = useRef<ChangeLogEntry[]>(changeLog);
   const seekNonceRef = useRef(0);
   const activeEditRef = useRef<ActiveEditContext | null>(null);
@@ -2623,88 +2631,188 @@ export function NewProjectView() {
     runDirectorBuild,
   ]);
 
+  const captureCurrentSnapshotInput = useCallback(
+    (label: string): EditSnapshotInput | null => {
+      const currentPlan = state.plan;
+      const currentSpec = builtSpecRef.current ?? builtSpec;
+      if (!currentPlan || !currentSpec) return null;
+      return {
+        label,
+        plan: currentPlan,
+        spec: currentSpec,
+        buildMeta: buildMetaRef.current ?? buildMeta,
+        changeLog: changeLogRef.current,
+        voiceRef: {
+          mode: fromPlanVoice(currentPlan.needs.voice),
+          assetId: currentSpec.audio.voice?.assetId,
+          aiVoiceSpeed,
+        },
+      };
+    },
+    [state.plan, builtSpec, buildMeta, aiVoiceSpeed]
+  );
+
+  const restoreEditSnapshot = useCallback(
+    async (snap: EditSnapshot) => {
+      const scopeId = state.projectId || 'draft';
+
+      builtSpecRef.current = snap.spec;
+      buildMetaRef.current = snap.buildMeta;
+      setBuiltSpec(snap.spec);
+      setBuildMeta(snap.buildMeta);
+      dispatch({ type: 'SET_PREVIEW_PLAN', plan: snap.plan });
+      if (snap.voiceRef) {
+        setAiVoiceSpeed(snap.voiceRef.aiVoiceSpeed);
+      }
+
+      const restoredAssetId = snap.spec.audio.voice?.assetId;
+      if (restoredAssetId) {
+        const rec = await getVoice(scopeId, restoredAssetId);
+        if (rec) {
+          loadedVoiceKeyRef.current = `${scopeId}::${restoredAssetId}`;
+          replaceVoiceUrl(URL.createObjectURL(rec.blob));
+          setVoiceMissing(false);
+          const off = snap.spec.audio.voice?.offsetSec ?? 0;
+          voiceBaseWordsRef.current = (snap.spec.captions.words ?? []).map((w) => ({
+            t0: Math.max(0, w.t0 - off),
+            t1: Math.max(0.001, w.t1 - off),
+            text: w.text,
+          }));
+          const decoded = await decodeVoiceFile(rec.blob);
+          setVoicePeaks(decoded.ok ? decoded.peaks : null);
+        } else {
+          loadedVoiceKeyRef.current = null;
+          replaceVoiceUrl(null);
+          setVoicePeaks(null);
+          setVoiceMissing(true);
+        }
+      } else {
+        loadedVoiceKeyRef.current = null;
+        voiceBaseWordsRef.current = [];
+        replaceVoiceUrl(null);
+        setVoicePeaks(null);
+        setVoiceMissing(false);
+      }
+
+      const restoredLog = snap.changeLog ?? [];
+      changeLogRef.current = restoredLog;
+      setChangeLog(restoredLog);
+
+      await persistVoiceProject(snap.spec, snap.buildMeta, {
+        plan: snap.plan,
+        projectId: state.projectId || 'draft',
+        confirmedAt: state.confirmedAt ?? new Date().toISOString(),
+        changeLog: restoredLog,
+      });
+
+      seekNonceRef.current += 1;
+      setPreviewSeekRequest({
+        beatId: snap.plan.beats[0]?.id ?? '',
+        nonce: seekNonceRef.current,
+      });
+    },
+    [state.projectId, state.confirmedAt, replaceVoiceUrl, persistVoiceProject]
+  );
+
   const handleUndoLastEdit = useCallback(async () => {
+    if (historyOpLockRef.current || redoing) return;
     const popped = popLastEditSnapshot(editHistoryRef.current);
     if (!popped.snapshot) return;
 
-    editHistoryRef.current = popped.buffer;
-    setEditHistory(popped.buffer);
-
-    const snap = popped.snapshot;
-    const scopeId = state.projectId || 'draft';
-
-    builtSpecRef.current = snap.spec;
-    buildMetaRef.current = snap.buildMeta;
-    setBuiltSpec(snap.spec);
-    setBuildMeta(snap.buildMeta);
-    dispatch({ type: 'SET_PREVIEW_PLAN', plan: snap.plan });
-    if (snap.voiceRef) {
-      setAiVoiceSpeed(snap.voiceRef.aiVoiceSpeed);
-    }
-
-    const restoredAssetId = snap.spec.audio.voice?.assetId;
-    if (restoredAssetId) {
-      const rec = await getVoice(scopeId, restoredAssetId);
-      if (rec) {
-        loadedVoiceKeyRef.current = `${scopeId}::${restoredAssetId}`;
-        replaceVoiceUrl(URL.createObjectURL(rec.blob));
-        setVoiceMissing(false);
-        const off = snap.spec.audio.voice?.offsetSec ?? 0;
-        voiceBaseWordsRef.current = (snap.spec.captions.words ?? []).map((w) => ({
-          t0: Math.max(0, w.t0 - off),
-          t1: Math.max(0.001, w.t1 - off),
-          text: w.text,
-        }));
-        const decoded = await decodeVoiceFile(rec.blob);
-        setVoicePeaks(decoded.ok ? decoded.peaks : null);
-      } else {
-        loadedVoiceKeyRef.current = null;
-        replaceVoiceUrl(null);
-        setVoicePeaks(null);
-        setVoiceMissing(true);
+    historyOpLockRef.current = true;
+    setRestoringHistory(true);
+    try {
+      const snap = popped.snapshot;
+      let nextBuffer = popped.buffer;
+      const currentInput = captureCurrentSnapshotInput(snap.label);
+      if (currentInput) {
+        const baseKey = computeEditHistoryKey(snap.spec, snap.plan);
+        const redoRes = pushEditRedoSnapshot(nextBuffer, currentInput, baseKey);
+        if (redoRes.pushed) {
+          nextBuffer = redoRes.buffer;
+        }
       }
-    } else {
-      loadedVoiceKeyRef.current = null;
-      voiceBaseWordsRef.current = [];
-      replaceVoiceUrl(null);
-      setVoicePeaks(null);
-      setVoiceMissing(false);
+
+      editHistoryRef.current = nextBuffer;
+      setEditHistory(nextBuffer);
+
+      await restoreEditSnapshot(snap);
+
+      addToast({
+        type: 'info',
+        title: `Undid: ${snap.label}`,
+      });
+      emitEditEvent({
+        type: 'undo',
+        label: snap.label,
+        remainingUndoCount: nextBuffer.entries.length,
+      });
+    } finally {
+      historyOpLockRef.current = false;
+      setRestoringHistory(false);
     }
-
-    const restoredLog = snap.changeLog ?? [];
-    changeLogRef.current = restoredLog;
-    setChangeLog(restoredLog);
-
-    await persistVoiceProject(snap.spec, snap.buildMeta, {
-      plan: snap.plan,
-      projectId: state.projectId || 'draft',
-      confirmedAt: state.confirmedAt ?? new Date().toISOString(),
-      changeLog: restoredLog,
-    });
-
-    seekNonceRef.current += 1;
-    setPreviewSeekRequest({
-      beatId: snap.plan.beats[0]?.id ?? '',
-      nonce: seekNonceRef.current,
-    });
-
-    addToast({
-      type: 'info',
-      title: `Undid: ${snap.label}`,
-    });
-    emitEditEvent({
-      type: 'undo',
-      label: snap.label,
-      remainingUndoCount: popped.buffer.entries.length,
-    });
   }, [
-    state.projectId,
-    state.confirmedAt,
-    replaceVoiceUrl,
-    persistVoiceProject,
+    redoing,
+    captureCurrentSnapshotInput,
+    restoreEditSnapshot,
     addToast,
     emitEditEvent,
   ]);
+
+  const handleRedoLastEdit = useCallback(async () => {
+    if (historyOpLockRef.current || redoing) return;
+    const topRedo = editHistoryRef.current.redo[0];
+    if (!topRedo) return;
+    const currentPlan = state.plan;
+    const currentSpec = builtSpecRef.current ?? builtSpec;
+    if (!currentPlan || !currentSpec) return;
+    if (topRedo.baseKey !== computeEditHistoryKey(currentSpec, currentPlan)) {
+      return;
+    }
+
+    const popped = popLastEditRedoSnapshot(editHistoryRef.current);
+    if (!popped.entry) return;
+
+    historyOpLockRef.current = true;
+    setRestoringHistory(true);
+    try {
+      const snap = popped.entry.snapshot;
+      let nextBuffer = popped.buffer;
+      const currentInput = captureCurrentSnapshotInput(snap.label);
+      if (currentInput) {
+        const undoRes = pushEditSnapshot(nextBuffer, currentInput);
+        if (undoRes.pushed) {
+          nextBuffer = undoRes.buffer;
+        }
+      }
+
+      editHistoryRef.current = nextBuffer;
+      setEditHistory(nextBuffer);
+
+      await restoreEditSnapshot(snap);
+
+      addToast({
+        type: 'info',
+        title: `Redid: ${snap.label}`,
+      });
+    } finally {
+      historyOpLockRef.current = false;
+      setRestoringHistory(false);
+    }
+  }, [
+    redoing,
+    state.plan,
+    builtSpec,
+    captureCurrentSnapshotInput,
+    restoreEditSnapshot,
+    addToast,
+  ]);
+
+  const topRedoEntry = editHistory.redo[0];
+  const canRedoEdit = useMemo(() => {
+    if (!topRedoEntry || !builtSpec || !state.plan) return false;
+    return topRedoEntry.baseKey === computeEditHistoryKey(builtSpec, state.plan);
+  }, [topRedoEntry, builtSpec, state.plan]);
 
   const buildCurrentChangePlanState = useCallback(
     (plan: VideoPlan, spec: VideoSpec, skipReviseForPlanChange?: boolean) => {
@@ -3173,7 +3281,13 @@ export function NewProjectView() {
       });
 
       if (outcome.aborted) {
-        if (outcome.completedSteps === 0 && ctx.snapshotPushed) {
+        if (outcome.completedSteps > 0) {
+          const clearedRedo = clearEditRedoStack(editHistoryRef.current);
+          if (clearedRedo !== editHistoryRef.current) {
+            editHistoryRef.current = clearedRedo;
+            setEditHistory(clearedRedo);
+          }
+        } else if (ctx.snapshotPushed) {
           const rollback = popLastEditSnapshot(editHistoryRef.current);
           editHistoryRef.current = rollback.buffer;
           setEditHistory(rollback.buffer);
@@ -3227,6 +3341,12 @@ export function NewProjectView() {
           reason: 'Nothing changed — the video already matches that request.',
         });
         return;
+      }
+
+      const clearedRedo = clearEditRedoStack(editHistoryRef.current);
+      if (clearedRedo !== editHistoryRef.current) {
+        editHistoryRef.current = clearedRedo;
+        setEditHistory(clearedRedo);
       }
 
       const logMeta = deriveChangeLogMeta(
@@ -3283,7 +3403,13 @@ export function NewProjectView() {
       });
     } catch (err) {
       if (controller.signal.aborted || isAbortLike(err)) {
-        if (ctx.completedSteps === 0 && ctx.snapshotPushed) {
+        if (ctx.completedSteps > 0) {
+          const clearedRedo = clearEditRedoStack(editHistoryRef.current);
+          if (clearedRedo !== editHistoryRef.current) {
+            editHistoryRef.current = clearedRedo;
+            setEditHistory(clearedRedo);
+          }
+        } else if (ctx.snapshotPushed) {
           const rollback = popLastEditSnapshot(editHistoryRef.current);
           editHistoryRef.current = rollback.buffer;
           setEditHistory(rollback.buffer);
@@ -3297,7 +3423,13 @@ export function NewProjectView() {
         });
         return;
       }
-      if (ctx.completedSteps === 0 && ctx.snapshotPushed) {
+      if (ctx.completedSteps > 0) {
+        const clearedRedo = clearEditRedoStack(editHistoryRef.current);
+        if (clearedRedo !== editHistoryRef.current) {
+          editHistoryRef.current = clearedRedo;
+          setEditHistory(clearedRedo);
+        }
+      } else if (ctx.snapshotPushed) {
         const rollback = popLastEditSnapshot(editHistoryRef.current);
         editHistoryRef.current = rollback.buffer;
         setEditHistory(rollback.buffer);
@@ -4181,6 +4313,10 @@ export function NewProjectView() {
           changeSheet={changeSheet}
           undoCount={editHistory.entries.length}
           lastUndoLabel={editHistory.entries[0]?.label}
+          redoCount={editHistory.redo.length}
+          canRedo={canRedoEdit}
+          lastRedoLabel={topRedoEntry?.snapshot.label}
+          historyBusy={restoringHistory}
           previewSeekBeatId={previewSeekRequest?.beatId}
           previewSeekNonce={previewSeekRequest?.nonce}
           onAiEditInputChange={setAiEditInput}
@@ -4203,6 +4339,7 @@ export function NewProjectView() {
           onOpenModelPicker={handleOpenModelPicker}
           onSwitchModel={activeKeyId ? handleSwitchModelOneTap : undefined}
           onUndoLastChange={() => void handleUndoLastEdit()}
+          onRedo={() => void handleRedoLastEdit()}
           onOpenChangeSheetForRedo={handleOpenChangeSheetForRedo}
           onOpenChangeSheetForRegenerateAll={handleOpenChangeSheetForRegenerateAll}
           onRetryPostBuildVoice={() => void handleRetryPostBuildVoice()}

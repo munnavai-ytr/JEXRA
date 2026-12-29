@@ -107,6 +107,10 @@ interface PreviewStepProps {
   changeSheet: ChangeSheetState | null;
   undoCount: number;
   lastUndoLabel?: string;
+  redoCount: number;
+  canRedo: boolean;
+  lastRedoLabel?: string;
+  historyBusy?: boolean;
   previewSeekBeatId?: string;
   previewSeekNonce?: number;
   onAiEditInputChange: (val: string) => void;
@@ -125,6 +129,7 @@ interface PreviewStepProps {
   onOpenModelPicker: () => void;
   onSwitchModel?: (modelId: string) => void;
   onUndoLastChange: () => void;
+  onRedo: () => void;
   onOpenChangeSheetForRedo?: (beatId: string, instruction: string) => void;
   onOpenChangeSheetForRegenerateAll?: () => void;
   onRetryPostBuildVoice: () => void;
@@ -192,6 +197,10 @@ export function PreviewStep({
   changeSheet,
   undoCount,
   lastUndoLabel,
+  redoCount,
+  canRedo,
+  lastRedoLabel,
+  historyBusy = false,
   previewSeekBeatId,
   previewSeekNonce,
   onAiEditInputChange,
@@ -206,6 +215,7 @@ export function PreviewStep({
   onOpenModelPicker,
   onSwitchModel,
   onUndoLastChange,
+  onRedo,
   onRetryPostBuildVoice,
   onDismissPostBuildVoice,
   onAttachVoice,
@@ -800,6 +810,10 @@ export function PreviewStep({
           showVoiceChangedChip={showVoiceChangedChip}
           undoCount={undoCount}
           lastUndoLabel={lastUndoLabel}
+          redoCount={redoCount}
+          canRedo={canRedo}
+          lastRedoLabel={lastRedoLabel}
+          historyBusy={historyBusy}
           exportQuality={displayedExportQuality}
           busy={busy}
           disabledEditReason={disabledEditReason}
@@ -821,6 +835,7 @@ export function PreviewStep({
           onAiPanelOpenChange={setAiPanelOpen}
           onClose={closeEditor}
           onUndo={onUndoLastChange}
+          onRedo={onRedo}
           onOpenExport={() => setExportSheetOpen(true)}
           onOpenCaptions={() => setEditorToolSheet('captions')}
           onOpenVoice={() => setEditorToolSheet('voice')}
