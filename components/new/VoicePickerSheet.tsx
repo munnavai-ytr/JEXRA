@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Loader2,
@@ -171,17 +171,14 @@ export function VoicePickerSheet({
           </p>
         ) : (
           <div className="rounded-[16px] bg-[var(--jx-surface-2)]/40 border border-[var(--jx-border)] divide-y divide-[var(--jx-border)] overflow-hidden">
-            {filtered.map((voice, idx) => {
+            {filtered.map((voice) => {
               const selected = voice.voice_id === selectedVoiceId;
               const isPlaying = effectivePlayingId === voice.voice_id;
               const tags = formatVoiceTags(voice);
               return (
                 <div
                   key={voice.voice_id}
-                  style={idx < 8 ? ({ '--i': idx } as React.CSSProperties) : undefined}
-                  className={`${
-                    idx < 8 ? 'jx-stagger ' : ''
-                  }flex items-center gap-2 px-3 py-2 hover:bg-[var(--jx-surface-2)]/70`}
+                  className="flex items-center gap-2 px-3 py-2 hover:bg-[var(--jx-surface-2)]/70"
                 >
                   {voice.preview_url && (
                     <button
@@ -222,7 +219,7 @@ export function VoicePickerSheet({
                       )}
                     </div>
                     {selected && (
-                      <span className="jx-pop w-6 h-6 rounded-full bg-[var(--jx-accent)]/15 text-[var(--jx-accent)] flex items-center justify-center shrink-0">
+                      <span className="w-6 h-6 rounded-full bg-[var(--jx-accent)]/15 text-[var(--jx-accent)] flex items-center justify-center shrink-0">
                         <Check className="w-3.5 h-3.5" />
                       </span>
                     )}

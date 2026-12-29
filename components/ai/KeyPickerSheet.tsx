@@ -1,6 +1,5 @@
 'use client';
 
-import React from 'react';
 import { Check, KeyRound, Settings2 } from 'lucide-react';
 import type { KeyMeta } from '@/lib/ai/keyVault';
 import { getProviderById } from '@/lib/ai/providers';
@@ -61,7 +60,7 @@ export function KeyPickerSheet({
           aria-label="Saved API keys"
           className="rounded-[16px] bg-[var(--jx-surface-2)]/50 border border-[var(--jx-border)] divide-y divide-[var(--jx-border)] overflow-hidden"
         >
-          {keys.map((key, idx) => {
+          {keys.map((key) => {
             const active = key.id === activeKeyId;
             const provider = getProviderById(key.providerId);
             const selectedModel = modelByKey[key.id];
@@ -72,14 +71,11 @@ export function KeyPickerSheet({
                 type="button"
                 role="radio"
                 aria-checked={active}
-                style={idx < 8 ? ({ '--i': idx } as React.CSSProperties) : undefined}
                 onClick={() => {
                   onSelect(key.id);
                   onClose();
                 }}
-                className={`${
-                  idx < 8 ? 'jx-stagger ' : ''
-                }w-full min-h-[58px] px-3.5 py-2.5 text-left flex items-center justify-between gap-3 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)] ${
+                className={`w-full min-h-[58px] px-3.5 py-2.5 text-left flex items-center justify-between gap-3 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)] ${
                   active ? 'bg-[var(--jx-accent)]/10' : 'hover:bg-[var(--jx-surface-2)]'
                 }`}
               >
@@ -110,7 +106,7 @@ export function KeyPickerSheet({
                 <span
                   className={`w-5 h-5 rounded-full border flex items-center justify-center shrink-0 ${
                     active
-                      ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)] text-[var(--jx-on-accent)] jx-pop'
+                      ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
                       : 'border-[var(--jx-border)] bg-[var(--jx-surface)]'
                   }`}
                 >

@@ -80,7 +80,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <script
           dangerouslySetInnerHTML={{
             __html:
-              "try{if(localStorage.getItem('jexra_safe_gfx_v1')==='1')document.documentElement.dataset.gfx='safe';if(localStorage.getItem('jexra_ui_motion_v1')==='0')document.documentElement.dataset.motion='off';}catch(e){}",
+              "try{if(localStorage.getItem('jexra_safe_gfx_v1')==='1')document.documentElement.dataset.gfx='safe';}catch(e){}",
           }}
         />
       </head>

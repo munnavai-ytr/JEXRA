@@ -2,21 +2,18 @@
 
 import React, { memo, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ChevronRight, X } from 'lucide-react';
-import { isUiMotionActive } from '@/lib/gfx/uiMotionPref';
 
 export function SettingsGroup({
   label,
   children,
   className = '',
-  style,
 }: {
   label?: string;
   children: React.ReactNode;
   className?: string;
-  style?: React.CSSProperties;
 }) {
   return (
-    <section className={`space-y-2 ${className}`} style={style}>
+    <section className={`space-y-2 ${className}`}>
       {label && (
         <h2 className="px-2 text-[11px] font-semibold tracking-wider uppercase text-[var(--jx-text-3)]">
           {label}
@@ -171,10 +168,16 @@ export function SmoothAccordion({
   open: boolean;
   children: React.ReactNode;
 }) {
-  if (!open) return null;
   return (
-    <div className="jx-accordion-enter" aria-hidden={false}>
-      {children}
+    <div
+      className="grid transition-[grid-template-rows,opacity] duration-250 ease-out motion-reduce:transition-none"
+      style={{
+        gridTemplateRows: open ? '1fr' : '0fr',
+        opacity: open ? 1 : 0,
+      }}
+      aria-hidden={!open}
+    >
+      <div className="overflow-hidden min-h-0">{open ? children : null}</div>
     </div>
   );
 }
@@ -361,27 +364,7 @@ export function ConfirmBottomSheet({
 }: ConfirmBottomSheetProps) {
   const [dragY, setDragY] = useState(0);
   const [dragging, setDragging] = useState(false);
-  const [exiting, setExiting] = useState(false);
-  const [prevOpen, setPrevOpen] = useState(open);
   const dragStartRef = useRef<{ y: number; t: number } | null>(null);
-
-  if (open !== prevOpen) {
-    setPrevOpen(open);
-    if (!open) {
-      setExiting(true);
-      setDragging(false);
-      setDragY(0);
-    } else {
-      setExiting(false);
-    }
-  }
-
-  useEffect(() => {
-    if (!exiting) return;
-    const delay = isUiMotionActive() ? 165 : 0;
-    const t = window.setTimeout(() => setExiting(false), delay);
-    return () => window.clearTimeout(t);
-  }, [exiting]);
 
   useEffect(() => {
     if (!open) return;
@@ -392,10 +375,10 @@ export function ConfirmBottomSheet({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, busy, onCancel]);
 
-  if (!open && !exiting) return null;
+  if (!open) return null;
 
   const handleDragStart = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (busy || exiting) return;
+    if (busy) return;
     dragStartRef.current = { y: e.clientY, t: performance.now() };
     setDragging(true);
     e.currentTarget.setPointerCapture?.(e.pointerId);
@@ -427,24 +410,20 @@ export function ConfirmBottomSheet({
 
   return (
     <div
-      className={`${
-        exiting ? 'jx-backdrop-exit pointer-events-none' : 'jx-backdrop-enter'
-      } fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 p-0 sm:p-4`}
+      className="jx-backdrop-enter fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label={title}
       onClick={() => {
-        if (!busy && !exiting) onCancel();
+        if (!busy) onCancel();
       }}
     >
       <div
-        className={`${
-          exiting ? 'jx-sheet-exit' : 'jx-sheet-enter'
-        } w-full max-w-sm rounded-t-[24px] sm:rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden`}
+        className="jx-sheet-enter w-full max-w-sm rounded-t-[24px] sm:rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden"
         style={{
           paddingBottom: 'max(16px, env(safe-area-inset-bottom))',
           transform: dragY > 0 ? `translate3d(0, ${dragY}px, 0)` : undefined,
-          transition: dragging ? 'none' : 'transform 180ms var(--jx-ease-out)',
+          transition: dragging ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
         }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -471,7 +450,7 @@ export function ConfirmBottomSheet({
             <button
               type="button"
               onClick={onCancel}
-              disabled={busy || exiting}
+              disabled={busy}
               aria-label="Close dialog"
               className="min-w-[44px] min-h-[44px] -mt-2 -mr-2 rounded-xl flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
@@ -482,17 +461,17 @@ export function ConfirmBottomSheet({
           <div className="grid grid-cols-2 gap-2.5">
             <button
               type="button"
-              disabled={busy || exiting}
+              disabled={busy}
               onClick={onCancel}
-              className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-medium text-[var(--jx-text)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-medium text-[var(--jx-text)] active:scale-[0.98] transition-transform duration-100 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
               {cancelLabel}
             </button>
             <button
               type="button"
-              disabled={busy || exiting}
+              disabled={busy}
               onClick={onConfirm}
-              className={`min-h-[44px] px-4 rounded-xl text-sm font-semibold disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+              className={`min-h-[44px] px-4 rounded-xl text-sm font-semibold active:scale-[0.98] transition-transform duration-100 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
                 destructive
                   ? 'bg-rose-500/15 border border-rose-500/30 text-rose-500 dark:text-rose-400'
                   : 'jexra-gradient'

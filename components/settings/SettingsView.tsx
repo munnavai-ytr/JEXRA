@@ -1,13 +1,14 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
   ArrowLeft,
   Bug,
   Check,
-  ChevronRight,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Film,
   HardDrive,
@@ -21,7 +22,6 @@ import {
   Shield,
   ShieldAlert,
   Smartphone,
-  Sparkles,
 } from 'lucide-react';
 import {
   clearAppCache,
@@ -67,11 +67,6 @@ import {
   readTimelineThumbsEnabled,
   writeTimelineThumbsEnabled,
 } from '@/lib/gfx/timelineThumbsPref';
-import {
-  applyUiMotionToDocument,
-  readUiMotionEnabled,
-  writeUiMotionEnabled,
-} from '@/lib/gfx/uiMotionPref';
 
 const SettingsDeveloperSection = dynamic(
   () => import('./SettingsDeveloperSection').then((mod) => mod.SettingsDeveloperSection),
@@ -167,7 +162,6 @@ export function SettingsView() {
   const [unsyncedLocalCount, setUnsyncedLocalCount] = useState(0);
   const [developerOpen, setDeveloperOpen] = useState(false);
   const [safeGfx, setSafeGfx] = useState<boolean>(() => readSafeGfxMode());
-  const [uiMotion, setUiMotion] = useState<boolean>(() => readUiMotionEnabled());
   const [timelineThumbs, setTimelineThumbs] = useState<boolean>(() =>
     readTimelineThumbsEnabled()
   );
@@ -385,24 +379,8 @@ export function SettingsView() {
       type: 'success',
       title: next ? 'Safe graphics mode enabled' : 'Safe graphics mode disabled',
       message: next
-        ? 'Blur effects, live preview loop, and video screen animations are turned off.'
+        ? 'Animations, blur effects, and live preview loop are turned off.'
         : 'Standard preview playback restored.',
-    });
-  };
-
-  const handleToggleUiMotion = (next: boolean) => {
-    setUiMotion(next);
-    writeUiMotionEnabled(next);
-    applyUiMotionToDocument(next);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new Event('jexra:uimotion'));
-    }
-    addToast({
-      type: 'success',
-      title: next ? 'UI animations enabled' : 'UI animations disabled',
-      message: next
-        ? 'Smooth transitions enabled across menus and sheets.'
-        : 'All interface transitions and animations are off.',
     });
   };
 
@@ -625,7 +603,7 @@ export function SettingsView() {
         </header>
 
         {/* Top Profile Summary Row */}
-        <SettingsGroup className="jx-stagger" style={{ '--i': 0 } as React.CSSProperties}>
+        <SettingsGroup>
           <SettingsRow
             onClick={() => openSubScreen('account')}
             ariaLabel="Account and profile settings"
@@ -651,7 +629,7 @@ export function SettingsView() {
         </SettingsGroup>
 
         {/* AI Group */}
-        <SettingsGroup label="AI" className="jx-stagger" style={{ '--i': 1 } as React.CSSProperties}>
+        <SettingsGroup label="AI">
           <SettingsRow
             onClick={() => openSubScreen('keys')}
             icon={<KeyRound className="w-4 h-4 text-[var(--jx-accent)]" />}
@@ -661,7 +639,7 @@ export function SettingsView() {
         </SettingsGroup>
 
         {/* Connected Services Group */}
-        <SettingsGroup label="Connected" className="jx-stagger" style={{ '--i': 2 } as React.CSSProperties}>
+        <SettingsGroup label="Connected">
           <SettingsRow
             onClick={() => openSubScreen('connected')}
             icon={<Link2 className="w-4 h-4 text-[var(--jx-accent)]" />}
@@ -679,7 +657,7 @@ export function SettingsView() {
         </SettingsGroup>
 
         {/* Video & Display Group */}
-        <SettingsGroup label="Video & Display" className="jx-stagger" style={{ '--i': 3 } as React.CSSProperties}>
+        <SettingsGroup label="Video & Display">
           <SettingsRow
             onClick={() => openSubScreen('video')}
             icon={<Film className="w-4 h-4 text-[#A78BFA]" />}
@@ -705,7 +683,7 @@ export function SettingsView() {
                   Safe graphics mode
                 </p>
                 <p className="text-xs text-[var(--jx-text-2)] leading-[1.4]">
-                  Stops blur and keeps video screens still if graphics flicker.
+                  Turn on if the screen flickers or shows stripes.
                 </p>
               </div>
             </div>
@@ -713,29 +691,6 @@ export function SettingsView() {
               checked={safeGfx}
               onChange={handleToggleSafeGfx}
               ariaLabel="Safe graphics mode"
-            />
-          </div>
-          <div
-            role="listitem"
-            className="px-4 py-3 flex items-center justify-between gap-4 border-t border-[var(--jx-border)]"
-          >
-            <div className="flex items-center gap-3 min-w-0 flex-1">
-              <div className="w-8 h-8 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0">
-                <Sparkles className="w-4 h-4 text-[var(--jx-accent)]" />
-              </div>
-              <div className="min-w-0">
-                <p className="text-sm font-medium text-[var(--jx-text)] leading-[1.4]">
-                  UI animations
-                </p>
-                <p className="text-xs text-[var(--jx-text-2)] leading-[1.4]">
-                  Smooth transitions on buttons, sheets, and screens.
-                </p>
-              </div>
-            </div>
-            <SpringSwitch
-              checked={uiMotion}
-              onChange={handleToggleUiMotion}
-              ariaLabel="UI animations"
             />
           </div>
           <div
@@ -764,7 +719,7 @@ export function SettingsView() {
         </SettingsGroup>
 
         {/* Workspace & Storage Group */}
-        <SettingsGroup label="Workspace & Storage" className="jx-stagger" style={{ '--i': 4 } as React.CSSProperties}>
+        <SettingsGroup label="Workspace & Storage">
           <SettingsRow
             onClick={() => openSubScreen('storage')}
             icon={<HardDrive className="w-4 h-4 text-[var(--jx-text-2)]" />}
@@ -781,7 +736,7 @@ export function SettingsView() {
 
         {/* Admin-only Administration group */}
         {isAdminSessionActive && (
-          <SettingsGroup label="Administration" className="jx-stagger" style={{ '--i': 5 } as React.CSSProperties}>
+          <SettingsGroup label="Administration">
             <SettingsRow
               onClick={() => router.push('/admin')}
               icon={<Shield className="w-4 h-4 text-[var(--jx-accent)]" />}
@@ -793,7 +748,7 @@ export function SettingsView() {
 
         {/* Admin-only Developer tools */}
         {isAdminSessionActive && (
-          <section className="jx-stagger space-y-2" style={{ '--i': 6 } as React.CSSProperties}>
+          <section className="space-y-2">
             <h2 className="px-2 text-[11px] font-semibold tracking-wider uppercase text-[var(--jx-text-3)]">
               Developer
             </h2>
@@ -803,7 +758,7 @@ export function SettingsView() {
                 type="button"
                 onClick={() => setDeveloperOpen((v) => !v)}
                 aria-expanded={developerOpen}
-                className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--jx-surface-2)]/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)]"
+                className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--jx-surface-2)]/60 active:scale-[0.985] transition-transform duration-100 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)]"
               >
                 <div className="flex items-center gap-3 min-w-0">
                   <div className="w-8 h-8 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0">
@@ -825,10 +780,11 @@ export function SettingsView() {
                       sessionStatus === 'Active session' ? 'bg-emerald-500' : 'bg-amber-500'
                     }`}
                   />
-                  <ChevronRight
-                    data-open={developerOpen ? 'true' : 'false'}
-                    className="jx-chevron w-4 h-4 text-[var(--jx-text-3)]"
-                  />
+                  {developerOpen ? (
+                    <ChevronUp className="w-4 h-4 text-[var(--jx-text-3)]" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-[var(--jx-text-3)]" />
+                  )}
                 </div>
               </button>
 
@@ -1052,7 +1008,7 @@ export function SettingsView() {
                     )}
                   </div>
                   <p className="text-xs text-[var(--jx-text-2)] leading-[1.45] mt-0.5">
-                    Caps resolution to 720p / 24fps and keeps blur &amp; video screen motion off
+                    Caps resolution to 720p / 24fps and reduces blur &amp; heavy motion
                   </p>
                 </div>
                 <SpringSwitch
@@ -1132,8 +1088,8 @@ export function SettingsView() {
                 </div>
                 <div className="h-2 rounded-full bg-[var(--jx-surface-2)] overflow-hidden">
                   <div
-                    className="h-full w-full origin-left rounded-full bg-[var(--jx-accent)] transition-transform duration-200 ease-linear"
-                    style={{ transform: `scaleX(${Math.max(0, Math.min(1, storagePercent / 100))})` }}
+                    className="h-full rounded-full bg-[var(--jx-accent)] transition-all duration-300"
+                    style={{ width: `${storagePercent}%` }}
                   />
                 </div>
               </div>

@@ -343,7 +343,7 @@ export function EditorScreen({
       role="dialog"
       aria-modal="true"
       aria-label="Video editor"
-      className="jx-video-zone fixed inset-0 z-40 h-[100dvh] bg-[var(--jx-page)] flex flex-col overflow-hidden"
+      className="fixed inset-0 z-40 h-[100dvh] bg-[var(--jx-page)] flex flex-col overflow-hidden"
     >
       {/* 1. Top bar — 52px */}
       <EditorTopBar
@@ -410,10 +410,8 @@ export function EditorScreen({
               </p>
               <div className="h-1 w-full rounded-full bg-[var(--jx-surface-2)] overflow-hidden">
                 <div
-                  className="h-full w-full origin-left bg-[var(--jx-accent)] transition-transform duration-150 ease-linear"
-                  style={{
-                    transform: `scaleX(${Math.max(0, Math.min(1, thumbProgress.progress))})`,
-                  }}
+                  className="h-full bg-[var(--jx-accent)]"
+                  style={{ width: `${Math.round(thumbProgress.progress * 100)}%` }}
                 />
               </div>
             </div>

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -152,8 +152,8 @@ export function BuildStep({
       <div className="space-y-2">
         <div className="h-2.5 rounded-full bg-[var(--jx-surface-2)] overflow-hidden">
           <div
-            className="h-full w-full origin-left rounded-full bg-[var(--jx-accent)] transition-transform duration-200 ease-linear"
-            style={{ transform: `scaleX(${Math.max(0, Math.min(1, progressPct / 100))})` }}
+            className="h-full rounded-full bg-[var(--jx-accent)] transition-all duration-300"
+            style={{ width: `${progressPct}%` }}
           />
         </div>
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums text-[var(--jx-text-2)]">
@@ -223,10 +223,7 @@ export function BuildStep({
           return (
             <li
               key={beat.id}
-              style={idx < 8 ? ({ '--i': idx } as React.CSSProperties) : undefined}
-              className={`${
-                idx < 8 ? 'jx-stagger ' : ''
-              }rounded-xl border px-3.5 py-3 flex items-center justify-between gap-3 transition-colors duration-150 ${
+              className={`rounded-xl border px-3.5 py-3 flex items-center justify-between gap-3 ${
                 isActive
                   ? 'bg-[var(--jx-accent)]/8 border-[var(--jx-accent)]/35'
                   : stage === 'done'
@@ -264,8 +261,8 @@ export function BuildStep({
                 {stage === 'waiting' && <Clock className="w-3.5 h-3.5" />}
                 {stage === 'designing' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 {stage === 'repairing' && <Wrench className="w-3.5 h-3.5" />}
-                {stage === 'fallback' && <AlertTriangle className="w-3.5 h-3.5 jx-pop" />}
-                {stage === 'done' && <CheckCircle2 className="w-3.5 h-3.5 jx-pop" />}
+                {stage === 'fallback' && <AlertTriangle className="w-3.5 h-3.5" />}
+                {stage === 'done' && <CheckCircle2 className="w-3.5 h-3.5" />}
                 <span>{STAGE_LABEL[stage]}</span>
               </span>
             </li>

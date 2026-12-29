@@ -392,10 +392,8 @@ export function VoiceCard({
               className="w-full h-1.5 rounded-full bg-[var(--jx-surface)] overflow-hidden border border-[var(--jx-border)]"
             >
               <div
-                className="h-full w-full origin-left jexra-gradient transition-transform duration-200 ease-linear"
-                style={{
-                  transform: `scaleX(${Math.max(0, Math.min(1, discreteProgressPct / 100))})`,
-                }}
+                className="h-full jexra-gradient"
+                style={{ width: `${discreteProgressPct}%` }}
               />
             </div>
           </div>

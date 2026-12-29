@@ -87,7 +87,6 @@ import { useAiStore } from '@/lib/ai/useAiStore';
 import { makePackSnapshot } from '@/lib/packs/compose';
 import { usePacksStore } from '@/lib/packs/usePacksStore';
 import type { PackSnapshot } from '@/lib/packs/types';
-import type { NewProjectStep } from '@/lib/newProject/draftReducer';
 import {
   clearPersistedDraft,
   composeReviseInstruction,
@@ -3892,20 +3891,6 @@ export function NewProjectView() {
     [activeKeyId, setModel, addToast]
   );
 
-  const [prevStep, setPrevStep] = useState(state.step);
-  const [stepDir, setStepDir] = useState<'fwd' | 'back'>('fwd');
-  const stepOrder: Record<NewProjectStep, number> = {
-    idea: 0,
-    plan: 1,
-    build: 2,
-    preview: 3,
-  };
-  if (state.step !== prevStep) {
-    setPrevStep(state.step);
-    setStepDir(stepOrder[state.step] >= stepOrder[prevStep] ? 'fwd' : 'back');
-  }
-  const stepSlideClass = stepDir === 'fwd' ? 'jx-slide-x-fwd' : 'jx-slide-x-back';
-
   const postVoiceStage =
     state.step === 'build' ? postBuildVoice.stage : 'idle';
   const postVoiceMode = fromPlanVoice(state.plan?.needs.voice ?? toPlanVoice(state.voiceChoice));
@@ -3943,7 +3928,7 @@ export function NewProjectView() {
 
       {/* Resume local draft prompt */}
       {resumeCandidate && state.step === 'idea' && !state.planning && (
-        <section className="jx-slide-down rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-accent)]/40 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <section className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-accent)]/40 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-3 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-[var(--jx-accent)]/15 flex items-center justify-center shrink-0">
               <FileText className="w-4 h-4 text-[var(--jx-accent)]" />
@@ -4009,8 +3994,7 @@ export function NewProjectView() {
 
       {/* Step 1: Idea */}
       {!loadingProject && state.step === 'idea' && (
-        <div key="step-idea" className={stepSlideClass}>
-        {state.planning ? (
+        state.planning ? (
           <PlanningCard
             stage={state.planStage}
             retryNotice={state.retryNotice}
@@ -4064,15 +4048,14 @@ export function NewProjectView() {
             onOpenModelPicker={handleOpenModelPicker}
             onPlan={() => void handleRunPlan()}
           />
-        )}
-        </div>
+        )
       )}
 
       {/* Step 2: Plan */}
       {!loadingProject && state.step === 'plan' && state.plan && (
-        <div key="step-plan" className={`${stepSlideClass} space-y-4`}>
+        <div className="space-y-4">
           {state.confirmedAt && !builtSpec && !state.revising && (
-            <section className="jx-slide-down rounded-[18px] bg-[var(--jx-accent)]/10 border border-[var(--jx-accent)]/35 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <section className="rounded-[18px] bg-[var(--jx-accent)]/10 border border-[var(--jx-accent)]/35 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="space-y-0.5 min-w-0">
                 <p className="text-sm font-semibold text-[var(--jx-text)]">Plan confirmed</p>
                 <p className="text-xs text-[var(--jx-text-2)]">
@@ -4150,7 +4133,6 @@ export function NewProjectView() {
 
       {/* Step 3: Build */}
       {!loadingProject && state.step === 'build' && state.plan && (
-        <div key="step-build" className={stepSlideClass}>
         <BuildStep
           plan={state.plan}
           sceneStatuses={sceneStatuses}
@@ -4173,12 +4155,10 @@ export function NewProjectView() {
             dispatch({ type: 'GO_TO_STEP', step: 'plan' });
           }}
         />
-        </div>
       )}
 
       {/* Step 4: Preview */}
       {!loadingProject && state.step === 'preview' && state.plan && builtSpec && (
-        <div key="step-preview" className={`jx-video-zone ${stepSlideClass}`}>
         <PreviewStep
           plan={state.plan}
           spec={builtSpec}
@@ -4248,7 +4228,6 @@ export function NewProjectView() {
           projectScopeId={currentVoiceScopeId}
           onRegisterEditEventListener={registerEditEventListener}
         />
-        </div>
       )}
 
       {/* Sheets */}

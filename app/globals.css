@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@import "./jx-motion.css";
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
@@ -65,43 +64,20 @@
   padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
 }
 
-/* Safe graphics & Low-end mode: keep backdrop blur disabled globally, keep video surfaces still */
+/* Low-end mode, Safe graphics mode & reduced motion optimization */
 .low-end-mode *,
 .low-end-mode *::before,
 .low-end-mode *::after,
 html[data-gfx="safe"] *,
 html[data-gfx="safe"] *::before,
-html[data-gfx="safe"] *::after,
-.jx-video-zone * {
+html[data-gfx="safe"] *::after {
+  animation: none !important;
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition: none !important;
+  transition-duration: 0.01ms !important;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
-}
-
-.low-end-mode .jx-video-zone,
-.low-end-mode .jx-video-zone *,
-.low-end-mode .jx-video-zone *::before,
-.low-end-mode .jx-video-zone *::after,
-html[data-gfx="safe"] .jx-video-zone,
-html[data-gfx="safe"] .jx-video-zone *,
-html[data-gfx="safe"] .jx-video-zone *::before,
-html[data-gfx="safe"] .jx-video-zone *::after {
-  animation: none !important;
-  animation-duration: 0.01ms !important;
-  animation-iteration-count: 1 !important;
-  transition: none !important;
-  transition-duration: 0.01ms !important;
-}
-
-/* Independent UI animations toggle & OS reduced motion */
-html[data-motion="off"] *,
-html[data-motion="off"] *::before,
-html[data-motion="off"] *::after {
-  animation: none !important;
-  animation-duration: 0.01ms !important;
-  animation-iteration-count: 1 !important;
-  transition: none !important;
-  transition-duration: 0.01ms !important;
-  scroll-behavior: auto !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -113,6 +89,75 @@ html[data-motion="off"] *::after {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+@keyframes jx-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.jx-shimmer {
+  animation: jx-shimmer 1.6s ease-in-out infinite;
+  will-change: transform;
+}
+
+@keyframes jx-toast-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -14px, 0) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.jx-toast-enter {
+  animation: jx-toast-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes jx-sheet-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.jx-sheet-enter {
+  animation: jx-sheet-enter 200ms ease-out forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes jx-backdrop-enter {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.jx-backdrop-enter {
+  animation: jx-backdrop-enter 200ms ease-out forwards;
+  will-change: opacity;
+}
+
+/* G1.2 Editor & Preview polish (disabled automatically under Safe graphics / reduced motion) */
+.jx-press {
+  transition: transform 120ms ease-out, background-color 120ms ease-out, border-color 150ms ease-out;
+}
+
+.jx-press:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .jx-clip-ring {
@@ -156,8 +201,33 @@ html[data-motion="off"] *::after {
   border: 0;
 }
 
+@keyframes jx-icon-swap {
+  0% {
+    opacity: 0.4;
+    transform: scale(0.88);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.jx-icon-swap {
+  animation: jx-icon-swap 120ms ease-out;
+}
+
+@keyframes jx-skeleton-pulse {
+  0%, 100% {
+    background-color: #13141a;
+  }
+  50% {
+    background-color: #1e202a;
+  }
+}
+
 .jx-skeleton {
   background-color: var(--jx-surface);
+  animation: jx-skeleton-pulse 1.4s ease-in-out infinite;
 }
 
 /* Paint/layout containment to minimize GPU compositor repaints on busy cards */

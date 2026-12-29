@@ -613,7 +613,7 @@ export function PreviewStep({
 
   return (
     <div
-      className={`jx-video-zone space-y-3 pb-2 ${
+      className={`space-y-3 pb-2 ${
         voiceProcessingStage !== null || exporting ? 'jx-no-anchor' : ''
       }`}
     >

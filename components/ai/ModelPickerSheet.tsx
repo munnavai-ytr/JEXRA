@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   Check,
   Eye,
@@ -170,7 +170,7 @@ export function ModelPickerSheet({
           </div>
         ) : (
           <div className="rounded-[16px] bg-[var(--jx-surface-2)]/50 border border-[var(--jx-border)] divide-y divide-[var(--jx-border)] overflow-hidden">
-            {filteredModels.map((model, idx) => {
+            {filteredModels.map((model) => {
               const isSelected = selectedModelId === model.id;
               const isFav = favoriteSet.has(model.id);
               const ctx = formatContextLength(model.contextLength);
@@ -178,10 +178,7 @@ export function ModelPickerSheet({
               return (
                 <div
                   key={model.id}
-                  style={idx < 8 ? ({ '--i': idx } as React.CSSProperties) : undefined}
-                  className={`${
-                    idx < 8 ? 'jx-stagger ' : ''
-                  }flex items-center gap-1 pr-1 transition-colors ${
+                  className={`flex items-center gap-1 pr-1 transition-colors ${
                     isSelected ? 'bg-[var(--jx-accent)]/10' : 'hover:bg-[var(--jx-surface-2)]'
                   }`}
                 >
@@ -199,7 +196,7 @@ export function ModelPickerSheet({
                           {model.name || model.id}
                         </span>
                         {isSelected && (
-                          <Check className="w-4 h-4 text-[var(--jx-accent)] shrink-0 jx-pop" />
+                          <Check className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />
                         )}
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--jx-text-2)]">

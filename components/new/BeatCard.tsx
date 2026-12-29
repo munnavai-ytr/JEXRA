@@ -1,11 +1,12 @@
 'use client';
 
-import React, { useState } from 'react';
+import { useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
-  ChevronRight,
+  ChevronDown,
+  ChevronUp,
   Minus,
   Plus,
   Trash2,
@@ -48,12 +49,7 @@ export function BeatCard({
   const canAdd = total < PLAN_LIMITS.maxBeats;
 
   return (
-    <article
-      style={index < 8 ? ({ '--i': index } as React.CSSProperties) : undefined}
-      className={`${
-        index < 8 ? 'jx-stagger ' : ''
-      }rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden`}
-    >
+    <article className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden">
       <div className="p-3 sm:p-4 flex items-center gap-2 border-b border-[var(--jx-border)]">
         <span className="w-7 h-7 rounded-lg bg-[var(--jx-accent)]/15 text-[var(--jx-accent)] font-mono text-xs font-bold flex items-center justify-center shrink-0">
           {index + 1}
@@ -80,15 +76,12 @@ export function BeatCard({
           aria-label={expanded ? `Collapse beat ${index + 1}` : `Expand beat ${index + 1}`}
           className="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
         >
-          <ChevronRight
-            data-open={expanded ? 'true' : 'false'}
-            className="jx-chevron w-4 h-4"
-          />
+          {expanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
         </button>
       </div>
 
       {expanded && (
-        <div className="jx-accordion-enter p-3.5 sm:p-4 space-y-3.5">
+        <div className="p-3.5 sm:p-4 space-y-3.5">
           {/* Duration stepper */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[11px] font-semibold tracking-wider uppercase text-[var(--jx-text-3)]">
