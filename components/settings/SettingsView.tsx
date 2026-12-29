@@ -17,7 +17,6 @@ import {
   Layers,
   Link2,
   Loader2,
-  LogOut,
   Palette,
   Shield,
   ShieldAlert,
@@ -29,7 +28,6 @@ import {
   loadLocalProjects,
 } from '@/lib/cryptoVault';
 import {
-  fetchUserProfile,
   getSupabaseClient,
   updateUserProfile,
 } from '@/services/supabase';
@@ -123,8 +121,6 @@ export function SettingsView() {
   const isAdminSessionActive = useAppStore((s) => s.isAdminSessionActive);
 
   const updateSettings = useAppStore((s) => s.updateSettings);
-  const setAuthSession = useAppStore((s) => s.setAuthSession);
-  const setAdminSessionActive = useAppStore((s) => s.setAdminSessionActive);
   const setProfile = useAppStore((s) => s.setProfile);
   const clearLocalCaches = useAppStore((s) => s.clearLocalCaches);
   const addToast = useAppStore((s) => s.addToast);
@@ -335,25 +331,6 @@ export function SettingsView() {
     } finally {
       setSavingName(false);
     }
-  };
-
-  const handleAdminLogout = async () => {
-    setAdminSessionActive(false);
-    const supabase = getSupabaseClient();
-    if (supabase) {
-      await supabase.auth.signOut().catch(() => undefined);
-      const { data: anonData } = await supabase.auth.signInAnonymously();
-      if (anonData?.user) {
-        const prof = await fetchUserProfile(anonData.user.id).catch(() => null);
-        setAuthSession(anonData.user, prof);
-      } else {
-        setAuthSession(null, null);
-      }
-    } else {
-      setAuthSession(null, null);
-    }
-    addToast({ type: 'info', title: 'Exited admin session' });
-    router.replace('/');
   };
 
   const handleClearCacheConfirmed = async () => {
@@ -791,28 +768,13 @@ export function SettingsView() {
               <SmoothAccordion open={developerOpen}>
                 <SettingsDeveloperSection
                   isAdmin={isAdminSessionActive}
-                  displayedUserId={displayedUserId}
                   sessionStatus={sessionStatus}
-                  unsyncedLocalCount={unsyncedLocalCount}
                   onAuthUserIdChange={setAuthUserId}
                   onSessionStatusChange={setSessionStatus}
                 />
               </SmoothAccordion>
             </div>
           </section>
-        )}
-
-        {isAdminSessionActive && (
-          <div className="pt-2 pb-safe">
-            <button
-              type="button"
-              onClick={() => void handleAdminLogout()}
-              className="w-full min-h-[48px] px-4 rounded-[18px] bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/15 active:scale-[0.985] text-rose-500 dark:text-rose-400 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-transform duration-100 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-            >
-              <LogOut className="w-4 h-4" />
-              <span>Log out of Admin</span>
-            </button>
-          </div>
         )}
 
         {/* Credits / Version Footer */}
@@ -914,17 +876,6 @@ export function SettingsView() {
                 </div>
               )}
             </div>
-
-            {isAdminSessionActive && (
-              <button
-                type="button"
-                onClick={() => void handleAdminLogout()}
-                className="w-full min-h-[48px] px-4 rounded-[18px] bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/15 text-rose-500 dark:text-rose-400 text-sm font-semibold inline-flex items-center justify-center gap-2"
-              >
-                <LogOut className="w-4 h-4" />
-                <span>Log out of Admin</span>
-              </button>
-            )}
           </div>
         )}
 

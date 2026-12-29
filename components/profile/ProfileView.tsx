@@ -24,7 +24,6 @@ import {
   fetchAndMergeUserProjects,
   renameUserProject,
   syncUnsyncedProjects,
-  updateUserProfile,
 } from '@/services/supabase';
 import { readPlanFromProject } from '@/lib/newProject/projectPlan';
 import { useAppStore } from '@/store/useAppStore';
@@ -46,7 +45,6 @@ export function ProfileView() {
   const projects = useAppStore((s) => s.projects);
   const projectsLoading = useAppStore((s) => s.projectsLoading);
 
-  const setProfile = useAppStore((s) => s.setProfile);
   const setProjects = useAppStore((s) => s.setProjects);
   const setProjectsLoading = useAppStore((s) => s.setProjectsLoading);
   const setLastSaveError = useAppStore((s) => s.setLastSaveError);
@@ -219,31 +217,14 @@ export function ProfileView() {
       : null;
   const avatarUrl = profile?.avatar_url || metadataAvatar;
 
-  const handleSaveName = useCallback(
-    async (newName: string): Promise<boolean> => {
-      if (!user) return false;
-      try {
-        const updated = await updateUserProfile(user.id, { name: newName });
-        setProfile(updated);
-        addToast({ type: 'success', title: 'Profile name updated' });
-        return true;
-      } catch (err) {
-        addToast({
-          type: 'error',
-          title: 'Update failed',
-          message: err instanceof Error ? err.message : 'Could not update profile.',
-        });
-        return false;
-      }
-    },
-    [user, setProfile, addToast]
-  );
-
-  const handleManualSync = useCallback(async () => {
+  const handleRefresh = useCallback(async () => {
     if (!user) return;
     setSyncingNow(true);
-    await refreshProjects({ showLoader: false, attemptSync: true });
-    setSyncingNow(false);
+    try {
+      await refreshProjects({ showLoader: false, attemptSync: true });
+    } finally {
+      setSyncingNow(false);
+    }
   }, [user, refreshProjects]);
 
   const handleRenameSubmit = useCallback(
@@ -370,9 +351,6 @@ export function ProfileView() {
         email={user?.email}
         avatarUrl={avatarUrl}
         unsyncedCount={unsyncedCount}
-        syncingNow={syncingNow}
-        onSaveName={handleSaveName}
-        onManualSync={() => void handleManualSync()}
       />
 
       {/* 2. PROJECTS LIST */}
@@ -421,7 +399,7 @@ export function ProfileView() {
 
               <button
                 type="button"
-                onClick={() => void refreshProjects({ showLoader: false, attemptSync: true })}
+                onClick={() => void handleRefresh()}
                 disabled={syncingNow}
                 aria-label="Refresh projects"
                 className="min-h-[44px] min-w-[44px] rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[var(--jx-text-2)] hover:text-[var(--jx-text)] flex items-center justify-center shrink-0 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"

@@ -38,16 +38,12 @@ import { FeatureHealthPanel } from './FeatureHealthPanel';
 
 export function SettingsDeveloperSection({
   isAdmin = false,
-  displayedUserId,
   sessionStatus,
-  unsyncedLocalCount,
   onAuthUserIdChange,
   onSessionStatusChange,
 }: {
   isAdmin?: boolean;
-  displayedUserId: string;
   sessionStatus: string;
-  unsyncedLocalCount: number;
   onAuthUserIdChange: (uid: string | null) => void;
   onSessionStatusChange: (status: string) => void;
 }) {
@@ -228,27 +224,7 @@ export function SettingsDeveloperSection({
       {/* Admin-only diagnostics & labs */}
       {isAdmin && (
         <>
-          <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3.5 space-y-2.5 text-xs font-mono">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--jx-text-2)] shrink-0">User ID</span>
-              <div className="flex items-center gap-1.5 min-w-0">
-                <span className="text-[var(--jx-text)] truncate">{displayedUserId || 'None'}</span>
-                {displayedUserId && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(displayedUserId);
-                      addToast({ type: 'success', title: 'User ID copied' });
-                    }}
-                    aria-label="Copy user ID"
-                    className="min-h-[36px] min-w-[36px] rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] shrink-0"
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </div>
-            </div>
-
+          <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3.5 text-xs font-mono">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[var(--jx-text-2)]">Session</span>
               <span
@@ -260,11 +236,6 @@ export function SettingsDeveloperSection({
               >
                 {sessionStatus}
               </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--jx-text-2)]">Unsynced Local Rows</span>
-              <span className="text-[var(--jx-text)]">{unsyncedLocalCount}</span>
             </div>
           </div>
 
