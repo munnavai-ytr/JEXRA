@@ -13,3 +13,5 @@ export * from './patchOps';
 export * from './chatLog';
 export * from './selectRegion';
 export * from './selectionBoxMath';
+export * from './captionTools';
+export * from './voiceTools';

@@ -68,7 +68,7 @@ export const EditCaptionStylePatchSchema = z
 
 export const EditCaptionOpSchema = z
   .object({
-    op: z.enum(['replace', 'add', 'remove', 'style', 'mode']),
+    op: z.enum(['replace', 'add', 'remove', 'retime', 'style', 'mode']),
     lineIndex: z.number().int().min(0).max(400).optional(),
     t0: z.number().finite().min(0).max(60).optional(),
     t1: z.number().finite().min(0).max(60).optional(),

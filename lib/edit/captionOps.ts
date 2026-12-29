@@ -18,6 +18,7 @@ import {
 
 export const CAPTION_LINE_GAP_SEC = 0.45;
 export const CAPTION_LINE_MAX_WORDS = 7;
+export const MIN_CAPTION_LINE_SEC = 0.3;
 
 export interface CaptionLine {
   index: number;
@@ -330,6 +331,84 @@ export function removeCaptionLine(
   }
 }
 
+export function retimeCaptionLine(
+  words: readonly CaptionWord[],
+  lineIndex: number,
+  t0: number,
+  t1: number,
+  durationSec: number
+): CaptionWordsResult {
+  try {
+    const base = words.map(sanitizeWord).filter((w): w is CaptionWord => w !== null);
+    if (!Number.isInteger(lineIndex) || lineIndex < 0) {
+      return { ok: false, words: base, error: 'That caption line could not be found.' };
+    }
+    if (!Number.isFinite(t0) || !Number.isFinite(t1) || !Number.isFinite(durationSec) || durationSec <= 0) {
+      return { ok: false, words: base, error: 'Invalid caption time.' };
+    }
+    const lines = groupCaptionLines(base);
+    const target = lines[lineIndex];
+    if (!target) {
+      return { ok: false, words: base, error: 'That caption line could not be found.' };
+    }
+    const maxDur = Math.max(0.01, round3(durationSec));
+    const prevEnd = lineIndex > 0 ? lines[lineIndex - 1].t1 : 0;
+    const nextStart = lineIndex < lines.length - 1 ? Math.min(maxDur, lines[lineIndex + 1].t0) : maxDur;
+    const minSpan = Math.min(MIN_CAPTION_LINE_SEC, Math.max(0.01, nextStart - prevEnd));
+    if (nextStart - prevEnd < 0.01) {
+      return { ok: false, words: base, error: 'No room to move this caption line.' };
+    }
+
+    const clampedT0 = round3(Math.max(prevEnd, Math.min(nextStart - minSpan, t0)));
+    const clampedT1 = round3(Math.max(clampedT0 + minSpan, Math.min(nextStart, t1)));
+
+    const slice = base.slice(target.startWordIndex, target.endWordIndex);
+    if (slice.length === 0) {
+      return { ok: false, words: base, error: 'That caption line could not be found.' };
+    }
+
+    // Re-spread proportionally by original word duration, falling back to character weight.
+    const rawWeights = slice.map((w) => Math.max(0, w.t1 - w.t0));
+    const rawTotal = rawWeights.reduce((a, b) => a + b, 0);
+    const weights = rawTotal > 0.001 ? rawWeights : slice.map((w) => charWeight(w.text));
+    const totalWeight = weights.reduce((a, b) => a + b, 0) || slice.length;
+    const span = Math.max(0.01, clampedT1 - clampedT0);
+
+    const minWordStep = Math.min(0.01, span / slice.length);
+    const retimed: CaptionWord[] = [];
+    let cursor = clampedT0;
+    for (let i = 0; i < slice.length; i += 1) {
+      const remainingWords = slice.length - i - 1;
+      const share = (weights[i] / totalWeight) * span;
+      const maxEndForWord = clampedT1 - remainingWords * minWordStep;
+      const wT0 = round3(Math.max(clampedT0, Math.min(maxEndForWord - minWordStep, cursor)));
+      const desiredEnd = i === slice.length - 1 ? clampedT1 : Math.min(maxEndForWord, wT0 + share);
+      const wT1 = i === slice.length - 1
+        ? clampedT1
+        : round3(Math.max(wT0 + minWordStep, desiredEnd));
+      retimed.push({
+        t0: wT0,
+        t1: Math.max(round3(wT0 + 0.001), wT1),
+        text: slice[i].text,
+      });
+      cursor = retimed[retimed.length - 1].t1;
+    }
+
+    const next = [
+      ...base.slice(0, target.startWordIndex),
+      ...retimed,
+      ...base.slice(target.endWordIndex),
+    ];
+    const check = validateCaptionsOutput(next);
+    if (!check.ok) {
+      return { ok: false, words: base, error: check.error };
+    }
+    return { ok: true, words: check.words };
+  } catch {
+    return { ok: false, words: [...words], error: 'Could not update caption timing.' };
+  }
+}
+
 export function setCaptionMode(mode: string): CaptionModeResult {
   if (mode === 'none' || mode === 'words') {
     return { ok: true, mode };
@@ -356,7 +435,7 @@ export interface CaptionStylePatch {
 }
 
 export interface CaptionEditOp {
-  op: 'replace' | 'add' | 'remove' | 'style' | 'mode';
+  op: 'replace' | 'add' | 'remove' | 'retime' | 'style' | 'mode';
   lineIndex?: number;
   t0?: number;
   t1?: number;
@@ -486,6 +565,31 @@ export function applyCaptionOps(
       }
       words = res.words;
       mode = 'words';
+    } else if (op.op === 'retime') {
+      const idx = op.lineIndex ?? -1;
+      const lines = groupCaptionLines(words);
+      const prevLine = lines[idx];
+      if (!prevLine) {
+        return { ok: false, captions: current, error: 'That caption line could not be found.' };
+      }
+      const nextT0 = op.t0 ?? prevLine.t0;
+      const nextT1 = op.t1 ?? prevLine.t1;
+      const res = retimeCaptionLine(words, idx, nextT0, nextT1, opts.durationSec);
+      if (!res.ok) return { ok: false, captions: current, error: res.error };
+      const afterLines = groupCaptionLines(res.words);
+      const afterLine = afterLines[idx];
+      if (firstChangedTime === undefined) {
+        firstChangedTime = afterLine ? afterLine.t0 : prevLine.t0;
+      }
+      if (
+        afterLine &&
+        Math.abs(afterLine.t0 - prevLine.t0) < 0.005 &&
+        Math.abs(afterLine.t1 - prevLine.t1) < 0.005
+      ) {
+        redundantCount += 1;
+        redundantReason = 'that caption already uses that timing';
+      }
+      words = res.words;
     } else if (op.op === 'remove') {
       const idx = op.lineIndex ?? -1;
       const lines = groupCaptionLines(words);

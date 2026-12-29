@@ -7,6 +7,7 @@ import type { FrameState, ModuleRegistry, VideoSpec } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import {
   changeKindLabel,
+  type CaptionEditOp,
   type ChangeLogEntry,
   type ChatItem,
   type EditSuggestionChip,
@@ -18,11 +19,16 @@ import {
 import type { ExportTier } from '@/lib/export';
 import { formatTime } from '@/lib/editor/timeline';
 import type { ChangeSheetState } from '@/components/new/ChangeSheet';
+import { ConfirmBottomSheet } from '@/components/settings/SettingsPrimitives';
 import { AiEditPanel } from './AiEditPanel';
+import { CaptionToolBar, type CaptionToolId } from './CaptionToolBar';
+import { CaptionToolPanel } from './CaptionToolPanel';
 import { EditorTimeline, type EditorTimelineHandle } from './EditorTimeline';
 import { EditorToolbar } from './EditorToolbar';
 import { EditorTopBar } from './EditorTopBar';
 import { SelectionBox } from './SelectionBox';
+import { VoiceToolBar, type VoiceToolId } from './VoiceToolBar';
+import { VoiceToolPanel } from './VoiceToolPanel';
 import { useTimelineThumbnails } from './useTimelineThumbnails';
 
 const VideoPreviewPlayer = dynamic(
@@ -81,7 +87,7 @@ interface EditorScreenProps {
   chatItems: readonly ChatItem[];
   activeChatState: ChangeSheetState | null;
   isAdmin: boolean;
-  activeToolSheet?: 'voice' | 'captions' | null;
+  activeToolSheet?: 'voice' | null;
   anySheetOpen?: boolean;
   aiPending?: boolean;
   onAiPanelOpenChange: (open: boolean) => void;
@@ -89,8 +95,15 @@ interface EditorScreenProps {
   onUndo: () => void;
   onRedo: () => void;
   onOpenExport: () => void;
-  onOpenCaptions: () => void;
-  onOpenVoice: () => void;
+  onOpenVoiceSheet: () => void;
+  onApplyCaptionOps: (
+    ops: CaptionEditOp[],
+    summary: string,
+    opts?: { showToast?: boolean; coalesceKey?: string; seek?: boolean }
+  ) => void;
+  onNotifyCaptionNoRoom: () => void;
+  onVoiceSyncChange: (offsetSec: number, gain: number, persistNow?: boolean) => void;
+  onRemoveVoice: () => void;
   onEnterFix: () => void;
   onExitFix: () => void;
   onPick: VideoPickHandler;
@@ -161,8 +174,11 @@ export function EditorScreen({
   onUndo,
   onRedo,
   onOpenExport,
-  onOpenCaptions,
-  onOpenVoice,
+  onOpenVoiceSheet,
+  onApplyCaptionOps,
+  onNotifyCaptionNoRoom,
+  onVoiceSyncChange,
+  onRemoveVoice,
   onEnterFix,
   onExitFix,
   onPick,
@@ -214,8 +230,26 @@ export function EditorScreen({
   const [playToggleNonce, setPlayToggleNonce] = useState<number>(0);
   const [timelineForcePause, setTimelineForcePause] = useState<boolean>(false);
   const [timelineInteracting, setTimelineInteracting] = useState<boolean>(false);
+  const [toolBarMode, setToolBarMode] = useState<'main' | 'captions' | 'voice'>('main');
+  const [activeCaptionTool, setActiveCaptionTool] = useState<CaptionToolId | null>(null);
+  const [activeVoiceTool, setActiveVoiceTool] = useState<VoiceToolId | null>(null);
+  const [selectedCaptionLine, setSelectedCaptionLine] = useState<number | null>(null);
+  const [editingCaptionText, setEditingCaptionText] = useState<boolean>(false);
+  const [panelTimeSec, setPanelTimeSec] = useState<number>(initialTimeSec);
+  const [showResetNotice, setShowResetNotice] = useState<boolean>(true);
+  const [removeVoiceConfirmOpen, setRemoveVoiceConfirmOpen] = useState<boolean>(false);
+  const noticeShownOnceRef = useRef<boolean>(false);
 
   const safeDur = durationSec > 0 ? durationSec : 0;
+  const attachedVoice = spec.audio.voice;
+  const hasVoice = Boolean(attachedVoice);
+  const voiceAsset = attachedVoice ? spec.assets?.[attachedVoice.assetId] : undefined;
+  const captionsVisible = spec.captions.mode !== 'none';
+  const effectiveVoiceTool = hasVoice ? activeVoiceTool : null;
+  const panelOpen =
+    !fixMode &&
+    ((toolBarMode === 'captions' && activeCaptionTool !== null) ||
+      (toolBarMode === 'voice' && effectiveVoiceTool !== null));
 
   useEffect(() => {
     aiPanelOpenRef.current = aiPanelOpen;
@@ -300,6 +334,8 @@ export function EditorScreen({
     setPlaying(nextPlaying);
     if (nextPlaying) {
       setTimelineForcePause(false);
+    } else {
+      setPanelTimeSec(liveTimeRef.current);
     }
   }, []);
 
@@ -318,6 +354,7 @@ export function EditorScreen({
       liveTimeRef.current = t;
       updateClockDom(t);
       timelineRef.current?.updatePlayhead(t);
+      setPanelTimeSec(t);
       onTimeChange(t);
     },
     [updateClockDom, onTimeChange]
@@ -328,12 +365,14 @@ export function EditorScreen({
     playingRef.current = false;
     setTimelineForcePause(true);
     setPlaying(false);
+    setPanelTimeSec(liveTimeRef.current);
   }, []);
 
   const handleTimelineSeek = useCallback(
     (t: number) => {
       liveTimeRef.current = t;
       updateClockDom(t);
+      setPanelTimeSec(t);
       onSeekTime(t);
       onTimeChange(t);
     },
@@ -346,7 +385,7 @@ export function EditorScreen({
     setPlayToggleNonce((n) => n + 1);
   }, [forcePause, sleep]);
 
-  const effectiveForcePause = forcePause || timelineForcePause;
+  const effectiveForcePause = forcePause || timelineForcePause || editingCaptionText;
 
   // Release temporary scrub pause right after it pauses the player so Play works immediately
   useEffect(() => {
@@ -617,10 +656,16 @@ export function EditorScreen({
             initialTimeSec={initialTimeSec}
             thumbnails={thumbs}
             thumbnailsEnabled={thumbsEnabled}
+            compact={panelOpen}
             onSeek={handleTimelineSeek}
             onRequestPause={handleTimelinePauseRequest}
             onInteractingChange={setTimelineInteracting}
             onSelectScene={setSelectedSceneIndex}
+            onSelectCaption={(lineIdx, t0) => {
+              setSelectedCaptionLine(lineIdx);
+              handleTimelinePauseRequest();
+              handleTimelineSeek(t0);
+            }}
             onMarkerClick={(mark) => {
               const found = markers.find((m) => m.id === mark.id);
               if (found) {
@@ -630,15 +675,123 @@ export function EditorScreen({
             }}
           />
 
-          <EditorToolbar
-            disabled={busy}
-            fixActive={fixMode}
-            captionsActive={activeToolSheet === 'captions'}
-            voiceActive={activeToolSheet === 'voice'}
-            onOpenCaptions={onOpenCaptions}
-            onOpenVoice={onOpenVoice}
-            onOpenFix={onEnterFix}
-          />
+          {toolBarMode === 'captions' && activeCaptionTool !== null && (
+            <CaptionToolPanel
+              tool={activeCaptionTool}
+              spec={spec}
+              currentTimeSec={panelTimeSec}
+              durationSec={safeDur}
+              selectedLineIndex={selectedCaptionLine}
+              disabled={busy}
+              showResetNotice={showResetNotice}
+              onSelectLine={(lineIdx, t0) => {
+                setSelectedCaptionLine(lineIdx);
+                handleTimelinePauseRequest();
+                handleTimelineSeek(t0);
+              }}
+              onApplyOps={(ops, summary, opts) =>
+                onApplyCaptionOps(ops, summary, { ...opts, seek: false })
+              }
+              onNotifyNoRoom={onNotifyCaptionNoRoom}
+              onEditingTextChange={setEditingCaptionText}
+            />
+          )}
+
+          {toolBarMode === 'voice' && effectiveVoiceTool !== null && attachedVoice && (
+            <VoiceToolPanel
+              tool={effectiveVoiceTool}
+              gain={attachedVoice.gain}
+              offsetSec={attachedVoice.offsetSec}
+              voiceDurationSec={voiceAsset?.durationSec}
+              totalDurationSec={safeDur}
+              disabled={busy}
+              onChange={(off, g, commit) => onVoiceSyncChange(off, g, Boolean(commit))}
+            />
+          )}
+
+          {toolBarMode === 'main' && (
+            <EditorToolbar
+              disabled={busy}
+              fixActive={fixMode}
+              captionsActive={false}
+              voiceActive={activeToolSheet === 'voice'}
+              onOpenCaptions={() => {
+                setPanelTimeSec(liveTimeRef.current);
+                setActiveVoiceTool(null);
+                setToolBarMode('captions');
+              }}
+              onOpenVoice={() => {
+                setActiveCaptionTool(null);
+                setEditingCaptionText(false);
+                setToolBarMode('voice');
+              }}
+              onOpenFix={() => {
+                setToolBarMode('main');
+                setActiveCaptionTool(null);
+                setActiveVoiceTool(null);
+                setEditingCaptionText(false);
+                onEnterFix();
+              }}
+            />
+          )}
+
+          {toolBarMode === 'captions' && (
+            <CaptionToolBar
+              activeTool={activeCaptionTool}
+              captionsVisible={captionsVisible}
+              disabled={busy}
+              onBack={() => {
+                if (activeCaptionTool === 'edit' && noticeShownOnceRef.current) {
+                  setShowResetNotice(false);
+                }
+                setActiveCaptionTool(null);
+                setEditingCaptionText(false);
+                setToolBarMode('main');
+              }}
+              onSelectTool={(nextTool) => {
+                setPanelTimeSec(liveTimeRef.current);
+                if (activeCaptionTool === 'edit' && nextTool !== 'edit' && noticeShownOnceRef.current) {
+                  setShowResetNotice(false);
+                }
+                if (nextTool === 'edit' && activeCaptionTool !== 'edit') {
+                  if (noticeShownOnceRef.current) {
+                    setShowResetNotice(false);
+                  } else {
+                    noticeShownOnceRef.current = true;
+                  }
+                }
+                setEditingCaptionText(false);
+                setActiveCaptionTool((cur) => (cur === nextTool ? null : nextTool));
+              }}
+              onToggleVisible={() => {
+                const nextMode = captionsVisible ? 'none' : 'words';
+                onApplyCaptionOps(
+                  [{ op: 'mode', mode: nextMode }],
+                  nextMode === 'none' ? 'Hide captions' : 'Show captions',
+                  { showToast: false, coalesceKey: 'cap_mode', seek: false }
+                );
+              }}
+            />
+          )}
+
+          {toolBarMode === 'voice' && (
+            <VoiceToolBar
+              hasVoice={hasVoice}
+              activeTool={effectiveVoiceTool}
+              disabled={busy}
+              onBack={() => {
+                setActiveVoiceTool(null);
+                setToolBarMode('main');
+              }}
+              onSelectTool={(nextTool) => {
+                setActiveVoiceTool((cur) => (cur === nextTool ? null : nextTool));
+              }}
+              onOpenVoice={() => {
+                onOpenVoiceSheet();
+              }}
+              onRequestRemove={() => setRemoveVoiceConfirmOpen(true)}
+            />
+          )}
         </>
       )}
 
@@ -670,6 +823,22 @@ export function EditorScreen({
         onUndo={onUndo}
         onClearChat={onClearChat}
         onClose={closeAiPanel}
+      />
+
+      <ConfirmBottomSheet
+        open={removeVoiceConfirmOpen}
+        title="Remove the voice?"
+        description="Captions stay."
+        confirmLabel="Remove"
+        cancelLabel="Cancel"
+        destructive
+        busy={busy}
+        onCancel={() => setRemoveVoiceConfirmOpen(false)}
+        onConfirm={() => {
+          setRemoveVoiceConfirmOpen(false);
+          setActiveVoiceTool(null);
+          onRemoveVoice();
+        }}
       />
     </div>
   );

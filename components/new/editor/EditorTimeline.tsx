@@ -52,10 +52,12 @@ interface EditorTimelineProps {
   initialTimeSec: number;
   thumbnails: Record<string, string>;
   thumbnailsEnabled: boolean;
+  compact?: boolean;
   onSeek: (timeSec: number) => void;
   onRequestPause: () => void;
   onInteractingChange?: (interacting: boolean) => void;
   onSelectScene: (index: number) => void;
+  onSelectCaption?: (lineIndex: number, t0: number) => void;
   onMarkerClick?: (mark: TimelineEditMark) => void;
 }
 
@@ -114,10 +116,12 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       initialTimeSec,
       thumbnails,
       thumbnailsEnabled,
+      compact = false,
       onSeek,
       onRequestPause,
       onInteractingChange,
       onSelectScene,
+      onSelectCaption,
       onMarkerClick,
     },
     ref
@@ -505,8 +509,10 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
     return (
       <section
         aria-label="Editor timeline"
-        className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] select-none flex flex-col justify-center overflow-hidden"
-        style={{ height: 'clamp(190px, 27dvh, 250px)' }}
+        className={`shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] select-none flex flex-col overflow-x-hidden ${
+          compact ? 'min-h-[96px] overflow-y-auto' : 'justify-center overflow-hidden'
+        }`}
+        style={{ height: compact ? 'clamp(96px, 14dvh, 118px)' : 'clamp(190px, 27dvh, 250px)' }}
       >
         <div className="flex items-start w-full">
           {/* Fixed 28px icon gutter */}
@@ -701,7 +707,10 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                         key={key}
                         type="button"
                         data-tl-button="true"
-                        onClick={() => setSelectedCaptionKey(key)}
+                        onClick={() => {
+                          setSelectedCaptionKey(key);
+                          onSelectCaption?.(chip.index, chip.t0);
+                        }}
                         aria-pressed={selected}
                         style={{
                           left: `${leftPx}px`,

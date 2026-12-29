@@ -58,6 +58,7 @@ import {
   pushEditRedoSnapshot,
   pushEditSnapshot,
   routeEdit,
+  shouldCoalesceUndo,
   type CaptionEditOp,
   type ChangeLogEntry,
   type ChangeLogKind,
@@ -178,6 +179,10 @@ type ActiveEditContext = {
   destructive?: boolean;
   skipRevise?: boolean;
   quiet?: boolean;
+  showToast?: boolean;
+  seek?: boolean;
+  coalesceKey?: string;
+  undoLabel?: string;
   snapshotPushed: boolean;
   completedSteps: number;
 };
@@ -843,6 +848,7 @@ export function NewProjectView() {
   const activeEditRef = useRef<ActiveEditContext | null>(null);
   const hydratedDraftVoiceIdRef = useRef<string | null>(null);
   const editEventListenerRef = useRef<((event: EditChatEvent) => void) | null>(null);
+  const lastUndoCoalesceRef = useRef<{ key: string; atMs: number } | null>(null);
 
   const emitEditEvent = useCallback((event: EditChatEvent) => {
     editEventListenerRef.current?.(event);
@@ -2733,6 +2739,7 @@ export function NewProjectView() {
         }
       }
 
+      lastUndoCoalesceRef.current = null;
       editHistoryRef.current = nextBuffer;
       setEditHistory(nextBuffer);
 
@@ -2786,6 +2793,7 @@ export function NewProjectView() {
         }
       }
 
+      lastUndoCoalesceRef.current = null;
       editHistoryRef.current = nextBuffer;
       setEditHistory(nextBuffer);
 
@@ -3060,44 +3068,6 @@ export function NewProjectView() {
     ]
   );
 
-  const handleReviewCaptionOps = useCallback(
-    (ops: CaptionEditOp[], summary: string, replaceExistingOnAdd?: boolean) => {
-      const currentSpec = builtSpecRef.current;
-      const currentPlan = state.plan;
-      if (!currentSpec || !currentPlan || ops.length === 0) return;
-
-      const hasAdd = ops.some((o) => o.op === 'add');
-      const intent: EditIntent = {
-        action: hasAdd ? 'caption_add' : 'caption_edit',
-        sceneIds: [],
-        instruction: summary,
-        summary,
-        captions: ops,
-      };
-      const plan = buildChangePlan(
-        intent,
-        buildCurrentChangePlanState(currentPlan, currentSpec)
-      );
-      activeEditRef.current = {
-        requestText: summary,
-        replaceExistingOnAdd,
-        intent,
-        plan,
-        destructive: false,
-        snapshotPushed: false,
-        completedSteps: 0,
-      };
-      setChangeSheet({
-        phase: 'confirm',
-        requestText: summary,
-        intent,
-        plan,
-        destructive: false,
-      });
-    },
-    [state.plan, buildCurrentChangePlanState]
-  );
-
   const handleOpenChangeSheetForRedo = useCallback(
     (beatId: string, instruction: string) => {
       const currentSpec = builtSpecRef.current;
@@ -3168,22 +3138,38 @@ export function NewProjectView() {
   const handleApplyChangeSheet = useCallback(async () => {
     const ctx = activeEditRef.current;
     const startPlan = state.plan;
-    const startSpec = builtSpec;
+    const startSpec = builtSpecRef.current ?? builtSpec;
     if (!ctx || !startPlan || !startSpec || ctx.plan.blocked) return;
 
-    editAbortRef.current?.abort();
+    if (!ctx.quiet) {
+      editAbortRef.current?.abort();
+    }
     const controller = new AbortController();
-    editAbortRef.current = controller;
+    if (!ctx.quiet) {
+      editAbortRef.current = controller;
+    }
 
     const projectId = state.projectId || 'draft';
     const confirmedAt = state.confirmedAt ?? new Date().toISOString();
+    const nowMs = Date.now();
+    const coalesceHit =
+      Boolean(ctx.coalesceKey) &&
+      editHistoryRef.current.entries.length > 0 &&
+      shouldCoalesceUndo(
+        lastUndoCoalesceRef.current?.key,
+        lastUndoCoalesceRef.current?.atMs,
+        ctx.coalesceKey ?? '',
+        nowMs
+      );
 
-    if (!ctx.snapshotPushed) {
+    if (coalesceHit && ctx.coalesceKey) {
+      lastUndoCoalesceRef.current = { key: ctx.coalesceKey, atMs: nowMs };
+    } else if (!ctx.snapshotPushed) {
       const snapRes = pushEditSnapshot(editHistoryRef.current, {
-        label: ctx.plan.title,
+        label: ctx.undoLabel ?? ctx.plan.title,
         plan: startPlan,
         spec: startSpec,
-        buildMeta,
+        buildMeta: buildMetaRef.current ?? buildMeta,
         changeLog: changeLogRef.current,
         voiceRef: {
           mode: fromPlanVoice(startPlan.needs.voice),
@@ -3195,6 +3181,9 @@ export function NewProjectView() {
         editHistoryRef.current = snapRes.buffer;
         setEditHistory(snapRes.buffer);
         ctx.snapshotPushed = true;
+        lastUndoCoalesceRef.current = ctx.coalesceKey
+          ? { key: ctx.coalesceKey, atMs: nowMs }
+          : null;
       } else if (snapRes.skippedReason === 'snapshot_too_large') {
         addToast({
           type: 'warning',
@@ -3223,7 +3212,9 @@ export function NewProjectView() {
     };
 
     try {
-      setRedoing(true);
+      if (!ctx.quiet) {
+        setRedoing(true);
+      }
 
       const outcome = await runChangeSheetSteps({
         ctx,
@@ -3240,10 +3231,13 @@ export function NewProjectView() {
         registry,
         syncProgress,
         onSpecMetaUpdate: (nextSpec, nextMeta) => {
+          builtSpecRef.current = nextSpec;
+          buildMetaRef.current = nextMeta;
           setBuiltSpec(nextSpec);
           setBuildMeta(nextMeta);
         },
         onSpecUpdate: (nextSpec) => {
+          builtSpecRef.current = nextSpec;
           setBuiltSpec(nextSpec);
         },
         onPlanUpdate: (nextPlan) => {
@@ -3331,13 +3325,17 @@ export function NewProjectView() {
             setAiEditInput(ctx.requestText);
           }
         }
-        activeEditRef.current = null;
-        addToast({
-          type: 'info',
-          title: ctx.quiet
-            ? 'Already like that'
-            : 'Nothing changed — the video already matches that request.',
-        });
+        if (activeEditRef.current === ctx) {
+          activeEditRef.current = null;
+        }
+        if (ctx.showToast !== false) {
+          addToast({
+            type: 'info',
+            title: ctx.quiet
+              ? 'Already like that'
+              : 'Nothing changed — the video already matches that request.',
+          });
+        }
         if (!ctx.quiet) {
           emitEditEvent({
             type: 'noop',
@@ -3351,6 +3349,18 @@ export function NewProjectView() {
       if (clearedRedo !== editHistoryRef.current) {
         editHistoryRef.current = clearedRedo;
         setEditHistory(clearedRedo);
+      }
+
+      if (
+        (ctx.intent.action === 'caption_edit' || ctx.intent.action === 'caption_add') &&
+        outcome.lastSpec.audio.voice
+      ) {
+        const off = outcome.lastSpec.audio.voice.offsetSec;
+        voiceBaseWordsRef.current = (outcome.lastSpec.captions.words ?? []).map((w) => ({
+          t0: Math.max(0, w.t0 - off),
+          t1: Math.max(0.001, w.t1 - off),
+          text: w.text,
+        }));
       }
 
       const logMeta = deriveChangeLogMeta(
@@ -3385,25 +3395,31 @@ export function NewProjectView() {
         setChangeSheet(null);
         setAiEditInput('');
       }
-      activeEditRef.current = null;
-      seekNonceRef.current += 1;
-      setPreviewSeekRequest({
-        beatId: ctx.plan.firstChangedBeatId ?? outcome.lastPlan.beats[0]?.id ?? '',
-        nonce: seekNonceRef.current,
-      });
+      if (activeEditRef.current === ctx) {
+        activeEditRef.current = null;
+      }
+      if (ctx.seek !== false) {
+        seekNonceRef.current += 1;
+        setPreviewSeekRequest({
+          beatId: ctx.plan.firstChangedBeatId ?? outcome.lastPlan.beats[0]?.id ?? '',
+          nonce: seekNonceRef.current,
+        });
+      }
 
-      addToast({
-        type: 'success',
-        title: ctx.quiet
-          ? `Applied: ${ctx.requestText || ctx.plan.title}`
-          : `Changed — ${ctx.plan.title}`,
-        ...(ctx.snapshotPushed
-          ? {
-              actionLabel: 'Undo',
-              onAction: () => void handleUndoLastEdit(),
-            }
-          : {}),
-      });
+      if (ctx.showToast !== false) {
+        addToast({
+          type: 'success',
+          title: ctx.quiet
+            ? `${ctx.requestText || ctx.plan.title}`
+            : `Changed — ${ctx.plan.title}`,
+          ...(ctx.snapshotPushed
+            ? {
+                actionLabel: 'Undo',
+                onAction: () => void handleUndoLastEdit(),
+              }
+            : {}),
+        });
+      }
       if (!ctx.quiet) {
         emitEditEvent({
           type: 'applied',
@@ -3476,7 +3492,9 @@ export function NewProjectView() {
         });
       }
     } finally {
-      setRedoing(false);
+      if (!ctx.quiet) {
+        setRedoing(false);
+      }
       if (editAbortRef.current === controller) {
         editAbortRef.current = null;
       }
@@ -3503,6 +3521,53 @@ export function NewProjectView() {
     addToast,
     emitEditEvent,
   ]);
+
+  const handleApplyCaptionOpsQuiet = useCallback(
+    (
+      ops: CaptionEditOp[],
+      summary: string,
+      opts?: { showToast?: boolean; coalesceKey?: string; seek?: boolean }
+    ) => {
+      const currentSpec = builtSpecRef.current;
+      const currentPlan = state.plan;
+      if (!currentSpec || !currentPlan || ops.length === 0) return;
+
+      const hasAdd = ops.some((o) => o.op === 'add');
+      const intent: EditIntent = {
+        action: hasAdd ? 'caption_add' : 'caption_edit',
+        sceneIds: [],
+        instruction: summary,
+        summary,
+        captions: ops,
+      };
+      const plan = buildChangePlan(
+        intent,
+        buildCurrentChangePlanState(currentPlan, currentSpec)
+      );
+      activeEditRef.current = {
+        requestText: summary,
+        intent,
+        plan,
+        destructive: false,
+        quiet: true,
+        showToast: opts?.showToast ?? false,
+        seek: opts?.seek ?? false,
+        coalesceKey: opts?.coalesceKey,
+        undoLabel: 'Edit captions',
+        snapshotPushed: false,
+        completedSteps: 0,
+      };
+      void handleApplyChangeSheet();
+    },
+    [state.plan, buildCurrentChangePlanState, handleApplyChangeSheet]
+  );
+
+  const handleNotifyCaptionNoRoom = useCallback(() => {
+    addToast({
+      type: 'info',
+      title: 'No room here. Move the playhead.',
+    });
+  }, [addToast]);
 
   const handleRetryChangeSheet = useCallback(() => {
     const ctx = activeEditRef.current;
@@ -3893,7 +3958,7 @@ export function NewProjectView() {
   }, [state.projectId, replaceVoiceUrl, runVoiceAlignment]);
 
   const handleVoiceSyncChange = useCallback(
-    (offsetSec: number, gain: number) => {
+    (offsetSec: number, gain: number, persistNow?: boolean) => {
       const currentSpec = builtSpecRef.current;
       if (!currentSpec?.audio.voice) return;
       const updated = updateVoiceSync(currentSpec, voiceBaseWordsRef.current, {
@@ -3905,6 +3970,11 @@ export function NewProjectView() {
 
       if (voiceSaveTimerRef.current !== null) {
         window.clearTimeout(voiceSaveTimerRef.current);
+        voiceSaveTimerRef.current = null;
+      }
+      if (persistNow) {
+        void persistVoiceProject(updated, buildMetaRef.current);
+        return;
       }
       voiceSaveTimerRef.current = window.setTimeout(() => {
         voiceSaveTimerRef.current = null;
@@ -3993,6 +4063,7 @@ export function NewProjectView() {
     setResumeCompletedCount(0);
     setBuiltSpec(null);
     setBuildMeta(undefined);
+    lastUndoCoalesceRef.current = null;
     const clearedHistory = createEditHistoryBuffer();
     editHistoryRef.current = clearedHistory;
     setEditHistory(clearedHistory);
@@ -4341,7 +4412,8 @@ export function NewProjectView() {
           previewSeekNonce={previewSeekRequest?.nonce}
           onAiEditInputChange={setAiEditInput}
           onAskAiEdit={(text, fixContext) => void handleAskAiEdit(text, undefined, fixContext)}
-          onReviewCaptionOps={handleReviewCaptionOps}
+          onApplyCaptionOps={handleApplyCaptionOpsQuiet}
+          onNotifyCaptionNoRoom={handleNotifyCaptionNoRoom}
           onCloseChangeSheet={handleCloseChangeSheet}
           onCancelChangeSheet={handleCancelChangeSheet}
           onClarifyAnswer={(ans) => {

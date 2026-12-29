@@ -55,7 +55,6 @@ import { shouldSleepPreview } from '@/lib/gfx/previewSleep';
 import { readPreviewSleepEnabled } from '@/lib/gfx/previewSleepPref';
 import { useAppStore } from '@/store/useAppStore';
 import { ChangeSheet, type ChangeSheetState } from './ChangeSheet';
-import { EditCaptionsSheet } from './EditCaptionsSheet';
 import { EditVoiceSheet } from './EditVoiceSheet';
 import { ExportSheet } from './ExportSheet';
 import { ReportSheet } from './ReportSheet';
@@ -89,7 +88,7 @@ const VideoPreviewPlayer = dynamic(
   }
 );
 
-type EditorToolSheet = 'voice' | 'captions' | null;
+type EditorToolSheet = 'voice' | null;
 
 interface PreviewStepProps {
   plan: VideoPlan;
@@ -121,11 +120,12 @@ interface PreviewStepProps {
   previewSeekNonce?: number;
   onAiEditInputChange: (val: string) => void;
   onAskAiEdit: (requestText: string, fixContext?: FixContext) => void;
-  onReviewCaptionOps: (
+  onApplyCaptionOps: (
     ops: CaptionEditOp[],
     summary: string,
-    replaceExistingOnAdd?: boolean
+    opts?: { showToast?: boolean; coalesceKey?: string; seek?: boolean }
   ) => void;
+  onNotifyCaptionNoRoom: () => void;
   onCloseChangeSheet: () => void;
   onCancelChangeSheet: () => void;
   onClarifyAnswer: (answer: string) => void;
@@ -141,7 +141,7 @@ interface PreviewStepProps {
   onDismissPostBuildVoice: () => void;
   onAttachVoice: (file: File) => void;
   onResyncVoice: () => void;
-  onVoiceSyncChange: (offsetSec: number, gain: number) => void;
+  onVoiceSyncChange: (offsetSec: number, gain: number, persistNow?: boolean) => void;
   onRemoveVoice: () => void;
   onClearVoiceError: () => void;
   onConnectElevenLabs: () => void;
@@ -210,7 +210,8 @@ export function PreviewStep({
   previewSeekNonce,
   onAiEditInputChange,
   onAskAiEdit,
-  onReviewCaptionOps,
+  onApplyCaptionOps,
+  onNotifyCaptionNoRoom,
   onCloseChangeSheet,
   onCancelChangeSheet,
   onClarifyAnswer,
@@ -920,8 +921,11 @@ export function PreviewStep({
           onUndo={onUndoLastChange}
           onRedo={onRedo}
           onOpenExport={() => setExportSheetOpen(true)}
-          onOpenCaptions={() => setEditorToolSheet('captions')}
-          onOpenVoice={() => setEditorToolSheet('voice')}
+          onOpenVoiceSheet={() => setEditorToolSheet('voice')}
+          onApplyCaptionOps={onApplyCaptionOps}
+          onNotifyCaptionNoRoom={onNotifyCaptionNoRoom}
+          onVoiceSyncChange={onVoiceSyncChange}
+          onRemoveVoice={onRemoveVoice}
           onEnterFix={() => {
             setAiPanelOpen(false);
             setFixMode(true);
@@ -1051,18 +1055,6 @@ export function PreviewStep({
         onCancelAiVoice={onCancelAiVoice}
         onClearAiVoiceError={onClearAiVoiceError}
         onSheetOpenChange={setVoicePickerOpen}
-        onAskAiEdit={onAskAiEdit}
-      />
-
-      {/* Edit captions sheet (opened from Editor toolbar) */}
-      <EditCaptionsSheet
-        open={editorToolSheet === 'captions'}
-        spec={spec}
-        currentTimeSec={currentTimeSec}
-        hasVoice={Boolean(spec.audio.voice)}
-        disabled={busy}
-        onClose={() => setEditorToolSheet(null)}
-        onReviewCaptionOps={onReviewCaptionOps}
         onAskAiEdit={onAskAiEdit}
       />
 
