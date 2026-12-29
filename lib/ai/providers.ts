@@ -1,3 +1,31 @@
+export type CustomApiFormat = 'openai' | 'anthropic' | 'gemini';
+
+export type CustomAuthType =
+  | 'bearer'
+  | 'x-api-key'
+  | 'api-key'
+  | 'x-goog-api-key'
+  | 'header'
+  | 'query';
+
+export interface CustomKeyValueEntry {
+  name: string;
+  value: string;
+}
+
+export interface CustomProviderConfig {
+  apiFormat?: CustomApiFormat;
+  authType?: CustomAuthType;
+  authHeaderName?: string;
+  authPrefix?: string;
+  authQueryParam?: string;
+  extraHeaders?: CustomKeyValueEntry[];
+  queryParams?: CustomKeyValueEntry[];
+  chatPath?: string;
+  modelsPath?: string;
+  modelId?: string;
+}
+
 export interface ProviderDef {
   id: string;
   name: string;
@@ -11,10 +39,22 @@ export interface ProviderDef {
   note?: string;
 }
 
+export type ResolvedProvider =
+  | ProviderDef
+  | { id?: string; baseUrl: string; custom?: CustomProviderConfig };
+
 export const CUSTOM_PROVIDER_ID = 'custom';
 
-export const CUSTOM_BASE_URL_HELPER =
-  'Paste the address that ends with /v1 — e.g. https://example.com/v1. We add /chat/completions ourselves.';
+export const CUSTOM_BASE_URL_HELPERS: Record<CustomApiFormat, string> = {
+  openai:
+    'Paste the address that ends with /v1 — e.g. https://example.com/v1. We add /chat/completions ourselves.',
+  anthropic:
+    'Paste the address that ends with /v1 — e.g. https://api.anthropic.com/v1. We add /messages ourselves.',
+  gemini:
+    'Paste the address ending with /v1beta — e.g. https://generativelanguage.googleapis.com/v1beta.',
+};
+
+export const CUSTOM_BASE_URL_HELPER = CUSTOM_BASE_URL_HELPERS.openai;
 
 export const MAX_CUSTOM_BASE_URL_LENGTH = 200;
 
@@ -101,7 +141,7 @@ export const PROVIDERS: readonly ProviderDef[] = [
   },
   {
     id: CUSTOM_PROVIDER_ID,
-    name: 'Custom (OpenAI-compatible)',
+    name: 'Custom',
     baseUrl: '',
     keyHint: 'Depends on your provider',
     docsUrl: 'https://platform.openai.com/docs/api-reference/chat',
@@ -109,7 +149,7 @@ export const PROVIDERS: readonly ProviderDef[] = [
     modelsPath: '/models',
     chatPath: '/chat/completions',
     supportsStream: true,
-    note: 'Connect any OpenAI-compatible chat endpoint.',
+    note: 'Connect OpenAI-style, Anthropic, Gemini, Azure, or local endpoints.',
   },
 ];
 
@@ -171,7 +211,20 @@ export type BaseUrlValidationResult =
   | { ok: true; url: string }
   | { ok: false; error: string };
 
-export function validateCustomBaseUrl(rawInput: string): BaseUrlValidationResult {
+function stripKnownChatSuffix(pathname: string, apiFormat: CustomApiFormat): string {
+  let clean = pathname.replace(/\/+$/, '');
+  if (clean.toLowerCase().endsWith('/chat/completions')) {
+    clean = clean.slice(0, -'/chat/completions'.length).replace(/\/+$/, '');
+  } else if (apiFormat === 'anthropic' && clean.toLowerCase().endsWith('/messages')) {
+    clean = clean.slice(0, -'/messages'.length).replace(/\/+$/, '');
+  }
+  return clean;
+}
+
+export function validateCustomBaseUrl(
+  rawInput: string,
+  apiFormat: CustomApiFormat = 'openai'
+): BaseUrlValidationResult {
   if (typeof rawInput !== 'string') {
     return { ok: false, error: 'Enter a valid base URL.' };
   }
@@ -233,11 +286,7 @@ export function validateCustomBaseUrl(rawInput: string): BaseUrlValidationResult
     };
   }
 
-  // Strip trailing slashes and a trailing /chat/completions suffix.
-  let pathname = parsed.pathname.replace(/\/+$/, '');
-  if (pathname.toLowerCase().endsWith('/chat/completions')) {
-    pathname = pathname.slice(0, -'/chat/completions'.length).replace(/\/+$/, '');
-  }
+  const pathname = stripKnownChatSuffix(parsed.pathname, apiFormat);
 
   const normalized = `${parsed.origin}${pathname}`;
   if (normalized.length > MAX_CUSTOM_BASE_URL_LENGTH) {
@@ -250,17 +299,26 @@ export function validateCustomBaseUrl(rawInput: string): BaseUrlValidationResult
   return { ok: true, url: normalized };
 }
 
-export function normalizeBaseUrl(rawUrl: string): string {
+export function normalizeBaseUrl(
+  rawUrl: string,
+  apiFormat: CustomApiFormat = 'openai'
+): string {
   const trimmed = rawUrl.trim().replace(/\/+$/, '');
-  if (trimmed.toLowerCase().endsWith('/chat/completions')) {
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase();
+  if (lower.endsWith('/chat/completions')) {
     return trimmed.slice(0, -'/chat/completions'.length).replace(/\/+$/, '');
+  }
+  if (apiFormat === 'anthropic' && lower.endsWith('/messages')) {
+    return trimmed.slice(0, -'/messages'.length).replace(/\/+$/, '');
   }
   return trimmed;
 }
 
-export function supportsJsonModeForProvider(
-  provider: ProviderDef | { id?: string; baseUrl: string }
-): boolean {
+export function supportsJsonModeForProvider(provider: ResolvedProvider): boolean {
+  if ('custom' in provider && provider.custom?.apiFormat && provider.custom.apiFormat !== 'openai') {
+    return false;
+  }
   if ('id' in provider && provider.id && JSON_MODE_PROVIDER_IDS.has(provider.id)) {
     return true;
   }

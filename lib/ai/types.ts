@@ -272,7 +272,7 @@ const CONTEXT_LIMIT_PATTERN =
 const SAFETY_BLOCK_PATTERN =
   /\b(safety|content[_ ]?filter|content policy|blocked|prohibited|moderation|recitation)\b/i;
 const UNSUPPORTED_PARAM_PATTERN =
-  /\b(reasoning[_ ]?effort|response[_ ]?format|json[_ ]?object|structured output|max[_ ]?completion[_ ]?tokens|max[_ ]?tokens|unsupported[_ ]?param(?:eter)?|unknown field|extra inputs are not permitted|unrecognized request argument|invalid json schema)\b/i;
+  /\b(reasoning[_ ]?effort|response[_ ]?format|json[_ ]?object|structured output|max[_ ]?completion[_ ]?tokens|max[_ ]?tokens|temperature|unsupported[_ ]?param(?:eter)?|unknown field|extra inputs are not permitted|unrecognized request argument|invalid json schema)\b/i;
 const OVERLOADED_PATTERN = /\b(overloaded|high demand|capacity|temporarily unavailable|try again later)\b/i;
 
 export function detectUnsupportedParamName(bodyText: string, parsedParam?: string): string | undefined {
@@ -288,6 +288,15 @@ export function detectUnsupportedParamName(bodyText: string, parsedParam?: strin
     (combined.includes('max_completion_tokens') || combined.includes('unsupported') || combined.includes('not supported'))
   ) {
     return 'max_tokens';
+  }
+  if (
+    combined.includes('temperature') &&
+    (parsedParam === 'temperature' ||
+      /unsupported|not supported|not allowed|unknown|invalid|default|may not be set|cannot be set|thinking/i.test(
+        combined
+      ))
+  ) {
+    return 'temperature';
   }
   return parsedParam;
 }
@@ -308,6 +317,20 @@ export function isMaxTokensParamError(status: number, bodyText: string): boolean
   return /max_tokens/i.test(t) && /max_completion_tokens|use ['"`]?max_completion_tokens|not supported|unsupported/i.test(t);
 }
 
+export function isTemperatureParamError(
+  status: number,
+  bodyText: string,
+  parsedParam?: string
+): boolean {
+  if (status !== 400 && status !== 422) return false;
+  if (parsedParam === 'temperature') return true;
+  const t = bodyText || '';
+  if (!/\btemperature\b/i.test(t)) return false;
+  return /unsupported|not\s+supported|not\s+allowed|unknown\s+field|invalid\s+value|does\s+not\s+support|only\s+(?:the\s+)?default|default\s*\(?1\)?|may\s+not\s+be\s+set|cannot\s+be\s+set|thinking/i.test(
+    t
+  );
+}
+
 export function isBlockedFinishReason(finishReason: string | undefined): boolean {
   if (!finishReason) return false;
   const lower = finishReason.toLowerCase();
@@ -316,8 +339,17 @@ export function isBlockedFinishReason(finishReason: string | undefined): boolean
     lower === 'safety' ||
     lower === 'blocked' ||
     lower === 'recitation' ||
-    lower === 'prohibited_content'
+    lower === 'prohibited_content' ||
+    lower === 'blocklist' ||
+    lower === 'spii' ||
+    lower === 'refusal'
   );
+}
+
+export function isTruncatedFinishReason(finishReason: string | undefined): boolean {
+  if (!finishReason) return false;
+  const lower = finishReason.toLowerCase();
+  return lower === 'length' || lower === 'max_tokens';
 }
 
 export function mapHttpErrorToLlmError(

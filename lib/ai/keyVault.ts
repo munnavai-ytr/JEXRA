@@ -1,8 +1,11 @@
+import type { CustomProviderConfig } from './providers';
+
 export interface KeyMeta {
   id: string;
   providerId: string;
   label: string;
   baseUrl?: string;
+  custom?: CustomProviderConfig;
   last4: string;
   createdAt: number;
   lastUsedAt?: number;

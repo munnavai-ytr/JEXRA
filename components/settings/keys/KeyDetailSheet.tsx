@@ -8,12 +8,25 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-react';
+import { validateCustomConfig } from '@/lib/ai/adapters';
 import { KeyMeta, readKey } from '@/lib/ai/keyVault';
-import { getProviderById } from '@/lib/ai/providers';
+import {
+  CUSTOM_PROVIDER_ID,
+  CustomProviderConfig,
+  getProviderById,
+  ResolvedProvider,
+  validateCustomBaseUrl,
+} from '@/lib/ai/providers';
 import { testProviderConnection } from '@/lib/ai/testKey';
 import { useAiStore } from '@/lib/ai/useAiStore';
 import { BottomSheetFrame } from '@/components/ai/BottomSheetFrame';
 import { ConfirmBottomSheet } from '@/components/settings/SettingsPrimitives';
+import {
+  buildCustomValidationInput,
+  createInitialCustomFormValues,
+  CustomFormValues,
+  CustomProviderFields,
+} from './AddKeySheet';
 
 interface KeyDetailSheetProps {
   open: boolean;
@@ -55,7 +68,17 @@ function KeyDetailSheetContent({
   const setModel = useAiStore((s) => s.setModel);
   const modelByKey = useAiStore((s) => s.modelByKey);
 
+  const isCustom = keyMeta.providerId === CUSTOM_PROVIDER_ID;
+
   const [labelInput, setLabelInput] = useState(keyMeta.label);
+  const [customUrlInput, setCustomUrlInput] = useState(keyMeta.baseUrl || '');
+  const [customUrlError, setCustomUrlError] = useState<string | null>(null);
+  const [customValues, setCustomValues] = useState<CustomFormValues>(() =>
+    createInitialCustomFormValues(keyMeta.custom)
+  );
+  const [customConfigError, setCustomConfigError] = useState<string | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
   const [testing, setTesting] = useState(false);
   const [testError, setTestError] = useState<string | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
@@ -83,9 +106,66 @@ function KeyDetailSheetContent({
     onNotify('success', 'Key renamed');
   };
 
+  const validateCustomEdit = (
+    apiKey?: string
+  ): { baseUrl: string; config: CustomProviderConfig } | null => {
+    const urlCheck = validateCustomBaseUrl(customUrlInput, customValues.apiFormat);
+    if (!urlCheck.ok) {
+      setCustomUrlError(urlCheck.error);
+      return null;
+    }
+    setCustomUrlError(null);
+
+    const cfgCheck = validateCustomConfig(buildCustomValidationInput(customValues), apiKey);
+    if (!cfgCheck.ok) {
+      setCustomConfigError(cfgCheck.error);
+      if (cfgCheck.section === 'advanced') {
+        setAdvancedOpen(true);
+      }
+      return null;
+    }
+    setCustomConfigError(null);
+    return { baseUrl: urlCheck.url, config: cfgCheck.config };
+  };
+
+  const handleSaveCustomSettings = () => {
+    const validated = validateCustomEdit();
+    if (!validated) return;
+    updateKeyMeta(keyMeta.id, {
+      baseUrl: validated.baseUrl,
+      custom: validated.config,
+    });
+    if (validated.config.modelId) {
+      setModel(keyMeta.id, validated.config.modelId);
+    }
+    onNotify('success', 'Custom settings saved');
+  };
+
   const handleTestAgain = async () => {
-    setTesting(true);
     setTestError(null);
+    let providerConfig: ResolvedProvider;
+    let fallbackModel = modelByKey[keyMeta.id] || keyMeta.custom?.modelId;
+
+    if (isCustom) {
+      const validated = validateCustomEdit();
+      if (!validated) return;
+      providerConfig = {
+        id: keyMeta.providerId,
+        baseUrl: validated.baseUrl,
+        custom: validated.config,
+      };
+      fallbackModel = validated.config.modelId || modelByKey[keyMeta.id];
+    } else if (provider) {
+      providerConfig = provider;
+    } else {
+      providerConfig = {
+        id: keyMeta.providerId,
+        baseUrl: keyMeta.baseUrl || '',
+        ...(keyMeta.custom ? { custom: keyMeta.custom } : {}),
+      };
+    }
+
+    setTesting(true);
     try {
       const plaintext = await readKey(keyMeta.id);
       if (!plaintext) {
@@ -94,15 +174,15 @@ function KeyDetailSheetContent({
         return;
       }
 
-      const providerConfig =
-        provider && keyMeta.providerId !== 'custom'
-          ? provider
-          : { id: keyMeta.providerId, baseUrl: keyMeta.baseUrl || '' };
+      if (isCustom) {
+        const rechecked = validateCustomEdit(plaintext);
+        if (!rechecked) return;
+      }
 
       const result = await testProviderConnection({
         provider: providerConfig,
         apiKey: plaintext,
-        fallbackModel: modelByKey[keyMeta.id],
+        fallbackModel,
       });
 
       if (result.ok) {
@@ -110,7 +190,7 @@ function KeyDetailSheetContent({
         if (result.models.length > 0) {
           setCachedModels(keyMeta.id, result.models);
           if (!modelByKey[keyMeta.id]) {
-            setModel(keyMeta.id, result.models[0].id);
+            setModel(keyMeta.id, fallbackModel || result.models[0].id);
           }
         }
         onNotify(
@@ -216,6 +296,40 @@ function KeyDetailSheetContent({
               </button>
             </div>
           </form>
+
+          {isCustom && (
+            <div className="space-y-3 pt-2 border-t border-[var(--jx-border)]">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-[var(--jx-text)]">
+                  Custom endpoint settings
+                </p>
+                <button
+                  type="button"
+                  onClick={handleSaveCustomSettings}
+                  className="min-h-[44px] px-3.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                >
+                  Save settings
+                </button>
+              </div>
+              <CustomProviderFields
+                idPrefix="jx-edit-custom"
+                baseUrl={customUrlInput}
+                baseUrlError={customUrlError}
+                onBaseUrlChange={(v) => {
+                  setCustomUrlInput(v);
+                  if (customUrlError) setCustomUrlError(null);
+                }}
+                values={customValues}
+                onValuesChange={setCustomValues}
+                advancedOpen={advancedOpen}
+                onToggleAdvanced={() => setAdvancedOpen((v) => !v)}
+                configError={customConfigError}
+                onClearConfigError={() => {
+                  if (customConfigError) setCustomConfigError(null);
+                }}
+              />
+            </div>
+          )}
 
           {testError && (
             <div

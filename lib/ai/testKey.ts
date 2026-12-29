@@ -1,6 +1,6 @@
 import { createChatClient } from './client';
 import { recordLastWorkingModel } from './lastWorking';
-import type { ProviderDef } from './providers';
+import { CUSTOM_PROVIDER_ID, ResolvedProvider } from './providers';
 import { describeLlmError, LlmError, ModelInfo } from './types';
 
 export interface KeyTestResult {
@@ -26,8 +26,10 @@ const FALLBACK_TEST_MODELS: Record<string, string> = {
 
 const NO_FALLBACK_KINDS = new Set(['auth', 'credits', 'quota_day', 'abort']);
 
+const NO_MODEL_LIST_MESSAGE = 'This provider has no model list. Enter a model ID.';
+
 export async function testProviderConnection(options: {
-  provider: ProviderDef | { id?: string; baseUrl: string };
+  provider: ResolvedProvider;
   apiKey: string;
   keyId?: string;
   keyLabel?: string;
@@ -42,8 +44,67 @@ export async function testProviderConnection(options: {
     fetchImpl: options.fetchImpl,
   });
 
+  const providerId = 'id' in options.provider ? options.provider.id : undefined;
+  const customModelId =
+    'custom' in options.provider ? options.provider.custom?.modelId?.trim() : undefined;
+  const chatModel =
+    options.fallbackModel?.trim() ||
+    customModelId ||
+    (providerId ? FALLBACK_TEST_MODELS[providerId] : undefined);
+
+  const runChatFallback = async (originalErr?: LlmError): Promise<KeyTestResult> => {
+    if (!chatModel) {
+      const err = originalErr ?? new LlmError('model', { provider: providerId });
+      return {
+        ok: false,
+        models: [],
+        usedChatFallback: false,
+        error: err,
+        errorMessage:
+          providerId === CUSTOM_PROVIDER_ID ? NO_MODEL_LIST_MESSAGE : describeLlmError(err, options.apiKey),
+        canSaveAnyway: false,
+      };
+    }
+
+    try {
+      await client.chat({
+        model: chatModel,
+        messages: [{ role: 'user', content: 'Say ok' }],
+        maxTokens: 16,
+        stream: false,
+        allowTruncated: true,
+        purpose: 'test',
+        timeoutMs: 20_000,
+        signal: options.signal,
+      });
+      if (options.keyId) {
+        recordLastWorkingModel(options.keyId, chatModel);
+      }
+      return {
+        ok: true,
+        models: [{ id: chatModel }],
+        usedChatFallback: true,
+        canSaveAnyway: false,
+      };
+    } catch (chatErr) {
+      const finalErr = chatErr instanceof LlmError ? chatErr : (originalErr ?? new LlmError('unknown'));
+      return {
+        ok: false,
+        models: [],
+        usedChatFallback: true,
+        error: finalErr,
+        errorMessage: describeLlmError(finalErr, options.apiKey),
+        canSaveAnyway:
+          SAVE_ANYWAY_KINDS.has(finalErr.kind) && !(finalErr.kind === 'network' && finalErr.offline),
+      };
+    }
+  };
+
   try {
     const models = await client.listModels(options.signal);
+    if (models.length === 0 && providerId === CUSTOM_PROVIDER_ID) {
+      return await runChatFallback(new LlmError('model', { provider: providerId }));
+    }
     return {
       ok: true,
       models,
@@ -65,42 +126,18 @@ export async function testProviderConnection(options: {
       };
     }
 
-    const providerId = 'id' in options.provider ? options.provider.id : undefined;
-    const chatModel =
-      options.fallbackModel?.trim() ||
-      (providerId ? FALLBACK_TEST_MODELS[providerId] : undefined);
-
-    if (chatModel && (err.kind === 'model' || err.kind === 'parse' || err.kind === 'unknown')) {
-      try {
-        await client.chat({
-          model: chatModel,
-          messages: [{ role: 'user', content: 'Say ok' }],
-          maxTokens: 16,
-          stream: false,
-          allowTruncated: true,
-          purpose: 'test',
-          timeoutMs: 20_000,
-          signal: options.signal,
-        });
-        if (options.keyId) {
-          recordLastWorkingModel(options.keyId, chatModel);
-        }
-        return {
-          ok: true,
-          models: [{ id: chatModel }],
-          usedChatFallback: true,
-          canSaveAnyway: false,
-        };
-      } catch (chatErr) {
-        const finalErr = chatErr instanceof LlmError ? chatErr : err;
+    if (err.kind === 'model' || err.kind === 'parse' || err.kind === 'unknown') {
+      if (chatModel) {
+        return await runChatFallback(err);
+      }
+      if (providerId === CUSTOM_PROVIDER_ID) {
         return {
           ok: false,
           models: [],
-          usedChatFallback: true,
-          error: finalErr,
-          errorMessage: describeLlmError(finalErr, options.apiKey),
-          canSaveAnyway:
-            SAVE_ANYWAY_KINDS.has(finalErr.kind) && !(finalErr.kind === 'network' && finalErr.offline),
+          usedChatFallback: false,
+          error: err,
+          errorMessage: NO_MODEL_LIST_MESSAGE,
+          canSaveAnyway: false,
         };
       }
     }

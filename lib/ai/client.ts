@@ -1,3 +1,16 @@
+import {
+  buildChatRequestBody,
+  buildCustomHeaders,
+  buildCustomUrl,
+  defaultModelsPathForFormat,
+  parseAnthropicJsonCompletion,
+  parseGeminiJsonCompletion,
+  readAnthropicSseStream,
+  readGeminiSseStream,
+  resolveChatPathAndQuery,
+  resolveCustomAuthType,
+  resolveCustomFormat,
+} from './adapters';
 import { CallLogEntry, recordCallLog } from './callLog';
 import {
   effectiveMaxTokens,
@@ -7,7 +20,7 @@ import {
 } from './modelTraits';
 import {
   normalizeBaseUrl,
-  ProviderDef,
+  ResolvedProvider,
   supportsJsonModeForProvider,
 } from './providers';
 import {
@@ -18,6 +31,7 @@ import {
   isMaxTokensParamError,
   isReasoningEffortError,
   isResponseFormatError,
+  isTemperatureParamError,
   LlmError,
   mapFetchErrorToLlmError,
   mapHttpErrorToLlmError,
@@ -33,7 +47,7 @@ export const DEFAULT_TIMEOUT_MS = DEFAULT_TTFB_TIMEOUT_MS;
 const PROGRESS_THROTTLE_MS = 100;
 
 export interface CreateChatClientOptions {
-  provider: ProviderDef | { id?: string; baseUrl: string };
+  provider: ResolvedProvider;
   apiKey: string;
   keyLabel?: string;
   fetchImpl?: typeof fetch;
@@ -136,6 +150,14 @@ export function normalizeModelsResponse(payload: unknown): ModelInfo[] {
     if (!item || typeof item !== 'object') continue;
     const raw = item as Record<string, unknown>;
 
+    if (
+      Array.isArray(raw.supportedGenerationMethods) &&
+      raw.supportedGenerationMethods.length > 0 &&
+      !raw.supportedGenerationMethods.includes('generateContent')
+    ) {
+      continue;
+    }
+
     const rawId =
       typeof raw.id === 'string' && raw.id.trim()
         ? raw.id.trim()
@@ -151,11 +173,13 @@ export function normalizeModelsResponse(payload: unknown): ModelInfo[] {
     const name =
       typeof raw.displayName === 'string' && raw.displayName.trim()
         ? raw.displayName.trim()
-        : typeof raw.name === 'string' && raw.name.trim() && stripModelPrefix(raw.name.trim()) !== id
-          ? raw.name.trim()
-          : typeof raw.name === 'string' && raw.name.trim() && raw.id
+        : typeof raw.display_name === 'string' && raw.display_name.trim()
+          ? raw.display_name.trim()
+          : typeof raw.name === 'string' && raw.name.trim() && stripModelPrefix(raw.name.trim()) !== id
             ? raw.name.trim()
-            : undefined;
+            : typeof raw.name === 'string' && raw.name.trim() && raw.id
+              ? raw.name.trim()
+              : undefined;
 
     const contextLength =
       toFiniteNumber(raw.context_length) ??
@@ -417,11 +441,20 @@ function safeOrigin(url: string): string | undefined {
 
 export function createChatClient(options: CreateChatClientOptions): ChatClient {
   const { provider, apiKey } = options;
-  const baseUrl = normalizeBaseUrl(provider.baseUrl);
+  const custom = 'custom' in provider ? provider.custom : undefined;
+  const apiFormat = resolveCustomFormat(custom);
+  const authType = resolveCustomAuthType(custom);
+  const baseUrl = normalizeBaseUrl(provider.baseUrl, apiFormat);
   const targetOrigin = safeOrigin(baseUrl);
   const providerId = 'id' in provider && provider.id ? provider.id : targetOrigin || 'custom';
-  const modelsPath = 'modelsPath' in provider && provider.modelsPath ? provider.modelsPath : '/models';
-  const chatPath = 'chatPath' in provider && provider.chatPath ? provider.chatPath : '/chat/completions';
+  const modelsPath =
+    custom?.modelsPath?.trim() ||
+    ('modelsPath' in provider && provider.modelsPath
+      ? provider.modelsPath
+      : defaultModelsPathForFormat(apiFormat));
+  const chatPath =
+    custom?.chatPath?.trim() ||
+    ('chatPath' in provider && provider.chatPath ? provider.chatPath : undefined);
   const providerSupportsStream = 'supportsStream' in provider ? provider.supportsStream : true;
   const providerSupportsJsonMode = supportsJsonModeForProvider(provider);
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
@@ -456,9 +489,31 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
       totalMs: defaultTotal,
     });
     try {
-      const res = await fetchFn(`${baseUrl}${modelsPath}`, {
+      const url = custom
+        ? buildCustomUrl({
+            baseUrl,
+            path: modelsPath,
+            authType,
+            authQueryParam: custom.authQueryParam,
+            apiKey,
+            queryParams: custom.queryParams,
+          })
+        : `${baseUrl}${modelsPath}`;
+      const headers = custom
+        ? buildCustomHeaders({
+            apiFormat,
+            authType,
+            authHeaderName: custom.authHeaderName,
+            authPrefix: custom.authPrefix,
+            apiKey,
+            extraHeaders: custom.extraHeaders,
+            baseHeaders: { Accept: 'application/json' },
+          })
+        : makeAuthHeaders({ Accept: 'application/json' });
+
+      const res = await fetchFn(url, {
         method: 'GET',
-        headers: makeAuthHeaders({ Accept: 'application/json' }),
+        headers,
         signal: composed.signal,
       });
       composed.markHeadersReceived();
@@ -500,39 +555,58 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
       includeJsonMode: boolean;
       includeReasoningEffort: boolean;
       useMaxCompletionTokens: boolean;
+      omitTemperature: boolean;
       maxTokensToSend: number;
     },
     composed: PhasedSignal
   ): Promise<Response> {
     const wantsStream = Boolean(req.stream && providerSupportsStream);
-    const body: Record<string, unknown> = {
-      model: req.model,
-      messages: req.messages,
-    };
-    if (flags.useMaxCompletionTokens) {
-      body.max_completion_tokens = flags.maxTokensToSend;
-    } else {
-      body.max_tokens = flags.maxTokensToSend;
-    }
-    if (req.temperature !== undefined) {
-      body.temperature = req.temperature;
-    }
-    if (wantsStream) {
-      body.stream = true;
-    }
-    if (flags.includeJsonMode) {
-      body.response_format = { type: 'json_object' };
-    }
-    if (flags.includeReasoningEffort) {
-      body.reasoning_effort = 'low';
-    }
+    const body = buildChatRequestBody(apiFormat, req, {
+      ...flags,
+      wantsStream,
+    });
 
-    return fetchFn(`${baseUrl}${chatPath}`, {
+    const baseHeaders = {
+      'Content-Type': 'application/json',
+      Accept: wantsStream ? 'text/event-stream, application/json' : 'application/json',
+    };
+
+    const resolvedPathAndQuery = resolveChatPathAndQuery(
+      apiFormat,
+      req.model,
+      wantsStream,
+      chatPath
+    );
+
+    const url =
+      !custom && apiFormat === 'openai'
+        ? `${baseUrl}${chatPath || '/chat/completions'}`
+        : buildCustomUrl({
+            baseUrl,
+            path: resolvedPathAndQuery.path,
+            authType,
+            authQueryParam: custom?.authQueryParam,
+            apiKey,
+            queryParams: custom?.queryParams,
+            extraQuery: resolvedPathAndQuery.extraQuery,
+          });
+
+    const headers =
+      !custom && apiFormat === 'openai'
+        ? makeAuthHeaders(baseHeaders)
+        : buildCustomHeaders({
+            apiFormat,
+            authType,
+            authHeaderName: custom?.authHeaderName,
+            authPrefix: custom?.authPrefix,
+            apiKey,
+            extraHeaders: custom?.extraHeaders,
+            baseHeaders,
+          });
+
+    return fetchFn(url, {
       method: 'POST',
-      headers: makeAuthHeaders({
-        'Content-Type': 'application/json',
-        Accept: wantsStream ? 'text/event-stream, application/json' : 'application/json',
-      }),
+      headers,
       body: JSON.stringify(body),
       signal: composed.signal,
     });
@@ -724,12 +798,16 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
     };
 
     let includeJsonMode =
+      apiFormat === 'openai' &&
       Boolean(req.json && providerSupportsJsonMode) &&
       !isParamUnsupported(providerId, req.model, 'response_format');
     let includeReasoningEffort =
+      apiFormat === 'openai' &&
       supportsReasoningEffort(provider, req.model) &&
       !isParamUnsupported(providerId, req.model, 'reasoning_effort');
-    let useMaxCompletionTokens = isParamUnsupported(providerId, req.model, 'max_tokens');
+    let useMaxCompletionTokens =
+      apiFormat === 'openai' && isParamUnsupported(providerId, req.model, 'max_tokens');
+    let omitTemperature = isParamUnsupported(providerId, req.model, 'temperature');
 
     const recordFirstByte = () => {
       if (ttfbMs === undefined) {
@@ -750,29 +828,36 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
             includeJsonMode,
             includeReasoningEffort,
             useMaxCompletionTokens,
+            omitTemperature,
             maxTokensToSend,
           },
           composed
         );
         lastStatus = res.status;
 
-        if (!res.ok && (res.status === 400 || res.status === 422) && fallbackAdjustments < 3) {
+        if (!res.ok && (res.status === 400 || res.status === 422) && fallbackAdjustments < 4) {
           const bodyText = await res.text().catch(() => '');
-          if (includeReasoningEffort && isReasoningEffortError(res.status, bodyText)) {
+          if (apiFormat === 'openai' && includeReasoningEffort && isReasoningEffortError(res.status, bodyText)) {
             markUnsupportedParam(providerId, req.model, 'reasoning_effort');
             includeReasoningEffort = false;
             fallbackAdjustments += 1;
             continue;
           }
-          if (includeJsonMode && isResponseFormatError(res.status, bodyText)) {
+          if (apiFormat === 'openai' && includeJsonMode && isResponseFormatError(res.status, bodyText)) {
             markUnsupportedParam(providerId, req.model, 'response_format');
             includeJsonMode = false;
             fallbackAdjustments += 1;
             continue;
           }
-          if (!useMaxCompletionTokens && isMaxTokensParamError(res.status, bodyText)) {
+          if (apiFormat === 'openai' && !useMaxCompletionTokens && isMaxTokensParamError(res.status, bodyText)) {
             markUnsupportedParam(providerId, req.model, 'max_tokens');
             useMaxCompletionTokens = true;
+            fallbackAdjustments += 1;
+            continue;
+          }
+          if (req.temperature !== undefined && !omitTemperature && isTemperatureParamError(res.status, bodyText)) {
+            markUnsupportedParam(providerId, req.model, 'temperature');
+            omitTemperature = true;
             fallbackAdjustments += 1;
             continue;
           }
@@ -800,26 +885,62 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
       let result: ChatResult;
       if (wantsStream && contentType.includes('text/event-stream')) {
         emitProgress('waiting', 0);
-        result = await readSseStream(
-          res,
+        const streamCtx = {
+          providerId,
+          apiKey,
           req,
-          composed,
-          (chars) => emitProgress('streaming', chars),
-          recordFirstByte
-        );
+          resetIdle: composed.resetIdle,
+          onStreamingProgress: (chars: number) => emitProgress('streaming', chars),
+          onFirstByte: recordFirstByte,
+          nowFn,
+        };
+        if (apiFormat === 'anthropic') {
+          result = await readAnthropicSseStream(res, streamCtx);
+        } else if (apiFormat === 'gemini') {
+          result = await readGeminiSseStream(res, streamCtx);
+        } else {
+          result = await readSseStream(
+            res,
+            req,
+            composed,
+            (chars) => emitProgress('streaming', chars),
+            recordFirstByte
+          );
+        }
       } else {
         emitProgress('waiting', 0);
         const bodyText = await res.text();
         recordFirstByte();
-        const parsed = parseJsonCompletion(
-          bodyText,
-          req.model,
-          providerId,
-          apiKey,
-          res.headers,
-          Boolean(req.allowTruncated),
-          nowFn()
-        );
+        const parsed =
+          apiFormat === 'anthropic'
+            ? parseAnthropicJsonCompletion(
+                bodyText,
+                req.model,
+                providerId,
+                apiKey,
+                res.headers,
+                Boolean(req.allowTruncated),
+                nowFn()
+              )
+            : apiFormat === 'gemini'
+              ? parseGeminiJsonCompletion(
+                  bodyText,
+                  req.model,
+                  providerId,
+                  apiKey,
+                  res.headers,
+                  Boolean(req.allowTruncated),
+                  nowFn()
+                )
+              : parseJsonCompletion(
+                  bodyText,
+                  req.model,
+                  providerId,
+                  apiKey,
+                  res.headers,
+                  Boolean(req.allowTruncated),
+                  nowFn()
+                );
         result = {
           ...parsed,
           text: scrubSecret(parsed.text, apiKey),

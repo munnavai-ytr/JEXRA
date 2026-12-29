@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { sanitizeCustomConfig } from './adapters';
 import { createChatClient } from './client';
 import {
   deleteKey as defaultDeleteKey,
@@ -7,7 +8,13 @@ import {
   readKey as defaultReadKey,
   saveKey as defaultSaveKey,
 } from './keyVault';
-import { getProviderById, normalizeBaseUrl } from './providers';
+import {
+  CUSTOM_PROVIDER_ID,
+  CustomProviderConfig,
+  getProviderById,
+  normalizeBaseUrl,
+  ResolvedProvider,
+} from './providers';
 import type { ChatClient, ModelInfo } from './types';
 import { createTrackedClient } from './usageLedger';
 
@@ -35,6 +42,7 @@ export interface AddKeyInput {
   providerId: string;
   label?: string;
   baseUrl?: string;
+  custom?: CustomProviderConfig;
   plaintext: string;
   model?: string;
   lastTestOk?: boolean;
@@ -46,7 +54,7 @@ export interface AiStoreState extends PersistedAiState {
   addKey: (input: AddKeyInput) => Promise<KeyMeta>;
   updateKeyMeta: (
     id: string,
-    partial: Partial<Pick<KeyMeta, 'label' | 'lastTestOk' | 'lastUsedAt' | 'baseUrl'>>
+    partial: Partial<Pick<KeyMeta, 'label' | 'lastTestOk' | 'lastUsedAt' | 'baseUrl' | 'custom'>>
   ) => void;
   removeKey: (id: string) => Promise<void>;
   setActiveKey: (id: string | null) => void;
@@ -111,19 +119,43 @@ function readPersisted(storage: StorageLike | null): PersistedAiState {
     }
     const obj = parsed as Record<string, unknown>;
 
-    const keys: KeyMeta[] = Array.isArray(obj.keys)
-      ? obj.keys.filter((k): k is KeyMeta => {
-          if (!k || typeof k !== 'object') return false;
-          const m = k as Record<string, unknown>;
-          return (
-            typeof m.id === 'string' &&
-            typeof m.providerId === 'string' &&
-            typeof m.label === 'string' &&
-            typeof m.last4 === 'string' &&
-            typeof m.createdAt === 'number'
-          );
-        })
-      : [];
+    const keys: KeyMeta[] = [];
+    if (Array.isArray(obj.keys)) {
+      for (const k of obj.keys) {
+        if (!k || typeof k !== 'object') continue;
+        const m = k as Record<string, unknown>;
+        if (
+          typeof m.id !== 'string' ||
+          typeof m.providerId !== 'string' ||
+          typeof m.label !== 'string' ||
+          typeof m.last4 !== 'string' ||
+          typeof m.createdAt !== 'number'
+        ) {
+          continue;
+        }
+        const cleanCustom = sanitizeCustomConfig(m.custom);
+        const meta: KeyMeta = {
+          id: m.id,
+          providerId: m.providerId,
+          label: m.label,
+          last4: m.last4,
+          createdAt: m.createdAt,
+        };
+        if (typeof m.baseUrl === 'string' && m.baseUrl.trim()) {
+          meta.baseUrl = m.baseUrl;
+        }
+        if (cleanCustom) {
+          meta.custom = cleanCustom;
+        }
+        if (typeof m.lastUsedAt === 'number') {
+          meta.lastUsedAt = m.lastUsedAt;
+        }
+        if (typeof m.lastTestOk === 'boolean') {
+          meta.lastTestOk = m.lastTestOk;
+        }
+        keys.push(meta);
+      }
+    }
 
     const validIds = new Set(keys.map((k) => k.id));
     const activeKeyId =
@@ -168,16 +200,20 @@ function writePersisted(storage: StorageLike | null, state: PersistedAiState): v
   if (!storage) return;
   try {
     const safePayload: PersistedAiState = {
-      keys: state.keys.map((k) => ({
-        id: k.id,
-        providerId: k.providerId,
-        label: k.label,
-        baseUrl: k.baseUrl,
-        last4: k.last4,
-        createdAt: k.createdAt,
-        lastUsedAt: k.lastUsedAt,
-        lastTestOk: k.lastTestOk,
-      })),
+      keys: state.keys.map((k) => {
+        const cleanCustom = sanitizeCustomConfig(k.custom);
+        return {
+          id: k.id,
+          providerId: k.providerId,
+          label: k.label,
+          baseUrl: k.baseUrl,
+          ...(cleanCustom ? { custom: cleanCustom } : {}),
+          last4: k.last4,
+          createdAt: k.createdAt,
+          lastUsedAt: k.lastUsedAt,
+          lastTestOk: k.lastTestOk,
+        };
+      }),
       activeKeyId: state.activeKeyId,
       modelByKey: state.modelByKey,
       favoriteModels: state.favoriteModels,
@@ -189,14 +225,16 @@ function writePersisted(storage: StorageLike | null, state: PersistedAiState): v
   }
 }
 
-function resolveProviderConfig(meta: KeyMeta) {
+function resolveProviderConfig(meta: KeyMeta): ResolvedProvider {
   const known = getProviderById(meta.providerId);
-  if (known && meta.providerId !== 'custom') {
+  if (known && meta.providerId !== CUSTOM_PROVIDER_ID) {
     return known;
   }
+  const cleanCustom = sanitizeCustomConfig(meta.custom);
   return {
     id: meta.providerId,
-    baseUrl: normalizeBaseUrl(meta.baseUrl || ''),
+    baseUrl: normalizeBaseUrl(meta.baseUrl || '', cleanCustom?.apiFormat),
+    ...(cleanCustom ? { custom: cleanCustom } : {}),
   };
 }
 
@@ -229,12 +267,17 @@ export function createAiStore(deps: AiStoreDeps = {}) {
     addKey: async (input: AddKeyInput) => {
       const trimmedSecret = input.plaintext.trim();
       const providerDef = getProviderById(input.providerId);
-      const defaultLabel = providerDef ? providerDef.name : 'Custom key';
+      const defaultLabel = providerDef ? providerDef.name : 'Custom';
+      const cleanCustom = sanitizeCustomConfig(input.custom);
+      const defaultModel = input.model?.trim() || cleanCustom?.modelId?.trim();
       const meta: KeyMeta = {
         id: input.id || makeId(),
         providerId: input.providerId,
         label: (input.label || '').trim() || defaultLabel,
-        baseUrl: input.baseUrl ? normalizeBaseUrl(input.baseUrl) : undefined,
+        baseUrl: input.baseUrl
+          ? normalizeBaseUrl(input.baseUrl, cleanCustom?.apiFormat)
+          : undefined,
+        ...(cleanCustom ? { custom: cleanCustom } : {}),
         last4: extractLast4(trimmedSecret),
         createdAt: nowFn(),
         lastTestOk: input.lastTestOk,
@@ -246,8 +289,8 @@ export function createAiStore(deps: AiStoreDeps = {}) {
         const nextKeys = [...state.keys, meta];
         const nextActive = state.activeKeyId ?? meta.id;
         const nextModelByKey = { ...state.modelByKey };
-        if (input.model && input.model.trim()) {
-          nextModelByKey[meta.id] = input.model.trim();
+        if (defaultModel) {
+          nextModelByKey[meta.id] = defaultModel;
         }
         const nextState: AiStoreState = {
           ...state,
@@ -268,20 +311,22 @@ export function createAiStore(deps: AiStoreDeps = {}) {
 
     updateKeyMeta: (id, partial) => {
       set((state) => {
-        const nextKeys = state.keys.map((k) =>
-          k.id === id
-            ? {
-                ...k,
-                ...partial,
-                baseUrl:
-                  partial.baseUrl !== undefined
-                    ? partial.baseUrl
-                      ? normalizeBaseUrl(partial.baseUrl)
-                      : undefined
-                    : k.baseUrl,
-              }
-            : k
-        );
+        const nextKeys = state.keys.map((k) => {
+          if (k.id !== id) return k;
+          const nextCustom =
+            partial.custom !== undefined ? sanitizeCustomConfig(partial.custom) : k.custom;
+          return {
+            ...k,
+            ...partial,
+            custom: nextCustom,
+            baseUrl:
+              partial.baseUrl !== undefined
+                ? partial.baseUrl
+                  ? normalizeBaseUrl(partial.baseUrl, nextCustom?.apiFormat)
+                  : undefined
+                : k.baseUrl,
+          };
+        });
         const nextState: AiStoreState = { ...state, keys: nextKeys };
         persistFrom(nextState);
         return { keys: nextKeys };
@@ -418,7 +463,11 @@ export function createAiStore(deps: AiStoreDeps = {}) {
 
       const client = createTrackedClient(rawClient, { keyId: meta.id, now: nowFn });
       const cachedModels = state.getCachedModels(meta.id);
-      const model = state.modelByKey[meta.id] || cachedModels?.[0]?.id || '';
+      const model =
+        state.modelByKey[meta.id] ||
+        cachedModels?.[0]?.id ||
+        meta.custom?.modelId ||
+        '';
 
       state.updateKeyMeta(meta.id, { lastUsedAt: nowFn() });
 

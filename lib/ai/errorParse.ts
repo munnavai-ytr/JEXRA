@@ -41,9 +41,12 @@ export function scrub(text: string, extraSecret?: string): string {
     }
   }
 
-  // Bearer / Authorization headers
+  // Bearer / Authorization and API key headers
   out = out.replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]');
-  out = out.replace(/\b(Authorization\s*[:=]\s*)(?:Bearer\s+)?[^\s,;'"<>]+/gi, '$1[REDACTED]');
+  out = out.replace(
+    /\b((?:Authorization|x-api-key|api-key|x-goog-api-key)\s*[:=]\s*)(?:Bearer\s+)?[^\s,;'"<>]+/gi,
+    '$1[REDACTED]'
+  );
 
   // Known provider API key / token prefixes
   out = out.replace(

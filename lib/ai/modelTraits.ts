@@ -1,4 +1,10 @@
-export type UnsupportedParam = 'reasoning_effort' | 'response_format' | 'max_tokens';
+import type { CustomProviderConfig } from './providers';
+
+export type UnsupportedParam =
+  | 'reasoning_effort'
+  | 'response_format'
+  | 'max_tokens'
+  | 'temperature';
 
 export const THINKING_HEADROOM_TOKENS = 8192;
 export const MAX_EFFECTIVE_TOKENS = 32_000;
@@ -16,6 +22,7 @@ const THINKING_MODEL_PATTERNS: readonly RegExp[] = [
 ];
 
 const REASONING_EFFORT_PROVIDERS = new Set(['gemini', 'openai', 'openrouter', 'xai']);
+
 const REASONING_EFFORT_HOSTS = new Set([
   'generativelanguage.googleapis.com',
   'api.openai.com',
@@ -55,9 +62,12 @@ export function computeTruncationRetryMaxTokens(
 }
 
 export function supportsReasoningEffort(
-  provider: { id?: string; baseUrl?: string },
+  provider: { id?: string; baseUrl?: string; custom?: CustomProviderConfig },
   modelId: string
 ): boolean {
+  if (provider.custom?.apiFormat && provider.custom.apiFormat !== 'openai') {
+    return false;
+  }
   if (!isThinkingModel(modelId)) return false;
   if (provider.id && REASONING_EFFORT_PROVIDERS.has(provider.id)) return true;
   if (provider.baseUrl) {
