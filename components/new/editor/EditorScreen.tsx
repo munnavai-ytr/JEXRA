@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import dynamic from 'next/dynamic';
-import { Film, X } from 'lucide-react';
+import { Film, Pause, Play, Sparkles, Undo2, X } from 'lucide-react';
 import type { FrameState, ModuleRegistry, VideoSpec } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import {
@@ -13,6 +13,8 @@ import {
   type SeekBarMarker,
 } from '@/lib/edit';
 import type { ExportTier } from '@/lib/export';
+import { formatTime } from '@/lib/editor/timeline';
+import { BottomSheetFrame } from '@/components/ai/BottomSheetFrame';
 import { AiEditBar } from '@/components/new/AiEditBar';
 import { FixMistakePanel, type ActivePick } from '@/components/new/FixMistakePanel';
 import { EditorTimeline, type EditorTimelineHandle } from './EditorTimeline';
@@ -24,17 +26,17 @@ const VideoPreviewPlayer = dynamic(
   {
     ssr: false,
     loading: () => (
-      <div className="w-full flex justify-center">
-        <div
-          className="w-full aspect-[9/16] rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] flex flex-col items-center justify-center gap-2 text-xs text-[var(--jx-text-2)]"
-          style={{
-            maxHeight: 'min(42dvh, 360px)',
-            maxWidth: 'calc(min(42dvh, 360px) * 9 / 16)',
-          }}
-        >
-          <Film className="w-5 h-5 text-[var(--jx-accent)]" />
-          <span>Loading editor preview…</span>
-        </div>
+      <div
+        className="aspect-[9/16] rounded-xl jx-skeleton flex flex-col items-center justify-center gap-2 text-xs text-[var(--jx-text-2)]"
+        style={{
+          height: '100%',
+          maxHeight: '100%',
+          maxWidth: '100%',
+          width: 'auto',
+        }}
+      >
+        <Film className="w-5 h-5 text-[var(--jx-accent)]" />
+        <span>Loading preview…</span>
       </div>
     ),
   }
@@ -69,6 +71,8 @@ interface EditorScreenProps {
   aiEditInput: string;
   aiEditInputRef?: RefObject<HTMLInputElement | null>;
   suggestionChips: EditSuggestionChip[];
+  openAiSheetNonce?: number;
+  activeToolSheet?: 'voice' | 'captions' | null;
   onClose: (latestTimeSec: number) => void;
   onUndo: () => void;
   onOpenExport: () => void;
@@ -120,6 +124,8 @@ export function EditorScreen({
   aiEditInput,
   aiEditInputRef,
   suggestionChips,
+  openAiSheetNonce,
+  activeToolSheet = null,
   onClose,
   onUndo,
   onOpenExport,
@@ -138,11 +144,31 @@ export function EditorScreen({
   onAskAiEdit,
 }: EditorScreenProps) {
   const timelineRef = useRef<EditorTimelineHandle | null>(null);
+  const currentTimeSpanRef = useRef<HTMLSpanElement | null>(null);
   const liveTimeRef = useRef<number>(initialTimeSec);
+  const playingRef = useRef<boolean>(false);
+
   const [selectedSceneIndex, setSelectedSceneIndex] = useState(activeSceneIndex);
   const [activeMarker, setActiveMarker] = useState<SeekBarMarker | null>(null);
+  const [playing, setPlaying] = useState<boolean>(false);
+  const [playToggleNonce, setPlayToggleNonce] = useState<number>(0);
+  const [aiSheetOpen, setAiSheetOpen] = useState<boolean>(false);
+  const [timelineForcePause, setTimelineForcePause] = useState<boolean>(false);
 
-  // Sync body scroll lock while full-screen editor overlay is mounted
+  const safeDur = durationSec > 0 ? durationSec : 0;
+
+  const lastAiNonceRef = useRef<number | undefined>(openAiSheetNonce);
+  useEffect(() => {
+    if (openAiSheetNonce === undefined) return;
+    if (lastAiNonceRef.current === openAiSheetNonce) return;
+    lastAiNonceRef.current = openAiSheetNonce;
+    Promise.resolve().then(() => {
+      setAiSheetOpen(true);
+      window.requestAnimationFrame(() => aiEditInputRef?.current?.focus());
+    });
+  }, [openAiSheetNonce, aiEditInputRef]);
+
+  // Lock body scroll while the full-screen editor overlay is mounted
   useEffect(() => {
     const prev = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
@@ -151,61 +177,102 @@ export function EditorScreen({
     };
   }, []);
 
-  const handleFrame = useCallback((frame: FrameState) => {
-    const t = frame.t;
-    liveTimeRef.current = t;
-    timelineRef.current?.updatePlayhead(t);
+  const updateClockDom = useCallback((t: number) => {
+    if (currentTimeSpanRef.current) {
+      currentTimeSpanRef.current.textContent = formatTime(t);
+    }
   }, []);
+
+  const handlePlayingChange = useCallback((nextPlaying: boolean) => {
+    playingRef.current = nextPlaying;
+    setPlaying(nextPlaying);
+    if (nextPlaying) {
+      setTimelineForcePause(false);
+    }
+  }, []);
+
+  const handleFrame = useCallback(
+    (frame: FrameState) => {
+      const t = frame.t;
+      liveTimeRef.current = t;
+      updateClockDom(t);
+      timelineRef.current?.updatePlayhead(t);
+    },
+    [updateClockDom]
+  );
 
   const handlePlayerTimeChange = useCallback(
     (t: number) => {
       liveTimeRef.current = t;
+      updateClockDom(t);
       timelineRef.current?.updatePlayhead(t);
       onTimeChange(t);
     },
-    [onTimeChange]
+    [updateClockDom, onTimeChange]
   );
+
+  const handleTimelinePauseRequest = useCallback(() => {
+    if (!playingRef.current) return;
+    playingRef.current = false;
+    setTimelineForcePause(true);
+    setPlaying(false);
+  }, []);
 
   const handleTimelineSeek = useCallback(
     (t: number) => {
       liveTimeRef.current = t;
+      updateClockDom(t);
       onSeekTime(t);
       onTimeChange(t);
     },
-    [onSeekTime, onTimeChange]
+    [updateClockDom, onSeekTime, onTimeChange]
   );
 
-  const handleSelectScene = useCallback(
-    (idx: number, startSec: number) => {
-      setSelectedSceneIndex(idx);
-      liveTimeRef.current = startSec;
-      onSeekTime(startSec);
-      onTimeChange(startSec);
-    },
-    [onSeekTime, onTimeChange]
-  );
+  const triggerTogglePlay = useCallback(() => {
+    if (forcePause || sleep) return;
+    setTimelineForcePause(false);
+    setPlayToggleNonce((n) => n + 1);
+  }, [forcePause, sleep]);
+
+  const effectiveForcePause = forcePause || timelineForcePause;
+
+  // Release temporary scrub pause right after it pauses the player so Play works immediately
+  useEffect(() => {
+    if (!timelineForcePause) return;
+    const id = window.setTimeout(() => setTimelineForcePause(false), 0);
+    return () => window.clearTimeout(id);
+  }, [timelineForcePause]);
 
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Video editor"
-      className="fixed inset-0 z-40 bg-[var(--jx-page)] flex flex-col overflow-hidden"
+      className="fixed inset-0 z-40 h-[100dvh] bg-[var(--jx-page)] flex flex-col overflow-hidden"
     >
+      {/* 1. Top bar — 52px */}
       <EditorTopBar
         title={plan.title}
-        undoCount={undoCount}
-        lastUndoLabel={lastUndoLabel}
         exportQuality={exportQuality}
-        busy={busy}
         onClose={() => onClose(liveTimeRef.current)}
-        onUndo={onUndo}
         onOpenExport={onOpenExport}
       />
 
-      {/* Centered 9:16 canvas with existing VideoPreviewPlayer controls & sleep rules */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2 flex flex-col items-center justify-center">
-        <div className="w-full max-w-[340px]">
+      {/* 2. Canvas — flex:1, black bg, full 9:16 video never cropped */}
+      <div
+        onClick={() => {
+          if (!fixMode) triggerTogglePlay();
+        }}
+        className={`relative flex-1 min-h-0 min-w-0 bg-black flex items-center justify-center p-2 overflow-hidden ${
+          fixMode ? '' : 'cursor-pointer'
+        }`}
+      >
+        <div
+          className="w-full h-full min-h-0 min-w-0 flex items-center justify-center"
+          onClick={(e) => {
+            if (fixMode) e.stopPropagation();
+          }}
+        >
           <VideoPreviewPlayer
             spec={spec}
             registry={registry}
@@ -214,9 +281,13 @@ export function EditorScreen({
             voiceUrl={voiceMissing ? null : voiceUrl}
             voiceGain={spec.audio.voice?.gain ?? 1}
             voiceOffsetSec={spec.audio.voice?.offsetSec ?? 0}
-            forcePause={forcePause}
+            forcePause={effectiveForcePause}
             sleep={sleep}
             minimalControls={minimalControls}
+            hideControls
+            fillParent
+            playToggleNonce={playToggleNonce}
+            onPlayingChange={handlePlayingChange}
             fixMode={fixMode}
             pickMarker={activePick}
             onPick={onPick}
@@ -231,8 +302,12 @@ export function EditorScreen({
           />
         </div>
 
+        {/* Floating edit-mark toast over canvas bottom (does not shift layout) */}
         {activeMarker && (
-          <div className="mt-2 w-full max-w-md rounded-xl bg-[var(--jx-surface)] border border-rose-500/30 px-3 py-2 flex items-start justify-between gap-2 text-xs">
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="jx-toast-enter absolute left-3 right-16 bottom-3 max-w-sm rounded-xl bg-[var(--jx-surface)] border border-rose-500/40 px-3 py-2 flex items-start justify-between gap-2 text-xs z-10"
+          >
             <div className="min-w-0">
               <p className="font-semibold text-[var(--jx-text)] truncate">
                 {activeMarker.entry.title}{' '}
@@ -261,35 +336,76 @@ export function EditorScreen({
             </button>
           </div>
         )}
+
+        {/* Floating AI sparkle button (opens AI Edit bottom sheet) */}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setAiSheetOpen(true);
+          }}
+          aria-label="Open AI Edit"
+          className="absolute right-3 bottom-3 w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-accent)] flex items-center justify-center jx-press jx-raised z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+        >
+          <Sparkles className="w-5 h-5" />
+        </button>
       </div>
 
-      {/* 3-track timeline with amber playhead & red edit marks */}
-      <EditorTimeline
-        ref={timelineRef}
-        spec={spec}
-        plan={plan}
-        changeLog={changeLog}
-        voicePeaks={voicePeaks}
-        voiceOffsetSec={spec.audio.voice?.offsetSec ?? 0}
-        durationSec={durationSec}
-        selectedSceneIndex={selectedSceneIndex}
-        initialTimeSec={initialTimeSec}
-        onSeek={handleTimelineSeek}
-        onSelectScene={handleSelectScene}
-        onMarkerClick={(mark) => {
-          const found = markers.find((m) => m.id === mark.id);
-          if (found) {
-            setActiveMarker(found);
-            onMarkerClick(found);
-          }
-        }}
-      />
+      {/* 3. Control row — 48px */}
+      <div className="shrink-0 h-12 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-3 flex items-center justify-between gap-2">
+        <div className="min-w-[84px] text-xs font-mono tabular-nums">
+          <span ref={currentTimeSpanRef} className="text-[var(--jx-text)] font-medium">
+            {formatTime(initialTimeSec)}
+          </span>
+          <span className="text-[var(--jx-text-2)]"> / {formatTime(safeDur)}</span>
+        </div>
 
-      {/* Bottom slot: Fix mode panel OR temporary AI Edit bar + 3-tool toolbar */}
+        <button
+          type="button"
+          onClick={triggerTogglePlay}
+          disabled={sleep || forcePause}
+          aria-label={playing ? 'Pause video' : 'Play video'}
+          className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-accent)] flex items-center justify-center jx-press jx-raised disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+        >
+          <span key={playing ? 'pause' : 'play'} className="jx-icon-swap flex items-center justify-center">
+            {playing ? (
+              <Pause className="w-5 h-5 fill-current" />
+            ) : (
+              <Play className="w-5 h-5 ml-0.5 fill-current" />
+            )}
+          </span>
+        </button>
+
+        <div className="min-w-[84px] flex justify-end">
+          <button
+            type="button"
+            disabled={busy || undoCount === 0}
+            onClick={onUndo}
+            aria-label={
+              undoCount > 0 && lastUndoLabel
+                ? `Undo ${lastUndoLabel} (${undoCount} available)`
+                : 'Undo last change'
+            }
+            className="relative w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text)] flex items-center justify-center jx-press jx-raised disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          >
+            <Undo2 className="w-4 h-4" />
+            {undoCount > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[10px] font-bold leading-none flex items-center justify-center tabular-nums">
+                {undoCount}
+              </span>
+            )}
+          </button>
+        </div>
+      </div>
+
+      {/* 4 & 5. Timeline + Toolbar OR Fix mode bottom panel (max 42dvh) */}
       {fixMode ? (
         <div
-          className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-3 pt-2"
-          style={{ paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))' }}
+          className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-3 pt-2 overflow-y-auto overscroll-contain"
+          style={{
+            maxHeight: '42dvh',
+            paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))',
+          }}
         >
           <FixMistakePanel
             sceneIndex={activeSceneIndex}
@@ -304,29 +420,63 @@ export function EditorScreen({
         </div>
       ) : (
         <>
-          <div
-            data-slot="ai-edit-bar"
-            className="shrink-0 bg-[var(--jx-page)] px-2.5 py-2 border-t border-[var(--jx-border)]"
-          >
-            <AiEditBar
-              value={aiEditInput}
-              chips={suggestionChips}
-              disabled={busy}
-              disabledReason={disabledEditReason}
-              inputRef={aiEditInputRef}
-              onChange={onAiEditInputChange}
-              onSubmit={onAskAiEdit}
-            />
-          </div>
+          <EditorTimeline
+            ref={timelineRef}
+            spec={spec}
+            plan={plan}
+            changeLog={changeLog}
+            voicePeaks={voicePeaks}
+            voiceOffsetSec={spec.audio.voice?.offsetSec ?? 0}
+            durationSec={safeDur}
+            selectedSceneIndex={selectedSceneIndex}
+            initialTimeSec={initialTimeSec}
+            onSeek={handleTimelineSeek}
+            onRequestPause={handleTimelinePauseRequest}
+            onSelectScene={setSelectedSceneIndex}
+            onMarkerClick={(mark) => {
+              const found = markers.find((m) => m.id === mark.id);
+              if (found) {
+                setActiveMarker(found);
+                onMarkerClick(found);
+              }
+            }}
+          />
+
           <EditorToolbar
             disabled={busy}
             fixActive={fixMode}
+            captionsActive={activeToolSheet === 'captions'}
+            voiceActive={activeToolSheet === 'voice'}
             onOpenCaptions={onOpenCaptions}
             onOpenVoice={onOpenVoice}
             onOpenFix={onEnterFix}
           />
         </>
       )}
+
+      {/* Interim AI Edit bottom sheet (existing AiEditBar + chips) */}
+      <BottomSheetFrame
+        open={aiSheetOpen}
+        title="AI Edit"
+        subtitle="Describe what to change"
+        maxWidthClass="max-w-lg"
+        onClose={() => setAiSheetOpen(false)}
+      >
+        <div data-slot="ai-edit-bar">
+          <AiEditBar
+            value={aiEditInput}
+            chips={suggestionChips}
+            disabled={busy}
+            disabledReason={disabledEditReason}
+            inputRef={aiEditInputRef}
+            onChange={onAiEditInputChange}
+            onSubmit={(req) => {
+              setAiSheetOpen(false);
+              onAskAiEdit(req);
+            }}
+          />
+        </div>
+      </BottomSheetFrame>
     </div>
   );
 }

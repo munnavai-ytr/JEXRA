@@ -4,10 +4,21 @@ import {
   buildCaptionChips,
   buildEditMarks,
   buildSceneBlocks,
+  clampPxPerSecond,
+  contentWidthPx,
+  EDITOR_DEFAULT_PX_PER_SEC,
+  EDITOR_MAX_PX_PER_SEC,
+  EDITOR_MIN_LABEL_SPACING_PX,
+  EDITOR_MIN_PX_PER_SEC,
   EDITOR_MIN_PX_PER_SEC_LONG,
   formatTime,
+  pinchZoomPxPerSecond,
   pxPerSecond,
+  rulerTicks,
+  sceneGradientCss,
+  scrollLeftForTime,
   timelineWidthPx,
+  timeForScrollLeft,
   timeToX,
   xToTime,
 } from '../lib/editor/timeline.ts';
@@ -138,4 +149,72 @@ test('formatTime formats m:ss safely', () => {
   assert.equal(formatTime(65), '1:05');
   assert.equal(formatTime(-4), '0:00');
   assert.equal(formatTime(Number.NaN), '0:00');
+});
+
+test('clampPxPerSecond bounds values between 24 and 160 and defaults safely', () => {
+  assert.equal(clampPxPerSecond(48), 48);
+  assert.equal(clampPxPerSecond(10), EDITOR_MIN_PX_PER_SEC);
+  assert.equal(clampPxPerSecond(500), EDITOR_MAX_PX_PER_SEC);
+  assert.equal(clampPxPerSecond(0), EDITOR_DEFAULT_PX_PER_SEC);
+  assert.equal(clampPxPerSecond(-20), EDITOR_DEFAULT_PX_PER_SEC);
+  assert.equal(clampPxPerSecond(Number.NaN), EDITOR_DEFAULT_PX_PER_SEC);
+  assert.equal(clampPxPerSecond(Number.POSITIVE_INFINITY), EDITOR_DEFAULT_PX_PER_SEC);
+});
+
+test('contentWidthPx adds viewport padding for centered playhead scrolling', () => {
+  assert.equal(contentWidthPx(30, 48, 332), 30 * 48 + 332);
+  assert.equal(contentWidthPx(0, 48, 300), 300);
+  assert.equal(contentWidthPx(-10, 48, -50), 0);
+  assert.equal(contentWidthPx(Number.NaN, 48, 200), 200);
+});
+
+test('scrollLeftForTime and timeForScrollLeft round trip and clamp safely', () => {
+  const dur = 28;
+  const pps = 48;
+  const left = scrollLeftForTime(12.25, pps, dur);
+  assert.equal(left, 12.25 * pps);
+  assert.ok(Math.abs(timeForScrollLeft(left, pps, dur) - 12.25) < 0.0001);
+
+  assert.equal(scrollLeftForTime(-5, pps, dur), 0);
+  assert.equal(scrollLeftForTime(99, pps, dur), dur * pps);
+  assert.equal(scrollLeftForTime(Number.NaN, pps, dur), 0);
+
+  assert.equal(timeForScrollLeft(-20, pps, dur), 0);
+  assert.equal(timeForScrollLeft(99999, pps, dur), dur);
+  assert.equal(timeForScrollLeft(100, pps, 0), 0);
+  assert.equal(timeForScrollLeft(Number.NaN, pps, dur), 0);
+});
+
+test('rulerTicks adapts major spacing to keep labels >= 56px apart', () => {
+  for (const pps of [24, 36, 48, 60, 100, 160]) {
+    const ticks = rulerTicks(30, pps);
+    const majors = ticks.filter((tk) => tk.isMajor);
+    assert.ok(majors.length >= 2);
+    assert.equal(majors[0].t, 0);
+    assert.equal(majors[0].label, '0:00');
+    for (let i = 1; i < majors.length; i += 1) {
+      const gapPx = (majors[i].t - majors[i - 1].t) * pps;
+      assert.ok(
+        gapPx >= EDITOR_MIN_LABEL_SPACING_PX,
+        `expected gap >= ${EDITOR_MIN_LABEL_SPACING_PX}px at ${pps} px/s, got ${gapPx}`
+      );
+    }
+  }
+  assert.deepEqual(rulerTicks(0, 48), []);
+  assert.deepEqual(rulerTicks(-5, 48), []);
+  assert.deepEqual(rulerTicks(Number.NaN, 48), []);
+});
+
+test('pinchZoomPxPerSecond scales proportionally, clamps, and handles bad inputs', () => {
+  assert.equal(pinchZoomPxPerSecond(48, 100, 200), 96);
+  assert.equal(pinchZoomPxPerSecond(48, 100, 10), EDITOR_MIN_PX_PER_SEC);
+  assert.equal(pinchZoomPxPerSecond(120, 100, 300), EDITOR_MAX_PX_PER_SEC);
+  assert.equal(pinchZoomPxPerSecond(48, 0, 200), 48);
+  assert.equal(pinchZoomPxPerSecond(48, 100, -50), 48);
+  assert.equal(pinchZoomPxPerSecond(Number.NaN, 100, 150), 72);
+});
+
+test('sceneGradientCss produces a vertical dark-bottom linear gradient', () => {
+  const css = sceneGradientCss('#336699');
+  assert.match(css, /^linear-gradient\(180deg, #[0-9a-f]{6} 0%, #[0-9a-f]{6} 100%\)$/);
 });

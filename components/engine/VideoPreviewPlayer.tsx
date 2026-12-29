@@ -72,6 +72,11 @@ export interface VideoPreviewPlayerProps {
   showVoiceChangedChip?: boolean;
   onMarkerClick?: (marker: SeekBarMarker) => void;
   onTimeChange?: (t: number) => void;
+  hideControls?: boolean;
+  fillParent?: boolean;
+  maxVideoHeight?: string;
+  playToggleNonce?: number;
+  onPlayingChange?: (playing: boolean) => void;
 }
 
 interface HudStats {
@@ -146,6 +151,11 @@ export function VideoPreviewPlayer({
   showVoiceChangedChip = false,
   onMarkerClick,
   onTimeChange,
+  hideControls = false,
+  fillParent = false,
+  maxVideoHeight,
+  playToggleNonce,
+  onPlayingChange,
 }: VideoPreviewPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -279,6 +289,11 @@ export function VideoPreviewPlayer({
     clockRef.current = clock;
   }, [clock]);
 
+  const onPlayingChangeRef = useRef<((playing: boolean) => void) | undefined>(onPlayingChange);
+  useEffect(() => {
+    onPlayingChangeRef.current = onPlayingChange;
+  }, [onPlayingChange]);
+
   useEffect(() => {
     playingRef.current = playing;
     if (clockRef.current) {
@@ -288,6 +303,7 @@ export function VideoPreviewPlayer({
     if (!playing) {
       lastFrameTsRef.current = null;
     }
+    onPlayingChangeRef.current?.(playing);
   }, [playing]);
 
   useEffect(() => {
@@ -975,6 +991,14 @@ export function VideoPreviewPlayer({
     setPlaying(next);
   }, [paintFrame, playAudioForTime, seekAudioTo]);
 
+  const lastPlayToggleNonceRef = useRef<number | undefined>(playToggleNonce);
+  useEffect(() => {
+    if (playToggleNonce === undefined) return;
+    if (lastPlayToggleNonceRef.current === playToggleNonce) return;
+    lastPlayToggleNonceRef.current = playToggleNonce;
+    handleTogglePlay();
+  }, [playToggleNonce, handleTogglePlay]);
+
   const handleScrub = useCallback(
     (nextT: number) => {
       if (forcePauseRef.current || isSleepingRef.current) return;
@@ -991,13 +1015,24 @@ export function VideoPreviewPlayer({
     [paintFrame, seekAudioTo, playAudioForTime]
   );
 
+  const capHeight = maxVideoHeight ?? 'min(72dvh, 640px)';
+  const showPausedOverlay =
+    minimalControls && !hideControls && !playing && !isSleeping && !initError && !fixMode;
+  const tapToToggle = minimalControls && !hideControls && !fixMode;
+
   return (
     <div
       ref={containerRef}
       onPointerDown={() => {
         gestureActiveRef.current = true;
       }}
-      className={`w-full max-w-full overflow-x-hidden space-y-3 ${className}`}
+      className={
+        fillParent
+          ? `w-full h-full min-h-0 min-w-0 flex flex-col items-center justify-center ${
+              hideControls ? '' : 'gap-2.5'
+            } ${className}`
+          : `w-full max-w-full overflow-x-hidden ${hideControls ? '' : 'space-y-3'} ${className}`
+      }
     >
       {/* Hidden voice playback element (master clock when attached) */}
       <audio
@@ -1018,27 +1053,60 @@ export function VideoPreviewPlayer({
         }}
       />
       {/* 9:16 Stage */}
-      <div className="w-full flex justify-center">
+      <div
+        className={
+          fillParent
+            ? 'w-full flex-1 min-h-0 min-w-0 flex items-center justify-center'
+            : 'w-full flex justify-center'
+        }
+      >
         <div
           ref={stageRef}
           onClick={(e) => {
-            if (!fixMode || !onPick || isSleeping || initError) return;
-            const rect = stageRef.current?.getBoundingClientRect();
-            if (!rect || rect.width <= 0 || rect.height <= 0) return;
-            const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-            const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-            const hit = rendererRef.current?.pickAt?.(nx, ny) ?? null;
-            onPick(hit, nx, ny);
+            if (fixMode) {
+              if (!onPick || isSleeping || initError) return;
+              const rect = stageRef.current?.getBoundingClientRect();
+              if (!rect || rect.width <= 0 || rect.height <= 0) return;
+              const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+              const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+              const hit = rendererRef.current?.pickAt?.(nx, ny) ?? null;
+              onPick(hit, nx, ny);
+              return;
+            }
+            if (tapToToggle && !controlsDisabled) {
+              handleTogglePlay();
+            }
           }}
-          className={`relative w-full aspect-[9/16] rounded-2xl overflow-hidden border bg-black ${
-            fixMode ? 'border-[var(--jx-accent)] cursor-crosshair' : 'border-[var(--jx-border)]'
+          className={`relative aspect-[9/16] overflow-hidden bg-black ${
+            fillParent
+              ? fixMode
+                ? 'rounded-xl border border-[var(--jx-accent)] cursor-crosshair'
+                : 'rounded-xl'
+              : `w-full rounded-2xl border ${
+                  fixMode
+                    ? 'border-[var(--jx-accent)] cursor-crosshair'
+                    : tapToToggle
+                      ? 'border-[var(--jx-border)] cursor-pointer'
+                      : 'border-[var(--jx-border)]'
+                }`
           }`}
-          style={{
-            isolation: 'isolate',
-            contain: 'layout paint',
-            maxHeight: 'min(72dvh, 640px)',
-            maxWidth: 'calc(min(72dvh, 640px) * 9 / 16)',
-          }}
+          style={
+            fillParent
+              ? {
+                  isolation: 'isolate',
+                  contain: 'layout paint',
+                  height: '100%',
+                  maxHeight: '100%',
+                  maxWidth: '100%',
+                  width: 'auto',
+                }
+              : {
+                  isolation: 'isolate',
+                  contain: 'layout paint',
+                  maxHeight: capHeight,
+                  maxWidth: `calc(${capHeight} * 9 / 16)`,
+                }
+          }
         >
           {isSleeping ? (
             sleepState.posterDataUrl ? (
@@ -1113,12 +1181,103 @@ export function VideoPreviewPlayer({
                   Tap an object to pick it
                 </div>
               )}
+              {showPausedOverlay && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 flex items-center justify-center"
+                >
+                  <div className="w-14 h-14 rounded-full bg-black/75 border border-white/20 flex items-center justify-center text-white">
+                    <Play className="w-6 h-6 ml-0.5 fill-current" />
+                  </div>
+                </div>
+              )}
             </>
           )}
         </div>
       </div>
 
       {/* Controls */}
+      {!hideControls && (
+        minimalControls ? (
+          <div className="w-full rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-2.5 py-1.5 space-y-1">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={controlsDisabled}
+                aria-label={safeGfx ? 'Step forward 0.5 seconds' : playing ? 'Pause preview' : 'Play preview'}
+                onClick={handleTogglePlay}
+                className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-accent)] inline-flex items-center justify-center shrink-0 disabled:opacity-40 jx-press"
+              >
+                {safeGfx ? (
+                  <Play className="w-4 h-4 fill-current" />
+                ) : playing ? (
+                  <Pause className="w-4 h-4 fill-current" />
+                ) : (
+                  <Play className="w-4 h-4 ml-0.5 fill-current" />
+                )}
+              </button>
+
+              <span className="text-[11px] font-mono tabular-nums text-[var(--jx-text)] whitespace-nowrap shrink-0">
+                {formatClock(clampedTime)}
+                <span className="text-[var(--jx-text-2)]">
+                  {' '}
+                  / {formatClock(spec.meta.durationSec)}
+                </span>
+              </span>
+
+              <div className="relative flex-1 min-w-0 flex flex-col justify-center">
+                <input
+                  type="range"
+                  aria-label="Preview timeline"
+                  min={0}
+                  max={durationSec}
+                  step={0.01}
+                  value={clampedTime}
+                  disabled={controlsDisabled}
+                  onChange={(e) => {
+                    const nextT = Number(e.target.value);
+                    handleScrub(nextT);
+                    onTimeChange?.(nextT);
+                  }}
+                  className="w-full accent-[var(--jx-accent)] h-11 cursor-pointer disabled:opacity-40"
+                />
+                {markers && markers.length > 0 && (
+                  <div
+                    className="relative h-2.5 w-full -mt-2"
+                    aria-label="Edit marks on timeline"
+                  >
+                    {markers.map((marker) => (
+                      <button
+                        key={marker.id}
+                        type="button"
+                        aria-label={marker.ariaLabel}
+                        onClick={() => {
+                          handleScrub(marker.entry.range?.t0 ?? 0);
+                          onTimeChange?.(marker.entry.range?.t0 ?? 0);
+                          onMarkerClick?.(marker);
+                        }}
+                        style={{
+                          left: `${marker.leftPct}%`,
+                          width: `${Math.max(2, marker.widthPct)}%`,
+                        }}
+                        className="absolute top-0 h-2.5 flex items-center justify-center cursor-pointer"
+                      >
+                        <span className="block w-full h-1 rounded-full bg-rose-500" />
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+            {showVoiceChangedChip && (
+              <div className="pl-12 pb-0.5">
+                <span className="inline-block rounded-md bg-rose-500/15 border border-rose-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-rose-500">
+                  Voice changed
+                </span>
+              </div>
+            )}
+          </div>
+        ) : (
       <div className="rounded-[18px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-3 space-y-3">
         {/* Scrub row */}
         <div className="space-y-1">
@@ -1195,9 +1354,7 @@ export function VideoPreviewPlayer({
             type="button"
             disabled={controlsDisabled}
             onClick={handleTogglePlay}
-            className={`min-h-[44px] px-4 rounded-xl jexra-gradient text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-40 ${
-              minimalControls ? 'w-full' : 'min-w-[84px]'
-            }`}
+            className="min-h-[44px] min-w-[84px] px-4 rounded-xl jexra-gradient text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-40"
           >
             {safeGfx ? (
               <>
@@ -1360,6 +1517,8 @@ export function VideoPreviewPlayer({
           </div>
         )}
       </div>
+        )
+      )}
     </div>
   );
 }

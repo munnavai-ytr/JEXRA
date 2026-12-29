@@ -7,6 +7,8 @@ interface WaveformCanvasProps {
   sceneStarts?: number[];
   durationSec?: number;
   heightClass?: string;
+  color?: string;
+  transparent?: boolean;
 }
 
 export function WaveformCanvas({
@@ -14,6 +16,8 @@ export function WaveformCanvas({
   sceneStarts = [],
   durationSec = 0,
   heightClass = 'h-12',
+  color,
+  transparent = false,
 }: WaveformCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -31,7 +35,7 @@ export function WaveformCanvas({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const styles = getComputedStyle(canvas);
-    const accent = styles.getPropertyValue('--jx-accent').trim() || '#6366f1';
+    const accent = color || styles.getPropertyValue('--jx-accent').trim() || '#6366f1';
     const border = styles.getPropertyValue('--jx-border').trim() || 'rgba(148,163,184,0.35)';
     const muted = styles.getPropertyValue('--jx-text-3').trim() || 'rgba(148,163,184,0.5)';
 
@@ -57,7 +61,7 @@ export function WaveformCanvas({
         const val = Math.max(0.06, peaks[srcIdx]);
         const barH = val * (height - 10);
         const x = i * step + (step - barWidth) * 0.5;
-        ctx.globalAlpha = 0.25 + val * 0.7;
+        ctx.globalAlpha = 0.35 + val * 0.65;
         ctx.fillRect(x, midY - barH * 0.5, barWidth, barH);
       }
       ctx.globalAlpha = 1;
@@ -76,13 +80,17 @@ export function WaveformCanvas({
         }
       }
     }
-  }, [peaks, sceneStarts, durationSec]);
+  }, [peaks, sceneStarts, durationSec, color]);
 
   return (
     <canvas
       ref={canvasRef}
       aria-label="Voice waveform"
-      className={`block w-full ${heightClass} rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)]`}
+      className={
+        transparent
+          ? `block w-full ${heightClass}`
+          : `block w-full ${heightClass} rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)]`
+      }
     />
   );
 }

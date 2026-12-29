@@ -201,3 +201,115 @@ export function formatTime(t: number): string {
   const secs = totalSec % 60;
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
+
+export const EDITOR_DEFAULT_PX_PER_SEC = 48;
+export const EDITOR_MIN_PX_PER_SEC = 24;
+export const EDITOR_MAX_PX_PER_SEC = 160;
+export const EDITOR_MIN_LABEL_SPACING_PX = 56;
+
+export interface TimelineRulerTick {
+  t: number;
+  label: string;
+  isMajor: boolean;
+}
+
+export function clampPxPerSecond(v: number): number {
+  if (!Number.isFinite(v) || v <= 0) return EDITOR_DEFAULT_PX_PER_SEC;
+  return clampNum(v, EDITOR_MIN_PX_PER_SEC, EDITOR_MAX_PX_PER_SEC);
+}
+
+export function contentWidthPx(
+  durationSec: number,
+  pxPerSec: number,
+  viewportWidth: number
+): number {
+  const safeDur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0;
+  const safePps = clampPxPerSecond(pxPerSec);
+  const safeVw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 0;
+  return safeDur * safePps + safeVw;
+}
+
+export function scrollLeftForTime(
+  t: number,
+  pxPerSec: number,
+  durationSec?: number
+): number {
+  const safePps = clampPxPerSecond(pxPerSec);
+  if (!Number.isFinite(t) || t <= 0) return 0;
+  const maxT =
+    durationSec !== undefined && Number.isFinite(durationSec) && durationSec >= 0
+      ? durationSec
+      : t;
+  const clampedT = clampNum(t, 0, maxT);
+  return clampedT * safePps;
+}
+
+export function timeForScrollLeft(
+  scrollLeft: number,
+  pxPerSec: number,
+  durationSec: number
+): number {
+  const safeDur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0;
+  const safePps = clampPxPerSecond(pxPerSec);
+  if (safeDur <= 0 || !Number.isFinite(scrollLeft) || scrollLeft <= 0) return 0;
+  return clampNum(scrollLeft / safePps, 0, safeDur);
+}
+
+export function pickRulerMajorStepSec(pxPerSec: number): number {
+  const safePps = clampPxPerSecond(pxPerSec);
+  const candidates = [1, 2, 5, 10];
+  for (const step of candidates) {
+    if (step * safePps >= EDITOR_MIN_LABEL_SPACING_PX) return step;
+  }
+  return 10;
+}
+
+export function rulerTicks(
+  durationSec: number,
+  pxPerSec: number
+): TimelineRulerTick[] {
+  const safeDur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0;
+  if (safeDur <= 0) return [];
+  const safePps = clampPxPerSecond(pxPerSec);
+  const majorStep = pickRulerMajorStepSec(safePps);
+  const minorStep = majorStep >= 2 ? majorStep / 2 : 0.5;
+  const showMinor = minorStep * safePps >= 18;
+  const tickStep = showMinor ? minorStep : majorStep;
+  const epsilon = 1e-6;
+  const ticks: TimelineRulerTick[] = [];
+
+  for (let i = 0; ; i += 1) {
+    const t = Number((i * tickStep).toFixed(4));
+    if (t > safeDur + epsilon) break;
+    const isMajor = Math.abs(t / majorStep - Math.round(t / majorStep)) < 1e-4;
+    ticks.push({
+      t,
+      label: isMajor ? formatTime(t) : '',
+      isMajor,
+    });
+  }
+  return ticks;
+}
+
+export function pinchZoomPxPerSecond(
+  startPxPerSec: number,
+  startDistance: number,
+  currentDistance: number
+): number {
+  const base = clampPxPerSecond(startPxPerSec);
+  if (
+    !Number.isFinite(startDistance) ||
+    startDistance <= 0 ||
+    !Number.isFinite(currentDistance) ||
+    currentDistance <= 0
+  ) {
+    return base;
+  }
+  return clampPxPerSecond(base * (currentDistance / startDistance));
+}
+
+export function sceneGradientCss(bgHex: string): string {
+  const base = darkenHex(bgHex, 0.95);
+  const bottom = darkenHex(bgHex, 0.52);
+  return `linear-gradient(180deg, ${base} 0%, ${bottom} 100%)`;
+}

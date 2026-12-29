@@ -5,6 +5,8 @@ import { Mic, ScanSearch, Subtitles } from 'lucide-react';
 interface EditorToolbarProps {
   disabled?: boolean;
   fixActive?: boolean;
+  captionsActive?: boolean;
+  voiceActive?: boolean;
   onOpenCaptions: () => void;
   onOpenVoice: () => void;
   onOpenFix: () => void;
@@ -13,53 +15,72 @@ interface EditorToolbarProps {
 export function EditorToolbar({
   disabled = false,
   fixActive = false,
+  captionsActive = false,
+  voiceActive = false,
   onOpenCaptions,
   onOpenVoice,
   onOpenFix,
 }: EditorToolbarProps) {
+  const items = [
+    {
+      id: 'captions',
+      label: 'Captions',
+      active: captionsActive,
+      onClick: onOpenCaptions,
+      Icon: Subtitles,
+    },
+    {
+      id: 'voice',
+      label: 'Voice',
+      active: voiceActive,
+      onClick: onOpenVoice,
+      Icon: Mic,
+    },
+    {
+      id: 'fix',
+      label: 'Fix',
+      active: fixActive,
+      onClick: onOpenFix,
+      Icon: ScanSearch,
+    },
+  ] as const;
+
   return (
     <nav
       aria-label="Editor tools"
-      className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-3 pt-1.5 grid grid-cols-3 gap-2"
+      className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] overflow-x-auto"
       style={{
         minHeight: 'calc(64px + env(safe-area-inset-bottom))',
-        paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))',
+        paddingBottom: 'env(safe-area-inset-bottom)',
       }}
     >
-      <button
-        type="button"
-        disabled={disabled}
-        onClick={onOpenCaptions}
-        className="min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-1 text-[11px] font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-      >
-        <Subtitles className="w-5 h-5 text-[var(--jx-accent)]" />
-        <span>Captions</span>
-      </button>
-
-      <button
-        type="button"
-        disabled={disabled}
-        onClick={onOpenVoice}
-        className="min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-1 text-[11px] font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-      >
-        <Mic className="w-5 h-5 text-[var(--jx-accent)]" />
-        <span>Voice</span>
-      </button>
-
-      <button
-        type="button"
-        disabled={disabled}
-        aria-pressed={fixActive}
-        onClick={onOpenFix}
-        className={`min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-1 text-[11px] font-medium disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
-          fixActive
-            ? 'bg-[var(--jx-accent)]/15 text-[var(--jx-accent)]'
-            : 'text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)]'
-        }`}
-      >
-        <ScanSearch className="w-5 h-5 text-[var(--jx-accent)]" />
-        <span>Fix</span>
-      </button>
+      <div className="flex items-center justify-around min-w-full h-16 px-2 gap-1">
+        {items.map(({ id, label, active, onClick, Icon }) => (
+          <button
+            key={id}
+            type="button"
+            disabled={disabled}
+            aria-pressed={active}
+            onClick={onClick}
+            className={`relative min-w-[72px] min-h-[52px] px-3 rounded-xl flex flex-col items-center justify-center gap-1 text-[11px] font-medium shrink-0 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+              active
+                ? 'text-[var(--jx-accent)]'
+                : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
+            }`}
+          >
+            <Icon
+              className={`w-6 h-6 ${active ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text)]'}`}
+            />
+            <span className="leading-none">{label}</span>
+            <span
+              aria-hidden="true"
+              className={`w-1 h-1 rounded-full bg-[var(--jx-accent)] transition-opacity duration-150 ${
+                active ? 'opacity-100' : 'opacity-0'
+              }`}
+            />
+          </button>
+        ))}
+      </div>
     </nav>
   );
 }

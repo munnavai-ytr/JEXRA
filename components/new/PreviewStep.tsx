@@ -69,8 +69,8 @@ const VideoPreviewPlayer = dynamic(
         <div
           className="w-full aspect-[9/16] rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] flex flex-col items-center justify-center gap-2 text-xs text-[var(--jx-text-2)]"
           style={{
-            maxHeight: 'min(72dvh, 640px)',
-            maxWidth: 'calc(min(72dvh, 640px) * 9 / 16)',
+            maxHeight: 'min(42dvh, 400px)',
+            maxWidth: 'calc(min(42dvh, 400px) * 9 / 16)',
           }}
         >
           <Film className="w-5 h-5 text-[var(--jx-accent)]" />
@@ -231,6 +231,7 @@ export function PreviewStep({
   const [sessionExportQuality, setSessionExportQuality] = useState<ExportTier | undefined>(undefined);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editorToolSheet, setEditorToolSheet] = useState<EditorToolSheet>(null);
+  const [openAiSheetNonce, setOpenAiSheetNonce] = useState(0);
   const [voicePickerOpen, setVoicePickerOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [activeSheet, setActiveSheet] = useState<PreviewMenuItemId | null>(null);
@@ -454,9 +455,7 @@ export function PreviewStep({
     if (!editorOpen) {
       openEditor(false);
     }
-    window.requestAnimationFrame(() => {
-      aiEditInputRef.current?.focus();
-    });
+    setOpenAiSheetNonce((n) => n + 1);
   };
 
   const editPlanItem = menuItemById.get('edit_plan')!;
@@ -465,7 +464,7 @@ export function PreviewStep({
 
   return (
     <div
-      className={`space-y-4 ${
+      className={`space-y-3 pb-2 ${
         voiceProcessingStage !== null || exporting ? 'jx-no-anchor' : ''
       }`}
     >
@@ -485,7 +484,7 @@ export function PreviewStep({
           type="button"
           aria-label="More options"
           onClick={() => setMoreMenuOpen(true)}
-          className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-1.5 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-1.5 shrink-0 jx-press jx-raised focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
         >
           <MoreHorizontal className="w-4 h-4" />
           <span>More</span>
@@ -507,6 +506,7 @@ export function PreviewStep({
           forcePause={shouldPausePreview}
           sleep={shouldSleep}
           minimalControls={!advancedPreview}
+          maxVideoHeight="min(42dvh, 400px)"
           markers={markers}
           showVoiceChangedChip={showVoiceChangedChip}
           onMarkerClick={(marker) => setActiveMarker(marker)}
@@ -521,8 +521,8 @@ export function PreviewStep({
           <div
             className="w-full aspect-[9/16] rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)]"
             style={{
-              maxHeight: 'min(72dvh, 640px)',
-              maxWidth: 'calc(min(72dvh, 640px) * 9 / 16)',
+              maxHeight: 'min(42dvh, 400px)',
+              maxWidth: 'calc(min(42dvh, 400px) * 9 / 16)',
             }}
           />
         </div>
@@ -598,14 +598,19 @@ export function PreviewStep({
         </section>
       )}
 
-      {/* Preview v2 primary bottom actions: Edit + Export */}
-      <div className="space-y-1.5">
+      {/* Preview v2 primary bottom actions: sticky just above mobile bottom nav */}
+      <div
+        className="sticky z-20 -mx-1 px-1 pt-2 pb-1 bg-[var(--jx-page)] space-y-1.5"
+        style={{
+          bottom: 'calc(64px + env(safe-area-inset-bottom))',
+        }}
+      >
         <div className="grid grid-cols-2 gap-3">
           <button
             type="button"
             disabled={exporting}
             onClick={() => openEditor(false)}
-            className="h-12 rounded-2xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-2 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="h-12 rounded-2xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-sm font-semibold text-[var(--jx-text)] inline-flex items-center justify-center gap-2 disabled:opacity-45 jx-press jx-raised focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
             <Pencil className="w-4 h-4 text-[var(--jx-accent)]" />
             <span>Edit</span>
@@ -613,7 +618,7 @@ export function PreviewStep({
           <button
             type="button"
             onClick={() => setExportSheetOpen(true)}
-            className="h-12 rounded-2xl bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-sm font-semibold inline-flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="h-12 rounded-2xl bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-sm font-semibold inline-flex items-center justify-center gap-2 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
             <Download className="w-4 h-4" />
             <span>Export</span>
@@ -657,6 +662,8 @@ export function PreviewStep({
           aiEditInput={aiEditInput}
           aiEditInputRef={aiEditInputRef}
           suggestionChips={suggestionChips}
+          openAiSheetNonce={openAiSheetNonce}
+          activeToolSheet={editorToolSheet}
           onClose={closeEditor}
           onUndo={onUndoLastChange}
           onOpenExport={() => setExportSheetOpen(true)}
