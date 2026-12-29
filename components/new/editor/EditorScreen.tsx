@@ -22,6 +22,7 @@ import { AiEditPanel } from './AiEditPanel';
 import { EditorTimeline, type EditorTimelineHandle } from './EditorTimeline';
 import { EditorToolbar } from './EditorToolbar';
 import { EditorTopBar } from './EditorTopBar';
+import { SelectionBox } from './SelectionBox';
 import { useTimelineThumbnails } from './useTimelineThumbnails';
 
 const VideoPreviewPlayer = dynamic(
@@ -94,6 +95,7 @@ interface EditorScreenProps {
   onExitFix: () => void;
   onPick: VideoPickHandler;
   onPickRegion: (result: { rect: NormalizedRect; hits: RegionHit[] }) => void;
+  onAdjustSelection: (rect: NormalizedRect, hits: RegionHit[]) => void;
   onClearSelection: () => void;
   onSelectAgain: () => void;
   onSeekTime: (t: number) => void;
@@ -165,6 +167,7 @@ export function EditorScreen({
   onExitFix,
   onPick,
   onPickRegion,
+  onAdjustSelection,
   onClearSelection,
   onSelectAgain,
   onSeekTime,
@@ -183,6 +186,21 @@ export function EditorScreen({
   onClearChat,
 }: EditorScreenProps) {
   const timelineRef = useRef<EditorTimelineHandle | null>(null);
+  const regionSamplerRef = useRef<((rect: NormalizedRect) => RegionHit[]) | null>(null);
+  const registerRegionSampler = useCallback(
+    (fn: ((rect: NormalizedRect) => RegionHit[]) | null) => {
+      regionSamplerRef.current = fn;
+    },
+    []
+  );
+  const handleAdjustSelectionCommit = useCallback(
+    (rect: NormalizedRect) => {
+      if (busy) return;
+      const hits = regionSamplerRef.current?.(rect) ?? [];
+      onAdjustSelection(rect, hits);
+    },
+    [busy, onAdjustSelection]
+  );
   const currentTimeSpanRef = useRef<HTMLSpanElement | null>(null);
   const liveTimeRef = useRef<number>(initialTimeSec);
   const playingRef = useRef<boolean>(false);
@@ -394,7 +412,18 @@ export function EditorScreen({
             onPlayingChange={handlePlayingChange}
             frameCaptureRef={frameCaptureRef}
             fixMode={fixMode}
-            selectionRect={selection?.rect ?? null}
+            selectionRect={null}
+            registerRegionSampler={registerRegionSampler}
+            stageOverlay={
+              selection && !fixMode ? (
+                <SelectionBox
+                  rect={selection.rect}
+                  disabled={busy}
+                  onCommit={handleAdjustSelectionCommit}
+                  onClear={onClearSelection}
+                />
+              ) : null
+            }
             onPick={onPick}
             onPickRegion={onPickRegion}
             markers={markers}

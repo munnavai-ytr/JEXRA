@@ -103,3 +103,32 @@ test('formatSelectionTag and formatSelectionLabel handle empty and multi-object 
     'Selected: Car, Tree +2 · Scene 3 · 0:04'
   );
 });
+
+import { friendlyObjectLabel, MAX_FRIENDLY_LABEL_CHARS } from '../lib/edit/selectRegion.ts';
+
+test('friendlyObjectLabel removes technical prefixes, cleans separators, and applies sentence case', () => {
+  assert.equal(friendlyObjectLabel('Prim · Box'), 'Box');
+  assert.equal(friendlyObjectLabel('MESH: hero_cube-01'), 'Hero cube 01');
+  assert.equal(friendlyObjectLabel('Ground'), 'Ground');
+  assert.equal(friendlyObjectLabel('Car [id=node_99]'), 'Car');
+  assert.equal(friendlyObjectLabel('   '), 'Object');
+
+  const long = friendlyObjectLabel('Prim · Very_Long_Technical_Object_Name_Here');
+  assert.ok(long.length <= MAX_FRIENDLY_LABEL_CHARS);
+  assert.equal(long.startsWith('Very long'), true);
+});
+
+test('formatSelectionLabel uses friendly object names', () => {
+  assert.equal(
+    formatSelectionLabel({
+      objects: [
+        { nodeId: 'g1', label: 'Ground' },
+        { nodeId: 'p1', label: 'Prim · Box' },
+        { nodeId: 'p2', label: 'hero_sphere' },
+      ],
+      sceneIndex: 2,
+      timeSec: 4,
+    }),
+    'Selected: Ground, Box +1 · Scene 3 · 0:04'
+  );
+});

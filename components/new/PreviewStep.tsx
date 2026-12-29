@@ -24,6 +24,7 @@ import {
   changeKindLabel,
   findNearbyCaptionAt,
   formatSelectionTag,
+  friendlyObjectLabel,
   hasWholeVideoVoiceChange,
   rectToPercentBox,
   type CaptionEditOp,
@@ -581,7 +582,7 @@ export function PreviewStep({
             ? {
                 pick: {
                   nodeId: primary.nodeId,
-                  label: primary.label,
+                  label: friendlyObjectLabel(primary.label),
                   nx: selection.rect.nx0,
                   ny: selection.rect.ny0,
                 },
@@ -589,7 +590,7 @@ export function PreviewStep({
             : {
                 picks: selection.objects.map((o) => ({
                   nodeId: o.nodeId,
-                  label: o.label,
+                  label: friendlyObjectLabel(o.label),
                   nx: (selection.rect.nx0 + selection.rect.nx1) / 2,
                   ny: (selection.rect.ny0 + selection.rect.ny1) / 2,
                 })),
@@ -641,6 +642,23 @@ export function PreviewStep({
       setOpenAiSheetNonce((n) => n + 1);
     },
     [activeSceneIndex, currentTimeSec, nearbyCaption]
+  );
+
+  const handleAdjustSelection = useCallback(
+    (rect: NormalizedRect, hits: RegionHit[]) => {
+      if (busy) return;
+      setSelection((prev) =>
+        prev
+          ? {
+              ...prev,
+              rect,
+              objects: hits,
+              isTap: false,
+            }
+          : null
+      );
+    },
+    [busy]
   );
 
   const handlePickRegion = useCallback(
@@ -913,6 +931,7 @@ export function PreviewStep({
           }}
           onPick={handlePick}
           onPickRegion={handlePickRegion}
+          onAdjustSelection={handleAdjustSelection}
           onClearSelection={() => {
             selectionInFlightRef.current = false;
             setSelection(null);

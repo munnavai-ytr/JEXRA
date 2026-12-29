@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type MutableRefObject,
+  type ReactNode,
 } from 'react';
 import {
   AlertTriangle,
@@ -81,6 +82,10 @@ export interface VideoPreviewPlayerProps {
     hits: Array<{ nodeId: string; label: string }>;
   }) => void;
   selectionRect?: NormalizedRect | null;
+  stageOverlay?: ReactNode;
+  registerRegionSampler?: (
+    fn: ((rect: NormalizedRect) => Array<{ nodeId: string; label: string }>) | null
+  ) => void;
   markers?: readonly SeekBarMarker[];
   showVoiceChangedChip?: boolean;
   onMarkerClick?: (marker: SeekBarMarker) => void;
@@ -165,6 +170,8 @@ export function VideoPreviewPlayer({
   onPick,
   onPickRegion,
   selectionRect = null,
+  stageOverlay,
+  registerRegionSampler,
   markers,
   showVoiceChangedChip = false,
   onMarkerClick,
@@ -1146,6 +1153,20 @@ export function VideoPreviewPlayer({
   const [dragRect, setDragRect] = useState<NormalizedRect | null>(null);
   const dragStartRef = useRef<{ nx: number; ny: number; pointerId: number } | null>(null);
 
+  useEffect(() => {
+    if (!registerRegionSampler) return;
+    registerRegionSampler((rect) => {
+      if (isSleeping || initError) return [];
+      const pts = gridSamplePoints(rect);
+      const rawHits: Array<PickResult | null> = [];
+      for (const p of pts) {
+        rawHits.push(rendererRef.current?.pickAt?.(p.nx, p.ny) ?? null);
+      }
+      return aggregateHits(rawHits);
+    });
+    return () => registerRegionSampler(null);
+  }, [registerRegionSampler, isSleeping, initError]);
+
   const showPausedOverlay =
     minimalControls && !hideControls && !playing && !isSleeping && !initError && !fixMode;
   const tapToToggle = minimalControls && !hideControls && !fixMode;
@@ -1402,6 +1423,7 @@ export function VideoPreviewPlayer({
               )}
             </>
           )}
+          {stageOverlay}
         </div>
       </div>
 

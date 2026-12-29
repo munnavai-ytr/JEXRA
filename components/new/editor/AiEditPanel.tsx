@@ -128,6 +128,7 @@ export function AiEditPanel({
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [clarifyFreeText, setClarifyFreeText] = useState('');
+  const [expandedForNonce, setExpandedForNonce] = useState<number | null>(null);
   const [dragY, setDragY] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [applyingStartedAt, setApplyingStartedAt] = useState<number | null>(null);
@@ -302,6 +303,9 @@ export function AiEditPanel({
     Boolean(disabledEditReason) ||
     activeState?.phase === 'routing' ||
     activeState?.phase === 'applying';
+  const focusKey = autoFocusNonce ?? -1;
+  const isCompact =
+    Boolean(selection) && !activeState && !busy && expandedForNonce !== focusKey;
   const canSend = !inputLocked && draft.trim().length > 0;
 
   const submitDraft = () => {
@@ -309,6 +313,7 @@ export function AiEditPanel({
     const clean = draft.trim().slice(0, EDIT_LIMITS.maxRequestChars);
     if (!clean) return;
     nearBottomRef.current = true;
+    setExpandedForNonce(focusKey);
     onDraftChange('');
     onSubmitPrompt(clean);
   };
@@ -478,7 +483,7 @@ export function AiEditPanel({
             }
           : {
               bottom: `${vp.keyboardOffset}px`,
-              maxHeight: phoneMaxHeight,
+              maxHeight: isCompact ? 'none' : phoneMaxHeight,
               transform: dragY > 0 ? `translate3d(0, ${dragY}px, 0)` : undefined,
               transition: dragging ? 'none' : 'transform 180ms ease-out',
             }
@@ -512,6 +517,15 @@ export function AiEditPanel({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {isCompact && (
+            <button
+              type="button"
+              onClick={() => setExpandedForNonce(focusKey)}
+              className="jx-ai-tap h-9 px-2 rounded-[8px] text-[12px] font-semibold text-[var(--jx-accent)] hover:bg-[var(--jx-surface-2)] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            >
+              Show chat
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -579,6 +593,7 @@ export function AiEditPanel({
       )}
 
       {/* Messages area */}
+      {!isCompact && (
       <div
         ref={scrollRef}
         onScroll={() => {
@@ -874,8 +889,10 @@ export function AiEditPanel({
         )}
       </div>
 
+      )}
+
       {/* Horizontal suggestion strip once messages exist */}
-      {hasConversation && displayChips.length > 0 && (
+      {!isCompact && hasConversation && displayChips.length > 0 && (
         <div className="shrink-0 px-3 py-1 border-t border-[var(--jx-border)] flex items-center gap-2 overflow-x-auto">
           {displayChips.map((chip) => (
             <button

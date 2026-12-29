@@ -136,9 +136,25 @@ export function rectToPercentBox(rect: NormalizedRect): FixRegion {
   return { x0, y0, x1, y1 };
 }
 
+export const MAX_FRIENDLY_LABEL_CHARS = 24;
+
+export function friendlyObjectLabel(raw: string): string {
+  let clean = neutralizeFixText(raw);
+  if (!clean) return 'Object';
+  clean = clean.replace(/\[id=[^\]]*\]/gi, ' ');
+  clean = clean.replace(/^(?:prim|mesh|node|obj|object|model|group|asset)\s*[·:\-–—]\s*/i, '');
+  clean = clean.replace(/[_\-]+/g, ' ');
+  clean = clean.replace(/\s+/g, ' ').trim();
+  if (!clean) return 'Object';
+  if (clean.length > MAX_FRIENDLY_LABEL_CHARS) {
+    clean = clean.slice(0, MAX_FRIENDLY_LABEL_CHARS).trim();
+  }
+  return clean.charAt(0).toUpperCase() + clean.slice(1).toLowerCase();
+}
+
 export function formatSelectionTag(objects: readonly RegionHit[]): string {
   const labels = objects
-    .map((o) => neutralizeFixText(o.label))
+    .map((o) => friendlyObjectLabel(o.label))
     .filter(Boolean);
   if (labels.length === 0) return 'Selected: area';
   if (labels.length === 1) return `Selected: ${labels[0]}`;

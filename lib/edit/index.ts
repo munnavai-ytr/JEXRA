@@ -12,3 +12,4 @@ export * from './noop';
 export * from './patchOps';
 export * from './chatLog';
 export * from './selectRegion';
+export * from './selectionBoxMath';
