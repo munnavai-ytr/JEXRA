@@ -12,6 +12,7 @@ import {
   Copy,
   Film,
   HardDrive,
+  Images,
   KeyRound,
   Layers,
   Link2,
@@ -62,6 +63,10 @@ import {
   readSafeGfxMode,
   writeSafeGfxMode,
 } from '@/lib/gfx/safeMode';
+import {
+  readTimelineThumbsEnabled,
+  writeTimelineThumbsEnabled,
+} from '@/lib/gfx/timelineThumbsPref';
 
 const SettingsDeveloperSection = dynamic(
   () => import('./SettingsDeveloperSection').then((mod) => mod.SettingsDeveloperSection),
@@ -157,6 +162,9 @@ export function SettingsView() {
   const [unsyncedLocalCount, setUnsyncedLocalCount] = useState(0);
   const [developerOpen, setDeveloperOpen] = useState(false);
   const [safeGfx, setSafeGfx] = useState<boolean>(() => readSafeGfxMode());
+  const [timelineThumbs, setTimelineThumbs] = useState<boolean>(() =>
+    readTimelineThumbsEnabled()
+  );
 
   // Account edit name state
   const [nameInput, setNameInput] = useState('');
@@ -373,6 +381,21 @@ export function SettingsView() {
       message: next
         ? 'Animations, blur effects, and live preview loop are turned off.'
         : 'Standard preview playback restored.',
+    });
+  };
+
+  const handleToggleTimelineThumbs = (next: boolean) => {
+    setTimelineThumbs(next);
+    writeTimelineThumbsEnabled(next);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('jexra:timelinethumbs'));
+    }
+    addToast({
+      type: 'success',
+      title: next ? 'Timeline thumbnails enabled' : 'Timeline thumbnails disabled',
+      message: next
+        ? 'Editor Video track will show small preview frames.'
+        : 'Editor Video track will use solid scene blocks.',
     });
   };
 
@@ -668,6 +691,29 @@ export function SettingsView() {
               checked={safeGfx}
               onChange={handleToggleSafeGfx}
               ariaLabel="Safe graphics mode"
+            />
+          </div>
+          <div
+            role="listitem"
+            className="px-4 py-3 flex items-center justify-between gap-4 border-t border-[var(--jx-border)]"
+          >
+            <div className="flex items-center gap-3 min-w-0 flex-1">
+              <div className="w-8 h-8 rounded-lg bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0">
+                <Images className="w-4 h-4 text-[var(--jx-accent)]" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-[var(--jx-text)] leading-[1.4]">
+                  Timeline thumbnails
+                </p>
+                <p className="text-xs text-[var(--jx-text-2)] leading-[1.4]">
+                  Shows small picture frames on the Video track. Turn off if your phone lags while the editor opens.
+                </p>
+              </div>
+            </div>
+            <SpringSwitch
+              checked={timelineThumbs}
+              onChange={handleToggleTimelineThumbs}
+              ariaLabel="Timeline thumbnails"
             />
           </div>
         </SettingsGroup>

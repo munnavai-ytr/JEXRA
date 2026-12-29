@@ -20,6 +20,7 @@ import { FixMistakePanel, type ActivePick } from '@/components/new/FixMistakePan
 import { EditorTimeline, type EditorTimelineHandle } from './EditorTimeline';
 import { EditorToolbar } from './EditorToolbar';
 import { EditorTopBar } from './EditorTopBar';
+import { useTimelineThumbnails } from './useTimelineThumbnails';
 
 const VideoPreviewPlayer = dynamic(
   () => import('@/components/engine/VideoPreviewPlayer').then((m) => m.VideoPreviewPlayer),
@@ -35,7 +36,7 @@ const VideoPreviewPlayer = dynamic(
           width: 'auto',
         }}
       >
-        <Film className="w-5 h-5 text-[var(--jx-accent)]" />
+        <Film className="w-5 h-5 text-[var(--jx-text-2)]" />
         <span>Loading preview…</span>
       </div>
     ),
@@ -73,6 +74,8 @@ interface EditorScreenProps {
   suggestionChips: EditSuggestionChip[];
   openAiSheetNonce?: number;
   activeToolSheet?: 'voice' | 'captions' | null;
+  anySheetOpen?: boolean;
+  aiPending?: boolean;
   onClose: (latestTimeSec: number) => void;
   onUndo: () => void;
   onOpenExport: () => void;
@@ -126,6 +129,8 @@ export function EditorScreen({
   suggestionChips,
   openAiSheetNonce,
   activeToolSheet = null,
+  anySheetOpen = false,
+  aiPending = false,
   onClose,
   onUndo,
   onOpenExport,
@@ -147,6 +152,7 @@ export function EditorScreen({
   const currentTimeSpanRef = useRef<HTMLSpanElement | null>(null);
   const liveTimeRef = useRef<number>(initialTimeSec);
   const playingRef = useRef<boolean>(false);
+  const frameCaptureRef = useRef<((t: number) => Promise<string | null>) | null>(null);
 
   const [selectedSceneIndex, setSelectedSceneIndex] = useState(activeSceneIndex);
   const [activeMarker, setActiveMarker] = useState<SeekBarMarker | null>(null);
@@ -154,8 +160,27 @@ export function EditorScreen({
   const [playToggleNonce, setPlayToggleNonce] = useState<number>(0);
   const [aiSheetOpen, setAiSheetOpen] = useState<boolean>(false);
   const [timelineForcePause, setTimelineForcePause] = useState<boolean>(false);
+  const [timelineInteracting, setTimelineInteracting] = useState<boolean>(false);
 
   const safeDur = durationSec > 0 ? durationSec : 0;
+
+  const { thumbs, enabled: thumbsEnabled, progressState: thumbProgress } =
+    useTimelineThumbnails({
+      spec,
+      active: true,
+      sleep,
+      playing,
+      busy:
+        busy ||
+        fixMode ||
+        aiSheetOpen ||
+        activeToolSheet !== null ||
+        anySheetOpen,
+      interacting: timelineInteracting,
+      captureFrameRef: frameCaptureRef,
+      restoreTimeRef: liveTimeRef,
+      onRestoreTime: onSeekTime,
+    });
 
   const lastAiNonceRef = useRef<number | undefined>(openAiSheetNonce);
   useEffect(() => {
@@ -243,6 +268,8 @@ export function EditorScreen({
     return () => window.clearTimeout(id);
   }, [timelineForcePause]);
 
+  const showAiPendingDot = aiPending || aiEditInput.trim().length > 0;
+
   return (
     <div
       role="dialog"
@@ -288,6 +315,7 @@ export function EditorScreen({
             fillParent
             playToggleNonce={playToggleNonce}
             onPlayingChange={handlePlayingChange}
+            frameCaptureRef={frameCaptureRef}
             fixMode={fixMode}
             pickMarker={activePick}
             onPick={onPick}
@@ -301,6 +329,26 @@ export function EditorScreen({
             onTimeChange={handlePlayerTimeChange}
           />
         </div>
+
+        {/* Opaque overlay hiding background jumps while timeline thumbnails capture */}
+        {thumbProgress.capturing && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="absolute inset-0 bg-black flex flex-col items-center justify-center p-4 z-10"
+          >
+            <div className="w-44 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3.5 py-2.5 space-y-2 text-center">
+              <p className="text-xs font-medium text-[var(--jx-text)]">
+                Preparing timeline…
+              </p>
+              <div className="h-1 w-full rounded-full bg-[var(--jx-surface-2)] overflow-hidden">
+                <div
+                  className="h-full bg-[var(--jx-accent)]"
+                  style={{ width: `${Math.round(thumbProgress.progress * 100)}%` }}
+                />
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Floating edit-mark toast over canvas bottom (does not shift layout) */}
         {activeMarker && (
@@ -337,7 +385,7 @@ export function EditorScreen({
           </div>
         )}
 
-        {/* Floating AI sparkle button (opens AI Edit bottom sheet) */}
+        {/* Quiet 40px AI sparkle button (amber dot only when a request is pending) */}
         <button
           type="button"
           onClick={(e) => {
@@ -345,15 +393,21 @@ export function EditorScreen({
             setAiSheetOpen(true);
           }}
           aria-label="Open AI Edit"
-          className="absolute right-3 bottom-3 w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-accent)] flex items-center justify-center jx-press jx-raised z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          className="absolute right-3 bottom-3 w-10 h-10 rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text)] flex items-center justify-center jx-press z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] before:content-[''] before:absolute before:-inset-0.5"
         >
-          <Sparkles className="w-5 h-5" />
+          <Sparkles className="w-4 h-4" />
+          {showAiPendingDot && (
+            <span
+              aria-hidden="true"
+              className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-[var(--jx-accent)]"
+            />
+          )}
         </button>
       </div>
 
-      {/* 3. Control row — 48px */}
-      <div className="shrink-0 h-12 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-3 flex items-center justify-between gap-2">
-        <div className="min-w-[84px] text-xs font-mono tabular-nums">
+      {/* 3. Control row — 48px (tabular time left, filled white Play/Pause center, unboxed Undo right) */}
+      <div className="shrink-0 h-12 bg-[var(--jx-surface)] px-3 flex items-center justify-between gap-2">
+        <div className="min-w-[84px] text-[13px] font-mono tabular-nums">
           <span ref={currentTimeSpanRef} className="text-[var(--jx-text)] font-medium">
             {formatTime(initialTimeSec)}
           </span>
@@ -365,7 +419,7 @@ export function EditorScreen({
           onClick={triggerTogglePlay}
           disabled={sleep || forcePause}
           aria-label={playing ? 'Pause video' : 'Play video'}
-          className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-accent)] flex items-center justify-center jx-press jx-raised disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-[var(--jx-text)] text-[var(--jx-page)] flex items-center justify-center jx-press disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
         >
           <span key={playing ? 'pause' : 'play'} className="jx-icon-swap flex items-center justify-center">
             {playing ? (
@@ -386,11 +440,11 @@ export function EditorScreen({
                 ? `Undo ${lastUndoLabel} (${undoCount} available)`
                 : 'Undo last change'
             }
-            className="relative w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text)] flex items-center justify-center jx-press jx-raised disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="relative w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl text-[var(--jx-text)] flex items-center justify-center jx-press disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
-            <Undo2 className="w-4 h-4" />
+            <Undo2 className="w-[22px] h-[22px]" strokeWidth={1.75} />
             {undoCount > 0 && (
-              <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[10px] font-bold leading-none flex items-center justify-center tabular-nums">
+              <span className="absolute top-1.5 right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[10px] font-bold leading-none flex items-center justify-center tabular-nums">
                 {undoCount}
               </span>
             )}
@@ -430,8 +484,11 @@ export function EditorScreen({
             durationSec={safeDur}
             selectedSceneIndex={selectedSceneIndex}
             initialTimeSec={initialTimeSec}
+            thumbnails={thumbs}
+            thumbnailsEnabled={thumbsEnabled}
             onSeek={handleTimelineSeek}
             onRequestPause={handleTimelinePauseRequest}
+            onInteractingChange={setTimelineInteracting}
             onSelectScene={setSelectedSceneIndex}
             onMarkerClick={(mark) => {
               const found = markers.find((m) => m.id === mark.id);

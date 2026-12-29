@@ -12,6 +12,11 @@ import {
   formatGraphicsInfo,
   parseBrowserFamily,
 } from '../lib/gfx/graphicsInfo.ts';
+import {
+  readTimelineThumbsEnabled,
+  TIMELINE_THUMBS_STORAGE_KEY,
+  writeTimelineThumbsEnabled,
+} from '../lib/gfx/timelineThumbsPref.ts';
 
 test('formatElapsedSec formats non-negative whole seconds cleanly', () => {
   assert.equal(formatElapsedSec(0), '0 s');
@@ -91,4 +96,31 @@ test('parseBrowserFamily and formatGraphicsInfo format device and GPU diagnostic
   assert.match(text, /MAX_TEXTURE_SIZE=16384/);
   assert.match(text, /AudioEncoder=no/);
   assert.match(text, /lost=1, restored=1/);
+});
+
+test('readTimelineThumbsEnabled and writeTimelineThumbsEnabled default ON and handle storage errors safely', () => {
+  const map = new Map();
+  const store = {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, v),
+  };
+
+  assert.equal(readTimelineThumbsEnabled(store), true);
+  assert.equal(writeTimelineThumbsEnabled(false, store), true);
+  assert.equal(map.get(TIMELINE_THUMBS_STORAGE_KEY), '0');
+  assert.equal(readTimelineThumbsEnabled(store), false);
+  assert.equal(writeTimelineThumbsEnabled(true, store), true);
+  assert.equal(map.get(TIMELINE_THUMBS_STORAGE_KEY), '1');
+  assert.equal(readTimelineThumbsEnabled(store), true);
+
+  const broken = {
+    getItem: () => {
+      throw new Error('blocked');
+    },
+    setItem: () => {
+      throw new Error('quota');
+    },
+  };
+  assert.equal(readTimelineThumbsEnabled(broken), true);
+  assert.equal(writeTimelineThumbsEnabled(false, broken), false);
 });

@@ -11,12 +11,17 @@ import {
   EDITOR_MIN_LABEL_SPACING_PX,
   EDITOR_MIN_PX_PER_SEC,
   EDITOR_MIN_PX_PER_SEC_LONG,
+  flingDistance,
+  flingSteps,
   formatTime,
+  isHorizontalDrag,
   pinchZoomPxPerSecond,
   pxPerSecond,
   rulerTicks,
   sceneGradientCss,
+  sceneSignature,
   scrollLeftForTime,
+  thumbnailTimes,
   timelineWidthPx,
   timeForScrollLeft,
   timeToX,
@@ -217,4 +222,79 @@ test('pinchZoomPxPerSecond scales proportionally, clamps, and handles bad inputs
 test('sceneGradientCss produces a vertical dark-bottom linear gradient', () => {
   const css = sceneGradientCss('#336699');
   assert.match(css, /^linear-gradient\(180deg, #[0-9a-f]{6} 0%, #[0-9a-f]{6} 100%\)$/);
+});
+
+test('isHorizontalDrag requires > thresholdPx horizontal motion and horizontal dominance', () => {
+  assert.equal(isHorizontalDrag(7, 2), true);
+  assert.equal(isHorizontalDrag(-10, 4), true);
+  assert.equal(isHorizontalDrag(6, 0), false);
+  assert.equal(isHorizontalDrag(4, 1), false);
+  assert.equal(isHorizontalDrag(8, 12), false);
+  assert.equal(isHorizontalDrag(Number.NaN, 1), false);
+  assert.equal(isHorizontalDrag(10, Number.POSITIVE_INFINITY), false);
+});
+
+test('flingSteps and flingDistance produce finite monotonically decaying steps stopping < 0.5px', () => {
+  const steps = flingSteps(1.2, 0.92);
+  assert.ok(steps.length > 0 && steps.length <= Math.floor(350 / 16));
+  for (let i = 0; i < steps.length; i += 1) {
+    assert.ok(Number.isFinite(steps[i]));
+    assert.ok(Math.abs(steps[i]) >= 0.5);
+    if (i > 0) {
+      assert.ok(Math.abs(steps[i]) < Math.abs(steps[i - 1]));
+    }
+  }
+  const negSteps = flingSteps(-1.0, 0.92);
+  assert.ok(negSteps.every((s) => s < 0));
+  assert.ok(flingDistance(1.2, 0.92) > 0);
+  assert.ok(flingDistance(-1.2, 0.92) < 0);
+
+  assert.deepEqual(flingSteps(0), []);
+  assert.deepEqual(flingSteps(0.01), []);
+  assert.deepEqual(flingSteps(Number.NaN), []);
+  assert.equal(flingDistance(Number.NaN), 0);
+});
+
+test('sceneSignature hashes scene deterministically and detects changes', () => {
+  const spec = sampleSpec([4, 6]);
+  const sigA1 = sceneSignature(spec.scenes[0]);
+  const sigA2 = sceneSignature({ ...spec.scenes[0] });
+  const sigB = sceneSignature(spec.scenes[1]);
+  assert.equal(sigA1, sigA2);
+  assert.notEqual(sigA1, sigB);
+});
+
+test('thumbnailTimes samples >= 1 per scene, orders midpoints, grows step, and caps at maxCount', () => {
+  const scenes30 = [
+    { id: 's1', dur: 10 },
+    { id: 's2', dur: 10 },
+    { id: 's3', dur: 10 },
+  ];
+  const slots30 = thumbnailTimes(scenes30, 1.5, 24);
+  assert.equal(slots30.length, 21);
+  for (let i = 1; i < slots30.length; i += 1) {
+    assert.ok(slots30[i].t > slots30[i - 1].t);
+  }
+  assert.equal(new Set(slots30.map((s) => s.sceneId)).size, 3);
+
+  const scenesLong = [
+    { id: 's1', dur: 30 },
+    { id: 's2', dur: 30 },
+    { id: 's3', dur: 30 },
+  ];
+  const slotsLong = thumbnailTimes(scenesLong, 1.5, 24);
+  assert.ok(slotsLong.length <= 24 && slotsLong.length >= 3);
+  assert.equal(new Set(slotsLong.map((s) => s.sceneId)).size, 3);
+
+  const tiny = [
+    { id: 'a', dur: 0.4 },
+    { id: 'b', dur: 0.5 },
+  ];
+  const tinySlots = thumbnailTimes(tiny, 1.5, 24);
+  assert.equal(tinySlots.length, 2);
+  assert.equal(tinySlots[0].t, 0.2);
+  assert.equal(tinySlots[1].t, 0.65);
+
+  assert.deepEqual(thumbnailTimes([]), []);
+  assert.deepEqual(thumbnailTimes([{ id: 'z', dur: 0 }]), []);
 });

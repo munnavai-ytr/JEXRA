@@ -20,7 +20,7 @@ export function EditorTopBar({
 
   return (
     <header
-      className="shrink-0 bg-[var(--jx-surface)] border-b border-[var(--jx-border)] px-2 flex items-center gap-2"
+      className="shrink-0 bg-[var(--jx-page)] px-2 flex items-center gap-2"
       style={{
         height: 'calc(52px + env(safe-area-inset-top))',
         paddingTop: 'env(safe-area-inset-top)',
@@ -43,7 +43,7 @@ export function EditorTopBar({
         type="button"
         onClick={onOpenExport}
         aria-label={`Export video in ${qualityLabel}`}
-        className="h-9 min-h-[36px] px-3.5 rounded-full bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-xs font-semibold whitespace-nowrap shrink-0 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] relative before:content-[''] before:absolute before:-inset-y-1 before:inset-x-0"
+        className="relative h-8 px-3 rounded-[10px] bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[13px] font-semibold whitespace-nowrap shrink-0 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] before:content-[''] before:absolute before:-inset-y-1.5 before:inset-x-0"
       >
         Export · {qualityLabel}
       </button>

@@ -151,35 +151,60 @@ html[data-gfx="safe"] *::after {
   will-change: opacity;
 }
 
-/* G1.1 Editor & Preview polish (disabled automatically under Safe graphics / reduced motion) */
+/* G1.2 Editor & Preview polish (disabled automatically under Safe graphics / reduced motion) */
 .jx-press {
   transition: transform 120ms ease-out, background-color 120ms ease-out, border-color 150ms ease-out;
 }
 
 .jx-press:active:not(:disabled) {
-  transform: scale(0.96);
-}
-
-.jx-raised {
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  transform: scale(0.97);
 }
 
 .jx-clip-ring {
-  transition: box-shadow 150ms ease-out, border-color 150ms ease-out;
+  transition: border-color 150ms ease-out, opacity 150ms ease-out;
 }
 
-.jx-clip-selected {
-  box-shadow: 0 0 0 2px var(--jx-accent), 0 0 12px rgba(227, 166, 63, 0.28);
+.jx-seek-slim {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
 }
 
-.jx-playhead-glow {
-  box-shadow: 0 0 8px rgba(227, 166, 63, 0.55);
+.jx-seek-slim::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.jx-seek-slim::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: #ffffff;
+  margin-top: -4.5px;
+  border: 0;
+}
+
+.jx-seek-slim::-moz-range-track {
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.jx-seek-slim::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 0;
 }
 
 @keyframes jx-icon-swap {
   0% {
     opacity: 0.4;
-    transform: scale(0.84);
+    transform: scale(0.88);
   }
   100% {
     opacity: 1;

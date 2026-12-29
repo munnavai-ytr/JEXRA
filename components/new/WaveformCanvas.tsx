@@ -9,6 +9,7 @@ interface WaveformCanvasProps {
   heightClass?: string;
   color?: string;
   transparent?: boolean;
+  thinBars?: boolean;
 }
 
 export function WaveformCanvas({
@@ -18,6 +19,7 @@ export function WaveformCanvas({
   heightClass = 'h-12',
   color,
   transparent = false,
+  thinBars = false,
 }: WaveformCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -50,6 +52,21 @@ export function WaveformCanvas({
       ctx.moveTo(0, midY);
       ctx.lineTo(width, midY);
       ctx.stroke();
+    } else if (thinBars) {
+      const step = 2.5;
+      const barWidth = 1.5;
+      const barCount = Math.max(1, Math.floor(width / step));
+      ctx.fillStyle = accent;
+
+      for (let i = 0; i < barCount; i += 1) {
+        const srcIdx = Math.min(peaks.length - 1, Math.floor((i / barCount) * peaks.length));
+        const val = Math.max(0.08, peaks[srcIdx]);
+        const barH = val * (height - 10);
+        const x = i * step;
+        ctx.globalAlpha = 0.4 + val * 0.6;
+        ctx.fillRect(x, midY - barH * 0.5, barWidth, barH);
+      }
+      ctx.globalAlpha = 1;
     } else {
       const barCount = Math.min(peaks.length, Math.max(40, Math.floor(width / 3)));
       const step = width / barCount;
@@ -80,7 +97,7 @@ export function WaveformCanvas({
         }
       }
     }
-  }, [peaks, sceneStarts, durationSec, color]);
+  }, [peaks, sceneStarts, durationSec, color, thinBars]);
 
   return (
     <canvas

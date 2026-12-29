@@ -313,3 +313,162 @@ export function sceneGradientCss(bgHex: string): string {
   const bottom = darkenHex(bgHex, 0.52);
   return `linear-gradient(180deg, ${base} 0%, ${bottom} 100%)`;
 }
+
+export const EDITOR_DRAG_THRESHOLD_PX = 6;
+export const EDITOR_FLING_MIN_VELOCITY = 0.3;
+export const EDITOR_FLING_FRICTION = 0.92;
+export const EDITOR_FLING_FRAME_MS = 16;
+export const EDITOR_FLING_MAX_MS = 350;
+export const EDITOR_FLING_STOP_PX = 0.5;
+export const EDITOR_THUMB_STEP_SEC = 1.5;
+export const EDITOR_THUMB_MAX_COUNT = 24;
+
+export interface TimelineThumbSlot {
+  sceneIndex: number;
+  sceneId: string;
+  t: number;
+  windowStart: number;
+  windowEnd: number;
+}
+
+export function isHorizontalDrag(
+  dx: number,
+  dy: number,
+  thresholdPx: number = EDITOR_DRAG_THRESHOLD_PX
+): boolean {
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return false;
+  const thr =
+    Number.isFinite(thresholdPx) && thresholdPx > 0
+      ? thresholdPx
+      : EDITOR_DRAG_THRESHOLD_PX;
+  const absX = Math.abs(dx);
+  const absY = Math.abs(dy);
+  return absX > thr && absX > absY;
+}
+
+export function flingSteps(
+  velocityPxPerMs: number,
+  friction: number = EDITOR_FLING_FRICTION,
+  frameMs: number = EDITOR_FLING_FRAME_MS,
+  maxMs: number = EDITOR_FLING_MAX_MS
+): number[] {
+  if (!Number.isFinite(velocityPxPerMs) || velocityPxPerMs === 0) return [];
+  const safeFriction =
+    Number.isFinite(friction) && friction > 0 && friction < 1
+      ? friction
+      : EDITOR_FLING_FRICTION;
+  const safeFrameMs =
+    Number.isFinite(frameMs) && frameMs > 0 ? frameMs : EDITOR_FLING_FRAME_MS;
+  const safeMaxMs =
+    Number.isFinite(maxMs) && maxMs > 0 ? maxMs : EDITOR_FLING_MAX_MS;
+  const maxFrames = Math.max(1, Math.floor(safeMaxMs / safeFrameMs));
+
+  const steps: number[] = [];
+  let delta = velocityPxPerMs * safeFrameMs;
+  for (let i = 0; i < maxFrames; i += 1) {
+    if (!Number.isFinite(delta) || Math.abs(delta) < EDITOR_FLING_STOP_PX) break;
+    steps.push(delta);
+    delta *= safeFriction;
+  }
+  return steps;
+}
+
+export function flingDistance(
+  velocityPxPerMs: number,
+  friction: number = EDITOR_FLING_FRICTION,
+  frameMs: number = EDITOR_FLING_FRAME_MS,
+  maxMs: number = EDITOR_FLING_MAX_MS
+): number {
+  const steps = flingSteps(velocityPxPerMs, friction, frameMs, maxMs);
+  let sum = 0;
+  for (const s of steps) {
+    sum += s;
+  }
+  return sum;
+}
+
+function fnv1aHex(input: string, seed = 0x811c9dc5): string {
+  let hash = seed >>> 0;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+
+export function sceneSignature(scene: VideoSpec['scenes'][number] | unknown): string {
+  let raw = '';
+  try {
+    raw = JSON.stringify(scene) ?? '';
+  } catch {
+    raw = String(scene);
+  }
+  return `${fnv1aHex(raw, 0x811c9dc5)}${fnv1aHex(raw, 0x9e3779b1)}`;
+}
+
+export function thumbnailTimes(
+  scenes: ReadonlyArray<{ id: string; dur: number }>,
+  stepSec: number = EDITOR_THUMB_STEP_SEC,
+  maxCount: number = EDITOR_THUMB_MAX_COUNT
+): TimelineThumbSlot[] {
+  if (!Array.isArray(scenes) || scenes.length === 0) return [];
+  const valid: Array<{ index: number; id: string; start: number; dur: number }> = [];
+  let cursor = 0;
+  for (let i = 0; i < scenes.length; i += 1) {
+    const s = scenes[i];
+    const dur = Number.isFinite(s?.dur) && s.dur > 0 ? s.dur : 0;
+    if (dur > 0) {
+      valid.push({
+        index: i,
+        id: s.id || `scene_${i}`,
+        start: cursor,
+        dur,
+      });
+      cursor += dur;
+    }
+  }
+  if (valid.length === 0) return [];
+
+  const safeStep =
+    Number.isFinite(stepSec) && stepSec > 0 ? stepSec : EDITOR_THUMB_STEP_SEC;
+  const safeMax =
+    Number.isFinite(maxCount) && maxCount >= 1
+      ? Math.floor(maxCount)
+      : EDITOR_THUMB_MAX_COUNT;
+
+  const countForStep = (st: number) =>
+    valid.reduce((sum, s) => sum + Math.max(1, Math.ceil(s.dur / st)), 0);
+
+  let effectiveStep = safeStep;
+  if (valid.length <= safeMax) {
+    let guard = 0;
+    while (countForStep(effectiveStep) > safeMax && guard < 48) {
+      effectiveStep *= 1.25;
+      guard += 1;
+    }
+  }
+
+  const slots: TimelineThumbSlot[] = [];
+  for (const s of valid) {
+    const count =
+      valid.length <= safeMax
+        ? Math.max(1, Math.ceil(s.dur / effectiveStep))
+        : 1;
+    for (let j = 0; j < count; j += 1) {
+      if (slots.length >= safeMax) break;
+      const windowStart = s.start + (j * s.dur) / count;
+      const windowEnd = s.start + ((j + 1) * s.dur) / count;
+      const mid = Number(((windowStart + windowEnd) / 2).toFixed(3));
+      slots.push({
+        sceneIndex: s.index,
+        sceneId: s.id,
+        t: mid,
+        windowStart,
+        windowEnd,
+      });
+    }
+    if (slots.length >= safeMax) break;
+  }
+
+  return slots;
+}

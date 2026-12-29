@@ -86,7 +86,7 @@ export function BottomSheetFrame({
       }}
     >
       <div
-        className={`jx-sheet-enter w-full ${maxWidthClass} max-h-[88dvh] flex flex-col rounded-t-[24px] sm:rounded-[20px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden`}
+        className={`jx-sheet-enter w-full ${maxWidthClass} max-h-[88dvh] flex flex-col rounded-t-[16px] sm:rounded-[16px] bg-[var(--jx-surface)] border border-[var(--jx-border)] overflow-hidden`}
         style={{
           paddingBottom: 'max(12px, env(safe-area-inset-bottom))',
           transform: dragY > 0 ? `translate3d(0, ${dragY}px, 0)` : undefined,

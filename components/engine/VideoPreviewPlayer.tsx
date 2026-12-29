@@ -5,6 +5,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type MutableRefObject,
 } from 'react';
 import {
   AlertTriangle,
@@ -77,6 +78,7 @@ export interface VideoPreviewPlayerProps {
   maxVideoHeight?: string;
   playToggleNonce?: number;
   onPlayingChange?: (playing: boolean) => void;
+  frameCaptureRef?: MutableRefObject<((t: number) => Promise<string | null>) | null>;
 }
 
 interface HudStats {
@@ -99,14 +101,16 @@ function formatClock(sec: number): string {
 
 function capturePosterDataUrl(
   glCanvas: HTMLCanvasElement,
-  captionCanvas: HTMLCanvasElement | null
+  captionCanvas: HTMLCanvasElement | null,
+  options?: { width?: number; height?: number; quality?: number }
 ): string | null {
   try {
     const srcW = glCanvas.width;
     const srcH = glCanvas.height;
     if (srcW > 0 && srcH > 0 && typeof document !== 'undefined') {
-      const targetW = Math.min(360, srcW);
-      const targetH = Math.max(1, Math.round((srcH / srcW) * targetW));
+      const targetW = options?.width ?? Math.min(360, srcW);
+      const targetH =
+        options?.height ?? Math.max(1, Math.round((srcH / srcW) * targetW));
       const off = document.createElement('canvas');
       off.width = targetW;
       off.height = targetH;
@@ -116,10 +120,10 @@ function capturePosterDataUrl(
         if (captionCanvas && captionCanvas.width > 0 && captionCanvas.height > 0) {
           ctx.drawImage(captionCanvas, 0, 0, targetW, targetH);
         }
-        return off.toDataURL('image/jpeg', 0.7);
+        return off.toDataURL('image/jpeg', options?.quality ?? 0.7);
       }
     }
-    return glCanvas.toDataURL('image/jpeg', 0.7);
+    return glCanvas.toDataURL('image/jpeg', options?.quality ?? 0.7);
   } catch {
     return null;
   }
@@ -156,6 +160,7 @@ export function VideoPreviewPlayer({
   maxVideoHeight,
   playToggleNonce,
   onPlayingChange,
+  frameCaptureRef,
 }: VideoPreviewPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -221,6 +226,22 @@ export function VideoPreviewPlayer({
   const intentionalLossRef = useRef<boolean>(sleep);
   const wakeRenderPendingRef = useRef<boolean>(false);
   const gestureActiveRef = useRef<boolean>(false);
+  const initErrorRef = useRef<string | null>(initError);
+  const mountedRef = useRef<boolean>(true);
+  const captureCancelRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    initErrorRef.current = initError;
+  }, [initError]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const cancelPending = captureCancelRef;
+    return () => {
+      mountedRef.current = false;
+      cancelPending.current?.();
+    };
+  }, []);
 
   useEffect(() => {
     sleepStateRef.current = sleepState;
@@ -999,6 +1020,98 @@ export function VideoPreviewPlayer({
     handleTogglePlay();
   }, [playToggleNonce, handleTogglePlay]);
 
+  useEffect(() => {
+    if (!frameCaptureRef) return;
+    const captureFn = (t: number): Promise<string | null> => {
+      captureCancelRef.current?.();
+      if (
+        !mountedRef.current ||
+        isSleepingRef.current ||
+        initErrorRef.current ||
+        contextLostRef.current ||
+        !rendererRef.current ||
+        !glCanvasRef.current
+      ) {
+        return Promise.resolve(null);
+      }
+      if (playingRef.current) {
+        playingRef.current = false;
+        clockRef.current?.pause();
+        if (audioRef.current && !audioRef.current.paused) {
+          audioRef.current.pause();
+        }
+        setPlaying(false);
+      }
+      const dur = Math.max(0, specRef.current.meta.durationSec);
+      const targetT = Math.min(dur, Math.max(0, Number.isFinite(t) ? t : 0));
+      timeRef.current = targetT;
+      clockRef.current?.seek(targetT);
+      seekAudioTo(targetT);
+
+      return new Promise<string | null>((resolve) => {
+        let cancelled = false;
+        let raf1 = 0;
+        let raf2 = 0;
+        const cleanup = () => {
+          if (raf1) window.cancelAnimationFrame(raf1);
+          if (raf2) window.cancelAnimationFrame(raf2);
+          if (captureCancelRef.current === abort) {
+            captureCancelRef.current = null;
+          }
+        };
+        const abort = () => {
+          if (cancelled) return;
+          cancelled = true;
+          cleanup();
+          resolve(null);
+        };
+        captureCancelRef.current = abort;
+
+        raf1 = window.requestAnimationFrame(() => {
+          raf1 = 0;
+          if (cancelled) return;
+          raf2 = window.requestAnimationFrame(() => {
+            raf2 = 0;
+            cleanup();
+            if (
+              cancelled ||
+              !mountedRef.current ||
+              isSleepingRef.current ||
+              initErrorRef.current ||
+              contextLostRef.current
+            ) {
+              resolve(null);
+              return;
+            }
+            const renderer = rendererRef.current;
+            const glCanvas = glCanvasRef.current;
+            if (!renderer || !glCanvas) {
+              resolve(null);
+              return;
+            }
+            try {
+              renderer.renderAt(targetT);
+              const dataUrl = capturePosterDataUrl(glCanvas, null, {
+                width: 72,
+                height: 128,
+                quality: 0.6,
+              });
+              resolve(dataUrl);
+            } catch {
+              resolve(null);
+            }
+          });
+        });
+      });
+    };
+
+    frameCaptureRef.current = captureFn;
+    return () => {
+      captureCancelRef.current?.();
+      frameCaptureRef.current = null;
+    };
+  }, [frameCaptureRef, seekAudioTo]);
+
   const handleScrub = useCallback(
     (nextT: number) => {
       if (forcePauseRef.current || isSleepingRef.current) return;
@@ -1199,14 +1312,14 @@ export function VideoPreviewPlayer({
       {/* Controls */}
       {!hideControls && (
         minimalControls ? (
-          <div className="w-full rounded-2xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-2.5 py-1.5 space-y-1">
+          <div className="w-full px-0.5 py-1 space-y-1">
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 disabled={controlsDisabled}
                 aria-label={safeGfx ? 'Step forward 0.5 seconds' : playing ? 'Pause preview' : 'Play preview'}
                 onClick={handleTogglePlay}
-                className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-accent)] inline-flex items-center justify-center shrink-0 disabled:opacity-40 jx-press"
+                className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text)] inline-flex items-center justify-center shrink-0 disabled:opacity-40 jx-press"
               >
                 {safeGfx ? (
                   <Play className="w-4 h-4 fill-current" />
@@ -1217,7 +1330,7 @@ export function VideoPreviewPlayer({
                 )}
               </button>
 
-              <span className="text-[11px] font-mono tabular-nums text-[var(--jx-text)] whitespace-nowrap shrink-0">
+              <span className="text-xs font-mono tabular-nums text-[var(--jx-text)] whitespace-nowrap shrink-0">
                 {formatClock(clampedTime)}
                 <span className="text-[var(--jx-text-2)]">
                   {' '}
@@ -1239,7 +1352,7 @@ export function VideoPreviewPlayer({
                     handleScrub(nextT);
                     onTimeChange?.(nextT);
                   }}
-                  className="w-full accent-[var(--jx-accent)] h-11 cursor-pointer disabled:opacity-40"
+                  className="jx-seek-slim w-full h-11 cursor-pointer disabled:opacity-40"
                 />
                 {markers && markers.length > 0 && (
                   <div
@@ -1271,7 +1384,7 @@ export function VideoPreviewPlayer({
             </div>
             {showVoiceChangedChip && (
               <div className="pl-12 pb-0.5">
-                <span className="inline-block rounded-md bg-rose-500/15 border border-rose-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-rose-500">
+                <span className="inline-block rounded-[6px] bg-rose-500/15 border border-rose-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-rose-500">
                   Voice changed
                 </span>
               </div>
