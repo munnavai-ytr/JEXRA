@@ -59,6 +59,7 @@ import {
   type ChangeLogEntry,
   type ChangeLogKind,
   type ChangePlan,
+  type EditChatEvent,
   type EditHistoryBuffer,
   type EditIntent,
   type FixContext,
@@ -833,6 +834,18 @@ export function NewProjectView() {
   const seekNonceRef = useRef(0);
   const activeEditRef = useRef<ActiveEditContext | null>(null);
   const hydratedDraftVoiceIdRef = useRef<string | null>(null);
+  const editEventListenerRef = useRef<((event: EditChatEvent) => void) | null>(null);
+
+  const emitEditEvent = useCallback((event: EditChatEvent) => {
+    editEventListenerRef.current?.(event);
+  }, []);
+
+  const registerEditEventListener = useCallback(
+    (listener: ((event: EditChatEvent) => void) | null) => {
+      editEventListenerRef.current = listener;
+    },
+    []
+  );
 
   useEffect(() => {
     builtSpecRef.current = builtSpec;
@@ -2679,12 +2692,18 @@ export function NewProjectView() {
       type: 'info',
       title: `Undid: ${snap.label}`,
     });
+    emitEditEvent({
+      type: 'undo',
+      label: snap.label,
+      remainingUndoCount: popped.buffer.entries.length,
+    });
   }, [
     state.projectId,
     state.confirmedAt,
     replaceVoiceUrl,
     persistVoiceProject,
     addToast,
+    emitEditEvent,
   ]);
 
   const buildCurrentChangePlanState = useCallback(
@@ -2723,6 +2742,9 @@ export function NewProjectView() {
       editAbortRef.current = controller;
 
       setChangeSheet({ phase: 'routing', requestText });
+      if (!clarifyAnswer) {
+        emitEditEvent({ type: 'supersede' });
+      }
 
       try {
         const adapter = await createPlanLlmAdapter({
@@ -2789,6 +2811,12 @@ export function NewProjectView() {
             requestText,
             intent: result.intent,
           });
+          emitEditEvent({
+            type: 'clarify',
+            requestText,
+            question: result.intent.question || 'Which change did you mean?',
+            options: result.intent.options ?? [],
+          });
           return;
         }
 
@@ -2814,9 +2842,50 @@ export function NewProjectView() {
           plan,
           destructive,
         });
+        const aiText = plan.aiCallsText.trim();
+        const voiceText = plan.voiceCostText.trim();
+        const costLine =
+          !voiceText || (voiceText.toLowerCase() === 'free' && aiText.toLowerCase().includes('free'))
+            ? aiText || voiceText
+            : aiText
+              ? `${aiText} · ${voiceText}`
+              : voiceText;
+        if (result.intent.action === 'unsupported') {
+          emitEditEvent({
+            type: 'unsupported',
+            reason:
+              plan.blockedReason ||
+              result.intent.reason ||
+              "This change isn't supported in JEXRA yet.",
+          });
+        } else if (plan.blocked) {
+          if (plan.title === 'Nothing changed') {
+            emitEditEvent({
+              type: 'noop',
+              reason: plan.blockedReason || 'the video already matches that request.',
+            });
+          } else {
+            emitEditEvent({
+              type: 'blocked',
+              reason: plan.blockedReason || plan.summaryLine,
+            });
+          }
+        } else {
+          emitEditEvent({
+            type: 'confirm',
+            requestText,
+            title: plan.title,
+            summary: plan.summaryLine,
+            steps: plan.steps,
+            costLine,
+            warnings: plan.warnings,
+            destructive,
+          });
+        }
       } catch (err) {
         if (controller.signal.aborted || isAbortLike(err)) {
           setChangeSheet(null);
+          emitEditEvent({ type: 'cancel', phase: 'routing' });
           return;
         }
         const mapped = mapLlmErrorToUiError(err, {
@@ -2859,6 +2928,11 @@ export function NewProjectView() {
           },
           completedSteps: 0,
         });
+        emitEditEvent({
+          type: 'error',
+          message: mapped.message,
+          completedSteps: 0,
+        });
       } finally {
         if (editAbortRef.current === controller) {
           editAbortRef.current = null;
@@ -2874,6 +2948,7 @@ export function NewProjectView() {
       activeModel,
       buildCurrentChangePlanState,
       addToast,
+      emitEditEvent,
     ]
   );
 
@@ -3120,6 +3195,11 @@ export function NewProjectView() {
               }
             : {}),
         });
+        emitEditEvent({
+          type: 'cancel',
+          phase: 'applying',
+          completedSteps: outcome.completedSteps,
+        });
         return;
       }
 
@@ -3141,6 +3221,10 @@ export function NewProjectView() {
         addToast({
           type: 'info',
           title: 'Nothing changed — the video already matches that request.',
+        });
+        emitEditEvent({
+          type: 'noop',
+          reason: 'Nothing changed — the video already matches that request.',
         });
         return;
       }
@@ -3192,6 +3276,11 @@ export function NewProjectView() {
             }
           : {}),
       });
+      emitEditEvent({
+        type: 'applied',
+        title: ctx.plan.title,
+        undoable: ctx.snapshotPushed,
+      });
     } catch (err) {
       if (controller.signal.aborted || isAbortLike(err)) {
         if (ctx.completedSteps === 0 && ctx.snapshotPushed) {
@@ -3201,6 +3290,11 @@ export function NewProjectView() {
           ctx.snapshotPushed = false;
         }
         setChangeSheet(null);
+        emitEditEvent({
+          type: 'cancel',
+          phase: 'applying',
+          completedSteps: ctx.completedSteps,
+        });
         return;
       }
       if (ctx.completedSteps === 0 && ctx.snapshotPushed) {
@@ -3222,6 +3316,11 @@ export function NewProjectView() {
           details: mapped.details,
           lastWorkingModel: mapped.lastWorkingModel,
         },
+        completedSteps: ctx.completedSteps,
+      });
+      emitEditEvent({
+        type: 'error',
+        message: mapped.message,
         completedSteps: ctx.completedSteps,
       });
     } finally {
@@ -3250,6 +3349,7 @@ export function NewProjectView() {
     executePostBuildVoice,
     handleUndoLastEdit,
     addToast,
+    emitEditEvent,
   ]);
 
   const handleRetryChangeSheet = useCallback(() => {
@@ -3270,7 +3370,8 @@ export function NewProjectView() {
     editAbortRef.current?.abort();
     editAbortRef.current = null;
     setChangeSheet(null);
-  }, []);
+    emitEditEvent({ type: 'cancel', phase: 'confirm' });
+  }, [emitEditEvent]);
 
   const handleCancelActive = useCallback(() => {
     abortRef.current?.abort();
@@ -4125,6 +4226,7 @@ export function NewProjectView() {
           onEditPlan={() => dispatch({ type: 'GO_TO_STEP', step: 'plan' })}
           onNewIdea={handleStartNew}
           projectScopeId={currentVoiceScopeId}
+          onRegisterEditEventListener={registerEditEventListener}
         />
       )}
 

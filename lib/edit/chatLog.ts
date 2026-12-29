@@ -1,0 +1,391 @@
+import { z } from 'zod';
+import { utf8ByteLength } from './history';
+
+export const CHAT_STORAGE_PREFIX = 'jexra:editChat:v1:';
+export const MAX_CHAT_ITEMS = 60;
+export const MAX_CHAT_BYTES = 20 * 1024;
+export const MAX_CHAT_TEXT_CHARS = 500;
+export const MAX_CHAT_WARNINGS = 6;
+export const MAX_CHAT_STEPS = 8;
+
+export type ChatProposalStatus =
+  | 'pending'
+  | 'applied'
+  | 'cancelled'
+  | 'failed'
+  | 'superseded';
+
+export interface ChatUserItem {
+  id: string;
+  ts: number;
+  role: 'user';
+  text: string;
+}
+
+export interface ChatAiTextItem {
+  id: string;
+  ts: number;
+  role: 'ai';
+  kind: 'text';
+  text: string;
+}
+
+export interface ChatAiProposalItem {
+  id: string;
+  ts: number;
+  role: 'ai';
+  kind: 'proposal';
+  title: string;
+  summary: string;
+  costLine: string;
+  warnings: string[];
+  steps?: string[];
+  destructive?: boolean;
+  status: ChatProposalStatus;
+  undoable?: boolean;
+}
+
+export interface ChatAiNoticeItem {
+  id: string;
+  ts: number;
+  role: 'ai';
+  kind: 'notice';
+  tone: 'info' | 'warn';
+  text: string;
+}
+
+export type ChatItem =
+  | ChatUserItem
+  | ChatAiTextItem
+  | ChatAiProposalItem
+  | ChatAiNoticeItem;
+
+export type ChatItemPatch =
+  | Partial<Omit<ChatUserItem, 'id' | 'role'>>
+  | Partial<Omit<ChatAiTextItem, 'id' | 'role' | 'kind'>>
+  | Partial<Omit<ChatAiProposalItem, 'id' | 'role' | 'kind'>>
+  | Partial<Omit<ChatAiNoticeItem, 'id' | 'role' | 'kind'>>;
+
+export type EditChatEvent =
+  | {
+      type: 'confirm';
+      requestText?: string;
+      title: string;
+      summary: string;
+      steps: string[];
+      costLine: string;
+      warnings: string[];
+      destructive?: boolean;
+    }
+  | {
+      type: 'clarify';
+      requestText: string;
+      question: string;
+      options: string[];
+    }
+  | {
+      type: 'applied';
+      title: string;
+      undoable: boolean;
+    }
+  | {
+      type: 'cancel';
+      phase: 'routing' | 'confirm' | 'applying';
+      completedSteps?: number;
+    }
+  | {
+      type: 'supersede';
+    }
+  | {
+      type: 'noop';
+      reason: string;
+    }
+  | {
+      type: 'unsupported';
+      reason: string;
+    }
+  | {
+      type: 'blocked';
+      reason: string;
+    }
+  | {
+      type: 'error';
+      message: string;
+      completedSteps?: number;
+    }
+  | {
+      type: 'undo';
+      label: string;
+      remainingUndoCount: number;
+    };
+
+export function chatStorageKey(projectId: string): string {
+  const clean = projectId.trim();
+  return `${CHAT_STORAGE_PREFIX}${clean || 'draft'}`;
+}
+
+export function clampChatText(text: string, max = MAX_CHAT_TEXT_CHARS): string {
+  const limit = Math.max(0, Math.floor(max));
+  if (text.length <= limit) return text;
+  return text.slice(0, limit);
+}
+
+const ChatProposalStatusSchema = z.enum([
+  'pending',
+  'applied',
+  'cancelled',
+  'failed',
+  'superseded',
+]);
+
+const RawUserSchema = z
+  .object({
+    id: z.string().min(1).max(120),
+    ts: z.number().finite(),
+    role: z.literal('user'),
+    text: z.string(),
+  })
+  .strict();
+
+const RawAiTextSchema = z
+  .object({
+    id: z.string().min(1).max(120),
+    ts: z.number().finite(),
+    role: z.literal('ai'),
+    kind: z.literal('text'),
+    text: z.string(),
+  })
+  .strict();
+
+const RawAiProposalSchema = z
+  .object({
+    id: z.string().min(1).max(120),
+    ts: z.number().finite(),
+    role: z.literal('ai'),
+    kind: z.literal('proposal'),
+    title: z.string(),
+    summary: z.string(),
+    costLine: z.string(),
+    warnings: z.array(z.string()),
+    steps: z.array(z.string()).optional(),
+    destructive: z.boolean().optional(),
+    status: ChatProposalStatusSchema,
+    undoable: z.boolean().optional(),
+  })
+  .strict();
+
+const RawAiNoticeSchema = z
+  .object({
+    id: z.string().min(1).max(120),
+    ts: z.number().finite(),
+    role: z.literal('ai'),
+    kind: z.literal('notice'),
+    tone: z.enum(['info', 'warn']),
+    text: z.string(),
+  })
+  .strict();
+
+function normalizeChatItem(raw: unknown): ChatItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+
+  if (r.role === 'user') {
+    const res = RawUserSchema.safeParse(raw);
+    if (!res.success) return null;
+    return {
+      id: res.data.id,
+      ts: res.data.ts,
+      role: 'user',
+      text: clampChatText(res.data.text),
+    };
+  }
+
+  if (r.role === 'ai' && r.kind === 'text') {
+    const res = RawAiTextSchema.safeParse(raw);
+    if (!res.success) return null;
+    return {
+      id: res.data.id,
+      ts: res.data.ts,
+      role: 'ai',
+      kind: 'text',
+      text: clampChatText(res.data.text),
+    };
+  }
+
+  if (r.role === 'ai' && r.kind === 'proposal') {
+    const res = RawAiProposalSchema.safeParse(raw);
+    if (!res.success) return null;
+    const item: ChatAiProposalItem = {
+      id: res.data.id,
+      ts: res.data.ts,
+      role: 'ai',
+      kind: 'proposal',
+      title: clampChatText(res.data.title, 180),
+      summary: clampChatText(res.data.summary, MAX_CHAT_TEXT_CHARS),
+      costLine: clampChatText(res.data.costLine, 180),
+      warnings: res.data.warnings
+        .slice(0, MAX_CHAT_WARNINGS)
+        .map((w) => clampChatText(w, 240)),
+      status: res.data.status,
+    };
+    if (res.data.steps && res.data.steps.length > 0) {
+      item.steps = res.data.steps
+        .slice(0, MAX_CHAT_STEPS)
+        .map((s) => clampChatText(s, 240));
+    }
+    if (res.data.destructive !== undefined) {
+      item.destructive = res.data.destructive;
+    }
+    if (res.data.undoable !== undefined) {
+      item.undoable = res.data.undoable;
+    }
+    return item;
+  }
+
+  if (r.role === 'ai' && r.kind === 'notice') {
+    const res = RawAiNoticeSchema.safeParse(raw);
+    if (!res.success) return null;
+    return {
+      id: res.data.id,
+      ts: res.data.ts,
+      role: 'ai',
+      kind: 'notice',
+      tone: res.data.tone,
+      text: clampChatText(res.data.text),
+    };
+  }
+
+  return null;
+}
+
+function clampNormalizedItem(item: ChatItem): ChatItem {
+  if (item.role === 'user') {
+    return {
+      ...item,
+      text: clampChatText(item.text),
+    };
+  }
+  if (item.kind === 'text') {
+    return {
+      ...item,
+      text: clampChatText(item.text),
+    };
+  }
+  if (item.kind === 'notice') {
+    return {
+      ...item,
+      text: clampChatText(item.text),
+    };
+  }
+  const out: ChatAiProposalItem = {
+    ...item,
+    title: clampChatText(item.title, 180),
+    summary: clampChatText(item.summary, MAX_CHAT_TEXT_CHARS),
+    costLine: clampChatText(item.costLine, 180),
+    warnings: item.warnings
+      .slice(0, MAX_CHAT_WARNINGS)
+      .map((w) => clampChatText(w, 240)),
+  };
+  if (item.steps) {
+    out.steps = item.steps
+      .slice(0, MAX_CHAT_STEPS)
+      .map((s) => clampChatText(s, 240));
+  }
+  return out;
+}
+
+export function trimLog(
+  log: readonly ChatItem[],
+  maxItems = MAX_CHAT_ITEMS,
+  maxBytes = MAX_CHAT_BYTES
+): ChatItem[] {
+  const safeMaxItems = Math.max(0, Math.floor(maxItems));
+  const safeMaxBytes = Math.max(2, Math.floor(maxBytes));
+  if (safeMaxItems === 0 || log.length === 0) return [];
+
+  const sliced = log.slice(-safeMaxItems).map(clampNormalizedItem);
+  while (sliced.length > 0 && utf8ByteLength(JSON.stringify(sliced)) > safeMaxBytes) {
+    sliced.shift();
+  }
+  return sliced;
+}
+
+export function appendItem(log: readonly ChatItem[], item: ChatItem): ChatItem[] {
+  return trimLog([...log, clampNormalizedItem(item)]);
+}
+
+export function updateItem(
+  log: readonly ChatItem[],
+  id: string,
+  patch: ChatItemPatch
+): ChatItem[] {
+  let changed = false;
+  const next = log.map((entry) => {
+    if (entry.id !== id) return entry;
+    changed = true;
+    const merged = { ...entry, ...patch, id: entry.id, role: entry.role } as ChatItem;
+    return clampNormalizedItem(merged);
+  });
+  return changed ? trimLog(next) : trimLog(log);
+}
+
+export function supersedePendingProposals(log: readonly ChatItem[]): ChatItem[] {
+  let changed = false;
+  const next = log.map((entry) => {
+    if (entry.role === 'ai' && entry.kind === 'proposal' && entry.status === 'pending') {
+      changed = true;
+      return { ...entry, status: 'superseded' as const, undoable: false };
+    }
+    return entry;
+  });
+  return changed ? next : [...log];
+}
+
+export function markLatestAppliedUndoable(
+  log: readonly ChatItem[],
+  undoAvailable: boolean
+): ChatItem[] {
+  let latestAppliedId: string | null = null;
+  if (undoAvailable) {
+    for (let i = log.length - 1; i >= 0; i -= 1) {
+      const item = log[i];
+      if (item.role === 'ai' && item.kind === 'proposal' && item.status === 'applied') {
+        latestAppliedId = item.id;
+        break;
+      }
+    }
+  }
+
+  return log.map((item) => {
+    if (item.role !== 'ai' || item.kind !== 'proposal') return item;
+    const shouldBeUndoable = latestAppliedId !== null && item.id === latestAppliedId;
+    if (Boolean(item.undoable) === shouldBeUndoable) return item;
+    if (shouldBeUndoable) {
+      return { ...item, undoable: true };
+    }
+    const copy: ChatAiProposalItem = { ...item };
+    delete copy.undoable;
+    return copy;
+  });
+}
+
+export function serializeLog(log: readonly ChatItem[]): string {
+  return JSON.stringify(trimLog(log));
+}
+
+export function parseLog(raw: string | null | undefined): ChatItem[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(decoded)) return [];
+  const valid: ChatItem[] = [];
+  for (const entry of decoded) {
+    const clean = normalizeChatItem(entry);
+    if (clean) valid.push(clean);
+  }
+  return trimLog(valid);
+}

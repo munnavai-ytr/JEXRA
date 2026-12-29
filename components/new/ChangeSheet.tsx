@@ -1,9 +1,10 @@
 'use client';
 
 import { useState } from 'react';
-import { AlertTriangle, Check, Circle, Info, Sparkles } from 'lucide-react';
+import { Info, Sparkles } from 'lucide-react';
 import type { ChangeExecutionStep, ChangePlan, EditIntent } from '@/lib/edit';
 import { BottomSheetFrame } from '@/components/ai/BottomSheetFrame';
+import { ChangeProgressSteps, ChangeSteps } from './ChangeSteps';
 import { PlanErrorCard, type PlanErrorCardData } from './PlanErrorCard';
 
 export type ChangeSheetState =
@@ -318,47 +319,12 @@ export function ChangeSheet({
               </p>
             </div>
           ) : (
-            <>
-              <div className="space-y-1.5">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--jx-text-3)]">
-                  What I&apos;ll do
-                </p>
-                <ul className="space-y-1.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-3">
-                  {state.plan.steps.map((step, i) => (
-                    <li
-                      key={`${step}-${i}`}
-                      className="text-xs sm:text-sm text-[var(--jx-text)] flex items-start gap-2 leading-relaxed"
-                    >
-                      <span className="text-[var(--jx-accent)] font-bold shrink-0">•</span>
-                      <span>{step}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-
-              <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5 space-y-0.5">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--jx-text-3)]">
-                  Cost
-                </p>
-                <p className="text-xs font-mono text-[var(--jx-text)]">
-                  {state.plan.aiCallsText}
-                </p>
-                <p className="text-[11px] font-mono text-[var(--jx-text-2)]">
-                  {state.plan.voiceCostText}
-                </p>
-              </div>
-
-              {state.plan.warnings.length > 0 && (
-                <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3.5 py-2.5 space-y-1">
-                  {state.plan.warnings.map((w, i) => (
-                    <div key={`${w}-${i}`} className="flex items-start gap-2 text-xs text-[var(--jx-text)]">
-                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                      <span>{w}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </>
+            <ChangeSteps
+              steps={state.plan.steps}
+              aiCallsText={state.plan.aiCallsText}
+              voiceCostText={state.plan.voiceCostText}
+              warnings={state.plan.warnings}
+            />
           )}
         </div>
       )}
@@ -367,43 +333,13 @@ export function ChangeSheet({
         <div className="space-y-3">
           {renderQuote(state.requestText)}
 
-          <div className="space-y-1.5 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-3">
-            {state.steps.map((step, idx) => {
-              const done = idx < state.completedSteps;
-              const current = idx === state.activeStepIndex;
-              return (
-                <div
-                  key={`${step.kind}-${step.beatId ?? idx}`}
-                  className="flex items-center gap-2.5 text-xs sm:text-sm py-0.5"
-                >
-                  {done ? (
-                    <Check className="w-4 h-4 text-emerald-500 shrink-0" />
-                  ) : current ? (
-                    <Sparkles className="w-4 h-4 text-[var(--jx-accent)] shrink-0" />
-                  ) : (
-                    <Circle className="w-3.5 h-3.5 text-[var(--jx-text-3)] shrink-0" />
-                  )}
-                  <span
-                    className={
-                      done
-                        ? 'text-[var(--jx-text-2)]'
-                        : current
-                          ? 'font-semibold text-[var(--jx-text)]'
-                          : 'text-[var(--jx-text-3)]'
-                    }
-                  >
-                    {current && state.statusDetail ? state.statusDetail : step.label}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-
-          {state.retryNotice && (
-            <p className="text-xs text-amber-600 dark:text-amber-400 px-1">
-              {state.retryNotice}
-            </p>
-          )}
+          <ChangeProgressSteps
+            steps={state.steps}
+            activeStepIndex={state.activeStepIndex}
+            completedSteps={state.completedSteps}
+            statusDetail={state.statusDetail}
+            retryNotice={state.retryNotice}
+          />
         </div>
       )}
 

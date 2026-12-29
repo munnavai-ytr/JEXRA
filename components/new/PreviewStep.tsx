@@ -25,6 +25,7 @@ import {
   hasWholeVideoVoiceChange,
   type CaptionEditOp,
   type ChangeLogEntry,
+  type EditChatEvent,
   type FixContext,
   type SeekBarMarker,
 } from '@/lib/edit';
@@ -53,6 +54,7 @@ import { ExportSheet } from './ExportSheet';
 import type { ActivePick } from './FixMistakePanel';
 import { ReportSheet } from './ReportSheet';
 import { EditorScreen } from './editor/EditorScreen';
+import { useEditChat } from './editor/useEditChat';
 import type {
   AiVoiceErrorState,
   GenerateAiVoiceRequest,
@@ -141,6 +143,9 @@ interface PreviewStepProps {
   onEditPlan: () => void;
   onNewIdea: () => void;
   projectScopeId?: string;
+  onRegisterEditEventListener?: (
+    listener: ((event: EditChatEvent) => void) | null
+  ) => void;
 }
 
 function renderMenuIcon(id: PreviewMenuItemId) {
@@ -217,8 +222,10 @@ export function PreviewStep({
   onEditPlan,
   onNewIdea,
   projectScopeId,
+  onRegisterEditEventListener,
 }: PreviewStepProps) {
   const isAdmin = useAppStore((s) => s.isAdminSessionActive);
+  const editChat = useEditChat(projectScopeId ?? 'draft');
 
   const registry = useMemo(() => {
     const r = createRegistry();
@@ -230,6 +237,8 @@ export function PreviewStep({
   const [exportSheetOpen, setExportSheetOpen] = useState(false);
   const [sessionExportQuality, setSessionExportQuality] = useState<ExportTier | undefined>(undefined);
   const [editorOpen, setEditorOpen] = useState(false);
+  const [aiPanelOpen, setAiPanelOpen] = useState(false);
+  const [chatRequestActive, setChatRequestActive] = useState(false);
   const [editorToolSheet, setEditorToolSheet] = useState<EditorToolSheet>(null);
   const [openAiSheetNonce, setOpenAiSheetNonce] = useState(0);
   const [voicePickerOpen, setVoicePickerOpen] = useState(false);
@@ -247,9 +256,118 @@ export function PreviewStep({
     readAdvancedPreviewEnabled()
   );
 
-  const aiEditInputRef = useRef<HTMLInputElement | null>(null);
   const livePreviewTimeRef = useRef<number>(0);
   const localSeekNonceRef = useRef<number>(10_000);
+  const chatRequestActiveRef = useRef<boolean>(false);
+  const aiPanelOpenRef = useRef<boolean>(false);
+  const pendingClarifyQuestionRef = useRef<string | null>(null);
+  const handleEditEventRef = useRef<(event: EditChatEvent) => void>(() => {});
+
+  useEffect(() => {
+    aiPanelOpenRef.current = aiPanelOpen;
+  }, [aiPanelOpen]);
+
+  useEffect(() => {
+    if (changeSheet !== null) return;
+    chatRequestActiveRef.current = false;
+    pendingClarifyQuestionRef.current = null;
+    Promise.resolve().then(() => {
+      setChatRequestActive(false);
+    });
+  }, [changeSheet]);
+
+  useEffect(() => {
+    handleEditEventRef.current = (event: EditChatEvent) => {
+      const fromChat = chatRequestActiveRef.current;
+      switch (event.type) {
+        case 'supersede':
+          pendingClarifyQuestionRef.current = null;
+          editChat.supersedePending();
+          break;
+        case 'clarify':
+          if (fromChat) {
+            pendingClarifyQuestionRef.current = event.question;
+          }
+          break;
+        case 'confirm':
+          if (fromChat) {
+            editChat.addAiProposal({
+              title: event.title,
+              summary: event.summary,
+              steps: event.steps,
+              costLine: event.costLine,
+              warnings: event.warnings,
+              destructive: event.destructive,
+              status: 'pending',
+            });
+          }
+          break;
+        case 'applied':
+          editChat.markLatestPending({
+            status: 'applied',
+            undoable: event.undoable,
+          });
+          break;
+        case 'cancel':
+          if (event.phase === 'routing') {
+            if (fromChat) {
+              editChat.addAiNotice('info', 'Cancelled.');
+            }
+          } else {
+            editChat.markLatestPending({ status: 'cancelled' });
+          }
+          break;
+        case 'noop': {
+          editChat.markLatestPending({ status: 'cancelled' });
+          if (fromChat) {
+            const msg = event.reason.startsWith('Nothing changed')
+              ? event.reason
+              : `Nothing changed — ${event.reason}`;
+            editChat.addAiNotice('info', msg);
+            if (aiPanelOpenRef.current) {
+              onCloseChangeSheet();
+            }
+          }
+          break;
+        }
+        case 'unsupported':
+          if (fromChat) {
+            editChat.addAiText(
+              `${event.reason}\nI can help with scene look, camera, lighting, captions and voice timing/volume.`
+            );
+            if (aiPanelOpenRef.current) {
+              onCloseChangeSheet();
+            }
+          }
+          break;
+        case 'blocked':
+          if (fromChat) {
+            editChat.addAiNotice('warn', event.reason);
+            if (aiPanelOpenRef.current) {
+              onCloseChangeSheet();
+            }
+          }
+          break;
+        case 'error':
+          editChat.markLatestPending({ status: 'failed' });
+          break;
+        case 'undo':
+          editChat.clearUndoableOnUndo(event.remainingUndoCount);
+          break;
+      }
+    };
+  }, [editChat, onCloseChangeSheet]);
+
+  useEffect(() => {
+    if (!onRegisterEditEventListener) return;
+    const forward = (ev: EditChatEvent) => {
+      handleEditEventRef.current(ev);
+    };
+    onRegisterEditEventListener(forward);
+    return () => {
+      onRegisterEditEventListener(null);
+    };
+  }, [onRegisterEditEventListener]);
 
   useEffect(() => {
     const syncSleep = () => setSleepPrefEnabled(readPreviewSleepEnabled());
@@ -410,9 +528,35 @@ export function PreviewStep({
       setFixMode(false);
       setActivePick(null);
       setEditorToolSheet(null);
+      setAiPanelOpen(false);
       setEditorOpen(false);
     },
     [issueLocalSeek]
+  );
+
+  const handleChatSubmitPrompt = useCallback(
+    (text: string) => {
+      chatRequestActiveRef.current = true;
+      setChatRequestActive(true);
+      editChat.addUser(text);
+      onAskAiEdit(text);
+    },
+    [editChat, onAskAiEdit]
+  );
+
+  const handleChatClarifyAnswer = useCallback(
+    (answer: string) => {
+      chatRequestActiveRef.current = true;
+      setChatRequestActive(true);
+      const q = pendingClarifyQuestionRef.current;
+      if (q) {
+        editChat.addAiText(q);
+        pendingClarifyQuestionRef.current = null;
+      }
+      editChat.addUser(answer);
+      onClarifyAnswer(answer);
+    },
+    [editChat, onClarifyAnswer]
   );
 
   const handlePreviewFrame = useCallback((frame: FrameState) => {
@@ -455,12 +599,17 @@ export function PreviewStep({
     if (!editorOpen) {
       openEditor(false);
     }
+    setAiPanelOpen(true);
     setOpenAiSheetNonce((n) => n + 1);
   };
 
   const editPlanItem = menuItemById.get('edit_plan')!;
   const newIdeaItem = menuItemById.get('new_idea')!;
   const displayedExportQuality: ExportTier = sessionExportQuality ?? 'medium';
+  const showChangeSheet = !(editorOpen && aiPanelOpen && chatRequestActive);
+  const aiPendingInChat =
+    chatRequestActive &&
+    (changeSheet?.phase === 'confirm' || changeSheet?.phase === 'clarify');
 
   return (
     <div
@@ -660,12 +809,16 @@ export function PreviewStep({
           nearbyCaption={nearbyCaption}
           currentTimeSec={currentTimeSec}
           aiEditInput={aiEditInput}
-          aiEditInputRef={aiEditInputRef}
           suggestionChips={suggestionChips}
           openAiSheetNonce={openAiSheetNonce}
+          aiPanelOpen={aiPanelOpen}
+          chatItems={editChat.items}
+          activeChatState={chatRequestActive ? changeSheet : null}
+          isAdmin={isAdmin}
           activeToolSheet={editorToolSheet}
           anySheetOpen={exportSheetOpen || moreMenuOpen || activeSheet !== null || changeSheet !== null}
-          aiPending={applyingChange}
+          aiPending={aiPendingInChat}
+          onAiPanelOpenChange={setAiPanelOpen}
           onClose={closeEditor}
           onUndo={onUndoLastChange}
           onOpenExport={() => setExportSheetOpen(true)}
@@ -694,7 +847,15 @@ export function PreviewStep({
           onMarkerClick={(m) => setActiveMarker(m)}
           onOpenReport={() => setActiveSheet('report')}
           onAiEditInputChange={onAiEditInputChange}
-          onAskAiEdit={onAskAiEdit}
+          onAskAiEdit={handleChatSubmitPrompt}
+          onClarifyAnswer={handleChatClarifyAnswer}
+          onApplyProposal={onApplyChangeSheet}
+          onCancelActive={onCancelChangeSheet}
+          onCloseChangeSheet={onCloseChangeSheet}
+          onRetryChangeSheet={onRetryChangeSheet}
+          onOpenModelPicker={onOpenModelPicker}
+          onSwitchModel={onSwitchModel}
+          onClearChat={editChat.clear}
         />
       )}
 
@@ -888,9 +1049,9 @@ export function PreviewStep({
         </div>
       </BottomSheetFrame>
 
-      {/* Unified ChangeSheet for AI edits, Fix-a-mistake, and caption/voice reviews */}
+      {/* Unified ChangeSheet for Fix-a-mistake, caption/voice reviews, or when panel closes mid-proposal */}
       <ChangeSheet
-        state={changeSheet}
+        state={showChangeSheet ? changeSheet : null}
         onClose={onCloseChangeSheet}
         onCancelActive={onCancelChangeSheet}
         onClarifyAnswer={onClarifyAnswer}

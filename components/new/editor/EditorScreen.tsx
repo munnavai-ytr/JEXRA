@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { Film, Pause, Play, Sparkles, Undo2, X } from 'lucide-react';
 import type { FrameState, ModuleRegistry, VideoSpec } from '@/lib/engine';
@@ -8,15 +8,16 @@ import type { VideoPlan } from '@/lib/engine/plan';
 import {
   changeKindLabel,
   type ChangeLogEntry,
+  type ChatItem,
   type EditSuggestionChip,
   type FixContext,
   type SeekBarMarker,
 } from '@/lib/edit';
 import type { ExportTier } from '@/lib/export';
 import { formatTime } from '@/lib/editor/timeline';
-import { BottomSheetFrame } from '@/components/ai/BottomSheetFrame';
-import { AiEditBar } from '@/components/new/AiEditBar';
+import type { ChangeSheetState } from '@/components/new/ChangeSheet';
 import { FixMistakePanel, type ActivePick } from '@/components/new/FixMistakePanel';
+import { AiEditPanel } from './AiEditPanel';
 import { EditorTimeline, type EditorTimelineHandle } from './EditorTimeline';
 import { EditorToolbar } from './EditorToolbar';
 import { EditorTopBar } from './EditorTopBar';
@@ -70,12 +71,16 @@ interface EditorScreenProps {
   nearbyCaption?: string;
   currentTimeSec: number;
   aiEditInput: string;
-  aiEditInputRef?: RefObject<HTMLInputElement | null>;
   suggestionChips: EditSuggestionChip[];
   openAiSheetNonce?: number;
+  aiPanelOpen: boolean;
+  chatItems: readonly ChatItem[];
+  activeChatState: ChangeSheetState | null;
+  isAdmin: boolean;
   activeToolSheet?: 'voice' | 'captions' | null;
   anySheetOpen?: boolean;
   aiPending?: boolean;
+  onAiPanelOpenChange: (open: boolean) => void;
   onClose: (latestTimeSec: number) => void;
   onUndo: () => void;
   onOpenExport: () => void;
@@ -92,6 +97,14 @@ interface EditorScreenProps {
   onOpenReport: () => void;
   onAiEditInputChange: (val: string) => void;
   onAskAiEdit: (text: string) => void;
+  onClarifyAnswer: (answer: string) => void;
+  onApplyProposal: () => void;
+  onCancelActive: () => void;
+  onCloseChangeSheet: () => void;
+  onRetryChangeSheet: () => void;
+  onOpenModelPicker: () => void;
+  onSwitchModel?: (modelId: string) => void;
+  onClearChat: () => void;
 }
 
 type VideoPickHandler = NonNullable<
@@ -125,12 +138,16 @@ export function EditorScreen({
   nearbyCaption,
   currentTimeSec,
   aiEditInput,
-  aiEditInputRef,
   suggestionChips,
   openAiSheetNonce,
+  aiPanelOpen,
+  chatItems,
+  activeChatState,
+  isAdmin,
   activeToolSheet = null,
   anySheetOpen = false,
   aiPending = false,
+  onAiPanelOpenChange,
   onClose,
   onUndo,
   onOpenExport,
@@ -147,22 +164,66 @@ export function EditorScreen({
   onOpenReport,
   onAiEditInputChange,
   onAskAiEdit,
+  onClarifyAnswer,
+  onApplyProposal,
+  onCancelActive,
+  onCloseChangeSheet,
+  onRetryChangeSheet,
+  onOpenModelPicker,
+  onSwitchModel,
+  onClearChat,
 }: EditorScreenProps) {
   const timelineRef = useRef<EditorTimelineHandle | null>(null);
   const currentTimeSpanRef = useRef<HTMLSpanElement | null>(null);
   const liveTimeRef = useRef<number>(initialTimeSec);
   const playingRef = useRef<boolean>(false);
   const frameCaptureRef = useRef<((t: number) => Promise<string | null>) | null>(null);
+  const pushedPanelHistoryRef = useRef<boolean>(false);
+  const aiPanelOpenRef = useRef<boolean>(aiPanelOpen);
 
   const [selectedSceneIndex, setSelectedSceneIndex] = useState(activeSceneIndex);
   const [activeMarker, setActiveMarker] = useState<SeekBarMarker | null>(null);
   const [playing, setPlaying] = useState<boolean>(false);
   const [playToggleNonce, setPlayToggleNonce] = useState<number>(0);
-  const [aiSheetOpen, setAiSheetOpen] = useState<boolean>(false);
   const [timelineForcePause, setTimelineForcePause] = useState<boolean>(false);
   const [timelineInteracting, setTimelineInteracting] = useState<boolean>(false);
 
   const safeDur = durationSec > 0 ? durationSec : 0;
+
+  useEffect(() => {
+    aiPanelOpenRef.current = aiPanelOpen;
+  }, [aiPanelOpen]);
+
+  const openAiPanel = useCallback(() => {
+    if (!aiPanelOpenRef.current && typeof window !== 'undefined' && !pushedPanelHistoryRef.current) {
+      try {
+        window.history.pushState({ jxAiPanel: true }, '');
+        pushedPanelHistoryRef.current = true;
+      } catch {
+        // Ignore restricted history APIs
+      }
+    }
+    onAiPanelOpenChange(true);
+  }, [onAiPanelOpenChange]);
+
+  const closeAiPanel = useCallback(() => {
+    if (typeof window !== 'undefined' && pushedPanelHistoryRef.current) {
+      pushedPanelHistoryRef.current = false;
+      window.history.back();
+    }
+    onAiPanelOpenChange(false);
+  }, [onAiPanelOpenChange]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (aiPanelOpenRef.current) {
+        pushedPanelHistoryRef.current = false;
+        onAiPanelOpenChange(false);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [onAiPanelOpenChange]);
 
   const { thumbs, enabled: thumbsEnabled, progressState: thumbProgress } =
     useTimelineThumbnails({
@@ -173,7 +234,7 @@ export function EditorScreen({
       busy:
         busy ||
         fixMode ||
-        aiSheetOpen ||
+        aiPanelOpen ||
         activeToolSheet !== null ||
         anySheetOpen,
       interacting: timelineInteracting,
@@ -188,10 +249,9 @@ export function EditorScreen({
     if (lastAiNonceRef.current === openAiSheetNonce) return;
     lastAiNonceRef.current = openAiSheetNonce;
     Promise.resolve().then(() => {
-      setAiSheetOpen(true);
-      window.requestAnimationFrame(() => aiEditInputRef?.current?.focus());
+      openAiPanel();
     });
-  }, [openAiSheetNonce, aiEditInputRef]);
+  }, [openAiSheetNonce, openAiPanel]);
 
   // Lock body scroll while the full-screen editor overlay is mounted
   useEffect(() => {
@@ -268,7 +328,15 @@ export function EditorScreen({
     return () => window.clearTimeout(id);
   }, [timelineForcePause]);
 
-  const showAiPendingDot = aiPending || aiEditInput.trim().length > 0;
+  const handleCloseEditor = useCallback(() => {
+    if (typeof window !== 'undefined' && pushedPanelHistoryRef.current) {
+      pushedPanelHistoryRef.current = false;
+      window.history.back();
+    }
+    onClose(liveTimeRef.current);
+  }, [onClose]);
+
+  const showAiPendingDot = !aiPanelOpen && aiPending;
 
   return (
     <div
@@ -281,7 +349,7 @@ export function EditorScreen({
       <EditorTopBar
         title={plan.title}
         exportQuality={exportQuality}
-        onClose={() => onClose(liveTimeRef.current)}
+        onClose={handleCloseEditor}
         onOpenExport={onOpenExport}
       />
 
@@ -385,14 +453,19 @@ export function EditorScreen({
           </div>
         )}
 
-        {/* Quiet 40px AI sparkle button (amber dot only when a request is pending) */}
+        {/* Quiet 40px AI sparkle button (amber dot only when closed AND a request is pending) */}
         <button
           type="button"
           onClick={(e) => {
             e.stopPropagation();
-            setAiSheetOpen(true);
+            if (aiPanelOpen) {
+              closeAiPanel();
+            } else {
+              openAiPanel();
+            }
           }}
-          aria-label="Open AI Edit"
+          aria-label={aiPanelOpen ? 'Close AI Edit' : 'Open AI Edit'}
+          aria-expanded={aiPanelOpen}
           className="absolute right-3 bottom-3 w-10 h-10 rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text)] flex items-center justify-center jx-press z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] before:content-[''] before:absolute before:-inset-0.5"
         >
           <Sparkles className="w-4 h-4" />
@@ -511,29 +584,32 @@ export function EditorScreen({
         </>
       )}
 
-      {/* Interim AI Edit bottom sheet (existing AiEditBar + chips) */}
-      <BottomSheetFrame
-        open={aiSheetOpen}
-        title="AI Edit"
-        subtitle="Describe what to change"
-        maxWidthClass="max-w-lg"
-        onClose={() => setAiSheetOpen(false)}
-      >
-        <div data-slot="ai-edit-bar">
-          <AiEditBar
-            value={aiEditInput}
-            chips={suggestionChips}
-            disabled={busy}
-            disabledReason={disabledEditReason}
-            inputRef={aiEditInputRef}
-            onChange={onAiEditInputChange}
-            onSubmit={(req) => {
-              setAiSheetOpen(false);
-              onAskAiEdit(req);
-            }}
-          />
-        </div>
-      </BottomSheetFrame>
+      {/* AI Edit chat drawer / side panel */}
+      <AiEditPanel
+        open={aiPanelOpen}
+        items={chatItems}
+        activeState={activeChatState}
+        draft={aiEditInput}
+        suggestionChips={suggestionChips}
+        busy={busy}
+        disabledEditReason={disabledEditReason}
+        undoCount={undoCount}
+        isAdmin={isAdmin}
+        autoFocusNonce={openAiSheetNonce}
+        onDraftChange={onAiEditInputChange}
+        onSubmitPrompt={onAskAiEdit}
+        onClarifyAnswer={onClarifyAnswer}
+        onApplyProposal={onApplyProposal}
+        onCancelActive={onCancelActive}
+        onCancelProposal={onCloseChangeSheet}
+        onDismissBlockedOrError={onCloseChangeSheet}
+        onRetry={onRetryChangeSheet}
+        onOpenModelPicker={onOpenModelPicker}
+        onSwitchModel={onSwitchModel}
+        onUndo={onUndo}
+        onClearChat={onClearChat}
+        onClose={closeAiPanel}
+      />
     </div>
   );
 }

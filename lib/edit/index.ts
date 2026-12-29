@@ -10,3 +10,4 @@ export * from './changeLog';
 export * from './userReport';
 export * from './noop';
 export * from './patchOps';
+export * from './chatLog';
