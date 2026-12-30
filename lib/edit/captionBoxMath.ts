@@ -6,8 +6,8 @@ export const CAPTION_DY_MIN = -0.45;
 export const CAPTION_DY_MAX = 0.45;
 export const CAPTION_ZOOM_MIN = 0.5;
 export const CAPTION_ZOOM_MAX = 2.0;
-export const CAPTION_ROTATE_MIN = -45;
-export const CAPTION_ROTATE_MAX = 45;
+export const CAPTION_ROTATE_MIN = -180;
+export const CAPTION_ROTATE_MAX = 180;
 
 function clamp(n: number, min: number, max: number): number {
   if (!Number.isFinite(n)) return min;
@@ -34,6 +34,14 @@ export function clampCaptionDy(dy: number): number {
 
 export function clampCaptionZoom(zoom: number): number {
   return Number.isFinite(zoom) ? round3(clamp(zoom, CAPTION_ZOOM_MIN, CAPTION_ZOOM_MAX)) : 1;
+}
+
+export function normalizeCaptionRotateDeg(deg: number): number {
+  if (!Number.isFinite(deg)) return 0;
+  let out = deg % 360;
+  if (out > 180) out -= 360;
+  if (out < -180) out += 360;
+  return out === 0 ? 0 : out;
 }
 
 export function clampCaptionRotate(deg: number): number {
@@ -149,7 +157,7 @@ export function transformCaptionLookFromCornerHandle(params: {
 
   const zoom = clampCaptionZoom(safeStartZoom * (curDist / startDist));
   const deltaDeg = (normalizeAngleRad(curAngle - startAngle) * 180) / Math.PI;
-  const rotate = clampCaptionRotate(Math.round(safeStartRotate + deltaDeg));
+  const rotate = clampCaptionRotate(Math.round(normalizeCaptionRotateDeg(safeStartRotate + deltaDeg)));
 
   return { zoom, rotate };
 }

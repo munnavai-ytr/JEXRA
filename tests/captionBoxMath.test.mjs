@@ -15,6 +15,7 @@ import {
   formatSignedInt,
   isCaptionBasicModified,
   moveCaptionLookByDeltaPx,
+  normalizeCaptionRotateDeg,
   percentToZoom,
   sliderValueToDx,
   sliderValueToDy,
@@ -43,8 +44,15 @@ test('slider conversions map cleanly between (-100..100 / 50..200) and normalize
   assert.equal(percentToZoom(200), CAPTION_ZOOM_MAX);
   assert.equal(percentToZoom(125), 1.25);
 
-  assert.equal(clampCaptionRotate(90), CAPTION_ROTATE_MAX);
-  assert.equal(clampCaptionRotate(-90), CAPTION_ROTATE_MIN);
+  assert.equal(clampCaptionRotate(90), 90);
+  assert.equal(clampCaptionRotate(-90), -90);
+  assert.equal(clampCaptionRotate(180), 180);
+  assert.equal(clampCaptionRotate(-180), -180);
+  assert.equal(clampCaptionRotate(210), CAPTION_ROTATE_MAX);
+  assert.equal(clampCaptionRotate(-210), CAPTION_ROTATE_MIN);
+  assert.equal(normalizeCaptionRotateDeg(190), -170);
+  assert.equal(normalizeCaptionRotateDeg(-190), 170);
+  assert.equal(normalizeCaptionRotateDeg(180), 180);
   assert.equal(formatSignedInt(0), '0');
   assert.equal(formatSignedInt(12.4), '+12');
   assert.equal(formatSignedInt(-7.6), '-8');
@@ -92,6 +100,19 @@ test('transformCaptionLookFromCornerHandle computes zoom and circular rotation c
   });
   assert.ok(Math.abs(rotated.zoom - 1) < 0.02);
   assert.equal(rotated.rotate, 45);
+
+  // Rotate past +180 deg wraps cleanly into [-180, 180]
+  const wrapped = transformCaptionLookFromCornerHandle({
+    startZoom: 1,
+    startRotate: 170,
+    centerPxX: 100,
+    centerPxY: 100,
+    startClientX: 200,
+    startClientY: 100,
+    curClientX: 170.71,
+    curClientY: 170.71,
+  });
+  assert.equal(wrapped.rotate, -145);
 });
 
 test('isCaptionBasicModified detects default vs adjusted basic transform values', () => {

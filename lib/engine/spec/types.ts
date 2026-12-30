@@ -393,7 +393,7 @@ export const CaptionLookSchema = z
     dx: FiniteNum.min(-0.45).max(0.45).optional(),
     dy: FiniteNum.min(-0.45).max(0.45).optional(),
     zoom: FiniteNum.min(0.5).max(2.0).optional(),
-    rotate: FiniteNum.min(-45).max(45).optional(),
+    rotate: FiniteNum.min(-180).max(180).optional(),
   })
   .strict();
 

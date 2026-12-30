@@ -339,6 +339,20 @@ test('drawCaptions applies basic dx/dy, zoom, and rotate transforms cleanly', ()
     Number(((30 * Math.PI) / 180).toFixed(5)),
   ]);
   assert.deepEqual(events.find((e) => e[0] === 'scale'), ['scale', 1.5, 1.5]);
+
+  for (const deg of [90, 180, -180]) {
+    const r = createMockCtx();
+    drawCaptions(r.ctx, [{ text: 'Turned', progress: 1 }], {
+      width: 1000,
+      height: 1000,
+      preset: 'default',
+      look: { rotate: deg, anim: 'none' },
+    });
+    assert.deepEqual(r.events.find((e) => e[0] === 'rotate'), [
+      'rotate',
+      Number(((deg * Math.PI) / 180).toFixed(5)),
+    ]);
+  }
 });
 
 test('getCaptionDrawOptions forwards captions.look when present and omits when absent', () => {

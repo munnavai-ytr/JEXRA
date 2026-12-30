@@ -424,7 +424,7 @@ function computeCaptionLayoutInternal(
   const zoom =
     look?.zoom !== undefined && Number.isFinite(look.zoom) ? clamp(look.zoom, 0.5, 2.0) : 1;
   const rotateDeg =
-    look?.rotate !== undefined && Number.isFinite(look.rotate) ? clamp(look.rotate, -45, 45) : 0;
+    look?.rotate !== undefined && Number.isFinite(look.rotate) ? clamp(look.rotate, -180, 180) : 0;
   const rotationRad = rotateDeg === 0 ? 0 : (rotateDeg * Math.PI) / 180;
 
   return {

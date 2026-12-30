@@ -33,7 +33,11 @@ test('CaptionLookSchema validates strict fields and rejects out-of-range or unkn
   assert.equal(CaptionLookSchema.safeParse({ dx: 0.9 }).success, false);
   assert.equal(CaptionLookSchema.safeParse({ zoom: 0.2 }).success, false);
   assert.equal(CaptionLookSchema.safeParse({ zoom: 2.5 }).success, false);
-  assert.equal(CaptionLookSchema.safeParse({ rotate: 60 }).success, false);
+  assert.equal(CaptionLookSchema.safeParse({ rotate: 60 }).success, true);
+  assert.equal(CaptionLookSchema.safeParse({ rotate: 180 }).success, true);
+  assert.equal(CaptionLookSchema.safeParse({ rotate: -180 }).success, true);
+  assert.equal(CaptionLookSchema.safeParse({ rotate: 181 }).success, false);
+  assert.equal(CaptionLookSchema.safeParse({ rotate: -181 }).success, false);
   assert.equal(CaptionLookSchema.safeParse({ extraField: true }).success, false);
 });
 

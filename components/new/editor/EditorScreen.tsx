@@ -831,6 +831,10 @@ export function EditorScreen({
               onPreviewLook={handlePreviewCaptionLook}
               onNotifyNoRoom={onNotifyCaptionNoRoom}
               onEditingTextChange={setEditingCaptionText}
+              onCloseBasic={() => {
+                setLookDraft(null);
+                setActiveCaptionTool(null);
+              }}
             />
           )}
 
@@ -878,7 +882,7 @@ export function EditorScreen({
             />
           )}
 
-          {toolBarMode === 'captions' && (
+          {toolBarMode === 'captions' && activeCaptionTool !== 'basic' && (
             <CaptionToolBar
               activeTool={activeCaptionTool}
               captionsVisible={captionsVisible}
@@ -894,7 +898,8 @@ export function EditorScreen({
               }}
               onSelectTool={(nextTool) => {
                 setLookDraft(null);
-                setPanelTimeSec(liveTimeRef.current);
+                const curT = liveTimeRef.current;
+                setPanelTimeSec(curT);
                 if (activeCaptionTool === 'edit' && nextTool !== 'edit' && noticeShownOnceRef.current) {
                   setShowResetNotice(false);
                 }
@@ -903,6 +908,30 @@ export function EditorScreen({
                     setShowResetNotice(false);
                   } else {
                     noticeShownOnceRef.current = true;
+                  }
+                }
+                if (
+                  nextTool === 'basic' &&
+                  !playingRef.current &&
+                  spec.captions.mode === 'words' &&
+                  spec.captions.words?.length
+                ) {
+                  const hasWordHere = spec.captions.words.some(
+                    (w) => curT >= w.t0 && curT <= w.t1
+                  );
+                  if (!hasWordHere) {
+                    let best = spec.captions.words[0];
+                    let bestDist = Infinity;
+                    for (const w of spec.captions.words) {
+                      const d = curT < w.t0 ? w.t0 - curT : curT > w.t1 ? curT - w.t1 : 0;
+                      if (d < bestDist || (d === bestDist && w.t0 < best.t0)) {
+                        best = w;
+                        bestDist = d;
+                      }
+                    }
+                    const targetT = Math.max(0, Math.min(safeDur, (best.t0 + best.t1) / 2));
+                    timelineRef.current?.updatePlayhead(targetT);
+                    handleTimelineSeek(targetT);
                   }
                 }
                 setEditingCaptionText(false);

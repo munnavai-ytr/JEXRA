@@ -8,7 +8,7 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { Pencil, Scaling, X } from 'lucide-react';
+import { Pencil, RotateCcw, Scaling } from 'lucide-react';
 import type { CaptionLook } from '@/lib/engine';
 import {
   computeCaptionLayout,
@@ -340,7 +340,7 @@ export function CaptionBoxOverlay({
                 className="pointer-events-auto absolute top-0 left-0 -translate-x-1/2 -translate-y-1/2 w-11 h-11 flex items-center justify-center bg-transparent border-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
               >
                 <span className="w-7 h-7 rounded-full bg-[var(--jx-surface)] border border-white/25 text-[var(--jx-text)] flex items-center justify-center">
-                  <X className="w-3.5 h-3.5" strokeWidth={2.25} />
+                  <RotateCcw className="w-3.5 h-3.5" strokeWidth={2.25} />
                 </span>
               </button>
 
