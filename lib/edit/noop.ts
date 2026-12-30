@@ -1,5 +1,6 @@
 import type { VideoSpec } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
+import { cleanCaptionLook } from './captionOps';
 
 /**
  * Deterministic canonical JSON serialization:
@@ -55,6 +56,7 @@ function normalizeSpecForCompare(spec: VideoSpec): unknown {
       mode: spec.captions.mode,
       stylePreset: spec.captions.stylePreset ?? 'default',
       words: spec.captions.words ?? [],
+      look: cleanCaptionLook(spec.captions.look) ?? {},
     },
     audio: spec.audio.voice
       ? {

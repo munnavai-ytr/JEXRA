@@ -2,17 +2,31 @@
 
 import {
   AlignVerticalJustifyCenter,
+  CaseSensitive,
   ChevronLeft,
   Clock,
   Eye,
   EyeOff,
+  Frame,
+  Move,
   Palette,
   Pencil,
+  Play,
   Sparkles,
   Type,
 } from 'lucide-react';
 
-export type CaptionToolId = 'edit' | 'style' | 'size' | 'colour' | 'position' | 'timing';
+export type CaptionToolId =
+  | 'edit'
+  | 'style'
+  | 'font'
+  | 'anim'
+  | 'colour'
+  | 'size'
+  | 'position'
+  | 'outline'
+  | 'basic'
+  | 'timing';
 
 interface CaptionToolBarProps {
   activeTool: CaptionToolId | null;
@@ -34,9 +48,13 @@ export function CaptionToolBar({
   const tools: Array<{ id: CaptionToolId; label: string; Icon: typeof Pencil }> = [
     { id: 'edit', label: 'Edit', Icon: Pencil },
     { id: 'style', label: 'Style', Icon: Sparkles },
-    { id: 'size', label: 'Size', Icon: Type },
+    { id: 'font', label: 'Font', Icon: CaseSensitive },
+    { id: 'anim', label: 'Animation', Icon: Play },
     { id: 'colour', label: 'Colour', Icon: Palette },
+    { id: 'size', label: 'Size', Icon: Type },
     { id: 'position', label: 'Position', Icon: AlignVerticalJustifyCenter },
+    { id: 'outline', label: 'Outline', Icon: Frame },
+    { id: 'basic', label: 'Basic', Icon: Move },
     { id: 'timing', label: 'Timing', Icon: Clock },
   ];
 

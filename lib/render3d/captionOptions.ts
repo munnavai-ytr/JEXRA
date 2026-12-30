@@ -1,10 +1,11 @@
-import type { VideoSpec } from '@/lib/engine';
+import type { CaptionLook, VideoSpec } from '@/lib/engine';
 
 export interface CaptionDrawOptions {
   width: number;
   height: number;
   preset?: string;
   clear?: boolean;
+  look?: CaptionLook;
 }
 
 /**
@@ -22,5 +23,6 @@ export function getCaptionDrawOptions(
     height,
     preset: spec.captions.stylePreset,
     ...(clear !== undefined ? { clear } : {}),
+    ...(spec.captions.look ? { look: spec.captions.look } : {}),
   };
 }

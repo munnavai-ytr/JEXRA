@@ -21,6 +21,7 @@ import type { FrameState, ModuleRegistry, VideoSpec } from '@/lib/engine';
 import {
   createVideoRenderer,
   drawCaptions,
+  ensureCaptionFontsLoaded,
   getCaptionDrawOptions,
   QUALITY_TIERS,
   RendererInitError,
@@ -801,6 +802,23 @@ export function VideoPreviewPlayer({
     }
     paintFrame(clockRef.current ? clockRef.current.now() : timeRef.current, false);
   }, [spec, paintFrame]);
+
+  // Preload selected caption font on mount / change and repaint once loaded
+  const captionFont = spec.captions.look?.font;
+  useEffect(() => {
+    let active = true;
+    void ensureCaptionFontsLoaded(
+      captionFont ? { font: captionFont } : undefined,
+      typeof document !== 'undefined' ? document.fonts : undefined
+    ).then(() => {
+      if (!active || isSleepingRef.current || initErrorRef.current || !rendererRef.current) return;
+      const t = clockRef.current ? clockRef.current.now() : timeRef.current;
+      paintFrame(t, false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [captionFont, paintFrame]);
 
   // Sync quality changes
   useEffect(() => {

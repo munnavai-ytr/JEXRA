@@ -1,5 +1,10 @@
 import type { ModuleRegistry, VideoSpec } from '@/lib/engine';
-import { drawCaptions, getCaptionDrawOptions, type RenderLook } from '@/lib/render3d';
+import {
+  drawCaptions,
+  ensureCaptionFontsLoaded,
+  getCaptionDrawOptions,
+  type RenderLook,
+} from '@/lib/render3d';
 import {
   applyGainAndLimit,
   packPlanarFloat32,
@@ -135,13 +140,10 @@ async function warmCaptionFonts(
   width: number,
   height: number
 ): Promise<void> {
-  if (typeof document !== 'undefined' && document.fonts?.ready) {
-    try {
-      await document.fonts.ready;
-    } catch {
-      // ignore font loading failures
-    }
-  }
+  await ensureCaptionFontsLoaded(
+    spec.captions.look,
+    typeof document !== 'undefined' ? document.fonts : undefined
+  );
   const sampleText =
     spec.captions.words?.find((w) => w.text.trim().length > 0)?.text ?? 'Sample বাংলা';
 

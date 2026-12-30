@@ -14,4 +14,5 @@ export * from './chatLog';
 export * from './selectRegion';
 export * from './selectionBoxMath';
 export * from './captionTools';
+export * from './captionBoxMath';
 export * from './voiceTools';

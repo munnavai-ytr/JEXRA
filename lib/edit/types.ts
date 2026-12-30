@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CaptionLookSchema } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import {
   CAPTION_COLORS,
@@ -66,9 +67,17 @@ export const EditCaptionStylePatchSchema = z
   })
   .strict();
 
+export const EditCaptionLookResetKeySchema = z.enum([
+  'font',
+  'anim',
+  'outline',
+  'box',
+  'basic',
+]);
+
 export const EditCaptionOpSchema = z
   .object({
-    op: z.enum(['replace', 'add', 'remove', 'retime', 'style', 'mode']),
+    op: z.enum(['replace', 'add', 'remove', 'retime', 'style', 'mode', 'set_look']),
     lineIndex: z.number().int().min(0).max(400).optional(),
     t0: z.number().finite().min(0).max(60).optional(),
     t1: z.number().finite().min(0).max(60).optional(),
@@ -76,6 +85,8 @@ export const EditCaptionOpSchema = z
     preset: z.string().min(1).max(MAX_CAPTION_STYLE_ID_LEN).optional(),
     style: EditCaptionStylePatchSchema.optional(),
     mode: z.enum(['none', 'words']).optional(),
+    patch: CaptionLookSchema.optional(),
+    reset: z.array(EditCaptionLookResetKeySchema).max(5).optional(),
   })
   .strict();
 

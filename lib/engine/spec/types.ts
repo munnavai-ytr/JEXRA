@@ -378,11 +378,30 @@ export const CaptionWordSchema = z
   })
   .strict();
 
+export const CaptionFontSchema = z.enum(['standard', 'modern', 'clean', 'light']);
+export const CaptionAnimSchema = z.enum(['pop', 'fade', 'rise', 'none']);
+export const CaptionOutlineSchema = z.enum(['none', 'thin', 'normal', 'thick']);
+export const CaptionBoxSchema = z.enum(['none', 'dark', 'light', 'yellow']);
+
+export const CaptionLookSchema = z
+  .object({
+    font: CaptionFontSchema.optional(),
+    anim: CaptionAnimSchema.optional(),
+    outline: CaptionOutlineSchema.optional(),
+    box: CaptionBoxSchema.optional(),
+    dx: FiniteNum.min(-0.45).max(0.45).optional(),
+    dy: FiniteNum.min(-0.45).max(0.45).optional(),
+    zoom: FiniteNum.min(0.5).max(2.0).optional(),
+    rotate: FiniteNum.min(-45).max(45).optional(),
+  })
+  .strict();
+
 export const CaptionsSchema = z
   .object({
     mode: z.enum(['none', 'words']),
     words: z.array(CaptionWordSchema).max(ENGINE_LIMITS.captionWords).optional(),
     stylePreset: z.string().min(1).max(48).optional(),
+    look: CaptionLookSchema.optional(),
   })
   .strict();
 
@@ -469,6 +488,11 @@ export type TransitionIn = z.infer<typeof TransitionInSchema>;
 export type Background = z.infer<typeof BackgroundSchema>;
 export type Scene = z.infer<typeof SceneSchema>;
 export type CaptionWord = z.infer<typeof CaptionWordSchema>;
+export type CaptionFont = z.infer<typeof CaptionFontSchema>;
+export type CaptionAnim = z.infer<typeof CaptionAnimSchema>;
+export type CaptionOutline = z.infer<typeof CaptionOutlineSchema>;
+export type CaptionBox = z.infer<typeof CaptionBoxSchema>;
+export type CaptionLook = z.infer<typeof CaptionLookSchema>;
 export type Captions = z.infer<typeof CaptionsSchema>;
 export type VoiceTrack = z.infer<typeof VoiceTrackSchema>;
 export type AudioSpec = z.infer<typeof AudioSchema>;

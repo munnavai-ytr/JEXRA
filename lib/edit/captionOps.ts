@@ -1,6 +1,8 @@
 import {
+  CaptionLookSchema,
   CaptionsSchema,
   ENGINE_LIMITS,
+  type CaptionLook,
   type Captions,
   type CaptionWord,
 } from '@/lib/engine';
@@ -434,8 +436,10 @@ export interface CaptionStylePatch {
   sizeDelta?: -2 | -1 | 1 | 2;
 }
 
+export type CaptionLookResetKey = 'font' | 'anim' | 'outline' | 'box' | 'basic';
+
 export interface CaptionEditOp {
-  op: 'replace' | 'add' | 'remove' | 'retime' | 'style' | 'mode';
+  op: 'replace' | 'add' | 'remove' | 'retime' | 'style' | 'mode' | 'set_look';
   lineIndex?: number;
   t0?: number;
   t1?: number;
@@ -443,6 +447,56 @@ export interface CaptionEditOp {
   preset?: string;
   style?: CaptionStylePatch;
   mode?: 'none' | 'words';
+  patch?: CaptionLook;
+  reset?: CaptionLookResetKey[];
+}
+
+export function cleanCaptionLook(raw?: CaptionLook): CaptionLook | undefined {
+  if (!raw) return undefined;
+  const parsed = CaptionLookSchema.safeParse(raw);
+  if (!parsed.success) return undefined;
+  const d = parsed.data;
+  const out: CaptionLook = {};
+
+  if (d.font && d.font !== 'standard') out.font = d.font;
+  if (d.anim && d.anim !== 'pop') out.anim = d.anim;
+  const box = d.box && d.box !== 'none' ? d.box : undefined;
+  if (box) out.box = box;
+
+  if (d.outline) {
+    if (d.outline !== 'normal' || box === 'light' || box === 'yellow') {
+      out.outline = d.outline;
+    }
+  }
+  if (d.dx !== undefined && Math.abs(d.dx) >= 0.0005) {
+    out.dx = Math.round(d.dx * 1000) / 1000;
+  }
+  if (d.dy !== undefined && Math.abs(d.dy) >= 0.0005) {
+    out.dy = Math.round(d.dy * 1000) / 1000;
+  }
+  if (d.zoom !== undefined && Math.abs(d.zoom - 1) >= 0.0005) {
+    out.zoom = Math.round(d.zoom * 1000) / 1000;
+  }
+  if (d.rotate !== undefined && Math.abs(d.rotate) >= 0.05) {
+    out.rotate = Math.round(d.rotate * 10) / 10;
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function stableLookEqual(a?: CaptionLook, b?: CaptionLook): boolean {
+  const ca = cleanCaptionLook(a);
+  const cb = cleanCaptionLook(b);
+  return (
+    ca?.font === cb?.font &&
+    ca?.anim === cb?.anim &&
+    ca?.outline === cb?.outline &&
+    ca?.box === cb?.box &&
+    ca?.dx === cb?.dx &&
+    ca?.dy === cb?.dy &&
+    ca?.zoom === cb?.zoom &&
+    ca?.rotate === cb?.rotate
+  );
 }
 
 export interface ApplyCaptionOpsResult {
@@ -499,6 +553,7 @@ export function applyCaptionOps(
   let words: CaptionWord[] = [...(current.words ?? [])];
   let mode: 'none' | 'words' = current.mode;
   let stylePreset = current.stylePreset;
+  let look: CaptionLook | undefined = current.look ? { ...current.look } : undefined;
   let firstChangedTime: number | undefined;
   let redundantCount = 0;
   let redundantReason: string | undefined;
@@ -536,6 +591,40 @@ export function applyCaptionOps(
         redundantReason = 'the captions already use that style';
       }
       stylePreset = nextPreset === 'm-white-lower' ? 'default' : nextPreset;
+    } else if (op.op === 'set_look') {
+      const prevLook = look ? { ...look } : undefined;
+      const working: CaptionLook = look ? { ...look } : {};
+      if (op.reset) {
+        for (const key of op.reset) {
+          if (key === 'font') delete working.font;
+          else if (key === 'anim') delete working.anim;
+          else if (key === 'outline') delete working.outline;
+          else if (key === 'box') delete working.box;
+          else if (key === 'basic') {
+            delete working.dx;
+            delete working.dy;
+            delete working.zoom;
+            delete working.rotate;
+          }
+        }
+      }
+      if (op.patch !== undefined) {
+        const checkedPatch = CaptionLookSchema.safeParse(op.patch);
+        if (!checkedPatch.success) {
+          return {
+            ok: false,
+            captions: current,
+            error: checkedPatch.error.issues[0]?.message || 'Invalid caption look settings.',
+          };
+        }
+        Object.assign(working, checkedPatch.data);
+      }
+      const nextLook = cleanCaptionLook(working);
+      if (stableLookEqual(prevLook, nextLook)) {
+        redundantCount += 1;
+        redundantReason = 'the captions already use that look';
+      }
+      look = nextLook;
     } else if (op.op === 'replace') {
       const idx = op.lineIndex ?? -1;
       const lines = groupCaptionLines(words);
@@ -602,10 +691,12 @@ export function applyCaptionOps(
     }
   }
 
+  const cleanedLook = cleanCaptionLook(look);
   const next: Captions = {
     mode,
     words,
     ...(stylePreset ? { stylePreset } : {}),
+    ...(cleanedLook ? { look: cleanedLook } : {}),
   };
   const check = CaptionsSchema.safeParse(next);
   if (!check.success) {

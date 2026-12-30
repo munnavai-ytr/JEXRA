@@ -1,4 +1,4 @@
-import { clamp, ease, type FrameCaptionWord } from '@/lib/engine';
+import { clamp, ease, type CaptionLook, type FrameCaptionWord } from '@/lib/engine';
 
 export interface CaptionPreset {
   fontFamily: string;
@@ -31,6 +31,65 @@ export type CaptionColor = (typeof CAPTION_COLORS)[number];
 
 export const CAPTION_POSITIONS = ['top', 'middle', 'lower', 'bottom'] as const;
 export type CaptionPosition = (typeof CAPTION_POSITIONS)[number];
+
+export const CAPTION_FONTS = ['standard', 'modern', 'clean', 'light'] as const;
+export type CaptionFontId = (typeof CAPTION_FONTS)[number];
+
+export const CAPTION_ANIMS = ['pop', 'fade', 'rise', 'none'] as const;
+export type CaptionAnimId = (typeof CAPTION_ANIMS)[number];
+
+export const CAPTION_OUTLINES = ['none', 'thin', 'normal', 'thick'] as const;
+export type CaptionOutlineId = (typeof CAPTION_OUTLINES)[number];
+
+export const CAPTION_BOXES = ['none', 'dark', 'light', 'yellow'] as const;
+export type CaptionBoxId = (typeof CAPTION_BOXES)[number];
+
+export interface CaptionFontSpec {
+  id: CaptionFontId;
+  label: string;
+  fontFamily: string;
+  fontWeight: number;
+}
+
+export const CAPTION_FONT_SPECS: Record<CaptionFontId, CaptionFontSpec> = {
+  standard: {
+    id: 'standard',
+    label: 'Standard',
+    fontFamily: CAPTION_FONT_STACK,
+    fontWeight: 800,
+  },
+  modern: {
+    id: 'modern',
+    label: 'Modern',
+    fontFamily: '"Montserrat","Noto Sans Bengali","Hind Siliguri",system-ui,sans-serif',
+    fontWeight: 700,
+  },
+  clean: {
+    id: 'clean',
+    label: 'Clean',
+    fontFamily: '"Noto Sans Bengali","Hind Siliguri","Inter","Segoe UI",system-ui,sans-serif',
+    fontWeight: 600,
+  },
+  light: {
+    id: 'light',
+    label: 'Light',
+    fontFamily: '"Noto Sans Bengali","Montserrat",system-ui,sans-serif',
+    fontWeight: 400,
+  },
+};
+
+export const CAPTION_OUTLINE_RATIOS: Record<CaptionOutlineId, number> = {
+  none: 0,
+  thin: 0.06,
+  normal: 0.12,
+  thick: 0.2,
+};
+
+export const CAPTION_BOX_COLORS: Record<Exclude<CaptionBoxId, 'none'>, string> = {
+  dark: 'rgba(0,0,0,0.6)',
+  light: 'rgba(255,255,255,0.88)',
+  yellow: '#fde047',
+};
 
 export interface CaptionStyleSpec {
   size: CaptionSize;
@@ -221,6 +280,274 @@ export function captionPopScale(
   return startScale + (1 - startScale) * k;
 }
 
+export interface CaptionTextMeasureResult {
+  width: number;
+  actualBoundingBoxAscent?: number;
+  actualBoundingBoxDescent?: number;
+}
+
+export type CaptionTextMeasurer = (
+  fontCss: string,
+  text: string
+) => CaptionTextMeasureResult | number;
+
+export interface CaptionLayout {
+  cx: number;
+  cy: number;
+  fontCss: string;
+  fontPx: number;
+  textW: number;
+  textH: number;
+  boxW: number;
+  boxH: number;
+  rotationRad: number;
+  zoom: number;
+}
+
+function toMeasureResult(raw: CaptionTextMeasureResult | number): CaptionTextMeasureResult {
+  if (typeof raw === 'number') {
+    return { width: Number.isFinite(raw) ? Math.max(0, raw) : 0 };
+  }
+  return raw && typeof raw.width === 'number'
+    ? raw
+    : { width: 0 };
+}
+
+function resolveFontConfig(preset: CaptionPreset, look?: CaptionLook): {
+  fontFamily: string;
+  fontWeight: number;
+} {
+  if (!look?.font || !Object.prototype.hasOwnProperty.call(CAPTION_FONT_SPECS, look.font)) {
+    return { fontFamily: preset.fontFamily, fontWeight: preset.fontWeight };
+  }
+  const fontSpec = CAPTION_FONT_SPECS[look.font];
+  return { fontFamily: fontSpec.fontFamily, fontWeight: fontSpec.fontWeight };
+}
+
+function fitFontSizeAndCaptureMetrics(
+  measure: CaptionTextMeasurer,
+  fontWeight: number,
+  fontFamily: string,
+  text: string,
+  basePx: number,
+  maxWidthPx: number,
+  needBoxMetrics: boolean
+): { fontPx: number; fontCss: string; metrics: CaptionTextMeasureResult } {
+  const minPx = 10;
+  let lastMetrics: CaptionTextMeasureResult = { width: 0 };
+  let lastMeasuredPx = -1;
+  let lastFontCss = `${fontWeight} ${Math.max(minPx, basePx).toFixed(2)}px ${fontFamily}`;
+
+  const measurePx = (px: number): number => {
+    const css = `${fontWeight} ${px.toFixed(2)}px ${fontFamily}`;
+    lastFontCss = css;
+    lastMeasuredPx = px;
+    lastMetrics = toMeasureResult(measure(css, text));
+    return lastMetrics.width;
+  };
+
+  if (!text) {
+    const px = Math.max(minPx, basePx);
+    return {
+      fontPx: px,
+      fontCss: `${fontWeight} ${px.toFixed(2)}px ${fontFamily}`,
+      metrics: { width: 0 },
+    };
+  }
+
+  let size = Math.max(minPx, basePx);
+  const measured = measurePx(size);
+  if (measured > maxWidthPx && measured > 0) {
+    size = Math.max(minPx, size * (maxWidthPx / measured));
+    let safety = 0;
+    while (size > minPx && measurePx(size) > maxWidthPx && safety < 6) {
+      size = Math.max(minPx, size * 0.94);
+      safety += 1;
+    }
+  }
+
+  const finalCss = `${fontWeight} ${size.toFixed(2)}px ${fontFamily}`;
+  if (needBoxMetrics && (lastMeasuredPx !== size || lastFontCss !== finalCss)) {
+    lastMetrics = toMeasureResult(measure(finalCss, text));
+  }
+
+  return { fontPx: size, fontCss: finalCss, metrics: lastMetrics };
+}
+
+function computeCaptionLayoutInternal(
+  measure: CaptionTextMeasurer,
+  text: string,
+  width: number,
+  height: number,
+  presetName: string | undefined,
+  look: CaptionLook | undefined,
+  needBoxMetrics: boolean
+): CaptionLayout {
+  const preset = getCaptionPreset(presetName);
+  const { fontFamily, fontWeight } = resolveFontConfig(preset, look);
+  const basePx = height * preset.baseHeightRatio;
+  const maxWidthPx = width * preset.maxWidthRatio;
+
+  const { fontPx, fontCss, metrics } = fitFontSizeAndCaptureMetrics(
+    measure,
+    fontWeight,
+    fontFamily,
+    text,
+    basePx,
+    maxWidthPx,
+    needBoxMetrics
+  );
+
+  const textW = Math.max(0, Number.isFinite(metrics.width) ? metrics.width : 0);
+  const asc = metrics.actualBoundingBoxAscent;
+  const desc = metrics.actualBoundingBoxDescent;
+  const textH =
+    typeof asc === 'number' &&
+    typeof desc === 'number' &&
+    Number.isFinite(asc) &&
+    Number.isFinite(desc) &&
+    asc + desc > 0
+      ? asc + desc
+      : fontPx * 1.15;
+
+  const boxW = textW + fontPx * 0.7;
+  const boxH = textH + fontPx * 0.4;
+
+  const dx = look?.dx !== undefined && Number.isFinite(look.dx) ? clamp(look.dx, -0.45, 0.45) : 0;
+  const dy = look?.dy !== undefined && Number.isFinite(look.dy) ? clamp(look.dy, -0.45, 0.45) : 0;
+  const cx = dx === 0 ? width * 0.5 : clamp(width * (0.5 + dx), width * 0.05, width * 0.95);
+  const cy =
+    dy === 0
+      ? height * preset.yRatio
+      : clamp(height * (preset.yRatio + dy), height * 0.05, height * 0.95);
+
+  const zoom =
+    look?.zoom !== undefined && Number.isFinite(look.zoom) ? clamp(look.zoom, 0.5, 2.0) : 1;
+  const rotateDeg =
+    look?.rotate !== undefined && Number.isFinite(look.rotate) ? clamp(look.rotate, -45, 45) : 0;
+  const rotationRad = rotateDeg === 0 ? 0 : (rotateDeg * Math.PI) / 180;
+
+  return {
+    cx,
+    cy,
+    fontCss,
+    fontPx,
+    textW,
+    textH,
+    boxW,
+    boxH,
+    rotationRad,
+    zoom,
+  };
+}
+
+/**
+ * Pure shared caption layout calculator used by both `drawCaptions` and the
+ * editor's on-video box overlay so text position, fitted size, box bounds,
+ * zoom, and rotation stay aligned.
+ */
+export function computeCaptionLayout(
+  measure: CaptionTextMeasurer,
+  text: string,
+  width: number,
+  height: number,
+  presetName?: string,
+  look?: CaptionLook
+): CaptionLayout {
+  return computeCaptionLayoutInternal(measure, text, width, height, presetName, look, true);
+}
+
+export interface CaptionFontFaceLoader {
+  load?: (font: string) => Promise<unknown>;
+  ready?: Promise<unknown>;
+}
+
+/**
+ * Returns font descriptor strings to preload for the active caption font.
+ */
+export function getCaptionFontRequests(look?: CaptionLook): string[] {
+  const fontId: CaptionFontId =
+    look?.font && Object.prototype.hasOwnProperty.call(CAPTION_FONT_SPECS, look.font)
+      ? look.font
+      : 'standard';
+  const weight = CAPTION_FONT_SPECS[fontId].fontWeight;
+
+  const requests = [`${weight} 32px "Noto Sans Bengali"`];
+  if (fontId === 'modern' || fontId === 'light') {
+    requests.push(`${weight} 32px "Montserrat"`);
+  } else if (fontId === 'clean') {
+    requests.push(`${weight} 32px "Inter"`);
+  }
+  return requests;
+}
+
+/**
+ * Preloads the web fonts needed for caption rendering (Montserrat / Noto Sans Bengali).
+ * Safe to call in SSR or headless tests (resolves immediately when no FontFaceSet is passed).
+ */
+export async function ensureCaptionFontsLoaded(
+  look?: CaptionLook,
+  fonts?: CaptionFontFaceLoader | null
+): Promise<void> {
+  if (!fonts) return;
+
+  const loads: Promise<unknown>[] = [];
+  if (typeof fonts.load === 'function') {
+    for (const req of getCaptionFontRequests(look)) {
+      loads.push(fonts.load(req));
+    }
+  }
+  try {
+    if (loads.length > 0) {
+      await Promise.allSettled(loads);
+    }
+    if (fonts.ready) {
+      await fonts.ready;
+    }
+  } catch {
+    // Ignore font loading errors on offline/headless devices
+  }
+}
+
+function drawRoundedRectPath(
+  ctx: Pick<
+    CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+    'beginPath' | 'moveTo' | 'lineTo' | 'quadraticCurveTo' | 'closePath'
+  >,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+): void {
+  const rad = Math.max(0, Math.min(r, w * 0.5, h * 0.5));
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
+}
+
+export function resolveCaptionStrokeRatio(
+  preset: CaptionPreset,
+  look?: CaptionLook
+): number {
+  if (look?.outline && Object.prototype.hasOwnProperty.call(CAPTION_OUTLINE_RATIOS, look.outline)) {
+    return CAPTION_OUTLINE_RATIOS[look.outline];
+  }
+  const box: CaptionBoxId = look?.box ?? 'none';
+  if ((box === 'light' || box === 'yellow') && preset.fillColor.toLowerCase() === '#ffffff') {
+    return 0;
+  }
+  return preset.strokeWidthRatio;
+}
+
 /**
  * Draws active caption word onto a 2D canvas context.
  * Defaults to clearing the canvas (`clear !== false`) for Preview overlay canvases;
@@ -229,9 +556,15 @@ export function captionPopScale(
 export function drawCaptions(
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   words: readonly FrameCaptionWord[] | undefined,
-  opts: { width: number; height: number; preset?: string; clear?: boolean }
+  opts: {
+    width: number;
+    height: number;
+    preset?: string;
+    clear?: boolean;
+    look?: CaptionLook;
+  }
 ): void {
-  const { width, height, clear = true } = opts;
+  const { width, height, clear = true, look } = opts;
   if (clear !== false) {
     ctx.clearRect(0, 0, width, height);
   }
@@ -241,8 +574,11 @@ export function drawCaptions(
   if (!active || !active.text) return;
 
   const preset = getCaptionPreset(opts.preset);
-  const basePx = height * preset.baseHeightRatio;
-  const maxWidthPx = width * preset.maxWidthRatio;
+  const box: CaptionBoxId =
+    look?.box && Object.prototype.hasOwnProperty.call(CAPTION_BOX_COLORS, look.box)
+      ? look.box
+      : 'none';
+  const hasBox = box !== 'none';
 
   ctx.save();
   ctx.direction = 'inherit';
@@ -251,29 +587,77 @@ export function drawCaptions(
   ctx.lineJoin = 'round';
   ctx.miterLimit = 2;
 
-  const fontPx = fitFontSize(
-    (px) => {
-      ctx.font = `${preset.fontWeight} ${px.toFixed(2)}px ${preset.fontFamily}`;
-      return ctx.measureText(active.text).width;
+  const layout = computeCaptionLayoutInternal(
+    (fontCss, text) => {
+      ctx.font = fontCss;
+      return ctx.measureText(text);
     },
     active.text,
-    basePx,
-    maxWidthPx
+    width,
+    height,
+    opts.preset,
+    look,
+    hasBox
   );
 
-  ctx.font = `${preset.fontWeight} ${fontPx.toFixed(2)}px ${preset.fontFamily}`;
-  const scale = captionPopScale(active.progress, preset.popWindow, preset.popStartScale);
-  const cx = width * 0.5;
-  const cy = height * preset.yRatio;
+  ctx.font = layout.fontCss;
 
-  ctx.translate(cx, cy);
-  ctx.scale(scale, scale);
+  const p = clamp(active.progress, 0, 1);
+  const anim: CaptionAnimId =
+    look?.anim && (CAPTION_ANIMS as readonly string[]).includes(look.anim)
+      ? look.anim
+      : 'pop';
 
-  ctx.lineWidth = Math.max(1, fontPx * preset.strokeWidthRatio);
+  let animScale = 1;
+  let alpha = 1;
+  let riseOffsetY = 0;
+
+  if (anim === 'pop') {
+    animScale = captionPopScale(p, preset.popWindow, preset.popStartScale);
+  } else if (anim === 'fade') {
+    alpha = p >= 0.25 ? 1 : clamp(p / 0.25, 0, 1);
+  } else if (anim === 'rise') {
+    const u = p >= 0.3 ? 1 : clamp(p / 0.3, 0, 1);
+    const k = ease('outCubic', u);
+    alpha = k;
+    riseOffsetY = 0.35 * layout.fontPx * (1 - k);
+  }
+
+  const totalScale = animScale * layout.zoom;
+
+  ctx.translate(layout.cx, layout.cy);
+  if (layout.rotationRad !== 0) {
+    ctx.rotate(layout.rotationRad);
+  }
+  ctx.scale(totalScale, totalScale);
+  if (riseOffsetY !== 0) {
+    ctx.translate(0, riseOffsetY);
+  }
+  if (alpha !== 1) {
+    ctx.globalAlpha = (typeof ctx.globalAlpha === 'number' ? ctx.globalAlpha : 1) * alpha;
+  }
+
+  if (hasBox) {
+    ctx.fillStyle = CAPTION_BOX_COLORS[box];
+    drawRoundedRectPath(
+      ctx,
+      -layout.boxW * 0.5,
+      -layout.boxH * 0.5,
+      layout.boxW,
+      layout.boxH,
+      layout.fontPx * 0.3
+    );
+    ctx.fill();
+  }
+
+  const strokeRatio = resolveCaptionStrokeRatio(preset, look);
+  ctx.lineWidth = Math.max(1, layout.fontPx * strokeRatio);
   ctx.strokeStyle = preset.strokeColor;
   ctx.fillStyle = preset.fillColor;
 
-  ctx.strokeText(active.text, 0, 0);
+  if (strokeRatio > 0) {
+    ctx.strokeText(active.text, 0, 0);
+  }
   ctx.fillText(active.text, 0, 0);
   ctx.restore();
 }

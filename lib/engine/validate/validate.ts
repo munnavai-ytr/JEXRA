@@ -7,6 +7,7 @@ import {
   SPEC_BOUNDS,
   VideoSpecSchema,
   type Behavior,
+  type CaptionLook,
   type Ease,
   type EffectUse,
   type Scene,
@@ -80,6 +81,98 @@ const VALID_EASES = new Set([
   'outBounce',
   'step',
 ]);
+
+const CAPTION_LOOK_FONTS = new Set(['standard', 'modern', 'clean', 'light']);
+const CAPTION_LOOK_ANIMS = new Set(['pop', 'fade', 'rise', 'none']);
+const CAPTION_LOOK_OUTLINES = new Set(['none', 'thin', 'normal', 'thick']);
+const CAPTION_LOOK_BOXES = new Set(['none', 'dark', 'light', 'yellow']);
+
+function sanitizeCaptionLookNum(
+  raw: unknown,
+  min: number,
+  max: number,
+  label: string,
+  fixed: string[]
+): number | undefined {
+  if (raw === undefined) return undefined;
+  let num = Number.NaN;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    num = raw;
+  } else if (typeof raw === 'string' && raw.trim() !== '') {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      num = parsed;
+      fixed.push(`Coerced numeric string for ${label}`);
+    }
+  }
+  if (!Number.isFinite(num)) {
+    fixed.push(`Dropped invalid ${label}`);
+    return undefined;
+  }
+  const clamped = clamp(num, min, max);
+  if (clamped !== num) {
+    fixed.push(`Clamped ${label} to ${clamped}`);
+  }
+  return roundNum(clamped, 4);
+}
+
+function sanitizeCaptionLook(
+  raw: unknown,
+  fixed: string[]
+): CaptionLook | undefined {
+  if (raw === undefined) return undefined;
+  if (!isRecord(raw)) {
+    fixed.push('Dropped invalid captions.look');
+    return undefined;
+  }
+  stripUnknownKeys(
+    raw,
+    ['font', 'anim', 'outline', 'box', 'dx', 'dy', 'zoom', 'rotate'],
+    'captions.look',
+    fixed
+  );
+  const out: CaptionLook = {};
+
+  if (raw.font !== undefined) {
+    if (typeof raw.font === 'string' && CAPTION_LOOK_FONTS.has(raw.font)) {
+      out.font = raw.font as CaptionLook['font'];
+    } else {
+      fixed.push('Dropped invalid captions.look.font');
+    }
+  }
+  if (raw.anim !== undefined) {
+    if (typeof raw.anim === 'string' && CAPTION_LOOK_ANIMS.has(raw.anim)) {
+      out.anim = raw.anim as CaptionLook['anim'];
+    } else {
+      fixed.push('Dropped invalid captions.look.anim');
+    }
+  }
+  if (raw.outline !== undefined) {
+    if (typeof raw.outline === 'string' && CAPTION_LOOK_OUTLINES.has(raw.outline)) {
+      out.outline = raw.outline as CaptionLook['outline'];
+    } else {
+      fixed.push('Dropped invalid captions.look.outline');
+    }
+  }
+  if (raw.box !== undefined) {
+    if (typeof raw.box === 'string' && CAPTION_LOOK_BOXES.has(raw.box)) {
+      out.box = raw.box as CaptionLook['box'];
+    } else {
+      fixed.push('Dropped invalid captions.look.box');
+    }
+  }
+
+  const dx = sanitizeCaptionLookNum(raw.dx, -0.45, 0.45, 'captions.look.dx', fixed);
+  if (dx !== undefined) out.dx = dx;
+  const dy = sanitizeCaptionLookNum(raw.dy, -0.45, 0.45, 'captions.look.dy', fixed);
+  if (dy !== undefined) out.dy = dy;
+  const zoom = sanitizeCaptionLookNum(raw.zoom, 0.5, 2.0, 'captions.look.zoom', fixed);
+  if (zoom !== undefined) out.zoom = zoom;
+  const rotate = sanitizeCaptionLookNum(raw.rotate, -45, 45, 'captions.look.rotate', fixed);
+  if (rotate !== undefined) out.rotate = rotate;
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return Boolean(v && typeof v === 'object' && !Array.isArray(v));
@@ -1406,7 +1499,7 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
   // 5. Captions (normalised strictly after meta.durationSec is final)
   const rcap = isRecord(root.captions) ? root.captions : {};
   if (isRecord(root.captions)) {
-    stripUnknownKeys(rcap, ['mode', 'words', 'stylePreset'], 'captions', fixed);
+    stripUnknownKeys(rcap, ['mode', 'words', 'stylePreset', 'look'], 'captions', fixed);
   } else if (root.captions !== undefined) {
     fixed.push('Replaced invalid captions with defaults');
   }
@@ -1426,6 +1519,10 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
     } else {
       fixed.push('Dropped invalid captions.stylePreset');
     }
+  }
+  const cleanLook = sanitizeCaptionLook(rcap.look, fixed);
+  if (cleanLook) {
+    captions.look = cleanLook;
   }
   if (rcap.words !== undefined && !Array.isArray(rcap.words)) {
     fixed.push('Replaced invalid captions.words with empty list');

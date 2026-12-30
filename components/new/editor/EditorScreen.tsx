@@ -1,11 +1,12 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { Film, Pause, Play, Redo2, Sparkles, Undo2, X } from 'lucide-react';
-import type { FrameState, ModuleRegistry, VideoSpec } from '@/lib/engine';
+import type { CaptionLook, FrameState, ModuleRegistry, VideoSpec } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import {
+  applyCaptionOps,
   changeKindLabel,
   type CaptionEditOp,
   type ChangeLogEntry,
@@ -21,6 +22,7 @@ import { formatTime } from '@/lib/editor/timeline';
 import type { ChangeSheetState } from '@/components/new/ChangeSheet';
 import { ConfirmBottomSheet } from '@/components/settings/SettingsPrimitives';
 import { AiEditPanel } from './AiEditPanel';
+import { CaptionBoxOverlay } from './CaptionBoxOverlay';
 import { CaptionToolBar, type CaptionToolId } from './CaptionToolBar';
 import { CaptionToolPanel } from './CaptionToolPanel';
 import { EditorTimeline, type EditorTimelineHandle } from './EditorTimeline';
@@ -238,7 +240,38 @@ export function EditorScreen({
   const [panelTimeSec, setPanelTimeSec] = useState<number>(initialTimeSec);
   const [showResetNotice, setShowResetNotice] = useState<boolean>(true);
   const [removeVoiceConfirmOpen, setRemoveVoiceConfirmOpen] = useState<boolean>(false);
+  const [lookDraft, setLookDraft] = useState<{
+    base: CaptionLook | undefined;
+    look: CaptionLook;
+  } | null>(null);
   const noticeShownOnceRef = useRef<boolean>(false);
+
+  const effectiveLook =
+    lookDraft && lookDraft.base === spec.captions.look ? lookDraft.look : spec.captions.look;
+
+  const effectiveSpec = useMemo(
+    () =>
+      effectiveLook === spec.captions.look
+        ? spec
+        : {
+            ...spec,
+            captions: {
+              ...spec.captions,
+              look: effectiveLook,
+            },
+          },
+    [spec, effectiveLook]
+  );
+
+  const activeWordAtPlayhead = useMemo(() => {
+    if (effectiveSpec.captions.mode !== 'words' || !effectiveSpec.captions.words?.length) {
+      return null;
+    }
+    const match = effectiveSpec.captions.words.find(
+      (w) => panelTimeSec >= w.t0 && panelTimeSec <= w.t1
+    );
+    return match?.text ? match.text : null;
+  }, [effectiveSpec.captions.mode, effectiveSpec.captions.words, panelTimeSec]);
 
   const safeDur = durationSec > 0 ? durationSec : 0;
   const attachedVoice = spec.audio.voice;
@@ -250,6 +283,13 @@ export function EditorScreen({
     !fixMode &&
     ((toolBarMode === 'captions' && activeCaptionTool !== null) ||
       (toolBarMode === 'voice' && effectiveVoiceTool !== null));
+  const showCaptionBoxOverlay =
+    !fixMode &&
+    toolBarMode === 'captions' &&
+    activeCaptionTool === 'basic' &&
+    !playing &&
+    !busy &&
+    activeWordAtPlayhead !== null;
 
   useEffect(() => {
     aiPanelOpenRef.current = aiPanelOpen;
@@ -381,9 +421,72 @@ export function EditorScreen({
 
   const triggerTogglePlay = useCallback(() => {
     if (forcePause || sleep) return;
+    setLookDraft(null);
     setTimelineForcePause(false);
     setPlayToggleNonce((n) => n + 1);
   }, [forcePause, sleep]);
+
+  const handlePreviewCaptionLook = useCallback(
+    (nextLook: CaptionLook) => {
+      setLookDraft({ base: spec.captions.look, look: nextLook });
+    },
+    [spec.captions.look]
+  );
+
+  const handleCaptionPanelApplyOps = useCallback(
+    (
+      ops: CaptionEditOp[],
+      summary: string,
+      opts?: { showToast?: boolean; coalesceKey?: string }
+    ) => {
+      const allSetLook = ops.length > 0 && ops.every((op) => op.op === 'set_look');
+      if (allSetLook) {
+        const previewRes = applyCaptionOps(spec.captions, ops, { durationSec: safeDur });
+        if (previewRes.ok) {
+          if ((previewRes.redundantCount ?? 0) >= ops.length) {
+            setLookDraft(null);
+            return;
+          }
+          setLookDraft({ base: spec.captions.look, look: previewRes.captions.look ?? {} });
+        } else {
+          setLookDraft(null);
+        }
+      } else {
+        setLookDraft(null);
+      }
+      onApplyCaptionOps(ops, summary, { ...opts, seek: false });
+    },
+    [spec.captions, safeDur, onApplyCaptionOps]
+  );
+
+  const handleCommitCaptionLook = useCallback(
+    (nextLook: CaptionLook) => {
+      handleCaptionPanelApplyOps(
+        [
+          {
+            op: 'set_look',
+            patch: {
+              dx: nextLook.dx ?? 0,
+              dy: nextLook.dy ?? 0,
+              zoom: nextLook.zoom ?? 1,
+              rotate: nextLook.rotate ?? 0,
+            },
+          },
+        ],
+        'Caption position',
+        { showToast: false, coalesceKey: 'caption-look' }
+      );
+    },
+    [handleCaptionPanelApplyOps]
+  );
+
+  const handleResetCaptionBasic = useCallback(() => {
+    handleCaptionPanelApplyOps(
+      [{ op: 'set_look', reset: ['basic'] }],
+      'Reset caption position',
+      { showToast: false, coalesceKey: 'caption-look' }
+    );
+  }, [handleCaptionPanelApplyOps]);
 
   const effectiveForcePause = forcePause || timelineForcePause || editingCaptionText;
 
@@ -435,7 +538,7 @@ export function EditorScreen({
           }}
         >
           <VideoPreviewPlayer
-            spec={spec}
+            spec={effectiveSpec}
             registry={registry}
             quality="medium"
             seekTo={seekTo}
@@ -454,7 +557,28 @@ export function EditorScreen({
             selectionRect={null}
             registerRegionSampler={registerRegionSampler}
             stageOverlay={
-              selection && !fixMode ? (
+              showCaptionBoxOverlay ? (
+                <CaptionBoxOverlay
+                  text={activeWordAtPlayhead}
+                  preset={effectiveSpec.captions.stylePreset}
+                  look={effectiveLook}
+                  disabled={busy}
+                  onPreviewLook={handlePreviewCaptionLook}
+                  onCommitLook={handleCommitCaptionLook}
+                  onResetBasic={handleResetCaptionBasic}
+                  onOpenEdit={() => {
+                    setLookDraft(null);
+                    setPanelTimeSec(liveTimeRef.current);
+                    if (noticeShownOnceRef.current) {
+                      setShowResetNotice(false);
+                    } else {
+                      noticeShownOnceRef.current = true;
+                    }
+                    setEditingCaptionText(false);
+                    setActiveCaptionTool('edit');
+                  }}
+                />
+              ) : selection && !fixMode ? (
                 <SelectionBox
                   rect={selection.rect}
                   disabled={busy}
@@ -678,10 +802,11 @@ export function EditorScreen({
           {toolBarMode === 'captions' && activeCaptionTool !== null && (
             <CaptionToolPanel
               tool={activeCaptionTool}
-              spec={spec}
+              spec={effectiveSpec}
               currentTimeSec={panelTimeSec}
               durationSec={safeDur}
               selectedLineIndex={selectedCaptionLine}
+              hasCaptionAtPlayhead={activeWordAtPlayhead !== null}
               disabled={busy}
               showResetNotice={showResetNotice}
               onSelectLine={(lineIdx, t0) => {
@@ -689,9 +814,8 @@ export function EditorScreen({
                 handleTimelinePauseRequest();
                 handleTimelineSeek(t0);
               }}
-              onApplyOps={(ops, summary, opts) =>
-                onApplyCaptionOps(ops, summary, { ...opts, seek: false })
-              }
+              onApplyOps={handleCaptionPanelApplyOps}
+              onPreviewLook={handlePreviewCaptionLook}
               onNotifyNoRoom={onNotifyCaptionNoRoom}
               onEditingTextChange={setEditingCaptionText}
             />
@@ -716,16 +840,19 @@ export function EditorScreen({
               captionsActive={false}
               voiceActive={activeToolSheet === 'voice'}
               onOpenCaptions={() => {
+                setLookDraft(null);
                 setPanelTimeSec(liveTimeRef.current);
                 setActiveVoiceTool(null);
                 setToolBarMode('captions');
               }}
               onOpenVoice={() => {
+                setLookDraft(null);
                 setActiveCaptionTool(null);
                 setEditingCaptionText(false);
                 setToolBarMode('voice');
               }}
               onOpenFix={() => {
+                setLookDraft(null);
                 setToolBarMode('main');
                 setActiveCaptionTool(null);
                 setActiveVoiceTool(null);
@@ -744,11 +871,13 @@ export function EditorScreen({
                 if (activeCaptionTool === 'edit' && noticeShownOnceRef.current) {
                   setShowResetNotice(false);
                 }
+                setLookDraft(null);
                 setActiveCaptionTool(null);
                 setEditingCaptionText(false);
                 setToolBarMode('main');
               }}
               onSelectTool={(nextTool) => {
+                setLookDraft(null);
                 setPanelTimeSec(liveTimeRef.current);
                 if (activeCaptionTool === 'edit' && nextTool !== 'edit' && noticeShownOnceRef.current) {
                   setShowResetNotice(false);
@@ -764,6 +893,7 @@ export function EditorScreen({
                 setActiveCaptionTool((cur) => (cur === nextTool ? null : nextTool));
               }}
               onToggleVisible={() => {
+                setLookDraft(null);
                 const nextMode = captionsVisible ? 'none' : 'words';
                 onApplyCaptionOps(
                   [{ op: 'mode', mode: nextMode }],
