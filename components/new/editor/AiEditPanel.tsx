@@ -6,20 +6,15 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
-  type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
-  Camera,
-  Captions,
+  ArrowUp,
   Check,
-  Info,
-  Moon,
+  ChevronLeft,
   ScanSearch,
-  Send,
-  Sparkles,
-  Trash2,
+  Square,
+  SquarePen,
   Undo2,
-  Wand2,
   X,
 } from 'lucide-react';
 import {
@@ -33,7 +28,7 @@ import {
 import type { ChangeSheetState } from '@/components/new/ChangeSheet';
 import { ChangeSteps } from '@/components/new/ChangeSteps';
 import { PlanErrorCard } from '@/components/new/PlanErrorCard';
-import { AiEditProgress } from './AiEditProgress';
+import { AiEditStatus } from './AiEditStatus';
 
 const FIXED_STARTER_CHIPS: readonly EditSuggestionChip[] = [
   { id: 'starter-night', label: 'Make scene 3 night', prompt: 'Make scene 3 night' },
@@ -47,19 +42,6 @@ const FIXED_STARTER_CHIPS: readonly EditSuggestionChip[] = [
 
 const UNSUPPORTED_HELPER_LINE =
   'I can help with scene look, camera, lighting, captions and voice timing/volume.';
-
-function renderSuggestionIcon(chipId: string) {
-  if (chipId === 'starter-night') {
-    return <Moon className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />;
-  }
-  if (chipId === 'starter-camera') {
-    return <Camera className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />;
-  }
-  if (chipId === 'starter-captions') {
-    return <Captions className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />;
-  }
-  return <Wand2 className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />;
-}
 
 interface AiEditPanelProps {
   open: boolean;
@@ -121,23 +103,19 @@ export function AiEditPanel({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const localTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const nearBottomRef = useRef<boolean>(true);
-  const dragStartRef = useRef<{ y: number; t: number } | null>(null);
   const applyingStartedAtRef = useRef<number | null>(null);
 
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [clarifyFreeText, setClarifyFreeText] = useState('');
   const [expandedForNonce, setExpandedForNonce] = useState<number | null>(null);
-  const [dragY, setDragY] = useState(0);
-  const [dragging, setDragging] = useState(false);
   const [applyingStartedAt, setApplyingStartedAt] = useState<number | null>(null);
+  const [liveStatusText, setLiveStatusText] = useState<string>('');
   const [vp, setVp] = useState<{
     isDesktop: boolean;
     keyboardOffset: number;
-    vvHeight: number | null;
   }>({
     isDesktop: false,
     keyboardOffset: 0,
-    vvHeight: null,
   });
 
   // Track applying start time while mounted so elapsed timer survives close/reopen
@@ -189,14 +167,13 @@ export function AiEditPanel({
       const isDesktop = mq.matches;
       const visual = window.visualViewport;
       if (isDesktop || !visual) {
-        setVp({ isDesktop, keyboardOffset: 0, vvHeight: null });
+        setVp({ isDesktop, keyboardOffset: 0 });
         return;
       }
       const kb = Math.max(0, Math.round(window.innerHeight - (visual.height + visual.offsetTop)));
       setVp({
         isDesktop: false,
         keyboardOffset: kb,
-        vvHeight: Math.round(visual.height),
       });
     };
 
@@ -226,12 +203,12 @@ export function AiEditPanel({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
-  // Auto-size textarea 1-4 lines
+  // Auto-size textarea up to ~6 lines
   useEffect(() => {
     const el = localTextareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    const nextH = Math.min(104, Math.max(40, el.scrollHeight));
+    const nextH = Math.min(144, Math.max(40, el.scrollHeight));
     el.style.height = `${nextH}px`;
   }, [draft, open]);
 
@@ -248,13 +225,13 @@ export function AiEditPanel({
     return () => window.cancelAnimationFrame(raf);
   }, [autoFocusNonce, open]);
 
-  // Smart auto-scroll: stick to bottom only when near bottom
+  // Smart auto-scroll: stick to bottom when near bottom and on active progress updates
   useEffect(() => {
     if (!open) return;
     const el = scrollRef.current;
     if (!el || !nearBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [open, items.length, activeState?.phase, confirmClearOpen]);
+  }, [open, items.length, activeState?.phase, liveStatusText, confirmClearOpen]);
 
   // Reset transient clarify input whenever leaving clarify phase
   useEffect(() => {
@@ -264,43 +241,22 @@ export function AiEditPanel({
 
   if (!open) return null;
 
-  // Identify latest proposal & latest pending proposal
+  // Identify latest pending proposal
   let livePendingProposalId: string | null = null;
-  let latestProposalStatus: ChatAiProposalItem['status'] | null = null;
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const entry = items[i];
-    if (entry.role === 'ai' && entry.kind === 'proposal') {
-      if (latestProposalStatus === null) {
-        latestProposalStatus = entry.status;
-      }
-      if (livePendingProposalId === null && entry.status === 'pending') {
-        livePendingProposalId = entry.id;
-      }
-    }
-    if (latestProposalStatus !== null && livePendingProposalId !== null) {
+    if (entry.role === 'ai' && entry.kind === 'proposal' && entry.status === 'pending') {
+      livePendingProposalId = entry.id;
       break;
     }
   }
 
-  const headerStatus: 'Working' | 'Done' | 'Ready' =
-    activeState?.phase === 'routing' || activeState?.phase === 'applying'
-      ? 'Working'
-      : !activeState && latestProposalStatus === 'applied'
-        ? 'Done'
-        : 'Ready';
-
-  const statusPillClass =
-    headerStatus === 'Working'
-      ? 'bg-[var(--jx-accent)]/15 border border-[var(--jx-accent)]/30 text-[var(--jx-accent)]'
-      : headerStatus === 'Done'
-        ? 'bg-emerald-500/15 border border-emerald-500/30 text-emerald-400'
-        : 'bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text-3)]';
-
+  const isAiWorking =
+    activeState?.phase === 'routing' || activeState?.phase === 'applying';
   const inputLocked =
     busy ||
     Boolean(disabledEditReason) ||
-    activeState?.phase === 'routing' ||
-    activeState?.phase === 'applying';
+    isAiWorking;
   const focusKey = autoFocusNonce ?? -1;
   const isCompact =
     Boolean(selection) && !activeState && !busy && expandedForNonce !== focusKey;
@@ -322,41 +278,6 @@ export function AiEditPanel({
       submitDraft();
     }
   };
-
-  const handleDragStart = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (vp.isDesktop) return;
-    dragStartRef.current = { y: e.clientY, t: performance.now() };
-    setDragging(true);
-    e.currentTarget.setPointerCapture?.(e.pointerId);
-  };
-
-  const handleDragMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!dragStartRef.current) return;
-    setDragY(Math.max(0, e.clientY - dragStartRef.current.y));
-  };
-
-  const handleDragEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const start = dragStartRef.current;
-    dragStartRef.current = null;
-    if (!start) {
-      setDragging(false);
-      setDragY(0);
-      return;
-    }
-    const dy = Math.max(0, e.clientY - start.y);
-    const dt = Math.max(1, performance.now() - start.t);
-    const vel = dy / dt;
-    setDragging(false);
-    setDragY(0);
-    if (dy > 64 || vel > 0.45) {
-      onClose();
-    }
-  };
-
-  const phoneMaxHeight =
-    !vp.isDesktop && vp.keyboardOffset > 0 && vp.vvHeight !== null
-      ? `${Math.max(220, Math.min(Math.round(vp.vvHeight * 0.48), vp.vvHeight - 96))}px`
-      : '48dvh';
 
   const renderProposalStatus = (item: ChatAiProposalItem, isLivePending: boolean) => {
     if (isLivePending && activeState?.phase === 'confirm' && !activeState.plan.blocked) {
@@ -385,25 +306,7 @@ export function AiEditPanel({
     }
 
     if (isLivePending && activeState?.phase === 'applying') {
-      return (
-        <div className="space-y-2.5 pt-0.5">
-          <AiEditProgress
-            steps={activeState.steps}
-            activeStepIndex={activeState.activeStepIndex}
-            completedSteps={activeState.completedSteps}
-            statusDetail={activeState.statusDetail}
-            retryNotice={activeState.retryNotice}
-            startedAt={applyingStartedAt}
-          />
-          <button
-            type="button"
-            onClick={onCancelActive}
-            className="jx-ai-tap w-full h-9 rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-          >
-            Cancel
-          </button>
-        </div>
-      );
+      return null;
     }
 
     if (item.status === 'applied') {
@@ -466,13 +369,20 @@ export function AiEditPanel({
   };
 
   const hasConversation = items.length > 0 || activeState !== null;
+  const fullScreenPhone = !vp.isDesktop && !isCompact;
 
   return (
     <aside
       role="region"
       aria-label="AI Edit chat"
       onClick={(e) => e.stopPropagation()}
-      className="jx-ai jx-ai-panel fixed inset-x-0 z-[45] flex flex-col bg-[var(--jx-surface)] border-t border-[var(--jx-border)] rounded-t-[16px] overflow-hidden md:left-auto md:right-0 md:bottom-0 md:w-[380px] md:max-h-none md:rounded-none md:border-t-0 md:border-l"
+      className={`jx-ai jx-ai-panel fixed inset-x-0 z-[45] flex flex-col bg-[var(--jx-surface)] overflow-hidden md:left-auto md:right-0 md:bottom-0 md:w-[380px] md:border-l md:border-[var(--jx-border)] ${
+        fullScreenPhone
+          ? 'top-0'
+          : isCompact && !vp.isDesktop
+            ? 'border-t border-[var(--jx-border)]'
+            : ''
+      }`}
       style={
         vp.isDesktop
           ? {
@@ -481,67 +391,47 @@ export function AiEditPanel({
             }
           : {
               bottom: `${vp.keyboardOffset}px`,
-              maxHeight: isCompact ? 'none' : phoneMaxHeight,
-              transform: dragY > 0 ? `translate3d(0, ${dragY}px, 0)` : undefined,
-              transition: dragging ? 'none' : 'transform 180ms ease-out',
             }
       }
     >
-      {/* Mobile drag handle */}
-      <div
-        onPointerDown={handleDragStart}
-        onPointerMove={handleDragMove}
-        onPointerUp={handleDragEnd}
-        onPointerCancel={handleDragEnd}
-        className="pt-2 pb-0.5 flex justify-center cursor-grab active:cursor-grabbing touch-none md:hidden shrink-0"
+      {/* Header — 52px (+ safe-area top on full-screen phones) */}
+      <header
+        className="px-2 flex items-center justify-between gap-2 border-b border-[var(--jx-border)] shrink-0"
+        style={
+          fullScreenPhone
+            ? {
+                minHeight: 'calc(52px + env(safe-area-inset-top))',
+                paddingTop: 'env(safe-area-inset-top)',
+              }
+            : {
+                height: '52px',
+              }
+        }
       >
-        <div className="w-9 h-1 rounded-full bg-white/25" />
-      </div>
-
-      {/* Header — 52px */}
-      <header className="h-[52px] px-2 flex items-center justify-between gap-2 border-b border-[var(--jx-border)] shrink-0 relative">
-        <div className="flex items-center gap-2 min-w-0 pl-1">
-          <div className="w-7 h-7 rounded-full bg-[var(--jx-accent)]/12 border border-[var(--jx-accent)]/25 flex items-center justify-center shrink-0">
-            <Sparkles className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
-          </div>
-          <h2 className="text-[14px] font-display font-semibold text-[var(--jx-text)] leading-tight truncate">
-            AI Edit
-          </h2>
-          <span
-            className={`px-2 py-0.5 rounded-full text-[11px] font-medium leading-none shrink-0 ${statusPillClass}`}
-          >
-            {headerStatus}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-0.5 shrink-0">
-          {isCompact && (
-            <button
-              type="button"
-              onClick={() => setExpandedForNonce(focusKey)}
-              className="h-11 min-h-[44px] px-2.5 rounded-[10px] text-[12px] font-semibold text-[var(--jx-accent)] hover:bg-[var(--jx-surface-2)] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-            >
-              Show chat
-            </button>
-          )}
-          <button
-            type="button"
-            disabled={items.length === 0}
-            onClick={() => setConfirmClearOpen(true)}
-            aria-label="Clear chat"
-            className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-[10px] flex items-center justify-center text-[var(--jx-text-2)] hover:text-[#EF4444] hover:bg-[var(--jx-surface-2)] disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-          >
-            <Trash2 className="w-4 h-4" strokeWidth={1.75} />
-          </button>
+        <div className="flex items-center gap-1 min-w-0">
           <button
             type="button"
             onClick={onClose}
             aria-label="Close AI Edit"
-            className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-[10px] flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
-            <X className="w-4 h-4" strokeWidth={2} />
+            <ChevronLeft className="w-5 h-5 md:hidden" strokeWidth={2} />
+            <X className="w-4 h-4 hidden md:block" strokeWidth={2} />
           </button>
+          <h2 className="text-[15px] font-display font-semibold text-[var(--jx-text)] leading-tight truncate">
+            AI Edit
+          </h2>
         </div>
+
+        <button
+          type="button"
+          disabled={items.length === 0}
+          onClick={() => setConfirmClearOpen(true)}
+          aria-label="New chat"
+          className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] disabled:opacity-35 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+        >
+          <SquarePen className="w-4 h-4" strokeWidth={1.75} />
+        </button>
       </header>
 
       {/* Centered opaque confirm clear dialog (no blur) */}
@@ -549,19 +439,19 @@ export function AiEditPanel({
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Clear chat confirmation"
+          aria-label="Start a new chat confirmation"
           onClick={() => setConfirmClearOpen(false)}
           className="fixed inset-0 z-[60] bg-black/60 flex items-center justify-center p-4"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[320px] rounded-[14px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3"
+            className="w-full max-w-[320px] rounded-[16px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3"
           >
             <h3 className="text-[15px] font-display font-semibold text-[var(--jx-text)]">
-              Clear chat?
+              Start a new chat?
             </h3>
             <p className="text-[13px] text-[var(--jx-text-2)] leading-snug">
-              This removes the saved chat history for this video.
+              This clears the saved chat for this video.
             </p>
             <div className="grid grid-cols-2 gap-2 pt-1">
               <button
@@ -588,109 +478,97 @@ export function AiEditPanel({
 
       {/* Messages area */}
       {!isCompact && (
-      <div
-        ref={scrollRef}
-        onScroll={() => {
-          const el = scrollRef.current;
-          if (!el) return;
-          nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-        }}
-        className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-3 space-y-2.5"
-      >
-        {!hasConversation ? (
-          <div className="jx-ai-msg space-y-2.5">
-            <p className="text-[13px] text-[var(--jx-text-2)] leading-relaxed px-0.5">
-              Tell me what to change in your video.
-            </p>
-            <div className="flex flex-col gap-[6px]">
-              {displayChips.map((chip) => (
-                <button
-                  key={chip.id}
-                  type="button"
-                  disabled={inputLocked}
-                  onClick={() => {
-                    nearBottomRef.current = true;
-                    onSubmitPrompt(chip.prompt);
-                  }}
-                  className="jx-ai-tap-row w-full h-10 px-3 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] hover:border-[var(--jx-accent)]/45 text-[12px] font-medium text-[var(--jx-text)] flex items-center gap-2 text-left disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-                >
-                  {renderSuggestionIcon(chip.id)}
-                  <span className="truncate">{chip.label}</span>
-                </button>
-              ))}
+        <div
+          ref={scrollRef}
+          onScroll={() => {
+            const el = scrollRef.current;
+            if (!el) return;
+            nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+          }}
+          className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 py-4"
+        >
+          {!hasConversation ? (
+            <div className="jx-ai-msg min-h-full max-w-[720px] mx-auto w-full flex flex-col items-center justify-center pb-10">
+              <p className="text-[20px] font-display font-semibold text-[var(--jx-text)] text-center leading-snug">
+                What would you like to change?
+              </p>
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                {displayChips.map((chip) => (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    disabled={inputLocked}
+                    onClick={() => {
+                      nearBottomRef.current = true;
+                      onSubmitPrompt(chip.prompt);
+                    }}
+                    className="jx-ai-tap h-10 px-4 rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] hover:border-zinc-400 dark:hover:border-white/25 text-[13px] font-medium text-[var(--jx-text)] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
-        ) : (
-          <>
-            {items.map((item) => {
-              if (item.role === 'user') {
-                return (
-                  <div key={item.id} className="jx-ai-msg flex justify-end">
-                    <div className="max-w-[85%] rounded-[12px] bg-[var(--jx-accent)]/12 border border-[var(--jx-accent)]/25 px-3 py-2 text-[13px] text-[var(--jx-text)] leading-relaxed break-words">
-                      {item.selectionTag && (
-                        <p className="text-[11px] font-medium text-[var(--jx-accent)] mb-0.5 truncate">
-                          {item.selectionTag}
-                        </p>
-                      )}
-                      {item.text}
+          ) : (
+            <div className="max-w-[720px] mx-auto w-full space-y-5">
+              {items.map((item) => {
+                if (item.role === 'user') {
+                  return (
+                    <div key={item.id} className="jx-ai-msg flex justify-end">
+                      <div className="max-w-[85%] rounded-[18px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5 text-[15px] text-[var(--jx-text)] leading-relaxed break-words">
+                        {item.selectionTag && (
+                          <p className="text-[11.5px] font-medium text-[var(--jx-text-3)] mb-1 truncate">
+                            {item.selectionTag}
+                          </p>
+                        )}
+                        {item.text}
+                      </div>
                     </div>
-                  </div>
-                );
-              }
+                  );
+                }
 
-              if (item.kind === 'text') {
-                return (
-                  <div key={item.id} className="jx-ai-msg flex items-start gap-2">
-                    <div className="w-5 h-5 rounded-full bg-[var(--jx-accent)]/10 border border-[var(--jx-accent)]/20 flex items-center justify-center shrink-0 mt-0.5">
-                      <Sparkles className="w-3 h-3 text-[var(--jx-accent)]" />
-                    </div>
-                    <div className="flex-1 min-w-0 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2.5 text-[13px] text-[var(--jx-text)] leading-relaxed break-words">
-                      {item.text}
-                    </div>
-                  </div>
-                );
-              }
-
-              if (item.kind === 'notice') {
-                return (
-                  <div key={item.id} className="jx-ai-msg flex items-start gap-2">
-                    <div className="w-5 h-5 rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0 mt-0.5">
-                      <Info
-                        className={`w-3 h-3 ${
-                          item.tone === 'warn' ? 'text-amber-500' : 'text-[var(--jx-text-2)]'
-                        }`}
-                      />
-                    </div>
+                if (item.kind === 'text') {
+                  return (
                     <div
-                      className={`flex-1 min-w-0 rounded-[12px] px-3 py-2.5 text-[13px] leading-relaxed ${
-                        item.tone === 'warn'
-                          ? 'bg-amber-500/10 border border-amber-500/30 text-[var(--jx-text)]'
-                          : 'bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text-2)]'
-                      }`}
+                      key={item.id}
+                      className="jx-ai-msg w-full text-[15px] text-[var(--jx-text)] leading-relaxed whitespace-pre-wrap break-words"
                     >
                       {item.text}
                     </div>
-                  </div>
-                );
-              }
+                  );
+                }
 
-              // proposal card
-              const isLivePending =
-                item.id === livePendingProposalId &&
-                (activeState?.phase === 'confirm' || activeState?.phase === 'applying');
+                if (item.kind === 'notice') {
+                  return (
+                    <p
+                      key={item.id}
+                      className={`jx-ai-msg text-[13px] leading-relaxed ${
+                        item.tone === 'warn'
+                          ? 'text-[var(--jx-accent)]'
+                          : 'text-[var(--jx-text-3)]'
+                      }`}
+                    >
+                      {item.text}
+                    </p>
+                  );
+                }
 
-              return (
-                <div key={item.id} className="jx-ai-msg flex items-start gap-2">
-                  <div className="w-5 h-5 rounded-full bg-[var(--jx-accent)]/10 border border-[var(--jx-accent)]/20 flex items-center justify-center shrink-0 mt-0.5">
-                    <Sparkles className="w-3 h-3 text-[var(--jx-accent)]" />
-                  </div>
-                  <div className="flex-1 min-w-0 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3 space-y-2.5">
-                    <div className="space-y-0.5">
-                      <p className="text-[13px] font-semibold text-[var(--jx-text)] leading-snug">
+                // proposal card
+                const isLivePending =
+                  item.id === livePendingProposalId &&
+                  (activeState?.phase === 'confirm' || activeState?.phase === 'applying');
+
+                return (
+                  <div
+                    key={item.id}
+                    className="jx-ai-msg rounded-[16px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3.5 space-y-2.5"
+                  >
+                    <div className="space-y-1">
+                      <p className="text-[14px] font-semibold text-[var(--jx-text)] leading-snug">
                         {item.title}
                       </p>
                       {item.summary && item.summary !== item.title && (
-                        <p className="text-[12px] text-[var(--jx-text-2)] leading-relaxed">
+                        <p className="text-[13px] text-[var(--jx-text-2)] leading-relaxed">
                           {item.summary}
                         </p>
                       )}
@@ -715,45 +593,12 @@ export function AiEditPanel({
 
                     {renderProposalStatus(item, isLivePending)}
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
 
-            {/* Live active non-proposal states from ChangeSheetState */}
-            {activeState?.phase === 'routing' && (
-              <div className="jx-ai-msg flex items-start gap-2">
-                <div className="w-5 h-5 rounded-full bg-[var(--jx-accent)]/10 border border-[var(--jx-accent)]/20 flex items-center justify-center shrink-0 mt-0.5">
-                  <Sparkles className="w-3 h-3 text-[var(--jx-accent)]" />
-                </div>
-                <div className="flex-1 min-w-0 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2.5 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="inline-flex items-center gap-1 shrink-0" aria-hidden="true">
-                      <span className="jx-ai-dot w-1.5 h-1.5 rounded-full bg-[var(--jx-accent)]" />
-                      <span className="jx-ai-dot w-1.5 h-1.5 rounded-full bg-[var(--jx-accent)]" />
-                      <span className="jx-ai-dot w-1.5 h-1.5 rounded-full bg-[var(--jx-accent)]" />
-                    </span>
-                    <span className="text-[13px] text-[var(--jx-text-2)] truncate">
-                      Reading your request
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={onCancelActive}
-                    className="jx-ai-tap h-9 px-2.5 rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text)] shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {activeState?.phase === 'clarify' && (
-              <div className="jx-ai-msg flex items-start gap-2">
-                <div className="w-5 h-5 rounded-full bg-[var(--jx-accent)]/10 border border-[var(--jx-accent)]/20 flex items-center justify-center shrink-0 mt-0.5">
-                  <Sparkles className="w-3 h-3 text-[var(--jx-accent)]" />
-                </div>
-                <div className="flex-1 min-w-0 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3 space-y-2.5">
-                  <p className="text-[13px] font-medium text-[var(--jx-text)] leading-relaxed">
+              {activeState?.phase === 'clarify' && (
+                <div className="jx-ai-msg rounded-[16px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3.5 space-y-2.5">
+                  <p className="text-[14px] font-medium text-[var(--jx-text)] leading-relaxed">
                     {activeState.intent.question || 'Which change did you mean?'}
                   </p>
 
@@ -764,7 +609,7 @@ export function AiEditPanel({
                           key={opt}
                           type="button"
                           onClick={() => onClarifyAnswer(opt)}
-                          className="jx-ai-tap w-full min-h-[36px] rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] hover:border-[var(--jx-accent)]/55 px-3 py-1.5 text-left text-[12px] font-medium text-[var(--jx-text)]"
+                          className="w-full min-h-[44px] rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] hover:border-zinc-400 dark:hover:border-white/25 px-3 py-2 text-left text-[13px] font-medium text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                         >
                           {opt}
                         </button>
@@ -787,7 +632,7 @@ export function AiEditPanel({
                         }
                       }}
                       placeholder="Or type your answer..."
-                      className="flex-1 min-w-0 h-9 rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] px-2.5 text-[13px] text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                      className="flex-1 min-w-0 h-11 rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3 text-[13px] text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                     />
                     <button
                       type="button"
@@ -799,7 +644,7 @@ export function AiEditPanel({
                         onClarifyAnswer(ans);
                       }}
                       aria-label="Send clarification"
-                      className="jx-ai-tap h-9 px-3 rounded-[10px] bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[12px] font-semibold disabled:opacity-40"
+                      className="h-11 min-h-[44px] px-3.5 rounded-[10px] bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[13px] font-semibold disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                     >
                       Send
                     </button>
@@ -808,20 +653,15 @@ export function AiEditPanel({
                   <button
                     type="button"
                     onClick={onCancelProposal}
-                    className="jx-ai-tap h-9 px-1 text-[12px] text-[var(--jx-text-3)] hover:text-[var(--jx-text)]"
+                    className="min-h-[44px] px-1 text-[13px] text-[var(--jx-text-3)] hover:text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded"
                   >
                     Cancel
                   </button>
                 </div>
-              </div>
-            )}
+              )}
 
-            {activeState?.phase === 'confirm' && activeState.plan.blocked && (
-              <div className="jx-ai-msg flex items-start gap-2">
-                <div className="w-5 h-5 rounded-full bg-[var(--jx-accent)]/10 border border-[var(--jx-accent)]/20 flex items-center justify-center shrink-0 mt-0.5">
-                  <Sparkles className="w-3 h-3 text-[var(--jx-accent)]" />
-                </div>
-                <div className="flex-1 min-w-0 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3 space-y-2 text-[13px] text-[var(--jx-text)] leading-relaxed">
+              {activeState?.phase === 'confirm' && activeState.plan.blocked && (
+                <div className="jx-ai-msg rounded-[16px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3.5 space-y-2.5 text-[14px] text-[var(--jx-text)] leading-relaxed">
                   {activeState.intent.action === 'unsupported' ? (
                     <>
                       <p>
@@ -829,7 +669,7 @@ export function AiEditPanel({
                           activeState.intent.reason ||
                           "This change isn't supported yet."}
                       </p>
-                      <p className="text-[12px] text-[var(--jx-text-2)]">{UNSUPPORTED_HELPER_LINE}</p>
+                      <p className="text-[13px] text-[var(--jx-text-2)]">{UNSUPPORTED_HELPER_LINE}</p>
                     </>
                   ) : activeState.plan.title === 'Nothing changed' ? (
                     <p>
@@ -845,22 +685,17 @@ export function AiEditPanel({
                   <button
                     type="button"
                     onClick={onDismissBlockedOrError}
-                    className="jx-ai-tap h-9 px-3 rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text-2)]"
+                    className="h-11 min-h-[44px] px-4 rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[13px] font-medium text-[var(--jx-text-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                   >
                     OK
                   </button>
                 </div>
-              </div>
-            )}
+              )}
 
-            {activeState?.phase === 'error' && (
-              <div className="jx-ai-msg flex items-start gap-2">
-                <div className="w-5 h-5 rounded-full bg-rose-500/12 border border-rose-500/25 flex items-center justify-center shrink-0 mt-0.5">
-                  <Sparkles className="w-3 h-3 text-rose-500" />
-                </div>
-                <div className="flex-1 min-w-0 space-y-2">
+              {activeState?.phase === 'error' && (
+                <div className="jx-ai-msg space-y-2">
                   {activeState.completedSteps > 0 && (
-                    <p className="text-[12px] text-[var(--jx-text-2)] rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 py-2">
+                    <p className="text-[13px] text-[var(--jx-text-2)] rounded-[16px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3.5 py-2.5">
                       Finished {activeState.completedSteps} step
                       {activeState.completedSteps === 1 ? '' : 's'} — those changes are saved.
                     </p>
@@ -877,100 +712,122 @@ export function AiEditPanel({
                     onDismiss={onDismissBlockedOrError}
                   />
                 </div>
-              </div>
-            )}
-          </>
-        )}
-      </div>
+              )}
 
-      )}
-
-      {/* Horizontal suggestion strip once messages exist */}
-      {!isCompact && hasConversation && displayChips.length > 0 && (
-        <div className="shrink-0 px-3 py-1 border-t border-[var(--jx-border)] flex items-center gap-2 overflow-x-auto">
-          {displayChips.map((chip) => (
-            <button
-              key={chip.id}
-              type="button"
-              disabled={inputLocked}
-              onClick={() => {
-                nearBottomRef.current = true;
-                onSubmitPrompt(chip.prompt);
-              }}
-              className="jx-ai-tap h-9 px-2.5 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:border-[var(--jx-accent)]/45 whitespace-nowrap shrink-0 disabled:opacity-45"
-            >
-              {chip.label}
-            </button>
-          ))}
+              {/* Real-time progress line at end of message list */}
+              {isAiWorking && activeState && (
+                <AiEditStatus
+                  phase={activeState.phase}
+                  steps={activeState.phase === 'applying' ? activeState.steps : undefined}
+                  activeStepIndex={activeState.phase === 'applying' ? activeState.activeStepIndex : -1}
+                  completedSteps={activeState.phase === 'applying' ? activeState.completedSteps : 0}
+                  statusDetail={activeState.phase === 'applying' ? activeState.statusDetail : undefined}
+                  retryNotice={activeState.phase === 'applying' ? activeState.retryNotice : null}
+                  startedAt={activeState.phase === 'applying' ? applyingStartedAt : null}
+                  onStatusTextChange={setLiveStatusText}
+                />
+              )}
+            </div>
+          )}
         </div>
       )}
 
-      {/* Input bar (textarea + send button inside one rounded bar) */}
+      {/* Claude-style composer card */}
       <div
-        className="shrink-0 px-3 pt-2 border-t border-[var(--jx-border)] bg-[var(--jx-surface)]"
+        className="shrink-0 px-3 pt-1 bg-[var(--jx-surface)]"
         style={{
           paddingBottom:
             vp.keyboardOffset > 0
               ? '0.5rem'
-              : 'max(0.5rem, env(safe-area-inset-bottom))',
+              : 'max(0.75rem, env(safe-area-inset-bottom))',
         }}
       >
-        {selection && (
-          <div className="mb-2 flex items-center gap-2 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] pl-2.5 pr-0.5 min-h-[44px] min-w-0">
-            <ScanSearch className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />
-            <span className="flex-1 min-w-0 truncate text-[12px] text-[var(--jx-text)]">
-              {formatSelectionLabel(selection)}
-            </span>
-            {onSelectAgain && (
-              <button
-                type="button"
-                onClick={onSelectAgain}
-                className="shrink-0 whitespace-nowrap min-h-[44px] px-2 text-[11px] font-semibold text-[var(--jx-accent)] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded"
-              >
-                Select again
-              </button>
+        <div className="max-w-[720px] mx-auto w-full">
+          {disabledEditReason && (
+            <p className="text-[12px] text-[var(--jx-text-3)] pb-1.5 px-1">
+              {disabledEditReason}
+            </p>
+          )}
+          <div className="rounded-[26px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] focus-within:border-zinc-400 dark:focus-within:border-white/25 px-3.5 py-2">
+            {(selection || isCompact) && (
+              <div className="flex items-center justify-between gap-2 pb-1.5 min-w-0">
+                {selection ? (
+                  <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                    <ScanSearch className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />
+                    <span className="truncate text-[12px] text-[var(--jx-text-2)]">
+                      {formatSelectionLabel(selection)}
+                    </span>
+                    {onSelectAgain && (
+                      <button
+                        type="button"
+                        onClick={onSelectAgain}
+                        className="jx-ai-tap shrink-0 whitespace-nowrap min-h-[36px] px-1.5 text-[12px] font-semibold text-[var(--jx-accent)] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded"
+                      >
+                        Select again
+                      </button>
+                    )}
+                    {onClearSelection && (
+                      <button
+                        type="button"
+                        onClick={onClearSelection}
+                        aria-label="Clear selection"
+                        className="jx-ai-tap w-9 h-9 rounded-full flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <span />
+                )}
+                {isCompact && (
+                  <button
+                    type="button"
+                    onClick={() => setExpandedForNonce(focusKey)}
+                    className="jx-ai-tap shrink-0 min-h-[36px] px-2 rounded-lg text-[12px] font-semibold text-[var(--jx-text)] hover:text-[var(--jx-accent)] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                  >
+                    Show chat
+                  </button>
+                )}
+              </div>
             )}
-            {onClearSelection && (
-              <button
-                type="button"
-                onClick={onClearSelection}
-                aria-label="Clear selection"
-                className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-[8px] flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
+            <div className="flex items-end gap-2">
+              <textarea
+                ref={localTextareaRef}
+                rows={1}
+                value={draft}
+                disabled={inputLocked}
+                maxLength={EDIT_LIMITS.maxRequestChars}
+                onChange={(e) => onDraftChange(e.target.value)}
+                onKeyDown={handleTextareaKeyDown}
+                placeholder="Ask AI to edit your video"
+                aria-label="Ask AI to edit your video"
+                className="flex-1 min-w-0 min-h-[40px] max-h-[144px] resize-none bg-transparent border-0 py-2 text-[16px] text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] disabled:opacity-50 focus:outline-none leading-snug"
+              />
+              {isAiWorking ? (
+                <button
+                  type="button"
+                  onClick={onCancelActive}
+                  aria-label="Stop"
+                  className="jx-ai-tap-send w-9 h-9 rounded-full bg-[var(--jx-ai-send-bg)] text-[var(--jx-ai-send-fg)] flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!canSend}
+                  onClick={submitDraft}
+                  aria-label="Send edit request"
+                  className={`jx-ai-tap-send w-9 h-9 rounded-full bg-[var(--jx-ai-send-bg)] text-[var(--jx-ai-send-fg)] flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                    canSend ? '' : 'opacity-40'
+                  }`}
+                >
+                  <ArrowUp className="w-4 h-4" strokeWidth={2.25} />
+                </button>
+              )}
+            </div>
           </div>
-        )}
-        {disabledEditReason && (
-          <p className="text-[11px] text-[var(--jx-text-3)] pb-1.5">{disabledEditReason}</p>
-        )}
-        <div className="flex items-end gap-1.5 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] pl-3 pr-1 py-1 focus-within:border-[var(--jx-accent)]/60 focus-within:ring-2 focus-within:ring-[var(--jx-accent)]/25">
-          <textarea
-            ref={localTextareaRef}
-            rows={1}
-            value={draft}
-            disabled={inputLocked}
-            maxLength={EDIT_LIMITS.maxRequestChars}
-            onChange={(e) => onDraftChange(e.target.value)}
-            onKeyDown={handleTextareaKeyDown}
-            placeholder="Ask anything..."
-            aria-label="Ask AI to edit your video"
-            className="flex-1 min-w-0 min-h-[44px] max-h-[104px] resize-none bg-transparent border-0 py-2.5 text-[14px] text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] disabled:opacity-50 focus:outline-none leading-snug"
-          />
-          <button
-            type="button"
-            disabled={!canSend}
-            onClick={submitDraft}
-            aria-label="Send edit request"
-            className={`w-11 h-11 min-w-[44px] min-h-[44px] rounded-[10px] flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
-              canSend
-                ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
-                : 'bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[var(--jx-text-3)] opacity-55'
-            }`}
-          >
-            <Send className="w-4 h-4" />
-          </button>
         </div>
       </div>
     </aside>

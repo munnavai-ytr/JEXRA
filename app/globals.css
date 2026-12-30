@@ -246,20 +246,23 @@ html[data-gfx="safe"] *::after {
 }
 
 /* AI Edit panel visual redesign (scoped to .jx-ai) */
+.jx-ai {
+  --jx-ai-send-bg: var(--jx-text);
+  --jx-ai-send-fg: var(--jx-surface);
+}
+
 .dark .jx-ai {
   --jx-surface: #0F1015;
   --jx-surface-2: #171821;
   --jx-text-3: #8B8B96;
+  --jx-ai-send-bg: #FFFFFF;
+  --jx-ai-send-fg: #0F1015;
 }
 
 @keyframes jx-ai-panel-in-mobile {
   from {
     opacity: 0;
     transform: translate3d(0, 20px, 0);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -268,20 +271,12 @@ html[data-gfx="safe"] *::after {
     opacity: 0;
     transform: translate3d(16px, 0, 0);
   }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
-  }
 }
 
 @keyframes jx-ai-msg-in {
   from {
     opacity: 0;
     transform: translate3d(0, 6px, 0);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -354,14 +349,3 @@ html[data-gfx="safe"] *::after {
   position: absolute;
   inset: -5px;
 }
-
-.jx-ai-tap-row {
-  position: relative;
-}
-
-.jx-ai-tap-row::before {
-  content: "";
-  position: absolute;
-  inset: -2px 0;
-}
-
