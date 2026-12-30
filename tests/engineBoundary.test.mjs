@@ -260,7 +260,7 @@ test('lib/render3d boundary allows only three, @/lib/engine, and relative import
       assert.equal(pat.test(content), false, `${rel} contains forbidden import ${pat}`);
     }
 
-    // Enforce strict import allowlist: 'three', '@/lib/engine', or relative './' / '../'
+    // Enforce strict import allowlist: 'three', '@/lib/engine', pure font catalog/scripts, or relative './' / '../'
     let match;
     importSpecRegex.lastIndex = 0;
     while ((match = importSpecRegex.exec(content)) !== null) {
@@ -268,6 +268,8 @@ test('lib/render3d boundary allows only three, @/lib/engine, and relative import
       const allowed =
         spec === 'three' ||
         spec === '@/lib/engine' ||
+        spec === '@/lib/fonts/catalog' ||
+        spec === '@/lib/fonts/scripts' ||
         spec.startsWith('./') ||
         spec.startsWith('../');
       assert.equal(allowed, true, `${rel} imports disallowed module '${spec}'`);

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CAPTION_FONT_IDS } from '@/lib/fonts/catalog';
 
 export const ENGINE_SPEC_VERSION = 1 as const;
 
@@ -379,7 +380,7 @@ export const CaptionWordSchema = z
   })
   .strict();
 
-export const CaptionFontSchema = z.enum(['standard', 'modern', 'clean', 'light']);
+export const CaptionFontSchema = z.enum(CAPTION_FONT_IDS);
 export const CaptionAnimSchema = z.enum(['pop', 'fade', 'rise', 'none']);
 export const CaptionOutlineSchema = z.enum(['none', 'thin', 'normal', 'thick']);
 export const CaptionBoxSchema = z.enum(['none', 'dark', 'light', 'yellow']);

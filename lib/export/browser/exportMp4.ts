@@ -1,5 +1,7 @@
 import type { ModuleRegistry, VideoSpec } from '@/lib/engine';
 import { applyFadeEnvelope } from '@/lib/engine/voice';
+import { collectCaptionText } from '@/lib/fonts/scripts';
+import { ensureFontLoaded, type FontLoadResult } from '@/lib/fonts/store';
 import {
   drawCaptions,
   ensureCaptionFontsLoaded,
@@ -43,11 +45,26 @@ export interface ExportProgress {
   etaSec: number | null;
 }
 
+export class CaptionFontLoadError extends Error {
+  readonly result: FontLoadResult;
+  constructor(result: FontLoadResult) {
+    super(
+      result.failedFont
+        ? 'Caption font could not be loaded. Check your connection or export with a fallback font.'
+        : 'Language font could not be loaded. Check your connection or export with a fallback font.'
+    );
+    this.name = 'CaptionFontLoadError';
+    this.result = result;
+  }
+}
+
 export interface ExportMp4Input {
   spec: VideoSpec;
   registry: ModuleRegistry;
   quality: ExportTier;
   look?: RenderLook;
+  language?: string;
+  allowFontFallback?: boolean;
   voiceBlob?: Blob | null;
   signal?: AbortSignal;
   onProgress?: (p: ExportProgress) => void;
@@ -139,11 +156,23 @@ function decodeAudioBuffer(ctx: AudioContext, buf: ArrayBuffer): Promise<AudioBu
 async function warmCaptionFonts(
   spec: VideoSpec,
   width: number,
-  height: number
+  height: number,
+  language?: string,
+  allowFontFallback?: boolean
 ): Promise<void> {
+  const captionText = collectCaptionText(spec.captions.words);
+  const loadResult = await ensureFontLoaded(spec.captions.look?.font, captionText, {
+    projectLanguage: language,
+  });
+  if (!loadResult.ok && !allowFontFallback) {
+    throw new CaptionFontLoadError(loadResult);
+  }
+
   await ensureCaptionFontsLoaded(
     spec.captions.look,
-    typeof document !== 'undefined' ? document.fonts : undefined
+    typeof document !== 'undefined' ? document.fonts : undefined,
+    captionText,
+    language
   );
   const sampleText =
     spec.captions.words?.find((w) => w.text.trim().length > 0)?.text ?? 'Sample বাংলা';
@@ -166,7 +195,7 @@ async function warmCaptionFonts(
   drawCaptions(
     scratchCtx,
     [{ text: sampleText, progress: 1, wordIndex: 0 }],
-    getCaptionDrawOptions(width, height, spec, false)
+    getCaptionDrawOptions(width, height, spec, false, language)
   );
   scratchCtx.clearRect(0, 0, width, height);
   if (scratch && 'width' in scratch) {
@@ -242,7 +271,7 @@ async function runSingleTierExport(
   tier: ExportTier,
   fellBackFrom: ExportTier | null
 ): Promise<ExportMp4Result> {
-  const { spec, registry, look = 'standard', voiceBlob, signal, onProgress } = input;
+  const { spec, registry, look = 'standard', language, allowFontFallback = false, voiceBlob, signal, onProgress } = input;
   const plan = planExport({
     durationSec: spec.meta.durationSec,
     fps: spec.meta.fps,
@@ -368,6 +397,7 @@ async function runSingleTierExport(
         width: plan.width,
         height: plan.height,
         look,
+        language,
         signal,
         onContextLost: () => {
           videoError = new ExportError('context_lost');
@@ -381,7 +411,7 @@ async function runSingleTierExport(
         fallbacks = [...fallbacks, ...source.fallbacks];
       }
 
-      await warmCaptionFonts(spec, plan.width, plan.height);
+      await warmCaptionFonts(spec, plan.width, plan.height, language, allowFontFallback);
       if (signal?.aborted) {
         throw new ExportError('cancelled');
       }
@@ -562,6 +592,9 @@ async function runSingleTierExport(
         diagnostics,
       };
     } catch (err) {
+      if (err instanceof CaptionFontLoadError) {
+        throw err;
+      }
       const classified = err instanceof ExportError ? err : classifyExportRuntimeError(err);
       const diag = buildDiagnostics(0);
       if (classified.kind !== 'cancelled') {
@@ -603,6 +636,9 @@ export async function exportVideoToMp4(input: ExportMp4Input): Promise<ExportMp4
   try {
     return await runSingleTierExport(input, input.quality, null);
   } catch (err) {
+    if (err instanceof CaptionFontLoadError) {
+      throw err;
+    }
     const classified = err instanceof ExportError ? err : classifyExportRuntimeError(err);
     if (classified.kind === 'encoder_config') {
       const nextTier = fallbackExportTier(input.quality);

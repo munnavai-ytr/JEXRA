@@ -560,12 +560,14 @@ export function EditorScreen({
             fixMode={fixMode}
             selectionRect={null}
             registerRegionSampler={registerRegionSampler}
+            projectLanguage={plan.language}
             stageOverlay={
               showCaptionBoxOverlay ? (
                 <CaptionBoxOverlay
                   text={activeWordAtPlayhead}
                   preset={effectiveSpec.captions.stylePreset}
                   look={effectiveLook}
+                  language={plan.language}
                   disabled={busy}
                   onPreviewLook={handlePreviewCaptionLook}
                   onCommitLook={handleCommitCaptionLook}
@@ -835,6 +837,11 @@ export function EditorScreen({
                 setLookDraft(null);
                 setActiveCaptionTool(null);
               }}
+              onCloseFont={() => {
+                setLookDraft(null);
+                setActiveCaptionTool(null);
+              }}
+              projectLanguage={plan.language}
             />
           )}
 
@@ -882,7 +889,7 @@ export function EditorScreen({
             />
           )}
 
-          {toolBarMode === 'captions' && activeCaptionTool !== 'basic' && (
+          {toolBarMode === 'captions' && activeCaptionTool !== 'basic' && activeCaptionTool !== 'font' && (
             <CaptionToolBar
               activeTool={activeCaptionTool}
               captionsVisible={captionsVisible}

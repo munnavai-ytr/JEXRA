@@ -302,7 +302,7 @@ export function ExportCard({
   };
 
   const handleStartExport = useCallback(
-    async (overrideQuality?: ExportTier) => {
+    async (overrideQuality?: ExportTier, allowFontFallback = false) => {
       if (exporting || disabled) return;
       const targetTier = overrideQuality ?? quality;
       if (overrideQuality) {
@@ -357,16 +357,34 @@ export function ExportCard({
           voiceBlob = rec?.blob ?? null;
         }
 
-        const { exportVideoToMp4 } = await import('@/lib/export/browser/exportMp4');
-        const result = await exportVideoToMp4({
-          spec,
-          registry,
-          quality: targetTier,
-          look: 'standard',
-          voiceBlob,
-          signal: ctrl.signal,
-          onProgress: (p) => setProgress(p),
-        });
+        const { exportVideoToMp4, CaptionFontLoadError } = await import('@/lib/export/browser/exportMp4');
+        let result;
+        try {
+          result = await exportVideoToMp4({
+            spec,
+            registry,
+            quality: targetTier,
+            look: 'standard',
+            language: plan.language,
+            allowFontFallback,
+            voiceBlob,
+            signal: ctrl.signal,
+            onProgress: (p) => setProgress(p),
+          });
+        } catch (exportErr) {
+          if (exportErr instanceof CaptionFontLoadError) {
+            revokeDoneUrl();
+            setDoneInfo(null);
+            setError({
+              kind: 'unknown',
+              message: exportErr.message,
+              action: 'Try again',
+              secondaryAction: 'Export with fallback',
+            });
+            return;
+          }
+          throw exportErr;
+        }
 
         if (ctrl.signal.aborted) return;
 
@@ -426,6 +444,7 @@ export function ExportCard({
       projectScopeId,
       registry,
       plan.title,
+      plan.language,
       hasVoice,
       releaseWakeLock,
       onQualityChange,
@@ -453,7 +472,9 @@ export function ExportCard({
       setError(null);
       return;
     }
-    if (actionLabel.includes('720p')) {
+    if (actionLabel === 'Export with fallback') {
+      void handleStartExport(quality, true);
+    } else if (actionLabel.includes('720p')) {
       void handleStartExport('medium');
     } else {
       void handleStartExport(quality);

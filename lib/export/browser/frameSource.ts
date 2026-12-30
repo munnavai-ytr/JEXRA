@@ -29,6 +29,7 @@ export interface ExportFrameSourceOptions {
   width: number;
   height: number;
   look?: RenderLook;
+  language?: string;
   assets?: AssetResolver;
   signal?: AbortSignal;
   onContextLost?: () => void;
@@ -228,7 +229,7 @@ interface CandidateHandle {
 export async function createExportFrameSource(
   opts: ExportFrameSourceOptions
 ): Promise<ExportFrameSource> {
-  const { spec, registry, tier, width, height, look = 'standard', assets, signal, onContextLost } =
+  const { spec, registry, tier, width, height, look = 'standard', language, assets, signal, onContextLost } =
     opts;
 
   if (signal?.aborted) {
@@ -238,7 +239,7 @@ export async function createExportFrameSource(
   const probePoints = sampleGridCoords(width, height);
   const sentinelPoints = sentinelCoords(width, height);
   // Composite canvas must NOT clearRect before drawing captions (clear: false)
-  const captionOpts = getCaptionDrawOptions(width, height, spec, false);
+  const captionOpts = getCaptionDrawOptions(width, height, spec, false, language);
 
   const firstScene = spec.scenes[0];
   const firstSceneMid = firstScene

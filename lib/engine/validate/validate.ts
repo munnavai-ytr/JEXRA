@@ -1,3 +1,4 @@
+import { CAPTION_FONT_ID_SET } from '@/lib/fonts/catalog';
 import type { ModuleDef, ModuleRegistry } from '../registry/registry';
 import {
   ENGINE_LIMITS,
@@ -82,7 +83,7 @@ const VALID_EASES = new Set([
   'step',
 ]);
 
-const CAPTION_LOOK_FONTS = new Set(['standard', 'modern', 'clean', 'light']);
+const CAPTION_LOOK_FONTS = CAPTION_FONT_ID_SET;
 const CAPTION_LOOK_ANIMS = new Set(['pop', 'fade', 'rise', 'none']);
 const CAPTION_LOOK_OUTLINES = new Set(['none', 'thin', 'normal', 'thick']);
 const CAPTION_LOOK_BOXES = new Set(['none', 'dark', 'light', 'yellow']);

@@ -6,6 +6,7 @@ export interface CaptionDrawOptions {
   preset?: string;
   clear?: boolean;
   look?: CaptionLook;
+  language?: string;
 }
 
 /**
@@ -16,7 +17,8 @@ export function getCaptionDrawOptions(
   width: number,
   height: number,
   spec: Pick<VideoSpec, 'captions'>,
-  clear?: boolean
+  clear?: boolean,
+  language?: string
 ): CaptionDrawOptions {
   return {
     width,
@@ -24,5 +26,6 @@ export function getCaptionDrawOptions(
     preset: spec.captions.stylePreset,
     ...(clear !== undefined ? { clear } : {}),
     ...(spec.captions.look ? { look: spec.captions.look } : {}),
+    ...(language ? { language } : {}),
   };
 }

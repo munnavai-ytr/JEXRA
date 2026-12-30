@@ -482,7 +482,7 @@ test('fitFontSize shrinks long text and captionPopScale pops then settles to 1.0
   assert.equal(captionPopScale(0.9), 1);
 });
 
-test('drawCaptions clears overlay, sets Bengali font stack and direction=inherit, and falls back for unknown preset', () => {
+test('drawCaptions clears overlay, sets Bengali font stack and direction=ltr, and falls back for unknown preset', () => {
   const calls = [];
   const fakeCtx = {
     direction: 'ltr',
@@ -527,7 +527,7 @@ test('drawCaptions clears overlay, sets Bengali font stack and direction=inherit
   );
 
   assert.deepEqual(calls[0], ['clearRect', 0, 0, 720, 1280]);
-  assert.equal(fakeCtx.direction, 'inherit');
+  assert.equal(fakeCtx.direction, 'ltr');
   assert.ok(fakeCtx.font.includes(CAPTION_FONT_STACK));
   assert.ok(calls.some((c) => c[0] === 'strokeText' && c[1] === 'বিশ্ব'));
   assert.ok(calls.some((c) => c[0] === 'fillText' && c[1] === 'বিশ্ব'));

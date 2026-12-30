@@ -19,6 +19,8 @@ import {
 } from 'lucide-react';
 import type { FrameState, ModuleRegistry, VideoSpec } from '@/lib/engine';
 import { fadeGainAt } from '@/lib/engine/voice';
+import { collectCaptionText } from '@/lib/fonts/scripts';
+import { ensureFontLoaded } from '@/lib/fonts/store';
 import {
   createVideoRenderer,
   drawCaptions,
@@ -100,6 +102,7 @@ export interface VideoPreviewPlayerProps {
   playToggleNonce?: number;
   onPlayingChange?: (playing: boolean) => void;
   frameCaptureRef?: MutableRefObject<((t: number) => Promise<string | null>) | null>;
+  projectLanguage?: string;
 }
 
 interface HudStats {
@@ -188,6 +191,7 @@ export function VideoPreviewPlayer({
   playToggleNonce,
   onPlayingChange,
   frameCaptureRef,
+  projectLanguage,
 }: VideoPreviewPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -244,6 +248,7 @@ export function VideoPreviewPlayer({
   const voiceOffsetRef = useRef<number>(voiceOffsetSec);
   const voiceFadeInRef = useRef<number>(voiceFadeInSec);
   const voiceFadeOutRef = useRef<number>(voiceFadeOutSec);
+  const projectLanguageRef = useRef<string | undefined>(projectLanguage);
   const mutedRef = useRef<boolean>(effectiveMuted);
   const audioErrorRef = useRef<boolean>(false);
   const audioBlockedRef = useRef<boolean>(false);
@@ -591,7 +596,13 @@ export function VideoPreviewPlayer({
       drawCaptions(
         ctx,
         frame.caption,
-        getCaptionDrawOptions(capCanvas.width, capCanvas.height, specRef.current)
+        getCaptionDrawOptions(
+          capCanvas.width,
+          capCanvas.height,
+          specRef.current,
+          undefined,
+          projectLanguageRef.current
+        )
       );
     }
   }, []);
@@ -842,22 +853,38 @@ export function VideoPreviewPlayer({
     paintFrame(clockRef.current ? clockRef.current.now() : timeRef.current, false);
   }, [spec, paintFrame]);
 
-  // Preload selected caption font on mount / change and repaint once loaded
+  // Sync project language ref
+  useEffect(() => {
+    projectLanguageRef.current = projectLanguage;
+  }, [projectLanguage]);
+
+  // Preload selected caption font (and any missing script fallbacks) when font,
+  // caption text, or project language changes, then repaint once ready.
+  // Never runs during playback frame ticks.
   const captionFont = spec.captions.look?.font;
+  const captionTextForFonts = collectCaptionText(spec.captions.words);
   useEffect(() => {
     let active = true;
-    void ensureCaptionFontsLoaded(
-      captionFont ? { font: captionFont } : undefined,
-      typeof document !== 'undefined' ? document.fonts : undefined
-    ).then(() => {
+    const lookObj = captionFont ? { font: captionFont } : undefined;
+    const run = async () => {
+      await ensureFontLoaded(captionFont, captionTextForFonts, {
+        projectLanguage,
+      });
+      await ensureCaptionFontsLoaded(
+        lookObj,
+        typeof document !== 'undefined' ? document.fonts : undefined,
+        captionTextForFonts,
+        projectLanguage
+      );
       if (!active || isSleepingRef.current || initErrorRef.current || !rendererRef.current) return;
       const t = clockRef.current ? clockRef.current.now() : timeRef.current;
       paintFrame(t, false);
-    });
+    };
+    void run();
     return () => {
       active = false;
     };
-  }, [captionFont, paintFrame]);
+  }, [captionFont, captionTextForFonts, projectLanguage, paintFrame]);
 
   // Sync quality changes
   useEffect(() => {

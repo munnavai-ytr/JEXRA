@@ -1,4 +1,15 @@
 import { clamp, ease, type CaptionLook, type FrameCaptionWord } from '@/lib/engine';
+import {
+  FONT_CATALOG,
+  NOTO_FALLBACK_FONTS,
+  getCatalogFont,
+  type CaptionCatalogFontId,
+} from '@/lib/fonts/catalog';
+import {
+  detectScriptsInText,
+  detectTextDirection,
+  getFallbackScriptsForFont,
+} from '@/lib/fonts/scripts';
 
 export interface CaptionPreset {
   fontFamily: string;
@@ -33,7 +44,7 @@ export const CAPTION_POSITIONS = ['top', 'middle', 'lower', 'bottom'] as const;
 export type CaptionPosition = (typeof CAPTION_POSITIONS)[number];
 
 export const CAPTION_FONTS = ['standard', 'modern', 'clean', 'light'] as const;
-export type CaptionFontId = (typeof CAPTION_FONTS)[number];
+export type CaptionFontId = CaptionCatalogFontId;
 
 export const CAPTION_ANIMS = ['pop', 'fade', 'rise', 'none'] as const;
 export type CaptionAnimId = (typeof CAPTION_ANIMS)[number];
@@ -51,7 +62,7 @@ export interface CaptionFontSpec {
   fontWeight: number;
 }
 
-export const CAPTION_FONT_SPECS: Record<CaptionFontId, CaptionFontSpec> = {
+const BUILT_IN_LEGACY_SPECS: Record<(typeof CAPTION_FONTS)[number], CaptionFontSpec> = {
   standard: {
     id: 'standard',
     label: 'Standard',
@@ -77,6 +88,24 @@ export const CAPTION_FONT_SPECS: Record<CaptionFontId, CaptionFontSpec> = {
     fontWeight: 400,
   },
 };
+
+export const CAPTION_FONT_SPECS: Record<CaptionFontId, CaptionFontSpec> = Object.fromEntries(
+  FONT_CATALOG.map((entry) => {
+    const id = entry.id as CaptionFontId;
+    if (entry.builtIn && Object.prototype.hasOwnProperty.call(BUILT_IN_LEGACY_SPECS, id)) {
+      return [id, BUILT_IN_LEGACY_SPECS[id as (typeof CAPTION_FONTS)[number]]];
+    }
+    return [
+      id,
+      {
+        id,
+        label: entry.name,
+        fontFamily: `"${entry.registeredFamily}",${CAPTION_FONT_STACK}`,
+        fontWeight: entry.weight,
+      },
+    ];
+  })
+) as Record<CaptionFontId, CaptionFontSpec>;
 
 export const CAPTION_OUTLINE_RATIOS: Record<CaptionOutlineId, number> = {
   none: 0,
@@ -313,15 +342,79 @@ function toMeasureResult(raw: CaptionTextMeasureResult | number): CaptionTextMea
     : { width: 0 };
 }
 
-function resolveFontConfig(preset: CaptionPreset, look?: CaptionLook): {
+function buildFallbackFamiliesForText(
+  fontId: CaptionFontId,
+  text: string | undefined,
+  language: string | undefined
+): string[] {
+  if (!text) return [];
+  const entry = getCatalogFont(fontId);
+  if (!entry) return [];
+  const usedScripts = detectScriptsInText(text, language);
+  const missingScripts = getFallbackScriptsForFont(entry, usedScripts);
+  const seen = new Set<string>();
+  const families: string[] = [];
+  for (const script of missingScripts) {
+    const fb = NOTO_FALLBACK_FONTS[script];
+    if (!fb) continue;
+    const quoted = `"${fb.registeredFamily}"`;
+    if (!seen.has(quoted)) {
+      seen.add(quoted);
+      families.push(quoted);
+    }
+  }
+  return families;
+}
+
+function resolveFontConfig(
+  preset: CaptionPreset,
+  look?: CaptionLook,
+  text?: string,
+  language?: string
+): {
   fontFamily: string;
   fontWeight: number;
 } {
-  if (!look?.font || !Object.prototype.hasOwnProperty.call(CAPTION_FONT_SPECS, look.font)) {
-    return { fontFamily: preset.fontFamily, fontWeight: preset.fontWeight };
+  const fontId: CaptionFontId =
+    look?.font && Object.prototype.hasOwnProperty.call(CAPTION_FONT_SPECS, look.font)
+      ? look.font
+      : 'standard';
+  const entry = getCatalogFont(fontId);
+  const hasExplicitFont =
+    Boolean(look?.font) && Object.prototype.hasOwnProperty.call(CAPTION_FONT_SPECS, look!.font!);
+  const baseFamily = hasExplicitFont ? CAPTION_FONT_SPECS[fontId].fontFamily : preset.fontFamily;
+  const baseWeight = hasExplicitFont ? CAPTION_FONT_SPECS[fontId].fontWeight : preset.fontWeight;
+
+  const fallbackFamilies = buildFallbackFamiliesForText(fontId, text, language);
+  if (fallbackFamilies.length === 0) {
+    return { fontFamily: baseFamily, fontWeight: baseWeight };
   }
-  const fontSpec = CAPTION_FONT_SPECS[look.font];
-  return { fontFamily: fontSpec.fontFamily, fontWeight: fontSpec.fontWeight };
+
+  // For built-in fonts, preserve primary legacy stack and insert missing-script Noto fonts
+  // right before generic system fallbacks so Latin/Bengali look stays identical.
+  if (entry?.builtIn) {
+    const insertToken = ',"Segoe UI"';
+    const altToken = ',system-ui';
+    const idx = baseFamily.includes(insertToken)
+      ? baseFamily.indexOf(insertToken)
+      : baseFamily.indexOf(altToken);
+    if (idx >= 0) {
+      return {
+        fontFamily: `${baseFamily.slice(0, idx)},${fallbackFamilies.join(',')}${baseFamily.slice(idx)}`,
+        fontWeight: baseWeight,
+      };
+    }
+    return {
+      fontFamily: `${baseFamily},${fallbackFamilies.join(',')}`,
+      fontWeight: baseWeight,
+    };
+  }
+
+  const primary = entry ? `"${entry.registeredFamily}"` : `"${fontId}"`;
+  return {
+    fontFamily: `${primary},${fallbackFamilies.join(',')},${CAPTION_FONT_STACK}`,
+    fontWeight: baseWeight,
+  };
 }
 
 function fitFontSizeAndCaptureMetrics(
@@ -381,10 +474,11 @@ function computeCaptionLayoutInternal(
   height: number,
   presetName: string | undefined,
   look: CaptionLook | undefined,
-  needBoxMetrics: boolean
+  needBoxMetrics: boolean,
+  language?: string
 ): CaptionLayout {
   const preset = getCaptionPreset(presetName);
-  const { fontFamily, fontWeight } = resolveFontConfig(preset, look);
+  const { fontFamily, fontWeight } = resolveFontConfig(preset, look, text, language);
   const basePx = height * preset.baseHeightRatio;
   const maxWidthPx = width * preset.maxWidthRatio;
 
@@ -452,9 +546,10 @@ export function computeCaptionLayout(
   width: number,
   height: number,
   presetName?: string,
-  look?: CaptionLook
+  look?: CaptionLook,
+  language?: string
 ): CaptionLayout {
-  return computeCaptionLayoutInternal(measure, text, width, height, presetName, look, true);
+  return computeCaptionLayoutInternal(measure, text, width, height, presetName, look, true, language);
 }
 
 export interface CaptionFontFaceLoader {
@@ -465,19 +560,37 @@ export interface CaptionFontFaceLoader {
 /**
  * Returns font descriptor strings to preload for the active caption font.
  */
-export function getCaptionFontRequests(look?: CaptionLook): string[] {
+export function getCaptionFontRequests(
+  look?: CaptionLook,
+  sampleText?: string,
+  language?: string
+): string[] {
   const fontId: CaptionFontId =
     look?.font && Object.prototype.hasOwnProperty.call(CAPTION_FONT_SPECS, look.font)
       ? look.font
       : 'standard';
+  const entry = getCatalogFont(fontId);
   const weight = CAPTION_FONT_SPECS[fontId].fontWeight;
 
-  const requests = [`${weight} 32px "Noto Sans Bengali"`];
-  if (fontId === 'modern' || fontId === 'light') {
-    requests.push(`${weight} 32px "Montserrat"`);
-  } else if (fontId === 'clean') {
-    requests.push(`${weight} 32px "Inter"`);
+  const requests: string[] = [];
+  if (!entry || entry.builtIn) {
+    requests.push(`${weight} 32px "Noto Sans Bengali"`);
+    if (fontId === 'modern' || fontId === 'light') {
+      requests.push(`${weight} 32px "Montserrat"`);
+    } else if (fontId === 'clean') {
+      requests.push(`${weight} 32px "Inter"`);
+    }
+  } else {
+    requests.push(`${weight} 32px "${entry.registeredFamily}"`);
   }
+
+  if (sampleText) {
+    for (const fbFamily of buildFallbackFamiliesForText(fontId, sampleText, language)) {
+      const cleanName = fbFamily.replace(/^"|"$/g, '');
+      requests.push(`700 32px "${cleanName}"`);
+    }
+  }
+
   return requests;
 }
 
@@ -487,13 +600,15 @@ export function getCaptionFontRequests(look?: CaptionLook): string[] {
  */
 export async function ensureCaptionFontsLoaded(
   look?: CaptionLook,
-  fonts?: CaptionFontFaceLoader | null
+  fonts?: CaptionFontFaceLoader | null,
+  sampleText?: string,
+  language?: string
 ): Promise<void> {
   if (!fonts) return;
 
   const loads: Promise<unknown>[] = [];
   if (typeof fonts.load === 'function') {
-    for (const req of getCaptionFontRequests(look)) {
+    for (const req of getCaptionFontRequests(look, sampleText, language)) {
       loads.push(fonts.load(req));
     }
   }
@@ -562,9 +677,10 @@ export function drawCaptions(
     preset?: string;
     clear?: boolean;
     look?: CaptionLook;
+    language?: string;
   }
 ): void {
-  const { width, height, clear = true, look } = opts;
+  const { width, height, clear = true, look, language } = opts;
   if (clear !== false) {
     ctx.clearRect(0, 0, width, height);
   }
@@ -581,7 +697,7 @@ export function drawCaptions(
   const hasBox = box !== 'none';
 
   ctx.save();
-  ctx.direction = 'inherit';
+  ctx.direction = detectTextDirection(active.text);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.lineJoin = 'round';
@@ -597,7 +713,8 @@ export function drawCaptions(
     height,
     opts.preset,
     look,
-    hasBox
+    hasBox,
+    language
   );
 
   ctx.font = layout.fontCss;

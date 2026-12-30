@@ -8,8 +8,6 @@ import {
   CAPTION_BOXES,
   CAPTION_COLOR_HEX,
   CAPTION_COLORS,
-  CAPTION_FONT_SPECS,
-  CAPTION_FONTS,
   CAPTION_OUTLINES,
   CAPTION_POSITIONS,
   CAPTION_SIZES,
@@ -23,6 +21,10 @@ import {
   type CaptionPosition,
   type CaptionSize,
 } from '@/lib/render3d/captions';
+import {
+  collectCaptionText,
+  detectScriptsInCaptionWords,
+} from '@/lib/fonts/scripts';
 import {
   CAPTION_ROTATE_MAX,
   CAPTION_ROTATE_MIN,
@@ -44,6 +46,7 @@ import {
   type CaptionEditOp,
 } from '@/lib/edit';
 import type { CaptionToolId } from './CaptionToolBar';
+import { FontPanel } from './FontPanel';
 import { RulerDial } from './RulerDial';
 
 const COLOR_LABELS: Record<CaptionColor, string> = {
@@ -124,6 +127,8 @@ interface CaptionToolPanelProps {
   onNotifyNoRoom: () => void;
   onEditingTextChange?: (editing: boolean) => void;
   onCloseBasic?: () => void;
+  onCloseFont?: () => void;
+  projectLanguage?: string;
 }
 
 interface HoldStepButtonProps {
@@ -213,6 +218,8 @@ export function CaptionToolPanel({
   onNotifyNoRoom,
   onEditingTextChange,
   onCloseBasic,
+  onCloseFont,
+  projectLanguage,
 }: CaptionToolPanelProps) {
   const [basicTab, setBasicTab] = useState<'position' | 'zoom' | 'rotate'>('position');
   const currentLook = spec.captions.look;
@@ -327,6 +334,39 @@ export function CaptionToolPanel({
 
   const isSelectedLineScope = tool === 'edit' || tool === 'timing';
   const basicModified = isCaptionBasicModified(currentLook);
+  const captionTextForFonts = useMemo(
+    () => collectCaptionText(spec.captions.words),
+    [spec.captions.words]
+  );
+  const usedCaptionScripts = useMemo(
+    () => detectScriptsInCaptionWords(spec.captions.words, projectLanguage),
+    [spec.captions.words, projectLanguage]
+  );
+
+  if (tool === 'font') {
+    return (
+      <FontPanel
+        activeFont={activeFont}
+        captionText={captionTextForFonts}
+        usedScripts={usedCaptionScripts}
+        projectLanguage={projectLanguage}
+        disabled={disabled}
+        onSelectFont={(fontId) =>
+          onApplyOps([{ op: 'set_look', patch: { font: fontId as CaptionFontId } }], 'Caption font', {
+            showToast: false,
+            coalesceKey: 'caption-look',
+          })
+        }
+        onResetFont={() =>
+          onApplyOps([{ op: 'set_look', reset: ['font'] }], 'Reset caption font', {
+            showToast: false,
+            coalesceKey: 'caption-look',
+          })
+        }
+        onClose={() => onCloseFont?.()}
+      />
+    );
+  }
 
   if (tool === 'basic') {
     const dx = currentLook?.dx ?? 0;
@@ -692,49 +732,6 @@ export function CaptionToolPanel({
                   }`}
                 >
                   {preset.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {tool === 'font' && (
-        <div className="space-y-2">
-          <div className="grid grid-cols-4 gap-2">
-            {CAPTION_FONTS.map((fontId: CaptionFontId) => {
-              const fontSpec = CAPTION_FONT_SPECS[fontId];
-              const selected = activeFont === fontId;
-              return (
-                <button
-                  key={fontId}
-                  type="button"
-                  disabled={disabled}
-                  aria-pressed={selected}
-                  onClick={() =>
-                    onApplyOps([{ op: 'set_look', patch: { font: fontId } }], 'Caption font', {
-                      showToast: false,
-                      coalesceKey: 'caption-look',
-                    })
-                  }
-                  className={`min-h-[60px] py-2 px-1.5 rounded-xl border flex flex-col items-center justify-center gap-1 disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
-                    selected
-                      ? 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] border-[var(--jx-accent)]'
-                      : 'bg-[var(--jx-surface-2)] text-[var(--jx-text-2)] border-[var(--jx-border)]'
-                  }`}
-                >
-                  <span
-                    className="text-[15px] leading-none text-[var(--jx-text)]"
-                    style={{
-                      fontFamily: fontSpec.fontFamily,
-                      fontWeight: fontSpec.fontWeight,
-                    }}
-                  >
-                    Aa আ
-                  </span>
-                  <span className="text-[11px] font-medium leading-none">
-                    {fontSpec.label}
-                  </span>
                 </button>
               );
             })}

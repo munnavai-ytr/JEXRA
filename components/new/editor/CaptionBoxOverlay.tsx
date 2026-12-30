@@ -24,6 +24,7 @@ interface CaptionBoxOverlayProps {
   text: string;
   preset?: string;
   look?: CaptionLook;
+  language?: string;
   disabled?: boolean;
   onPreviewLook: (nextLook: CaptionLook) => void;
   onCommitLook: (nextLook: CaptionLook) => void;
@@ -85,6 +86,7 @@ export function CaptionBoxOverlay({
   text,
   preset,
   look,
+  language,
   disabled = false,
   onPreviewLook,
   onCommitLook,
@@ -180,9 +182,10 @@ export function CaptionBoxOverlay({
       stageSize.w,
       stageSize.h,
       preset,
-      shownLook
+      shownLook,
+      language
     );
-  }, [stageSize.w, stageSize.h, text, preset, shownLook]);
+  }, [stageSize.w, stageSize.h, text, preset, shownLook, language]);
 
   const startMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (disabled || !layout) return;
