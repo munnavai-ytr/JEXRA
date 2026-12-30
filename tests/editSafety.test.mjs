@@ -50,14 +50,14 @@ test('sanitizeEditIntent strips angle brackets and code fences', () => {
   assert.equal(cleaned.summary.includes('<'), false);
 });
 
-test('buildEditSuggestionChips respects connection status and never returns unsupported prompts', () => {
+test('buildEditSuggestionChips respects safety and never returns unsupported or manual-tool prompts', () => {
   const aiConnected = buildEditSuggestionChips({
     plan: samplePlan(),
     voiceMode: 'ai',
     elevenConnected: true,
   });
   assert.equal(aiConnected.length, 3);
-  assert.ok(aiConnected.some((c) => /voice/i.test(c.label)));
+  assert.equal(aiConnected.some((c) => /voice|caption/i.test(c.label)), false);
   for (const c of aiConnected) {
     assert.equal(detectUnsupportedEditRequest(c.prompt), null);
   }
@@ -68,7 +68,7 @@ test('buildEditSuggestionChips respects connection status and never returns unsu
     elevenConnected: false,
   });
   assert.equal(aiDisconnected.length, 3);
-  assert.equal(aiDisconnected.some((c) => /voice/i.test(c.label)), false);
+  assert.equal(aiDisconnected.some((c) => /voice|caption/i.test(c.label)), false);
 
   assert.ok(findNarrationSafetyIssue('Play sound effects now'));
   assert.equal(findNarrationSafetyIssue('Fresh crisp line for scene 2.'), null);

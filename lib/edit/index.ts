@@ -1,4 +1,5 @@
 export * from './types';
+export * from './aiAccess';
 export * from './safety';
 export * from './prompts';
 export * from './route';

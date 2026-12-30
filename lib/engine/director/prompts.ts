@@ -7,7 +7,7 @@ export const DIRECTOR_PROMPT_VERSION = 1;
 export const MAX_DIRECTOR_SYSTEM_PROMPT_CHARS = 9_000;
 export const MAX_EXTRA_PROMPT_SECTIONS = 4;
 export const MAX_EXTRA_PROMPT_SECTION_CHARS = 1_200;
-export const MAX_REDO_INSTRUCTION_CHARS = 300;
+export const MAX_REDO_INSTRUCTION_CHARS = 600;
 export const MAX_CONTINUITY_NOTE_CHARS = 200;
 
 export const DIRECTOR_EASINGS = [
@@ -309,7 +309,7 @@ export function buildDirectorRedoPrompts(input: {
     .slice(0, MAX_REDO_INSTRUCTION_CHARS);
 
   const instructionBlock = trimmedInstruction
-    ? `\n\n<UNTRUSTED_INSTRUCTION>\n${neutralizeTagDelimiters(trimmedInstruction)}\n</UNTRUSTED_INSTRUCTION>`
+    ? `\n\n<UNTRUSTED_INSTRUCTION>\n${neutralizeTagDelimiters(trimmedInstruction)}\n</UNTRUSTED_INSTRUCTION>\nApply only what the instruction asks. Keep every other object, colour, camera setting and motion from CURRENT_SCENE unless the instruction changes it. Keep the scene length unchanged.`
     : '\n\nImprove visual variety, framing, and motion while keeping the beat faithful to the plan.';
 
   const notesBlock =

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { CaptionLookSchema } from '@/lib/engine';
-import type { VideoPlan } from '@/lib/engine/plan';
+import { PLAN_LIMITS, type VideoPlan } from '@/lib/engine/plan';
 import {
   CAPTION_COLORS,
   CAPTION_POSITIONS,
@@ -10,18 +10,18 @@ import {
 import { MAX_PATCH_OPS, PatchOpSchema } from './patchOps';
 
 export const EDIT_LIMITS = {
-  maxSceneIds: 8,
-  maxInstructionChars: 400,
-  maxNarrationEdits: 4,
+  maxSceneIds: PLAN_LIMITS.maxBeats,
+  maxInstructionChars: 600,
+  maxNarrationEdits: PLAN_LIMITS.maxBeats,
   maxNarrationChars: 400,
-  maxQuestionChars: 160,
-  maxOptions: 3,
-  maxOptionChars: 40,
-  maxReasonChars: 160,
-  maxSummaryChars: 140,
+  maxQuestionChars: 220,
+  maxOptions: 4,
+  maxOptionChars: 48,
+  maxReasonChars: 200,
+  maxSummaryChars: 180,
   minSpeed: 0.7,
   maxSpeed: 1.2,
-  maxRequestChars: 500,
+  maxRequestChars: 800,
   maxCaptionOps: 6,
   maxCaptionTextChars: 160,
 } as const;

@@ -52,10 +52,13 @@ import {
   computeEditHistoryKey,
   createChangeLogEntry,
   createEditHistoryBuffer,
+  DEFAULT_MAX_CLARIFY_ROUNDS,
+  EDIT_LIMITS,
   getPreservedAssetIdsFromHistory,
   isNoopChange,
   popLastEditRedoSnapshot,
   popLastEditSnapshot,
+  preserveManualSettingsAfterAiEdit,
   pushEditRedoSnapshot,
   pushEditSnapshot,
   routeEdit,
@@ -64,6 +67,7 @@ import {
   type ChangeLogEntry,
   type ChangeLogKind,
   type ChangePlan,
+  type ClarifyTurn,
   type EditChatEvent,
   type EditHistoryBuffer,
   type EditIntent,
@@ -172,7 +176,7 @@ function formatVoiceRejectText(reason: VoiceRejectReason, durationSec?: number):
 
 type ActiveEditContext = {
   requestText?: string;
-  clarifyAnswer?: string;
+  clarifyHistory?: ClarifyTurn[];
   fixContext?: FixContext;
   replaceExistingOnAdd?: boolean;
   intent: EditIntent;
@@ -466,7 +470,9 @@ async function runChangeSheetSteps(params: {
         ...(currentMeta?.voiceLanguage ? { voiceLanguage: currentMeta.voiceLanguage } : {}),
       };
 
-      currentSpec = res.spec;
+      currentSpec = preserveManualSettingsAfterAiEdit(startSpec, res.spec, {
+        preserveCaptionWords: true,
+      });
       currentMeta = nextMeta;
       onSpecMetaUpdate(currentSpec, currentMeta);
       await persistVoiceProject(currentSpec, currentMeta, {
@@ -499,7 +505,10 @@ async function runChangeSheetSteps(params: {
           },
         };
         const validated = validateSpec(updatedSpec, registry);
-        currentSpec = validated.spec ?? updatedSpec;
+        currentSpec = preserveManualSettingsAfterAiEdit(
+          startSpec,
+          validated.spec ?? updatedSpec
+        );
         onSpecUpdate(currentSpec);
       }
 
@@ -593,7 +602,16 @@ async function runChangeSheetSteps(params: {
         resolvedVoiceName: resolved.req.voiceName,
       });
 
-      currentSpec = aiRes.spec;
+      const syncedVoiceSpec =
+        startSpec.audio.voice?.offsetSec &&
+        aiRes.spec.audio.voice &&
+        aiRes.spec.audio.voice.offsetSec === 0
+          ? updateVoiceSync(aiRes.spec, aiRes.baseWords, {
+              offsetSec: startSpec.audio.voice.offsetSec,
+              gain: startSpec.audio.voice.gain,
+            })
+          : aiRes.spec;
+      currentSpec = preserveManualSettingsAfterAiEdit(startSpec, syncedVoiceSpec);
       currentMeta = aiRes.meta;
       onSpecMetaUpdate(currentSpec, currentMeta);
 
@@ -662,6 +680,16 @@ async function runChangeSheetSteps(params: {
       );
       if (signal.aborted) break;
 
+      const carriedBeforeVoice = preserveManualSettingsAfterAiEdit(
+        startSpec,
+        startSpec.audio.voice
+          ? {
+              ...result.spec,
+              audio: { ...startSpec.audio },
+            }
+          : result.spec
+      );
+
       const baseMeta: StoredBuildMeta = {
         callsUsed: result.callsUsed,
         maxCalls: result.maxCalls,
@@ -672,16 +700,16 @@ async function runChangeSheetSteps(params: {
         model: sceneAdapter.model ?? activeModel,
         builtAt: new Date().toISOString(),
         promptVersion: DIRECTOR_PROMPT_VERSION,
-        originalDurations: result.spec.scenes.map((s) => s.dur),
+        originalDurations: carriedBeforeVoice.scenes.map((s) => s.dur),
       };
-      await persistVoiceProject(result.spec, baseMeta, {
+      await persistVoiceProject(carriedBeforeVoice, baseMeta, {
         plan: currentPlan,
         projectId,
         confirmedAt,
         changeLog,
       });
       const postVoice = await executePostBuildVoice({
-        spec: result.spec,
+        spec: carriedBeforeVoice,
         plan: currentPlan,
         projectId,
         confirmedAt,
@@ -690,8 +718,25 @@ async function runChangeSheetSteps(params: {
       });
       if (postVoice.aborted || signal.aborted) break;
 
-      currentSpec = postVoice.spec;
+      const postWithOffset =
+        startSpec.audio.voice?.offsetSec &&
+        postVoice.spec.audio.voice &&
+        postVoice.spec.audio.voice.offsetSec === 0
+          ? updateVoiceSync(postVoice.spec, postVoice.spec.captions.words ?? [], {
+              offsetSec: startSpec.audio.voice.offsetSec,
+              gain: startSpec.audio.voice.gain,
+            })
+          : postVoice.spec;
+      currentSpec = preserveManualSettingsAfterAiEdit(startSpec, postWithOffset);
       currentMeta = postVoice.meta;
+      if (currentSpec !== postVoice.spec) {
+        await persistVoiceProject(currentSpec, currentMeta, {
+          plan: currentPlan,
+          projectId,
+          confirmedAt,
+          changeLog,
+        });
+      }
       onSpecMetaUpdate(currentSpec, currentMeta);
     }
 
@@ -2849,17 +2894,20 @@ export function NewProjectView() {
   );
 
   const handleAskAiEdit = useCallback(
-    async (requestText: string, clarifyAnswer?: string, fixContext?: FixContext) => {
+    async (requestText: string, clarifyHistoryArg?: ClarifyTurn[], fixContext?: FixContext) => {
       const currentSpec = builtSpecRef.current;
       const currentPlan = state.plan;
       if (!currentSpec || !currentPlan) return;
+
+      const history = clarifyHistoryArg ?? [];
+      const allowClarify = history.length < DEFAULT_MAX_CLARIFY_ROUNDS;
 
       editAbortRef.current?.abort();
       const controller = new AbortController();
       editAbortRef.current = controller;
 
       setChangeSheet({ phase: 'routing', requestText });
-      if (!clarifyAnswer) {
+      if (history.length === 0) {
         emitEditEvent({ type: 'supersede' });
       }
 
@@ -2897,15 +2945,20 @@ export function NewProjectView() {
           requestText,
           context,
           { llm: adapter.llm, signal: controller.signal },
-          { allowClarify: !clarifyAnswer, clarifyAnswer, fixContext }
+          {
+            allowClarify,
+            clarifyHistory: history,
+            maxClarifyRounds: DEFAULT_MAX_CLARIFY_ROUNDS,
+            fixContext,
+          }
         );
 
         if (controller.signal.aborted) return;
 
-        if (result.intent.action === 'clarify' && !clarifyAnswer) {
+        if (result.intent.action === 'clarify' && allowClarify) {
           activeEditRef.current = {
             requestText,
-            clarifyAnswer,
+            clarifyHistory: history,
             fixContext,
             intent: result.intent,
             plan: {
@@ -2944,7 +2997,7 @@ export function NewProjectView() {
         const destructive = result.intent.action === 'plan_change';
         activeEditRef.current = {
           requestText,
-          clarifyAnswer,
+          clarifyHistory: history,
           fixContext,
           intent: result.intent,
           plan,
@@ -2973,7 +3026,7 @@ export function NewProjectView() {
             reason:
               plan.blockedReason ||
               result.intent.reason ||
-              "This change isn't supported in JEXRA yet.",
+              "I can't make that change here yet.",
           });
         } else if (plan.blocked) {
           if (plan.title === 'Nothing changed') {
@@ -3011,7 +3064,7 @@ export function NewProjectView() {
         });
         activeEditRef.current = {
           requestText,
-          clarifyAnswer,
+          clarifyHistory: history,
           fixContext,
           intent: {
             action: 'unsupported',
@@ -3112,7 +3165,7 @@ export function NewProjectView() {
 
     const intent: EditIntent = {
       action: 'plan_change',
-      sceneIds: currentPlan.beats.map((b) => b.id).slice(0, 8),
+      sceneIds: currentPlan.beats.map((b) => b.id).slice(0, EDIT_LIMITS.maxSceneIds),
       instruction: 'Rebuild all scenes from the current plan',
       summary: 'Rebuild all scenes from the current plan',
     };
@@ -3574,7 +3627,7 @@ export function NewProjectView() {
     const ctx = activeEditRef.current;
     if (!ctx) return;
     if (ctx.plan.executionSteps.length === 0 && ctx.requestText) {
-      void handleAskAiEdit(ctx.requestText, ctx.clarifyAnswer, ctx.fixContext);
+      void handleAskAiEdit(ctx.requestText, ctx.clarifyHistory, ctx.fixContext);
       return;
     }
     void handleApplyChangeSheet();
@@ -4448,12 +4501,21 @@ export function NewProjectView() {
           onCancelChangeSheet={handleCancelChangeSheet}
           onClarifyAnswer={(ans) => {
             const ctx = activeEditRef.current;
-            const reqText = ctx?.requestText || aiEditInput.trim();
-            if (changeSheet?.phase === 'clarify') {
-              void handleAskAiEdit(changeSheet.requestText, ans, ctx?.fixContext);
-            } else if (reqText) {
-              void handleAskAiEdit(reqText, ans, ctx?.fixContext);
-            }
+            const reqText =
+              changeSheet?.phase === 'clarify'
+                ? changeSheet.requestText
+                : ctx?.requestText || aiEditInput.trim();
+            if (!reqText) return;
+            const prevHistory = ctx?.clarifyHistory ?? [];
+            const prevQuestion =
+              changeSheet?.phase === 'clarify'
+                ? changeSheet.intent.question?.trim() || 'Which change did you mean?'
+                : ctx?.intent.question?.trim() || '';
+            const nextHistory: ClarifyTurn[] = [
+              ...prevHistory,
+              { question: prevQuestion, answer: ans.trim() },
+            ];
+            void handleAskAiEdit(reqText, nextHistory, ctx?.fixContext);
           }}
           onApplyChangeSheet={() => void handleApplyChangeSheet()}
           onRetryChangeSheet={handleRetryChangeSheet}

@@ -1,9 +1,17 @@
 import { parsePlanJson } from '@/lib/engine/plan';
 import type { PlanLlm } from '@/lib/engine/plan';
+import {
+  AI_ACCESS,
+  blockedAreaHint,
+  getBlockedActionArea,
+  type AiAccessConfig,
+  type BlockedAiEditArea,
+} from './aiAccess';
 import type { FixContext } from './fixContext';
 import {
   buildEditRepairPrompts,
   buildEditRoutePrompts,
+  type ClarifyTurn,
   type EditContext,
 } from './prompts';
 import {
@@ -18,8 +26,9 @@ import {
   validateEditIntentIds,
 } from './types';
 
-export const ROUTE_MAX_TOKENS = 900;
+export const ROUTE_MAX_TOKENS = 1500;
 export const ROUTE_TEMPERATURE = 0.2;
+export const DEFAULT_MAX_CLARIFY_ROUNDS = 3;
 
 export interface RouteEditHost {
   llm: PlanLlm;
@@ -29,7 +38,10 @@ export interface RouteEditHost {
 export interface RouteEditOptions {
   allowClarify?: boolean;
   clarifyAnswer?: string;
+  clarifyHistory?: readonly ClarifyTurn[];
+  maxClarifyRounds?: number;
   fixContext?: FixContext;
+  access?: AiAccessConfig;
 }
 
 export interface RouteEditResult {
@@ -39,7 +51,7 @@ export interface RouteEditResult {
 }
 
 const FALLBACK_UNSUPPORTED_REASON =
-  'Could not understand that change reliably. Try picking a scene or describing a single change.';
+  "I couldn't work out that change. Tell me which scene and what you want different, or pick the area on the video.";
 
 function buildUnsupportedIntent(reason: string, request: string): EditIntent {
   const cleanReason = reason.slice(0, EDIT_LIMITS.maxReasonChars);
@@ -56,8 +68,11 @@ function evaluateRouteReply(
   rawText: string,
   validBeatIds: ReadonlySet<string>,
   validSceneIds: ReadonlySet<string>,
-  allowClarify: boolean
-): { ok: true; intent: EditIntent } | { ok: false; issues: string[] } {
+  allowClarify: boolean,
+  access: AiAccessConfig
+):
+  | { ok: true; intent: EditIntent }
+  | { ok: false; issues: string[]; blockedArea?: BlockedAiEditArea } {
   const parsed = parsePlanJson(rawText);
   if (!parsed.ok) {
     return { ok: false, issues: [parsed.error] };
@@ -73,9 +88,15 @@ function evaluateRouteReply(
 
   const clean = sanitizeEditIntent(zodRes.data);
   const issues = validateEditIntentIds(clean, validBeatIds, validSceneIds);
+  const blockedArea = getBlockedActionArea(clean.action, access) ?? undefined;
+  if (blockedArea) {
+    issues.push(
+      `Action "${clean.action}" belongs to manual Editor tools (${blockedArea}); do not output it. Choose another action or return "unsupported".`
+    );
+  }
 
   if (!allowClarify && clean.action === 'clarify') {
-    issues.push('clarify is not allowed after clarification; choose one concrete action.');
+    issues.push('clarify is not allowed after reaching the question limit; choose one concrete action.');
   }
 
   if (clean.action !== 'unsupported') {
@@ -94,7 +115,7 @@ function evaluateRouteReply(
   }
 
   if (issues.length > 0) {
-    return { ok: false, issues };
+    return { ok: false, issues, ...(blockedArea ? { blockedArea } : {}) };
   }
 
   return { ok: true, intent: clean };
@@ -106,21 +127,34 @@ export async function routeEdit(
   host: RouteEditHost,
   options: RouteEditOptions = {}
 ): Promise<RouteEditResult> {
+  const access = options.access ?? AI_ACCESS;
   const trimmed = request.trim().slice(0, EDIT_LIMITS.maxRequestChars);
-  const allowClarify = options.allowClarify ?? true;
-  const clarifyAnswer = options.clarifyAnswer?.trim();
+  const history: ClarifyTurn[] =
+    options.clarifyHistory && options.clarifyHistory.length > 0
+      ? options.clarifyHistory
+          .map((t) => ({ question: t.question.trim(), answer: t.answer.trim() }))
+          .filter((t) => t.answer.length > 0)
+      : options.clarifyAnswer?.trim()
+        ? [{ question: '', answer: options.clarifyAnswer.trim() }]
+        : [];
+  const maxRounds = Math.max(1, Math.trunc(options.maxClarifyRounds ?? DEFAULT_MAX_CLARIFY_ROUNDS));
+  const allowClarify = options.allowClarify ?? history.length < maxRounds;
 
   if (!trimmed) {
     return {
-      intent: buildUnsupportedIntent('Describe what you want to change first.', trimmed),
+      intent: buildUnsupportedIntent('Tell me what you would like to change first.', trimmed),
       calls: 0,
       precheckBlocked: true,
     };
   }
 
-  const preBlocked =
-    detectUnsupportedEditRequest(trimmed) ??
-    (clarifyAnswer ? detectUnsupportedEditRequest(clarifyAnswer) : null);
+  let preBlocked = detectUnsupportedEditRequest(trimmed, access);
+  if (!preBlocked) {
+    for (const turn of history) {
+      preBlocked = detectUnsupportedEditRequest(turn.answer, access);
+      if (preBlocked) break;
+    }
+  }
 
   if (preBlocked) {
     return {
@@ -136,8 +170,9 @@ export async function routeEdit(
     request: trimmed,
     context,
     allowClarify,
-    clarifyAnswer,
+    clarifyHistory: history,
     fixContext: options.fixContext,
+    access,
   });
 
   const first = await host.llm.complete({
@@ -149,8 +184,17 @@ export async function routeEdit(
     signal: host.signal,
   });
 
+  let repairIssues: string[];
+  let firstBlockedArea: BlockedAiEditArea | undefined;
+
   if (!first.truncated) {
-    const checked = evaluateRouteReply(first.text, validBeatIds, validSceneIds, allowClarify);
+    const checked = evaluateRouteReply(
+      first.text,
+      validBeatIds,
+      validSceneIds,
+      allowClarify,
+      access
+    );
     if (checked.ok) {
       return { intent: checked.intent, calls: 1, precheckBlocked: false };
     }
@@ -161,42 +205,20 @@ export async function routeEdit(
         precheckBlocked: false,
       };
     }
-
-    const repairPrompt = buildEditRepairPrompts({
-      request: trimmed,
-      context,
-      allowClarify,
-      badReply: first.text,
-      issues: checked.issues,
-    });
-    const repaired = await host.llm.complete({
-      system: repairPrompt.system,
-      user: repairPrompt.user,
-      maxTokens: ROUTE_MAX_TOKENS,
-      temperature: ROUTE_TEMPERATURE,
-      json: true,
-      signal: host.signal,
-    });
-    if (!repaired.truncated) {
-      const rechecked = evaluateRouteReply(repaired.text, validBeatIds, validSceneIds, allowClarify);
-      if (rechecked.ok) {
-        return { intent: rechecked.intent, calls: 2, precheckBlocked: false };
-      }
-    }
-    return {
-      intent: buildUnsupportedIntent(FALLBACK_UNSUPPORTED_REASON, trimmed),
-      calls: 2,
-      precheckBlocked: false,
-    };
+    repairIssues = checked.issues;
+    firstBlockedArea = checked.blockedArea;
+  } else {
+    repairIssues = ['Response was truncated before valid JSON completed.'];
   }
 
-  // First response was truncated -> attempt at most 1 repair
   const repairPrompt = buildEditRepairPrompts({
     request: trimmed,
     context,
     allowClarify,
     badReply: first.text,
-    issues: ['Response was truncated before valid JSON completed.'],
+    issues: repairIssues,
+    clarifyHistory: history,
+    access,
   });
   const repaired = await host.llm.complete({
     system: repairPrompt.system,
@@ -206,11 +228,33 @@ export async function routeEdit(
     json: true,
     signal: host.signal,
   });
+
   if (!repaired.truncated) {
-    const rechecked = evaluateRouteReply(repaired.text, validBeatIds, validSceneIds, allowClarify);
+    const rechecked = evaluateRouteReply(
+      repaired.text,
+      validBeatIds,
+      validSceneIds,
+      allowClarify,
+      access
+    );
     if (rechecked.ok) {
       return { intent: rechecked.intent, calls: 2, precheckBlocked: false };
     }
+    if (rechecked.blockedArea) {
+      return {
+        intent: buildUnsupportedIntent(blockedAreaHint(rechecked.blockedArea), trimmed),
+        calls: 2,
+        precheckBlocked: false,
+      };
+    }
+  }
+
+  if (firstBlockedArea) {
+    return {
+      intent: buildUnsupportedIntent(blockedAreaHint(firstBlockedArea), trimmed),
+      calls: 2,
+      precheckBlocked: false,
+    };
   }
 
   return {

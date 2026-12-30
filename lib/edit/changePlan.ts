@@ -2,6 +2,12 @@ import { buildNarrationScript, clampVoiceSpeed, estimateCredits } from '@/lib/co
 import { createRegistry, registerCoreModules, type ModuleRegistry, type VideoSpec } from '@/lib/engine';
 import { estimateSpeechSeconds, type VideoPlan } from '@/lib/engine/plan';
 import type { VoiceChoiceMode } from '@/lib/newProject/voiceChoice';
+import {
+  AI_ACCESS,
+  blockedAreaHint,
+  getBlockedActionArea,
+  type AiAccessConfig,
+} from './aiAccess';
 import { findNarrationSafetyIssue } from './safety';
 import { applyCaptionOps } from './captionOps';
 import { isNoopChange } from './noop';
@@ -49,6 +55,7 @@ export interface BuildChangePlanState {
   currentVoiceName?: string;
   skipReviseForPlanChange?: boolean;
   registry?: ModuleRegistry;
+  aiAccess?: AiAccessConfig;
 }
 
 function formatAiCallsText(minCalls: number, maxCalls: number): string {
@@ -74,10 +81,30 @@ export function buildChangePlan(
   const totalScenes = state.plan.beats.length;
   const warnings: string[] = [];
 
-  if (intent.action === 'unsupported') {
-    const reason = intent.reason?.trim() || "This change isn't supported in JEXRA yet.";
+  const blockedArea = getBlockedActionArea(intent.action, state.aiAccess ?? AI_ACCESS);
+  if (blockedArea) {
+    const reason = blockedAreaHint(blockedArea);
     return {
-      title: "Can't apply this change",
+      title: "I can't do that one",
+      summaryLine: intent.summary || reason,
+      steps: [],
+      executionSteps: [],
+      aiCallsRange: [0, 0],
+      aiCallsText: formatAiCallsText(0, 0),
+      voiceCreditsCount: 0,
+      voiceCostText: 'No credits used',
+      warnings: [],
+      blocked: true,
+      blockedReason: reason,
+    };
+  }
+
+  if (intent.action === 'unsupported') {
+    const reason =
+      intent.reason?.trim() ||
+      "I can't make that change here yet. Tell me what else you want adjusted in this video.";
+    return {
+      title: "I can't do that one",
       summaryLine: intent.summary || reason,
       steps: [],
       executionSteps: [],
@@ -286,9 +313,6 @@ export function buildChangePlan(
       };
     }
 
-    if (totalScenes > EDIT_LIMITS.maxSceneIds) {
-      warnings.push(`Applies to the first ${EDIT_LIMITS.maxSceneIds} of ${totalScenes} scenes.`);
-    }
     if (targets.length > 3) {
       warnings.push(`This will rebuild ${targets.length} scenes.`);
     }

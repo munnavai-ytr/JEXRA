@@ -109,8 +109,8 @@ test('buildChangePlan shows exact ElevenLabs credit estimate on rewrite_narratio
   assert.match(cp.voiceCostText, /ElevenLabs credits/i);
 });
 
-test('buildChangePlan marks unchanged voice_settings as Free (voice already generated)', () => {
-  const cp = buildChangePlan(
+test('buildChangePlan blocks voice_settings by default and runs dormant branch when aiAccess.voiceSettings is true', () => {
+  const blockedDefault = buildChangePlan(
     {
       action: 'voice_settings',
       sceneIds: [],
@@ -128,14 +128,56 @@ test('buildChangePlan marks unchanged voice_settings as Free (voice already gene
       currentVoiceId: 'v_en',
     }
   );
+  assert.equal(blockedDefault.blocked, true);
+  assert.equal(blockedDefault.title, "I can't do that one");
+  assert.match(blockedDefault.blockedReason ?? '', /Voice tool in the Editor/i);
+
+  const cp = buildChangePlan(
+    {
+      action: 'voice_settings',
+      sceneIds: [],
+      instruction: 'Keep current voice settings',
+      voice: { speed: 1, voiceId: 'v_en', regenerate: false },
+      summary: 'Check voice speed',
+    },
+    {
+      plan: samplePlan('tts', 3),
+      spec: sampleSpec(3, true),
+      voiceMode: 'ai',
+      elevenConnected: true,
+      elevenMaxChars: 5000,
+      aiVoiceSpeed: 1,
+      currentVoiceId: 'v_en',
+      aiAccess: { captions: false, voiceSettings: true },
+    }
+  );
   assert.equal(cp.blocked, false);
   assert.equal(cp.voiceCreditsCount, 0);
   assert.match(cp.voiceCostText, /Free/i);
 });
 
-test('buildChangePlan handles caption_add as free update_captions and blocks overlaps', () => {
+test('buildChangePlan blocks caption_add by default and runs dormant branch when aiAccess.captions is true', () => {
   const spec = sampleSpec(3, true);
   spec.captions.words = [{ t0: 1, t1: 2, text: 'Existing' }];
+
+  const blockedDefault = buildChangePlan(
+    {
+      action: 'caption_add',
+      sceneIds: [],
+      instruction: 'Add a caption at 4s',
+      captions: [{ op: 'add', t0: 4, t1: 5.5, text: 'New line here' }],
+      summary: 'Add caption at 4s',
+    },
+    {
+      plan: samplePlan('tts', 3),
+      spec,
+      voiceMode: 'ai',
+      elevenConnected: true,
+      aiVoiceSpeed: 1,
+    }
+  );
+  assert.equal(blockedDefault.blocked, true);
+  assert.match(blockedDefault.blockedReason ?? '', /Captions tool in the Editor/i);
 
   const freePlan = buildChangePlan(
     {
@@ -151,6 +193,7 @@ test('buildChangePlan handles caption_add as free update_captions and blocks ove
       voiceMode: 'ai',
       elevenConnected: true,
       aiVoiceSpeed: 1,
+      aiAccess: { captions: true, voiceSettings: false },
     }
   );
   assert.equal(freePlan.blocked, false);
@@ -172,6 +215,7 @@ test('buildChangePlan handles caption_add as free update_captions and blocks ove
       voiceMode: 'ai',
       elevenConnected: true,
       aiVoiceSpeed: 1,
+      aiAccess: { captions: true, voiceSettings: false },
     }
   );
   assert.equal(overlapPlan.blocked, true);
@@ -243,6 +287,7 @@ test('buildChangePlan treats patch_spec as free with no rebuild and blocks redun
       voiceMode: 'none',
       elevenConnected: false,
       aiVoiceSpeed: 1,
+      aiAccess: { captions: true, voiceSettings: false },
     }
   );
   assert.equal(redundantStyle.blocked, true);
@@ -265,6 +310,7 @@ test('buildChangePlan treats patch_spec as free with no rebuild and blocks redun
       voiceMode: 'none',
       elevenConnected: false,
       aiVoiceSpeed: 1,
+      aiAccess: { captions: true, voiceSettings: false },
     }
   );
   assert.equal(partialRedundant.blocked, false);

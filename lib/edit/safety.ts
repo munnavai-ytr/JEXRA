@@ -1,6 +1,9 @@
+import type { VideoSpec } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import type { VoiceChoiceMode } from '@/lib/newProject/voiceChoice';
-import type { EditIntent } from './types';
+import { AI_ACCESS, blockedAreaHint, type AiAccessConfig } from './aiAccess';
+import { cleanCaptionLook } from './captionOps';
+import { EDIT_LIMITS, type EditIntent } from './types';
 
 const ON_SCREEN_TEXT_RE: readonly RegExp[] = [
   /\b(?:add|put|show|overlay|render|display)\s+(?:an?\s+)?(?:text|title|headline|label|watermark|logo|badge|banner|sticker)s?\b/i,
@@ -27,10 +30,25 @@ const ASPECT_RATIO_RE: readonly RegExp[] = [
   /\baspect\s+ratio\b/i,
 ];
 
-const UNSUPPORTED_TEXT_OR_AUDIO_MSG =
-  'JEXRA videos use only captions and your voice — overlays, logos, music, and sound effects are not supported.';
+const CAPTION_MANUAL_RE: readonly RegExp[] = [
+  /\b(?:captions?|subtitles?)\b/i,
+  /(?:ক্যাপশন|সাবটাইটেল)/,
+];
+
+const VOICE_MANUAL_RE: readonly RegExp[] = [
+  /\b(?:voice(?:\s*over)?|narrator|narration)\s+(?:speed|volume|loudness|gain|fade(?:\s*(?:in|out))?|sync|offset|timing)\b/i,
+  /\b(?:speed\s+up|slow\s+down|mute|unmute|louder|quieter|fade\s+in|fade\s+out|re-?sync)\s+(?:the\s+)?(?:voice(?:\s*over)?|narrator|audio)\b/i,
+  /\bmake\s+(?:the\s+)?(?:voice(?:\s*over)?|narrator|audio)\s+(?:a\s+bit\s+|slightly\s+|much\s+)?(?:faster|slower|louder|quieter|softer)\b/i,
+  /\b(?:change|switch|pick|choose|select|use)\s+(?:a\s+|an\s+|the\s+|another\s+|different\s+)?(?:[\w'-]+\s+){0,2}(?:voice|narrator|elevenlabs\s+voice)\b/i,
+  /(?:ভয়েস|ভয়েস|কণ্ঠ).*(?:স্পিড|গতি|ভলিউম|সাউন্ড|ফেড|সিঙ্ক|পাল্টা|বদলা)/,
+];
+
+const UNSUPPORTED_TEXT_MSG =
+  'JEXRA videos use only voice-synced captions — separate on-screen text overlays, title cards, logos, and watermarks are not supported.';
+const UNSUPPORTED_AUDIO_MSG =
+  'JEXRA plays your narration voice only — background music and sound effects are not supported yet.';
 const UNSUPPORTED_ASPECT_MSG =
-  'JEXRA videos use a 9:16 vertical format right now.';
+  'JEXRA creates 9:16 vertical videos right now.';
 
 export function stripControlAndAngles(raw: string): string {
   return raw
@@ -45,36 +63,39 @@ export function stripControlAndAngles(raw: string): string {
 export function sanitizeEditIntent(intent: EditIntent): EditIntent {
   return {
     ...intent,
-    instruction: stripControlAndAngles(intent.instruction).slice(0, 400),
-    summary: stripControlAndAngles(intent.summary).slice(0, 140) || 'Apply video edit',
+    sceneIds: intent.sceneIds.slice(0, EDIT_LIMITS.maxSceneIds),
+    instruction: stripControlAndAngles(intent.instruction).slice(0, EDIT_LIMITS.maxInstructionChars),
+    summary: stripControlAndAngles(intent.summary).slice(0, EDIT_LIMITS.maxSummaryChars) || 'Apply video edit',
     ...(intent.question
-      ? { question: stripControlAndAngles(intent.question).slice(0, 160) }
+      ? { question: stripControlAndAngles(intent.question).slice(0, EDIT_LIMITS.maxQuestionChars) }
       : {}),
     ...(intent.options
       ? {
           options: intent.options
-            .map((o) => stripControlAndAngles(o).slice(0, 40))
+            .map((o) => stripControlAndAngles(o).slice(0, EDIT_LIMITS.maxOptionChars))
             .filter(Boolean)
-            .slice(0, 3),
+            .slice(0, EDIT_LIMITS.maxOptions),
         }
       : {}),
     ...(intent.reason
-      ? { reason: stripControlAndAngles(intent.reason).slice(0, 160) }
+      ? { reason: stripControlAndAngles(intent.reason).slice(0, EDIT_LIMITS.maxReasonChars) }
       : {}),
     ...(intent.narration
       ? {
-          narration: intent.narration.map((p) => ({
-            beatId: p.beatId,
-            text: stripControlAndAngles(p.text).slice(0, 400),
-          })),
+          narration: intent.narration
+            .slice(0, EDIT_LIMITS.maxNarrationEdits)
+            .map((p) => ({
+              beatId: p.beatId,
+              text: stripControlAndAngles(p.text).slice(0, EDIT_LIMITS.maxNarrationChars),
+            })),
         }
       : {}),
     ...(intent.captions
       ? {
-          captions: intent.captions.slice(0, 6).map((c) => ({
+          captions: intent.captions.slice(0, EDIT_LIMITS.maxCaptionOps).map((c) => ({
             ...c,
             ...(c.text !== undefined
-              ? { text: stripControlAndAngles(c.text).slice(0, 160) }
+              ? { text: stripControlAndAngles(c.text).slice(0, EDIT_LIMITS.maxCaptionTextChars) }
               : {}),
             ...(c.preset !== undefined
               ? { preset: stripControlAndAngles(c.preset).slice(0, 48) }
@@ -87,20 +108,34 @@ export function sanitizeEditIntent(intent: EditIntent): EditIntent {
 
 /**
  * Pure pre-check used both for quick request classification and suggestion chip safety.
- * Returns a plain-English unsupported explanation if the request asks for disallowed features.
+ * Returns a plain-English unsupported explanation if the request asks for disallowed features
+ * or manual Editor tools gated by AI_ACCESS.
  */
-export function detectUnsupportedEditRequest(text: string): string | null {
+export function detectUnsupportedEditRequest(
+  text: string,
+  access: AiAccessConfig = AI_ACCESS
+): string | null {
   const clean = stripControlAndAngles(text);
   if (!clean) return null;
 
   for (const pat of ON_SCREEN_TEXT_RE) {
-    if (pat.test(clean)) return UNSUPPORTED_TEXT_OR_AUDIO_MSG;
+    if (pat.test(clean)) return UNSUPPORTED_TEXT_MSG;
   }
   for (const pat of SOUND_OR_MUSIC_RE) {
-    if (pat.test(clean)) return UNSUPPORTED_TEXT_OR_AUDIO_MSG;
+    if (pat.test(clean)) return UNSUPPORTED_AUDIO_MSG;
   }
   for (const pat of ASPECT_RATIO_RE) {
     if (pat.test(clean)) return UNSUPPORTED_ASPECT_MSG;
+  }
+  if (!access.captions) {
+    for (const pat of CAPTION_MANUAL_RE) {
+      if (pat.test(clean)) return blockedAreaHint('captions');
+    }
+  }
+  if (!access.voiceSettings) {
+    for (const pat of VOICE_MANUAL_RE) {
+      if (pat.test(clean)) return blockedAreaHint('voiceSettings');
+    }
   }
   return null;
 }
@@ -111,12 +146,62 @@ export function detectUnsupportedEditRequest(text: string): string | null {
 export function findNarrationSafetyIssue(text: string): string | null {
   const clean = stripControlAndAngles(text);
   if (!clean) return null;
-  for (const pat of [...ON_SCREEN_TEXT_RE, ...SOUND_OR_MUSIC_RE]) {
-    if (pat.test(clean)) {
-      return UNSUPPORTED_TEXT_OR_AUDIO_MSG;
-    }
+  for (const pat of ON_SCREEN_TEXT_RE) {
+    if (pat.test(clean)) return UNSUPPORTED_TEXT_MSG;
+  }
+  for (const pat of SOUND_OR_MUSIC_RE) {
+    if (pat.test(clean)) return UNSUPPORTED_AUDIO_MSG;
   }
   return null;
+}
+
+/**
+ * Preserves the user's manual caption appearance/visibility and voice gain/fade/offset settings
+ * across AI rebuilds (`redo_scenes`, `global_look`, `rewrite_narration`, `plan_change`).
+ */
+export function preserveManualSettingsAfterAiEdit(
+  prevSpec: VideoSpec,
+  nextSpec: VideoSpec,
+  opts?: { preserveCaptionWords?: boolean }
+): VideoSpec {
+  const prevCaptions = prevSpec.captions;
+  const nextCaptions = nextSpec.captions;
+  const cleanedLook = cleanCaptionLook(prevCaptions.look);
+  const mergedCaptions: VideoSpec['captions'] = {
+    ...nextCaptions,
+    ...(prevCaptions.stylePreset ? { stylePreset: prevCaptions.stylePreset } : {}),
+    ...(cleanedLook ? { look: cleanedLook } : {}),
+    mode: prevCaptions.mode === 'none' ? 'none' : nextCaptions.mode,
+    ...(opts?.preserveCaptionWords &&
+    prevCaptions.words &&
+    prevCaptions.words.length > 0
+      ? { words: prevCaptions.words.map((w) => ({ ...w })) }
+      : {}),
+  };
+
+  const prevVoice = prevSpec.audio.voice;
+  const nextVoice = nextSpec.audio.voice;
+  const mergedVoice =
+    nextVoice && prevVoice
+      ? {
+          ...nextVoice,
+          gain: prevVoice.gain,
+          ...(prevVoice.fadeInSec !== undefined
+            ? { fadeInSec: prevVoice.fadeInSec }
+            : {}),
+          ...(prevVoice.fadeOutSec !== undefined
+            ? { fadeOutSec: prevVoice.fadeOutSec }
+            : {}),
+        }
+      : nextVoice;
+
+  return {
+    ...nextSpec,
+    captions: mergedCaptions,
+    ...(mergedVoice
+      ? { audio: { ...nextSpec.audio, voice: mergedVoice } }
+      : {}),
+  };
 }
 
 export interface EditSuggestionChip {
@@ -146,19 +231,11 @@ export function buildEditSuggestionChips(input: {
     });
   }
 
-  if (input.voiceMode === 'ai' && input.elevenConnected) {
-    chips.push({
-      id: 'voice-faster',
-      label: 'Make the voice a bit faster',
-      prompt: 'Make the voice a bit faster',
-    });
-  } else {
-    chips.push({
-      id: 'shorter-hook',
-      label: 'Make opening punchier',
-      prompt: 'Make scene 1 more energetic and punchy',
-    });
-  }
+  chips.push({
+    id: 'shorter-hook',
+    label: 'Make opening punchier',
+    prompt: 'Make scene 1 more energetic and punchy',
+  });
 
   chips.push({
     id: 'brighter-look',

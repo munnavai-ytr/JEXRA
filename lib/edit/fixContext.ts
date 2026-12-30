@@ -64,7 +64,7 @@ export function neutralizeFixText(raw: string): string {
   return raw
     .replace(/<\/?\s*FIX_CONTEXT[^>]*>/gi, '')
     .replace(/\[\/?\s*FIX_CONTEXT\s*\]/gi, '')
-    .replace(/<\/?(?:UNTRUSTED_EDIT_REQUEST|PROJECT_CONTEXT|CLARIFY_ANSWER|REPAIR_ERRORS)[^>]*>/gi, '')
+    .replace(/<\/?(?:UNTRUSTED_EDIT_REQUEST|PROJECT_CONTEXT|CLARIFY_ANSWERS?|REPAIR_ERRORS)[^>]*>/gi, '')
     .replace(/```+/g, '')
     .replace(/[<>]/g, '')
     .replace(/[\u0000-\u001F\u007F]/g, ' ')
