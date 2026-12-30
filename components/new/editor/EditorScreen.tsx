@@ -524,17 +524,17 @@ export function EditorScreen({
         onOpenExport={onOpenExport}
       />
 
-      {/* 2. Canvas — flex:1, black bg, full 9:16 video never cropped */}
+      {/* 2. Canvas — flex:1, unified page bg, full 9:16 video never cropped */}
       <div
         onClick={() => {
           if (!fixMode) triggerTogglePlay();
         }}
-        className={`relative flex-1 min-h-0 min-w-0 bg-black flex items-center justify-center p-2 overflow-hidden ${
+        className={`relative flex-1 min-h-0 min-w-0 bg-[var(--jx-page)] flex items-center justify-center p-2 overflow-hidden ${
           fixMode ? '' : 'cursor-pointer'
         }`}
       >
         <div
-          className="w-full h-full min-h-0 min-w-0 flex items-center justify-center"
+          className="w-full h-full min-h-0 min-w-0 flex items-center justify-center rounded-[4px] border border-white/[0.06] overflow-hidden"
           onClick={(e) => {
             if (fixMode) e.stopPropagation();
           }}
@@ -608,7 +608,7 @@ export function EditorScreen({
         {thumbProgress.capturing && (
           <div
             onClick={(e) => e.stopPropagation()}
-            className="absolute inset-0 bg-black flex flex-col items-center justify-center p-4 z-10"
+            className="absolute inset-0 bg-[var(--jx-page)] flex flex-col items-center justify-center p-4 z-10"
           >
             <div className="w-44 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] px-3.5 py-2.5 space-y-2 text-center">
               <p className="text-xs font-medium text-[var(--jx-text)]">
@@ -624,16 +624,16 @@ export function EditorScreen({
           </div>
         )}
 
-        {/* Floating edit-mark toast over canvas bottom (does not shift layout) */}
+        {/* Floating edit-mark card near top of canvas (does not shift layout) */}
         {activeMarker && (
           <div
             onClick={(e) => e.stopPropagation()}
-            className="jx-toast-in absolute left-3 right-16 bottom-3 max-w-sm rounded-xl bg-[var(--jx-surface)] border border-rose-500/40 px-3 py-2 flex items-start justify-between gap-2 text-xs z-10"
+            className="jx-toast-in absolute left-3 right-3 top-2 mx-auto max-w-sm rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] pl-3 pr-1 py-1.5 flex items-center justify-between gap-2 text-xs z-20"
           >
-            <div className="min-w-0">
+            <div className="min-w-0 py-0.5">
               <p className="font-semibold text-[var(--jx-text)] truncate">
                 {activeMarker.entry.title}{' '}
-                <span className="text-[10px] font-medium text-rose-500">
+                <span className="text-[10.5px] font-medium text-[#EF4444]">
                   {changeKindLabel(activeMarker.entry.kind)}
                 </span>
               </p>
@@ -643,7 +643,7 @@ export function EditorScreen({
                   setActiveMarker(null);
                   onOpenReport();
                 }}
-                className="text-[11px] font-semibold text-[var(--jx-accent)] pt-0.5"
+                className="text-[11px] font-semibold text-[var(--jx-accent)] pt-0.5 focus-visible:outline-none focus-visible:underline"
               >
                 Show in report
               </button>
@@ -652,14 +652,14 @@ export function EditorScreen({
               type="button"
               onClick={() => setActiveMarker(null)}
               aria-label="Dismiss edit mark"
-              className="p-1 text-[var(--jx-text-3)] shrink-0"
+              className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-lg flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
-              <X className="w-3.5 h-3.5" />
+              <X className="w-4 h-4" />
             </button>
           </div>
         )}
 
-        {/* Quiet 40px AI sparkle button (amber dot only when closed AND a request is pending) */}
+        {/* Quiet 44px AI sparkle button (amber dot only when closed AND a request is pending) */}
         <button
           type="button"
           onClick={(e) => {
@@ -672,21 +672,25 @@ export function EditorScreen({
           }}
           aria-label={aiPanelOpen ? 'Close AI Edit' : 'Open AI Edit'}
           aria-expanded={aiPanelOpen}
-          className="absolute right-3 bottom-3 w-10 h-10 rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-accent)]/45 hover:border-[var(--jx-accent)]/70 text-[var(--jx-text)] flex items-center justify-center jx-press z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] before:content-[''] before:absolute before:-inset-0.5"
+          className="absolute right-3 bottom-3 w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-[var(--jx-surface-2)] border border-white/[0.12] hover:border-white/25 text-[var(--jx-text)] flex items-center justify-center jx-press z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
         >
           <Sparkles className="w-4 h-4" />
           {showAiPendingDot && (
             <span
               aria-hidden="true"
-              className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-[var(--jx-accent)]"
+              className="absolute top-2 right-2 w-1.5 h-1.5 rounded-full bg-[var(--jx-accent)]"
             />
           )}
         </button>
       </div>
 
-      {/* 3. Control row — 48px (tabular time left, filled white Play/Pause center, unboxed Undo/Redo right) */}
-      <div className="shrink-0 h-12 bg-[var(--jx-surface)] px-3 flex items-center justify-between gap-2">
-        <div className="flex-1 basis-0 min-w-0 text-[13px] font-mono tabular-nums whitespace-nowrap">
+      {/* 3. Control row — 44px normal / 40px when panel open */}
+      <div
+        className={`shrink-0 ${
+          panelOpen ? 'h-10' : 'h-11'
+        } bg-[var(--jx-surface)] px-3 flex items-center justify-between gap-2`}
+      >
+        <div className="flex-1 basis-0 min-w-0 text-[12px] font-mono tabular-nums whitespace-nowrap">
           <span ref={currentTimeSpanRef} className="text-[var(--jx-text)] font-medium">
             {formatTime(initialTimeSec)}
           </span>
@@ -698,14 +702,16 @@ export function EditorScreen({
           onClick={triggerTogglePlay}
           disabled={sleep || forcePause}
           aria-label={playing ? 'Pause video' : 'Play video'}
-          className="shrink-0 w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-[var(--jx-text)] text-[var(--jx-page)] flex items-center justify-center jx-press disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          className="shrink-0 w-11 h-11 min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center jx-press disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
         >
-          <span key={playing ? 'pause' : 'play'} className="jx-icon-swap flex items-center justify-center">
-            {playing ? (
-              <Pause className="w-5 h-5 fill-current" />
-            ) : (
-              <Play className="w-5 h-5 ml-0.5 fill-current" />
-            )}
+          <span className="w-10 h-10 rounded-full bg-[var(--jx-text)] text-[var(--jx-page)] flex items-center justify-center">
+            <span key={playing ? 'pause' : 'play'} className="jx-icon-swap flex items-center justify-center">
+              {playing ? (
+                <Pause className="w-[18px] h-[18px] fill-current" />
+              ) : (
+                <Play className="w-[18px] h-[18px] ml-0.5 fill-current" />
+              )}
+            </span>
           </span>
         </button>
 
@@ -753,10 +759,10 @@ export function EditorScreen({
       {/* 4 & 5. Timeline + Toolbar OR Select mode slim bar */}
       {fixMode ? (
         <div
-          className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-4 pt-3 flex items-center justify-between gap-3"
+          className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-4 flex items-center justify-between gap-3"
           style={{
             minHeight: 'calc(64px + env(safe-area-inset-bottom))',
-            paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))',
+            paddingBottom: 'env(safe-area-inset-bottom)',
           }}
         >
           <p className="text-[13px] text-[var(--jx-text)] leading-snug min-w-0">

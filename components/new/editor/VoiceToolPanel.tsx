@@ -35,11 +35,69 @@ interface VoiceToolPanelProps {
 }
 
 const SLIDER_CLASS =
-  'w-full min-h-[44px] bg-transparent cursor-pointer accent-[var(--jx-accent)] disabled:opacity-40 ' +
-  '[&::-webkit-slider-runnable-track]:h-1.5 [&::-webkit-slider-runnable-track]:rounded-full [&::-webkit-slider-runnable-track]:bg-[var(--jx-surface-2)] ' +
-  '[&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-7 [&::-webkit-slider-thumb]:h-7 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-[var(--jx-accent)] [&::-webkit-slider-thumb]:border-2 [&::-webkit-slider-thumb]:border-[var(--jx-surface)] [&::-webkit-slider-thumb]:-mt-[11px] ' +
-  '[&::-moz-range-track]:h-1.5 [&::-moz-range-track]:rounded-full [&::-moz-range-track]:bg-[var(--jx-surface-2)] ' +
-  '[&::-moz-range-thumb]:w-7 [&::-moz-range-thumb]:h-7 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-[var(--jx-accent)] [&::-moz-range-thumb]:border-2 [&::-moz-range-thumb]:border-[var(--jx-surface)]';
+  'relative z-10 w-full min-h-[44px] bg-transparent cursor-pointer appearance-none disabled:opacity-40 focus-visible:outline-none ' +
+  '[&::-webkit-slider-runnable-track]:h-1 [&::-webkit-slider-runnable-track]:rounded-full [&::-webkit-slider-runnable-track]:bg-transparent ' +
+  '[&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-[18px] [&::-webkit-slider-thumb]:h-[18px] [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white [&::-webkit-slider-thumb]:border-0 [&::-webkit-slider-thumb]:-mt-[7px] ' +
+  '[&::-moz-range-track]:h-1 [&::-moz-range-track]:rounded-full [&::-moz-range-track]:bg-transparent ' +
+  '[&::-moz-range-thumb]:w-[18px] [&::-moz-range-thumb]:h-[18px] [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-white [&::-moz-range-thumb]:border-0';
+
+function TrackSlider({
+  min,
+  max,
+  step,
+  value,
+  disabled,
+  ariaLabel,
+  defaultTickPct,
+  onChangeValue,
+  onCommitValue,
+}: {
+  min: number;
+  max: number;
+  step: number;
+  value: number;
+  disabled: boolean;
+  ariaLabel: string;
+  defaultTickPct?: number;
+  onChangeValue: (val: number) => void;
+  onCommitValue: (val: number) => void;
+}) {
+  const pct = max > min ? Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100)) : 0;
+  return (
+    <div className="relative flex-1 min-w-0 flex items-center h-11">
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute left-0 right-0 top-1/2 -translate-y-1/2 h-1 rounded-full bg-white/[0.14] overflow-hidden"
+      >
+        <div
+          className="h-full rounded-full bg-[var(--jx-accent)]"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+      {defaultTickPct !== undefined && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-[2px] h-2.5 rounded-full bg-[var(--jx-text-3)]"
+          style={{ left: `calc(9px + (100% - 18px) * ${defaultTickPct / 100})` }}
+        />
+      )}
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        disabled={disabled}
+        aria-label={ariaLabel}
+        onChange={(e) => onChangeValue(Number(e.target.value))}
+        onPointerUp={(e) => onCommitValue(Number(e.currentTarget.value))}
+        onTouchEnd={(e) => onCommitValue(Number(e.currentTarget.value))}
+        onKeyUp={(e) => onCommitValue(Number(e.currentTarget.value))}
+        className={SLIDER_CLASS}
+      />
+    </div>
+  );
+}
 
 export function VoiceToolPanel({
   tool,
@@ -69,52 +127,38 @@ export function VoiceToolPanel({
       <div
         role="region"
         aria-label="Voice volume"
-        className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-4 py-3 overflow-y-auto max-h-[232px] space-y-2"
+        className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-4 pt-1.5 pb-3 overflow-y-auto max-h-[224px] space-y-2"
       >
-        <div className="flex items-center justify-between gap-2">
-          <div className="space-y-0.5">
-            <p className="text-[11.5px] font-medium text-[var(--jx-text-3)]">Volume</p>
-            <p className="text-[22px] font-semibold leading-tight text-[var(--jx-text)] tabular-nums">
-              {formatGainPercent(safeGain)}
-            </p>
-          </div>
+        <div className="h-9 flex items-center justify-between gap-2">
+          <h3 className="text-[13px] font-semibold text-[var(--jx-text)]">Volume</h3>
           <button
             type="button"
             disabled={disabled || Math.abs(safeGain - 1) < 0.005}
             onClick={() => onChange(safeOffset, 1, true)}
-            className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[12.5px] font-medium text-[var(--jx-text)] disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="relative h-8 px-3 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text)] disabled:opacity-35 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] before:content-[''] before:absolute before:-inset-y-1.5 before:inset-x-0"
           >
             Reset
           </button>
         </div>
 
-        <div className="relative pt-1">
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute top-[18px] left-[calc(14px+(100%-28px)*0.6667)] w-0.5 h-3.5 -translate-x-1/2 rounded-full bg-[var(--jx-text-3)]"
-          />
-          <input
-            type="range"
+        <div className="flex items-center gap-3">
+          <TrackSlider
             min={VOICE_GAIN_MIN}
             max={VOICE_GAIN_MAX}
             step={0.01}
             value={safeGain}
             disabled={disabled}
-            aria-label="Voice volume"
-            onChange={(e) => onChange(safeOffset, clampVoiceGain(Number(e.target.value)), false)}
-            onPointerUp={(e) =>
-              onChange(safeOffset, clampVoiceGain(Number(e.currentTarget.value)), true)
-            }
-            onTouchEnd={(e) =>
-              onChange(safeOffset, clampVoiceGain(Number(e.currentTarget.value)), true)
-            }
-            onKeyUp={(e) =>
-              onChange(safeOffset, clampVoiceGain(Number(e.currentTarget.value)), true)
-            }
-            className={SLIDER_CLASS}
+            ariaLabel="Voice volume"
+            defaultTickPct={66.67}
+            onChangeValue={(v) => onChange(safeOffset, clampVoiceGain(v), false)}
+            onCommitValue={(v) => onChange(safeOffset, clampVoiceGain(v), true)}
           />
+          <span className="w-16 text-right text-[18px] font-semibold leading-tight text-[var(--jx-text)] font-mono tabular-nums shrink-0">
+            {formatGainPercent(safeGain)}
+          </span>
         </div>
-        <div className="flex items-center justify-between text-[11px] text-[var(--jx-text-3)] tabular-nums">
+
+        <div className="flex items-center justify-between text-[11px] text-[var(--jx-text-3)] font-mono tabular-nums pr-[76px]">
           <span>0 %</span>
           <span className="pl-[16%]">100 %</span>
           <span>150 %</span>
@@ -128,89 +172,65 @@ export function VoiceToolPanel({
       <div
         role="region"
         aria-label="Voice fade"
-        className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-4 py-3 overflow-y-auto max-h-[232px] space-y-2"
+        className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-4 pt-1.5 pb-3 overflow-y-auto max-h-[224px] space-y-1.5"
       >
-        <div className="flex items-center justify-between gap-2">
-          <p className="text-[11.5px] font-medium text-[var(--jx-text-3)]">Fade</p>
+        <div className="h-9 flex items-center justify-between gap-2">
+          <h3 className="text-[13px] font-semibold text-[var(--jx-text)]">Fade</h3>
           <button
             type="button"
             disabled={disabled || (safeFadeIn === 0 && safeFadeOut === 0)}
             onClick={() => onFadeChange(0, 0, true)}
-            className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[12.5px] font-medium text-[var(--jx-text)] disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="relative h-8 px-3 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text)] disabled:opacity-35 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] before:content-[''] before:absolute before:-inset-y-1.5 before:inset-x-0"
           >
             Reset
           </button>
         </div>
 
-        <div className="space-y-1">
-          <div className="flex items-center justify-between text-[12px]">
-            <span className="font-medium text-[var(--jx-text)]">Fade in</span>
-            <span className="font-semibold text-[var(--jx-text)] tabular-nums">
-              {formatFadeSeconds(safeFadeIn)}
-            </span>
-          </div>
-          <input
-            type="range"
+        <div className="flex items-center gap-3">
+          <span className="w-[62px] text-[12px] font-medium text-[var(--jx-text)] shrink-0">
+            Fade in
+          </span>
+          <TrackSlider
             min={0}
             max={VOICE_FADE_MAX_SEC}
             step={VOICE_FADE_STEP_SEC}
             value={safeFadeIn}
             disabled={disabled}
-            aria-label="Voice fade in"
-            onChange={(e) =>
-              onFadeChange(clampFadeSec(Number(e.target.value)), safeFadeOut, false)
-            }
-            onPointerUp={(e) =>
-              onFadeChange(clampFadeSec(Number(e.currentTarget.value)), safeFadeOut, true)
-            }
-            onTouchEnd={(e) =>
-              onFadeChange(clampFadeSec(Number(e.currentTarget.value)), safeFadeOut, true)
-            }
-            onKeyUp={(e) =>
-              onFadeChange(clampFadeSec(Number(e.currentTarget.value)), safeFadeOut, true)
-            }
-            className={SLIDER_CLASS}
+            ariaLabel="Voice fade in"
+            onChangeValue={(v) => onFadeChange(clampFadeSec(v), safeFadeOut, false)}
+            onCommitValue={(v) => onFadeChange(clampFadeSec(v), safeFadeOut, true)}
           />
+          <span className="w-14 text-right text-[13px] font-semibold text-[var(--jx-text)] font-mono tabular-nums shrink-0">
+            {formatFadeSeconds(safeFadeIn)}
+          </span>
         </div>
 
-        <div className="space-y-1">
-          <div className="flex items-center justify-between text-[12px]">
-            <span className="font-medium text-[var(--jx-text)]">Fade out</span>
-            <span className="font-semibold text-[var(--jx-text)] tabular-nums">
-              {formatFadeSeconds(safeFadeOut)}
-            </span>
-          </div>
-          <input
-            type="range"
+        <div className="flex items-center gap-3">
+          <span className="w-[62px] text-[12px] font-medium text-[var(--jx-text)] shrink-0">
+            Fade out
+          </span>
+          <TrackSlider
             min={0}
             max={VOICE_FADE_MAX_SEC}
             step={VOICE_FADE_STEP_SEC}
             value={safeFadeOut}
             disabled={disabled}
-            aria-label="Voice fade out"
-            onChange={(e) =>
-              onFadeChange(safeFadeIn, clampFadeSec(Number(e.target.value)), false)
-            }
-            onPointerUp={(e) =>
-              onFadeChange(safeFadeIn, clampFadeSec(Number(e.currentTarget.value)), true)
-            }
-            onTouchEnd={(e) =>
-              onFadeChange(safeFadeIn, clampFadeSec(Number(e.currentTarget.value)), true)
-            }
-            onKeyUp={(e) =>
-              onFadeChange(safeFadeIn, clampFadeSec(Number(e.currentTarget.value)), true)
-            }
-            className={SLIDER_CLASS}
+            ariaLabel="Voice fade out"
+            onChangeValue={(v) => onFadeChange(safeFadeIn, clampFadeSec(v), false)}
+            onCommitValue={(v) => onFadeChange(safeFadeIn, clampFadeSec(v), true)}
           />
+          <span className="w-14 text-right text-[13px] font-semibold text-[var(--jx-text)] font-mono tabular-nums shrink-0">
+            {formatFadeSeconds(safeFadeOut)}
+          </span>
         </div>
 
         {fadesOverlap && (
           <div
             role="alert"
-            className="flex items-start gap-2 rounded-xl bg-amber-500/10 border border-amber-500/30 px-2.5 py-2"
+            className="flex items-start gap-2 rounded-[10px] bg-[#E3A63F]/10 border border-[#E3A63F]/25 px-3 py-2 text-[12px] text-[#E3A63F]"
           >
-            <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-            <p className="text-[11.5px] text-[var(--jx-text)] leading-snug">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <p className="leading-snug">
               The two fades overlap, so the voice never reaches full volume.
             </p>
           </div>
@@ -227,20 +247,20 @@ export function VoiceToolPanel({
     <div
       role="region"
       aria-label="Voice sync"
-      className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-4 py-3 overflow-y-auto max-h-[232px] space-y-2"
+      className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-4 pt-1.5 pb-3 overflow-y-auto max-h-[224px] space-y-2"
     >
-      <div className="flex items-center justify-between gap-2">
-        <div className="space-y-0.5">
-          <p className="text-[11.5px] font-medium text-[var(--jx-text-3)]">Sync</p>
-          <p className="text-[22px] font-semibold leading-tight text-[var(--jx-text)] tabular-nums">
+      <div className="h-9 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <h3 className="text-[13px] font-semibold text-[var(--jx-text)]">Sync</h3>
+          <span className="text-[13px] font-semibold text-[var(--jx-text)] font-mono tabular-nums">
             {formatSignedSeconds(safeOffset)}
-          </p>
+          </span>
         </div>
         <button
           type="button"
           disabled={disabled || Math.abs(safeOffset) < 0.005}
           onClick={() => onChange(0, safeGain, true)}
-          className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[12.5px] font-medium text-[var(--jx-text)] disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          className="relative h-8 px-3 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text)] disabled:opacity-35 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] before:content-[''] before:absolute before:-inset-y-1.5 before:inset-x-0"
         >
           Reset
         </button>
@@ -257,25 +277,16 @@ export function VoiceToolPanel({
           <Minus className="w-4 h-4" strokeWidth={2} />
         </button>
 
-        <input
-          type="range"
+        <TrackSlider
           min={VOICE_OFFSET_MIN}
           max={VOICE_OFFSET_MAX}
           step={VOICE_OFFSET_STEP}
           value={safeOffset}
           disabled={disabled}
-          aria-label="Voice sync offset"
-          onChange={(e) => onChange(clampVoiceOffset(Number(e.target.value)), safeGain, false)}
-          onPointerUp={(e) =>
-            onChange(clampVoiceOffset(Number(e.currentTarget.value)), safeGain, true)
-          }
-          onTouchEnd={(e) =>
-            onChange(clampVoiceOffset(Number(e.currentTarget.value)), safeGain, true)
-          }
-          onKeyUp={(e) =>
-            onChange(clampVoiceOffset(Number(e.currentTarget.value)), safeGain, true)
-          }
-          className={`flex-1 min-w-0 ${SLIDER_CLASS}`}
+          ariaLabel="Voice sync offset"
+          defaultTickPct={50}
+          onChangeValue={(v) => onChange(clampVoiceOffset(v), safeGain, false)}
+          onCommitValue={(v) => onChange(clampVoiceOffset(v), safeGain, true)}
         />
 
         <button
@@ -292,10 +303,10 @@ export function VoiceToolPanel({
       {endsAfter && (
         <div
           role="alert"
-          className="flex items-start gap-2 rounded-xl bg-amber-500/10 border border-amber-500/30 px-2.5 py-2"
+          className="flex items-start gap-2 rounded-[10px] bg-[#E3A63F]/10 border border-[#E3A63F]/25 px-3 py-2 text-[12px] text-[#E3A63F]"
         >
-          <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-          <p className="text-[11.5px] text-[var(--jx-text)] leading-snug">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <p className="leading-snug">
             The end of the voice will be cut off.
           </p>
         </div>

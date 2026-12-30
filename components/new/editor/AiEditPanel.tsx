@@ -14,7 +14,6 @@ import {
   Check,
   Info,
   Moon,
-  MoreHorizontal,
   ScanSearch,
   Send,
   Sparkles,
@@ -125,7 +124,6 @@ export function AiEditPanel({
   const dragStartRef = useRef<{ y: number; t: number } | null>(null);
   const applyingStartedAtRef = useRef<number | null>(null);
 
-  const [menuOpen, setMenuOpen] = useState(false);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [clarifyFreeText, setClarifyFreeText] = useState('');
   const [expandedForNonce, setExpandedForNonce] = useState<number | null>(null);
@@ -291,12 +289,12 @@ export function AiEditPanel({
         ? 'Done'
         : 'Ready';
 
-  const statusToneClass =
+  const statusPillClass =
     headerStatus === 'Working'
-      ? 'text-[var(--jx-accent)]'
+      ? 'bg-[var(--jx-accent)]/15 border border-[var(--jx-accent)]/30 text-[var(--jx-accent)]'
       : headerStatus === 'Done'
-        ? 'text-emerald-600 dark:text-emerald-400'
-        : 'text-[var(--jx-text-3)]';
+        ? 'bg-emerald-500/15 border border-emerald-500/30 text-emerald-400'
+        : 'bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text-3)]';
 
   const inputLocked =
     busy ||
@@ -367,16 +365,16 @@ export function AiEditPanel({
           <button
             type="button"
             onClick={onCancelProposal}
-            className="jx-ai-tap h-9 rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="h-11 min-h-[44px] rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[13px] font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
             Cancel
           </button>
           <button
             type="button"
             onClick={onApplyProposal}
-            className={`jx-ai-tap h-9 rounded-[10px] text-[12px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+            className={`h-11 min-h-[44px] rounded-[10px] text-[13px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
               activeState.destructive
-                ? 'bg-rose-600 text-white'
+                ? 'bg-[#EF4444] text-white'
                 : 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
             }`}
           >
@@ -421,7 +419,7 @@ export function AiEditPanel({
               type="button"
               disabled={busy}
               onClick={onUndo}
-              className="jx-ai-tap h-9 px-2.5 rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              className="h-11 min-h-[44px] px-3 rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[12.5px] font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
               <Undo2 className="w-3.5 h-3.5" />
               <span>Undo</span>
@@ -495,99 +493,95 @@ export function AiEditPanel({
         onPointerMove={handleDragMove}
         onPointerUp={handleDragEnd}
         onPointerCancel={handleDragEnd}
-        className="pt-2 pb-1 flex justify-center cursor-grab active:cursor-grabbing touch-none md:hidden shrink-0"
+        className="pt-2 pb-0.5 flex justify-center cursor-grab active:cursor-grabbing touch-none md:hidden shrink-0"
       >
-        <div className="w-8 h-1 rounded-full bg-[var(--jx-border)]" />
+        <div className="w-9 h-1 rounded-full bg-white/25" />
       </div>
 
-      {/* Header */}
-      <header className="px-3 py-2 flex items-center justify-between gap-2 border-b border-[var(--jx-border)] shrink-0 relative">
-        <div className="flex items-center gap-2.5 min-w-0">
+      {/* Header — 52px */}
+      <header className="h-[52px] px-2 flex items-center justify-between gap-2 border-b border-[var(--jx-border)] shrink-0 relative">
+        <div className="flex items-center gap-2 min-w-0 pl-1">
           <div className="w-7 h-7 rounded-full bg-[var(--jx-accent)]/12 border border-[var(--jx-accent)]/25 flex items-center justify-center shrink-0">
             <Sparkles className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
           </div>
-          <div className="min-w-0">
-            <h2 className="text-[13px] font-display font-semibold text-[var(--jx-text)] leading-tight truncate">
-              AI Edit
-            </h2>
-            <p className={`text-[11px] font-medium leading-tight ${statusToneClass}`}>
-              {headerStatus}
-            </p>
-          </div>
+          <h2 className="text-[14px] font-display font-semibold text-[var(--jx-text)] leading-tight truncate">
+            AI Edit
+          </h2>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[11px] font-medium leading-none shrink-0 ${statusPillClass}`}
+          >
+            {headerStatus}
+          </span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-0.5 shrink-0">
           {isCompact && (
             <button
               type="button"
               onClick={() => setExpandedForNonce(focusKey)}
-              className="jx-ai-tap h-9 px-2 rounded-[8px] text-[12px] font-semibold text-[var(--jx-accent)] hover:bg-[var(--jx-surface-2)] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              className="h-11 min-h-[44px] px-2.5 rounded-[10px] text-[12px] font-semibold text-[var(--jx-accent)] hover:bg-[var(--jx-surface-2)] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
             >
               Show chat
             </button>
           )}
           <button
             type="button"
-            onClick={() => {
-              setMenuOpen((prev) => !prev);
-              setConfirmClearOpen(false);
-            }}
-            aria-label="Chat options"
-            aria-expanded={menuOpen}
-            className="jx-ai-tap w-9 h-9 rounded-[10px] flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            disabled={items.length === 0}
+            onClick={() => setConfirmClearOpen(true)}
+            aria-label="Clear chat"
+            className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-[10px] flex items-center justify-center text-[var(--jx-text-2)] hover:text-[#EF4444] hover:bg-[var(--jx-surface-2)] disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
-            <MoreHorizontal className="w-4 h-4" />
+            <Trash2 className="w-4 h-4" strokeWidth={1.75} />
           </button>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close AI Edit"
-            className="jx-ai-tap w-9 h-9 rounded-[10px] flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-[10px] flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
-            <X className="w-4 h-4" />
+            <X className="w-4 h-4" strokeWidth={2} />
           </button>
         </div>
-
-        {menuOpen && (
-          <div className="absolute right-3 top-12 z-10 w-44 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-1">
-            <button
-              type="button"
-              disabled={items.length === 0}
-              onClick={() => {
-                setMenuOpen(false);
-                setConfirmClearOpen(true);
-              }}
-              className="jx-ai-tap w-full h-9 px-2.5 rounded-[8px] flex items-center gap-2 text-[12px] font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface)] disabled:opacity-45"
-            >
-              <Trash2 className="w-3.5 h-3.5 text-rose-500" />
-              <span>Clear chat</span>
-            </button>
-          </div>
-        )}
       </header>
 
-      {/* Inline confirm clear banner */}
+      {/* Centered opaque confirm clear dialog (no blur) */}
       {confirmClearOpen && (
-        <div className="px-3 py-2 bg-[var(--jx-surface-2)] border-b border-[var(--jx-border)] flex items-center justify-between gap-2 shrink-0">
-          <p className="text-[12px] text-[var(--jx-text)]">Clear saved chat history?</p>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setConfirmClearOpen(false)}
-              className="jx-ai-tap h-9 px-2.5 rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text-2)]"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setConfirmClearOpen(false);
-                onClearChat();
-              }}
-              className="jx-ai-tap h-9 px-2.5 rounded-[10px] bg-rose-600 text-white text-[12px] font-semibold"
-            >
-              Clear
-            </button>
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Clear chat confirmation"
+          onClick={() => setConfirmClearOpen(false)}
+          className="fixed inset-0 z-[60] bg-black/60 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-[320px] rounded-[14px] bg-[var(--jx-surface)] border border-[var(--jx-border)] p-4 space-y-3"
+          >
+            <h3 className="text-[15px] font-display font-semibold text-[var(--jx-text)]">
+              Clear chat?
+            </h3>
+            <p className="text-[13px] text-[var(--jx-text-2)] leading-snug">
+              This removes the saved chat history for this video.
+            </p>
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmClearOpen(false)}
+                className="h-11 min-h-[44px] rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[13px] font-medium text-[var(--jx-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmClearOpen(false);
+                  onClearChat();
+                }}
+                className="h-11 min-h-[44px] rounded-[10px] bg-[#EF4444] text-white text-[13px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              >
+                Clear
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -922,7 +916,7 @@ export function AiEditPanel({
         }}
       >
         {selection && (
-          <div className="mb-2 flex items-center gap-2 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-2.5 py-1.5 min-w-0">
+          <div className="mb-2 flex items-center gap-2 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] pl-2.5 pr-0.5 min-h-[44px] min-w-0">
             <ScanSearch className="w-3.5 h-3.5 text-[var(--jx-accent)] shrink-0" />
             <span className="flex-1 min-w-0 truncate text-[12px] text-[var(--jx-text)]">
               {formatSelectionLabel(selection)}
@@ -931,7 +925,7 @@ export function AiEditPanel({
               <button
                 type="button"
                 onClick={onSelectAgain}
-                className="jx-ai-tap shrink-0 whitespace-nowrap px-1 text-[11px] font-semibold text-[var(--jx-accent)] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded"
+                className="shrink-0 whitespace-nowrap min-h-[44px] px-2 text-[11px] font-semibold text-[var(--jx-accent)] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded"
               >
                 Select again
               </button>
@@ -941,9 +935,9 @@ export function AiEditPanel({
                 type="button"
                 onClick={onClearSelection}
                 aria-label="Clear selection"
-                className="jx-ai-tap w-6 h-6 rounded-md flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-[8px] flex items-center justify-center text-[var(--jx-text-3)] hover:text-[var(--jx-text)] shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
               >
-                <X className="w-3.5 h-3.5" />
+                <X className="w-4 h-4" />
               </button>
             )}
           </div>
@@ -951,7 +945,7 @@ export function AiEditPanel({
         {disabledEditReason && (
           <p className="text-[11px] text-[var(--jx-text-3)] pb-1.5">{disabledEditReason}</p>
         )}
-        <div className="flex items-end gap-1.5 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] pl-3 pr-1.5 py-1 focus-within:border-[var(--jx-accent)]/60 focus-within:ring-2 focus-within:ring-[var(--jx-accent)]/25">
+        <div className="flex items-end gap-1.5 rounded-[12px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] pl-3 pr-1 py-1 focus-within:border-[var(--jx-accent)]/60 focus-within:ring-2 focus-within:ring-[var(--jx-accent)]/25">
           <textarea
             ref={localTextareaRef}
             rows={1}
@@ -962,20 +956,20 @@ export function AiEditPanel({
             onKeyDown={handleTextareaKeyDown}
             placeholder="Ask anything..."
             aria-label="Ask AI to edit your video"
-            className="flex-1 min-w-0 min-h-[40px] max-h-[104px] resize-none bg-transparent border-0 py-2 text-[14px] text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] disabled:opacity-50 focus:outline-none leading-snug"
+            className="flex-1 min-w-0 min-h-[44px] max-h-[104px] resize-none bg-transparent border-0 py-2.5 text-[14px] text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] disabled:opacity-50 focus:outline-none leading-snug"
           />
           <button
             type="button"
             disabled={!canSend}
             onClick={submitDraft}
             aria-label="Send edit request"
-            className={`jx-ai-tap-send w-[34px] h-[34px] mb-[3px] rounded-[9px] flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+            className={`w-11 h-11 min-w-[44px] min-h-[44px] rounded-[10px] flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
               canSend
                 ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
                 : 'bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[var(--jx-text-3)] opacity-55'
             }`}
           >
-            <Send className="w-3.5 h-3.5" />
+            <Send className="w-4 h-4" />
           </button>
         </div>
       </div>

@@ -62,10 +62,18 @@ interface EditorTimelineProps {
 }
 
 const GUTTER_W = 28;
-const RULER_H = 24;
-const VIDEO_H = 56;
-const CAPTIONS_H = 36;
-const VOICE_H = 40;
+const NORMAL_RULER_H = 20;
+const NORMAL_VIDEO_H = 44;
+const NORMAL_CAPTIONS_H = 32;
+const NORMAL_VOICE_H = 36;
+const NORMAL_GAP = 6;
+const NORMAL_PAD_Y = 8;
+const COMPACT_RULER_H = 16;
+const COMPACT_VIDEO_H = 28;
+const COMPACT_CAPTIONS_H = 22;
+const COMPACT_VOICE_H = 22;
+const COMPACT_GAP = 4;
+const COMPACT_PAD_Y = 2;
 const SEEK_INTERVAL_MS = 33;
 
 type GestureState =
@@ -505,14 +513,19 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
     };
 
     const voiceOffsetPx = voiceOffsetSec * pxPerSec;
+    const rulerH = compact ? COMPACT_RULER_H : NORMAL_RULER_H;
+    const videoH = compact ? COMPACT_VIDEO_H : NORMAL_VIDEO_H;
+    const captionsH = compact ? COMPACT_CAPTIONS_H : NORMAL_CAPTIONS_H;
+    const voiceH = compact ? COMPACT_VOICE_H : NORMAL_VOICE_H;
+    const trackGap = compact ? COMPACT_GAP : NORMAL_GAP;
+    const trackPadY = compact ? COMPACT_PAD_Y : NORMAL_PAD_Y;
 
     return (
       <section
         aria-label="Editor timeline"
         className={`shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] select-none flex flex-col overflow-x-hidden ${
-          compact ? 'min-h-[96px] overflow-y-auto' : 'justify-center overflow-hidden'
+          compact ? 'h-[100px] overflow-y-hidden justify-center' : 'h-[164px] justify-center overflow-hidden'
         }`}
-        style={{ height: compact ? 'clamp(96px, 14dvh, 118px)' : 'clamp(190px, 27dvh, 250px)' }}
       >
         <div className="flex items-start w-full">
           {/* Fixed 28px icon gutter */}
@@ -521,23 +534,26 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
             style={{ width: `${GUTTER_W}px` }}
             aria-hidden="true"
           >
-            <div style={{ height: `${RULER_H}px` }} />
-            <div className="flex flex-col gap-[6px] py-[8px]">
+            <div style={{ height: `${rulerH}px` }} />
+            <div
+              className="flex flex-col"
+              style={{ gap: `${trackGap}px`, paddingTop: `${trackPadY}px`, paddingBottom: `${trackPadY}px` }}
+            >
               <div
                 className="flex items-center justify-center"
-                style={{ height: `${VIDEO_H}px` }}
+                style={{ height: `${videoH}px` }}
               >
                 <Film className="w-3.5 h-3.5" />
               </div>
               <div
                 className="flex items-center justify-center"
-                style={{ height: `${CAPTIONS_H}px` }}
+                style={{ height: `${captionsH}px` }}
               >
                 <Subtitles className="w-3.5 h-3.5" />
               </div>
               <div
                 className="flex items-center justify-center"
-                style={{ height: `${VOICE_H}px` }}
+                style={{ height: `${voiceH}px` }}
               >
                 <Mic className="w-3.5 h-3.5" />
               </div>
@@ -564,10 +580,10 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                 paddingRight: `${halfVw}px`,
               }}
             >
-              {/* Ruler (24px, borderless, subtle ticks) */}
+              {/* Ruler (borderless, subtle ticks) */}
               <div
                 className="relative"
-                style={{ height: `${RULER_H}px`, width: `${trackBodyW}px` }}
+                style={{ height: `${rulerH}px`, width: `${trackBodyW}px` }}
               >
                 {ticks.map((tick) => {
                   const leftPx = tick.t * pxPerSec;
@@ -608,7 +624,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                         onMarkerClick?.(mark);
                       }}
                       style={{ left: `${leftPx}px` }}
-                      className="absolute bottom-0 -translate-x-1/2 w-5 h-5 flex items-end justify-center pb-0.5 cursor-pointer z-10"
+                      className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center cursor-pointer z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-full"
                     >
                       <span className="block w-1.5 h-1.5 rounded-full bg-[#EF4444]" />
                     </button>
@@ -618,11 +634,16 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
 
               {/* Tracks stack */}
               <div
-                className="flex flex-col gap-[6px] py-[8px]"
-                style={{ width: `${trackBodyW}px` }}
+                className="flex flex-col"
+                style={{
+                  width: `${trackBodyW}px`,
+                  gap: `${trackGap}px`,
+                  paddingTop: `${trackPadY}px`,
+                  paddingBottom: `${trackPadY}px`,
+                }}
               >
-                {/* Video track (56px, real frame tiles + fallback surface) */}
-                <div className="relative" style={{ height: `${VIDEO_H}px` }}>
+                {/* Video track */}
+                <div className="relative" style={{ height: `${videoH}px` }}>
                   {sceneBlocks.map((block) => {
                     const leftPx = block.start * pxPerSec;
                     const wPx = Math.max(20, block.dur * pxPerSec - 2);
@@ -695,8 +716,8 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                   })}
                 </div>
 
-                {/* Captions track (36px, warm dark fill + calm selection border) */}
-                <div className="relative" style={{ height: `${CAPTIONS_H}px` }}>
+                {/* Captions track */}
+                <div className="relative" style={{ height: `${captionsH}px` }}>
                   {captionChips.map((chip) => {
                     const key = `${chip.index}-${chip.t0}`;
                     const leftPx = chip.t0 * pxPerSec;
@@ -720,7 +741,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                             ? 'var(--jx-accent)'
                             : 'rgba(227,166,63,0.35)',
                         }}
-                        className={`absolute inset-y-0 rounded-[6px] px-2 text-[11px] text-[#F3DDAE] truncate text-left flex items-center jx-clip-ring ${
+                        className={`absolute inset-y-0 rounded-[6px] px-2 text-[10.5px] text-[#F3DDAE] truncate text-left flex items-center jx-clip-ring ${
                           selected ? 'border-[1.5px] z-10' : 'border'
                         }`}
                       >
@@ -730,11 +751,11 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                   })}
                 </div>
 
-                {/* Voice track (40px, #0E2523 borderless container + #34D1BF thin bars) */}
+                {/* Voice track */}
                 <div
                   className="relative rounded-[6px] overflow-hidden flex items-center"
                   style={{
-                    height: `${VOICE_H}px`,
+                    height: `${voiceH}px`,
                     backgroundColor: '#0E2523',
                   }}
                 >
@@ -771,19 +792,19 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
               </div>
             </div>
 
-            {/* White 1.5px playhead with 44px transparent hit zone */}
+            {/* White 2px playhead with 44px transparent hit zone */}
             <div
               data-tl-playhead="true"
               aria-hidden="true"
               className="pointer-events-auto absolute top-0 bottom-0 left-1/2 -translate-x-1/2 w-11 flex justify-center z-20 cursor-grab active:cursor-grabbing"
             >
               <div
-                className="relative h-full w-[1.5px]"
-                style={{ backgroundColor: 'rgba(255,255,255,0.92)' }}
+                className="relative h-full w-[2px]"
+                style={{ backgroundColor: 'rgba(255,255,255,0.94)' }}
               >
                 <div
-                  className="absolute top-0 left-1/2 -translate-x-1/2 w-2 h-1.5 rounded-full"
-                  style={{ backgroundColor: 'rgba(255,255,255,0.95)' }}
+                  className="absolute top-0 left-1/2 -translate-x-1/2 w-2.5 h-1.5 rounded-full"
+                  style={{ backgroundColor: 'rgba(255,255,255,0.98)' }}
                 />
               </div>
             </div>

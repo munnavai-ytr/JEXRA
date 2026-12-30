@@ -92,11 +92,82 @@ const BOX_LABELS: Record<CaptionBoxId, string> = {
 };
 
 const SLIDER_CLASS =
-  'w-full min-h-[44px] bg-transparent cursor-pointer accent-[var(--jx-accent)] disabled:opacity-40 ' +
-  '[&::-webkit-slider-runnable-track]:h-1.5 [&::-webkit-slider-runnable-track]:rounded-full [&::-webkit-slider-runnable-track]:bg-[var(--jx-surface-2)] ' +
-  '[&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-7 [&::-webkit-slider-thumb]:h-7 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-[var(--jx-accent)] [&::-webkit-slider-thumb]:border-2 [&::-webkit-slider-thumb]:border-[var(--jx-surface)] [&::-webkit-slider-thumb]:-mt-[11px] ' +
-  '[&::-moz-range-track]:h-1.5 [&::-moz-range-track]:rounded-full [&::-moz-range-track]:bg-[var(--jx-surface-2)] ' +
-  '[&::-moz-range-thumb]:w-7 [&::-moz-range-thumb]:h-7 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-[var(--jx-accent)] [&::-moz-range-thumb]:border-2 [&::-moz-range-thumb]:border-[var(--jx-surface)]';
+  'relative z-10 w-full min-h-[44px] bg-transparent cursor-pointer appearance-none disabled:opacity-40 focus-visible:outline-none ' +
+  '[&::-webkit-slider-runnable-track]:h-1 [&::-webkit-slider-runnable-track]:rounded-full [&::-webkit-slider-runnable-track]:bg-transparent ' +
+  '[&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-[18px] [&::-webkit-slider-thumb]:h-[18px] [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white [&::-webkit-slider-thumb]:border-0 [&::-webkit-slider-thumb]:-mt-[7px] ' +
+  '[&::-moz-range-track]:h-1 [&::-moz-range-track]:rounded-full [&::-moz-range-track]:bg-transparent ' +
+  '[&::-moz-range-thumb]:w-[18px] [&::-moz-range-thumb]:h-[18px] [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-white [&::-moz-range-thumb]:border-0';
+
+const TOOL_TITLES: Record<CaptionToolId, string> = {
+  edit: 'Edit',
+  style: 'Style',
+  font: 'Font',
+  anim: 'Animation',
+  colour: 'Colour',
+  size: 'Size',
+  position: 'Position',
+  outline: 'Outline',
+  basic: 'Basic',
+  timing: 'Timing',
+};
+
+function TrackSlider({
+  min,
+  max,
+  step,
+  value,
+  disabled,
+  ariaLabel,
+  defaultTickPct,
+  onChangeValue,
+  onCommitValue,
+}: {
+  min: number;
+  max: number;
+  step: number;
+  value: number;
+  disabled: boolean;
+  ariaLabel: string;
+  defaultTickPct?: number;
+  onChangeValue: (val: number) => void;
+  onCommitValue: (val: number) => void;
+}) {
+  const pct = max > min ? Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100)) : 0;
+  return (
+    <div className="relative flex-1 min-w-0 flex items-center h-11">
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute left-0 right-0 top-1/2 -translate-y-1/2 h-1 rounded-full bg-white/[0.14] overflow-hidden"
+      >
+        <div
+          className="h-full rounded-full bg-[var(--jx-accent)]"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+      {defaultTickPct !== undefined && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-[2px] h-2.5 rounded-full bg-[var(--jx-text-3)]"
+          style={{ left: `calc(9px + (100% - 18px) * ${defaultTickPct / 100})` }}
+        />
+      )}
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        disabled={disabled}
+        aria-label={ariaLabel}
+        onChange={(e) => onChangeValue(Number(e.target.value))}
+        onPointerUp={(e) => onCommitValue(Number(e.currentTarget.value))}
+        onTouchEnd={(e) => onCommitValue(Number(e.currentTarget.value))}
+        onKeyUp={(e) => onCommitValue(Number(e.currentTarget.value))}
+        className={SLIDER_CLASS}
+      />
+    </div>
+  );
+}
 
 interface CaptionToolPanelProps {
   tool: CaptionToolId;
@@ -317,26 +388,76 @@ export function CaptionToolPanel({
   const hasPrev = activeLine !== null && activeLine.index > 0;
   const hasNext = activeLine !== null && activeLine.index < lines.length - 1;
 
+  const isSelectedLineScope = tool === 'edit' || tool === 'timing';
+  const basicModified = isCaptionBasicModified(currentLook);
+
   return (
     <div
       role="region"
       aria-label="Caption settings"
-      className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-3.5 py-2.5 overflow-y-auto max-h-[232px] space-y-2.5"
+      className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-3.5 pt-1.5 pb-2.5 overflow-y-auto max-h-[224px] space-y-2"
     >
-      {/* Current line summary */}
-      <div className="flex items-center justify-between gap-2 min-w-0">
-        {activeLine ? (
-          <p className="text-[11.5px] text-[var(--jx-text-3)] truncate tabular-nums">
-            <span className="text-[var(--jx-text-2)]">{activeLine.text}</span>
-            <span>
-              {' · '}
-              {formatCaptionTime(activeLine.t0)}
-              {' – '}
-              {formatCaptionTime(activeLine.t1)}
-            </span>
-          </p>
+      {/* Consistent 36px panel header row */}
+      <div className="h-9 flex items-center justify-between gap-2 min-w-0">
+        {tool === 'basic' ? (
+          <>
+            <div className="flex items-center gap-4 min-w-0 h-full" role="tablist" aria-label="Basic adjustments">
+              {(
+                [
+                  { id: 'position', label: 'Position' },
+                  { id: 'zoom', label: 'Zoom' },
+                  { id: 'rotate', label: 'Rotate' },
+                ] as const
+              ).map((tab) => {
+                const selected = basicTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    disabled={disabled}
+                    onClick={() => setBasicTab(tab.id)}
+                    className={`relative h-full px-1 text-[13px] font-semibold whitespace-nowrap disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-sm ${
+                      selected ? 'text-[var(--jx-text)]' : 'text-[var(--jx-text-3)]'
+                    }`}
+                  >
+                    {tab.label}
+                    {selected && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute left-0 right-0 bottom-0 h-[2px] rounded-full bg-[var(--jx-accent)]"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              disabled={disabled || !basicModified}
+              onClick={() =>
+                onApplyOps(
+                  [{ op: 'set_look', reset: ['basic'] }],
+                  'Reset caption position',
+                  { showToast: false, coalesceKey: 'caption-look' }
+                )
+              }
+              className="relative h-8 px-2.5 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 shrink-0 disabled:opacity-35 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] before:content-[''] before:absolute before:-inset-y-1.5 before:inset-x-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5" strokeWidth={2} />
+              <span>Reset</span>
+            </button>
+          </>
         ) : (
-          <p className="text-[11.5px] text-[var(--jx-text-3)]">No caption lines yet</p>
+          <>
+            <h3 className="text-[13px] font-semibold text-[var(--jx-text)] truncate">
+              {TOOL_TITLES[tool]}
+            </h3>
+            <span className="text-[11px] text-[var(--jx-text-3)] whitespace-nowrap shrink-0">
+              {isSelectedLineScope ? 'Selected line' : 'All captions'}
+            </span>
+          </>
         )}
       </div>
 
@@ -370,7 +491,7 @@ export function CaptionToolPanel({
                   disabled={disabled}
                   onClick={handleDeleteLine}
                   aria-label="Delete line"
-                  className="shrink-0 w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-red-500 flex items-center justify-center disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                  className="shrink-0 w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[#EF4444] flex items-center justify-center disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                 >
                   <Trash2 className="w-4 h-4" strokeWidth={1.75} />
                 </button>
@@ -472,7 +593,6 @@ export function CaptionToolPanel({
               );
             })}
           </div>
-          <p className="text-[11px] text-[var(--jx-text-3)]">Applies to all captions</p>
         </div>
       )}
 
@@ -516,7 +636,6 @@ export function CaptionToolPanel({
               );
             })}
           </div>
-          <p className="text-[11px] text-[var(--jx-text-3)]">Applies to all captions</p>
         </div>
       )}
 
@@ -549,7 +668,7 @@ export function CaptionToolPanel({
             })}
           </div>
           <p className="text-[11px] text-[var(--jx-text-3)]">
-            Plays when each word appears · Applies to all captions
+            Plays when each word appears
           </p>
         </div>
       )}
@@ -582,7 +701,6 @@ export function CaptionToolPanel({
               );
             })}
           </div>
-          <p className="text-[11px] text-[var(--jx-text-3)]">Applies to all captions</p>
         </div>
       )}
 
@@ -606,22 +724,26 @@ export function CaptionToolPanel({
                       coalesceKey: 'cap_colour',
                     })
                   }
-                  style={{ backgroundColor: hex }}
-                  className={`w-11 h-11 min-w-[44px] min-h-[44px] rounded-full border-2 flex items-center justify-center disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--jx-surface)] ${
-                    selected ? 'border-[var(--jx-accent)]' : 'border-[var(--jx-border)]'
-                  }`}
+                  style={{}}
+                  className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                 >
-                  {selected && (
-                    <Check
-                      className={`w-5 h-5 ${isLight ? 'text-[#0b0b10]' : 'text-white'}`}
-                      strokeWidth={2.5}
-                    />
-                  )}
+                  <span
+                    style={{ backgroundColor: hex }}
+                    className={`w-8 h-8 rounded-full border-2 flex items-center justify-center ${
+                      selected ? 'border-[var(--jx-accent)]' : 'border-white/15'
+                    }`}
+                  >
+                    {selected && (
+                      <Check
+                        className={`w-4 h-4 ${isLight ? 'text-[#0b0b10]' : 'text-white'}`}
+                        strokeWidth={2.5}
+                      />
+                    )}
+                  </span>
                 </button>
               );
             })}
           </div>
-          <p className="text-[11px] text-[var(--jx-text-3)]">Applies to all captions</p>
         </div>
       )}
 
@@ -665,7 +787,6 @@ export function CaptionToolPanel({
               );
             })}
           </div>
-          <p className="text-[11px] text-[var(--jx-text-3)]">Applies to all captions</p>
         </div>
       )}
 
@@ -758,8 +879,6 @@ export function CaptionToolPanel({
                 })}
               </div>
             </div>
-
-            <p className="text-[11px] text-[var(--jx-text-3)]">Applies to all captions</p>
           </div>
         );
       })()}
@@ -798,82 +917,41 @@ export function CaptionToolPanel({
         };
 
         return (
-          <div className="space-y-2">
-            <div className="grid grid-cols-3 gap-1.5" role="tablist" aria-label="Basic adjustments">
-              {(
-                [
-                  { id: 'position', label: 'Position' },
-                  { id: 'zoom', label: 'Zoom' },
-                  { id: 'rotate', label: 'Rotate' },
-                ] as const
-              ).map((tab) => {
-                const selected = basicTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={selected}
-                    disabled={disabled}
-                    onClick={() => setBasicTab(tab.id)}
-                    className={`min-h-[44px] rounded-xl border text-[12.5px] font-medium disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
-                      selected
-                        ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)] border-[var(--jx-accent)]'
-                        : 'bg-[var(--jx-surface-2)] text-[var(--jx-text-2)] border-[var(--jx-border)]'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                );
-              })}
-            </div>
-
+          <div className="space-y-1.5">
             {basicTab === 'position' && (
-              <div className="space-y-1">
+              <div className="space-y-0.5">
                 <div className="flex items-center gap-2.5 min-h-[44px]">
-                  <span className="w-6 text-[12.5px] font-medium text-[var(--jx-text-2)]">X</span>
-                  <input
-                    type="range"
+                  <span className="w-6 text-[12px] font-medium text-[var(--jx-text-2)]">X</span>
+                  <TrackSlider
                     min={-100}
                     max={100}
                     step={1}
                     value={xSlider}
                     disabled={disabled}
-                    aria-label="Horizontal position"
-                    onChange={(e) => {
-                      const nextDx = sliderValueToDx(Number(e.target.value));
-                      onPreviewLook?.(buildPatchLook({ dx: nextDx }));
-                    }}
-                    onPointerUp={(e) => commitPatch({ dx: sliderValueToDx(Number(e.currentTarget.value)) })}
-                    onTouchEnd={(e) => commitPatch({ dx: sliderValueToDx(Number(e.currentTarget.value)) })}
-                    onKeyUp={(e) => commitPatch({ dx: sliderValueToDx(Number(e.currentTarget.value)) })}
-                    className={`flex-1 min-w-0 ${SLIDER_CLASS}`}
+                    ariaLabel="Horizontal position"
+                    defaultTickPct={50}
+                    onChangeValue={(v) => onPreviewLook?.(buildPatchLook({ dx: sliderValueToDx(v) }))}
+                    onCommitValue={(v) => commitPatch({ dx: sliderValueToDx(v) })}
                   />
-                  <span className="w-11 text-right text-[15px] font-semibold text-[var(--jx-text)] tabular-nums">
+                  <span className="w-11 text-right text-[13px] font-semibold text-[var(--jx-text)] font-mono tabular-nums">
                     {formatSignedInt(xSlider)}
                   </span>
                 </div>
 
                 <div className="flex items-center gap-2.5 min-h-[44px]">
-                  <span className="w-6 text-[12.5px] font-medium text-[var(--jx-text-2)]">Y</span>
-                  <input
-                    type="range"
+                  <span className="w-6 text-[12px] font-medium text-[var(--jx-text-2)]">Y</span>
+                  <TrackSlider
                     min={-100}
                     max={100}
                     step={1}
                     value={ySlider}
                     disabled={disabled}
-                    aria-label="Vertical position"
-                    onChange={(e) => {
-                      const nextDy = sliderValueToDy(Number(e.target.value));
-                      onPreviewLook?.(buildPatchLook({ dy: nextDy }));
-                    }}
-                    onPointerUp={(e) => commitPatch({ dy: sliderValueToDy(Number(e.currentTarget.value)) })}
-                    onTouchEnd={(e) => commitPatch({ dy: sliderValueToDy(Number(e.currentTarget.value)) })}
-                    onKeyUp={(e) => commitPatch({ dy: sliderValueToDy(Number(e.currentTarget.value)) })}
-                    className={`flex-1 min-w-0 ${SLIDER_CLASS}`}
+                    ariaLabel="Vertical position"
+                    defaultTickPct={50}
+                    onChangeValue={(v) => onPreviewLook?.(buildPatchLook({ dy: sliderValueToDy(v) }))}
+                    onCommitValue={(v) => commitPatch({ dy: sliderValueToDy(v) })}
                   />
-                  <span className="w-11 text-right text-[15px] font-semibold text-[var(--jx-text)] tabular-nums">
+                  <span className="w-11 text-right text-[13px] font-semibold text-[var(--jx-text)] font-mono tabular-nums">
                     {formatSignedInt(ySlider)}
                   </span>
                 </div>
@@ -883,34 +961,22 @@ export function CaptionToolPanel({
             {basicTab === 'zoom' && (
               <div className="space-y-1">
                 <div className="flex items-center gap-3 min-h-[44px]">
-                  <div className="relative flex-1 min-w-0">
-                    <div
-                      aria-hidden="true"
-                      className="pointer-events-none absolute top-[15px] left-[calc(14px+(100%-28px)*0.3333)] w-0.5 h-3.5 -translate-x-1/2 rounded-full bg-[var(--jx-text-3)]"
-                    />
-                    <input
-                      type="range"
-                      min={50}
-                      max={200}
-                      step={1}
-                      value={zoomPct}
-                      disabled={disabled}
-                      aria-label="Caption zoom"
-                      onChange={(e) => {
-                        const nextZoom = percentToZoom(Number(e.target.value));
-                        onPreviewLook?.(buildPatchLook({ zoom: nextZoom }));
-                      }}
-                      onPointerUp={(e) => commitPatch({ zoom: percentToZoom(Number(e.currentTarget.value)) })}
-                      onTouchEnd={(e) => commitPatch({ zoom: percentToZoom(Number(e.currentTarget.value)) })}
-                      onKeyUp={(e) => commitPatch({ zoom: percentToZoom(Number(e.currentTarget.value)) })}
-                      className={SLIDER_CLASS}
-                    />
-                  </div>
-                  <span className="w-14 text-right text-[18px] font-semibold text-[var(--jx-text)] tabular-nums">
+                  <TrackSlider
+                    min={50}
+                    max={200}
+                    step={1}
+                    value={zoomPct}
+                    disabled={disabled}
+                    ariaLabel="Caption zoom"
+                    defaultTickPct={33.33}
+                    onChangeValue={(v) => onPreviewLook?.(buildPatchLook({ zoom: percentToZoom(v) }))}
+                    onCommitValue={(v) => commitPatch({ zoom: percentToZoom(v) })}
+                  />
+                  <span className="w-14 text-right text-[16px] font-semibold text-[var(--jx-text)] font-mono tabular-nums">
                     {zoomPct}%
                   </span>
                 </div>
-                <div className="flex items-center justify-between text-[11px] text-[var(--jx-text-3)] tabular-nums pr-16">
+                <div className="flex items-center justify-between text-[11px] text-[var(--jx-text-3)] font-mono tabular-nums pr-16">
                   <span>50%</span>
                   <span className="pr-[18%]">100%</span>
                   <span>200%</span>
@@ -921,34 +987,22 @@ export function CaptionToolPanel({
             {basicTab === 'rotate' && (
               <div className="space-y-1">
                 <div className="flex items-center gap-3 min-h-[44px]">
-                  <div className="relative flex-1 min-w-0">
-                    <div
-                      aria-hidden="true"
-                      className="pointer-events-none absolute top-[15px] left-[calc(14px+(100%-28px)*0.5)] w-0.5 h-3.5 -translate-x-1/2 rounded-full bg-[var(--jx-text-3)]"
-                    />
-                    <input
-                      type="range"
-                      min={CAPTION_ROTATE_MIN}
-                      max={CAPTION_ROTATE_MAX}
-                      step={1}
-                      value={rotate}
-                      disabled={disabled}
-                      aria-label="Caption rotation"
-                      onChange={(e) => {
-                        const nextRotate = Number(e.target.value);
-                        onPreviewLook?.(buildPatchLook({ rotate: nextRotate }));
-                      }}
-                      onPointerUp={(e) => commitPatch({ rotate: Number(e.currentTarget.value) })}
-                      onTouchEnd={(e) => commitPatch({ rotate: Number(e.currentTarget.value) })}
-                      onKeyUp={(e) => commitPatch({ rotate: Number(e.currentTarget.value) })}
-                      className={SLIDER_CLASS}
-                    />
-                  </div>
-                  <span className="w-12 text-right text-[18px] font-semibold text-[var(--jx-text)] tabular-nums">
+                  <TrackSlider
+                    min={CAPTION_ROTATE_MIN}
+                    max={CAPTION_ROTATE_MAX}
+                    step={1}
+                    value={rotate}
+                    disabled={disabled}
+                    ariaLabel="Caption rotation"
+                    defaultTickPct={50}
+                    onChangeValue={(v) => onPreviewLook?.(buildPatchLook({ rotate: v }))}
+                    onCommitValue={(v) => commitPatch({ rotate: v })}
+                  />
+                  <span className="w-12 text-right text-[16px] font-semibold text-[var(--jx-text)] font-mono tabular-nums">
                     {rotate}°
                   </span>
                 </div>
-                <div className="flex items-center justify-between text-[11px] text-[var(--jx-text-3)] tabular-nums pr-14">
+                <div className="flex items-center justify-between text-[11px] text-[var(--jx-text-3)] font-mono tabular-nums pr-14">
                   <span>-45°</span>
                   <span>0°</span>
                   <span>+45°</span>
@@ -956,26 +1010,11 @@ export function CaptionToolPanel({
               </div>
             )}
 
-            <div className="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                disabled={disabled || !modified}
-                onClick={() =>
-                  onApplyOps(
-                    [{ op: 'set_look', reset: ['basic'] }],
-                    'Reset caption position',
-                    { showToast: false, coalesceKey: 'caption-look' }
-                  )
-                }
-                className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[12.5px] font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-              >
-                <RotateCcw className="w-3.5 h-3.5" strokeWidth={2} />
-                <span>Reset</span>
-              </button>
-              <p className="text-[11px] text-[var(--jx-text-3)] text-right">
-                {hasCaptionAtPlayhead ? 'Applies to all captions' : 'Move the playhead to a caption'}
+            {!hasCaptionAtPlayhead && (
+              <p className="text-[11px] text-[var(--jx-text-3)]">
+                Move the playhead to a caption
               </p>
-            </div>
+            )}
           </div>
         );
       })()}
@@ -995,7 +1034,7 @@ export function CaptionToolPanel({
                     disabled={disabled || activeLine.t0 <= bounds.minStart + 0.005}
                     onStep={stepStart}
                   />
-                  <span className="min-w-[58px] text-center text-[15px] font-semibold text-[var(--jx-text)] tabular-nums">
+                  <span className="min-w-[64px] text-center text-[14px] font-semibold text-[var(--jx-text)] font-mono tabular-nums">
                     {formatCaptionTime(activeLine.t0)}
                   </span>
                   <HoldStepButton
@@ -1018,7 +1057,7 @@ export function CaptionToolPanel({
                     disabled={disabled || activeLine.t1 <= bounds.minEnd + 0.005}
                     onStep={stepEnd}
                   />
-                  <span className="min-w-[58px] text-center text-[15px] font-semibold text-[var(--jx-text)] tabular-nums">
+                  <span className="min-w-[64px] text-center text-[14px] font-semibold text-[var(--jx-text)] font-mono tabular-nums">
                     {formatCaptionTime(activeLine.t1)}
                   </span>
                   <HoldStepButton

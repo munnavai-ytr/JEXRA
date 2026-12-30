@@ -64,24 +64,24 @@ export function EditorToolbar({
             onClick={onClick}
             className="relative min-w-[72px] min-h-[52px] px-3 rounded-xl flex flex-col items-center justify-center gap-1 text-[10.5px] font-medium text-[var(--jx-text-2)] shrink-0 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
-            <Icon
-              strokeWidth={1.75}
-              className={`w-[22px] h-[22px] ${
-                active ? 'text-[var(--jx-text)]' : 'text-[var(--jx-text-2)]'
-              }`}
-            />
-            <span className={`leading-none ${active ? 'text-[var(--jx-text)]' : ''}`}>
-              {label}
-            </span>
-            <span
-              aria-hidden="true"
-              className={`w-[3px] h-[3px] rounded-full bg-[var(--jx-accent)] transition-opacity duration-150 ${
-                active ? 'opacity-100' : 'opacity-0'
-              }`}
-            />
-          </button>
-        ))}
-      </div>
-    </nav>
-  );
+              <Icon
+                strokeWidth={1.75}
+                className={`w-[22px] h-[22px] ${
+                  active ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-2)]'
+                }`}
+              />
+              <span className={`leading-none ${active ? 'text-[var(--jx-text)]' : ''}`}>
+                {label}
+              </span>
+              <span
+                aria-hidden="true"
+                className={`w-4 h-[2px] rounded-full bg-[var(--jx-accent)] ${
+                  active ? 'opacity-100' : 'opacity-0'
+                }`}
+              />
+            </button>
+          ))}
+        </div>
+      </nav>
+    );
 }

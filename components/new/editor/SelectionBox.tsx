@@ -38,11 +38,41 @@ type DragState =
       stageH: number;
     };
 
-const CORNERS: readonly { id: ResizeCorner; posClass: string; cursorClass: string; label: string }[] = [
-  { id: 'nw', posClass: 'top-0 left-0 -translate-x-1/2 -translate-y-1/2', cursorClass: 'cursor-nwse-resize', label: 'Resize top left' },
-  { id: 'ne', posClass: 'top-0 right-0 translate-x-1/2 -translate-y-1/2', cursorClass: 'cursor-nesw-resize', label: 'Resize top right' },
-  { id: 'sw', posClass: 'bottom-0 left-0 -translate-x-1/2 translate-y-1/2', cursorClass: 'cursor-nesw-resize', label: 'Resize bottom left' },
-  { id: 'se', posClass: 'bottom-0 right-0 translate-x-1/2 translate-y-1/2', cursorClass: 'cursor-nwse-resize', label: 'Resize bottom right' },
+const CORNERS: readonly {
+  id: ResizeCorner;
+  posClass: string;
+  bracketClass: string;
+  cursorClass: string;
+  label: string;
+}[] = [
+  {
+    id: 'nw',
+    posClass: 'top-0 left-0 -translate-x-1/2 -translate-y-1/2',
+    bracketClass: 'top-1/2 left-1/2 -translate-x-[1.5px] -translate-y-[1.5px] border-t-[3px] border-l-[3px] rounded-tl-[3px]',
+    cursorClass: 'cursor-nwse-resize',
+    label: 'Resize top left',
+  },
+  {
+    id: 'ne',
+    posClass: 'top-0 right-0 translate-x-1/2 -translate-y-1/2',
+    bracketClass: 'top-1/2 right-1/2 translate-x-[1.5px] -translate-y-[1.5px] border-t-[3px] border-r-[3px] rounded-tr-[3px]',
+    cursorClass: 'cursor-nesw-resize',
+    label: 'Resize top right',
+  },
+  {
+    id: 'sw',
+    posClass: 'bottom-0 left-0 -translate-x-1/2 translate-y-1/2',
+    bracketClass: 'bottom-1/2 left-1/2 -translate-x-[1.5px] translate-y-[1.5px] border-b-[3px] border-l-[3px] rounded-bl-[3px]',
+    cursorClass: 'cursor-nesw-resize',
+    label: 'Resize bottom left',
+  },
+  {
+    id: 'se',
+    posClass: 'bottom-0 right-0 translate-x-1/2 translate-y-1/2',
+    bracketClass: 'bottom-1/2 right-1/2 translate-x-[1.5px] translate-y-[1.5px] border-b-[3px] border-r-[3px] rounded-br-[3px]',
+    cursorClass: 'cursor-nwse-resize',
+    label: 'Resize bottom right',
+  },
 ];
 
 export function SelectionBox({
@@ -246,7 +276,7 @@ export function SelectionBox({
     <div
       ref={containerRef}
       aria-label="Adjustable selection box"
-      className="pointer-events-none absolute inset-0 z-10"
+      className="pointer-events-none absolute inset-0 z-10 overflow-hidden"
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -254,8 +284,11 @@ export function SelectionBox({
         onPointerMove={handlePointerMove}
         onPointerUp={(e) => finishDrag(e, false)}
         onPointerCancel={(e) => finishDrag(e, true)}
-        style={boxStyle}
-        className={`absolute rounded-[6px] border-2 border-[var(--jx-accent)] bg-[var(--jx-accent)]/15 ${
+        style={{
+          ...boxStyle,
+          boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.4)',
+        }}
+        className={`absolute rounded-[4px] border-[1.5px] border-white bg-transparent ${
           disabled
             ? 'pointer-events-none opacity-55'
             : 'pointer-events-auto cursor-move'
@@ -275,7 +308,10 @@ export function SelectionBox({
               style={{ touchAction: 'none' }}
               className={`pointer-events-auto absolute ${corner.posClass} w-11 h-11 flex items-center justify-center bg-transparent border-0 ${corner.cursorClass} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-full`}
             >
-              <span className="w-3.5 h-3.5 rounded-full bg-white border-2 border-[var(--jx-accent)] shadow-sm" />
+              <span
+                aria-hidden="true"
+                className={`pointer-events-none absolute w-4 h-4 border-white ${corner.bracketClass}`}
+              />
             </button>
           ))}
 
@@ -292,7 +328,7 @@ export function SelectionBox({
               placeCloseInside ? 'top-0 left-0 -translate-x-1 -translate-y-1' : '-top-10 -left-10'
             } w-11 h-11 flex items-center justify-center bg-transparent border-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-full`}
           >
-            <span className="w-7 h-7 rounded-full bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[var(--jx-text)] flex items-center justify-center shadow-md">
+            <span className="w-7 h-7 rounded-full bg-[var(--jx-surface)] border border-white/25 text-[var(--jx-text)] flex items-center justify-center">
               <X className="w-3.5 h-3.5" strokeWidth={2.25} />
             </span>
           </button>

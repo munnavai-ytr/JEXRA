@@ -53,7 +53,7 @@ export function VoiceToolBar({
             <Volume2
               strokeWidth={1.75}
               className={`w-[20px] h-[20px] ${
-                activeTool === 'volume' ? 'text-[var(--jx-text)]' : 'text-[var(--jx-text-2)]'
+                activeTool === 'volume' ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-2)]'
               }`}
             />
             <span className={`leading-none ${activeTool === 'volume' ? 'text-[var(--jx-text)]' : ''}`}>
@@ -61,7 +61,7 @@ export function VoiceToolBar({
             </span>
             <span
               aria-hidden="true"
-              className={`w-[3px] h-[3px] rounded-full bg-[var(--jx-accent)] ${
+              className={`w-4 h-[2px] rounded-full bg-[var(--jx-accent)] ${
                 activeTool === 'volume' ? 'opacity-100' : 'opacity-0'
               }`}
             />
@@ -77,7 +77,7 @@ export function VoiceToolBar({
             <AudioLines
               strokeWidth={1.75}
               className={`w-[20px] h-[20px] ${
-                activeTool === 'sync' ? 'text-[var(--jx-text)]' : 'text-[var(--jx-text-2)]'
+                activeTool === 'sync' ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-2)]'
               }`}
             />
             <span className={`leading-none ${activeTool === 'sync' ? 'text-[var(--jx-text)]' : ''}`}>
@@ -85,7 +85,7 @@ export function VoiceToolBar({
             </span>
             <span
               aria-hidden="true"
-              className={`w-[3px] h-[3px] rounded-full bg-[var(--jx-accent)] ${
+              className={`w-4 h-[2px] rounded-full bg-[var(--jx-accent)] ${
                 activeTool === 'sync' ? 'opacity-100' : 'opacity-0'
               }`}
             />
@@ -101,7 +101,7 @@ export function VoiceToolBar({
             <AudioWaveform
               strokeWidth={1.75}
               className={`w-[20px] h-[20px] ${
-                activeTool === 'fade' ? 'text-[var(--jx-text)]' : 'text-[var(--jx-text-2)]'
+                activeTool === 'fade' ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-2)]'
               }`}
             />
             <span className={`leading-none ${activeTool === 'fade' ? 'text-[var(--jx-text)]' : ''}`}>
@@ -109,7 +109,7 @@ export function VoiceToolBar({
             </span>
             <span
               aria-hidden="true"
-              className={`w-[3px] h-[3px] rounded-full bg-[var(--jx-accent)] ${
+              className={`w-4 h-[2px] rounded-full bg-[var(--jx-accent)] ${
                 activeTool === 'fade' ? 'opacity-100' : 'opacity-0'
               }`}
             />
@@ -123,18 +123,18 @@ export function VoiceToolBar({
           >
             <Mic strokeWidth={1.75} className="w-[20px] h-[20px] text-[var(--jx-text-2)]" />
             <span className="leading-none">Voice</span>
-            <span aria-hidden="true" className="w-[3px] h-[3px] rounded-full opacity-0" />
+            <span aria-hidden="true" className="w-4 h-[2px] rounded-full opacity-0" />
           </button>
 
           <button
             type="button"
             disabled={disabled}
             onClick={onRequestRemove}
-            className="relative min-w-[64px] min-h-[52px] px-2.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[10.5px] font-medium text-red-500 shrink-0 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className="relative min-w-[64px] min-h-[52px] px-2.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[10.5px] font-medium text-[#EF4444] shrink-0 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
-            <Trash2 strokeWidth={1.75} className="w-[20px] h-[20px] text-red-500" />
+            <Trash2 strokeWidth={1.75} className="w-[20px] h-[20px] text-[#EF4444]" />
             <span className="leading-none">Remove</span>
-            <span aria-hidden="true" className="w-[3px] h-[3px] rounded-full opacity-0" />
+            <span aria-hidden="true" className="w-4 h-[2px] rounded-full opacity-0" />
           </button>
         </div>
       ) : (

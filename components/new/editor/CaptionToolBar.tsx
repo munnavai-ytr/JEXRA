@@ -76,61 +76,69 @@ export function CaptionToolBar({
         <ChevronLeft className="w-5 h-5" strokeWidth={2} />
       </button>
 
-      <div className="flex-1 min-w-0 overflow-x-auto">
-        <div className="flex items-center min-w-max h-16 px-1.5 gap-0.5">
-          {tools.map(({ id, label, Icon }) => {
-            const active = activeTool === id;
-            return (
+      <div className="relative flex-1 min-w-0">
+        <div className="overflow-x-auto h-full">
+          <div className="flex items-center min-w-max h-16 pl-1.5 pr-6 gap-0.5">
+            {tools.map(({ id, label, Icon }) => {
+              const active = activeTool === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  disabled={disabled}
+                  aria-pressed={active}
+                  onClick={() => onSelectTool(id)}
+                  className="relative min-w-[58px] min-h-[52px] px-2.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[10.5px] font-medium text-[var(--jx-text-2)] shrink-0 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                >
+                  <Icon
+                    strokeWidth={1.75}
+                    className={`w-[20px] h-[20px] ${
+                      active ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-2)]'
+                    }`}
+                  />
+                  <span className={`leading-none ${active ? 'text-[var(--jx-text)]' : ''}`}>
+                    {label}
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className={`w-4 h-[2px] rounded-full bg-[var(--jx-accent)] ${
+                      active ? 'opacity-100' : 'opacity-0'
+                    }`}
+                  />
+                </button>
+              );
+            })}
+
+            <div className="ml-1 pl-1.5 border-l border-[var(--jx-border)] flex items-center h-9 shrink-0">
               <button
-                key={id}
                 type="button"
                 disabled={disabled}
-                aria-pressed={active}
-                onClick={() => onSelectTool(id)}
+                aria-pressed={!captionsVisible}
+                onClick={onToggleVisible}
                 className="relative min-w-[58px] min-h-[52px] px-2.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[10.5px] font-medium text-[var(--jx-text-2)] shrink-0 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
               >
-                <Icon
-                  strokeWidth={1.75}
-                  className={`w-[20px] h-[20px] ${
-                    active ? 'text-[var(--jx-text)]' : 'text-[var(--jx-text-2)]'
-                  }`}
-                />
-                <span className={`leading-none ${active ? 'text-[var(--jx-text)]' : ''}`}>
-                  {label}
+                {captionsVisible ? (
+                  <Eye strokeWidth={1.75} className="w-[20px] h-[20px] text-[var(--jx-text-2)]" />
+                ) : (
+                  <EyeOff strokeWidth={1.75} className="w-[20px] h-[20px] text-[var(--jx-accent)]" />
+                )}
+                <span className={`leading-none ${!captionsVisible ? 'text-[var(--jx-text)]' : ''}`}>
+                  {captionsVisible ? 'Hide' : 'Show'}
                 </span>
                 <span
                   aria-hidden="true"
-                  className={`w-[3px] h-[3px] rounded-full bg-[var(--jx-accent)] ${
-                    active ? 'opacity-100' : 'opacity-0'
+                  className={`w-4 h-[2px] rounded-full bg-[var(--jx-accent)] ${
+                    !captionsVisible ? 'opacity-100' : 'opacity-0'
                   }`}
                 />
               </button>
-            );
-          })}
-
-          <button
-            type="button"
-            disabled={disabled}
-            aria-pressed={!captionsVisible}
-            onClick={onToggleVisible}
-            className="relative min-w-[58px] min-h-[52px] px-2.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[10.5px] font-medium text-[var(--jx-text-2)] shrink-0 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-          >
-            {captionsVisible ? (
-              <Eye strokeWidth={1.75} className="w-[20px] h-[20px] text-[var(--jx-text-2)]" />
-            ) : (
-              <EyeOff strokeWidth={1.75} className="w-[20px] h-[20px] text-[var(--jx-text)]" />
-            )}
-            <span className={`leading-none ${!captionsVisible ? 'text-[var(--jx-text)]' : ''}`}>
-              {captionsVisible ? 'Hide' : 'Show'}
-            </span>
-            <span
-              aria-hidden="true"
-              className={`w-[3px] h-[3px] rounded-full bg-[var(--jx-accent)] ${
-                !captionsVisible ? 'opacity-100' : 'opacity-0'
-              }`}
-            />
-          </button>
+            </div>
+          </div>
         </div>
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-y-0 right-0 w-7 bg-gradient-to-l from-[var(--jx-surface)] to-transparent"
+        />
       </div>
     </nav>
   );

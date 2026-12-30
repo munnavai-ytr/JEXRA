@@ -323,7 +323,7 @@ export function CaptionBoxOverlay({
             transform: `translate(-50%, -50%) rotate(${rotateDeg}deg)`,
             touchAction: 'none',
           }}
-          className={`absolute rounded-[6px] border-2 border-[var(--jx-accent)] ${
+          className={`absolute rounded-[6px] border-[1.5px] border-white ${
             disabled ? 'pointer-events-none opacity-55' : 'pointer-events-auto cursor-move'
           }`}
         >
@@ -339,7 +339,7 @@ export function CaptionBoxOverlay({
                 onPointerDown={(e) => e.stopPropagation()}
                 className="pointer-events-auto absolute top-0 left-0 -translate-x-1/2 -translate-y-1/2 w-11 h-11 flex items-center justify-center bg-transparent border-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
               >
-                <span className="w-6 h-6 rounded-full bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[var(--jx-text)] flex items-center justify-center shadow-md">
+                <span className="w-7 h-7 rounded-full bg-[var(--jx-surface)] border border-white/25 text-[var(--jx-text)] flex items-center justify-center">
                   <X className="w-3.5 h-3.5" strokeWidth={2.25} />
                 </span>
               </button>
@@ -354,8 +354,8 @@ export function CaptionBoxOverlay({
                 onPointerDown={(e) => e.stopPropagation()}
                 className="pointer-events-auto absolute top-0 right-0 translate-x-1/2 -translate-y-1/2 w-11 h-11 flex items-center justify-center bg-transparent border-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
               >
-                <span className="w-6 h-6 rounded-full bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[var(--jx-text)] flex items-center justify-center shadow-md">
-                  <Pencil className="w-3 h-3" strokeWidth={2.25} />
+                <span className="w-7 h-7 rounded-full bg-[var(--jx-surface)] border border-white/25 text-[var(--jx-text)] flex items-center justify-center">
+                  <Pencil className="w-3.5 h-3.5" strokeWidth={2} />
                 </span>
               </button>
 
@@ -370,8 +370,8 @@ export function CaptionBoxOverlay({
                 style={{ touchAction: 'none' }}
                 className="pointer-events-auto absolute bottom-0 right-0 translate-x-1/2 translate-y-1/2 w-11 h-11 flex items-center justify-center bg-transparent border-0 cursor-nwse-resize rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
               >
-                <span className="w-6 h-6 rounded-full bg-white border-2 border-[var(--jx-accent)] text-[#0b0b10] flex items-center justify-center shadow-md">
-                  <Scaling className="w-3 h-3" strokeWidth={2.25} />
+                <span className="w-7 h-7 rounded-full bg-white border border-black/15 text-[#09090b] flex items-center justify-center">
+                  <Scaling className="w-3.5 h-3.5" strokeWidth={2.25} />
                 </span>
               </button>
             </>

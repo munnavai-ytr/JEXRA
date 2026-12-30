@@ -35,7 +35,7 @@ export function EditorTopBar({
         <X className="w-5 h-5" />
       </button>
 
-      <h1 className="flex-1 min-w-0 text-[15px] font-display font-semibold text-[var(--jx-text)] truncate">
+      <h1 className="flex-1 min-w-0 text-center text-[15px] font-display font-semibold text-[var(--jx-text)] truncate">
         {title}
       </h1>
 
@@ -43,7 +43,7 @@ export function EditorTopBar({
         type="button"
         onClick={onOpenExport}
         aria-label={`Export video in ${qualityLabel}`}
-        className="relative h-8 px-3 rounded-[10px] bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[13px] font-semibold whitespace-nowrap shrink-0 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] before:content-[''] before:absolute before:-inset-y-1.5 before:inset-x-0"
+        className="relative h-9 px-3.5 rounded-[10px] bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[13px] font-semibold whitespace-nowrap shrink-0 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] before:content-[''] before:absolute before:-inset-y-1 before:inset-x-0"
       >
         Export · {qualityLabel}
       </button>
