@@ -203,9 +203,11 @@ export function EditVoiceSheet({
   const [scriptOpen, setScriptOpen] = useState(false);
   const [copiedScript, setCopiedScript] = useState(false);
   const [copiedErrDetails, setCopiedErrDetails] = useState(false);
+  const [prevOpen, setPrevOpen] = useState(open);
   const [aiPanelOpen, setAiPanelOpen] = useState(
     plan.needs.voice === 'tts' && isElevenMetaConnected(elevenMeta)
   );
+  const [replaceOpen, setReplaceOpen] = useState(false);
   const [voicePickerOpen, setVoicePickerOpen] = useState(false);
   const [speed, setSpeed] = useState<number>(1);
   const [regenConfirmOpen, setRegenConfirmOpen] = useState(false);
@@ -213,6 +215,13 @@ export function EditVoiceSheet({
     stage: VoiceProcessingStage;
     sec: number;
   }>({ stage: null, sec: 0 });
+
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (!open) {
+      setReplaceOpen(false);
+    }
+  }
 
   useEffect(() => {
     onSheetOpenChange?.(voicePickerOpen || regenConfirmOpen);
@@ -345,6 +354,7 @@ export function EditVoiceSheet({
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setReplaceOpen(false);
     onAttachFile(file);
   };
 
@@ -382,6 +392,19 @@ export function EditVoiceSheet({
     }
   };
 
+  const handleReplaceWithAi = () => {
+    setReplaceOpen(false);
+    onClearAiVoiceError();
+    if (!isConnected) {
+      onConnectElevenLabs();
+      return;
+    }
+    setAiPanelOpen(true);
+    if (elevenMeta.modelsCache.length === 0 || elevenMeta.voicesCache.length === 0) {
+      onRefreshElevenCatalog();
+    }
+  };
+
   const handleGenerateClick = (overrideSpeed?: number) => {
     if (!fullScript.trim() || creditEstimate.overLimit) return;
     if (!pickedModel.ok || !activeVoice) return;
@@ -412,6 +435,179 @@ export function EditVoiceSheet({
   };
 
   const sceneStarts = spec.scenes.map((s) => s.start);
+
+  const aiGeneratorPanel = (
+    <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3.5 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+          <span className="px-2 py-0.5 rounded-md bg-[var(--jx-surface)] border border-[var(--jx-border)] font-medium text-[var(--jx-text)]">
+            {detectedLang.label} · {detectedLang.code}
+          </span>
+          {pickedModel.ok && (
+            <span className="text-[11px] text-[var(--jx-text-2)] truncate">
+              {pickedModel.modelName}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            disabled={catalogRefreshing || inputDisabled}
+            onClick={onRefreshElevenCatalog}
+            className="min-h-[44px] px-2 text-[11px] font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-lg"
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span>{catalogRefreshing ? 'Refreshing…' : 'Refresh'}</span>
+          </button>
+          {attachedVoice && (
+            <button
+              type="button"
+              disabled={inputDisabled}
+              onClick={() => setAiPanelOpen(false)}
+              aria-label="Close AI voice generator"
+              className="w-11 h-11 min-w-[44px] min-h-[44px] -mr-1.5 rounded-lg flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {!fullScript.trim() ? (
+        <p className="text-xs text-[var(--jx-text-2)]">
+          Your plan has no spoken narration lines yet. Add narration in Plan first.
+        </p>
+      ) : !pickedModel.ok ? (
+        <div className="rounded-xl bg-[#E3A63F]/10 border border-[#E3A63F]/25 p-3 text-xs text-[#E3A63F] space-y-1.5">
+          <p>{pickedModel.message}</p>
+          <button
+            type="button"
+            onClick={onRefreshElevenCatalog}
+            className="min-h-[44px] px-3 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)]"
+          >
+            Re-check models
+          </button>
+        </div>
+      ) : (
+        <>
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-[11px] text-[var(--jx-text-3)]">Voice</p>
+              <p className="text-xs font-semibold text-[var(--jx-text)] truncate">
+                {activeVoice?.voiceName || 'No voices available'}
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={inputDisabled}
+              onClick={() => setVoicePickerOpen(true)}
+              className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5 shrink-0 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            >
+              <Volume2 className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
+              <span>Choose voice</span>
+            </button>
+          </div>
+
+          {pickedModel.supportsSpeed && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] text-[var(--jx-text-2)]">
+                <span>Speed</span>
+                <span className="font-mono tabular-nums">{speed}x</span>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {SPEED_PRESETS.map((sp) => {
+                  const active = speed === sp;
+                  return (
+                    <button
+                      key={sp}
+                      type="button"
+                      disabled={inputDisabled}
+                      onClick={() => setSpeed(sp)}
+                      className={`min-h-[44px] rounded-lg border text-xs font-mono font-semibold disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                        active
+                          ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]/15 text-[var(--jx-accent)]'
+                          : 'border-[var(--jx-border)] bg-[var(--jx-surface)] text-[var(--jx-text-2)]'
+                      }`}
+                    >
+                      {sp}x
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="space-y-2 pt-1">
+            <p
+              className={`text-[11px] ${
+                creditEstimate.overLimit
+                  ? 'text-[#EF4444] font-medium'
+                  : 'text-[var(--jx-text-2)]'
+              }`}
+            >
+              {creditEstimate.overLimit
+                ? `Script is ${creditEstimate.chars} characters (limit ${creditEstimate.maxChars}). Shorten it in Plan.`
+                : `Uses ${creditEstimate.label} of your ElevenLabs quota`}
+            </p>
+
+            <button
+              type="button"
+              disabled={
+                inputDisabled ||
+                !activeVoice ||
+                creditEstimate.overLimit ||
+                creditEstimate.chars === 0
+              }
+              onClick={() => handleGenerateClick()}
+              className="w-full min-h-[44px] px-4 rounded-xl bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[13px] font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>{attachedVoice ? 'Generate replacement voice' : 'Generate AI voice'}</span>
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+
+  const replaceChooser = replaceOpen ? (
+    <div
+      role="region"
+      aria-label="Replace voice options"
+      className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-2.5 space-y-2"
+    >
+      <div className="grid grid-cols-2 gap-2">
+        <button
+          type="button"
+          disabled={inputDisabled}
+          onClick={handleReplaceWithAi}
+          className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[13px] font-medium text-[var(--jx-text)] inline-flex items-center justify-center gap-1.5 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+        >
+          <Sparkles className="w-4 h-4 text-[var(--jx-accent)] shrink-0" strokeWidth={1.75} />
+          <span className="truncate">AI voice</span>
+        </button>
+        <button
+          type="button"
+          disabled={inputDisabled}
+          onClick={() => {
+            setReplaceOpen(false);
+            triggerPicker();
+          }}
+          className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[13px] font-medium text-[var(--jx-text)] inline-flex items-center justify-center gap-1.5 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+        >
+          <Upload className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+          <span className="truncate">Upload voice</span>
+        </button>
+      </div>
+      <button
+        type="button"
+        onClick={() => setReplaceOpen(false)}
+        className="w-full min-h-[44px] rounded-xl text-[12.5px] font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface)] jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+      >
+        Cancel
+      </button>
+    </div>
+  ) : null;
 
   return (
     <div
@@ -702,126 +898,7 @@ export function EditVoiceSheet({
               )}
 
               {/* AI Voice Generator panel */}
-              {isConnected && aiPanelOpen && (
-                <div className="rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3.5 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="px-2 py-0.5 rounded-md bg-[var(--jx-surface)] border border-[var(--jx-border)] font-medium text-[var(--jx-text)]">
-                        {detectedLang.label} · {detectedLang.code}
-                      </span>
-                      {pickedModel.ok && (
-                        <span className="text-[11px] text-[var(--jx-text-2)]">
-                          {pickedModel.modelName}
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      disabled={catalogRefreshing || inputDisabled}
-                      onClick={onRefreshElevenCatalog}
-                      className="min-h-[36px] text-[11px] font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] inline-flex items-center gap-1 disabled:opacity-45"
-                    >
-                      <RefreshCw className="w-3 h-3" />
-                      <span>{catalogRefreshing ? 'Refreshing…' : 'Refresh'}</span>
-                    </button>
-                  </div>
-
-                  {!fullScript.trim() ? (
-                    <p className="text-xs text-[var(--jx-text-2)]">
-                      Your plan has no spoken narration lines yet. Add narration in Plan first.
-                    </p>
-                  ) : !pickedModel.ok ? (
-                    <div className="rounded-xl bg-[#E3A63F]/10 border border-[#E3A63F]/25 p-3 text-xs text-[#E3A63F] space-y-1.5">
-                      <p>{pickedModel.message}</p>
-                      <button
-                        type="button"
-                        onClick={onRefreshElevenCatalog}
-                        className="min-h-[44px] px-3 rounded-lg bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)]"
-                      >
-                        Re-check models
-                      </button>
-                    </div>
-                  ) : (
-                    <>
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <p className="text-[11px] text-[var(--jx-text-3)]">Voice</p>
-                          <p className="text-xs font-semibold text-[var(--jx-text)] truncate">
-                            {activeVoice?.voiceName || 'No voices available'}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={inputDisabled}
-                          onClick={() => setVoicePickerOpen(true)}
-                          className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface)] border border-[var(--jx-border)] text-xs font-semibold text-[var(--jx-text)] inline-flex items-center gap-1.5 shrink-0 disabled:opacity-45"
-                        >
-                          <Volume2 className="w-3.5 h-3.5 text-[var(--jx-accent)]" />
-                          <span>Choose voice</span>
-                        </button>
-                      </div>
-
-                      {pickedModel.supportsSpeed && (
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between text-[11px] text-[var(--jx-text-2)]">
-                            <span>Speed</span>
-                            <span className="font-mono tabular-nums">{speed}x</span>
-                          </div>
-                          <div className="grid grid-cols-4 gap-1.5">
-                            {SPEED_PRESETS.map((sp) => {
-                              const active = speed === sp;
-                              return (
-                                <button
-                                  key={sp}
-                                  type="button"
-                                  disabled={inputDisabled}
-                                  onClick={() => setSpeed(sp)}
-                                  className={`min-h-[44px] rounded-lg border text-xs font-mono font-semibold disabled:opacity-45 ${
-                                    active
-                                      ? 'border-[var(--jx-accent)] bg-[var(--jx-accent)]/15 text-[var(--jx-accent)]'
-                                      : 'border-[var(--jx-border)] bg-[var(--jx-surface)] text-[var(--jx-text-2)]'
-                                  }`}
-                                >
-                                  {sp}x
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-
-                      <div className="space-y-2 pt-1">
-                        <p
-                          className={`text-[11px] ${
-                            creditEstimate.overLimit
-                              ? 'text-[#EF4444] font-medium'
-                              : 'text-[var(--jx-text-2)]'
-                          }`}
-                        >
-                          {creditEstimate.overLimit
-                            ? `Script is ${creditEstimate.chars} characters (limit ${creditEstimate.maxChars}). Shorten it in Plan.`
-                            : `Uses ${creditEstimate.label} of your ElevenLabs quota`}
-                        </p>
-
-                        <button
-                          type="button"
-                          disabled={
-                            inputDisabled ||
-                            !activeVoice ||
-                            creditEstimate.overLimit ||
-                            creditEstimate.chars === 0
-                          }
-                          onClick={() => handleGenerateClick()}
-                          className="w-full min-h-[44px] px-4 rounded-xl bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[13px] font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-45"
-                        >
-                          <Sparkles className="w-4 h-4" />
-                          <span>Generate AI voice</span>
-                        </button>
-                      </div>
-                    </>
-                  )}
-                </div>
-              )}
+              {isConnected && aiPanelOpen && aiGeneratorPanel}
 
               {/* Collapsible script helper */}
               {scriptLines.length > 0 && plan.needs.voice !== 'none' && (
@@ -929,8 +1006,13 @@ export function EditVoiceSheet({
                     <button
                       type="button"
                       disabled={inputDisabled}
-                      onClick={triggerPicker}
-                      className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-45"
+                      aria-expanded={replaceOpen}
+                      onClick={() => setReplaceOpen((v) => !v)}
+                      className={`min-h-[44px] px-3 rounded-xl text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                        replaceOpen
+                          ? 'bg-[var(--jx-surface-2)] border border-[var(--jx-accent)] text-[var(--jx-text)]'
+                          : 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
+                      }`}
                     >
                       <Upload className="w-4 h-4" strokeWidth={1.75} />
                       <span>Replace</span>
@@ -939,12 +1021,14 @@ export function EditVoiceSheet({
                       type="button"
                       disabled={inputDisabled}
                       onClick={onRemove}
-                      className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[13px] font-medium text-[#EF4444] inline-flex items-center justify-center gap-1.5 disabled:opacity-45"
+                      className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[13px] font-medium text-[#EF4444] inline-flex items-center justify-center gap-1.5 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
                     >
                       <Trash2 className="w-4 h-4" strokeWidth={1.75} />
                       <span>Remove voice</span>
                     </button>
                   </div>
+                  {replaceChooser}
+                  {isConnected && aiPanelOpen && aiGeneratorPanel}
                 </div>
               ) : (
                 <>
@@ -1029,13 +1113,21 @@ export function EditVoiceSheet({
                       <button
                         type="button"
                         disabled={inputDisabled}
-                        onClick={triggerPicker}
-                        className="min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[13px] font-medium text-[var(--jx-text)] inline-flex items-center justify-center gap-1.5 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                        aria-expanded={replaceOpen}
+                        onClick={() => setReplaceOpen((v) => !v)}
+                        className={`min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border text-[13px] font-medium text-[var(--jx-text)] inline-flex items-center justify-center gap-1.5 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                          replaceOpen
+                            ? 'border-[var(--jx-accent)]'
+                            : 'border-[var(--jx-border)]'
+                        }`}
                       >
                         <Upload className="w-4 h-4 shrink-0" strokeWidth={1.75} />
                         <span>Replace</span>
                       </button>
                     </div>
+
+                    {replaceChooser}
+                    {isConnected && aiPanelOpen && aiGeneratorPanel}
 
                     {/* Clean subtle destructive action row */}
                     <button
@@ -1115,7 +1207,7 @@ export function EditVoiceSheet({
         onCancel={() => setRegenConfirmOpen(false)}
         onConfirm={() => {
           setRegenConfirmOpen(false);
-          onRemove();
+          setReplaceOpen(false);
           setAiPanelOpen(true);
         }}
       />
