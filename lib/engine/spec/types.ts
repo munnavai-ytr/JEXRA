@@ -35,6 +35,7 @@ export const SPEC_BOUNDS = {
   fovMin: 15,
   fovMax: 90,
   voiceGainMax: 1.5,
+  voiceFadeMax: 3,
 } as const;
 
 export const HEX_REGEX = /^#[0-9a-fA-F]{6}$/;
@@ -410,6 +411,8 @@ export const VoiceTrackSchema = z
     assetId: z.string().min(1).max(64),
     gain: FiniteNum.min(0).max(SPEC_BOUNDS.voiceGainMax),
     offsetSec: FiniteNum.min(-10).max(SPEC_BOUNDS.totalDurMax),
+    fadeInSec: FiniteNum.min(0).max(SPEC_BOUNDS.voiceFadeMax).optional(),
+    fadeOutSec: FiniteNum.min(0).max(SPEC_BOUNDS.voiceFadeMax).optional(),
   })
   .strict();
 

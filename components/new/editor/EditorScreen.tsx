@@ -105,6 +105,7 @@ interface EditorScreenProps {
   ) => void;
   onNotifyCaptionNoRoom: () => void;
   onVoiceSyncChange: (offsetSec: number, gain: number, persistNow?: boolean) => void;
+  onVoiceFadeChange: (fadeInSec: number, fadeOutSec: number, persistNow?: boolean) => void;
   onRemoveVoice: () => void;
   onEnterFix: () => void;
   onExitFix: () => void;
@@ -180,6 +181,7 @@ export function EditorScreen({
   onApplyCaptionOps,
   onNotifyCaptionNoRoom,
   onVoiceSyncChange,
+  onVoiceFadeChange,
   onRemoveVoice,
   onEnterFix,
   onExitFix,
@@ -545,6 +547,8 @@ export function EditorScreen({
             voiceUrl={voiceMissing ? null : voiceUrl}
             voiceGain={spec.audio.voice?.gain ?? 1}
             voiceOffsetSec={spec.audio.voice?.offsetSec ?? 0}
+            voiceFadeInSec={spec.audio.voice?.fadeInSec ?? 0}
+            voiceFadeOutSec={spec.audio.voice?.fadeOutSec ?? 0}
             forcePause={effectiveForcePause}
             sleep={sleep}
             minimalControls={minimalControls}
@@ -826,10 +830,13 @@ export function EditorScreen({
               tool={effectiveVoiceTool}
               gain={attachedVoice.gain}
               offsetSec={attachedVoice.offsetSec}
+              fadeInSec={attachedVoice.fadeInSec ?? 0}
+              fadeOutSec={attachedVoice.fadeOutSec ?? 0}
               voiceDurationSec={voiceAsset?.durationSec}
               totalDurationSec={safeDur}
               disabled={busy}
               onChange={(off, g, commit) => onVoiceSyncChange(off, g, Boolean(commit))}
+              onFadeChange={(fi, fo, commit) => onVoiceFadeChange(fi, fo, Boolean(commit))}
             />
           )}
 

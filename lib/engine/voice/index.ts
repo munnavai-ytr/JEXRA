@@ -7,6 +7,7 @@
  * - `align.ts`    — Pause-snapped beat & word alignment reusing `captions.ts` tokenization.
  * - `charAlign.ts`— Exact character-level timestamp alignment (ElevenLabs TTS).
  * - `retime.ts`   — `retimeSpec`, `updateVoiceSync`, and lossless `clearVoice`.
+ * - `fade.ts`     — Pure linear voice fade-in/fade-out envelope and `updateVoiceFade`.
  *
  * Rules: imports only sibling modules under `lib/engine/**` (no DOM, network, storage, clocks, or randomness).
  * Same inputs always produce byte-identical outputs.
@@ -17,3 +18,4 @@ export * from './segments';
 export * from './align';
 export * from './charAlign';
 export * from './retime';
+export * from './fade';

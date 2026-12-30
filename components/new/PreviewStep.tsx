@@ -142,6 +142,7 @@ interface PreviewStepProps {
   onAttachVoice: (file: File) => void;
   onResyncVoice: () => void;
   onVoiceSyncChange: (offsetSec: number, gain: number, persistNow?: boolean) => void;
+  onVoiceFadeChange: (fadeInSec: number, fadeOutSec: number, persistNow?: boolean) => void;
   onRemoveVoice: () => void;
   onClearVoiceError: () => void;
   onConnectElevenLabs: () => void;
@@ -226,6 +227,7 @@ export function PreviewStep({
   onAttachVoice,
   onResyncVoice,
   onVoiceSyncChange,
+  onVoiceFadeChange,
   onRemoveVoice,
   onClearVoiceError,
   onConnectElevenLabs,
@@ -748,6 +750,8 @@ export function PreviewStep({
           voiceUrl={voiceMissing ? null : voiceUrl}
           voiceGain={spec.audio.voice?.gain ?? 1}
           voiceOffsetSec={spec.audio.voice?.offsetSec ?? 0}
+          voiceFadeInSec={spec.audio.voice?.fadeInSec ?? 0}
+          voiceFadeOutSec={spec.audio.voice?.fadeOutSec ?? 0}
           forcePause={shouldPausePreview}
           sleep={shouldSleep}
           minimalControls={!advancedPreview}
@@ -925,6 +929,7 @@ export function PreviewStep({
           onApplyCaptionOps={onApplyCaptionOps}
           onNotifyCaptionNoRoom={onNotifyCaptionNoRoom}
           onVoiceSyncChange={onVoiceSyncChange}
+          onVoiceFadeChange={onVoiceFadeChange}
           onRemoveVoice={onRemoveVoice}
           onEnterFix={() => {
             setAiPanelOpen(false);

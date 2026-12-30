@@ -13,11 +13,18 @@ ExportCard (Preview step, lazy-loads browser modules on open/start)
       2. Warm Bengali/caption fonts (document.fonts.ready + warm draw)
       3. Frame loop: renderAt(t) → composite GL + drawCaptions(shared options)
          → VideoFrame → VideoEncoder (back-pressure queue <= 8) → close()
-      4. Optional voice (from IndexedDB): decode → gain + hard limit ±0.98
+      4. Optional voice (from IndexedDB): decode → fade envelope → gain + hard limit ±0.98
          → linear resample (48/44.1 kHz) → offset/pad → 1 s AudioData chunks
       5. Lazy-loaded mp4-muxer@5.2.2 (ArrayBufferTarget, fastStart in-memory)
       6. finalize() → Blob (video/mp4) → Save / Share / inline preview
 ```
+
+## Voice Fade
+
+- Optional `fadeInSec` and `fadeOutSec` live on `spec.audio.voice` (range `0..3 s`, step `0.1 s`; `0` or absent means Off).
+- The fade belongs to the voice file itself (not the timeline) and never changes video length, scene lengths, caption timing, or voice offset.
+- Export applies `applyFadeEnvelope()` from `lib/engine/voice/fade.ts` on raw decoded samples before gain scaling and hard limiting. When both fades are `0`, the original sample buffer is returned unchanged.
+- Live Preview uses the same `fadeGainAt()` function against the `<audio>` element's own `currentTime` and `duration`.
 
 ## Codec & Bitrate Table
 

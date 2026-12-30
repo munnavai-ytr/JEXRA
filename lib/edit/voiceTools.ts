@@ -1,3 +1,5 @@
+import { clampFadeSec } from '@/lib/engine/voice';
+
 export const VOICE_GAIN_MIN = 0;
 export const VOICE_GAIN_MAX = 1.5;
 export const VOICE_OFFSET_MIN = -1;
@@ -45,4 +47,10 @@ export function formatSignedSeconds(o: number): string {
 export function formatGainPercent(g: number): string {
   const safe = clampVoiceGain(g);
   return `${Math.round(safe * 100)} %`;
+}
+
+export function formatFadeSeconds(v: number): string {
+  const safe = clampFadeSec(v);
+  if (safe === 0) return 'Off';
+  return `${safe.toFixed(1)} s`;
 }

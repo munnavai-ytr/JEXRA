@@ -1,8 +1,8 @@
 'use client';
 
-import { AudioLines, ChevronLeft, Mic, Trash2, Volume2 } from 'lucide-react';
+import { AudioLines, AudioWaveform, ChevronLeft, Mic, Trash2, Volume2 } from 'lucide-react';
 
-export type VoiceToolId = 'volume' | 'sync';
+export type VoiceToolId = 'volume' | 'sync' | 'fade';
 
 interface VoiceToolBarProps {
   hasVoice: boolean;
@@ -87,6 +87,30 @@ export function VoiceToolBar({
               aria-hidden="true"
               className={`w-[3px] h-[3px] rounded-full bg-[var(--jx-accent)] ${
                 activeTool === 'sync' ? 'opacity-100' : 'opacity-0'
+              }`}
+            />
+          </button>
+
+          <button
+            type="button"
+            disabled={disabled}
+            aria-pressed={activeTool === 'fade'}
+            onClick={() => onSelectTool('fade')}
+            className="relative min-w-[64px] min-h-[52px] px-2.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[10.5px] font-medium text-[var(--jx-text-2)] shrink-0 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          >
+            <AudioWaveform
+              strokeWidth={1.75}
+              className={`w-[20px] h-[20px] ${
+                activeTool === 'fade' ? 'text-[var(--jx-text)]' : 'text-[var(--jx-text-2)]'
+              }`}
+            />
+            <span className={`leading-none ${activeTool === 'fade' ? 'text-[var(--jx-text)]' : ''}`}>
+              Fade
+            </span>
+            <span
+              aria-hidden="true"
+              className={`w-[3px] h-[3px] rounded-full bg-[var(--jx-accent)] ${
+                activeTool === 'fade' ? 'opacity-100' : 'opacity-0'
               }`}
             />
           </button>

@@ -18,6 +18,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type { FrameState, ModuleRegistry, VideoSpec } from '@/lib/engine';
+import { fadeGainAt } from '@/lib/engine/voice';
 import {
   createVideoRenderer,
   drawCaptions,
@@ -71,6 +72,8 @@ export interface VideoPreviewPlayerProps {
   voiceUrl?: string | null;
   voiceGain?: number;
   voiceOffsetSec?: number;
+  voiceFadeInSec?: number;
+  voiceFadeOutSec?: number;
   muted?: boolean;
   forcePause?: boolean;
   sleep?: boolean;
@@ -162,6 +165,8 @@ export function VideoPreviewPlayer({
   voiceUrl = null,
   voiceGain = 1,
   voiceOffsetSec = 0,
+  voiceFadeInSec = 0,
+  voiceFadeOutSec = 0,
   muted: mutedProp = false,
   forcePause = false,
   sleep = false,
@@ -237,6 +242,8 @@ export function VideoPreviewPlayer({
   const voiceUrlRef = useRef<string | null>(voiceUrl);
   const voiceGainRef = useRef<number>(voiceGain);
   const voiceOffsetRef = useRef<number>(voiceOffsetSec);
+  const voiceFadeInRef = useRef<number>(voiceFadeInSec);
+  const voiceFadeOutRef = useRef<number>(voiceFadeOutSec);
   const mutedRef = useRef<boolean>(effectiveMuted);
   const audioErrorRef = useRef<boolean>(false);
   const audioBlockedRef = useRef<boolean>(false);
@@ -380,12 +387,25 @@ export function VideoPreviewPlayer({
   const applyAudioVolume = useCallback((gainVal: number, isMuted: boolean) => {
     const audio = audioRef.current;
     if (!audio) return;
-    const clampedGain = Math.max(0, Math.min(1.5, Number.isFinite(gainVal) ? gainVal : 1));
+    const baseGain = Math.max(0, Math.min(1.5, Number.isFinite(gainVal) ? gainVal : 1));
+    const fin = voiceFadeInRef.current;
+    const fout = voiceFadeOutRef.current;
+    const factor =
+      fin > 0 || fout > 0 ? fadeGainAt(audio.currentTime, audio.duration, fin, fout) : 1;
+    const effectiveGain = baseGain * factor;
     if (gainNodeRef.current) {
-      audio.volume = 1;
-      gainNodeRef.current.gain.value = isMuted ? 0 : clampedGain;
+      if (Math.abs(audio.volume - 1) >= 0.005) {
+        audio.volume = 1;
+      }
+      const target = isMuted ? 0 : effectiveGain;
+      if (Math.abs(gainNodeRef.current.gain.value - target) >= 0.005) {
+        gainNodeRef.current.gain.value = target;
+      }
     } else {
-      audio.volume = isMuted ? 0 : Math.min(1, clampedGain);
+      const target = isMuted ? 0 : Math.min(1, effectiveGain);
+      if (Math.abs(audio.volume - target) >= 0.005) {
+        audio.volume = target;
+      }
     }
   }, []);
 
@@ -513,6 +533,12 @@ export function VideoPreviewPlayer({
       seekAudioTo(timeRef.current);
     }
   }, [voiceOffsetSec, seekAudioTo]);
+
+  useEffect(() => {
+    voiceFadeInRef.current = voiceFadeInSec;
+    voiceFadeOutRef.current = voiceFadeOutSec;
+    applyAudioVolume(voiceGainRef.current, mutedRef.current);
+  }, [voiceFadeInSec, voiceFadeOutSec, applyAudioVolume]);
 
   // Keep audio element paused when playing toggles off
   useEffect(() => {
@@ -973,6 +999,9 @@ export function VideoPreviewPlayer({
           }
 
           if (!audio.paused && audio.readyState >= 2 && !audio.ended) {
+            if (voiceFadeInRef.current > 0 || voiceFadeOutRef.current > 0) {
+              applyAudioVolume(voiceGainRef.current, mutedRef.current);
+            }
             nextT = Math.max(0, audio.currentTime + offset);
           } else {
             nextT = internalNext;
@@ -1016,7 +1045,7 @@ export function VideoPreviewPlayer({
       window.cancelAnimationFrame(rafId);
       lastFrameTsRef.current = null;
     };
-  }, [playing, initError, forcePause, safeGfx, isSleeping, paintFrame, playAudioForTime, seekAudioTo]);
+  }, [playing, initError, forcePause, safeGfx, isSleeping, paintFrame, playAudioForTime, seekAudioTo, applyAudioVolume]);
 
   const durationSec = Math.max(0.05, spec.meta.durationSec);
   const clampedTime = Math.min(durationSec, Math.max(0, currentTime));

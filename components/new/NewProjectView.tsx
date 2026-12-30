@@ -16,6 +16,7 @@ import {
   redoScene,
   registerCoreModules,
   retimeSpec,
+  updateVoiceFade,
   updateVoiceSync,
   validateSpec,
   type CaptionWord,
@@ -3986,6 +3987,35 @@ export function NewProjectView() {
     [persistVoiceProject]
   );
 
+  const handleVoiceFadeChange = useCallback(
+    (fadeInSec: number, fadeOutSec: number, persistNow?: boolean) => {
+      const currentSpec = builtSpecRef.current;
+      if (!currentSpec?.audio.voice) return;
+      const updated = updateVoiceFade(currentSpec, {
+        fadeInSec,
+        fadeOutSec,
+      });
+      builtSpecRef.current = updated;
+      setBuiltSpec(updated);
+
+      if (voiceSaveTimerRef.current !== null) {
+        window.clearTimeout(voiceSaveTimerRef.current);
+        voiceSaveTimerRef.current = null;
+      }
+      if (persistNow) {
+        void persistVoiceProject(updated, buildMetaRef.current);
+        return;
+      }
+      voiceSaveTimerRef.current = window.setTimeout(() => {
+        voiceSaveTimerRef.current = null;
+        if (builtSpecRef.current) {
+          void persistVoiceProject(builtSpecRef.current, buildMetaRef.current);
+        }
+      }, 450);
+    },
+    [persistVoiceProject]
+  );
+
   const handleRemoveVoice = useCallback(async () => {
     const currentSpec = builtSpecRef.current;
     if (!currentSpec) return;
@@ -4440,6 +4470,7 @@ export function NewProjectView() {
           onAttachVoice={handleAttachVoice}
           onResyncVoice={() => void handleResyncVoice()}
           onVoiceSyncChange={handleVoiceSyncChange}
+          onVoiceFadeChange={handleVoiceFadeChange}
           onRemoveVoice={() => void handleRemoveVoice()}
           onClearVoiceError={() => setVoiceError(null)}
           onConnectElevenLabs={handleConnectElevenLabsFromPreview}

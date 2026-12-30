@@ -1,4 +1,5 @@
 import type { ModuleRegistry, VideoSpec } from '@/lib/engine';
+import { applyFadeEnvelope } from '@/lib/engine/voice';
 import {
   drawCaptions,
   ensureCaptionFontsLoaded,
@@ -186,7 +187,9 @@ async function prepareVoiceAudio(
   blob: Blob,
   gain: number,
   offsetSec: number,
-  targetDurationSec: number
+  targetDurationSec: number,
+  fadeInSec = 0,
+  fadeOutSec = 0
 ): Promise<PreparedAudio | null> {
   const win = window as unknown as {
     AudioContext?: typeof AudioContext;
@@ -207,7 +210,8 @@ async function prepareVoiceAudio(
     const channels: Float32Array[] = [];
     for (let ch = 0; ch < numberOfChannels; ch += 1) {
       const raw = decoded.getChannelData(ch);
-      const limited = applyGainAndLimit(raw, gain);
+      const faded = applyFadeEnvelope(raw, decoded.sampleRate, fadeInSec, fadeOutSec);
+      const limited = applyGainAndLimit(faded, gain);
       const resampled = resampleLinear(limited, decoded.sampleRate, audioCfg.sampleRate);
       const placed = placeWithOffset(resampled, audioCfg.sampleRate, offsetSec, targetDurationSec);
       channels.push(placed);
@@ -271,7 +275,9 @@ async function runSingleTierExport(
         voiceBlob,
         spec.audio.voice!.gain,
         spec.audio.voice!.offsetSec,
-        plan.durationSec
+        plan.durationSec,
+        spec.audio.voice!.fadeInSec ?? 0,
+        spec.audio.voice!.fadeOutSec ?? 0
       );
       if (!preparedAudio) {
         audioMissing = true;

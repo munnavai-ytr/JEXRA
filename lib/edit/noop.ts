@@ -64,6 +64,8 @@ function normalizeSpecForCompare(spec: VideoSpec): unknown {
             assetId: spec.audio.voice.assetId,
             gain: spec.audio.voice.gain,
             offsetSec: spec.audio.voice.offsetSec,
+            fadeInSec: spec.audio.voice.fadeInSec ?? 0,
+            fadeOutSec: spec.audio.voice.fadeOutSec ?? 0,
           },
         }
       : {},

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   clampVoiceGain,
   clampVoiceOffset,
+  formatFadeSeconds,
   formatGainPercent,
   formatSignedSeconds,
   voiceEndsAfterVideo,
@@ -40,4 +41,12 @@ test('formatSignedSeconds and formatGainPercent format user-friendly readouts', 
   assert.equal(formatGainPercent(0), '0 %');
   assert.equal(formatGainPercent(0.85), '85 %');
   assert.equal(formatGainPercent(1.5), '150 %');
+});
+
+test('formatFadeSeconds formats Off and clamped decimal seconds', () => {
+  assert.equal(formatFadeSeconds(0), 'Off');
+  assert.equal(formatFadeSeconds(1.2), '1.2 s');
+  assert.equal(formatFadeSeconds(9), '3.0 s');
+  assert.equal(formatFadeSeconds(-1), 'Off');
+  assert.equal(formatFadeSeconds(Number.NaN), 'Off');
 });

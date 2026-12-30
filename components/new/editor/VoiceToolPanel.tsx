@@ -4,6 +4,7 @@ import { AlertTriangle, Minus, Plus } from 'lucide-react';
 import {
   clampVoiceGain,
   clampVoiceOffset,
+  formatFadeSeconds,
   formatGainPercent,
   formatSignedSeconds,
   VOICE_GAIN_MAX,
@@ -13,16 +14,24 @@ import {
   VOICE_OFFSET_STEP,
   voiceEndsAfterVideo,
 } from '@/lib/edit';
+import {
+  clampFadeSec,
+  VOICE_FADE_MAX_SEC,
+  VOICE_FADE_STEP_SEC,
+} from '@/lib/engine/voice';
 import type { VoiceToolId } from './VoiceToolBar';
 
 interface VoiceToolPanelProps {
   tool: VoiceToolId;
   gain: number;
   offsetSec: number;
+  fadeInSec: number;
+  fadeOutSec: number;
   voiceDurationSec?: number;
   totalDurationSec: number;
   disabled?: boolean;
   onChange: (offsetSec: number, gain: number, commit?: boolean) => void;
+  onFadeChange: (fadeInSec: number, fadeOutSec: number, commit?: boolean) => void;
 }
 
 const SLIDER_CLASS =
@@ -36,14 +45,24 @@ export function VoiceToolPanel({
   tool,
   gain,
   offsetSec,
+  fadeInSec,
+  fadeOutSec,
   voiceDurationSec,
   totalDurationSec,
   disabled = false,
   onChange,
+  onFadeChange,
 }: VoiceToolPanelProps) {
   const safeGain = clampVoiceGain(gain);
   const safeOffset = clampVoiceOffset(offsetSec);
+  const safeFadeIn = clampFadeSec(fadeInSec);
+  const safeFadeOut = clampFadeSec(fadeOutSec);
   const endsAfter = voiceEndsAfterVideo(voiceDurationSec, safeOffset, totalDurationSec);
+  const fadesOverlap =
+    typeof voiceDurationSec === 'number' &&
+    Number.isFinite(voiceDurationSec) &&
+    voiceDurationSec > 0 &&
+    safeFadeIn + safeFadeOut > voiceDurationSec;
 
   if (tool === 'volume') {
     return (
@@ -100,6 +119,106 @@ export function VoiceToolPanel({
           <span className="pl-[16%]">100 %</span>
           <span>150 %</span>
         </div>
+      </div>
+    );
+  }
+
+  if (tool === 'fade') {
+    return (
+      <div
+        role="region"
+        aria-label="Voice fade"
+        className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-4 py-3 overflow-y-auto max-h-[232px] space-y-2"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-[11.5px] font-medium text-[var(--jx-text-3)]">Fade</p>
+          <button
+            type="button"
+            disabled={disabled || (safeFadeIn === 0 && safeFadeOut === 0)}
+            onClick={() => onFadeChange(0, 0, true)}
+            className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[12.5px] font-medium text-[var(--jx-text)] disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          >
+            Reset
+          </button>
+        </div>
+
+        <div className="space-y-1">
+          <div className="flex items-center justify-between text-[12px]">
+            <span className="font-medium text-[var(--jx-text)]">Fade in</span>
+            <span className="font-semibold text-[var(--jx-text)] tabular-nums">
+              {formatFadeSeconds(safeFadeIn)}
+            </span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={VOICE_FADE_MAX_SEC}
+            step={VOICE_FADE_STEP_SEC}
+            value={safeFadeIn}
+            disabled={disabled}
+            aria-label="Voice fade in"
+            onChange={(e) =>
+              onFadeChange(clampFadeSec(Number(e.target.value)), safeFadeOut, false)
+            }
+            onPointerUp={(e) =>
+              onFadeChange(clampFadeSec(Number(e.currentTarget.value)), safeFadeOut, true)
+            }
+            onTouchEnd={(e) =>
+              onFadeChange(clampFadeSec(Number(e.currentTarget.value)), safeFadeOut, true)
+            }
+            onKeyUp={(e) =>
+              onFadeChange(clampFadeSec(Number(e.currentTarget.value)), safeFadeOut, true)
+            }
+            className={SLIDER_CLASS}
+          />
+        </div>
+
+        <div className="space-y-1">
+          <div className="flex items-center justify-between text-[12px]">
+            <span className="font-medium text-[var(--jx-text)]">Fade out</span>
+            <span className="font-semibold text-[var(--jx-text)] tabular-nums">
+              {formatFadeSeconds(safeFadeOut)}
+            </span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={VOICE_FADE_MAX_SEC}
+            step={VOICE_FADE_STEP_SEC}
+            value={safeFadeOut}
+            disabled={disabled}
+            aria-label="Voice fade out"
+            onChange={(e) =>
+              onFadeChange(safeFadeIn, clampFadeSec(Number(e.target.value)), false)
+            }
+            onPointerUp={(e) =>
+              onFadeChange(safeFadeIn, clampFadeSec(Number(e.currentTarget.value)), true)
+            }
+            onTouchEnd={(e) =>
+              onFadeChange(safeFadeIn, clampFadeSec(Number(e.currentTarget.value)), true)
+            }
+            onKeyUp={(e) =>
+              onFadeChange(safeFadeIn, clampFadeSec(Number(e.currentTarget.value)), true)
+            }
+            className={SLIDER_CLASS}
+          />
+        </div>
+
+        {fadesOverlap && (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-xl bg-amber-500/10 border border-amber-500/30 px-2.5 py-2"
+          >
+            <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+            <p className="text-[11.5px] text-[var(--jx-text)] leading-snug">
+              The two fades overlap, so the voice never reaches full volume.
+            </p>
+          </div>
+        )}
+
+        <p className="text-[11px] text-[var(--jx-text-3)] leading-snug">
+          Fade in: the voice starts softly. Fade out: the voice ends softly. The video length does not change.
+        </p>
       </div>
     );
   }

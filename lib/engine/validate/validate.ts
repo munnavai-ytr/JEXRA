@@ -1672,13 +1672,28 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
   if (raud.voice !== undefined && !isRecord(raud.voice)) {
     fixed.push('Dropped invalid audio.voice');
   } else if (isRecord(raud.voice)) {
-    stripUnknownKeys(raud.voice, ['assetId', 'gain', 'offsetSec'], 'audio.voice', fixed);
+    stripUnknownKeys(
+      raud.voice,
+      ['assetId', 'gain', 'offsetSec', 'fadeInSec', 'fadeOutSec'],
+      'audio.voice',
+      fixed
+    );
     const assetId = typeof raud.voice.assetId === 'string' ? raud.voice.assetId.trim() : '';
     if (assetId && assets[assetId] && assets[assetId].kind === 'voice') {
+      const fadeInSec =
+        raud.voice.fadeInSec !== undefined
+          ? toNum(raud.voice.fadeInSec, 0, 0, SPEC_BOUNDS.voiceFadeMax, 'audio.voice.fadeInSec', fixed)
+          : 0;
+      const fadeOutSec =
+        raud.voice.fadeOutSec !== undefined
+          ? toNum(raud.voice.fadeOutSec, 0, 0, SPEC_BOUNDS.voiceFadeMax, 'audio.voice.fadeOutSec', fixed)
+          : 0;
       audio.voice = {
         assetId,
         gain: toNum(raud.voice.gain, 1, 0, SPEC_BOUNDS.voiceGainMax, 'audio.voice.gain', fixed),
         offsetSec: toNum(raud.voice.offsetSec, 0, -10, meta.durationSec, 'audio.voice.offsetSec', fixed),
+        ...(fadeInSec > 0 ? { fadeInSec } : {}),
+        ...(fadeOutSec > 0 ? { fadeOutSec } : {}),
       };
     } else if (assetId) {
       fixed.push(`Dropped audio.voice referencing missing asset "${assetId}"`);
