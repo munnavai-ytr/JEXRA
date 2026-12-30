@@ -4,15 +4,12 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 import {
   Bookmark,
   Check,
-  Loader2,
   Pause,
   Play,
-  RefreshCw,
   Search,
   Volume2,
   X,
 } from 'lucide-react';
-import { BottomSheetFrame } from '@/components/ai/BottomSheetFrame';
 import type { ElevenLabsVoiceSummary } from '@/lib/connections/elevenlabs/browser/api';
 
 const SAVED_VOICES_STORAGE_KEY = 'jexra:saved-ai-voices';
@@ -130,7 +127,6 @@ export function VoicePickerSheet({
   open,
   voices,
   selectedVoiceId,
-  languageLabel,
   loading = false,
   onRefresh,
   onSelect,
@@ -141,7 +137,10 @@ export function VoicePickerSheet({
   const [activeTab, setActiveTab] = useState<VoiceFilterTab>('all');
   const [draftVoiceId, setDraftVoiceId] = useState<string | null>(selectedVoiceId);
   const [playingId, setPlayingId] = useState<string | null>(null);
+  const [dragY, setDragY] = useState(0);
+  const [dragging, setDragging] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const dragStartRef = useRef<{ y: number; t: number } | null>(null);
 
   const savedIds = useSyncExternalStore(
     subscribeSavedVoices,
@@ -175,6 +174,8 @@ export function VoicePickerSheet({
       setActiveTab('all');
       setDraftVoiceId(selectedVoiceId);
       setPlayingId(null);
+      setDragY(0);
+      setDragging(false);
     }
   }
 
@@ -186,6 +187,19 @@ export function VoicePickerSheet({
       pauseSampleElement();
     };
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        pauseSampleElement();
+        setPlayingId(null);
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
 
   const savedSet = useMemo(() => new Set(savedIds), [savedIds]);
 
@@ -211,16 +225,14 @@ export function VoicePickerSheet({
     [voices, draftVoiceId]
   );
 
-  const isFiltering = trimmedQuery.length > 0 || activeTab === 'saved';
-  const countText = isFiltering
-    ? `${filtered.length} of ${voices.length}`
-    : `${voices.length} ${voices.length === 1 ? 'voice' : 'voices'}`;
+  if (!open) return null;
 
-  const effectivePlayingId = open ? playingId : null;
+  const isFiltering = trimmedQuery.length > 0 || activeTab === 'saved';
+  const countText = isFiltering ? `${filtered.length} / ${voices.length}` : `${voices.length}`;
 
   const togglePlaySample = (voice: ElevenLabsVoiceSummary) => {
     if (!voice.preview_url) return;
-    if (effectivePlayingId === voice.voice_id) {
+    if (playingId === voice.voice_id) {
       stopSample();
       return;
     }
@@ -249,56 +261,84 @@ export function VoicePickerSheet({
     onClose();
   };
 
+  const handleDragStart = (e: React.PointerEvent<HTMLDivElement>) => {
+    dragStartRef.current = { y: e.clientY, t: e.timeStamp };
+    setDragging(true);
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+  };
+
+  const handleDragMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragStartRef.current) return;
+    setDragY(Math.max(0, e.clientY - dragStartRef.current.y));
+  };
+
+  const handleDragEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    const start = dragStartRef.current;
+    dragStartRef.current = null;
+    if (!start) {
+      setDragging(false);
+      setDragY(0);
+      return;
+    }
+    const dy = Math.max(0, e.clientY - start.y);
+    const dt = Math.max(1, e.timeStamp - start.t);
+    const vel = dy / dt;
+    setDragging(false);
+    setDragY(0);
+    if (dy > 80 || vel > 0.45) {
+      handleClose();
+    }
+  };
+
   return (
-    <BottomSheetFrame
-      open={open}
-      title="AI voices"
-      subtitle={`Remembered for ${languageLabel}`}
-      onClose={handleClose}
-      headerRight={
-        <div className="flex items-center gap-0.5 shrink-0">
-          <span className="font-mono tabular-nums text-[12px] text-[var(--jx-text-3)] whitespace-nowrap pr-1">
-            {countText}
-          </span>
-          <button
-            type="button"
-            disabled={loading}
-            onClick={onRefresh}
-            aria-label="Refresh voices"
-            className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] disabled:opacity-50 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-          >
-            {loading ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <RefreshCw className="w-4 h-4" strokeWidth={1.75} />
-            )}
-          </button>
+    <div
+      className="jx-backdrop-enter fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 p-0 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="AI voices"
+      onClick={handleClose}
+    >
+      <div
+        className="jx-sheet-enter w-full max-w-lg max-h-[80dvh] flex flex-col rounded-t-[16px] sm:rounded-[16px] bg-[var(--jx-surface)] border-t sm:border border-[var(--jx-border)] overflow-hidden"
+        style={{
+          transform: dragY > 0 ? `translate3d(0, ${dragY}px, 0)` : undefined,
+          transition: dragging ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Drag handle */}
+        <div
+          onPointerDown={handleDragStart}
+          onPointerMove={handleDragMove}
+          onPointerUp={handleDragEnd}
+          onPointerCancel={handleDragEnd}
+          className="pt-2.5 pb-1 flex justify-center cursor-grab active:cursor-grabbing touch-none sm:hidden shrink-0"
+        >
+          <div className="w-9 h-1 rounded-full bg-white/25" />
         </div>
-      }
-      footer={
-        <div className="flex items-center justify-between gap-3">
-          <div className="min-w-0 flex-1">
-            <p className="text-[11px] text-[var(--jx-text-3)] leading-tight">
-              Selected
-            </p>
-            <p className="text-[13px] font-medium text-[var(--jx-text)] truncate leading-tight mt-0.5">
-              {selectedDraftVoice?.name ?? 'None selected'}
-            </p>
+
+        {/* 1. Header (56px, border-b) */}
+        <header className="h-[56px] px-4 border-b border-[var(--jx-border)] flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-baseline gap-2 min-w-0">
+            <h2 className="text-[15px] font-display font-semibold text-[var(--jx-text)] leading-none truncate">
+              AI voices
+            </h2>
+            <span className="font-mono tabular-nums text-[12px] text-[var(--jx-text-3)] shrink-0">
+              {countText}
+            </span>
           </div>
           <button
             type="button"
-            disabled={!selectedDraftVoice}
-            onClick={handleConfirm}
-            className="min-h-[44px] px-5 rounded-xl bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[13px] font-semibold shrink-0 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            onClick={handleClose}
+            aria-label="Close"
+            className="w-11 h-11 min-w-[44px] min-h-[44px] -mr-2 rounded-xl flex items-center justify-center text-[var(--jx-text-2)] hover:text-[var(--jx-text)] jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
-            Use voice
+            <X className="w-4 h-4" strokeWidth={2} />
           </button>
-        </div>
-      }
-    >
-      <div className="-mx-4 sm:-mx-5 -my-4 bg-[var(--jx-surface)]">
-        {/* Search + Filter tabs */}
-        <div className="sticky top-0 z-10 bg-[var(--jx-surface)] px-4 pt-3 border-b border-[var(--jx-border)] space-y-2.5">
+        </header>
+
+        {/* 2. Search bar + 3. Underline tabs */}
+        <div className="px-4 pt-3 border-b border-[var(--jx-border)] space-y-1.5 shrink-0 bg-[var(--jx-surface)]">
           <div className="relative">
             <Search
               className="w-4 h-4 text-[var(--jx-text-3)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
@@ -308,7 +348,7 @@ export function VoicePickerSheet({
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search voices, accent, style..."
+              placeholder="Search voices..."
               aria-label="Search voices"
               className={`w-full h-11 min-h-[44px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] pl-10 text-sm text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] [&::-webkit-search-cancel-button]:hidden ${
                 query.length > 0 ? 'pr-11' : 'pr-3.5'
@@ -336,16 +376,16 @@ export function VoicePickerSheet({
               role="tab"
               aria-selected={activeTab === 'all'}
               onClick={() => setActiveTab('all')}
-              className={`relative min-h-[44px] px-3 text-[13px] font-medium flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)] ${
+              className={`relative min-h-[44px] px-3 text-[13px] font-medium flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)] ${
                 activeTab === 'all'
-                  ? 'bg-[var(--jx-surface-2)] text-[#f4f4f5]'
-                  : 'bg-transparent text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
+                  ? 'text-[var(--jx-text)]'
+                  : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
               }`}
             >
               <span>All ({voices.length})</span>
               <span
                 aria-hidden="true"
-                className={`absolute left-0 right-0 bottom-0 h-[2px] ${
+                className={`absolute left-3 right-3 bottom-0 h-[2px] ${
                   activeTab === 'all' ? 'bg-[var(--jx-accent)]' : 'bg-transparent'
                 }`}
               />
@@ -356,16 +396,16 @@ export function VoicePickerSheet({
               role="tab"
               aria-selected={activeTab === 'saved'}
               onClick={() => setActiveTab('saved')}
-              className={`relative min-h-[44px] px-3 text-[13px] font-medium flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)] ${
+              className={`relative min-h-[44px] px-3 text-[13px] font-medium flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--jx-accent)] ${
                 activeTab === 'saved'
-                  ? 'bg-[var(--jx-surface-2)] text-[#f4f4f5]'
-                  : 'bg-transparent text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
+                  ? 'text-[var(--jx-text)]'
+                  : 'text-[var(--jx-text-2)] hover:text-[var(--jx-text)]'
               }`}
             >
               <span>Saved ({savedVoices.length})</span>
               <span
                 aria-hidden="true"
-                className={`absolute left-0 right-0 bottom-0 h-[2px] ${
+                className={`absolute left-3 right-3 bottom-0 h-[2px] ${
                   activeTab === 'saved' ? 'bg-[var(--jx-accent)]' : 'bg-transparent'
                 }`}
               />
@@ -373,138 +413,162 @@ export function VoicePickerSheet({
           </div>
         </div>
 
-        {/* Voice list / Empty states */}
-        {voices.length === 0 ? (
-          <div className="px-6 py-10 text-center space-y-3">
-            <Volume2 className="w-5 h-5 text-[var(--jx-text-3)] mx-auto" strokeWidth={1.75} />
-            <p className="text-[13px] text-[var(--jx-text-2)]">
-              {loading ? 'Loading voices from ElevenLabs…' : 'No voices loaded yet.'}
-            </p>
-            {!loading && (
+        {/* 4. Clean voice character list */}
+        <div className="flex-1 overflow-y-auto overscroll-contain bg-[var(--jx-surface)]">
+          {voices.length === 0 ? (
+            <div className="px-6 py-10 text-center space-y-3">
+              <Volume2 className="w-5 h-5 text-[var(--jx-text-3)] mx-auto" strokeWidth={1.75} />
+              <p className="text-[13px] text-[var(--jx-text-2)]">
+                {loading ? 'Loading voices…' : 'No voices loaded yet.'}
+              </p>
+              {!loading && (
+                <button
+                  type="button"
+                  onClick={onRefresh}
+                  className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[13px] font-semibold text-[var(--jx-text)] jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                >
+                  Load voices
+                </button>
+              )}
+            </div>
+          ) : activeTab === 'saved' && savedVoices.length === 0 ? (
+            <div className="px-6 py-10 text-center space-y-2">
+              <Bookmark className="w-5 h-5 text-[var(--jx-text-3)] mx-auto" strokeWidth={1.75} />
+              <p className="text-[13px] text-[var(--jx-text-2)]">
+                No saved voices yet.
+              </p>
+            </div>
+          ) : filtered.length === 0 ? (
+            <div className="px-6 py-10 text-center space-y-2">
+              <p className="text-[13px] text-[var(--jx-text-2)] break-words">
+                No voices match &ldquo;{trimmedQuery}&rdquo;
+              </p>
               <button
                 type="button"
-                onClick={onRefresh}
-                className="min-h-[44px] px-4 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[13px] font-semibold text-[var(--jx-text)] jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                onClick={() => setQuery('')}
+                className="min-h-[44px] px-4 rounded-xl text-[13px] font-medium text-[var(--jx-accent)] hover:bg-[var(--jx-surface-2)] jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
               >
-                Load voices
+                Clear search
               </button>
-            )}
-          </div>
-        ) : activeTab === 'saved' && savedVoices.length === 0 ? (
-          <div className="px-6 py-10 text-center space-y-2">
-            <Bookmark className="w-5 h-5 text-[var(--jx-text-3)] mx-auto" strokeWidth={1.75} />
-            <p className="text-[13px] text-[var(--jx-text-2)] leading-relaxed max-w-[260px] mx-auto">
-              No saved voices yet. Tap the bookmark icon on any voice to save it.
-            </p>
-          </div>
-        ) : filtered.length === 0 ? (
-          <div className="px-6 py-10 text-center space-y-2">
-            <p className="text-[13px] text-[var(--jx-text-2)] break-words">
-              No voices match &ldquo;{trimmedQuery}&rdquo;
-            </p>
-            <button
-              type="button"
-              onClick={() => setQuery('')}
-              className="min-h-[44px] px-4 rounded-xl text-[13px] font-medium text-[var(--jx-accent)] hover:bg-[var(--jx-surface-2)] jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-            >
-              Clear search
-            </button>
-          </div>
-        ) : (
-          <ul className="divide-y divide-[var(--jx-border)]">
-            {filtered.map((voice) => {
-              const isSelected = voice.voice_id === draftVoiceId;
-              const isPlaying = effectivePlayingId === voice.voice_id;
-              const isSaved = savedSet.has(voice.voice_id);
-              const tags = formatVoiceTags(voice);
-              return (
-                <li
-                  key={voice.voice_id}
-                  className={`flex items-center gap-3 min-h-[64px] px-4 py-2 ${
-                    isSelected
-                      ? 'bg-[var(--jx-surface-2)]'
-                      : 'bg-[var(--jx-surface)] hover:bg-[var(--jx-surface-2)]'
-                  }`}
-                >
-                  {voice.preview_url ? (
-                    <button
-                      type="button"
-                      onClick={() => togglePlaySample(voice)}
-                      aria-label={
-                        isPlaying ? `Pause ${voice.name} sample` : `Play ${voice.name} sample`
-                      }
-                      aria-pressed={isPlaying}
-                      className={`w-11 h-11 min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center shrink-0 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
-                        isPlaying
-                          ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
-                          : 'bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text)]'
-                      }`}
-                    >
-                      {isPlaying ? (
-                        <Pause className="w-4 h-4" strokeWidth={2} />
-                      ) : (
-                        <Play className="w-4 h-4 ml-0.5" strokeWidth={2} />
-                      )}
-                    </button>
-                  ) : (
-                    <span
-                      aria-hidden="true"
-                      className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0 text-[var(--jx-text-3)]"
-                    >
-                      <Volume2 className="w-4 h-4" strokeWidth={1.75} />
-                    </span>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => setDraftVoiceId(voice.voice_id)}
-                    aria-pressed={isSelected}
-                    className="flex-1 min-w-0 min-h-[44px] py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-lg"
+            </div>
+          ) : (
+            <ul className="divide-y divide-[var(--jx-border)]">
+              {filtered.map((voice) => {
+                const isSelected = voice.voice_id === draftVoiceId;
+                const isPlaying = playingId === voice.voice_id;
+                const isSaved = savedSet.has(voice.voice_id);
+                const tags = formatVoiceTags(voice);
+                return (
+                  <li
+                    key={voice.voice_id}
+                    className={`flex items-center gap-3 min-h-[60px] px-4 py-1.5 ${
+                      isSelected
+                        ? 'bg-[var(--jx-surface-2)]'
+                        : 'bg-[var(--jx-surface)] hover:bg-[var(--jx-surface-2)]'
+                    }`}
                   >
-                    <p className="text-[14px] font-semibold text-[var(--jx-text)] truncate leading-snug">
-                      {voice.name}
-                    </p>
-                    {tags && (
-                      <p className="text-[11.5px] text-[var(--jx-text-2)] truncate capitalize leading-snug mt-0.5">
-                        {tags}
-                      </p>
+                    {voice.preview_url ? (
+                      <button
+                        type="button"
+                        onClick={() => togglePlaySample(voice)}
+                        aria-label={
+                          isPlaying ? `Pause ${voice.name} sample` : `Play ${voice.name} sample`
+                        }
+                        aria-pressed={isPlaying}
+                        className={`w-11 h-11 min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center shrink-0 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                          isPlaying
+                            ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
+                            : 'bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text)]'
+                        }`}
+                      >
+                        {isPlaying ? (
+                          <Pause className="w-4 h-4" strokeWidth={2} />
+                        ) : (
+                          <Play className="w-4 h-4 ml-0.5" strokeWidth={2} />
+                        )}
+                      </button>
+                    ) : (
+                      <span
+                        aria-hidden="true"
+                        className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] flex items-center justify-center shrink-0 text-[var(--jx-text-3)]"
+                      >
+                        <Volume2 className="w-4 h-4" strokeWidth={1.75} />
+                      </span>
                     )}
-                  </button>
 
-                  <div className="flex items-center gap-0.5 shrink-0">
                     <button
                       type="button"
-                      onClick={() => toggleSavedVoiceId(voice.voice_id)}
-                      aria-pressed={isSaved}
-                      aria-label={isSaved ? 'Remove from saved' : 'Save voice'}
-                      className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center hover:bg-[var(--jx-surface)] jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                      onClick={() => setDraftVoiceId(voice.voice_id)}
+                      aria-pressed={isSelected}
+                      className="flex-1 min-w-0 min-h-[44px] py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-lg"
                     >
-                      <Bookmark
-                        className={`w-4 h-4 ${
-                          isSaved
-                            ? 'text-[var(--jx-accent)] fill-[var(--jx-accent)]'
-                            : 'text-[var(--jx-text-3)]'
-                        }`}
-                        strokeWidth={1.75}
-                      />
+                      <p className="text-[14px] font-semibold text-[var(--jx-text)] truncate leading-snug">
+                        {voice.name}
+                      </p>
+                      {tags && (
+                        <p className="text-[11.5px] text-[var(--jx-text-3)] truncate capitalize leading-snug mt-0.5">
+                          {tags}
+                        </p>
+                      )}
                     </button>
 
-                    <span className="w-5 h-5 flex items-center justify-center shrink-0">
-                      {isSelected && (
-                        <Check
-                          className="w-4 h-4 text-[var(--jx-accent)]"
-                          strokeWidth={2.25}
-                          aria-label="Selected"
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => toggleSavedVoiceId(voice.voice_id)}
+                        aria-pressed={isSaved}
+                        aria-label={isSaved ? 'Remove from saved' : 'Save voice'}
+                        className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center hover:bg-[var(--jx-surface)] jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                      >
+                        <Bookmark
+                          className={`w-4 h-4 ${
+                            isSaved
+                              ? 'text-[var(--jx-accent)] fill-[var(--jx-accent)]'
+                              : 'text-[var(--jx-text-3)]'
+                          }`}
+                          strokeWidth={1.75}
                         />
-                      )}
-                    </span>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        )}
+                      </button>
+
+                      <span className="w-5 h-5 flex items-center justify-center shrink-0">
+                        {isSelected && (
+                          <Check
+                            className="w-4 h-4 text-[var(--jx-accent)]"
+                            strokeWidth={2.25}
+                            aria-label="Selected"
+                          />
+                        )}
+                      </span>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+
+        {/* 5. Minimal sticky footer */}
+        <footer
+          className="px-4 pt-3 border-t border-[var(--jx-border)] bg-[var(--jx-surface)] flex items-center justify-between gap-3 shrink-0"
+          style={{ paddingBottom: 'max(12px, env(safe-area-inset-bottom))' }}
+        >
+          <p
+            className={`min-w-0 flex-1 text-[13px] font-medium truncate ${
+              selectedDraftVoice ? 'text-[var(--jx-text)]' : 'text-[var(--jx-text-3)]'
+            }`}
+          >
+            {selectedDraftVoice?.name ?? 'Select a voice'}
+          </p>
+          <button
+            type="button"
+            disabled={!selectedDraftVoice}
+            onClick={handleConfirm}
+            className="min-h-[44px] px-5 rounded-xl bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[13px] font-semibold shrink-0 disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          >
+            Use voice
+          </button>
+        </footer>
       </div>
-    </BottomSheetFrame>
+    </div>
   );
 }
