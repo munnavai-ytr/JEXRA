@@ -1,5 +1,6 @@
 'use client';
 
+import { useState } from 'react';
 import { AlertTriangle, Minus, Plus } from 'lucide-react';
 import {
   clampVoiceGain,
@@ -49,6 +50,7 @@ function TrackSlider({
   disabled,
   ariaLabel,
   defaultTickPct,
+  floatingLabel,
   onChangeValue,
   onCommitValue,
 }: {
@@ -59,12 +61,24 @@ function TrackSlider({
   disabled: boolean;
   ariaLabel: string;
   defaultTickPct?: number;
+  floatingLabel?: string;
   onChangeValue: (val: number) => void;
   onCommitValue: (val: number) => void;
 }) {
+  const [dragging, setDragging] = useState(false);
   const pct = max > min ? Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100)) : 0;
+  const thumbPos = `calc(9px + (100% - 18px) * ${pct / 100})`;
   return (
     <div className="relative flex-1 min-w-0 flex items-center h-11">
+      {dragging && floatingLabel && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute -top-5 -translate-x-1/2 px-1.5 py-0.5 rounded-md bg-[var(--jx-surface-2)] border border-white/15 text-[10.5px] font-mono font-semibold leading-none text-[var(--jx-text)] tabular-nums whitespace-nowrap z-20"
+          style={{ left: thumbPos }}
+        >
+          {floatingLabel}
+        </span>
+      )}
       <div
         aria-hidden="true"
         className="pointer-events-none absolute left-0 right-0 top-1/2 -translate-y-1/2 h-1 rounded-full bg-white/[0.14] overflow-hidden"
@@ -89,9 +103,24 @@ function TrackSlider({
         value={value}
         disabled={disabled}
         aria-label={ariaLabel}
+        onPointerDown={() => {
+          if (!disabled) setDragging(true);
+        }}
+        onTouchStart={() => {
+          if (!disabled) setDragging(true);
+        }}
         onChange={(e) => onChangeValue(Number(e.target.value))}
-        onPointerUp={(e) => onCommitValue(Number(e.currentTarget.value))}
-        onTouchEnd={(e) => onCommitValue(Number(e.currentTarget.value))}
+        onPointerUp={(e) => {
+          setDragging(false);
+          onCommitValue(Number(e.currentTarget.value));
+        }}
+        onPointerCancel={() => setDragging(false)}
+        onTouchEnd={(e) => {
+          setDragging(false);
+          onCommitValue(Number(e.currentTarget.value));
+        }}
+        onTouchCancel={() => setDragging(false)}
+        onBlur={() => setDragging(false)}
         onKeyUp={(e) => onCommitValue(Number(e.currentTarget.value))}
         className={SLIDER_CLASS}
       />
@@ -168,11 +197,13 @@ export function VoiceToolPanel({
   }
 
   if (tool === 'fade') {
+    const fadeInLabel = formatFadeSeconds(safeFadeIn);
+    const fadeOutLabel = formatFadeSeconds(safeFadeOut);
     return (
       <div
         role="region"
         aria-label="Voice fade"
-        className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-4 pt-1.5 pb-3 overflow-y-auto max-h-[224px] space-y-1.5"
+        className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-4 pt-1.5 pb-3 overflow-y-auto max-h-[224px] space-y-2.5"
       >
         <div className="h-9 flex items-center justify-between gap-2">
           <h3 className="text-[13px] font-semibold text-[var(--jx-text)]">Fade</h3>
@@ -186,42 +217,46 @@ export function VoiceToolPanel({
           </button>
         </div>
 
-        <div className="flex items-center gap-3">
-          <span className="w-[62px] text-[12px] font-medium text-[var(--jx-text)] shrink-0">
-            Fade in
-          </span>
-          <TrackSlider
-            min={0}
-            max={VOICE_FADE_MAX_SEC}
-            step={VOICE_FADE_STEP_SEC}
-            value={safeFadeIn}
-            disabled={disabled}
-            ariaLabel="Voice fade in"
-            onChangeValue={(v) => onFadeChange(clampFadeSec(v), safeFadeOut, false)}
-            onCommitValue={(v) => onFadeChange(clampFadeSec(v), safeFadeOut, true)}
-          />
-          <span className="w-14 text-right text-[13px] font-semibold text-[var(--jx-text)] font-mono tabular-nums shrink-0">
-            {formatFadeSeconds(safeFadeIn)}
-          </span>
-        </div>
+        <div className="space-y-2 pt-1">
+          <div className="flex items-center gap-3 min-h-[44px]">
+            <span className="w-[62px] text-[12.5px] font-medium text-[var(--jx-text)] shrink-0">
+              Fade in
+            </span>
+            <TrackSlider
+              min={0}
+              max={VOICE_FADE_MAX_SEC}
+              step={VOICE_FADE_STEP_SEC}
+              value={safeFadeIn}
+              disabled={disabled}
+              ariaLabel="Voice fade in"
+              floatingLabel={fadeInLabel}
+              onChangeValue={(v) => onFadeChange(clampFadeSec(v), safeFadeOut, false)}
+              onCommitValue={(v) => onFadeChange(clampFadeSec(v), safeFadeOut, true)}
+            />
+            <span className="w-14 text-right text-[13px] font-semibold text-[var(--jx-text)] font-mono tabular-nums shrink-0">
+              {fadeInLabel}
+            </span>
+          </div>
 
-        <div className="flex items-center gap-3">
-          <span className="w-[62px] text-[12px] font-medium text-[var(--jx-text)] shrink-0">
-            Fade out
-          </span>
-          <TrackSlider
-            min={0}
-            max={VOICE_FADE_MAX_SEC}
-            step={VOICE_FADE_STEP_SEC}
-            value={safeFadeOut}
-            disabled={disabled}
-            ariaLabel="Voice fade out"
-            onChangeValue={(v) => onFadeChange(safeFadeIn, clampFadeSec(v), false)}
-            onCommitValue={(v) => onFadeChange(safeFadeIn, clampFadeSec(v), true)}
-          />
-          <span className="w-14 text-right text-[13px] font-semibold text-[var(--jx-text)] font-mono tabular-nums shrink-0">
-            {formatFadeSeconds(safeFadeOut)}
-          </span>
+          <div className="flex items-center gap-3 min-h-[44px]">
+            <span className="w-[62px] text-[12.5px] font-medium text-[var(--jx-text)] shrink-0">
+              Fade out
+            </span>
+            <TrackSlider
+              min={0}
+              max={VOICE_FADE_MAX_SEC}
+              step={VOICE_FADE_STEP_SEC}
+              value={safeFadeOut}
+              disabled={disabled}
+              ariaLabel="Voice fade out"
+              floatingLabel={fadeOutLabel}
+              onChangeValue={(v) => onFadeChange(safeFadeIn, clampFadeSec(v), false)}
+              onCommitValue={(v) => onFadeChange(safeFadeIn, clampFadeSec(v), true)}
+            />
+            <span className="w-14 text-right text-[13px] font-semibold text-[var(--jx-text)] font-mono tabular-nums shrink-0">
+              {fadeOutLabel}
+            </span>
+          </div>
         </div>
 
         {fadesOverlap && (
@@ -235,10 +270,6 @@ export function VoiceToolPanel({
             </p>
           </div>
         )}
-
-        <p className="text-[11px] text-[var(--jx-text-3)] leading-snug">
-          Fade in: the voice starts softly. Fade out: the voice ends softly. The video length does not change.
-        </p>
       </div>
     );
   }

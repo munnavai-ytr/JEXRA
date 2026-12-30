@@ -785,6 +785,9 @@ export function EditorScreen({
             changeLog={changeLog}
             voicePeaks={voicePeaks}
             voiceOffsetSec={spec.audio.voice?.offsetSec ?? 0}
+            voiceFadeInSec={spec.audio.voice?.fadeInSec ?? 0}
+            voiceFadeOutSec={spec.audio.voice?.fadeOutSec ?? 0}
+            voiceDurationSec={voiceAsset?.durationSec}
             durationSec={safeDur}
             selectedSceneIndex={selectedSceneIndex}
             initialTimeSec={initialTimeSec}

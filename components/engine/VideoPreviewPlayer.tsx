@@ -411,7 +411,8 @@ export function VideoPreviewPlayer({
 
   const ensureGainBoost = useCallback(
     (gainVal: number, isMuted: boolean) => {
-      if (gainVal <= 1 || isMuted || gainNodeRef.current || sourceNodeRef.current) return;
+      const hasFade = voiceFadeInRef.current > 0 || voiceFadeOutRef.current > 0;
+      if ((gainVal <= 1 && !hasFade) || isMuted || gainNodeRef.current || sourceNodeRef.current) return;
       const audio = audioRef.current;
       if (!audio || typeof window === 'undefined') return;
       const win = window as unknown as {
@@ -424,7 +425,11 @@ export function VideoPreviewPlayer({
         const ctx = new Ctor();
         const src = ctx.createMediaElementSource(audio);
         const node = ctx.createGain();
-        node.gain.value = gainVal;
+        const baseGain = Math.max(0, Math.min(1.5, Number.isFinite(gainVal) ? gainVal : 1));
+        const factor = hasFade
+          ? fadeGainAt(audio.currentTime, audio.duration, voiceFadeInRef.current, voiceFadeOutRef.current)
+          : 1;
+        node.gain.value = baseGain * factor;
         src.connect(node);
         node.connect(ctx.destination);
         gainCtxRef.current = ctx;
@@ -442,17 +447,22 @@ export function VideoPreviewPlayer({
     []
   );
 
-  const seekAudioTo = useCallback((timelineT: number) => {
-    const audio = audioRef.current;
-    if (!audio || !voiceUrlRef.current || audioErrorRef.current) return;
-    const targetAudioT = Math.max(0, timelineT - voiceOffsetRef.current);
-    try {
-      const maxDur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : targetAudioT;
-      audio.currentTime = Math.min(maxDur, targetAudioT);
-    } catch {
-      // Element may not have metadata loaded yet
-    }
-  }, []);
+  const seekAudioTo = useCallback(
+    (timelineT: number) => {
+      const audio = audioRef.current;
+      if (!audio || !voiceUrlRef.current || audioErrorRef.current) return;
+      const targetAudioT = Math.max(0, timelineT - voiceOffsetRef.current);
+      try {
+        const maxDur =
+          Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : targetAudioT;
+        audio.currentTime = Math.min(maxDur, targetAudioT);
+      } catch {
+        // Element may not have metadata loaded yet
+      }
+      applyAudioVolume(voiceGainRef.current, mutedRef.current);
+    },
+    [applyAudioVolume]
+  );
 
   const playAudioForTime = useCallback(
     (timelineT: number) => {
@@ -467,6 +477,13 @@ export function VideoPreviewPlayer({
         if (!audio.paused) audio.pause();
         return;
       }
+      if (Math.abs(audio.currentTime - targetAudioT) > 0.08) {
+        try {
+          audio.currentTime = Math.max(0, targetAudioT);
+        } catch {
+          // ignore
+        }
+      }
       ensureGainBoost(voiceGainRef.current, mutedRef.current);
       if (gainCtxRef.current && gainCtxRef.current.state === 'suspended') {
         void gainCtxRef.current.resume().catch(() => {});
@@ -476,13 +493,6 @@ export function VideoPreviewPlayer({
         audio.playbackRate = speedRef.current;
       } catch {
         // ignore
-      }
-      if (Math.abs(audio.currentTime - targetAudioT) > 0.08) {
-        try {
-          audio.currentTime = Math.max(0, targetAudioT);
-        } catch {
-          // ignore
-        }
       }
       if (audio.paused) {
         audioBlockedRef.current = false;
@@ -537,8 +547,11 @@ export function VideoPreviewPlayer({
   useEffect(() => {
     voiceFadeInRef.current = voiceFadeInSec;
     voiceFadeOutRef.current = voiceFadeOutSec;
+    if (playingRef.current && voiceUrlRef.current) {
+      ensureGainBoost(voiceGainRef.current, mutedRef.current);
+    }
     applyAudioVolume(voiceGainRef.current, mutedRef.current);
-  }, [voiceFadeInSec, voiceFadeOutSec, applyAudioVolume]);
+  }, [voiceFadeInSec, voiceFadeOutSec, applyAudioVolume, ensureGainBoost]);
 
   // Keep audio element paused when playing toggles off
   useEffect(() => {

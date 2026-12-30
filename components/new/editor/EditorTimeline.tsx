@@ -12,6 +12,7 @@ import {
 import { Film, Mic, Subtitles } from 'lucide-react';
 import type { VideoSpec } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
+import { clampFadeSec, fadeGainAt } from '@/lib/engine/voice';
 import type { ChangeLogEntry } from '@/lib/edit';
 import {
   buildCaptionChips,
@@ -47,6 +48,9 @@ interface EditorTimelineProps {
   changeLog?: ChangeLogEntry[];
   voicePeaks: Float32Array | null;
   voiceOffsetSec: number;
+  voiceFadeInSec?: number;
+  voiceFadeOutSec?: number;
+  voiceDurationSec?: number;
   durationSec: number;
   selectedSceneIndex: number;
   initialTimeSec: number;
@@ -111,6 +115,101 @@ function pointerDistance(
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
+function VoiceFadeOverlay({
+  widthPx,
+  heightPx,
+  durationSec,
+  fadeInSec,
+  fadeOutSec,
+}: {
+  widthPx: number;
+  heightPx: number;
+  durationSec: number;
+  fadeInSec: number;
+  fadeOutSec: number;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const fin = clampFadeSec(fadeInSec);
+    const fout = clampFadeSec(fadeOutSec);
+    const w = Math.max(1, Math.round(widthPx));
+    const h = Math.max(1, Math.round(heightPx));
+    const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
+
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    if ((fin <= 0 && fout <= 0) || durationSec <= 0) return;
+
+    const padY = 2;
+    const usableH = Math.max(4, h - padY * 2);
+
+    // Keyframe x positions across the exact fade envelope so overlapping fades stay accurate
+    const times = new Set<number>([0, durationSec]);
+    if (fin > 0 && fin < durationSec) times.add(fin);
+    if (fout > 0 && durationSec - fout > 0 && durationSec - fout < durationSec) {
+      times.add(durationSec - fout);
+    }
+    if (fin > 0 && fout > 0 && fin + fout > durationSec) {
+      // Exact intersection of linear ramp-in (t/fin) and ramp-out ((D-t)/fout)
+      const peakT = (durationSec * fin) / (fin + fout);
+      if (peakT > 0 && peakT < durationSec) times.add(peakT);
+    }
+    const sorted = Array.from(times).sort((a, b) => a - b);
+
+    const pts = sorted.map((t) => {
+      const g = fadeGainAt(t, durationSec, fin, fout);
+      return {
+        x: (t / durationSec) * w,
+        y: padY + (1 - g) * usableH,
+      };
+    });
+
+    // Translucent dark scrim above the envelope curve to visually dim attenuated waveform bars
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(w, 0);
+    for (let i = pts.length - 1; i >= 0; i -= 1) {
+      ctx.lineTo(pts[i].x, pts[i].y);
+    }
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(14, 37, 35, 0.72)';
+    ctx.fill();
+
+    // Crisp CapCut-style ramp stroke only along attenuated fade segments
+    ctx.strokeStyle = 'rgba(227, 166, 63, 0.9)';
+    ctx.lineWidth = 1.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    for (let i = 1; i < pts.length; i += 1) {
+      const a = pts[i - 1];
+      const b = pts[i];
+      if (a.y > padY + 0.2 || b.y > padY + 0.2) {
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+      }
+    }
+    ctx.stroke();
+  }, [widthPx, heightPx, durationSec, fadeInSec, fadeOutSec]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      aria-hidden="true"
+      className="pointer-events-none absolute inset-y-0 left-0 block"
+      style={{ width: `${Math.max(1, widthPx)}px`, height: `${Math.max(1, heightPx)}px` }}
+    />
+  );
+}
+
 export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelineProps>(
   function EditorTimeline(
     {
@@ -119,6 +218,9 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       changeLog,
       voicePeaks,
       voiceOffsetSec,
+      voiceFadeInSec = 0,
+      voiceFadeOutSec = 0,
+      voiceDurationSec,
       durationSec,
       selectedSceneIndex,
       initialTimeSec,
@@ -762,7 +864,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                   {voicePeaks && voicePeaks.length > 0 ? (
                     <>
                       <div
-                        className="w-full h-full flex items-center"
+                        className="relative w-full h-full flex items-center"
                         style={{
                           transform:
                             voiceOffsetPx !== 0
@@ -778,6 +880,20 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                           transparent
                           thinBars
                         />
+                        {(clampFadeSec(voiceFadeInSec) > 0 || clampFadeSec(voiceFadeOutSec) > 0) && (
+                          <VoiceFadeOverlay
+                            widthPx={
+                              (voiceDurationSec && voiceDurationSec > 0 ? voiceDurationSec : safeDur) *
+                              pxPerSec
+                            }
+                            heightPx={voiceH}
+                            durationSec={
+                              voiceDurationSec && voiceDurationSec > 0 ? voiceDurationSec : safeDur
+                            }
+                            fadeInSec={voiceFadeInSec}
+                            fadeOutSec={voiceFadeOutSec}
+                          />
+                        )}
                       </div>
                       <span className="pointer-events-none absolute left-2 top-1 text-[10px] font-medium text-white/70 leading-none">
                         Voice
