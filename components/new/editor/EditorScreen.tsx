@@ -247,6 +247,16 @@ export function EditorScreen({
     look: CaptionLook;
   } | null>(null);
   const noticeShownOnceRef = useRef<boolean>(false);
+  const captionReplayRafRef = useRef<number | null>(null);
+
+  const cancelCaptionReplay = useCallback(() => {
+    if (captionReplayRafRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(captionReplayRafRef.current);
+      captionReplayRafRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => cancelCaptionReplay, [cancelCaptionReplay]);
 
   const effectiveLook =
     lookDraft && lookDraft.base === spec.captions.look ? lookDraft.look : spec.captions.look;
@@ -375,11 +385,12 @@ export function EditorScreen({
     playingRef.current = nextPlaying;
     setPlaying(nextPlaying);
     if (nextPlaying) {
+      cancelCaptionReplay();
       setTimelineForcePause(false);
     } else {
       setPanelTimeSec(liveTimeRef.current);
     }
-  }, []);
+  }, [cancelCaptionReplay]);
 
   const handleFrame = useCallback(
     (frame: FrameState) => {
@@ -412,21 +423,108 @@ export function EditorScreen({
 
   const handleTimelineSeek = useCallback(
     (t: number) => {
+      cancelCaptionReplay();
       liveTimeRef.current = t;
       updateClockDom(t);
       setPanelTimeSec(t);
       onSeekTime(t);
       onTimeChange(t);
     },
-    [updateClockDom, onSeekTime, onTimeChange]
+    [cancelCaptionReplay, updateClockDom, onSeekTime, onTimeChange]
+  );
+
+  const handleReplayCaption = useCallback(
+    (phase: 'in' | 'out') => {
+      // Never move the playhead while the main video is playing.
+      if (playingRef.current || forcePause || sleep) return;
+      if (spec.captions.mode !== 'words' || !spec.captions.words?.length) return;
+      if (typeof window === 'undefined') return;
+
+      cancelCaptionReplay();
+
+      const words = spec.captions.words;
+      const curT = liveTimeRef.current;
+      let targetWord = words.find((w) => curT >= w.t0 && curT <= w.t1);
+      if (!targetWord) {
+        let best = words[0];
+        let bestDist = Infinity;
+        for (const w of words) {
+          const d = curT < w.t0 ? w.t0 - curT : curT > w.t1 ? curT - w.t1 : 0;
+          if (d < bestDist || (d === bestDist && w.t0 < best.t0)) {
+            best = w;
+            bestDist = d;
+          }
+        }
+        targetWord = best;
+      }
+
+      const t0 = Math.max(0, Math.min(safeDur, targetWord.t0));
+      const t1 = Math.max(t0 + 0.12, Math.min(safeDur, targetWord.t1));
+      const wordDur = t1 - t0;
+      const settleT = Math.max(t0, Math.min(t1, t0 + wordDur * 0.58));
+      const startT = phase === 'out' ? Math.max(t0, t0 + wordDur * 0.32) : t0;
+      const endT = t1;
+      const replayMs = Math.max(420, Math.min(950, (endT - startT) * 1000));
+      let startMs: number | null = null;
+      let lastPushMs = 0;
+
+      const pushTime = (t: number) => {
+        liveTimeRef.current = t;
+        updateClockDom(t);
+        timelineRef.current?.updatePlayhead(t);
+        setPanelTimeSec(t);
+        onSeekTime(t);
+        onTimeChange(t);
+      };
+
+      const step = (now: number) => {
+        if (playingRef.current) {
+          captionReplayRafRef.current = null;
+          return;
+        }
+        if (startMs === null) {
+          startMs = now;
+          lastPushMs = now;
+          pushTime(startT);
+          captionReplayRafRef.current = window.requestAnimationFrame(step);
+          return;
+        }
+        const elapsed = now - startMs;
+        if (elapsed >= replayMs) {
+          captionReplayRafRef.current = null;
+          pushTime(settleT);
+          return;
+        }
+        if (now - lastPushMs >= 40) {
+          lastPushMs = now;
+          const u = Math.max(0, Math.min(1, elapsed / replayMs));
+          pushTime(startT + (endT - startT) * u);
+        }
+        captionReplayRafRef.current = window.requestAnimationFrame(step);
+      };
+
+      captionReplayRafRef.current = window.requestAnimationFrame(step);
+    },
+    [
+      forcePause,
+      sleep,
+      spec.captions.mode,
+      spec.captions.words,
+      safeDur,
+      cancelCaptionReplay,
+      updateClockDom,
+      onSeekTime,
+      onTimeChange,
+    ]
   );
 
   const triggerTogglePlay = useCallback(() => {
     if (forcePause || sleep) return;
+    cancelCaptionReplay();
     setLookDraft(null);
     setTimelineForcePause(false);
     setPlayToggleNonce((n) => n + 1);
-  }, [forcePause, sleep]);
+  }, [forcePause, sleep, cancelCaptionReplay]);
 
   const handlePreviewCaptionLook = useCallback(
     (nextLook: CaptionLook) => {
@@ -834,13 +932,22 @@ export function EditorScreen({
               onNotifyNoRoom={onNotifyCaptionNoRoom}
               onEditingTextChange={setEditingCaptionText}
               onCloseBasic={() => {
+                cancelCaptionReplay();
                 setLookDraft(null);
                 setActiveCaptionTool(null);
               }}
               onCloseFont={() => {
+                cancelCaptionReplay();
                 setLookDraft(null);
                 setActiveCaptionTool(null);
               }}
+              onCloseAnim={() => {
+                cancelCaptionReplay();
+                setLookDraft(null);
+                setActiveCaptionTool(null);
+              }}
+              isVideoPlaying={playing}
+              onReplayCaption={handleReplayCaption}
               projectLanguage={plan.language}
             />
           )}
@@ -867,18 +974,21 @@ export function EditorScreen({
               captionsActive={false}
               voiceActive={activeToolSheet === 'voice'}
               onOpenCaptions={() => {
+                cancelCaptionReplay();
                 setLookDraft(null);
                 setPanelTimeSec(liveTimeRef.current);
                 setActiveVoiceTool(null);
                 setToolBarMode('captions');
               }}
               onOpenVoice={() => {
+                cancelCaptionReplay();
                 setLookDraft(null);
                 setActiveCaptionTool(null);
                 setEditingCaptionText(false);
                 setToolBarMode('voice');
               }}
               onOpenFix={() => {
+                cancelCaptionReplay();
                 setLookDraft(null);
                 setToolBarMode('main');
                 setActiveCaptionTool(null);
@@ -889,12 +999,16 @@ export function EditorScreen({
             />
           )}
 
-          {toolBarMode === 'captions' && activeCaptionTool !== 'basic' && activeCaptionTool !== 'font' && (
+          {toolBarMode === 'captions' &&
+            activeCaptionTool !== 'basic' &&
+            activeCaptionTool !== 'font' &&
+            activeCaptionTool !== 'anim' && (
             <CaptionToolBar
               activeTool={activeCaptionTool}
               captionsVisible={captionsVisible}
               disabled={busy}
               onBack={() => {
+                cancelCaptionReplay();
                 if (activeCaptionTool === 'edit' && noticeShownOnceRef.current) {
                   setShowResetNotice(false);
                 }
@@ -904,6 +1018,7 @@ export function EditorScreen({
                 setToolBarMode('main');
               }}
               onSelectTool={(nextTool) => {
+                cancelCaptionReplay();
                 setLookDraft(null);
                 const curT = liveTimeRef.current;
                 setPanelTimeSec(curT);
@@ -918,7 +1033,7 @@ export function EditorScreen({
                   }
                 }
                 if (
-                  nextTool === 'basic' &&
+                  (nextTool === 'basic' || nextTool === 'anim') &&
                   !playingRef.current &&
                   spec.captions.mode === 'words' &&
                   spec.captions.words?.length
@@ -945,6 +1060,7 @@ export function EditorScreen({
                 setActiveCaptionTool((cur) => (cur === nextTool ? null : nextTool));
               }}
               onToggleVisible={() => {
+                cancelCaptionReplay();
                 setLookDraft(null);
                 const nextMode = captionsVisible ? 'none' : 'words';
                 onApplyCaptionOps(

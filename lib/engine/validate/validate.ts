@@ -1,6 +1,10 @@
 import { CAPTION_FONT_ID_SET } from '@/lib/fonts/catalog';
 import type { ModuleDef, ModuleRegistry } from '../registry/registry';
 import {
+  CAPTION_ANIM_SPEED_MAX,
+  CAPTION_ANIM_SPEED_MIN,
+  CAPTION_IN_ANIM_IDS,
+  CAPTION_OUT_ANIM_IDS,
   ENGINE_LIMITS,
   ENGINE_SPEC_VERSION,
   HEX_REGEX,
@@ -84,7 +88,8 @@ const VALID_EASES = new Set([
 ]);
 
 const CAPTION_LOOK_FONTS = CAPTION_FONT_ID_SET;
-const CAPTION_LOOK_ANIMS = new Set(['pop', 'fade', 'rise', 'none']);
+const CAPTION_LOOK_ANIMS = new Set<string>(CAPTION_IN_ANIM_IDS);
+const CAPTION_LOOK_OUT_ANIMS = new Set<string>(CAPTION_OUT_ANIM_IDS);
 const CAPTION_LOOK_OUTLINES = new Set(['none', 'thin', 'normal', 'thick']);
 const CAPTION_LOOK_BOXES = new Set(['none', 'dark', 'light', 'yellow']);
 
@@ -128,7 +133,7 @@ function sanitizeCaptionLook(
   }
   stripUnknownKeys(
     raw,
-    ['font', 'anim', 'outline', 'box', 'dx', 'dy', 'zoom', 'rotate'],
+    ['font', 'anim', 'animOut', 'animSpeed', 'outline', 'box', 'dx', 'dy', 'zoom', 'rotate'],
     'captions.look',
     fixed
   );
@@ -148,6 +153,21 @@ function sanitizeCaptionLook(
       fixed.push('Dropped invalid captions.look.anim');
     }
   }
+  if (raw.animOut !== undefined) {
+    if (typeof raw.animOut === 'string' && CAPTION_LOOK_OUT_ANIMS.has(raw.animOut)) {
+      out.animOut = raw.animOut as CaptionLook['animOut'];
+    } else {
+      fixed.push('Dropped invalid captions.look.animOut');
+    }
+  }
+  const animSpeed = sanitizeCaptionLookNum(
+    raw.animSpeed,
+    CAPTION_ANIM_SPEED_MIN,
+    CAPTION_ANIM_SPEED_MAX,
+    'captions.look.animSpeed',
+    fixed
+  );
+  if (animSpeed !== undefined) out.animSpeed = animSpeed;
   if (raw.outline !== undefined) {
     if (typeof raw.outline === 'string' && CAPTION_LOOK_OUTLINES.has(raw.outline)) {
       out.outline = raw.outline as CaptionLook['outline'];

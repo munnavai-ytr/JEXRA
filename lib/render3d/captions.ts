@@ -10,6 +10,15 @@ import {
   detectTextDirection,
   getFallbackScriptsForFont,
 } from '@/lib/fonts/scripts';
+import {
+  CAPTION_IN_ANIMS,
+  CAPTION_OUT_ANIMS,
+  computeGraphemeReveal,
+  computeTypewriterClipRect,
+  evalCaptionAnim,
+  type CaptionAnimId,
+  type CaptionOutAnimId,
+} from './captionAnims';
 
 export interface CaptionPreset {
   fontFamily: string;
@@ -46,8 +55,9 @@ export type CaptionPosition = (typeof CAPTION_POSITIONS)[number];
 export const CAPTION_FONTS = ['standard', 'modern', 'clean', 'light'] as const;
 export type CaptionFontId = CaptionCatalogFontId;
 
-export const CAPTION_ANIMS = ['pop', 'fade', 'rise', 'none'] as const;
-export type CaptionAnimId = (typeof CAPTION_ANIMS)[number];
+export const CAPTION_ANIMS = CAPTION_IN_ANIMS;
+export { CAPTION_OUT_ANIMS };
+export type { CaptionAnimId, CaptionOutAnimId };
 
 export const CAPTION_OUTLINES = ['none', 'thin', 'normal', 'thick'] as const;
 export type CaptionOutlineId = (typeof CAPTION_OUTLINES)[number];
@@ -720,38 +730,31 @@ export function drawCaptions(
   ctx.font = layout.fontCss;
 
   const p = clamp(active.progress, 0, 1);
-  const anim: CaptionAnimId =
-    look?.anim && (CAPTION_ANIMS as readonly string[]).includes(look.anim)
-      ? look.anim
-      : 'pop';
+  const animTransform = evalCaptionAnim({
+    anim: look?.anim,
+    animOut: look?.animOut,
+    speed: look?.animSpeed,
+    progress: p,
+    popWindow: preset.popWindow,
+    popStartScale: preset.popStartScale,
+  });
 
-  let animScale = 1;
-  let alpha = 1;
-  let riseOffsetY = 0;
-
-  if (anim === 'pop') {
-    animScale = captionPopScale(p, preset.popWindow, preset.popStartScale);
-  } else if (anim === 'fade') {
-    alpha = p >= 0.25 ? 1 : clamp(p / 0.25, 0, 1);
-  } else if (anim === 'rise') {
-    const u = p >= 0.3 ? 1 : clamp(p / 0.3, 0, 1);
-    const k = ease('outCubic', u);
-    alpha = k;
-    riseOffsetY = 0.35 * layout.fontPx * (1 - k);
-  }
-
-  const totalScale = animScale * layout.zoom;
+  const totalScale = animTransform.scale * layout.zoom;
+  const totalRotation = layout.rotationRad + animTransform.rotationRad;
+  const offsetXPx = animTransform.offsetX * layout.fontPx;
+  const offsetYPx = animTransform.offsetY * layout.fontPx;
 
   ctx.translate(layout.cx, layout.cy);
-  if (layout.rotationRad !== 0) {
-    ctx.rotate(layout.rotationRad);
+  if (totalRotation !== 0) {
+    ctx.rotate(totalRotation);
   }
   ctx.scale(totalScale, totalScale);
-  if (riseOffsetY !== 0) {
-    ctx.translate(0, riseOffsetY);
+  if (offsetXPx !== 0 || offsetYPx !== 0) {
+    ctx.translate(offsetXPx, offsetYPx);
   }
-  if (alpha !== 1) {
-    ctx.globalAlpha = (typeof ctx.globalAlpha === 'number' ? ctx.globalAlpha : 1) * alpha;
+  if (animTransform.alpha !== 1) {
+    ctx.globalAlpha =
+      (typeof ctx.globalAlpha === 'number' ? ctx.globalAlpha : 1) * animTransform.alpha;
   }
 
   if (hasBox) {
@@ -768,13 +771,45 @@ export function drawCaptions(
   }
 
   const strokeRatio = resolveCaptionStrokeRatio(preset, look);
-  ctx.lineWidth = Math.max(1, layout.fontPx * strokeRatio);
+  const lineWidth = Math.max(1, layout.fontPx * strokeRatio);
+  ctx.lineWidth = lineWidth;
   ctx.strokeStyle = preset.strokeColor;
   ctx.fillStyle = preset.fillColor;
 
-  if (strokeRatio > 0) {
-    ctx.strokeText(active.text, 0, 0);
+  if (animTransform.reveal < 1) {
+    const direction = detectTextDirection(active.text);
+    const revealInfo = computeGraphemeReveal(active.text, animTransform.reveal);
+    if (revealInfo.visibleCount > 0) {
+      const fullW = ctx.measureText(active.text).width;
+      const prefixW =
+        revealInfo.visibleCount >= revealInfo.total
+          ? fullW
+          : ctx.measureText(revealInfo.revealedPrefix).width;
+      const clipRect = computeTypewriterClipRect({
+        fullW,
+        prefixW,
+        visibleCount: revealInfo.visibleCount,
+        total: revealInfo.total,
+        textH: layout.textH,
+        fontPx: layout.fontPx,
+        lineWidth,
+        direction,
+      });
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(clipRect.x, clipRect.y, clipRect.width, clipRect.height);
+      ctx.clip();
+      if (strokeRatio > 0) {
+        ctx.strokeText(active.text, 0, 0);
+      }
+      ctx.fillText(active.text, 0, 0);
+      ctx.restore();
+    }
+  } else {
+    if (strokeRatio > 0) {
+      ctx.strokeText(active.text, 0, 0);
+    }
+    ctx.fillText(active.text, 0, 0);
   }
-  ctx.fillText(active.text, 0, 0);
   ctx.restore();
 }

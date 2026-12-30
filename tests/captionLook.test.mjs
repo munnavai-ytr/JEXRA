@@ -96,3 +96,49 @@ test('validateSpec omits captions.look when empty or completely invalid', () => 
   assert.ok(res.spec);
   assert.equal('look' in res.spec.captions, false);
 });
+
+test('CaptionLookSchema and validateSpec handle animOut and animSpeed bounds cleanly', () => {
+  assert.equal(
+    CaptionLookSchema.safeParse({
+      anim: 'typewriter',
+      animOut: 'slide_down',
+      animSpeed: 1.5,
+    }).success,
+    true
+  );
+  assert.equal(CaptionLookSchema.safeParse({ animOut: 'loop_pulse' }).success, false);
+  assert.equal(CaptionLookSchema.safeParse({ animSpeed: 0.4 }).success, false);
+  assert.equal(CaptionLookSchema.safeParse({ animSpeed: 2.1 }).success, false);
+
+  const reg = makeRegistry();
+  const spec = structuredClone(SAMPLE_ORBIT_CUBE);
+  spec.captions = {
+    mode: 'words',
+    words: [{ t0: 0, t1: 0.8, text: 'Hello' }],
+    look: {
+      anim: 'bounce',
+      animOut: 'bogus',
+      animSpeed: 3.5,
+    },
+  };
+  const clamped = validateSpec(spec, reg);
+  assert.equal(clamped.ok, true);
+  assert.deepEqual(clamped.spec?.captions.look, {
+    anim: 'bounce',
+    animSpeed: 2,
+  });
+
+  const specLow = structuredClone(SAMPLE_ORBIT_CUBE);
+  specLow.captions = {
+    mode: 'words',
+    words: [{ t0: 0, t1: 0.8, text: 'Hi' }],
+    look: { animOut: 'shrink', animSpeed: 0.1 },
+  };
+  const clampedLow = validateSpec(specLow, reg);
+  assert.equal(clampedLow.ok, true);
+  assert.deepEqual(clampedLow.spec?.captions.look, {
+    animOut: 'shrink',
+    animSpeed: 0.5,
+  });
+});
+

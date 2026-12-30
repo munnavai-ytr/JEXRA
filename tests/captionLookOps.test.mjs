@@ -91,6 +91,46 @@ test('existing caption ops preserve captions.look and isNoopChange detects look 
   const plainA = structuredClone(SAMPLE_ORBIT_CUBE);
   plainA.captions = { mode: 'words', words: [{ t0: 0, t1: 0.5, text: 'Test' }] };
   const plainB = structuredClone(plainA);
-  plainB.captions.look = { font: 'standard', anim: 'pop', box: 'none', dx: 0, dy: 0, zoom: 1, rotate: 0 };
+  plainB.captions.look = {
+    font: 'standard',
+    anim: 'pop',
+    animOut: 'none',
+    animSpeed: 1,
+    box: 'none',
+    dx: 0,
+    dy: 0,
+    zoom: 1,
+    rotate: 0,
+  };
   assert.equal(isNoopChange({ spec: plainA }, { spec: plainB }), true);
+
+  // reset: ['anim'] clears anim, animOut, and animSpeed together while keeping other look fields
+  const withAllAnim = {
+    mode: 'words',
+    words: [{ t0: 0, t1: 0.8, text: 'Word' }],
+    look: { font: 'modern', anim: 'spin', animOut: 'shrink', animSpeed: 1.5, zoom: 1.2 },
+  };
+  const afterAnimReset = applyCaptionOps(
+    withAllAnim,
+    [{ op: 'set_look', reset: ['anim'] }],
+    { durationSec: 4 }
+  );
+  assert.equal(afterAnimReset.ok, true);
+  assert.deepEqual(afterAnimReset.captions.look, { font: 'modern', zoom: 1.2 });
+
+  // Changing animOut or animSpeed alone is detected as non-noop
+  const animSpecA = structuredClone(SAMPLE_ORBIT_CUBE);
+  animSpecA.captions = {
+    mode: 'words',
+    words: [{ t0: 0, t1: 0.8, text: 'Word' }],
+    look: { anim: 'fade' },
+  };
+  const animSpecB = structuredClone(animSpecA);
+  animSpecB.captions.look = { anim: 'fade', animOut: 'zoom_out' };
+  assert.equal(isNoopChange({ spec: animSpecA }, { spec: animSpecB }), false);
+
+  const animSpecC = structuredClone(animSpecA);
+  animSpecC.captions.look = { anim: 'fade', animSpeed: 1.25 };
+  assert.equal(isNoopChange({ spec: animSpecA }, { spec: animSpecC }), false);
 });
+

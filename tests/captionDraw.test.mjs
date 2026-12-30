@@ -6,11 +6,20 @@ import {
   CAPTION_BOXES,
   CAPTION_FONT_SPECS,
   CAPTION_FONTS,
+  CAPTION_IN_WINDOW_MAX,
+  CAPTION_OUT_ANIMS,
+  CAPTION_OUT_WINDOW_MAX,
   CAPTION_OUTLINE_RATIOS,
   CAPTION_OUTLINES,
+  computeGraphemeReveal,
+  computeInAnimWindow,
+  computeOutAnimWindow,
+  computeTypewriterClipRect,
   drawCaptions,
+  evalCaptionAnim,
   getCaptionDrawOptions,
   getCaptionPreset,
+  segmentGraphemes,
 } from '../lib/render3d/index.ts';
 
 function createMockCtx(opts = {}) {
@@ -147,6 +156,18 @@ function createMockCtx(opts = {}) {
     closePath() {
       events.push(['closePath']);
     },
+    rect(x, y, w, h) {
+      events.push([
+        'rect',
+        Number(x.toFixed(2)),
+        Number(y.toFixed(2)),
+        Number(w.toFixed(2)),
+        Number(h.toFixed(2)),
+      ]);
+    },
+    clip() {
+      events.push(['clip']);
+    },
     fill() {
       events.push(['fill']);
     },
@@ -211,7 +232,28 @@ test('drawCaptions supports all caption fonts (Latin and Bengali script)', () =>
 });
 
 test('drawCaptions implements pop, fade, rise, and none word animations deterministically', () => {
-  assert.deepEqual([...CAPTION_ANIMS], ['pop', 'fade', 'rise', 'none']);
+  assert.deepEqual([...CAPTION_ANIMS], [
+    'none',
+    'fade',
+    'pop',
+    'rise',
+    'drop',
+    'slide_left',
+    'slide_right',
+    'zoom_in',
+    'bounce',
+    'spin',
+    'typewriter',
+  ]);
+  assert.deepEqual([...CAPTION_OUT_ANIMS], [
+    'none',
+    'fade',
+    'shrink',
+    'slide_up',
+    'slide_down',
+    'zoom_out',
+    'spin',
+  ]);
 
   {
     const { ctx, events } = createMockCtx();
@@ -380,3 +422,121 @@ test('getCaptionDrawOptions forwards captions.look when present and omits when a
   assert.equal(styled.clear, true);
   assert.deepEqual(styled.look, { font: 'modern', box: 'dark', zoom: 1.25 });
 });
+
+test('caption animation windows obey max caps and never overlap across speeds', () => {
+  for (const speed of [0.5, 0.75, 1, 1.5, 2]) {
+    for (const animIn of CAPTION_ANIMS) {
+      const inWin = computeInAnimWindow(animIn, speed);
+      assert.ok(inWin >= 0 && inWin <= CAPTION_IN_WINDOW_MAX + 1e-9);
+      for (const animOut of CAPTION_OUT_ANIMS) {
+        const outWin = computeOutAnimWindow(animOut, speed);
+        assert.ok(outWin >= 0 && outWin <= CAPTION_OUT_WINDOW_MAX + 1e-9);
+        assert.ok(inWin + outWin <= 1 + 1e-9, `${animIn}+${animOut} at ${speed}x must not overlap`);
+      }
+    }
+  }
+
+  // Slow typewriter In caps cleanly at 0.6, slow Out caps cleanly at 0.4
+  assert.equal(computeInAnimWindow('typewriter', 0.5), CAPTION_IN_WINDOW_MAX);
+  assert.equal(computeOutAnimWindow('fade', 0.5), CAPTION_OUT_WINDOW_MAX);
+  // Fast 2x shortens both windows proportionally
+  assert.equal(computeInAnimWindow('fade', 2), 0.125);
+  assert.equal(computeOutAnimWindow('fade', 2), 0.125);
+
+  // Even on a very short word (0.2s), progress mid-point (0.6) stays settled when In+Out combine
+  const mid = evalCaptionAnim({
+    anim: 'zoom_in',
+    animOut: 'slide_down',
+    speed: 0.5,
+    progress: 0.6,
+  });
+  assert.equal(mid.scale, 1);
+  assert.equal(mid.alpha, 1);
+  assert.equal(mid.offsetX, 0);
+  assert.equal(mid.offsetY, 0);
+  assert.equal(mid.rotationRad, 0);
+  assert.equal(mid.reveal, 1);
+});
+
+test('all 11 In and 7 Out caption animations render finite transforms and support combined In+Out', () => {
+  for (const animIn of CAPTION_ANIMS) {
+    for (const animOut of CAPTION_OUT_ANIMS) {
+      for (const progress of [0, 0.15, 0.6, 0.85, 1]) {
+        const t = evalCaptionAnim({ anim: animIn, animOut, speed: 1, progress });
+        assert.ok(Number.isFinite(t.scale) && t.scale > 0);
+        assert.ok(Number.isFinite(t.alpha) && t.alpha >= 0 && t.alpha <= 1);
+        assert.ok(Number.isFinite(t.offsetX));
+        assert.ok(Number.isFinite(t.offsetY));
+        assert.ok(Number.isFinite(t.rotationRad));
+        assert.ok(Number.isFinite(t.reveal) && t.reveal >= 0 && t.reveal <= 1);
+      }
+    }
+  }
+
+  // Verify spin In/Out apply rotation
+  const spinIn = evalCaptionAnim({ anim: 'spin', progress: 0.05 });
+  assert.ok(spinIn.rotationRad < 0);
+  const spinOut = evalCaptionAnim({ anim: 'none', animOut: 'spin', progress: 0.95 });
+  assert.ok(spinOut.rotationRad > 0);
+});
+
+test('typewriter uses grapheme clusters, clips full shaped text with outline padding, and reverses for RTL', () => {
+  // Bengali conjunct stays intact as fewer graphemes than UTF-16 code units
+  const bengali = 'প্রিয়';
+  const bnClusters = segmentGraphemes(bengali);
+  assert.ok(bnClusters.length > 0 && bnClusters.length < bengali.length);
+  const bnMid = computeGraphemeReveal(bengali, 0.5);
+  assert.ok(bnMid.visibleCount > 0 && bnMid.visibleCount < bnMid.total);
+
+  // LTR clip starts from left edge including outline stroke padding
+  const ltrClip = computeTypewriterClipRect({
+    fullW: 200,
+    prefixW: 100,
+    visibleCount: 2,
+    total: 4,
+    textH: 48,
+    fontPx: 48,
+    lineWidth: 10,
+    direction: 'ltr',
+  });
+  assert.ok(ltrClip.x < -100, 'LTR clip includes left outline padding');
+  assert.ok(ltrClip.width > 100 && ltrClip.width < 200);
+
+  // RTL clip anchors on the right edge and reveals leftward
+  const rtlClip = computeTypewriterClipRect({
+    fullW: 200,
+    prefixW: 80,
+    visibleCount: 2,
+    total: 5,
+    textH: 48,
+    fontPx: 48,
+    lineWidth: 10,
+    direction: 'rtl',
+  });
+  assert.ok(rtlClip.x > -100 && rtlClip.x < 100);
+  assert.ok(rtlClip.x + rtlClip.width > 100, 'RTL clip includes right outline padding');
+
+  // drawCaptions clips and STILL draws the full shaped Bengali & Arabic strings (never substrings)
+  for (const sample of [bengali, 'مرحبا', 'Hello']) {
+    const { ctx, events } = createMockCtx();
+    drawCaptions(ctx, [{ text: sample, progress: 0.35 }], {
+      width: 720,
+      height: 1280,
+      look: { anim: 'typewriter', outline: 'thick' },
+    });
+    assert.equal(events.some((e) => e[0] === 'clip'), true);
+    const fill = events.find((e) => e[0] === 'fillText');
+    const stroke = events.find((e) => e[0] === 'strokeText');
+    assert.equal(fill?.[1], sample);
+    assert.equal(stroke?.[1], sample);
+
+    const empty = createMockCtx();
+    drawCaptions(empty.ctx, [{ text: sample, progress: 0 }], {
+      width: 720,
+      height: 1280,
+      look: { anim: 'typewriter', outline: 'thick' },
+    });
+    assert.equal(empty.events.some((e) => e[0] === 'fillText'), false);
+  }
+});
+

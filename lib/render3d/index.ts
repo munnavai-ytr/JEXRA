@@ -48,6 +48,7 @@ export {
   CAPTION_POSITIONS,
   CAPTION_FONTS,
   CAPTION_ANIMS,
+  CAPTION_OUT_ANIMS,
   CAPTION_OUTLINES,
   CAPTION_BOXES,
   CAPTION_FONT_SPECS,
@@ -77,6 +78,7 @@ export type {
   CaptionPosition,
   CaptionFontId,
   CaptionAnimId,
+  CaptionOutAnimId,
   CaptionOutlineId,
   CaptionBoxId,
   CaptionFontSpec,
@@ -86,6 +88,31 @@ export type {
   CaptionLayout,
   CaptionStyleSpec,
 } from './captions';
+export {
+  CAPTION_IN_ANIMS,
+  CAPTION_IN_ANIM_LABELS,
+  CAPTION_OUT_ANIM_LABELS,
+  CAPTION_ANIM_SPEED_MIN,
+  CAPTION_ANIM_SPEED_MAX,
+  CAPTION_ANIM_SPEED_DEFAULT,
+  CAPTION_IN_WINDOW_MAX,
+  CAPTION_OUT_BASE_WINDOW,
+  CAPTION_OUT_WINDOW_MAX,
+  clampAnimSpeed,
+  computeInAnimWindow,
+  computeOutAnimWindow,
+  evalInAnim,
+  evalOutAnim,
+  evalCaptionAnim,
+  segmentGraphemes,
+  computeGraphemeReveal,
+  computeTypewriterClipRect,
+} from './captionAnims';
+export type {
+  CaptionAnimTransform,
+  GraphemeRevealInfo,
+  TypewriterClipRect,
+} from './captionAnims';
 export { getCaptionDrawOptions } from './captionOptions';
 export type { CaptionDrawOptions } from './captionOptions';
 export { createProceduralAssetCanvas } from './env';

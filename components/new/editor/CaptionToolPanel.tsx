@@ -4,7 +4,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, Minus, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import type { CaptionLook, VideoSpec } from '@/lib/engine';
 import {
-  CAPTION_ANIMS,
   CAPTION_BOXES,
   CAPTION_COLOR_HEX,
   CAPTION_COLORS,
@@ -17,10 +16,12 @@ import {
   type CaptionBoxId,
   type CaptionColor,
   type CaptionFontId,
+  type CaptionOutAnimId,
   type CaptionOutlineId,
   type CaptionPosition,
   type CaptionSize,
 } from '@/lib/render3d/captions';
+import { CAPTION_ANIM_SPEED_DEFAULT } from '@/lib/render3d/captionAnims';
 import {
   collectCaptionText,
   detectScriptsInCaptionWords,
@@ -46,6 +47,7 @@ import {
   type CaptionEditOp,
 } from '@/lib/edit';
 import type { CaptionToolId } from './CaptionToolBar';
+import { AnimationPanel } from './AnimationPanel';
 import { FontPanel } from './FontPanel';
 import { RulerDial } from './RulerDial';
 
@@ -72,13 +74,6 @@ const POSITION_BAR_TOP: Record<CaptionPosition, string> = {
   middle: 'top-[44%]',
   lower: 'top-[64%]',
   bottom: 'top-[78%]',
-};
-
-const ANIM_LABELS: Record<CaptionAnimId, string> = {
-  pop: 'Pop',
-  fade: 'Fade',
-  rise: 'Rise',
-  none: 'None',
 };
 
 const OUTLINE_LABELS: Record<CaptionOutlineId, string> = {
@@ -128,6 +123,9 @@ interface CaptionToolPanelProps {
   onEditingTextChange?: (editing: boolean) => void;
   onCloseBasic?: () => void;
   onCloseFont?: () => void;
+  onCloseAnim?: () => void;
+  isVideoPlaying?: boolean;
+  onReplayCaption?: (phase: 'in' | 'out') => void;
   projectLanguage?: string;
 }
 
@@ -219,12 +217,17 @@ export function CaptionToolPanel({
   onEditingTextChange,
   onCloseBasic,
   onCloseFont,
+  onCloseAnim,
+  isVideoPlaying = false,
+  onReplayCaption,
   projectLanguage,
 }: CaptionToolPanelProps) {
   const [basicTab, setBasicTab] = useState<'position' | 'zoom' | 'rotate'>('position');
   const currentLook = spec.captions.look;
   const activeFont: CaptionFontId = currentLook?.font ?? 'standard';
   const activeAnim: CaptionAnimId = currentLook?.anim ?? 'pop';
+  const activeAnimOut: CaptionOutAnimId = currentLook?.animOut ?? 'none';
+  const activeAnimSpeed = currentLook?.animSpeed ?? CAPTION_ANIM_SPEED_DEFAULT;
   const activeBox: CaptionBoxId = currentLook?.box ?? 'none';
   const lines = useMemo(() => groupCaptionLines(spec.captions.words), [spec.captions.words]);
   const presetChoices = useMemo(() => getCaptionPresetChoices(), []);
@@ -364,6 +367,25 @@ export function CaptionToolPanel({
           })
         }
         onClose={() => onCloseFont?.()}
+      />
+    );
+  }
+
+  if (tool === 'anim') {
+    const firstWordSample = spec.captions.words?.[0]?.text?.trim() || 'Text';
+    return (
+      <AnimationPanel
+        activeAnim={activeAnim}
+        activeAnimOut={activeAnimOut}
+        activeSpeed={activeAnimSpeed}
+        currentLook={currentLook}
+        sampleText={firstWordSample}
+        disabled={disabled}
+        isVideoPlaying={isVideoPlaying}
+        onApplyOps={onApplyOps}
+        onPreviewLook={onPreviewLook}
+        onReplayCaption={onReplayCaption}
+        onClose={() => onCloseAnim?.()}
       />
     );
   }
@@ -736,40 +758,6 @@ export function CaptionToolPanel({
               );
             })}
           </div>
-        </div>
-      )}
-
-      {tool === 'anim' && (
-        <div className="space-y-2">
-          <div className="grid grid-cols-4 gap-2">
-            {CAPTION_ANIMS.map((animId: CaptionAnimId) => {
-              const selected = activeAnim === animId;
-              return (
-                <button
-                  key={animId}
-                  type="button"
-                  disabled={disabled}
-                  aria-pressed={selected}
-                  onClick={() =>
-                    onApplyOps([{ op: 'set_look', patch: { anim: animId } }], 'Caption animation', {
-                      showToast: false,
-                      coalesceKey: 'caption-look',
-                    })
-                  }
-                  className={`min-h-[44px] rounded-xl border text-[13px] font-medium disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
-                    selected
-                      ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)] border-[var(--jx-accent)]'
-                      : 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] border-[var(--jx-border)]'
-                  }`}
-                >
-                  {ANIM_LABELS[animId]}
-                </button>
-              );
-            })}
-          </div>
-          <p className="text-[11px] text-[var(--jx-text-3)]">
-            Plays when each word appears
-          </p>
         </div>
       )}
 

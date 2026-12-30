@@ -460,6 +460,10 @@ export function cleanCaptionLook(raw?: CaptionLook): CaptionLook | undefined {
 
   if (d.font && d.font !== 'standard') out.font = d.font;
   if (d.anim && d.anim !== 'pop') out.anim = d.anim;
+  if (d.animOut && d.animOut !== 'none') out.animOut = d.animOut;
+  if (d.animSpeed !== undefined && Math.abs(d.animSpeed - 1) >= 0.005) {
+    out.animSpeed = Math.round(d.animSpeed * 100) / 100;
+  }
   const box = d.box && d.box !== 'none' ? d.box : undefined;
   if (box) out.box = box;
 
@@ -490,6 +494,8 @@ function stableLookEqual(a?: CaptionLook, b?: CaptionLook): boolean {
   return (
     ca?.font === cb?.font &&
     ca?.anim === cb?.anim &&
+    ca?.animOut === cb?.animOut &&
+    ca?.animSpeed === cb?.animSpeed &&
     ca?.outline === cb?.outline &&
     ca?.box === cb?.box &&
     ca?.dx === cb?.dx &&
@@ -597,7 +603,11 @@ export function applyCaptionOps(
       if (op.reset) {
         for (const key of op.reset) {
           if (key === 'font') delete working.font;
-          else if (key === 'anim') delete working.anim;
+          else if (key === 'anim') {
+            delete working.anim;
+            delete working.animOut;
+            delete working.animSpeed;
+          }
           else if (key === 'outline') delete working.outline;
           else if (key === 'box') delete working.box;
           else if (key === 'basic') {

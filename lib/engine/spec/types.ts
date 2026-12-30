@@ -380,8 +380,37 @@ export const CaptionWordSchema = z
   })
   .strict();
 
+export const CAPTION_IN_ANIM_IDS = [
+  'none',
+  'fade',
+  'pop',
+  'rise',
+  'drop',
+  'slide_left',
+  'slide_right',
+  'zoom_in',
+  'bounce',
+  'spin',
+  'typewriter',
+] as const;
+
+export const CAPTION_OUT_ANIM_IDS = [
+  'none',
+  'fade',
+  'shrink',
+  'slide_up',
+  'slide_down',
+  'zoom_out',
+  'spin',
+] as const;
+
+export const CAPTION_ANIM_SPEED_MIN = 0.5;
+export const CAPTION_ANIM_SPEED_MAX = 2.0;
+export const CAPTION_ANIM_SPEED_DEFAULT = 1.0;
+
 export const CaptionFontSchema = z.enum(CAPTION_FONT_IDS);
-export const CaptionAnimSchema = z.enum(['pop', 'fade', 'rise', 'none']);
+export const CaptionAnimSchema = z.enum(CAPTION_IN_ANIM_IDS);
+export const CaptionAnimOutSchema = z.enum(CAPTION_OUT_ANIM_IDS);
 export const CaptionOutlineSchema = z.enum(['none', 'thin', 'normal', 'thick']);
 export const CaptionBoxSchema = z.enum(['none', 'dark', 'light', 'yellow']);
 
@@ -389,6 +418,8 @@ export const CaptionLookSchema = z
   .object({
     font: CaptionFontSchema.optional(),
     anim: CaptionAnimSchema.optional(),
+    animOut: CaptionAnimOutSchema.optional(),
+    animSpeed: FiniteNum.min(CAPTION_ANIM_SPEED_MIN).max(CAPTION_ANIM_SPEED_MAX).optional(),
     outline: CaptionOutlineSchema.optional(),
     box: CaptionBoxSchema.optional(),
     dx: FiniteNum.min(-0.45).max(0.45).optional(),
@@ -494,6 +525,7 @@ export type Scene = z.infer<typeof SceneSchema>;
 export type CaptionWord = z.infer<typeof CaptionWordSchema>;
 export type CaptionFont = z.infer<typeof CaptionFontSchema>;
 export type CaptionAnim = z.infer<typeof CaptionAnimSchema>;
+export type CaptionAnimOut = z.infer<typeof CaptionAnimOutSchema>;
 export type CaptionOutline = z.infer<typeof CaptionOutlineSchema>;
 export type CaptionBox = z.infer<typeof CaptionBoxSchema>;
 export type CaptionLook = z.infer<typeof CaptionLookSchema>;
