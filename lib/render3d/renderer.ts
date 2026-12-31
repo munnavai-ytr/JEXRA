@@ -495,7 +495,12 @@ export function createVideoRenderer(
           const fromIdx = frame.transition.fromScene;
           const prevScene = spec.scenes[fromIdx];
           if (prevScene) {
-            const outFrame = evaluateSceneAt(spec, moduleRegistry, fromIdx, prevScene.dur);
+            const outFrame = evaluateSceneAt(
+              spec,
+              moduleRegistry,
+              fromIdx,
+              frame.transition.fromLocal ?? prevScene.dur
+            );
             // Apply outgoing camera BEFORE building/syncing so outgoing billboards face their own camera
             applyFrameCamera(camera, outFrame.camera, ASPECT_9_16);
             const outGraph = getOrBuildScene(fromIdx, outFrame);

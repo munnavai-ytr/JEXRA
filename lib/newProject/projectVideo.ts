@@ -1,6 +1,7 @@
 import { DurationPref, VideoPlan, VideoPlanSchema } from '@/lib/engine/plan';
 import {
   DIRECTOR_PROMPT_VERSION,
+  getOutputDurationSec,
   VideoSpecSchema,
   type DirectorLintIssue,
   type VideoSpec,
@@ -225,7 +226,7 @@ export function buildVideoProjectPayload(input: {
     title: input.plan.title,
     mode: 'idea' as const,
     aspect: '9:16' as const,
-    duration: String(input.spec.meta.durationSec),
+    duration: String(getOutputDurationSec(input.spec)),
     model: input.model,
     scene: buildVideoScene({
       plan: input.plan,

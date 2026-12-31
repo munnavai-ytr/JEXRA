@@ -18,6 +18,8 @@ export {
   evaluateFrame,
   skeletonFromPlan,
 } from './timeline';
+export { resolveClips, getOutputDurationSec, initClips } from './clips';
+export type { ResolvedClip } from './clips';
 export type {
   SceneLayoutResult,
   LocatedTime,

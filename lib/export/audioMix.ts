@@ -36,12 +36,15 @@ export function applyGainAndLimit(
  * Places audio samples onto a timeline of exact length `Math.round(totalSec * sampleRate)`.
  * Positive `offsetSec` pads leading silence; negative `offsetSec` trims the start.
  * Excess audio is trimmed and missing tail is padded with silence.
+ * When `cutFadeOutSec > 0` and source audio extends past `totalSec`, applies a linear
+ * fade-out over the last `cutFadeOutSec` seconds before the end so the cut never clicks.
  */
 export function placeWithOffset(
   samples: Float32Array,
   sampleRate: number,
   offsetSec: number,
-  totalSec: number
+  totalSec: number,
+  cutFadeOutSec: number = 0
 ): Float32Array {
   const safeRate = Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : 48_000;
   const safeTotal = Number.isFinite(totalSec) && totalSec > 0 ? totalSec : 0;
@@ -59,10 +62,25 @@ export function placeWithOffset(
     return out;
   }
 
-  const copyLen = Math.min(samples.length - srcStart, targetLen - dstStart);
+  const remainingSrc = samples.length - srcStart;
+  const availableDst = targetLen - dstStart;
+  const copyLen = Math.min(remainingSrc, availableDst);
   for (let i = 0; i < copyLen; i += 1) {
     out[dstStart + i] = samples[srcStart + i];
   }
+
+  if (cutFadeOutSec > 0 && remainingSrc > availableDst && copyLen > 0) {
+    const fadeLen = Math.min(copyLen, Math.round(cutFadeOutSec * safeRate));
+    if (fadeLen > 1) {
+      const fadeStart = dstStart + copyLen - fadeLen;
+      for (let i = 0; i < fadeLen; i += 1) {
+        out[fadeStart + i] *= (fadeLen - 1 - i) / (fadeLen - 1);
+      }
+    } else if (fadeLen === 1) {
+      out[dstStart + copyLen - 1] = 0;
+    }
+  }
+
   return out;
 }
 

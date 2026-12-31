@@ -14,7 +14,15 @@ import {
   RotateCcw,
   X,
 } from 'lucide-react';
-import { createRegistry, registerCoreModules, type FrameState, type VideoSpec } from '@/lib/engine';
+import {
+  createRegistry,
+  getOutputDurationSec,
+  locateTime,
+  registerCoreModules,
+  resolveClips,
+  type FrameState,
+  type VideoSpec,
+} from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import {
   buildFixContext,
@@ -183,13 +191,7 @@ function renderMenuIcon(id: PreviewMenuItemId) {
 }
 
 function findSceneIndexAtTime(spec: VideoSpec, t: number): number {
-  let cursor = 0;
-  for (let i = 0; i < spec.scenes.length; i += 1) {
-    const end = cursor + (spec.scenes[i]?.dur ?? 0);
-    if (t < end || i === spec.scenes.length - 1) return i;
-    cursor = end;
-  }
-  return 0;
+  return locateTime(spec, t).sceneIndex;
 }
 
 function readStoredStarterIdeas(scopeId: string, expectedHash: string): string[] | null {
@@ -502,7 +504,7 @@ export function PreviewStep({
   }, []);
 
   const totalDurationSec = useMemo(
-    () => spec.scenes.reduce((sum, s) => sum + s.dur, 0) || spec.meta.durationSec,
+    () => getOutputDurationSec(spec),
     [spec]
   );
 
@@ -510,12 +512,18 @@ export function PreviewStep({
     if (!previewSeekBeatId || previewSeekNonce === undefined) return undefined;
     const idx = plan.beats.findIndex((b) => b.id === previewSeekBeatId);
     if (idx < 0) return undefined;
+    const sceneId = spec.scenes[idx]?.id;
+    const clips = sceneId ? resolveClips(spec) : null;
+    if (clips && sceneId) {
+      const match = clips.find((c) => c.sceneId === sceneId);
+      if (match) return { t: match.start, nonce: previewSeekNonce };
+    }
     let t = 0;
     for (let i = 0; i < idx; i += 1) {
       t += spec.scenes[i]?.dur ?? 0;
     }
     return { t, nonce: previewSeekNonce };
-  }, [plan.beats, spec.scenes, previewSeekBeatId, previewSeekNonce]);
+  }, [plan.beats, spec, previewSeekBeatId, previewSeekNonce]);
 
   const effectiveSeekTo = useMemo(() => {
     if (!localSeek) return externalSeekTo;

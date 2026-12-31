@@ -17,7 +17,12 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { FrameState, ModuleRegistry, VideoSpec } from '@/lib/engine';
+import {
+  getOutputDurationSec,
+  type FrameState,
+  type ModuleRegistry,
+  type VideoSpec,
+} from '@/lib/engine';
 import { fadeGainAt } from '@/lib/engine/voice';
 import { collectCaptionText } from '@/lib/fonts/scripts';
 import { ensureFontLoaded } from '@/lib/fonts/store';
@@ -845,7 +850,7 @@ export function VideoPreviewPlayer({
     const renderer = rendererRef.current;
     if (!renderer) return;
     renderer.setSpec(spec);
-    const dur = Math.max(0, spec.meta.durationSec);
+    const dur = Math.max(0, getOutputDurationSec(spec));
     if (timeRef.current > dur) {
       timeRef.current = 0;
       clockRef.current?.seek(0);
@@ -921,7 +926,7 @@ export function VideoPreviewPlayer({
     if (seekNonce === undefined || seekTime === undefined) return;
     if (lastSeekNonceRef.current === seekNonce) return;
     lastSeekNonceRef.current = seekNonce;
-    const clamped = Math.min(specRef.current.meta.durationSec, Math.max(0, seekTime));
+    const clamped = Math.min(getOutputDurationSec(specRef.current), Math.max(0, seekTime));
     timeRef.current = clamped;
     clockRef.current?.seek(clamped);
     seekAudioTo(clamped);
@@ -996,7 +1001,7 @@ export function VideoPreviewPlayer({
     const tick = (ts: number) => {
       if (!playingRef.current || forcePauseRef.current) return;
 
-      const dur = Math.max(0.001, specRef.current.meta.durationSec);
+      const dur = Math.max(0.001, getOutputDurationSec(specRef.current));
       const extClock = clockRef.current;
       let nextT: number;
 
@@ -1087,7 +1092,8 @@ export function VideoPreviewPlayer({
     };
   }, [playing, initError, forcePause, safeGfx, isSleeping, paintFrame, playAudioForTime, seekAudioTo, applyAudioVolume]);
 
-  const durationSec = Math.max(0.05, spec.meta.durationSec);
+  const outputDurationSec = getOutputDurationSec(spec);
+  const durationSec = Math.max(0.05, outputDurationSec);
   const clampedTime = Math.min(durationSec, Math.max(0, currentTime));
   const controlsDisabled = Boolean(initError) || isSleeping;
 
@@ -1095,7 +1101,7 @@ export function VideoPreviewPlayer({
     if (forcePauseRef.current || isSleepingRef.current) return;
     if (safeGfxRef.current) {
       // Safe graphics mode renders at most one frame per user action (no continuous rAF loop)
-      const dur = Math.max(0.05, specRef.current.meta.durationSec);
+      const dur = Math.max(0.05, getOutputDurationSec(specRef.current));
       const stepNext = timeRef.current + 0.5 >= dur ? 0 : Math.min(dur, timeRef.current + 0.5);
       timeRef.current = stepNext;
       clockRef.current?.seek(stepNext);
@@ -1106,7 +1112,7 @@ export function VideoPreviewPlayer({
     }
     const next = !playingRef.current;
     if (next) {
-      if (timeRef.current >= specRef.current.meta.durationSec - 0.001) {
+      if (timeRef.current >= getOutputDurationSec(specRef.current) - 0.001) {
         timeRef.current = 0;
         clockRef.current?.seek(0);
         seekAudioTo(0);
@@ -1150,7 +1156,7 @@ export function VideoPreviewPlayer({
         }
         setPlaying(false);
       }
-      const dur = Math.max(0, specRef.current.meta.durationSec);
+      const dur = Math.max(0, getOutputDurationSec(specRef.current));
       const targetT = Math.min(dur, Math.max(0, Number.isFinite(t) ? t : 0));
       timeRef.current = targetT;
       clockRef.current?.seek(targetT);
@@ -1223,7 +1229,7 @@ export function VideoPreviewPlayer({
   const handleScrub = useCallback(
     (nextT: number) => {
       if (forcePauseRef.current || isSleepingRef.current) return;
-      const clamped = Math.min(specRef.current.meta.durationSec, Math.max(0, nextT));
+      const clamped = Math.min(getOutputDurationSec(specRef.current), Math.max(0, nextT));
       timeRef.current = clamped;
       clockRef.current?.seek(clamped);
       seekAudioTo(clamped);
@@ -1539,7 +1545,7 @@ export function VideoPreviewPlayer({
                 {formatClock(clampedTime)}
                 <span className="text-[var(--jx-text-2)]">
                   {' '}
-                  / {formatClock(spec.meta.durationSec)}
+                  / {formatClock(outputDurationSec)}
                 </span>
               </span>
 
@@ -1650,7 +1656,7 @@ export function VideoPreviewPlayer({
           <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-[var(--jx-text-2)]">
             <div className="flex items-center gap-2">
               <span>
-                {formatClock(clampedTime)} / {formatClock(spec.meta.durationSec)}
+                {formatClock(clampedTime)} / {formatClock(outputDurationSec)}
               </span>
               {showVoiceChangedChip && (
                 <span className="rounded-md bg-rose-500/15 border border-rose-500/30 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-rose-500">

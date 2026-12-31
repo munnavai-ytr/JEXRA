@@ -1,4 +1,4 @@
-import type { ModuleRegistry, VideoSpec } from '@/lib/engine';
+import { getOutputDurationSec, type ModuleRegistry, type VideoSpec } from '@/lib/engine';
 import { applyFadeEnvelope } from '@/lib/engine/voice';
 import { collectCaptionText } from '@/lib/fonts/scripts';
 import { ensureFontLoaded, type FontLoadResult } from '@/lib/fonts/store';
@@ -242,7 +242,7 @@ async function prepareVoiceAudio(
       const faded = applyFadeEnvelope(raw, decoded.sampleRate, fadeInSec, fadeOutSec);
       const limited = applyGainAndLimit(faded, gain);
       const resampled = resampleLinear(limited, decoded.sampleRate, audioCfg.sampleRate);
-      const placed = placeWithOffset(resampled, audioCfg.sampleRate, offsetSec, targetDurationSec);
+      const placed = placeWithOffset(resampled, audioCfg.sampleRate, offsetSec, targetDurationSec, 0.15);
       channels.push(placed);
     }
 
@@ -273,7 +273,7 @@ async function runSingleTierExport(
 ): Promise<ExportMp4Result> {
   const { spec, registry, look = 'standard', language, allowFontFallback = false, voiceBlob, signal, onProgress } = input;
   const plan = planExport({
-    durationSec: spec.meta.durationSec,
+    durationSec: getOutputDurationSec(spec),
     fps: spec.meta.fps,
     quality: tier,
   });

@@ -13,7 +13,7 @@ import {
   Share2,
   X,
 } from 'lucide-react';
-import type { ModuleRegistry, VideoSpec } from '@/lib/engine';
+import { getOutputDurationSec, type ModuleRegistry, type VideoSpec } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import { getVoice } from '@/lib/audio/voiceStore';
 import {
@@ -131,14 +131,16 @@ export function ExportCard({
   const doneUrlRef = useRef<string | null>(null);
   const qualityProbedRef = useRef(Boolean(initialQuality));
 
+  const outputDurationSec = useMemo(() => getOutputDurationSec(spec), [spec]);
+
   const currentPlan = useMemo(
     () =>
       planExport({
-        durationSec: spec.meta.durationSec,
+        durationSec: outputDurationSec,
         fps: spec.meta.fps,
         quality,
       }),
-    [spec.meta.durationSec, spec.meta.fps, quality]
+    [outputDurationSec, spec.meta.fps, quality]
   );
 
   const hasVoice = Boolean(spec.audio.voice) && !voiceMissing;
@@ -220,7 +222,7 @@ export function ExportCard({
         }
 
         const highPlan = planExport({
-          durationSec: spec.meta.durationSec,
+          durationSec: outputDurationSec,
           fps: spec.meta.fps,
           quality: 'high',
         });
@@ -255,7 +257,7 @@ export function ExportCard({
         const cal = getCachedExportTimings(chosenTier);
         if (cal) {
           const p = planExport({
-            durationSec: spec.meta.durationSec,
+            durationSec: outputDurationSec,
             fps: spec.meta.fps,
             quality: chosenTier,
           });
@@ -277,7 +279,7 @@ export function ExportCard({
         }
       }
     },
-    [spec.meta.durationSec, spec.meta.fps, hasVoice, onQualityChange]
+    [outputDurationSec, spec.meta.fps, hasVoice, onQualityChange]
   );
 
   useEffect(() => {

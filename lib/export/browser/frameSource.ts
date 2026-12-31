@@ -1,4 +1,4 @@
-import type { FrameState, ModuleRegistry, VideoSpec } from '@/lib/engine';
+import { getOutputDurationSec, type FrameState, type ModuleRegistry, type VideoSpec } from '@/lib/engine';
 import {
   createVideoRenderer,
   drawCaptions,
@@ -241,11 +241,12 @@ export async function createExportFrameSource(
   // Composite canvas must NOT clearRect before drawing captions (clear: false)
   const captionOpts = getCaptionDrawOptions(width, height, spec, false, language);
 
+  const outputDurationSec = getOutputDurationSec(spec);
   const firstScene = spec.scenes[0];
   const firstSceneMid = firstScene
-    ? Math.max(0, Math.min(spec.meta.durationSec, firstScene.start + firstScene.dur * 0.5))
-    : Math.min(0.5, spec.meta.durationSec * 0.5);
-  const midVideo = Math.max(0, spec.meta.durationSec * 0.5);
+    ? Math.max(0, Math.min(outputDurationSec, firstScene.start + firstScene.dur * 0.5))
+    : Math.min(0.5, outputDurationSec * 0.5);
+  const midVideo = Math.max(0, outputDurationSec * 0.5);
   const expectedBgNonBlank = hexColorLuma(spec.palette?.bg) > 0.08;
 
   let latestGlRefProbes: {

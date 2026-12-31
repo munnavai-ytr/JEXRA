@@ -1,4 +1,4 @@
-import type { ModuleRegistry, VideoSpec } from '@/lib/engine';
+import { getOutputDurationSec, type ModuleRegistry, type VideoSpec } from '@/lib/engine';
 import { planExport, type ExportTier } from '../plan';
 import { createExportFrameSource, runSerializedGpuWork } from './frameSource';
 import { pickVideoEncoderConfig } from './support';
@@ -48,8 +48,9 @@ export async function calibrateExportTier(
   tier: ExportTier,
   signal?: AbortSignal
 ): Promise<CalibrationResult> {
+  const outputDurationSec = getOutputDurationSec(spec);
   const plan = planExport({
-    durationSec: spec.meta.durationSec,
+    durationSec: outputDurationSec,
     fps: spec.meta.fps,
     quality: tier,
   });
@@ -91,7 +92,7 @@ export async function calibrateExportTier(
       const totalCalFrames = 20;
       const warmupFrames = 5;
       const measuredFrames = totalCalFrames - warmupFrames;
-      const dur = Math.max(0.1, spec.meta.durationSec);
+      const dur = Math.max(0.1, outputDurationSec);
 
       // Warm-up batch (discarded)
       for (let i = 0; i < warmupFrames; i += 1) {

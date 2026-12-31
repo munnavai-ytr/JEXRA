@@ -48,6 +48,9 @@ export {
   AssetRefSchema,
   MetaSchema,
   PaletteSchema,
+  EditClipKeySchema,
+  EditClipSchema,
+  EditSchema,
   VideoSpecSchema,
 } from './types';
 export type {
@@ -75,5 +78,8 @@ export type {
   AssetRef,
   SpecMeta,
   SpecPalette,
+  EditClipKey,
+  EditClip,
+  EditSpec,
   VideoSpec,
 } from './types';

@@ -16,6 +16,8 @@ export const ENGINE_LIMITS = {
   captionWords: 400,
   jsonBytes: 200_000,
   seconds: 60,
+  editClips: 40,
+  keysPerClip: 10,
 } as const;
 
 export const SPEC_BOUNDS = {
@@ -37,6 +39,10 @@ export const SPEC_BOUNDS = {
   fovMax: 90,
   voiceGainMax: 1.5,
   voiceFadeMax: 3,
+  clipDurMin: 0.5,
+  clipZoomMin: 1,
+  clipZoomMax: 3,
+  clipOffsetMax: 0.5,
 } as const;
 
 export const HEX_REGEX = /^#[0-9a-fA-F]{6}$/;
@@ -487,6 +493,32 @@ export const PaletteSchema = z
   })
   .strict();
 
+export const EditClipKeySchema = z
+  .object({
+    t: FiniteNum.min(0).max(SPEC_BOUNDS.sceneDurMax),
+    zoom: FiniteNum.min(SPEC_BOUNDS.clipZoomMin).max(SPEC_BOUNDS.clipZoomMax),
+    x: FiniteNum.min(-SPEC_BOUNDS.clipOffsetMax).max(SPEC_BOUNDS.clipOffsetMax),
+    y: FiniteNum.min(-SPEC_BOUNDS.clipOffsetMax).max(SPEC_BOUNDS.clipOffsetMax),
+  })
+  .strict();
+
+export const EditClipSchema = z
+  .object({
+    id: z.string().min(1).max(64),
+    sceneId: z.string().min(1).max(64),
+    in: FiniteNum.min(0).max(SPEC_BOUNDS.sceneDurMax),
+    out: FiniteNum.min(0).max(SPEC_BOUNDS.sceneDurMax),
+    transition: TransitionInSchema.optional(),
+    keys: z.array(EditClipKeySchema).max(ENGINE_LIMITS.keysPerClip).optional(),
+  })
+  .strict();
+
+export const EditSchema = z
+  .object({
+    clips: z.array(EditClipSchema).max(ENGINE_LIMITS.editClips),
+  })
+  .strict();
+
 export const VideoSpecSchema = z
   .object({
     v: z.literal(ENGINE_SPEC_VERSION),
@@ -496,6 +528,7 @@ export const VideoSpecSchema = z
     captions: CaptionsSchema,
     audio: AudioSchema,
     assets: z.record(z.string().min(1).max(64), AssetRefSchema).optional(),
+    edit: EditSchema.optional(),
   })
   .strict()
   .superRefine((spec, ctx) => {
@@ -535,4 +568,7 @@ export type AudioSpec = z.infer<typeof AudioSchema>;
 export type AssetRef = z.infer<typeof AssetRefSchema>;
 export type SpecMeta = z.infer<typeof MetaSchema>;
 export type SpecPalette = z.infer<typeof PaletteSchema>;
+export type EditClipKey = z.infer<typeof EditClipKeySchema>;
+export type EditClip = z.infer<typeof EditClipSchema>;
+export type EditSpec = z.infer<typeof EditSchema>;
 export type VideoSpec = z.infer<typeof VideoSpecSchema>;

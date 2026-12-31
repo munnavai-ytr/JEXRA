@@ -10,6 +10,7 @@ import {
 } from '../spec/types';
 import { clamp, isHexColor, roundNum, type Vec3 } from '../util/rng';
 import { applyBehaviors } from './behaviors';
+import { resolveClips } from './clips';
 import {
   evalNumAnim,
   evalScaleAnim,
@@ -44,6 +45,7 @@ export interface LocatedTime {
   local: number;
   transition?: {
     fromIndex: number;
+    fromLocal?: number;
     progress: number;
     type: TransitionIn['type'];
     dir?: TransitionIn['dir'];
@@ -53,6 +55,51 @@ export interface LocatedTime {
 const EPSILON = 1e-6;
 
 export function locateTime(spec: VideoSpec, rawT: number): LocatedTime {
+  const clips = resolveClips(spec);
+  if (clips) {
+    const total = clips[clips.length - 1].end;
+    const maxT = Math.max(0, total - EPSILON);
+    const t = clamp(rawT, 0, maxT);
+
+    let clipIdx = 0;
+    for (let i = 0; i < clips.length; i += 1) {
+      const c = clips[i];
+      if (t >= c.start && (t < c.end || i === clips.length - 1)) {
+        clipIdx = i;
+        break;
+      }
+    }
+
+    const clip = clips[clipIdx];
+    const withinClip = clamp(t - clip.start, 0, clip.dur);
+    const local = clamp(clip.in + withinClip, clip.in, clip.out);
+    const tr = clip.transition;
+
+    if (
+      clipIdx > 0 &&
+      tr &&
+      tr.type !== 'cut' &&
+      tr.dur > 0 &&
+      withinClip < tr.dur
+    ) {
+      const prevClip = clips[clipIdx - 1];
+      return {
+        t,
+        sceneIndex: clip.sceneIndex,
+        local,
+        transition: {
+          fromIndex: prevClip.sceneIndex,
+          fromLocal: prevClip.out,
+          progress: clamp(withinClip / tr.dur, 0, 1),
+          type: tr.type,
+          ...(tr.dir ? { dir: tr.dir } : {}),
+        },
+      };
+    }
+
+    return { t, sceneIndex: clip.sceneIndex, local };
+  }
+
   const scenes = spec.scenes;
   const lastScene = scenes[scenes.length - 1];
   const computedTotal = lastScene ? lastScene.start + lastScene.dur : 0;
@@ -141,6 +188,7 @@ export interface FrameState {
     progress: number;
     dir?: TransitionIn['dir'];
     fromScene: number;
+    fromLocal?: number;
   };
   caption?: FrameCaptionWord[];
   stats: {
@@ -368,6 +416,9 @@ export function evaluateFrame(
       progress: located.transition.progress,
       ...(located.transition.dir ? { dir: located.transition.dir } : {}),
       fromScene: located.transition.fromIndex,
+      ...(located.transition.fromLocal !== undefined
+        ? { fromLocal: located.transition.fromLocal }
+        : {}),
     };
   }
 
