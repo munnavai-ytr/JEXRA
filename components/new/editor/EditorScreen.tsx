@@ -22,7 +22,7 @@ import type { ChangeSheetState } from '@/components/new/ChangeSheet';
 import { ConfirmBottomSheet } from '@/components/settings/SettingsPrimitives';
 import { AiEditPanel } from './AiEditPanel';
 import { CaptionBoxOverlay } from './CaptionBoxOverlay';
-import { computeSheetGeometry, type CaptionStyleSheetTab } from './CaptionStyleSheet';
+import { computeSheetGeometry } from './CaptionStyleSheet';
 import { CaptionToolBar, type CaptionToolId } from './CaptionToolBar';
 import { CaptionToolPanel } from './CaptionToolPanel';
 import { EditorTimeline, type EditorTimelineHandle } from './EditorTimeline';
@@ -1148,16 +1148,6 @@ export function EditorScreen({
               onPreviewLook={handlePreviewCaptionLook}
               onNotifyNoRoom={onNotifyCaptionNoRoom}
               onEditingTextChange={setEditingCaptionText}
-              onChangeStyleSheetTab={(nextTab: CaptionStyleSheetTab) => {
-                cancelCaptionReplay();
-                setLookDraft(null);
-                const curT = liveTimeRef.current;
-                setPanelTimeSec(curT);
-                if (nextTab === 'anim') {
-                  seekToNearestWordIfNeeded(curT);
-                }
-                setActiveCaptionTool(nextTab);
-              }}
               onCloseStyleSheet={() => {
                 cancelCaptionReplay();
                 setLookDraft(null);

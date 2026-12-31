@@ -48,7 +48,7 @@ import {
 } from '@/lib/edit';
 import type { CaptionToolId } from './CaptionToolBar';
 import { AnimationPanel } from './AnimationPanel';
-import { CaptionStyleSheet, type CaptionStyleSheetTab } from './CaptionStyleSheet';
+import { CaptionStyleSheet } from './CaptionStyleSheet';
 import { FontPanel } from './FontPanel';
 import { RulerDial } from './RulerDial';
 
@@ -126,7 +126,6 @@ interface CaptionToolPanelProps {
   onEditingTextChange?: (editing: boolean) => void;
   onCloseBasic?: () => void;
   onCloseStyleSheet?: () => void;
-  onChangeStyleSheetTab?: (tab: CaptionStyleSheetTab) => void;
   isVideoPlaying?: boolean;
   onReplayCaption?: (phase: 'in' | 'out') => void;
   projectLanguage?: string;
@@ -222,7 +221,6 @@ export function CaptionToolPanel({
   onEditingTextChange,
   onCloseBasic,
   onCloseStyleSheet,
-  onChangeStyleSheetTab,
   isVideoPlaying = false,
   onReplayCaption,
   projectLanguage,
@@ -351,49 +349,59 @@ export function CaptionToolPanel({
     [spec.captions.words, projectLanguage]
   );
 
-  if (tool === 'font' || tool === 'anim') {
+  if (tool === 'font') {
     return (
       <CaptionStyleSheet
-        activeTab={tool}
+        key="font"
+        title="Font"
         topBarHeightPx={sheetTopBarHeightPx}
         containerHeightPx={sheetContainerHeightPx}
-        onTabChange={(nextTab) => onChangeStyleSheetTab?.(nextTab)}
         onClose={() => onCloseStyleSheet?.()}
       >
-        {tool === 'font' ? (
-          <FontPanel
-            activeFont={activeFont}
-            captionText={captionTextForFonts}
-            usedScripts={usedCaptionScripts}
-            projectLanguage={projectLanguage}
-            disabled={disabled}
-            onSelectFont={(fontId) =>
-              onApplyOps([{ op: 'set_look', patch: { font: fontId as CaptionFontId } }], 'Caption font', {
-                showToast: false,
-                coalesceKey: 'caption-look',
-              })
-            }
-            onResetFont={() =>
-              onApplyOps([{ op: 'set_look', reset: ['font'] }], 'Reset caption font', {
-                showToast: false,
-                coalesceKey: 'caption-look',
-              })
-            }
-          />
-        ) : (
-          <AnimationPanel
-            activeAnim={activeAnim}
-            activeAnimOut={activeAnimOut}
-            activeSpeed={activeAnimSpeed}
-            currentLook={currentLook}
-            usedScripts={usedCaptionScripts}
-            disabled={disabled}
-            isVideoPlaying={isVideoPlaying}
-            onApplyOps={onApplyOps}
-            onPreviewLook={onPreviewLook}
-            onReplayCaption={onReplayCaption}
-          />
-        )}
+        <FontPanel
+          activeFont={activeFont}
+          captionText={captionTextForFonts}
+          usedScripts={usedCaptionScripts}
+          projectLanguage={projectLanguage}
+          disabled={disabled}
+          onSelectFont={(fontId) =>
+            onApplyOps([{ op: 'set_look', patch: { font: fontId as CaptionFontId } }], 'Caption font', {
+              showToast: false,
+              coalesceKey: 'caption-look',
+            })
+          }
+          onResetFont={() =>
+            onApplyOps([{ op: 'set_look', reset: ['font'] }], 'Reset caption font', {
+              showToast: false,
+              coalesceKey: 'caption-look',
+            })
+          }
+        />
+      </CaptionStyleSheet>
+    );
+  }
+
+  if (tool === 'anim') {
+    return (
+      <CaptionStyleSheet
+        key="anim"
+        title="Animation"
+        topBarHeightPx={sheetTopBarHeightPx}
+        containerHeightPx={sheetContainerHeightPx}
+        onClose={() => onCloseStyleSheet?.()}
+      >
+        <AnimationPanel
+          activeAnim={activeAnim}
+          activeAnimOut={activeAnimOut}
+          activeSpeed={activeAnimSpeed}
+          currentLook={currentLook}
+          usedScripts={usedCaptionScripts}
+          disabled={disabled}
+          isVideoPlaying={isVideoPlaying}
+          onApplyOps={onApplyOps}
+          onPreviewLook={onPreviewLook}
+          onReplayCaption={onReplayCaption}
+        />
       </CaptionStyleSheet>
     );
   }

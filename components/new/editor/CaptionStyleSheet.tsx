@@ -13,7 +13,6 @@ import {
 } from 'react';
 import { Check } from 'lucide-react';
 
-export type CaptionStyleSheetTab = 'font' | 'anim';
 export type CaptionStyleSheetSnap = 'compact' | 'expanded';
 
 export interface SheetGeometry {
@@ -111,10 +110,9 @@ export function useCaptionStyleSheet(): CaptionStyleSheetContextValue {
 }
 
 interface CaptionStyleSheetProps {
-  activeTab: CaptionStyleSheetTab;
+  title: string;
   topBarHeightPx: number;
   containerHeightPx: number;
-  onTabChange: (tab: CaptionStyleSheetTab) => void;
   onClose: () => void;
   children: ReactNode;
 }
@@ -134,10 +132,9 @@ interface TouchDragTracker {
 }
 
 export function CaptionStyleSheet({
-  activeTab,
+  title,
   topBarHeightPx,
   containerHeightPx,
-  onTabChange,
   onClose,
   children,
 }: CaptionStyleSheetProps) {
@@ -632,7 +629,7 @@ export function CaptionStyleSheet({
     <div
       ref={sheetRef}
       role="region"
-      aria-label="Caption style sheet"
+      aria-label={`${title} sheet`}
       data-sheet-snap={snap}
       onClickCapture={(e) => {
         if (consumeTapBlock()) {
@@ -645,13 +642,17 @@ export function CaptionStyleSheet({
       }}
       className="absolute inset-x-0 bottom-0 z-20 rounded-t-[16px] bg-[var(--jx-surface)] border-t border-[var(--jx-border)] flex flex-col overflow-hidden will-change-transform"
     >
-      {/* Drag header: handle row + main Fonts/Animations tab bar */}
+      {/* Drag header: handle row + title & Check row */}
       <div ref={setHeaderEl} className="shrink-0 select-none touch-none">
         <div className="h-11 flex items-center justify-center px-4">
           <button
             type="button"
             onClick={handleToggleSnapClick}
-            aria-label={snap === 'expanded' ? 'Collapse style sheet' : 'Expand style sheet'}
+            aria-label={
+              snap === 'expanded'
+                ? `Collapse ${title.toLowerCase()} sheet`
+                : `Expand ${title.toLowerCase()} sheet`
+            }
             aria-expanded={snap === 'expanded'}
             className="min-w-[64px] min-h-[44px] h-11 flex items-center justify-center rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
@@ -663,39 +664,9 @@ export function CaptionStyleSheet({
         </div>
 
         <div className="h-11 px-3 border-b border-[var(--jx-border)] flex items-center justify-between gap-2">
-          <div role="tablist" aria-label="Caption style category" className="flex items-center gap-6 min-w-0">
-            {(
-              [
-                { id: 'font', label: 'Fonts' },
-                { id: 'anim', label: 'Animations' },
-              ] as const
-            ).map((tabItem) => {
-              const active = activeTab === tabItem.id;
-              return (
-                <button
-                  key={tabItem.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => {
-                    if (consumeTapBlock()) return;
-                    onTabChange(tabItem.id);
-                  }}
-                  className={`relative min-h-[44px] px-1 text-[14px] font-semibold whitespace-nowrap shrink-0 flex items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-md ${
-                    active ? 'text-[var(--jx-text)]' : 'text-[var(--jx-text-3)]'
-                  }`}
-                >
-                  <span>{tabItem.label}</span>
-                  {active && (
-                    <span
-                      aria-hidden="true"
-                      className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-[var(--jx-accent)]"
-                    />
-                  )}
-                </button>
-              );
-            })}
-          </div>
+          <h3 className="px-1 text-[14px] font-semibold text-[var(--jx-text)] truncate min-w-0">
+            {title}
+          </h3>
 
           <button
             type="button"

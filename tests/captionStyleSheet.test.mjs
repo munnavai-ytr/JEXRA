@@ -174,8 +174,9 @@ test('AnimationPanel fixed sample text and tile timing cycle match specification
   assert.equal(outBlank.blank, true);
 });
 
-test('UI components use Lucide icons only, no custom SVGs, and follow Font/Animation sheet requirements', () => {
+test('UI components use Lucide icons only, no custom SVGs, and separate Font/Animation sheets without tab switcher', () => {
   const sheetSrc = fs.readFileSync(path.join(ROOT, 'components/new/editor/CaptionStyleSheet.tsx'), 'utf8');
+  const toolPanelSrc = fs.readFileSync(path.join(ROOT, 'components/new/editor/CaptionToolPanel.tsx'), 'utf8');
   const fontSrc = fs.readFileSync(path.join(ROOT, 'components/new/editor/FontPanel.tsx'), 'utf8');
   const animSrc = fs.readFileSync(path.join(ROOT, 'components/new/editor/AnimationPanel.tsx'), 'utf8');
 
@@ -187,8 +188,13 @@ test('UI components use Lucide icons only, no custom SVGs, and follow Font/Anima
     assert.equal(/<svg[\s>]/i.test(src), false, `${name} must not render custom <svg> elements`);
   }
 
-  assert.match(sheetSrc, /'Fonts'/);
-  assert.match(sheetSrc, /'Animations'/);
+  assert.equal(/role="tablist"/.test(sheetSrc), false);
+  assert.equal(/'Fonts'/.test(sheetSrc), false);
+  assert.equal(/'Animations'/.test(sheetSrc), false);
+  assert.match(toolPanelSrc, /key="font"/);
+  assert.match(toolPanelSrc, /title="Font"/);
+  assert.match(toolPanelSrc, /key="anim"/);
+  assert.match(toolPanelSrc, /title="Animation"/);
   assert.match(fontSrc, /'System'/);
   assert.match(fontSrc, /Other languages/);
   assert.match(fontSrc, /aria-label="Reset font"/);
