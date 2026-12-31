@@ -17,16 +17,19 @@ import {
 import { createRegistry, registerCoreModules, type FrameState, type VideoSpec } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import {
-  buildEditSuggestionChips,
   buildFixContext,
   buildSeekBarMarkers,
   buildUserReport,
   changeKindLabel,
+  computeEditIdeasContextHash,
+  editIdeasStorageKey,
   findNearbyCaptionAt,
   formatSelectionTag,
   friendlyObjectLabel,
   hasWholeVideoVoiceChange,
+  parseStoredEditIdeas,
   rectToPercentBox,
+  serializeStoredEditIdeas,
   type CaptionEditOp,
   type ChangeLogEntry,
   type EditChatEvent,
@@ -43,8 +46,6 @@ import {
   type PreviewMenuItemId,
 } from '@/lib/newProject/previewMenu';
 import type { PostBuildVoiceState } from '@/lib/newProject/postBuildVoice';
-import { fromPlanVoice } from '@/lib/newProject/voiceChoice';
-import { isElevenMetaConnected } from '@/lib/connections/useConnectionsStore';
 import type {
   ElevenLabsConnectionMeta,
   SavedVoicePref,
@@ -154,6 +155,7 @@ interface PreviewStepProps {
   onEditPlan: () => void;
   onNewIdea: () => void;
   projectScopeId?: string;
+  onGenerateStarterEditIdeas?: (signal: AbortSignal) => Promise<string[]>;
   onRegisterEditEventListener?: (
     listener: ((event: EditChatEvent) => void) | null
   ) => void;
@@ -180,6 +182,34 @@ function findSceneIndexAtTime(spec: VideoSpec, t: number): number {
     cursor = end;
   }
   return 0;
+}
+
+function readStoredStarterIdeas(scopeId: string, expectedHash: string): string[] | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return parseStoredEditIdeas(
+      window.localStorage.getItem(editIdeasStorageKey(scopeId)),
+      expectedHash
+    );
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredStarterIdeas(
+  scopeId: string,
+  hash: string,
+  ideas: readonly string[]
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const payload = serializeStoredEditIdeas(hash, ideas);
+    if (payload) {
+      window.localStorage.setItem(editIdeasStorageKey(scopeId), payload);
+    }
+  } catch {
+    // Ignore storage quota or restricted context errors
+  }
 }
 
 export function PreviewStep({
@@ -239,6 +269,7 @@ export function PreviewStep({
   onEditPlan,
   onNewIdea,
   projectScopeId,
+  onGenerateStarterEditIdeas,
   onRegisterEditEventListener,
 }: PreviewStepProps) {
   const isAdmin = useAppStore((s) => s.isAdminSessionActive);
@@ -274,16 +305,32 @@ export function PreviewStep({
     readAdvancedPreviewEnabled()
   );
 
+  const [starterIdeasState, setStarterIdeasState] = useState<{
+    hash: string;
+    ideas: string[];
+  }>({ hash: '', ideas: [] });
+  const [starterIdeasLoading, setStarterIdeasLoading] = useState(false);
+  const [followUpIdeas, setFollowUpIdeas] = useState<string[]>([]);
+
   const livePreviewTimeRef = useRef<number>(0);
   const localSeekNonceRef = useRef<number>(10_000);
   const chatRequestActiveRef = useRef<boolean>(false);
   const aiPanelOpenRef = useRef<boolean>(false);
   const pendingClarifyQuestionRef = useRef<string | null>(null);
+  const starterIdeasAbortRef = useRef<AbortController | null>(null);
+  const starterIdeasInFlightHashRef = useRef<string | null>(null);
+  const attemptedIdeasHashRef = useRef<string | null>(null);
   const handleEditEventRef = useRef<(event: EditChatEvent) => void>(() => {});
 
   useEffect(() => {
     aiPanelOpenRef.current = aiPanelOpen;
   }, [aiPanelOpen]);
+
+  useEffect(() => {
+    return () => {
+      starterIdeasAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (changeSheet !== null) return;
@@ -310,11 +357,17 @@ export function PreviewStep({
           break;
         case 'clarify':
           if (fromChat) {
+            if (event.understanding) {
+              editChat.addAiText(event.understanding);
+            }
             pendingClarifyQuestionRef.current = event.question;
           }
           break;
         case 'confirm':
           if (fromChat) {
+            if (event.understanding) {
+              editChat.addAiText(event.understanding);
+            }
             editChat.addAiProposal({
               title: event.title,
               summary: event.summary,
@@ -324,13 +377,34 @@ export function PreviewStep({
               destructive: event.destructive,
               status: 'pending',
             });
+            if (event.ideas && event.ideas.length > 0) {
+              setFollowUpIdeas(event.ideas);
+            }
           }
           break;
         case 'applied':
-          editChat.markLatestPending({
-            status: 'applied',
-            undoable: event.undoable,
-          });
+          if (event.autoApplied) {
+            if (event.understanding) {
+              editChat.addAiText(event.understanding);
+            }
+            editChat.addAiProposal({
+              title: event.title,
+              summary: event.summary ?? event.title,
+              steps: event.steps,
+              costLine: event.costLine ?? 'No rebuild · free',
+              warnings: event.warnings ?? [],
+              status: 'applied',
+              undoable: event.undoable,
+            });
+          } else {
+            editChat.markLatestPending({
+              status: 'applied',
+              undoable: event.undoable,
+            });
+          }
+          if (event.ideas && event.ideas.length > 0) {
+            setFollowUpIdeas(event.ideas);
+          }
           if (selectionInFlightRef.current) {
             selectionInFlightRef.current = false;
             setSelection(null);
@@ -352,6 +426,9 @@ export function PreviewStep({
               ? event.reason
               : `Nothing changed — ${event.reason}`;
             editChat.addAiNotice('info', msg);
+            if (event.ideas && event.ideas.length > 0) {
+              setFollowUpIdeas(event.ideas);
+            }
             if (aiPanelOpenRef.current) {
               onCloseChangeSheet();
             }
@@ -360,9 +437,10 @@ export function PreviewStep({
         }
         case 'unsupported':
           if (fromChat) {
-            editChat.addAiText(
-              `${event.reason}\nI can help with scene look, camera, lighting, captions and voice timing/volume.`
-            );
+            editChat.addAiText(event.reason);
+            if (event.ideas && event.ideas.length > 0) {
+              setFollowUpIdeas(event.ideas);
+            }
             if (aiPanelOpenRef.current) {
               onCloseChangeSheet();
             }
@@ -371,6 +449,9 @@ export function PreviewStep({
         case 'blocked':
           if (fromChat) {
             editChat.addAiNotice('warn', event.reason);
+            if (event.ideas && event.ideas.length > 0) {
+              setFollowUpIdeas(event.ideas);
+            }
             if (aiPanelOpenRef.current) {
               onCloseChangeSheet();
             }
@@ -456,17 +537,73 @@ export function PreviewStep({
     exportSheetOpen ||
     editorToolSheet !== null;
 
-  const voiceMode = fromPlanVoice(plan.needs.voice);
-  const elevenConnected = isElevenMetaConnected(elevenMeta);
-  const suggestionChips = useMemo(
-    () =>
-      buildEditSuggestionChips({
-        plan,
-        voiceMode,
-        elevenConnected,
-      }),
-    [plan, voiceMode, elevenConnected]
+  const currentIdeasHash = useMemo(
+    () => computeEditIdeasContextHash(plan, spec),
+    [plan, spec]
   );
+
+  const starterIdeas = useMemo(() => {
+    if (
+      starterIdeasState.hash === currentIdeasHash &&
+      starterIdeasState.ideas.length > 0
+    ) {
+      return starterIdeasState.ideas;
+    }
+    return readStoredStarterIdeas(projectScopeId ?? 'draft', currentIdeasHash) ?? [];
+  }, [starterIdeasState, currentIdeasHash, projectScopeId]);
+
+  const handleRequestStarterIdeas = useCallback(() => {
+    if (!onGenerateStarterEditIdeas) return;
+    const scope = projectScopeId ?? 'draft';
+    const cached = readStoredStarterIdeas(scope, currentIdeasHash);
+    if (cached && cached.length > 0) {
+      setStarterIdeasState({ hash: currentIdeasHash, ideas: cached });
+      return;
+    }
+    if (
+      starterIdeasState.hash === currentIdeasHash &&
+      starterIdeasState.ideas.length > 0
+    ) {
+      return;
+    }
+    if (
+      starterIdeasInFlightHashRef.current === currentIdeasHash ||
+      attemptedIdeasHashRef.current === currentIdeasHash
+    ) {
+      return;
+    }
+    starterIdeasAbortRef.current?.abort();
+    const controller = new AbortController();
+    starterIdeasAbortRef.current = controller;
+    starterIdeasInFlightHashRef.current = currentIdeasHash;
+    attemptedIdeasHashRef.current = currentIdeasHash;
+    setStarterIdeasLoading(true);
+    void onGenerateStarterEditIdeas(controller.signal)
+      .then((ideas) => {
+        if (controller.signal.aborted) return;
+        if (ideas.length > 0) {
+          writeStoredStarterIdeas(scope, currentIdeasHash, ideas);
+          setStarterIdeasState({ hash: currentIdeasHash, ideas });
+        }
+      })
+      .catch(() => {
+        // Gracefully fall back to empty ideas
+      })
+      .finally(() => {
+        if (starterIdeasInFlightHashRef.current === currentIdeasHash) {
+          starterIdeasInFlightHashRef.current = null;
+        }
+        if (starterIdeasAbortRef.current === controller) {
+          starterIdeasAbortRef.current = null;
+        }
+        setStarterIdeasLoading(false);
+      });
+  }, [
+    onGenerateStarterEditIdeas,
+    projectScopeId,
+    currentIdeasHash,
+    starterIdeasState,
+  ]);
 
   const markers = useMemo(
     () => buildSeekBarMarkers(changeLog, totalDurationSec),
@@ -572,6 +709,7 @@ export function PreviewStep({
     (text: string) => {
       chatRequestActiveRef.current = true;
       setChatRequestActive(true);
+      setFollowUpIdeas([]);
       if (selection) {
         selectionInFlightRef.current = true;
         const primary = selection.isTap ? selection.objects[0] : undefined;
@@ -911,7 +1049,9 @@ export function PreviewStep({
           selection={selection}
           activeSceneIndex={activeSceneIndex}
           aiEditInput={aiEditInput}
-          suggestionChips={suggestionChips}
+          starterIdeas={starterIdeas}
+          starterIdeasLoading={starterIdeasLoading}
+          followUpIdeas={followUpIdeas}
           openAiSheetNonce={openAiSheetNonce}
           aiPanelOpen={aiPanelOpen}
           chatItems={editChat.items}
@@ -965,7 +1105,11 @@ export function PreviewStep({
           onRetryChangeSheet={onRetryChangeSheet}
           onOpenModelPicker={onOpenModelPicker}
           onSwitchModel={onSwitchModel}
-          onClearChat={editChat.clear}
+          onClearChat={() => {
+            editChat.clear();
+            setFollowUpIdeas([]);
+          }}
+          onRequestStarterIdeas={handleRequestStarterIdeas}
         />
       )}
 

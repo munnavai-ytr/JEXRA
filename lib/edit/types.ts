@@ -24,6 +24,11 @@ export const EDIT_LIMITS = {
   maxRequestChars: 800,
   maxCaptionOps: 6,
   maxCaptionTextChars: 160,
+  maxUnderstandingChars: 200,
+  maxPlanSteps: 6,
+  maxPlanStepChars: 90,
+  maxIdeas: 5,
+  maxIdeaChars: 48,
 } as const;
 
 export const EditActionSchema = z.enum([
@@ -103,6 +108,11 @@ export const EditIntentSchema = z
     options: z.array(z.string().min(1).max(EDIT_LIMITS.maxOptionChars)).max(EDIT_LIMITS.maxOptions).optional(),
     reason: z.string().max(EDIT_LIMITS.maxReasonChars).optional(),
     summary: z.string().min(1).max(EDIT_LIMITS.maxSummaryChars),
+    understanding: z.string().max(EDIT_LIMITS.maxUnderstandingChars).optional(),
+    plan: z.array(z.string().min(1).max(EDIT_LIMITS.maxPlanStepChars)).max(EDIT_LIMITS.maxPlanSteps).optional(),
+    ideas: z.array(z.string().min(1).max(EDIT_LIMITS.maxIdeaChars)).max(EDIT_LIMITS.maxIdeas).optional(),
+    language: z.string().min(2).max(16).optional(),
+    switchToAiVoice: z.boolean().optional(),
   })
   .strict();
 
@@ -138,7 +148,7 @@ export function validateEditIntentIds(
       issues.push('patch_spec requires at least one valid op in ops.');
     } else {
       for (const op of intent.ops) {
-        if (op.sceneId !== 'all') {
+        if (op.sceneId && op.sceneId !== 'all') {
           const matchesBeat = validBeatIds.has(op.sceneId);
           const matchesScene = validSceneIds ? validSceneIds.has(op.sceneId) : false;
           if (!matchesBeat && !matchesScene) {

@@ -109,8 +109,8 @@ test('buildChangePlan shows exact ElevenLabs credit estimate on rewrite_narratio
   assert.match(cp.voiceCostText, /ElevenLabs credits/i);
 });
 
-test('buildChangePlan blocks voice_settings by default and runs dormant branch when aiAccess.voiceSettings is true', () => {
-  const blockedDefault = buildChangePlan(
+test('buildChangePlan handles voice_settings directly when voiceMode is ai and warns only if upload/none', () => {
+  const cpFree = buildChangePlan(
     {
       action: 'voice_settings',
       sceneIds: [],
@@ -128,17 +128,18 @@ test('buildChangePlan blocks voice_settings by default and runs dormant branch w
       currentVoiceId: 'v_en',
     }
   );
-  assert.equal(blockedDefault.blocked, true);
-  assert.equal(blockedDefault.title, "I can't do that one");
-  assert.match(blockedDefault.blockedReason ?? '', /Voice tool in the Editor/i);
+  assert.equal(cpFree.blocked, false);
+  assert.equal(cpFree.voiceCreditsCount, 0);
+  assert.match(cpFree.voiceCostText, /Free/i);
 
-  const cp = buildChangePlan(
+  const cpSpeed = buildChangePlan(
     {
       action: 'voice_settings',
       sceneIds: [],
-      instruction: 'Keep current voice settings',
-      voice: { speed: 1, voiceId: 'v_en', regenerate: false },
-      summary: 'Check voice speed',
+      instruction: 'Speed up voice slightly',
+      voice: { speed: 1.15, regenerate: true },
+      summary: 'Speed up AI voice to 1.15x',
+      plan: ['Regenerate AI voice at 1.15x speed', 'Re-sync captions to voice'],
     },
     {
       plan: samplePlan('tts', 3),
@@ -148,15 +149,17 @@ test('buildChangePlan blocks voice_settings by default and runs dormant branch w
       elevenMaxChars: 5000,
       aiVoiceSpeed: 1,
       currentVoiceId: 'v_en',
-      aiAccess: { captions: false, voiceSettings: true },
     }
   );
-  assert.equal(cp.blocked, false);
-  assert.equal(cp.voiceCreditsCount, 0);
-  assert.match(cp.voiceCostText, /Free/i);
+  assert.equal(cpSpeed.blocked, false);
+  assert.ok(cpSpeed.voiceCreditsCount > 0);
+  assert.deepEqual(cpSpeed.steps, [
+    'Regenerate AI voice at 1.15x speed',
+    'Re-sync captions to voice',
+  ]);
 });
 
-test('buildChangePlan blocks caption_add by default and runs dormant branch when aiAccess.captions is true', () => {
+test('buildChangePlan blocks dormant caption_add when aiAccess.captions is false without pointing to Editor tools', () => {
   const spec = sampleSpec(3, true);
   spec.captions.words = [{ t0: 1, t1: 2, text: 'Existing' }];
 
@@ -177,7 +180,8 @@ test('buildChangePlan blocks caption_add by default and runs dormant branch when
     }
   );
   assert.equal(blockedDefault.blocked, true);
-  assert.match(blockedDefault.blockedReason ?? '', /Captions tool in the Editor/i);
+  assert.equal(/captions tool/i.test(blockedDefault.blockedReason ?? ''), false);
+  assert.equal(/in the editor/i.test(blockedDefault.blockedReason ?? ''), false);
 
   const freePlan = buildChangePlan(
     {

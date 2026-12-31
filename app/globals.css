@@ -349,3 +349,12 @@ html[data-gfx="safe"] *::after {
   position: absolute;
   inset: -5px;
 }
+
+.jx-ai-ideas-scroll {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.jx-ai-ideas-scroll::-webkit-scrollbar {
+  display: none;
+}

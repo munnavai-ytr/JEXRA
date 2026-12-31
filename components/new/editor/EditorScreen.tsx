@@ -11,7 +11,6 @@ import {
   type CaptionEditOp,
   type ChangeLogEntry,
   type ChatItem,
-  type EditSuggestionChip,
   type NormalizedRect,
   type RegionHit,
   type RegionSelection,
@@ -83,7 +82,9 @@ interface EditorScreenProps {
   selection: RegionSelection | null;
   activeSceneIndex: number;
   aiEditInput: string;
-  suggestionChips: EditSuggestionChip[];
+  starterIdeas: readonly string[];
+  starterIdeasLoading?: boolean;
+  followUpIdeas?: readonly string[];
   openAiSheetNonce?: number;
   aiPanelOpen: boolean;
   chatItems: readonly ChatItem[];
@@ -128,6 +129,7 @@ interface EditorScreenProps {
   onOpenModelPicker: () => void;
   onSwitchModel?: (modelId: string) => void;
   onClearChat: () => void;
+  onRequestStarterIdeas?: () => void;
 }
 
 type VideoPickHandler = NonNullable<
@@ -163,7 +165,9 @@ export function EditorScreen({
   selection,
   activeSceneIndex,
   aiEditInput,
-  suggestionChips,
+  starterIdeas,
+  starterIdeasLoading = false,
+  followUpIdeas = [],
   openAiSheetNonce,
   aiPanelOpen,
   chatItems,
@@ -204,6 +208,7 @@ export function EditorScreen({
   onOpenModelPicker,
   onSwitchModel,
   onClearChat,
+  onRequestStarterIdeas,
 }: EditorScreenProps) {
   const timelineRef = useRef<EditorTimelineHandle | null>(null);
   const regionSamplerRef = useRef<((rect: NormalizedRect) => RegionHit[]) | null>(null);
@@ -1099,7 +1104,9 @@ export function EditorScreen({
         items={chatItems}
         activeState={activeChatState}
         draft={aiEditInput}
-        suggestionChips={suggestionChips}
+        starterIdeas={starterIdeas}
+        starterIdeasLoading={starterIdeasLoading}
+        followUpIdeas={followUpIdeas}
         busy={busy}
         disabledEditReason={disabledEditReason}
         undoCount={undoCount}
@@ -1120,6 +1127,7 @@ export function EditorScreen({
         onSwitchModel={onSwitchModel}
         onUndo={onUndo}
         onClearChat={onClearChat}
+        onRequestStarterIdeas={onRequestStarterIdeas}
         onClose={closeAiPanel}
       />
 

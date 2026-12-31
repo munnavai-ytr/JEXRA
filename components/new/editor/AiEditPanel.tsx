@@ -2,7 +2,6 @@
 
 import {
   useEffect,
-  useMemo,
   useRef,
   useState,
   type KeyboardEvent,
@@ -22,7 +21,6 @@ import {
   formatSelectionLabel,
   type ChatAiProposalItem,
   type ChatItem,
-  type EditSuggestionChip,
   type RegionSelection,
 } from '@/lib/edit';
 import type { ChangeSheetState } from '@/components/new/ChangeSheet';
@@ -30,25 +28,14 @@ import { ChangeSteps } from '@/components/new/ChangeSteps';
 import { PlanErrorCard } from '@/components/new/PlanErrorCard';
 import { AiEditStatus } from './AiEditStatus';
 
-const FIXED_STARTER_CHIPS: readonly EditSuggestionChip[] = [
-  { id: 'starter-night', label: 'Make scene 3 night', prompt: 'Make scene 3 night' },
-  { id: 'starter-camera', label: 'Camera closer', prompt: 'Camera closer' },
-  {
-    id: 'starter-captions',
-    label: 'Make captions yellow and bigger',
-    prompt: 'Make captions yellow and bigger',
-  },
-];
-
-const UNSUPPORTED_HELPER_LINE =
-  'I can help with scene look, camera, lighting, captions and voice timing/volume.';
-
 interface AiEditPanelProps {
   open: boolean;
   items: readonly ChatItem[];
   activeState: ChangeSheetState | null;
   draft: string;
-  suggestionChips: readonly EditSuggestionChip[];
+  starterIdeas: readonly string[];
+  starterIdeasLoading?: boolean;
+  followUpIdeas?: readonly string[];
   busy: boolean;
   disabledEditReason?: string;
   undoCount: number;
@@ -69,6 +56,7 @@ interface AiEditPanelProps {
   onSwitchModel?: (modelId: string) => void;
   onUndo: () => void;
   onClearChat: () => void;
+  onRequestStarterIdeas?: () => void;
   onClose: () => void;
 }
 
@@ -77,7 +65,9 @@ export function AiEditPanel({
   items,
   activeState,
   draft,
-  suggestionChips,
+  starterIdeas,
+  starterIdeasLoading = false,
+  followUpIdeas = [],
   busy,
   disabledEditReason,
   undoCount,
@@ -98,6 +88,7 @@ export function AiEditPanel({
   onSwitchModel,
   onUndo,
   onClearChat,
+  onRequestStarterIdeas,
   onClose,
 }: AiEditPanelProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -143,21 +134,12 @@ export function AiEditPanel({
     }
   }, [applyingActive]);
 
-  // Merge fixed starter chips with up to 2 dynamic chips (excluding Redo scene / Regenerate all)
-  const displayChips = useMemo(() => {
-    const fixedPrompts = new Set(FIXED_STARTER_CHIPS.map((c) => c.prompt.toLowerCase()));
-    const dynamic = suggestionChips
-      .filter((chip) => {
-        const lbl = chip.label.trim();
-        const prm = chip.prompt.trim();
-        if (/^(?:redo\s+scene|regenerate\s+all)/i.test(lbl)) return false;
-        if (/^(?:redo\s+scene|regenerate\s+all)/i.test(prm)) return false;
-        if (fixedPrompts.has(prm.toLowerCase())) return false;
-        return true;
-      })
-      .slice(0, 2);
-    return [...FIXED_STARTER_CHIPS, ...dynamic];
-  }, [suggestionChips]);
+  // Lazily request AI starter ideas only when the empty panel opens
+  const emptyConversation = items.length === 0 && activeState === null;
+  useEffect(() => {
+    if (!open || !emptyConversation) return;
+    onRequestStarterIdeas?.();
+  }, [open, emptyConversation, onRequestStarterIdeas]);
 
   // Responsive breakpoint + visualViewport keyboard tracking (no page layout shift)
   useEffect(() => {
@@ -282,25 +264,30 @@ export function AiEditPanel({
   const renderProposalStatus = (item: ChatAiProposalItem, isLivePending: boolean) => {
     if (isLivePending && activeState?.phase === 'confirm' && !activeState.plan.blocked) {
       return (
-        <div className="grid grid-cols-2 gap-2 pt-1">
-          <button
-            type="button"
-            onClick={onCancelProposal}
-            className="h-11 min-h-[44px] rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[13px] font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={onApplyProposal}
-            className={`h-11 min-h-[44px] rounded-[10px] text-[13px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
-              activeState.destructive
-                ? 'bg-[#EF4444] text-white'
-                : 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
-            }`}
-          >
-            Apply
-          </button>
+        <div className="space-y-1.5 pt-1">
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={onCancelProposal}
+              className="h-11 min-h-[44px] rounded-[10px] bg-[var(--jx-surface)] border border-[var(--jx-border)] text-[13px] font-medium text-[var(--jx-text)] hover:bg-[var(--jx-surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={onApplyProposal}
+              className={`h-11 min-h-[44px] rounded-[10px] text-[13px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                activeState.destructive
+                  ? 'bg-[#EF4444] text-white'
+                  : 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)]'
+              }`}
+            >
+              Approve
+            </button>
+          </div>
+          <p className="text-[11.5px] text-[var(--jx-text-3)]">
+            Type to change the plan.
+          </p>
         </div>
       );
     }
@@ -492,22 +479,28 @@ export function AiEditPanel({
               <p className="text-[20px] font-display font-semibold text-[var(--jx-text)] text-center leading-snug">
                 What would you like to change?
               </p>
-              <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-                {displayChips.map((chip) => (
-                  <button
-                    key={chip.id}
-                    type="button"
-                    disabled={inputLocked}
-                    onClick={() => {
-                      nearBottomRef.current = true;
-                      onSubmitPrompt(chip.prompt);
-                    }}
-                    className="jx-ai-tap h-10 px-4 rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] hover:border-zinc-400 dark:hover:border-white/25 text-[13px] font-medium text-[var(--jx-text)] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-                  >
-                    {chip.label}
-                  </button>
-                ))}
-              </div>
+              {starterIdeasLoading ? (
+                <p className="mt-4 text-[13px] text-[var(--jx-text-3)] text-center">
+                  Preparing ideas for your video…
+                </p>
+              ) : starterIdeas.length > 0 ? (
+                <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                  {starterIdeas.map((idea) => (
+                    <button
+                      key={idea}
+                      type="button"
+                      disabled={inputLocked}
+                      onClick={() => {
+                        nearBottomRef.current = true;
+                        onSubmitPrompt(idea);
+                      }}
+                      className="jx-ai-tap min-h-[40px] px-4 py-1.5 rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] hover:border-zinc-400 dark:hover:border-white/25 text-[13px] font-medium text-[var(--jx-text)] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                    >
+                      {idea}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
             </div>
           ) : (
             <div className="max-w-[720px] mx-auto w-full space-y-5">
@@ -663,14 +656,11 @@ export function AiEditPanel({
               {activeState?.phase === 'confirm' && activeState.plan.blocked && (
                 <div className="jx-ai-msg rounded-[16px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] p-3.5 space-y-2.5 text-[14px] text-[var(--jx-text)] leading-relaxed">
                   {activeState.intent.action === 'unsupported' ? (
-                    <>
-                      <p>
-                        {activeState.plan.blockedReason ||
-                          activeState.intent.reason ||
-                          "This change isn't supported yet."}
-                      </p>
-                      <p className="text-[13px] text-[var(--jx-text-2)]">{UNSUPPORTED_HELPER_LINE}</p>
-                    </>
+                    <p>
+                      {activeState.plan.blockedReason ||
+                        activeState.intent.reason ||
+                        "This change isn't supported yet."}
+                    </p>
                   ) : activeState.plan.title === 'Nothing changed' ? (
                     <p>
                       {activeState.plan.blockedReason?.startsWith('Nothing changed')
@@ -743,6 +733,29 @@ export function AiEditPanel({
         }}
       >
         <div className="max-w-[720px] mx-auto w-full">
+          {items.length > 0 &&
+            !isCompact &&
+            !isAiWorking &&
+            activeState?.phase !== 'confirm' &&
+            activeState?.phase !== 'clarify' &&
+            followUpIdeas.length > 0 && (
+              <div className="overflow-x-auto jx-ai-ideas-scroll flex items-center gap-2 pb-2">
+                {followUpIdeas.map((idea) => (
+                  <button
+                    key={idea}
+                    type="button"
+                    disabled={inputLocked}
+                    onClick={() => {
+                      nearBottomRef.current = true;
+                      onSubmitPrompt(idea);
+                    }}
+                    className="shrink-0 whitespace-nowrap h-9 min-h-[36px] px-3 rounded-full bg-[var(--jx-surface-2)] border border-[var(--jx-border)] hover:border-zinc-400 dark:hover:border-white/25 text-[12.5px] font-medium text-[var(--jx-text-2)] hover:text-[var(--jx-text)] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                  >
+                    {idea}
+                  </button>
+                ))}
+              </div>
+            )}
           {disabledEditReason && (
             <p className="text-[12px] text-[var(--jx-text-3)] pb-1.5 px-1">
               {disabledEditReason}

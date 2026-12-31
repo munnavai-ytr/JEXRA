@@ -154,15 +154,19 @@ export function useEditChat(projectScopeId: string): UseEditChatReturn {
     (proposal: Omit<ChatAiProposalItem, 'id' | 'ts' | 'role' | 'kind'>): string => {
       const id = nextId('p');
       const now = Date.now();
-      commit((prev) =>
-        appendItem(supersedePendingProposals(prev), {
+      commit((prev) => {
+        const appended = appendItem(supersedePendingProposals(prev), {
           id,
           ts: now,
           role: 'ai',
           kind: 'proposal',
           ...proposal,
-        })
-      );
+        });
+        if (proposal.status === 'applied') {
+          return markLatestAppliedUndoable(appended, Boolean(proposal.undoable));
+        }
+        return appended;
+      });
       return id;
     },
     [commit, nextId]

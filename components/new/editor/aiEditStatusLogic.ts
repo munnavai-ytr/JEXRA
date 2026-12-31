@@ -21,7 +21,7 @@ export function pickBaseStatusText({
   completedSteps = 0,
 }: Omit<PickStatusTextParams, 'elapsedSameTextSec'>): string {
   if (phase === 'routing') {
-    return 'Reading your request';
+    return 'Thinking';
   }
 
   const detail = statusDetail?.trim();

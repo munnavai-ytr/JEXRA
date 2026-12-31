@@ -11,7 +11,7 @@ test('pickStatusText returns real status text for routing, statusDetail, step fa
     { label: 'Rebuilding 3 scenes...' },
   ];
 
-  // 1. Routing phase always reports "Reading your request"
+  // 1. Routing phase always reports "Thinking"
   assert.equal(
     pickStatusText({
       phase: 'routing',
@@ -20,7 +20,7 @@ test('pickStatusText returns real status text for routing, statusDetail, step fa
       activeStepIndex: 0,
       completedSteps: 0,
     }),
-    'Reading your request'
+    'Thinking'
   );
 
   // 2. statusDetail takes priority in applying phase when non-empty
@@ -87,6 +87,6 @@ test('pickStatusText returns real status text for routing, statusDetail, step fa
       phase: 'routing',
       elapsedSameTextSec: 25,
     }),
-    'Reading your request · still working'
+    'Thinking · still working'
   );
 });

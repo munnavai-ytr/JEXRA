@@ -77,17 +77,27 @@ export type EditChatEvent =
       costLine: string;
       warnings: string[];
       destructive?: boolean;
+      understanding?: string;
+      ideas?: string[];
     }
   | {
       type: 'clarify';
       requestText: string;
       question: string;
       options: string[];
+      understanding?: string;
     }
   | {
       type: 'applied';
       title: string;
       undoable: boolean;
+      autoApplied?: boolean;
+      understanding?: string;
+      summary?: string;
+      steps?: string[];
+      costLine?: string;
+      warnings?: string[];
+      ideas?: string[];
     }
   | {
       type: 'cancel';
@@ -100,14 +110,17 @@ export type EditChatEvent =
   | {
       type: 'noop';
       reason: string;
+      ideas?: string[];
     }
   | {
       type: 'unsupported';
       reason: string;
+      ideas?: string[];
     }
   | {
       type: 'blocked';
       reason: string;
+      ideas?: string[];
     }
   | {
       type: 'error';

@@ -4,7 +4,6 @@ import { estimateSpeechSeconds, type VideoPlan } from '@/lib/engine/plan';
 import type { VoiceChoiceMode } from '@/lib/newProject/voiceChoice';
 import {
   AI_ACCESS,
-  blockedAreaHint,
   getBlockedActionArea,
   type AiAccessConfig,
 } from './aiAccess';
@@ -40,6 +39,7 @@ export interface ChangePlan {
   voiceCreditsCount: number;
   voiceCostText: string;
   warnings: string[];
+  touchedSceneCount?: number;
   blocked: boolean;
   blockedReason?: string;
 }
@@ -83,7 +83,7 @@ export function buildChangePlan(
 
   const blockedArea = getBlockedActionArea(intent.action, state.aiAccess ?? AI_ACCESS);
   if (blockedArea) {
-    const reason = blockedAreaHint(blockedArea);
+    const reason = 'Tell me whether you want to change caption look or rewrite the wording.';
     return {
       title: "I can't do that one",
       summaryLine: intent.summary || reason,
@@ -189,10 +189,12 @@ export function buildChangePlan(
       };
     }
 
-    const stepLines = ops.map((op) => describePatchOp(op, state.spec, state.plan)).slice(0, 4);
+    const fallbackSteps = ops.map((op) => describePatchOp(op, state.spec, state.plan)).slice(0, 4);
     if (ops.length > 4) {
-      stepLines[3] = `${stepLines[3]} (+${ops.length - 4} more)`;
+      fallbackSteps[3] = `${fallbackSteps[3]} (+${ops.length - 4} more)`;
     }
+    const stepLines =
+      intent.plan && intent.plan.length > 0 ? intent.plan : fallbackSteps;
     const patchWarnings = [...preview.warnings];
     if (preview.skipped.length > 0) {
       patchWarnings.unshift(
@@ -216,7 +218,7 @@ export function buildChangePlan(
         {
           kind: 'patch_spec',
           ...(firstChangedBeatId ? { beatId: firstChangedBeatId } : {}),
-          label: 'Applying direct edits…',
+          label: 'Applying edits…',
         },
       ],
       ...(firstChangedBeatId ? { firstChangedBeatId } : {}),
@@ -225,6 +227,7 @@ export function buildChangePlan(
       voiceCreditsCount: 0,
       voiceCostText: 'free',
       warnings: patchWarnings.slice(0, 4),
+      touchedSceneCount: preview.touchedSceneIds.length,
       blocked: false,
     };
   }
@@ -282,7 +285,7 @@ export function buildChangePlan(
     return {
       title: orderedIds.length === 1 ? 'Redo 1 scene' : `Redo ${orderedIds.length} scenes`,
       summaryLine: intent.summary,
-      steps: steps.slice(0, 4),
+      steps: (intent.plan && intent.plan.length > 0 ? intent.plan : steps.slice(0, 4)),
       executionSteps,
       firstChangedBeatId: orderedIds[0],
       aiCallsRange: [minCalls, maxCalls],
@@ -291,6 +294,7 @@ export function buildChangePlan(
       voiceCostText:
         state.voiceMode === 'ai' ? 'Free (voice already generated)' : 'No AI voice used',
       warnings,
+      touchedSceneCount: orderedIds.length,
       blocked: false,
     };
   }
@@ -329,10 +333,13 @@ export function buildChangePlan(
     return {
       title: 'Update look across scenes',
       summaryLine: intent.summary,
-      steps: [
-        `Apply the new visual look across ${targets.length} scene${targets.length === 1 ? '' : 's'}`,
-        'Keep existing voice, captions, and pacing unchanged',
-      ],
+      steps:
+        intent.plan && intent.plan.length > 0
+          ? intent.plan
+          : [
+              `Apply the new visual look across ${targets.length} scene${targets.length === 1 ? '' : 's'}`,
+              'Keep existing voice, captions, and pacing unchanged',
+            ],
       executionSteps,
       firstChangedBeatId: targets[0].id,
       aiCallsRange: [minCalls, maxCalls],
@@ -341,12 +348,14 @@ export function buildChangePlan(
       voiceCostText:
         state.voiceMode === 'ai' ? 'Free (voice already generated)' : 'No AI voice used',
       warnings,
+      touchedSceneCount: targets.length,
       blocked: false,
     };
   }
 
   if (intent.action === 'rewrite_narration') {
-    if (state.voiceMode === 'upload') {
+    const switchingToAi = state.voiceMode === 'upload' && Boolean(intent.switchToAiVoice);
+    if (state.voiceMode === 'upload' && !switchingToAi) {
       return {
         title: 'Own voice cannot be rewritten by AI',
         summaryLine: intent.summary,
@@ -359,9 +368,12 @@ export function buildChangePlan(
         warnings: [],
         blocked: true,
         blockedReason:
-          "Your own voice can't be changed by AI. Replace the voice file in Voice settings.",
+          "Your own voice can't be rewritten cleanly — tell me if you want to switch to an AI voice for the new script.",
       };
     }
+
+    const effectiveVoiceMode: VoiceChoiceMode = switchingToAi ? 'ai' : state.voiceMode;
+    const targetLanguage = intent.language?.trim() || state.plan.language;
 
     const patches = intent.narration ?? [];
     if (patches.length === 0) {
@@ -433,7 +445,7 @@ export function buildChangePlan(
       patchMap.set(patch.beatId, cleanText);
 
       const oldSec = estimateSpeechSeconds(info.beat.narration, state.plan.language);
-      const newSec = estimateSpeechSeconds(cleanText, state.plan.language);
+      const newSec = estimateSpeechSeconds(cleanText, targetLanguage);
       if (oldSec >= 1.5 && newSec > oldSec * 1.2) {
         warnings.push(
           `Scene ${info.index + 1} line grows from ~${oldSec.toFixed(1)}s to ~${newSec.toFixed(1)}s; scene timing will adjust.`
@@ -445,7 +457,7 @@ export function buildChangePlan(
       patchMap.has(b.id) ? { ...b, narration: patchMap.get(b.id)! } : b
     );
     const totalEstimatedSpeech = updatedBeats.reduce(
-      (sum, b) => sum + estimateSpeechSeconds(b.narration, state.plan.language),
+      (sum, b) => sum + estimateSpeechSeconds(b.narration, targetLanguage),
       0
     );
     if (totalEstimatedSpeech > 58) {
@@ -468,7 +480,7 @@ export function buildChangePlan(
     const newScript = buildNarrationScript(updatedBeats);
     const firstChangedBeatId = state.plan.beats.find((b) => patchMap.has(b.id))?.id;
 
-    if (state.voiceMode === 'ai') {
+    if (effectiveVoiceMode === 'ai') {
       if (!state.elevenConnected) {
         return {
           title: 'Connect ElevenLabs first',
@@ -503,7 +515,10 @@ export function buildChangePlan(
       }
 
       const voiceAlreadyMatches =
-        newScript === oldScript && Boolean(state.spec.audio.voice);
+        !switchingToAi &&
+        targetLanguage === state.plan.language &&
+        newScript === oldScript &&
+        Boolean(state.spec.audio.voice);
 
       const lineBullets = Array.from(patchMap.keys())
         .slice(0, 2)
@@ -512,15 +527,20 @@ export function buildChangePlan(
         lineBullets.push(`Update wording in ${patchMap.size - 2} more scene(s)`);
       }
 
+      const fallbackSteps = [
+        ...lineBullets,
+        switchingToAi
+          ? 'Switch to AI voice and re-sync captions'
+          : voiceAlreadyMatches
+            ? 'Reuse existing AI voice & sync captions'
+            : 'Regenerate AI voice and re-sync captions',
+      ].slice(0, 4);
+
       return {
         title: 'Update narration & voice',
         summaryLine: intent.summary,
-        steps: [
-          ...lineBullets,
-          voiceAlreadyMatches
-            ? 'Reuse existing AI voice & sync captions'
-            : 'Regenerate AI voice and re-sync captions',
-        ].slice(0, 4),
+        steps:
+          intent.plan && intent.plan.length > 0 ? intent.plan : fallbackSteps,
         executionSteps: [
           {
             kind: 'rewrite_narration',
@@ -541,18 +561,21 @@ export function buildChangePlan(
           ? 'Free (voice already generated)'
           : `Uses ElevenLabs credits (${creditEst.label})`,
         warnings,
+        touchedSceneCount: 0,
         blocked: false,
       };
     }
 
     // voiceMode === 'none'
+    const fallbackNoneSteps = [
+      `Update wording in ${patchMap.size} scene${patchMap.size === 1 ? '' : 's'}`,
+      'Re-time on-screen captions cleanly',
+    ];
     return {
       title: 'Update captions',
       summaryLine: intent.summary,
-      steps: [
-        `Update wording in ${patchMap.size} scene${patchMap.size === 1 ? '' : 's'}`,
-        'Re-time on-screen captions cleanly',
-      ],
+      steps:
+        intent.plan && intent.plan.length > 0 ? intent.plan : fallbackNoneSteps,
       executionSteps: [
         {
           kind: 'rewrite_narration',
@@ -566,6 +589,7 @@ export function buildChangePlan(
       voiceCreditsCount: 0,
       voiceCostText: 'No AI voice used',
       warnings,
+      touchedSceneCount: 0,
       blocked: false,
     };
   }
@@ -585,8 +609,8 @@ export function buildChangePlan(
         blocked: true,
         blockedReason:
           state.voiceMode === 'upload'
-            ? 'Speed and AI voices only apply to AI voice. Replace or sync your recording in Voice settings.'
-            : 'This video uses no voice. Switch voice mode or add a voice in Voice settings.',
+            ? 'AI voice speed and voice presets only apply when using an AI voice.'
+            : "This video doesn't have an AI voice track to adjust yet.",
       };
     }
 
@@ -646,7 +670,7 @@ export function buildChangePlan(
     return {
       title: 'Update AI voice',
       summaryLine: intent.summary,
-      steps: stepDetails,
+      steps: intent.plan && intent.plan.length > 0 ? intent.plan : stepDetails,
       executionSteps: [
         {
           kind: 'update_voice',
@@ -660,6 +684,7 @@ export function buildChangePlan(
         ? 'Free (voice already generated)'
         : `Uses ElevenLabs credits (${creditEst.label})`,
       warnings,
+      touchedSceneCount: 0,
       blocked: false,
     };
   }
@@ -797,13 +822,14 @@ export function buildChangePlan(
   return {
     title: skipRevise ? 'Regenerate all scenes' : 'Update plan & rebuild video',
     summaryLine: intent.summary,
-    steps: steps.slice(0, 4),
+    steps: intent.plan && intent.plan.length > 0 ? intent.plan : steps.slice(0, 4),
     executionSteps,
     aiCallsRange: [minCalls, maxCalls],
     aiCallsText: formatAiCallsText(minCalls, maxCalls),
     voiceCreditsCount,
     voiceCostText,
     warnings,
+    touchedSceneCount: totalScenes,
     blocked: false,
   };
 }

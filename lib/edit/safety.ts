@@ -1,7 +1,4 @@
 import type { VideoSpec } from '@/lib/engine';
-import type { VideoPlan } from '@/lib/engine/plan';
-import type { VoiceChoiceMode } from '@/lib/newProject/voiceChoice';
-import { AI_ACCESS, blockedAreaHint, type AiAccessConfig } from './aiAccess';
 import { cleanCaptionLook } from './captionOps';
 import { EDIT_LIMITS, type EditIntent } from './types';
 
@@ -28,19 +25,6 @@ const SOUND_OR_MUSIC_RE: readonly RegExp[] = [
 const ASPECT_RATIO_RE: readonly RegExp[] = [
   /\b(?:16\s*[:x]\s*9|4\s*[:x]\s*5|1\s*[:x]\s*1|landscape|widescreen|horizontal)\b/i,
   /\baspect\s+ratio\b/i,
-];
-
-const CAPTION_MANUAL_RE: readonly RegExp[] = [
-  /\b(?:captions?|subtitles?)\b/i,
-  /(?:ক্যাপশন|সাবটাইটেল)/,
-];
-
-const VOICE_MANUAL_RE: readonly RegExp[] = [
-  /\b(?:voice(?:\s*over)?|narrator|narration)\s+(?:speed|volume|loudness|gain|fade(?:\s*(?:in|out))?|sync|offset|timing)\b/i,
-  /\b(?:speed\s+up|slow\s+down|mute|unmute|louder|quieter|fade\s+in|fade\s+out|re-?sync)\s+(?:the\s+)?(?:voice(?:\s*over)?|narrator|audio)\b/i,
-  /\bmake\s+(?:the\s+)?(?:voice(?:\s*over)?|narrator|audio)\s+(?:a\s+bit\s+|slightly\s+|much\s+)?(?:faster|slower|louder|quieter|softer)\b/i,
-  /\b(?:change|switch|pick|choose|select|use)\s+(?:a\s+|an\s+|the\s+|another\s+|different\s+)?(?:[\w'-]+\s+){0,2}(?:voice|narrator|elevenlabs\s+voice)\b/i,
-  /(?:ভয়েস|ভয়েস|কণ্ঠ).*(?:স্পিড|গতি|ভলিউম|সাউন্ড|ফেড|সিঙ্ক|পাল্টা|বদলা)/,
 ];
 
 const UNSUPPORTED_TEXT_MSG =
@@ -103,18 +87,58 @@ export function sanitizeEditIntent(intent: EditIntent): EditIntent {
           })),
         }
       : {}),
+    ...(intent.understanding !== undefined
+      ? (() => {
+          const u = stripControlAndAngles(intent.understanding).slice(
+            0,
+            EDIT_LIMITS.maxUnderstandingChars
+          );
+          return u ? { understanding: u } : {};
+        })()
+      : {}),
+    ...(intent.plan
+      ? (() => {
+          const p = intent.plan
+            .map((step) => stripControlAndAngles(step).slice(0, EDIT_LIMITS.maxPlanStepChars))
+            .filter(Boolean)
+            .slice(0, EDIT_LIMITS.maxPlanSteps);
+          return p.length > 0 ? { plan: p } : {};
+        })()
+      : {}),
+    ...(intent.ideas
+      ? (() => {
+          const seen = new Set<string>();
+          const filtered: string[] = [];
+          for (const rawIdea of intent.ideas) {
+            const cleanIdea = stripControlAndAngles(rawIdea)
+              .slice(0, EDIT_LIMITS.maxIdeaChars)
+              .trim();
+            if (!cleanIdea) continue;
+            if (detectUnsupportedEditRequest(cleanIdea) !== null) continue;
+            const norm = cleanIdea.toLowerCase();
+            if (seen.has(norm)) continue;
+            seen.add(norm);
+            filtered.push(cleanIdea);
+            if (filtered.length >= EDIT_LIMITS.maxIdeas) break;
+          }
+          return filtered.length > 0 ? { ideas: filtered } : {};
+        })()
+      : {}),
+    ...(intent.language !== undefined
+      ? (() => {
+          const lang = stripControlAndAngles(intent.language).toLowerCase().slice(0, 12);
+          return /^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$/.test(lang) ? { language: lang } : {};
+        })()
+      : {}),
   };
 }
 
 /**
- * Pure pre-check used both for quick request classification and suggestion chip safety.
- * Returns a plain-English unsupported explanation if the request asks for disallowed features
- * or manual Editor tools gated by AI_ACCESS.
+ * Pure pre-check used both for quick request classification and suggestion safety.
+ * Returns a plain-English unsupported explanation only for disallowed product rules
+ * (text overlays/logos, music/SFX, non-9:16 aspect ratios).
  */
-export function detectUnsupportedEditRequest(
-  text: string,
-  access: AiAccessConfig = AI_ACCESS
-): string | null {
+export function detectUnsupportedEditRequest(text: string): string | null {
   const clean = stripControlAndAngles(text);
   if (!clean) return null;
 
@@ -126,16 +150,6 @@ export function detectUnsupportedEditRequest(
   }
   for (const pat of ASPECT_RATIO_RE) {
     if (pat.test(clean)) return UNSUPPORTED_ASPECT_MSG;
-  }
-  if (!access.captions) {
-    for (const pat of CAPTION_MANUAL_RE) {
-      if (pat.test(clean)) return blockedAreaHint('captions');
-    }
-  }
-  if (!access.voiceSettings) {
-    for (const pat of VOICE_MANUAL_RE) {
-      if (pat.test(clean)) return blockedAreaHint('voiceSettings');
-    }
   }
   return null;
 }
@@ -202,48 +216,4 @@ export function preserveManualSettingsAfterAiEdit(
       ? { audio: { ...nextSpec.audio, voice: mergedVoice } }
       : {}),
   };
-}
-
-export interface EditSuggestionChip {
-  id: string;
-  label: string;
-  prompt: string;
-}
-
-export function buildEditSuggestionChips(input: {
-  plan: VideoPlan;
-  voiceMode: VoiceChoiceMode;
-  elevenConnected: boolean;
-}): EditSuggestionChip[] {
-  const chips: EditSuggestionChip[] = [];
-
-  if (input.plan.beats.length >= 2) {
-    chips.push({
-      id: 'redo-scene-2',
-      label: 'Redo scene 2',
-      prompt: 'Redo scene 2 with a stronger camera angle and richer motion',
-    });
-  } else if (input.plan.beats.length === 1) {
-    chips.push({
-      id: 'redo-scene-1',
-      label: 'Redo scene 1',
-      prompt: 'Redo scene 1 with a stronger camera angle',
-    });
-  }
-
-  chips.push({
-    id: 'shorter-hook',
-    label: 'Make opening punchier',
-    prompt: 'Make scene 1 more energetic and punchy',
-  });
-
-  chips.push({
-    id: 'brighter-look',
-    label: 'Make everything brighter',
-    prompt: 'Make everything brighter and crisper',
-  });
-
-  return chips
-    .filter((chip) => detectUnsupportedEditRequest(chip.prompt) === null)
-    .slice(0, 3);
 }

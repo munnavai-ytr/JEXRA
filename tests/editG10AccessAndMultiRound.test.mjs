@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AI_ACCESS,
-  blockedAreaHint,
   buildChangePlan,
   buildEditContext,
   buildEditRoutePrompts,
@@ -91,8 +90,8 @@ function makeContext(plan, spec) {
 }
 
 test('G10 limits, prompt version, and director redo prompt updates match contract', () => {
-  assert.equal(EDIT_PROMPT_VERSION, 3);
-  assert.equal(ROUTE_MAX_TOKENS, 1500);
+  assert.equal(EDIT_PROMPT_VERSION, 4);
+  assert.equal(ROUTE_MAX_TOKENS, 2200);
   assert.equal(DEFAULT_MAX_CLARIFY_ROUNDS, 3);
   assert.equal(EDIT_LIMITS.maxSceneIds, PLAN_LIMITS.maxBeats);
   assert.equal(EDIT_LIMITS.maxInstructionChars, 600);
@@ -121,68 +120,50 @@ test('G10 limits, prompt version, and director redo prompt updates match contrac
   assert.ok(redoPrompt.user.length > 400);
 });
 
-test('AI_ACCESS central switch gates captions and voiceSettings cleanly and re-enables on flip', () => {
+test('AI Edit handles captions, voice settings, and repair cleanly without mentioning Editor tools', async () => {
   assert.deepEqual(AI_ACCESS, { captions: false, voiceSettings: false });
   assert.equal(isEditActionAllowed('redo_scenes'), true);
   assert.equal(isEditActionAllowed('patch_spec'), true);
   assert.equal(isEditActionAllowed('global_look'), true);
   assert.equal(isEditActionAllowed('rewrite_narration'), true);
   assert.equal(isEditActionAllowed('plan_change'), true);
+  assert.equal(isEditActionAllowed('voice_settings'), true);
   assert.equal(isEditActionAllowed('caption_edit'), false);
   assert.equal(isEditActionAllowed('caption_add'), false);
-  assert.equal(isEditActionAllowed('voice_settings'), false);
 
   assert.equal(
     isEditActionAllowed('caption_edit', { captions: true, voiceSettings: false }),
     true
   );
-  assert.equal(
-    isEditActionAllowed('voice_settings', { captions: false, voiceSettings: true }),
-    true
-  );
 
-  // Router prompt hides blocked actions when false and exposes when true
+  // Router prompt teaches AI caption/voice ops + thinking/plan/ideas and never mentions Editor tools
   const defaultPrompt = buildEditRouterSystemPrompt();
-  assert.equal(defaultPrompt.includes('"voice_settings"'), false);
-  assert.equal(defaultPrompt.includes('"caption_edit"'), false);
-  assert.match(defaultPrompt, /MANUAL TOOLS BOUNDARY/);
+  assert.equal(defaultPrompt.includes('"voice_settings"'), true);
+  assert.equal(defaultPrompt.includes('set_caption_style'), true);
+  assert.equal(defaultPrompt.includes('set_caption_look'), true);
+  assert.equal(defaultPrompt.includes('set_voice_volume'), true);
+  assert.equal(defaultPrompt.includes('set_voice_fade'), true);
+  assert.equal(defaultPrompt.includes('"understanding"'), true);
+  assert.equal(defaultPrompt.includes('"plan"'), true);
+  assert.equal(defaultPrompt.includes('"ideas"'), true);
+  assert.equal(defaultPrompt.includes('MANUAL TOOLS BOUNDARY'), false);
+  assert.equal(/captions tool|voice tool/i.test(defaultPrompt), false);
   assert.match(defaultPrompt, /Keep everything the user did not mention exactly as it is/);
   assert.match(defaultPrompt, /SAME language as the user's request/);
 
-  const unlockedPrompt = buildEditRouterSystemPrompt({ captions: true, voiceSettings: true });
-  assert.equal(unlockedPrompt.includes('"voice_settings"'), true);
-  assert.equal(unlockedPrompt.includes('"caption_edit"'), true);
-
-  // Precheck blocks manual tools with 0 LLM calls by default, allows when unlocked
-  assert.equal(
-    detectUnsupportedEditRequest('Change caption font and make subtitles yellow'),
-    blockedAreaHint('captions')
-  );
-  assert.equal(
-    detectUnsupportedEditRequest('Make the voice a bit faster'),
-    blockedAreaHint('voiceSettings')
-  );
-  assert.equal(
-    detectUnsupportedEditRequest('Change caption font', { captions: true, voiceSettings: false }),
-    null
-  );
-  assert.equal(
-    detectUnsupportedEditRequest('Make the voice a bit faster', { captions: false, voiceSettings: true }),
-    null
-  );
-  // Narration wording edits stay allowed
+  // Precheck allows captions & voice requests cleanly
+  assert.equal(detectUnsupportedEditRequest('Change caption font and make subtitles yellow'), null);
+  assert.equal(detectUnsupportedEditRequest('Make the voice a bit faster'), null);
   assert.equal(detectUnsupportedEditRequest('Rewrite scene 2 narration to be punchier'), null);
-});
 
-test('routeEdit repairs blocked manual action once and returns friendly Editor hint if model repeats it', async () => {
   const plan = makePlan(3);
   const spec = makeSpec(3);
   const ctx = makeContext(plan, spec);
 
-  // Attempt 1 tries voice_settings, repair succeeds with rewrite_narration
+  // Attempt 1 tries dormant caption_edit -> repair succeeds with patch_spec set_caption_style
   let call = 0;
   const repairedRes = await routeEdit(
-    'Make scene 2 shorter',
+    'Make captions yellow',
     ctx,
     {
       llm: {
@@ -191,21 +172,21 @@ test('routeEdit repairs blocked manual action once and returns friendly Editor h
           if (call === 1) {
             return {
               text: JSON.stringify({
-                action: 'voice_settings',
+                action: 'caption_edit',
                 sceneIds: [],
-                instruction: 'Speed up voice',
-                voice: { speed: 1.2, regenerate: true },
-                summary: 'Speed up voice',
+                instruction: 'Yellow captions',
+                captions: [{ op: 'style', preset: 'xl-yellow-lower' }],
+                summary: 'Make captions yellow',
               }),
             };
           }
           return {
             text: JSON.stringify({
-              action: 'rewrite_narration',
-              sceneIds: ['b2'],
-              instruction: 'Shorten scene 2 line',
-              narration: [{ beatId: 'b2', text: 'Quick crisp line two.' }],
-              summary: 'Make scene 2 shorter',
+              action: 'patch_spec',
+              sceneIds: [],
+              instruction: 'Set caption preset',
+              ops: [{ op: 'set_caption_style', preset: 'xl-yellow-lower' }],
+              summary: 'Make captions yellow',
             }),
           };
         },
@@ -213,11 +194,11 @@ test('routeEdit repairs blocked manual action once and returns friendly Editor h
     }
   );
   assert.equal(repairedRes.calls, 2);
-  assert.equal(repairedRes.intent.action, 'rewrite_narration');
+  assert.equal(repairedRes.intent.action, 'patch_spec');
 
-  // Attempt 1 & 2 both return caption_edit -> returns friendly Editor hint
-  const stillBlocked = await routeEdit(
-    'Tweak something',
+  // Repeated dormant caption_edit falls back to unsupported with no Editor tool pointers
+  const stillDormant = await routeEdit(
+    'Change individual caption timings',
     ctx,
     {
       llm: {
@@ -226,18 +207,18 @@ test('routeEdit repairs blocked manual action once and returns friendly Editor h
             text: JSON.stringify({
               action: 'caption_edit',
               sceneIds: [],
-              instruction: 'Yellow captions',
-              captions: [{ op: 'style', style: { color: 'yellow' } }],
-              summary: 'Yellow captions',
+              instruction: 'Shift word timing',
+              captions: [{ op: 'mode', mode: 'words' }],
+              summary: 'Shift captions',
             }),
           };
         },
       },
     }
   );
-  assert.equal(stillBlocked.calls, 2);
-  assert.equal(stillBlocked.intent.action, 'unsupported');
-  assert.equal(stillBlocked.intent.reason, blockedAreaHint('captions'));
+  assert.equal(stillDormant.calls, 2);
+  assert.equal(stillDormant.intent.action, 'unsupported');
+  assert.equal(/captions tool|voice tool|in the editor/i.test(stillDormant.intent.reason ?? ''), false);
 });
 
 test('routeEdit supports 3 clarification rounds and forbids round 4, neutralizing CLARIFY_ANSWERS tags', async () => {

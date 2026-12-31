@@ -54,8 +54,10 @@ import {
   createEditHistoryBuffer,
   DEFAULT_MAX_CLARIFY_ROUNDS,
   EDIT_LIMITS,
+  generateEditIdeas,
   getPreservedAssetIdsFromHistory,
   isNoopChange,
+  needsApproval,
   popLastEditRedoSnapshot,
   popLastEditSnapshot,
   preserveManualSettingsAfterAiEdit,
@@ -188,6 +190,8 @@ type ActiveEditContext = {
   seek?: boolean;
   coalesceKey?: string;
   undoLabel?: string;
+  costLine?: string;
+  autoApplied?: boolean;
   snapshotPushed: boolean;
   completedSteps: number;
 };
@@ -252,6 +256,16 @@ function deriveChangeLogMeta(
   if (intent.action === 'rewrite_narration') {
     const firstId = changePlan.firstChangedBeatId ?? intent.narration?.[0]?.beatId;
     return { kind: 'voice', range: computeSceneRange(videoPlan, spec, firstId) };
+  }
+  if (intent.action === 'patch_spec' && intent.ops && intent.ops.length > 0) {
+    const allCaptions = intent.ops.every(
+      (o) => o.op === 'set_caption_style' || o.op === 'set_caption_look'
+    );
+    if (allCaptions) return { kind: 'caption' };
+    const allVoice = intent.ops.every(
+      (o) => o.op === 'set_voice_volume' || o.op === 'set_voice_fade'
+    );
+    if (allVoice) return { kind: 'voice' };
   }
   if (intent.action === 'plan_change') {
     return { kind: 'plan' };
@@ -485,12 +499,27 @@ async function runChangeSheetSteps(params: {
       const patchMap = new Map(
         (ctx.intent.narration ?? []).map((p) => [p.beatId, p.text.trim()])
       );
-      const nextPlan: VideoPlan = {
+      let nextPlan: VideoPlan = {
         ...currentPlan,
         beats: currentPlan.beats.map((b) =>
           patchMap.has(b.id) ? { ...b, narration: patchMap.get(b.id)! } : b
         ),
       };
+      if (ctx.intent.language) {
+        nextPlan = { ...nextPlan, language: ctx.intent.language };
+      } else {
+        const script = buildNarrationScript(nextPlan.beats);
+        const detected = detectLanguage(script, nextPlan.language);
+        if (detected.detectedFromScript && detected.code !== nextPlan.language) {
+          nextPlan = { ...nextPlan, language: detected.code };
+        }
+      }
+      if (ctx.intent.switchToAiVoice && fromPlanVoice(nextPlan.needs.voice) === 'upload') {
+        nextPlan = {
+          ...nextPlan,
+          needs: { ...nextPlan.needs, voice: 'tts' },
+        };
+      }
       currentPlan = nextPlan;
       onPlanUpdate(nextPlan);
 
@@ -2893,6 +2922,8 @@ export function NewProjectView() {
     [elevenMeta, aiVoiceSpeed, registry]
   );
 
+  const handleApplyChangeSheetRef = useRef<() => Promise<void>>(async () => {});
+
   const handleAskAiEdit = useCallback(
     async (requestText: string, clarifyHistoryArg?: ClarifyTurn[], fixContext?: FixContext) => {
       const currentSpec = builtSpecRef.current;
@@ -2927,6 +2958,10 @@ export function NewProjectView() {
           currentPlan.language
         );
         const langVoice = elevenMeta.voiceByLanguage[detected.code.toLowerCase()];
+        const availableVoices = (elevenMeta.voicesCache ?? []).map((v) => ({
+          id: v.voice_id,
+          name: v.name,
+        }));
         const context = buildEditContext(
           currentPlan,
           currentSpec,
@@ -2935,6 +2970,7 @@ export function NewProjectView() {
             language: currentPlan.language,
             speed: aiVoiceSpeed,
             voiceName: langVoice?.voiceName,
+            availableVoices,
             hasPack: Boolean(state.packSnapshot),
             packName: state.packSnapshot?.name,
           },
@@ -2986,6 +3022,7 @@ export function NewProjectView() {
             requestText,
             question: result.intent.question || 'Which change did you mean?',
             options: result.intent.options ?? [],
+            understanding: result.intent.understanding,
           });
           return;
         }
@@ -2995,23 +3032,6 @@ export function NewProjectView() {
           buildCurrentChangePlanState(currentPlan, currentSpec)
         );
         const destructive = result.intent.action === 'plan_change';
-        activeEditRef.current = {
-          requestText,
-          clarifyHistory: history,
-          fixContext,
-          intent: result.intent,
-          plan,
-          destructive,
-          snapshotPushed: false,
-          completedSteps: 0,
-        };
-        setChangeSheet({
-          phase: 'confirm',
-          requestText,
-          intent: result.intent,
-          plan,
-          destructive,
-        });
         const aiText = plan.aiCallsText.trim();
         const voiceText = plan.voiceCostText.trim();
         const costLine =
@@ -3020,27 +3040,70 @@ export function NewProjectView() {
             : aiText
               ? `${aiText} · ${voiceText}`
               : voiceText;
+        const shouldConfirm = needsApproval(plan);
+        const willAutoApply =
+          !plan.blocked && result.intent.action !== 'unsupported' && !shouldConfirm;
+
+        activeEditRef.current = {
+          requestText,
+          clarifyHistory: history,
+          fixContext,
+          intent: result.intent,
+          plan,
+          destructive,
+          costLine,
+          autoApplied: willAutoApply,
+          snapshotPushed: false,
+          completedSteps: 0,
+        };
+
         if (result.intent.action === 'unsupported') {
+          setChangeSheet({
+            phase: 'confirm',
+            requestText,
+            intent: result.intent,
+            plan,
+            destructive,
+          });
           emitEditEvent({
             type: 'unsupported',
             reason:
               plan.blockedReason ||
               result.intent.reason ||
               "I can't make that change here yet.",
+            ideas: result.intent.ideas,
           });
         } else if (plan.blocked) {
+          setChangeSheet({
+            phase: 'confirm',
+            requestText,
+            intent: result.intent,
+            plan,
+            destructive,
+          });
           if (plan.title === 'Nothing changed') {
             emitEditEvent({
               type: 'noop',
               reason: plan.blockedReason || 'the video already matches that request.',
+              ideas: result.intent.ideas,
             });
           } else {
             emitEditEvent({
               type: 'blocked',
               reason: plan.blockedReason || plan.summaryLine,
+              ideas: result.intent.ideas,
             });
           }
+        } else if (willAutoApply) {
+          await handleApplyChangeSheetRef.current();
         } else {
+          setChangeSheet({
+            phase: 'confirm',
+            requestText,
+            intent: result.intent,
+            plan,
+            destructive,
+          });
           emitEditEvent({
             type: 'confirm',
             requestText,
@@ -3050,6 +3113,8 @@ export function NewProjectView() {
             costLine,
             warnings: plan.warnings,
             destructive,
+            understanding: result.intent.understanding,
+            ideas: result.intent.ideas,
           });
         }
       } catch (err) {
@@ -3113,12 +3178,59 @@ export function NewProjectView() {
       state.plan,
       state.packSnapshot,
       elevenMeta.voiceByLanguage,
+      elevenMeta.voicesCache,
       aiVoiceSpeed,
       activeKeyId,
       activeModel,
       buildCurrentChangePlanState,
       addToast,
       emitEditEvent,
+    ]
+  );
+
+  const handleGenerateStarterEditIdeas = useCallback(
+    async (signal: AbortSignal): Promise<string[]> => {
+      const currentSpec = builtSpecRef.current;
+      const currentPlan = state.plan;
+      if (!currentSpec || !currentPlan || signal.aborted) return [];
+      try {
+        const adapter = await createPlanLlmAdapter({ purpose: 'revise' });
+        if (signal.aborted) return [];
+        const voiceMode = fromPlanVoice(currentPlan.needs.voice);
+        const detected = detectLanguage(
+          buildNarrationScript(currentPlan.beats),
+          currentPlan.language
+        );
+        const langVoice = elevenMeta.voiceByLanguage[detected.code.toLowerCase()];
+        const availableVoices = (elevenMeta.voicesCache ?? []).map((v) => ({
+          id: v.voice_id,
+          name: v.name,
+        }));
+        const context = buildEditContext(currentPlan, currentSpec, {
+          mode: voiceMode,
+          language: currentPlan.language,
+          speed: aiVoiceSpeed,
+          voiceName: langVoice?.voiceName,
+          availableVoices,
+          hasPack: Boolean(state.packSnapshot),
+          packName: state.packSnapshot?.name,
+        });
+        return await generateEditIdeas({
+          context,
+          language: currentPlan.language,
+          llm: adapter.llm,
+          signal,
+        });
+      } catch {
+        return [];
+      }
+    },
+    [
+      state.plan,
+      state.packSnapshot,
+      elevenMeta.voiceByLanguage,
+      elevenMeta.voicesCache,
+      aiVoiceSpeed,
     ]
   );
 
@@ -3452,7 +3564,11 @@ export function NewProjectView() {
       if (activeEditRef.current === ctx) {
         activeEditRef.current = null;
       }
-      if (ctx.seek !== false) {
+      const hasBeatTarget = Boolean(ctx.plan.firstChangedBeatId);
+      if (
+        ctx.seek !== false &&
+        !(ctx.intent.action === 'patch_spec' && !hasBeatTarget)
+      ) {
         seekNonceRef.current += 1;
         setPreviewSeekRequest({
           beatId: ctx.plan.firstChangedBeatId ?? outcome.lastPlan.beats[0]?.id ?? '',
@@ -3479,6 +3595,13 @@ export function NewProjectView() {
           type: 'applied',
           title: ctx.plan.title,
           undoable: ctx.snapshotPushed,
+          autoApplied: ctx.autoApplied,
+          understanding: ctx.intent.understanding,
+          summary: ctx.plan.summaryLine,
+          steps: ctx.plan.steps,
+          costLine: ctx.costLine,
+          warnings: ctx.plan.warnings,
+          ideas: ctx.intent.ideas,
         });
       }
     } catch (err) {
@@ -3575,6 +3698,10 @@ export function NewProjectView() {
     addToast,
     emitEditEvent,
   ]);
+
+  useEffect(() => {
+    handleApplyChangeSheetRef.current = handleApplyChangeSheet;
+  }, [handleApplyChangeSheet]);
 
   const handleApplyCaptionOpsQuiet = useCallback(
     (
@@ -4547,6 +4674,7 @@ export function NewProjectView() {
           onEditPlan={() => dispatch({ type: 'GO_TO_STEP', step: 'plan' })}
           onNewIdea={handleStartNew}
           projectScopeId={currentVoiceScopeId}
+          onGenerateStarterEditIdeas={handleGenerateStarterEditIdeas}
           onRegisterEditEventListener={registerEditEventListener}
         />
       )}

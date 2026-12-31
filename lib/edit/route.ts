@@ -2,7 +2,6 @@ import { parsePlanJson } from '@/lib/engine/plan';
 import type { PlanLlm } from '@/lib/engine/plan';
 import {
   AI_ACCESS,
-  blockedAreaHint,
   getBlockedActionArea,
   type AiAccessConfig,
   type BlockedAiEditArea,
@@ -26,7 +25,7 @@ import {
   validateEditIntentIds,
 } from './types';
 
-export const ROUTE_MAX_TOKENS = 1500;
+export const ROUTE_MAX_TOKENS = 2200;
 export const ROUTE_TEMPERATURE = 0.2;
 export const DEFAULT_MAX_CLARIFY_ROUNDS = 3;
 
@@ -91,7 +90,7 @@ function evaluateRouteReply(
   const blockedArea = getBlockedActionArea(clean.action, access) ?? undefined;
   if (blockedArea) {
     issues.push(
-      `Action "${clean.action}" belongs to manual Editor tools (${blockedArea}); do not output it. Choose another action or return "unsupported".`
+      `Action "${clean.action}" is not supported directly; use patch_spec (set_caption_style / set_caption_look) for caption appearance or rewrite_narration for caption wording.`
     );
   }
 
@@ -148,10 +147,10 @@ export async function routeEdit(
     };
   }
 
-  let preBlocked = detectUnsupportedEditRequest(trimmed, access);
+  let preBlocked = detectUnsupportedEditRequest(trimmed);
   if (!preBlocked) {
     for (const turn of history) {
-      preBlocked = detectUnsupportedEditRequest(turn.answer, access);
+      preBlocked = detectUnsupportedEditRequest(turn.answer);
       if (preBlocked) break;
     }
   }
@@ -242,7 +241,10 @@ export async function routeEdit(
     }
     if (rechecked.blockedArea) {
       return {
-        intent: buildUnsupportedIntent(blockedAreaHint(rechecked.blockedArea), trimmed),
+        intent: buildUnsupportedIntent(
+          'Tell me whether you want to change caption look or rewrite the wording.',
+          trimmed
+        ),
         calls: 2,
         precheckBlocked: false,
       };
@@ -251,7 +253,10 @@ export async function routeEdit(
 
   if (firstBlockedArea) {
     return {
-      intent: buildUnsupportedIntent(blockedAreaHint(firstBlockedArea), trimmed),
+      intent: buildUnsupportedIntent(
+        'Tell me whether you want to change caption look or rewrite the wording.',
+        trimmed
+      ),
       calls: 2,
       precheckBlocked: false,
     };

@@ -1,5 +1,12 @@
 import { z } from 'zod';
 import {
+  CAPTION_ANIM_SPEED_MAX,
+  CAPTION_ANIM_SPEED_MIN,
+  CaptionAnimOutSchema,
+  CaptionAnimSchema,
+  CaptionBoxSchema,
+  CaptionFontSchema,
+  CaptionOutlineSchema,
   ENGINE_LIMITS,
   HEX_REGEX,
   SPEC_BOUNDS,
@@ -13,6 +20,14 @@ import {
 } from '@/lib/engine';
 import { lintDirectedScene } from '@/lib/engine/director';
 import type { VideoPlan } from '@/lib/engine/plan';
+import {
+  CAPTION_COLORS,
+  CAPTION_POSITIONS,
+  CAPTION_SIZES,
+  MAX_CAPTION_STYLE_ID_LEN,
+} from '@/lib/render3d/captions';
+import { applyAiCaptionLook, applyAiCaptionStyle } from './aiCaptionOps';
+import { applyAiVoiceFade, applyAiVoiceVolume } from './aiVoiceOps';
 
 export const MAX_PATCH_OPS = 12;
 
@@ -170,6 +185,58 @@ export const PatchOpSchema = z.discriminatedUnion('op', [
       op: z.literal('set_transition'),
       sceneId: z.string().min(1).max(64),
       type: z.enum(TRANSITION_TYPES),
+    })
+    .strict(),
+  z
+    .object({
+      op: z.literal('set_caption_style'),
+      sceneId: z.string().min(1).max(64).optional(),
+      mode: z.enum(['none', 'words']).optional(),
+      preset: z.string().min(1).max(MAX_CAPTION_STYLE_ID_LEN).optional(),
+      size: z.enum(CAPTION_SIZES).optional(),
+      color: z.enum(CAPTION_COLORS).optional(),
+      position: z.enum(CAPTION_POSITIONS).optional(),
+      sizeDelta: z
+        .union([z.literal(-2), z.literal(-1), z.literal(1), z.literal(2)])
+        .optional(),
+    })
+    .strict(),
+  z
+    .object({
+      op: z.literal('set_caption_look'),
+      sceneId: z.string().min(1).max(64).optional(),
+      font: CaptionFontSchema.optional(),
+      anim: CaptionAnimSchema.optional(),
+      animOut: CaptionAnimOutSchema.optional(),
+      animSpeed: FiniteNum.min(CAPTION_ANIM_SPEED_MIN)
+        .max(CAPTION_ANIM_SPEED_MAX)
+        .optional(),
+      outline: CaptionOutlineSchema.optional(),
+      box: CaptionBoxSchema.optional(),
+      dx: FiniteNum.min(-0.45).max(0.45).optional(),
+      dy: FiniteNum.min(-0.45).max(0.45).optional(),
+      zoom: FiniteNum.min(0.5).max(2.0).optional(),
+      rotate: FiniteNum.min(-180).max(180).optional(),
+      reset: z
+        .array(z.enum(['font', 'anim', 'animOut', 'animSpeed', 'outline', 'box', 'basic']))
+        .max(7)
+        .optional(),
+    })
+    .strict(),
+  z
+    .object({
+      op: z.literal('set_voice_volume'),
+      sceneId: z.string().min(1).max(64).optional(),
+      gain: FiniteNum.min(0).max(SPEC_BOUNDS.voiceGainMax).optional(),
+      delta: FiniteNum.min(-SPEC_BOUNDS.voiceGainMax).max(SPEC_BOUNDS.voiceGainMax).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      op: z.literal('set_voice_fade'),
+      sceneId: z.string().min(1).max(64).optional(),
+      fadeInSec: FiniteNum.min(0).max(SPEC_BOUNDS.voiceFadeMax).optional(),
+      fadeOutSec: FiniteNum.min(0).max(SPEC_BOUNDS.voiceFadeMax).optional(),
     })
     .strict(),
 ]);
@@ -439,8 +506,9 @@ function sceneHumanLabel(sceneIdOrAll: string, spec: VideoSpec, plan?: VideoPlan
 }
 
 export function describePatchOp(op: PatchOp, spec: VideoSpec, plan?: VideoPlan): string {
-  const sLabel = sceneHumanLabel(op.sceneId, spec, plan);
-  const scene = resolveTargetScenes(spec, op.sceneId)[0];
+  const targetSceneId = op.sceneId ?? 'all';
+  const sLabel = sceneHumanLabel(targetSceneId, spec, plan);
+  const scene = resolveTargetScenes(spec, targetSceneId)[0];
   const nodeName =
     scene && 'nodeId' in op && op.nodeId
       ? (() => {
@@ -487,7 +555,53 @@ export function describePatchOp(op: PatchOp, spec: VideoSpec, plan?: VideoPlan):
     }
     case 'set_transition':
       return `Set transition to ${op.type} on ${sLabel}`;
+    case 'set_caption_style': {
+      const res = applyAiCaptionStyle(spec.captions, toCaptionStyleInput(op));
+      return res.ok ? res.label : 'Update caption style';
+    }
+    case 'set_caption_look': {
+      const res = applyAiCaptionLook(spec.captions, toCaptionLookInput(op));
+      return res.ok ? res.label : 'Update caption look';
+    }
+    case 'set_voice_volume': {
+      const res = applyAiVoiceVolume(spec, { gain: op.gain, delta: op.delta });
+      return res.ok ? res.label : 'Adjust voice volume';
+    }
+    case 'set_voice_fade': {
+      const res = applyAiVoiceFade(spec, {
+        fadeInSec: op.fadeInSec,
+        fadeOutSec: op.fadeOutSec,
+      });
+      return res.ok ? res.label : 'Adjust voice fade';
+    }
   }
+}
+
+function toCaptionStyleInput(op: Extract<PatchOp, { op: 'set_caption_style' }>) {
+  return {
+    ...(op.mode !== undefined ? { mode: op.mode } : {}),
+    ...(op.preset !== undefined ? { preset: op.preset } : {}),
+    ...(op.size !== undefined ? { size: op.size } : {}),
+    ...(op.color !== undefined ? { color: op.color } : {}),
+    ...(op.position !== undefined ? { position: op.position } : {}),
+    ...(op.sizeDelta !== undefined ? { sizeDelta: op.sizeDelta } : {}),
+  };
+}
+
+function toCaptionLookInput(op: Extract<PatchOp, { op: 'set_caption_look' }>) {
+  return {
+    ...(op.font !== undefined ? { font: op.font } : {}),
+    ...(op.anim !== undefined ? { anim: op.anim } : {}),
+    ...(op.animOut !== undefined ? { animOut: op.animOut } : {}),
+    ...(op.animSpeed !== undefined ? { animSpeed: op.animSpeed } : {}),
+    ...(op.outline !== undefined ? { outline: op.outline } : {}),
+    ...(op.box !== undefined ? { box: op.box } : {}),
+    ...(op.dx !== undefined ? { dx: op.dx } : {}),
+    ...(op.dy !== undefined ? { dy: op.dy } : {}),
+    ...(op.zoom !== undefined ? { zoom: op.zoom } : {}),
+    ...(op.rotate !== undefined ? { rotate: op.rotate } : {}),
+    ...(op.reset !== undefined ? { reset: op.reset } : {}),
+  };
 }
 
 function makeCopyId(baseId: string, existingIds: Set<string>): string {
@@ -517,6 +631,41 @@ function applySingleOp(
   op: PatchOp,
   touched: Set<string>
 ): { ok: true; label: string } | { ok: false; reason: string } {
+  if (op.op === 'set_caption_style') {
+    const res = applyAiCaptionStyle(draft.captions, toCaptionStyleInput(op));
+    if (!res.ok) return { ok: false, reason: res.error };
+    if (!res.changed) return { ok: false, reason: res.label };
+    draft.captions = res.captions;
+    return { ok: true, label: res.label };
+  }
+
+  if (op.op === 'set_caption_look') {
+    const res = applyAiCaptionLook(draft.captions, toCaptionLookInput(op));
+    if (!res.ok) return { ok: false, reason: res.error };
+    if (!res.changed) return { ok: false, reason: res.label };
+    draft.captions = res.captions;
+    return { ok: true, label: res.label };
+  }
+
+  if (op.op === 'set_voice_volume') {
+    const res = applyAiVoiceVolume(draft, { gain: op.gain, delta: op.delta });
+    if (!res.ok) return { ok: false, reason: res.error };
+    if (!res.changed) return { ok: false, reason: res.label };
+    draft.audio = res.spec.audio;
+    return { ok: true, label: res.label };
+  }
+
+  if (op.op === 'set_voice_fade') {
+    const res = applyAiVoiceFade(draft, {
+      fadeInSec: op.fadeInSec,
+      fadeOutSec: op.fadeOutSec,
+    });
+    if (!res.ok) return { ok: false, reason: res.error };
+    if (!res.changed) return { ok: false, reason: res.label };
+    draft.audio = res.spec.audio;
+    return { ok: true, label: res.label };
+  }
+
   const targets = resolveTargetScenes(draft, op.sceneId);
   if (targets.length === 0) {
     return { ok: false, reason: `Scene "${op.sceneId}" was not found.` };
