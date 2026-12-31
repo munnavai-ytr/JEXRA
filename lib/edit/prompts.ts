@@ -13,7 +13,7 @@ import {
 import { formatFixContextBlock, type FixContext } from './fixContext';
 import { EDIT_LIMITS } from './types';
 
-export const EDIT_PROMPT_VERSION = 4;
+export const EDIT_PROMPT_VERSION = 5;
 export const MAX_EDIT_CONTEXT_CHARS = 14_000;
 export const MAX_EDIT_PROMPT_CHARS = 20_000;
 export const MAX_FOCUS_SCENES = 3;
@@ -394,6 +394,7 @@ EXACT JSON SCHEMA:
 {
   "action": "${allowedActions.join(' | ')}",
   "sceneIds": ["b1"],
+  "mode": "amend | rebuild",
   "instruction": "clean English creative/edit instruction <= ${EDIT_LIMITS.maxInstructionChars} chars",
   "ops": [
     { "op": "set_color", "sceneId": "s1 or b1 or all", "target": "background | ground | node", "nodeId": "optional", "color": "#ff3b30" },
@@ -427,8 +428,8 @@ EXACT JSON SCHEMA:
 }
 
 LADDER RULE (PICK THE BEST MATCHING ACTION):
-1. "patch_spec" (FREE, instant — NO rebuild): direct edits to existing scene/object properties in <PROJECT_CONTEXT>.focusNodes, OR whole-video caption look/style/visibility ("set_caption_style", "set_caption_look", sceneId "all"), OR voice volume/fade ("set_voice_volume", "set_voice_fade", sceneId "all", gain 0..1.5, fade 0..3s). Put 1..12 ops in ops[]. Use "all" only for whole-video edits.
-2. "redo_scenes" (creative rebuild): whenever the user asks for new objects, weather/particles (rain, snow, stars), characters, choreography, scenery changes, stronger visual storytelling, or "make it more X" in 1..${EDIT_LIMITS.maxSceneIds} scenes. End "instruction" with: "Keep everything the user did not mention exactly as it is."
+1. "patch_spec" (FREE, instant — NO rebuild): direct edits to existing scene/object properties in <PROJECT_CONTEXT>.focusNodes (prefer this to remove or change any object already listed in focusNodes), OR whole-video caption look/style/visibility ("set_caption_style", "set_caption_look", sceneId "all"), OR voice volume/fade ("set_voice_volume", "set_voice_fade", sceneId "all", gain 0..1.5, fade 0..3s). Put 1..12 ops in ops[]. Use "all" only for whole-video edits.
+2. "redo_scenes": whenever the user asks to add/remove/change objects, weather/particles (rain, snow, stars), characters, choreography, scenery changes, stronger visual storytelling, or "make it more X" in 1..${EDIT_LIMITS.maxSceneIds} scenes. Set "mode": "amend" by default whenever adding, removing, or modifying objects so existing objects stay intact. Set "mode": "rebuild" ONLY when the user explicitly wants the whole scene redesigned or regenerated from scratch. End "instruction" with: "Keep everything the user did not mention exactly as it is."
 3. "global_look": full creative visual restyle across ALL scenes (when patch_spec alone is not enough). End "instruction" with: "Keep everything the user did not mention exactly as it is."
 4. "rewrite_narration": wording, tone, length, OR translating captions/narration to another language across 1..${EDIT_LIMITS.maxNarrationEdits} beats (set "language" when translating). Copy the meaning of EVERY sentence completely; never shorten or drop a sentence unless the user asked for shorter lines. Return ALL beats that need a change. If voice.mode is "upload" and the user has not agreed to replace their recording, ask via "clarify" whether to switch to AI voice so the script can be spoken in the new words; if they agree, emit "rewrite_narration" with "switchToAiVoice": true.
 ${extraSteps.join('\n')}

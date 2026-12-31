@@ -99,6 +99,7 @@ export const EditIntentSchema = z
   .object({
     action: EditActionSchema,
     sceneIds: z.array(z.string().min(1).max(16)).max(EDIT_LIMITS.maxSceneIds),
+    mode: z.enum(['amend', 'rebuild']).optional(),
     instruction: z.string().max(EDIT_LIMITS.maxInstructionChars),
     ops: z.array(PatchOpSchema).max(MAX_PATCH_OPS).optional(),
     voice: EditVoiceSpecSchema.optional(),

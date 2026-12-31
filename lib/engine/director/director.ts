@@ -182,7 +182,7 @@ function isNonTrivialFix(msg: string): boolean {
   return true;
 }
 
-function validateAndLintSingleScene(input: {
+export function validateAndLintSingleScene(input: {
   rawScene: Record<string, unknown>;
   skeletonSpec: VideoSpec;
   sceneSlot: Scene;
@@ -892,6 +892,31 @@ export async function redoScene(
   }
 
   if (!nextScene) {
+    if (opts.onFailure === 'keep') {
+      const unchangedWarning = 'Could not safely rebuild this scene, so nothing was changed.';
+      const directedScene: DirectedScene = {
+        beatId: beat.id,
+        scene: currentScene,
+      };
+      const sceneReport: DirectorSceneReport = {
+        beatId: beat.id,
+        sceneId: currentScene.id,
+        source: 'unchanged',
+        lintWarnings: [],
+        lintErrors,
+        fixed: [],
+        warnings: [unchangedWarning],
+      };
+      return {
+        spec,
+        callsUsed,
+        fixed: [],
+        warnings: [unchangedWarning],
+        lintWarnings: [],
+        sceneReport,
+        directedScene,
+      };
+    }
     nextScene = fallbackScene(beat, sceneIndex, plan, seed + 17);
     source = 'fallback';
     warnings = ['Redo output had errors; used simple scene.'];

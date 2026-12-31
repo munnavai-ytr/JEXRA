@@ -415,6 +415,9 @@ export function PreviewStep({
               undoable: event.undoable,
             });
           }
+          if (event.notice) {
+            editChat.addAiNotice(event.notice.tone, event.notice.text);
+          }
           if (event.ideas && event.ideas.length > 0) {
             setFollowUpIdeas(event.ideas);
           }
@@ -472,6 +475,9 @@ export function PreviewStep({
           break;
         case 'error':
           editChat.markLatestPending({ status: 'failed' });
+          if (event.notice) {
+            editChat.addAiNotice(event.notice.tone, event.notice.text);
+          }
           if (selectionInFlightRef.current) {
             selectionInFlightRef.current = false;
             setSelection(null);

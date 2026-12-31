@@ -6,6 +6,7 @@ import { FileText, Sparkles } from 'lucide-react';
 import {
   alignFromCharTimings,
   alignNarration,
+  amendScene,
   buildEnvelope,
   clearVoice,
   createRegistry,
@@ -55,6 +56,8 @@ import {
   createEditHistoryBuffer,
   DEFAULT_MAX_CLARIFY_ROUNDS,
   EDIT_LIMITS,
+  formatAmendBatchSummary,
+  formatAmendSceneMessage,
   generateEditIdeas,
   getEditMessages,
   getPreservedAssetIdsFromHistory,
@@ -386,6 +389,9 @@ async function runChangeSheetSteps(params: {
   lastSpec: VideoSpec;
   lastMeta: StoredBuildMeta | undefined;
   firstCaptionTime?: number;
+  changedScenes: number;
+  unchangedScenes: number;
+  amendMessages: string[];
 }> {
   const {
     ctx,
@@ -417,6 +423,9 @@ async function runChangeSheetSteps(params: {
   let currentSpec = startSpec;
   let currentMeta = startMeta;
   let firstCaptionTime: number | undefined;
+  let changedScenes = 0;
+  let unchangedScenes = 0;
+  const amendMessages: string[] = [];
   const startIndex = ctx.completedSteps;
   let sceneAdapterCache: Awaited<ReturnType<typeof createPlanLlmAdapter>> | null = null;
 
@@ -450,60 +459,147 @@ async function runChangeSheetSteps(params: {
         redoStepsTotal > 1 ? `Scene ${sceneOrder} of ${redoStepsTotal}…` : step.label
       );
 
-      const res = await redoScene(
-        currentSpec,
-        currentPlan,
-        step.beatId,
-        {
-          llm: sceneAdapter.llm,
-          registry,
-          signal,
-        },
-        {
-          instruction: ctx.intent.instruction || undefined,
-          ...(packSnapshot && packSnapshot.directorSections.length > 0
-            ? { extraPromptSections: packSnapshot.directorSections }
-            : {}),
+      const sceneIndexForMsg = currentPlan.beats.findIndex((b) => b.id === step.beatId);
+      const sceneNumber = sceneIndexForMsg >= 0 ? sceneIndexForMsg + 1 : sceneOrder;
+      const useAmend = step.mode === 'amend';
+
+      if (useAmend) {
+        const res = await amendScene(
+          currentSpec,
+          currentPlan,
+          step.beatId,
+          {
+            llm: sceneAdapter.llm,
+            registry,
+            signal,
+          },
+          {
+            instruction: ctx.intent.instruction || undefined,
+            ...(packSnapshot && packSnapshot.directorSections.length > 0
+              ? { extraPromptSections: packSnapshot.directorSections }
+              : {}),
+          }
+        );
+        if (signal.aborted) break;
+
+        const msg = formatAmendSceneMessage({
+          sceneNumber,
+          addedCount: res.addedIds.length,
+          removedCount: res.removedIds.length,
+          updatedCount: res.updatedIds.length,
+          notes: res.notes,
+          unchanged: res.status === 'unchanged',
+          reason: res.reason,
+          language: currentPlan.language,
+        });
+        amendMessages.push(msg);
+
+        if (res.status === 'unchanged') {
+          unchangedScenes += 1;
+        } else {
+          changedScenes += 1;
+          const nextFallbackIds = (currentMeta?.fallbackBeatIds ?? []).filter(
+            (id) => id !== step.beatId
+          );
+          const nextMeta: StoredBuildMeta = {
+            callsUsed: (currentMeta?.callsUsed ?? 0) + res.callsUsed,
+            maxCalls: (currentMeta?.maxCalls ?? 0) + 2,
+            fixed: Array.from(new Set([...(currentMeta?.fixed ?? []), ...res.fixed])),
+            warnings: Array.from(new Set([...(currentMeta?.warnings ?? []), ...res.warnings])),
+            lintWarnings: res.lintWarnings,
+            fallbackBeatIds: nextFallbackIds,
+            model: sceneAdapter.model ?? activeModel,
+            builtAt: new Date().toISOString(),
+            promptVersion: DIRECTOR_PROMPT_VERSION,
+            ...(currentMeta?.originalDurations ? { originalDurations: currentMeta.originalDurations } : {}),
+            ...(currentMeta?.voiceFileName ? { voiceFileName: currentMeta.voiceFileName } : {}),
+            ...(currentMeta?.voiceConfidence !== undefined
+              ? { voiceConfidence: currentMeta.voiceConfidence }
+              : {}),
+            ...(currentMeta?.voiceSource ? { voiceSource: currentMeta.voiceSource } : {}),
+            ...(currentMeta?.voiceModelId ? { voiceModelId: currentMeta.voiceModelId } : {}),
+            ...(currentMeta?.voiceLanguage ? { voiceLanguage: currentMeta.voiceLanguage } : {}),
+          };
+          currentSpec = res.spec;
+          currentMeta = nextMeta;
+          onSpecMetaUpdate(currentSpec, currentMeta);
+          await persistVoiceProject(currentSpec, currentMeta, {
+            plan: currentPlan,
+            projectId,
+            confirmedAt,
+            changeLog,
+          });
         }
-      );
-      if (signal.aborted) break;
+      } else {
+        const res = await redoScene(
+          currentSpec,
+          currentPlan,
+          step.beatId,
+          {
+            llm: sceneAdapter.llm,
+            registry,
+            signal,
+          },
+          {
+            instruction: ctx.intent.instruction || undefined,
+            onFailure: 'keep',
+            ...(packSnapshot && packSnapshot.directorSections.length > 0
+              ? { extraPromptSections: packSnapshot.directorSections }
+              : {}),
+          }
+        );
+        if (signal.aborted) break;
 
-      const nextFallbackIds =
-        res.sceneReport.source === 'fallback'
-          ? Array.from(new Set([...(currentMeta?.fallbackBeatIds ?? []), step.beatId]))
-          : (currentMeta?.fallbackBeatIds ?? []).filter((id) => id !== step.beatId);
+        if (res.sceneReport.source === 'unchanged') {
+          unchangedScenes += 1;
+          amendMessages.push(
+            formatAmendSceneMessage({
+              sceneNumber,
+              unchanged: true,
+              reason: res.warnings[0],
+              language: currentPlan.language,
+            })
+          );
+        } else {
+          changedScenes += 1;
+          const nextFallbackIds =
+            res.sceneReport.source === 'fallback'
+              ? Array.from(new Set([...(currentMeta?.fallbackBeatIds ?? []), step.beatId]))
+              : (currentMeta?.fallbackBeatIds ?? []).filter((id) => id !== step.beatId);
 
-      const nextMeta: StoredBuildMeta = {
-        callsUsed: (currentMeta?.callsUsed ?? 0) + res.callsUsed,
-        maxCalls: (currentMeta?.maxCalls ?? 0) + 2,
-        fixed: Array.from(new Set([...(currentMeta?.fixed ?? []), ...res.fixed])),
-        warnings: Array.from(new Set([...(currentMeta?.warnings ?? []), ...res.warnings])),
-        lintWarnings: res.lintWarnings,
-        fallbackBeatIds: nextFallbackIds,
-        model: sceneAdapter.model ?? activeModel,
-        builtAt: new Date().toISOString(),
-        promptVersion: DIRECTOR_PROMPT_VERSION,
-        ...(currentMeta?.originalDurations ? { originalDurations: currentMeta.originalDurations } : {}),
-        ...(currentMeta?.voiceFileName ? { voiceFileName: currentMeta.voiceFileName } : {}),
-        ...(currentMeta?.voiceConfidence !== undefined
-          ? { voiceConfidence: currentMeta.voiceConfidence }
-          : {}),
-        ...(currentMeta?.voiceSource ? { voiceSource: currentMeta.voiceSource } : {}),
-        ...(currentMeta?.voiceModelId ? { voiceModelId: currentMeta.voiceModelId } : {}),
-        ...(currentMeta?.voiceLanguage ? { voiceLanguage: currentMeta.voiceLanguage } : {}),
-      };
+          const nextMeta: StoredBuildMeta = {
+            callsUsed: (currentMeta?.callsUsed ?? 0) + res.callsUsed,
+            maxCalls: (currentMeta?.maxCalls ?? 0) + 2,
+            fixed: Array.from(new Set([...(currentMeta?.fixed ?? []), ...res.fixed])),
+            warnings: Array.from(new Set([...(currentMeta?.warnings ?? []), ...res.warnings])),
+            lintWarnings: res.lintWarnings,
+            fallbackBeatIds: nextFallbackIds,
+            model: sceneAdapter.model ?? activeModel,
+            builtAt: new Date().toISOString(),
+            promptVersion: DIRECTOR_PROMPT_VERSION,
+            ...(currentMeta?.originalDurations ? { originalDurations: currentMeta.originalDurations } : {}),
+            ...(currentMeta?.voiceFileName ? { voiceFileName: currentMeta.voiceFileName } : {}),
+            ...(currentMeta?.voiceConfidence !== undefined
+              ? { voiceConfidence: currentMeta.voiceConfidence }
+              : {}),
+            ...(currentMeta?.voiceSource ? { voiceSource: currentMeta.voiceSource } : {}),
+            ...(currentMeta?.voiceModelId ? { voiceModelId: currentMeta.voiceModelId } : {}),
+            ...(currentMeta?.voiceLanguage ? { voiceLanguage: currentMeta.voiceLanguage } : {}),
+          };
 
-      currentSpec = preserveManualSettingsAfterAiEdit(startSpec, res.spec, {
-        preserveCaptionWords: true,
-      });
-      currentMeta = nextMeta;
-      onSpecMetaUpdate(currentSpec, currentMeta);
-      await persistVoiceProject(currentSpec, currentMeta, {
-        plan: currentPlan,
-        projectId,
-        confirmedAt,
-        changeLog,
-      });
+          currentSpec = preserveManualSettingsAfterAiEdit(startSpec, res.spec, {
+            preserveCaptionWords: true,
+          });
+          currentMeta = nextMeta;
+          onSpecMetaUpdate(currentSpec, currentMeta);
+          await persistVoiceProject(currentSpec, currentMeta, {
+            plan: currentPlan,
+            projectId,
+            confirmedAt,
+            changeLog,
+          });
+        }
+      }
     } else if (step.kind === 'rewrite_narration') {
       const patchMap = new Map(
         (ctx.intent.narration ?? []).map((p) => [p.beatId, p.text.trim()])
@@ -788,6 +884,9 @@ async function runChangeSheetSteps(params: {
     lastSpec: currentSpec,
     lastMeta: currentMeta,
     firstCaptionTime,
+    changedScenes,
+    unchangedScenes,
+    amendMessages,
   };
 }
 
@@ -3262,9 +3361,10 @@ export function NewProjectView() {
       const intent: EditIntent = {
         action: 'redo_scenes',
         sceneIds: [beatId],
+        mode: instruction.trim() ? 'amend' : 'rebuild',
         instruction: instruction || 'Refresh this scene with a stronger shot and motion',
         summary: instruction
-          ? `Redo scene: ${instruction}`
+          ? `Change scene: ${instruction}`
           : 'Rebuild selected scene cleanly',
       };
       const plan = buildChangePlan(
@@ -3494,6 +3594,52 @@ export function NewProjectView() {
         return;
       }
 
+      if (
+        outcome.unchangedScenes > 0 &&
+        outcome.changedScenes === 0 &&
+        isNoopChange(
+          { spec: startSpec, plan: startPlan },
+          { spec: outcome.lastSpec, plan: outcome.lastPlan }
+        )
+      ) {
+        const batch = formatAmendBatchSummary(
+          outcome.amendMessages,
+          0,
+          outcome.unchangedScenes,
+          outcome.lastPlan.language
+        );
+        if (ctx.snapshotPushed) {
+          const rollback = popLastEditSnapshot(editHistoryRef.current);
+          editHistoryRef.current = rollback.buffer;
+          setEditHistory(rollback.buffer);
+          ctx.snapshotPushed = false;
+        }
+        if (!ctx.quiet) {
+          setChangeSheet(null);
+          if (ctx.requestText) {
+            setAiEditInput(ctx.requestText);
+          }
+        }
+        if (activeEditRef.current === ctx) {
+          activeEditRef.current = null;
+        }
+        if (ctx.showToast !== false) {
+          addToast({
+            type: 'warning',
+            title: 'Not applied',
+          });
+        }
+        if (!ctx.quiet) {
+          emitEditEvent({
+            type: 'error',
+            message: batch.text,
+            completedSteps: 0,
+            notice: { tone: 'warn', text: batch.text },
+          });
+        }
+        return;
+      }
+
       if (isNoopChange(
         { spec: startSpec, plan: startPlan },
         { spec: outcome.lastSpec, plan: outcome.lastPlan }
@@ -3595,12 +3741,25 @@ export function NewProjectView() {
         });
       }
 
+      const amendSummary =
+        outcome.amendMessages.length > 0
+          ? formatAmendBatchSummary(
+              outcome.amendMessages,
+              outcome.changedScenes,
+              outcome.unchangedScenes,
+              outcome.lastPlan.language
+            )
+          : null;
+
       if (ctx.showToast !== false) {
         addToast({
-          type: 'success',
-          title: ctx.quiet
-            ? `${ctx.requestText || ctx.plan.title}`
-            : `Changed — ${ctx.plan.title}`,
+          type: amendSummary?.status === 'partly_applied' ? 'info' : 'success',
+          title:
+            amendSummary?.status === 'partly_applied'
+              ? `Partly applied — ${ctx.plan.title}`
+              : ctx.quiet
+                ? `${ctx.requestText || ctx.plan.title}`
+                : `Changed — ${ctx.plan.title}`,
           ...(ctx.snapshotPushed
             ? {
                 actionLabel: 'Undo',
@@ -3621,6 +3780,14 @@ export function NewProjectView() {
           costLine: ctx.costLine,
           warnings: ctx.plan.warnings,
           ideas: ctx.intent.ideas,
+          ...(amendSummary?.text
+            ? {
+                notice: {
+                  tone: amendSummary.status === 'partly_applied' ? 'warn' : 'info',
+                  text: amendSummary.text,
+                },
+              }
+            : {}),
         });
       }
     } catch (err) {

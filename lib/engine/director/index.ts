@@ -4,3 +4,4 @@ export * from './lint';
 export * from './fallback';
 export * from './prompts';
 export * from './director';
+export * from './amend';

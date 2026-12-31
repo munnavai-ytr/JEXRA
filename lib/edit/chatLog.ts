@@ -98,6 +98,7 @@ export type EditChatEvent =
       costLine?: string;
       warnings?: string[];
       ideas?: string[];
+      notice?: { tone: 'info' | 'warn'; text: string };
     }
   | {
       type: 'cancel';
@@ -126,6 +127,7 @@ export type EditChatEvent =
       type: 'error';
       message: string;
       completedSteps?: number;
+      notice?: { tone: 'info' | 'warn'; text: string };
     }
   | {
       type: 'undo';

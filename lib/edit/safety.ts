@@ -1,4 +1,4 @@
-import type { VideoSpec } from '@/lib/engine';
+import { SPEC_BOUNDS, type VideoSpec } from '@/lib/engine';
 import { cleanCaptionLook } from './captionOps';
 import { EDIT_LIMITS, type EditIntent } from './types';
 
@@ -48,6 +48,7 @@ export function sanitizeEditIntent(intent: EditIntent): EditIntent {
   return {
     ...intent,
     sceneIds: intent.sceneIds.slice(0, EDIT_LIMITS.maxSceneIds),
+    ...(intent.mode === 'amend' || intent.mode === 'rebuild' ? { mode: intent.mode } : {}),
     instruction: stripControlAndAngles(intent.instruction).slice(0, EDIT_LIMITS.maxInstructionChars),
     summary: stripControlAndAngles(intent.summary).slice(0, EDIT_LIMITS.maxSummaryChars) || 'Apply video edit',
     ...(intent.question
@@ -209,11 +210,42 @@ export function preserveManualSettingsAfterAiEdit(
         }
       : nextVoice;
 
+  const prevEdit = prevSpec.edit;
+  let carriedEdit: VideoSpec['edit'] | undefined;
+  if (prevEdit && prevEdit.clips.length > 0) {
+    const durBySceneId = new Map(nextSpec.scenes.map((s) => [s.id, s.dur]));
+    const nextClips = [];
+    for (const clip of prevEdit.clips) {
+      const sceneDur = durBySceneId.get(clip.sceneId);
+      if (sceneDur === undefined) continue;
+      const inSec = Math.max(0, Math.min(sceneDur, clip.in));
+      const outSec = Math.max(0, Math.min(sceneDur, clip.out));
+      if (outSec - inSec < SPEC_BOUNDS.clipDurMin) continue;
+      nextClips.push({
+        ...clip,
+        in: inSec,
+        out: outSec,
+        ...(clip.transition ? { transition: { ...clip.transition } } : {}),
+        ...(clip.keys
+          ? {
+              keys: clip.keys
+                .map((k) => ({ ...k, t: Math.max(0, Math.min(sceneDur, k.t)) }))
+                .sort((a, b) => a.t - b.t),
+            }
+          : {}),
+      });
+    }
+    if (nextClips.length > 0) {
+      carriedEdit = { clips: nextClips };
+    }
+  }
+
   return {
     ...nextSpec,
     captions: mergedCaptions,
     ...(mergedVoice
       ? { audio: { ...nextSpec.audio, voice: mergedVoice } }
       : {}),
+    ...(carriedEdit ? { edit: carriedEdit } : {}),
   };
 }

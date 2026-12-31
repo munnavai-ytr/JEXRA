@@ -59,12 +59,13 @@ export interface DirectorOptions {
   resume?: Record<string, DirectedScene>;
   onSceneDone?: (directed: DirectedScene, sceneIndex: number) => void;
   instruction?: string;
+  onFailure?: 'fallback' | 'keep';
 }
 
 export interface DirectorSceneReport {
   beatId: string;
   sceneId: string;
-  source: 'ai' | 'repaired' | 'fallback' | 'resumed';
+  source: 'ai' | 'repaired' | 'fallback' | 'resumed' | 'unchanged';
   lintWarnings: DirectorLintIssue[];
   lintErrors: DirectorLintIssue[];
   fixed: string[];

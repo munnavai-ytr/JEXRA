@@ -27,6 +27,7 @@ export interface ChangeExecutionStep {
   kind: ChangeStepKind;
   label: string;
   beatId?: string;
+  mode?: 'amend' | 'rebuild';
 }
 
 export interface ChangePlan {
@@ -261,21 +262,39 @@ export function buildChangePlan(
       };
     }
 
+    const isAmend =
+      intent.mode === 'amend' ||
+      (intent.mode !== 'rebuild' && Boolean(intent.instruction.trim()));
+    const stepMode: 'amend' | 'rebuild' = isAmend ? 'amend' : 'rebuild';
+
     if (orderedIds.length > 3) {
-      warnings.push(`This will rebuild ${orderedIds.length} scenes.`);
+      warnings.push(
+        isAmend
+          ? `This will change ${orderedIds.length} scenes.`
+          : `This will rebuild ${orderedIds.length} scenes.`
+      );
     }
 
-    const executionSteps: ChangeExecutionStep[] = orderedIds.map((id) => ({
-      kind: 'redo_scene',
-      beatId: id,
-      label: `Rebuild ${sceneLabel(state.plan, id)}`,
-    }));
+    const executionSteps: ChangeExecutionStep[] = orderedIds.map((id) => {
+      const idx = beatById.get(id)?.index ?? 0;
+      const num = idx + 1;
+      return {
+        kind: 'redo_scene',
+        beatId: id,
+        mode: stepMode,
+        label: isAmend ? `Changing scene ${num}…` : `Rebuild ${sceneLabel(state.plan, id)}`,
+      };
+    });
 
     const steps =
       orderedIds.length <= 3
-        ? orderedIds.map((id) => `Rebuild ${sceneLabel(state.plan, id)}`)
+        ? orderedIds.map((id) =>
+            isAmend
+              ? `Change ${sceneLabel(state.plan, id)}`
+              : `Rebuild ${sceneLabel(state.plan, id)}`
+          )
         : [
-            `Rebuild ${orderedIds.length} scenes (${orderedIds
+            `${isAmend ? 'Change' : 'Rebuild'} ${orderedIds.length} scenes (${orderedIds
               .map((id) => `#${(beatById.get(id)?.index ?? 0) + 1}`)
               .join(', ')})`,
           ];
@@ -283,8 +302,16 @@ export function buildChangePlan(
     const minCalls = orderedIds.length;
     const maxCalls = orderedIds.length * 2;
 
+    const title = isAmend
+      ? orderedIds.length === 1
+        ? 'Change 1 scene'
+        : `Change ${orderedIds.length} scenes`
+      : orderedIds.length === 1
+        ? 'Redo 1 scene'
+        : `Redo ${orderedIds.length} scenes`;
+
     return {
-      title: orderedIds.length === 1 ? 'Redo 1 scene' : `Redo ${orderedIds.length} scenes`,
+      title,
       summaryLine: intent.summary,
       steps: (intent.plan && intent.plan.length > 0 ? intent.plan : steps.slice(0, 4)),
       executionSteps,
