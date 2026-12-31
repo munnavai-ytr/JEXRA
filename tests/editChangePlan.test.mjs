@@ -320,3 +320,122 @@ test('buildChangePlan treats patch_spec as free with no rebuild and blocks redun
   assert.equal(partialRedundant.blocked, false);
   assert.ok(partialRedundant.warnings.some((w) => /already match/i.test(w)));
 });
+
+test('manual caption access allows set_look, mode hide/show, add, and text edits while default access keeps AI caption_edit blocked', async () => {
+  const { readFileSync } = await import('node:fs');
+  const manualAccess = { captions: true, voiceSettings: true };
+  const baseSpec = sampleSpec(2, true);
+  baseSpec.captions = {
+    mode: 'words',
+    stylePreset: 'default',
+    words: [{ t0: 0.5, t1: 1.5, text: 'Hello world' }],
+  };
+  const baseState = {
+    plan: samplePlan('tts', 2),
+    spec: baseSpec,
+    voiceMode: 'ai',
+    elevenConnected: true,
+    aiVoiceSpeed: 1,
+  };
+
+  // Default access must keep AI caption_edit blocked
+  const defaultBlocked = buildChangePlan(
+    {
+      action: 'caption_edit',
+      sceneIds: [],
+      instruction: 'Change caption colour',
+      summary: 'Caption colour',
+      captions: [{ op: 'style', style: { color: 'yellow' } }],
+    },
+    baseState
+  );
+  assert.equal(defaultBlocked.blocked, true);
+
+  // Manual access: set_look
+  const setLookPlan = buildChangePlan(
+    {
+      action: 'caption_edit',
+      sceneIds: [],
+      instruction: 'Caption font',
+      summary: 'Caption font',
+      captions: [{ op: 'set_look', patch: { font: 'modern', anim: 'fade' } }],
+    },
+    { ...baseState, aiAccess: manualAccess }
+  );
+  assert.equal(setLookPlan.blocked, false);
+  assert.equal(setLookPlan.executionSteps[0]?.kind, 'update_captions');
+
+  // Manual access: mode hide
+  const hidePlan = buildChangePlan(
+    {
+      action: 'caption_edit',
+      sceneIds: [],
+      instruction: 'Hide captions',
+      summary: 'Hide captions',
+      captions: [{ op: 'mode', mode: 'none' }],
+    },
+    { ...baseState, aiAccess: manualAccess }
+  );
+  assert.equal(hidePlan.blocked, false);
+  assert.equal(hidePlan.executionSteps[0]?.kind, 'update_captions');
+
+  // Manual access: mode show (from hidden)
+  const showPlan = buildChangePlan(
+    {
+      action: 'caption_edit',
+      sceneIds: [],
+      instruction: 'Show captions',
+      summary: 'Show captions',
+      captions: [{ op: 'mode', mode: 'words' }],
+    },
+    {
+      ...baseState,
+      spec: { ...baseSpec, captions: { ...baseSpec.captions, mode: 'none' } },
+      aiAccess: manualAccess,
+    }
+  );
+  assert.equal(showPlan.blocked, false);
+  assert.equal(showPlan.executionSteps[0]?.kind, 'update_captions');
+
+  // Manual access: add
+  const addPlan = buildChangePlan(
+    {
+      action: 'caption_add',
+      sceneIds: [],
+      instruction: 'Added caption',
+      summary: 'Added caption',
+      captions: [{ op: 'add', t0: 3, t1: 4.5, text: 'Extra line' }],
+    },
+    { ...baseState, aiAccess: manualAccess }
+  );
+  assert.equal(addPlan.blocked, false);
+  assert.equal(addPlan.executionSteps[0]?.kind, 'update_captions');
+
+  // Manual access: text edit
+  const textPlan = buildChangePlan(
+    {
+      action: 'caption_edit',
+      sceneIds: [],
+      instruction: 'Edit caption text',
+      summary: 'Edit caption text',
+      captions: [{ op: 'replace', lineIndex: 0, text: 'Updated caption' }],
+    },
+    { ...baseState, aiAccess: manualAccess }
+  );
+  assert.equal(textPlan.blocked, false);
+  assert.equal(textPlan.executionSteps[0]?.kind, 'update_captions');
+
+  // Guard: handleApplyCaptionOpsQuiet in NewProjectView.tsx must pass manual aiAccess
+  const newProjectSrc = readFileSync(
+    new URL('../components/new/NewProjectView.tsx', import.meta.url),
+    'utf8'
+  );
+  const startIdx = newProjectSrc.indexOf('const handleApplyCaptionOpsQuiet');
+  assert.ok(startIdx >= 0, 'handleApplyCaptionOpsQuiet must exist in NewProjectView.tsx');
+  const handlerBlock = newProjectSrc.slice(startIdx, startIdx + 1400);
+  assert.match(
+    handlerBlock,
+    /buildChangePlan\(\s*intent,\s*\{\s*\.\.\.buildCurrentChangePlanState\(currentPlan,\s*currentSpec\),\s*aiAccess:\s*\{\s*captions:\s*true,\s*voiceSettings:\s*true\s*\},?\s*\}\s*\)/
+  );
+});
+

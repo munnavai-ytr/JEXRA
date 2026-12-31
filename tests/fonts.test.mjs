@@ -188,6 +188,17 @@ test('detectScriptsInText covers Bengali, English, Hindi, Arabic, Urdu, Hebrew, 
   // Digits/punctuation alone do not force Latin
   assert.deepEqual(detectScriptsInText('12345 !?'), []);
 
+  // Shared Indic danda (U+0964) and double danda (U+0965) are punctuation, not Devanagari
+  assert.deepEqual(detectScriptsInText('ড্রোন হয়।'), ['bengali']);
+  assert.deepEqual(detectScriptsInText('। ॥'), []);
+  const hind = getCatalogFont('hind-siliguri');
+  assert.ok(hind);
+  assert.equal(fontSupportsAllScripts(hind, detectScriptsInText('ড্রোন হয়।')), true);
+  assert.equal(
+    matchesUnicodeRange(parseUnicodeRange('U+0964-0965, U+0980-09FF'), collectUniqueCodePoints('। ॥')),
+    true
+  );
+
   // Every script has a verified Noto fallback font entry
   for (const scriptId of Object.keys(NOTO_FALLBACK_FONTS)) {
     const fb = NOTO_FALLBACK_FONTS[scriptId];

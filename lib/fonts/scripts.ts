@@ -90,6 +90,7 @@ function classifyNonHanCodePoint(cp: number): ScriptId | null {
   ) {
     return 'arabic';
   }
+  if (cp === 0x0964 || cp === 0x0965) return null; // Shared danda / double danda punctuation
   if (isIn(cp, 0x0900, 0x097f) || isIn(cp, 0xa8e0, 0xa8ff)) return 'devanagari';
   if (isIn(cp, 0x0980, 0x09ff)) return 'bengali';
   if (isIn(cp, 0x0a00, 0x0a7f)) return 'gurmukhi';

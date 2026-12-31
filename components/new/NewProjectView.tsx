@@ -3735,10 +3735,10 @@ export function NewProjectView() {
         summary,
         captions: ops,
       };
-      const plan = buildChangePlan(
-        intent,
-        buildCurrentChangePlanState(currentPlan, currentSpec)
-      );
+      const plan = buildChangePlan(intent, {
+        ...buildCurrentChangePlanState(currentPlan, currentSpec),
+        aiAccess: { captions: true, voiceSettings: true },
+      });
       activeEditRef.current = {
         requestText: summary,
         intent,
