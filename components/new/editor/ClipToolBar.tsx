@@ -5,7 +5,6 @@ import {
   ChevronLeft,
   RotateCcw,
   Scissors,
-  Sparkles,
   Trash2,
 } from 'lucide-react';
 
@@ -20,7 +19,6 @@ interface ClipToolBarProps {
   onSplit: () => void;
   onOpenTransition: () => void;
   onDelete: () => void;
-  onAskAi: () => void;
   onResetAll: () => void;
 }
 
@@ -35,7 +33,6 @@ export function ClipToolBar({
   onSplit,
   onOpenTransition,
   onDelete,
-  onAskAi,
   onResetAll,
 }: ClipToolBarProps) {
   const items = [
@@ -62,14 +59,6 @@ export function ClipToolBar({
       active: false,
       onClick: onDelete,
       Icon: Trash2,
-    },
-    {
-      id: 'ask_ai',
-      label: 'Ask AI',
-      disabled,
-      active: false,
-      onClick: onAskAi,
-      Icon: Sparkles,
     },
     {
       id: 'reset_all',

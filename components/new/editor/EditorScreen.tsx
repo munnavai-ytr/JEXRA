@@ -126,8 +126,6 @@ interface EditorScreenProps {
     opts?: { showToast?: boolean; coalesceKey?: string; seek?: boolean }
   ) => void;
   onApplyClipOps: (op: ClipOp) => ClipOpResult | null;
-  onAskAiForClip?: (sceneIndex: number, clipStartSec: number) => void;
-  onNotifyCaptionNoRoom: () => void;
   onVoiceSyncChange: (offsetSec: number, gain: number, persistNow?: boolean) => void;
   onVoiceFadeChange: (fadeInSec: number, fadeOutSec: number, persistNow?: boolean) => void;
   onRemoveVoice: () => void;
@@ -207,8 +205,6 @@ export function EditorScreen({
   onOpenVoiceSheet,
   onApplyCaptionOps,
   onApplyClipOps,
-  onAskAiForClip,
-  onNotifyCaptionNoRoom,
   onVoiceSyncChange,
   onVoiceFadeChange,
   onRemoveVoice,
@@ -1462,7 +1458,6 @@ export function EditorScreen({
                 }}
                 onApplyOps={handleCaptionPanelApplyOps}
                 onPreviewLook={handlePreviewCaptionLook}
-                onNotifyNoRoom={onNotifyCaptionNoRoom}
                 onEditingTextChange={setEditingCaptionText}
                 onCloseBasic={() => {
                   cancelCaptionReplay();
@@ -1563,21 +1558,6 @@ export function EditorScreen({
                     if (liveTimeRef.current > nextDur) {
                       handleTimelineSeek(Math.max(0, nextDur));
                     }
-                  }
-                }}
-                onAskAi={() => {
-                  if (busy || !selectedClip) return;
-                  const scIdx = selectedClip.sceneIndex;
-                  const startT = selectedClip.start;
-                  setTransitionClipId(null);
-                  setKeyframeOpen(false);
-                  setKeyframeLocalT(null);
-                  setKeyDraft(null);
-                  setSelectedClipId(null);
-                  if (onAskAiForClip) {
-                    onAskAiForClip(scIdx, startT);
-                  } else {
-                    openAiPanel();
                   }
                 }}
                 onResetAll={() => {
@@ -1701,7 +1681,6 @@ export function EditorScreen({
               }}
               onApplyOps={handleCaptionPanelApplyOps}
               onPreviewLook={handlePreviewCaptionLook}
-              onNotifyNoRoom={onNotifyCaptionNoRoom}
               onEditingTextChange={setEditingCaptionText}
               onCloseStyleSheet={() => {
                 cancelCaptionReplay();

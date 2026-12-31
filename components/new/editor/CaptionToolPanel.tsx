@@ -40,7 +40,6 @@ import {
   nextTimingValue,
   percentToZoom,
   pickCurrentLineIndex,
-  planAddAtPlayhead,
   sliderValueToDx,
   sliderValueToDy,
   zoomToPercent,
@@ -122,7 +121,6 @@ interface CaptionToolPanelProps {
     opts?: { showToast?: boolean; coalesceKey?: string }
   ) => void;
   onPreviewLook?: (nextLook: CaptionLook) => void;
-  onNotifyNoRoom: () => void;
   onEditingTextChange?: (editing: boolean) => void;
   onCloseBasic?: () => void;
   onCloseStyleSheet?: () => void;
@@ -217,7 +215,6 @@ export function CaptionToolPanel({
   onSelectLine,
   onApplyOps,
   onPreviewLook,
-  onNotifyNoRoom,
   onEditingTextChange,
   onCloseBasic,
   onCloseStyleSheet,
@@ -256,7 +253,6 @@ export function CaptionToolPanel({
     key: lineKey,
     value: activeLine?.text ?? '',
   });
-  const [addText, setAddText] = useState('');
 
   const editValue = draftState.key === lineKey ? draftState.value : (activeLine?.text ?? '');
 
@@ -270,23 +266,6 @@ export function CaptionToolPanel({
       { showToast: false, coalesceKey: `cap_edit_${activeLine.index}` }
     );
   }, [activeLine, disabled, editValue, onApplyOps]);
-
-  const handleAddLine = useCallback(() => {
-    if (disabled) return;
-    const trimmed = addText.replace(/\s+/g, ' ').trim();
-    if (!trimmed) return;
-    const slot = planAddAtPlayhead(lines, currentTimeSec, durationSec);
-    if (!slot) {
-      onNotifyNoRoom();
-      return;
-    }
-    onApplyOps(
-      [{ op: 'add', t0: slot.t0, t1: slot.t1, text: trimmed }],
-      'Added caption',
-      { showToast: true }
-    );
-    setAddText('');
-  }, [disabled, addText, lines, currentTimeSec, durationSec, onNotifyNoRoom, onApplyOps]);
 
   const handleDeleteLine = useCallback(() => {
     if (!activeLine || disabled) return;
@@ -708,35 +687,6 @@ export function CaptionToolPanel({
               </div>
             </>
           )}
-
-          <div className="flex items-center gap-2">
-            <input
-              type="text"
-              value={addText}
-              disabled={disabled}
-              placeholder="Add text at playhead"
-              aria-label="Add caption text"
-              enterKeyHint="done"
-              onFocus={() => onEditingTextChange?.(true)}
-              onBlur={() => onEditingTextChange?.(false)}
-              onChange={(e) => setAddText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  handleAddLine();
-                }
-              }}
-              className="flex-1 min-w-0 min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[13.5px] text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-            />
-            <button
-              type="button"
-              disabled={disabled || !addText.trim()}
-              onClick={handleAddLine}
-              className="shrink-0 min-h-[44px] px-4 rounded-xl bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[13px] font-semibold disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-            >
-              Add
-            </button>
-          </div>
 
           {showResetNotice && (
             <p className="text-[11px] text-[var(--jx-text-3)] leading-snug">

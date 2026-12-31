@@ -4,10 +4,12 @@ import {
   amendScene,
   createRegistry,
   ENGINE_LIMITS,
+  evaluateSceneAt,
   redoScene,
   registerCoreModules,
   validateSpec,
 } from '../lib/engine/index.ts';
+import { computeWorldTransforms } from '../lib/engine/director/lint.ts';
 import { normalizePlan } from '../lib/engine/plan/index.ts';
 import {
   buildChangePlan,
@@ -605,3 +607,55 @@ test('amend result message helpers return clean en and bn strings without forbid
   const batchAll = formatAmendBatchSummary([enOk], 1, 0, 'en');
   assert.equal(batchAll.status, 'applied');
 });
+
+test('amendScene sends child local pos/scale and parent while computing ndc in world space', async () => {
+  const reg = makeRegistry();
+  const plan = makePlan(1);
+  const spec = makeSpec(1, false);
+  spec.scenes[0].nodes.push(makeTreeGroup('tree', 1.2, 0));
+
+  let capturedNodes = null;
+  const fake = makeFakeLlm((req) => {
+    const match = req.user.match(/nodes:\s*(\[[^\n]*\])/);
+    assert.ok(match, 'Prompt must include serialized node list');
+    capturedNodes = JSON.parse(match[1]);
+    return {
+      text: JSON.stringify({
+        beatId: 'b1',
+        add: [],
+        remove: [],
+        update: [
+          {
+            id: 'tree_crown',
+            set: { pos: [0, 2.0, 0] },
+          },
+        ],
+        notes: 'Raised crown locally within group',
+      }),
+    };
+  });
+
+  const res = await amendScene(
+    spec,
+    plan,
+    'b1',
+    { llm: fake.llm, registry: reg },
+    { instruction: 'Raise the tree crown higher' }
+  );
+
+  assert.equal(res.status, 'amended');
+  const crownSummary = capturedNodes.find((n) => n.id === 'tree_crown');
+  assert.ok(crownSummary);
+  assert.equal(crownSummary.parent, 'tree');
+  assert.deepEqual(crownSummary.pos, [0, 1.4, 0]);
+  assert.deepEqual(crownSummary.scale, [1, 1, 1]);
+  assert.ok(crownSummary.ndc[0] > 0.2, 'Child ndc must reflect parent group world x offset');
+
+  const evaluated = evaluateSceneAt(res.spec, reg, 0, 0);
+  const world = computeWorldTransforms(evaluated.nodes).get('tree_crown');
+  assert.ok(world);
+  assert.ok(Math.abs(world.worldPos[0] - 1.2) < 1e-4);
+  assert.ok(Math.abs(world.worldPos[1] - 2.0) < 1e-4);
+  assert.ok(Math.abs(world.worldPos[2] - 0) < 1e-4);
+});
+

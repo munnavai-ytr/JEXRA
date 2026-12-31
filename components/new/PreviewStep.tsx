@@ -144,7 +144,7 @@ interface PreviewStepProps {
     opts?: { showToast?: boolean; coalesceKey?: string; seek?: boolean }
   ) => void;
   onApplyClipOps: (op: ClipOp) => ClipOpResult | null;
-  onNotifyCaptionNoRoom: () => void;
+  onBeforeExport?: () => void | Promise<void>;
   onCloseChangeSheet: () => void;
   onCancelChangeSheet: () => void;
   onClarifyAnswer: (answer: string, recentTurns?: RecentChatTurn[]) => void;
@@ -255,7 +255,7 @@ export function PreviewStep({
   onAskAiEdit,
   onApplyCaptionOps,
   onApplyClipOps,
-  onNotifyCaptionNoRoom,
+  onBeforeExport,
   onCloseChangeSheet,
   onCancelChangeSheet,
   onClarifyAnswer,
@@ -853,25 +853,6 @@ export function PreviewStep({
     [activeSceneIndex, currentTimeSec, nearbyCaption]
   );
 
-  const handleAskAiForClip = useCallback(
-    (sceneIndex: number, clipStartSec: number) => {
-      const safeIdx = Math.max(0, Math.min(spec.scenes.length - 1, sceneIndex));
-      setSelection({
-        rect: { nx0: 0, ny0: 0, nx1: 1, ny1: 1 },
-        objects: [],
-        sceneIndex: safeIdx,
-        timeSec: clipStartSec,
-        nearbyCaption: findNearbyCaptionAt(spec.captions.words, clipStartSec),
-        isTap: false,
-      });
-      selectionInFlightRef.current = false;
-      setFixMode(false);
-      setAiPanelOpen(true);
-      setOpenAiSheetNonce((n) => n + 1);
-    },
-    [spec.scenes.length, spec.captions.words]
-  );
-
   const openMenuAction = (id: PreviewMenuItemId) => {
     setMoreMenuOpen(false);
     if (id === 'fix_mistake') {
@@ -1056,7 +1037,10 @@ export function PreviewStep({
           </button>
           <button
             type="button"
-            onClick={() => setExportSheetOpen(true)}
+            onClick={() => {
+              void onBeforeExport?.();
+              setExportSheetOpen(true);
+            }}
             className="h-[46px] rounded-xl bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[14px] font-semibold inline-flex items-center justify-center gap-2 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
           >
             <Download className="w-4 h-4" />
@@ -1116,12 +1100,13 @@ export function PreviewStep({
           onClose={closeEditor}
           onUndo={onUndoLastChange}
           onRedo={onRedo}
-          onOpenExport={() => setExportSheetOpen(true)}
+          onOpenExport={() => {
+            void onBeforeExport?.();
+            setExportSheetOpen(true);
+          }}
           onOpenVoiceSheet={() => setEditorToolSheet('voice')}
           onApplyCaptionOps={onApplyCaptionOps}
           onApplyClipOps={onApplyClipOps}
-          onAskAiForClip={handleAskAiForClip}
-          onNotifyCaptionNoRoom={onNotifyCaptionNoRoom}
           onVoiceSyncChange={onVoiceSyncChange}
           onVoiceFadeChange={onVoiceFadeChange}
           onRemoveVoice={onRemoveVoice}
@@ -1180,7 +1165,12 @@ export function PreviewStep({
         advancedDetails={advancedPreview}
         quality={displayedExportQuality}
         onQualityChange={setSessionExportQuality}
-        onExportingChange={setExporting}
+        onExportingChange={(nextExporting) => {
+          if (nextExporting) {
+            void onBeforeExport?.();
+          }
+          setExporting(nextExporting);
+        }}
         onClose={() => setExportSheetOpen(false)}
       />
 

@@ -84,6 +84,20 @@ interface EditorTimelineProps {
   disabled?: boolean;
 }
 
+function computeTrimHandleRects(
+  leftPx: number,
+  wPx: number
+): { leftX: number; rightX: number; width: number } {
+  const outer = 10;
+  const inward = Math.min(34, Math.max(10, Math.floor(wPx / 2)));
+  const width = outer + inward;
+  return {
+    leftX: leftPx - outer,
+    rightX: leftPx + wPx - inward,
+    width,
+  };
+}
+
 const GUTTER_W = 28;
 const NORMAL_RULER_H = 20;
 const NORMAL_VIDEO_H = 44;
@@ -370,12 +384,18 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       return () => ro.disconnect();
     }, []);
 
-    const cancelFling = useCallback(() => {
-      if (flingRafRef.current !== null) {
-        window.cancelAnimationFrame(flingRafRef.current);
-        flingRafRef.current = null;
-      }
-    }, []);
+    const cancelFling = useCallback(
+      (notifyIdle = false) => {
+        if (flingRafRef.current !== null) {
+          window.cancelAnimationFrame(flingRafRef.current);
+          flingRafRef.current = null;
+          if (notifyIdle) {
+            onInteractingChange?.(false);
+          }
+        }
+      },
+      [onInteractingChange]
+    );
 
     const cancelLongPress = useCallback(() => {
       if (longPressTimerRef.current !== null) {
@@ -394,7 +414,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
 
     useEffect(() => {
       return () => {
-        cancelFling();
+        cancelFling(false);
         cancelLongPress();
         cancelReorderAutoScroll();
         if (trimRafRef.current !== null) {
@@ -720,11 +740,14 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
         clipEl.style.left = `${leftPx}px`;
         clipEl.style.width = `${wPx}px`;
       }
+      const handleRects = computeTrimHandleRects(leftPx, wPx);
       if (leftHandleElRef.current) {
-        leftHandleElRef.current.style.left = `${leftPx - 28}px`;
+        leftHandleElRef.current.style.left = `${handleRects.leftX}px`;
+        leftHandleElRef.current.style.width = `${handleRects.width}px`;
       }
       if (rightHandleElRef.current) {
-        rightHandleElRef.current.style.left = `${leftPx + wPx - 16}px`;
+        rightHandleElRef.current.style.left = `${handleRects.rightX}px`;
+        rightHandleElRef.current.style.width = `${handleRects.width}px`;
       }
       if (trimDurBadgeRef.current) {
         trimDurBadgeRef.current.textContent = `${dur.toFixed(1)}s`;
@@ -850,11 +873,14 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
         clipEl.style.left = `${drag.startLeftPx}px`;
         clipEl.style.width = `${drag.startWidthPx}px`;
       }
+      const restoreRects = computeTrimHandleRects(drag.startLeftPx, drag.startWidthPx);
       if (leftHandleElRef.current) {
-        leftHandleElRef.current.style.left = `${drag.startLeftPx - 28}px`;
+        leftHandleElRef.current.style.left = `${restoreRects.leftX}px`;
+        leftHandleElRef.current.style.width = `${restoreRects.width}px`;
       }
       if (rightHandleElRef.current) {
-        rightHandleElRef.current.style.left = `${drag.startLeftPx + drag.startWidthPx - 16}px`;
+        rightHandleElRef.current.style.left = `${restoreRects.rightX}px`;
+        rightHandleElRef.current.style.width = `${restoreRects.width}px`;
       }
       if (trimDurBadgeRef.current) {
         trimDurBadgeRef.current.style.opacity = '0';
@@ -941,7 +967,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       if (gestureRef.current.mode === 'trimming' || gestureRef.current.mode === 'reordering') {
         return;
       }
-      cancelFling();
+      cancelFling(true);
       pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
       if (pointersRef.current.size === 2) {
@@ -1103,23 +1129,17 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
     };
 
     const handleClickCapture = (e: React.MouseEvent<HTMLDivElement>) => {
-      const target = e.target as HTMLElement | null;
       if (suppressClickRef.current) {
         e.stopPropagation();
         e.preventDefault();
         scheduleClearSuppressClick(0);
-        return;
-      }
-      if (target?.closest('[data-tl-playhead="true"]')) {
-        e.stopPropagation();
-        e.preventDefault();
       }
     };
 
     const handleEmptyTimelineClick = (e: React.MouseEvent<HTMLDivElement>) => {
       if (suppressClickRef.current) return;
       const target = e.target as HTMLElement | null;
-      if (target?.closest('[data-tl-button="true"]') || target?.closest('[data-tl-playhead="true"]')) {
+      if (target?.closest('[data-tl-button="true"]')) {
         return;
       }
       setSelectedCaptionKey(null);
@@ -1130,7 +1150,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       if (safeDur <= 0) return;
       const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
       if (Math.abs(delta) < 0.5) return;
-      cancelFling();
+      cancelFling(true);
       onRequestPause();
       const curScroll = scrollLeftForTime(lastTimeRef.current, ppsRef.current, safeDur);
       const nextT = timeForScrollLeft(curScroll + delta, ppsRef.current, safeDur);
@@ -1374,6 +1394,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                       if (!sel) return null;
                       const leftPx = sel.start * pxPerSec;
                       const wPx = Math.max(20, sel.dur * pxPerSec - 2);
+                      const handleRects = computeTrimHandleRects(leftPx, wPx);
                       return (
                         <>
                           <button
@@ -1386,10 +1407,10 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                             onPointerMove={handleTrimPointerMove}
                             onPointerUp={(e) => finishTrim(e, false)}
                             onPointerCancel={(e) => finishTrim(e, true)}
-                            style={{ left: `${leftPx - 28}px` }}
-                            className="absolute inset-y-0 w-11 min-w-[44px] min-h-[44px] flex items-center justify-end pr-1 z-30 touch-none cursor-ew-resize focus-visible:outline-none"
+                            style={{ left: `${handleRects.leftX}px`, width: `${handleRects.width}px` }}
+                            className="absolute inset-y-0 min-h-[44px] flex items-center justify-start pl-[10px] z-30 touch-none cursor-ew-resize focus-visible:outline-none"
                           >
-                            <span className="w-3 h-full rounded-l-[6px] bg-[var(--jx-accent)] flex items-center justify-center">
+                            <span className="pointer-events-none w-3 shrink-0 h-full rounded-l-[6px] bg-[var(--jx-accent)] flex items-center justify-center">
                               <span className="w-[2px] h-4 rounded-full bg-[var(--jx-on-accent)]" />
                             </span>
                           </button>
@@ -1404,10 +1425,10 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                             onPointerMove={handleTrimPointerMove}
                             onPointerUp={(e) => finishTrim(e, false)}
                             onPointerCancel={(e) => finishTrim(e, true)}
-                            style={{ left: `${leftPx + wPx - 16}px` }}
-                            className="absolute inset-y-0 w-11 min-w-[44px] min-h-[44px] flex items-center justify-start pl-1 z-30 touch-none cursor-ew-resize focus-visible:outline-none"
+                            style={{ left: `${handleRects.rightX}px`, width: `${handleRects.width}px` }}
+                            className="absolute inset-y-0 min-h-[44px] flex items-center justify-end pr-[10px] z-30 touch-none cursor-ew-resize focus-visible:outline-none"
                           >
-                            <span className="w-3 h-full rounded-r-[6px] bg-[var(--jx-accent)] flex items-center justify-center">
+                            <span className="pointer-events-none w-3 shrink-0 h-full rounded-r-[6px] bg-[var(--jx-accent)] flex items-center justify-center">
                               <span className="w-[2px] h-4 rounded-full bg-[var(--jx-on-accent)]" />
                             </span>
                           </button>
@@ -1715,12 +1736,12 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
               </div>
             )}
 
-            {/* White 2px playhead with 44px transparent hit zone */}
+            {/* White 2px playhead (pointer-events-none so taps underneath reach clips and chips) */}
             {!reorderState && (
               <div
                 data-tl-playhead="true"
                 aria-hidden="true"
-                className="pointer-events-auto absolute top-0 bottom-0 left-1/2 -translate-x-1/2 w-11 flex justify-center z-20 cursor-grab active:cursor-grabbing"
+                className="pointer-events-none absolute top-0 bottom-0 left-1/2 -translate-x-1/2 w-11 flex justify-center z-20"
               >
                 <div
                   className="relative h-full w-[2px]"

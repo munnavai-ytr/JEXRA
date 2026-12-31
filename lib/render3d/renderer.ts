@@ -59,6 +59,21 @@ interface BuiltSceneGraph {
   shadowUsed: boolean;
 }
 
+export function shouldClearSceneCache(
+  prevSpec: VideoSpec | null,
+  nextSpec: VideoSpec
+): boolean {
+  if (!prevSpec) return true;
+  return (
+    prevSpec.scenes !== nextSpec.scenes ||
+    prevSpec.palette !== nextSpec.palette ||
+    prevSpec.assets !== nextSpec.assets ||
+    prevSpec.meta.seed !== nextSpec.meta.seed ||
+    prevSpec.meta.width !== nextSpec.meta.width ||
+    prevSpec.meta.height !== nextSpec.meta.height
+  );
+}
+
 const MAX_DIAGNOSTICS = 50;
 const EMPTY_ASSETS: AssetResolver = { getImage: () => null };
 const _tintColor = new THREE.Color('#000000');
@@ -474,9 +489,12 @@ export function createVideoRenderer(
 
   return {
     setSpec(nextSpec: VideoSpec) {
+      const clearCache = shouldClearSceneCache(spec, nextSpec);
       spec = nextSpec;
       lastFrame = null;
-      sceneCache.clear();
+      if (clearCache) {
+        sceneCache.clear();
+      }
     },
 
     renderAt(t: number, overrideSpec?: VideoSpec): FrameState {

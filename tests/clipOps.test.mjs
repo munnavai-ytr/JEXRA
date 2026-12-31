@@ -246,19 +246,135 @@ test('buildClipBlocks keeps output order and ORIGINAL scene numbers, and clipThu
 
 test('manual editor UI uses Lucide icons only, no custom SVGs, and handleApplyClipOps bypasses buildChangePlan', () => {
   const toolbarSrc = fs.readFileSync('components/new/editor/ClipToolBar.tsx', 'utf8');
+  const captionPanelSrc = fs.readFileSync('components/new/editor/CaptionToolPanel.tsx', 'utf8');
+  const timelineSrc = fs.readFileSync('components/new/editor/EditorTimeline.tsx', 'utf8');
   const sheetSrc = fs.readFileSync('components/new/editor/TransitionSheet.tsx', 'utf8');
   const viewSrc = fs.readFileSync('components/new/NewProjectView.tsx', 'utf8');
 
   assert.equal(/<svg/i.test(toolbarSrc), false);
   assert.equal(/<svg/i.test(sheetSrc), false);
+  assert.equal(toolbarSrc.includes('Ask AI'), false);
+  assert.equal(captionPanelSrc.includes('Add text at playhead'), false);
+  assert.equal(timelineSrc.includes('data-tl-playhead="true"'), true);
+  assert.equal(/data-tl-playhead="true"[\s\S]{0,120}pointer-events-none/.test(timelineSrc), true);
 
   const start = viewSrc.indexOf('const handleApplyClipOps = useCallback(');
   assert.ok(start >= 0, 'handleApplyClipOps must exist in NewProjectView.tsx');
-  const body = viewSrc.slice(start, start + 1600);
+  const body = viewSrc.slice(start, start + 2200);
   assert.equal(body.includes('buildChangePlan'), false);
   assert.equal(body.includes('aiAccess'), false);
   assert.equal(body.includes('pushEditSnapshot'), true);
   assert.equal(body.includes('persistVoiceProject'), true);
+});
+
+test('getClipTrimBounds and trimClipRange clamp to scene duration, 0.5s minimum, and non-overlapping same-scene clips', () => {
+  const base = makeSpec([4, 4, 4]);
+  // First trim creates spec.edit via initClips
+  const trimmedRight = trimClipRange(base, 'clip_2', 0, 2.8);
+  assert.ok(trimmedRight);
+  assert.equal(trimmedRight.label, 'Trim clip');
+  assert.equal(base.edit, undefined);
+  assert.equal(trimmedRight.spec.edit.clips[1].in, 0);
+  assert.equal(trimmedRight.spec.edit.clips[1].out, 2.8);
+  assert.equal(getOutputDurationSec(trimmedRight.spec), 10.8);
+  assert.equal(trimmedRight.spec.meta.durationSec, 12);
+  assert.equal(trimmedRight.spec.captions.words.length, 3);
+
+  // Unchanged trim returns null
+  assert.equal(trimClipRange(trimmedRight.spec, 'clip_2', 0, 2.8), null);
+
+  // Left trim clamps to min 0.5s length and >= 0
+  const minClamped = trimClipRange(trimmedRight.spec, 'clip_2', 3.5, 2.8);
+  assert.ok(minClamped);
+  assert.equal(minClamped.spec.edit.clips[1].in, 2.3);
+  assert.equal(minClamped.spec.edit.clips[1].out, 2.8);
+
+  // Cannot trim outside [0, scene.dur] (clamping leaves [0, 4] unchanged -> null)
+  assert.equal(trimClipRange(base, 'clip_1', -2, 10), null);
+  assert.equal(trimClipRange(base, 'clip_1', -2, 4), null);
+  assert.equal(trimClipRange(base, 'clip_1', 0, 10), null);
+
+  // Split s2 into [0, 1.5] and [1.5, 4] then trim both to verify non-overlap
+  const split = splitClipAtTime(base, 'clip_2', 5.5);
+  assert.ok(split);
+  const leftId = split.spec.edit.clips[1].id;
+  const rightId = split.spec.edit.clips[2].id;
+  // Shrink left to [0, 1.0] and right to [2.5, 4.0] so gap is [1.0, 2.5]
+  const shrinkLeft = trimClipRange(split.spec, leftId, 0, 1.0);
+  assert.ok(shrinkLeft);
+  const shrinkRight = trimClipRange(shrinkLeft.spec, rightId, 2.5, 4.0);
+  assert.ok(shrinkRight);
+
+  const leftBounds = getClipTrimBounds(shrinkRight.spec, leftId);
+  assert.ok(leftBounds);
+  assert.deepEqual([leftBounds.minIn, leftBounds.maxOut], [0, 2.5]);
+
+  const rightBounds = getClipTrimBounds(shrinkRight.spec, rightId);
+  assert.ok(rightBounds);
+  assert.deepEqual([rightBounds.minIn, rightBounds.maxOut], [1.0, 4]);
+
+  // Trying to extend left past right.in (2.5) clamps at 2.5
+  const expandLeft = trimClipRange(shrinkRight.spec, leftId, 0, 3.8);
+  assert.ok(expandLeft);
+  assert.equal(expandLeft.spec.edit.clips[1].out, 2.5);
+
+  // Trying to extend right before left.out (2.5) is unchanged -> null
+  assert.equal(trimClipRange(expandLeft.spec, rightId, 0.2, 4.0), null);
+
+  // Works via applyClipOp
+  const viaOp = applyClipOp(base, { kind: 'trim', clipId: 'clip_1', in: 1.0, out: 3.5 });
+  assert.ok(viaOp);
+  assert.equal(viaOp.label, 'Trim clip');
+  assert.deepEqual([viaOp.spec.edit.clips[0].in, viaOp.spec.edit.clips[0].out], [1.0, 3.5]);
+});
+
+test('moveClipToIndex reorders clips, strips transition on index 0, leaves captions/voice/scenes untouched', () => {
+  const base = makeSpec([4, 4, 4]);
+  // Move clip_2 (has fade transition) to index 0
+  const movedFirst = moveClipToIndex(base, 'clip_2', 0);
+  assert.ok(movedFirst);
+  assert.equal(movedFirst.label, 'Reorder clips');
+  assert.equal(base.edit, undefined);
+  assert.deepEqual(
+    movedFirst.spec.edit.clips.map((c) => c.sceneId),
+    ['s2', 's1', 's3']
+  );
+  assert.equal(movedFirst.spec.edit.clips[0].transition, undefined);
+  assert.equal(movedFirst.selectedClipId, 'clip_2');
+  assert.deepEqual(movedFirst.spec.scenes, base.scenes);
+  assert.deepEqual(movedFirst.spec.captions, base.captions);
+
+  // Move forward clamped to end
+  const movedEnd = moveClipToIndex(movedFirst.spec, 'clip_2', 99);
+  assert.ok(movedEnd);
+  assert.deepEqual(
+    movedEnd.spec.edit.clips.map((c) => c.sceneId),
+    ['s1', 's3', 's2']
+  );
+
+  // Unchanged move returns null
+  assert.equal(moveClipToIndex(movedEnd.spec, 'clip_2', 2), null);
+
+  // Single-clip spec cannot move
+  const single = makeSpec([4]);
+  assert.equal(moveClipToIndex(single, 'clip_1', 0), null);
+
+  // Works via applyClipOp
+  const viaOp = applyClipOp(base, { kind: 'move', clipId: 'clip_3', toIndex: 1 });
+  assert.ok(viaOp);
+  assert.deepEqual(
+    viaOp.spec.edit.clips.map((c) => c.sceneId),
+    ['s1', 's3', 's2']
+  );
+});
+
+test('computeReorderTargetIndex maps dragged square center X to clamped target index', () => {
+  assert.equal(computeReorderTargetIndex(-10, 4, 56, 6), 0);
+  assert.equal(computeReorderTargetIndex(28, 4, 56, 6), 0);
+  assert.equal(computeReorderTargetIndex(90, 4, 56, 6), 1);
+  assert.equal(computeReorderTargetIndex(152, 4, 56, 6), 2);
+  assert.equal(computeReorderTargetIndex(999, 4, 56, 6), 3);
+  assert.equal(computeReorderTargetIndex(100, 1, 56, 6), 0);
 });
 
 test('getClipTrimBounds and trimClipRange clamp to scene duration, 0.5s minimum, and non-overlapping same-scene clips', () => {

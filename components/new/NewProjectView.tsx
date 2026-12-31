@@ -681,8 +681,7 @@ async function runChangeSheetSteps(params: {
         ...currentSpec,
         captions: res.captions,
       };
-      const validated = validateSpec(updatedSpec, registry);
-      currentSpec = validated.spec ?? updatedSpec;
+      currentSpec = updatedSpec;
       onSpecUpdate(currentSpec);
       await persistVoiceProject(currentSpec, currentMeta, {
         plan: currentPlan,
@@ -1022,6 +1021,11 @@ export function NewProjectView() {
   const loadedVoiceKeyRef = useRef<string | null>(null);
   const voiceBaseWordsRef = useRef<CaptionWord[]>([]);
   const voiceSaveTimerRef = useRef<number | null>(null);
+  const clipSaveTimerRef = useRef<number | null>(null);
+  const pendingClipSaveRef = useRef<{
+    spec: VideoSpec;
+    meta: StoredBuildMeta | undefined;
+  } | null>(null);
   const builtSpecRef = useRef<VideoSpec | null>(null);
   const buildMetaRef = useRef<StoredBuildMeta | undefined>(undefined);
   const editHistoryRef = useRef<EditHistoryBuffer>(editHistory);
@@ -1866,6 +1870,49 @@ export function NewProjectView() {
       syncProjectRecordToStore,
     ]
   );
+
+  const persistVoiceProjectRef = useRef(persistVoiceProject);
+  useEffect(() => {
+    persistVoiceProjectRef.current = persistVoiceProject;
+  }, [persistVoiceProject]);
+
+  const cancelPendingClipPersist = useCallback(() => {
+    if (clipSaveTimerRef.current !== null) {
+      window.clearTimeout(clipSaveTimerRef.current);
+      clipSaveTimerRef.current = null;
+    }
+    pendingClipSaveRef.current = null;
+  }, []);
+
+  const flushPendingClipPersist = useCallback(async () => {
+    if (clipSaveTimerRef.current !== null) {
+      window.clearTimeout(clipSaveTimerRef.current);
+      clipSaveTimerRef.current = null;
+    }
+    const pending = pendingClipSaveRef.current;
+    pendingClipSaveRef.current = null;
+    if (pending) {
+      await persistVoiceProjectRef.current(pending.spec, pending.meta);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPageHide = () => {
+      void flushPendingClipPersist();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        void flushPendingClipPersist();
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      void flushPendingClipPersist();
+    };
+  }, [flushPendingClipPersist]);
 
   // Core voice-attachment helpers used both inside Build (automatic) and Preview (manual / retry)
   const attachUploadedVoiceToTarget = useCallback(
@@ -2844,6 +2891,7 @@ export function NewProjectView() {
   const restoreEditSnapshot = useCallback(
     async (snap: EditSnapshot) => {
       const scopeId = state.projectId || 'draft';
+      cancelPendingClipPersist();
 
       builtSpecRef.current = snap.spec;
       buildMetaRef.current = snap.buildMeta;
@@ -2900,7 +2948,13 @@ export function NewProjectView() {
         nonce: seekNonceRef.current,
       });
     },
-    [state.projectId, state.confirmedAt, replaceVoiceUrl, persistVoiceProject]
+    [
+      state.projectId,
+      state.confirmedAt,
+      cancelPendingClipPersist,
+      replaceVoiceUrl,
+      persistVoiceProject,
+    ]
   );
 
   const handleUndoLastEdit = useCallback(async () => {
@@ -3042,6 +3096,7 @@ export function NewProjectView() {
       const currentSpec = builtSpecRef.current;
       const currentPlan = state.plan;
       if (!currentSpec || !currentPlan) return;
+      await flushPendingClipPersist();
 
       const editMsgs = getEditMessages(currentPlan.language);
       const history = clarifyHistoryArg ?? [];
@@ -3301,6 +3356,7 @@ export function NewProjectView() {
       activeKeyId,
       activeModel,
       buildCurrentChangePlanState,
+      flushPendingClipPersist,
       addToast,
       emitEditEvent,
     ]
@@ -3357,6 +3413,7 @@ export function NewProjectView() {
       const currentSpec = builtSpecRef.current;
       const currentPlan = state.plan;
       if (!currentSpec || !currentPlan) return;
+      void flushPendingClipPersist();
 
       const intent: EditIntent = {
         action: 'redo_scenes',
@@ -3386,13 +3443,14 @@ export function NewProjectView() {
         plan,
       });
     },
-    [state.plan, buildCurrentChangePlanState]
+    [state.plan, buildCurrentChangePlanState, flushPendingClipPersist]
   );
 
   const handleOpenChangeSheetForRegenerateAll = useCallback(() => {
     const currentSpec = builtSpecRef.current;
     const currentPlan = state.plan;
     if (!currentSpec || !currentPlan) return;
+    void flushPendingClipPersist();
 
     const intent: EditIntent = {
       action: 'plan_change',
@@ -3418,13 +3476,14 @@ export function NewProjectView() {
       plan,
       destructive: true,
     });
-  }, [state.plan, buildCurrentChangePlanState]);
+  }, [state.plan, buildCurrentChangePlanState, flushPendingClipPersist]);
 
   const handleApplyChangeSheet = useCallback(async () => {
     const ctx = activeEditRef.current;
     const startPlan = state.plan;
     const startSpec = builtSpecRef.current ?? builtSpec;
     if (!ctx || !startPlan || !startSpec || ctx.plan.blocked) return;
+    await flushPendingClipPersist();
 
     if (!ctx.quiet) {
       editAbortRef.current?.abort();
@@ -3874,6 +3933,7 @@ export function NewProjectView() {
     activeKeyId,
     activeModel,
     registry,
+    flushPendingClipPersist,
     persistVoiceProject,
     resolveAutoAiVoiceRequest,
     attachAiVoiceToTarget,
@@ -3929,13 +3989,6 @@ export function NewProjectView() {
     [state.plan, buildCurrentChangePlanState, handleApplyChangeSheet]
   );
 
-  const handleNotifyCaptionNoRoom = useCallback(() => {
-    addToast({
-      type: 'info',
-      title: 'No room here. Move the playhead.',
-    });
-  }, [addToast]);
-
   const handleApplyClipOps = useCallback(
     (op: ClipOp): ClipOpResult | null => {
       if (
@@ -3979,7 +4032,21 @@ export function NewProjectView() {
 
       builtSpecRef.current = result.spec;
       setBuiltSpec(result.spec);
-      void persistVoiceProject(result.spec, buildMetaRef.current ?? buildMeta);
+      pendingClipSaveRef.current = {
+        spec: result.spec,
+        meta: buildMetaRef.current ?? buildMeta,
+      };
+      if (clipSaveTimerRef.current !== null) {
+        window.clearTimeout(clipSaveTimerRef.current);
+      }
+      clipSaveTimerRef.current = window.setTimeout(() => {
+        clipSaveTimerRef.current = null;
+        const pending = pendingClipSaveRef.current;
+        pendingClipSaveRef.current = null;
+        if (pending) {
+          void persistVoiceProject(pending.spec, pending.meta);
+        }
+      }, 400);
       return result;
     },
     [
@@ -4871,7 +4938,7 @@ export function NewProjectView() {
           }
           onApplyCaptionOps={handleApplyCaptionOpsQuiet}
           onApplyClipOps={handleApplyClipOps}
-          onNotifyCaptionNoRoom={handleNotifyCaptionNoRoom}
+          onBeforeExport={flushPendingClipPersist}
           onCloseChangeSheet={handleCloseChangeSheet}
           onCancelChangeSheet={handleCancelChangeSheet}
           onClarifyAnswer={(ans, recentTurns) => {

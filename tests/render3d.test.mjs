@@ -35,6 +35,7 @@ import {
   QUALITY_TIERS,
   registerCoreRenderers,
   SceneGraphCache,
+  shouldClearSceneCache,
   summarizeBenchmark,
   transitionParams,
 } from '../lib/render3d/index.ts';
@@ -649,3 +650,47 @@ test('billboard image node matches the camera pose applied before update', () =>
   imageRendererDef.dispose(obj);
   spy.disposeShared();
 });
+
+test('shouldClearSceneCache keeps cache for edit/caption/audio updates and clears on scene graph changes', () => {
+  const base = SAMPLE_THREE_SCENE;
+  assert.equal(shouldClearSceneCache(null, base), true);
+  assert.equal(shouldClearSceneCache(base, base), false);
+
+  assert.equal(
+    shouldClearSceneCache(base, {
+      ...base,
+      edit: { clips: [{ id: 'c1', sceneId: base.scenes[0].id, in: 0, out: 2 }] },
+    }),
+    false
+  );
+  assert.equal(
+    shouldClearSceneCache(base, {
+      ...base,
+      captions: { mode: 'words', words: [{ t0: 0, t1: 1, text: 'Updated' }] },
+    }),
+    false
+  );
+  assert.equal(
+    shouldClearSceneCache(base, {
+      ...base,
+      audio: { voice: { assetId: 'v1', gain: 1, offsetSec: 0 } },
+    }),
+    false
+  );
+
+  assert.equal(shouldClearSceneCache(base, { ...base, scenes: [...base.scenes] }), true);
+  assert.equal(shouldClearSceneCache(base, { ...base, palette: { ...base.palette } }), true);
+  assert.equal(shouldClearSceneCache(base, { ...base, assets: {} }), true);
+  assert.equal(
+    shouldClearSceneCache(base, { ...base, meta: { ...base.meta, seed: base.meta.seed + 1 } }),
+    true
+  );
+  assert.equal(
+    shouldClearSceneCache(base, {
+      ...base,
+      meta: { ...base.meta, width: base.meta.width === 1080 ? 720 : 1080 },
+    }),
+    true
+  );
+});
+
