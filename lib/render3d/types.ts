@@ -68,7 +68,7 @@ export const LIGHT_INTENSITY_SCALE = {
 
 export interface VideoRenderer {
   setSpec(spec: VideoSpec): void;
-  renderAt(t: number): FrameState;
+  renderAt(t: number, overrideSpec?: VideoSpec): FrameState;
   syncGpu(): void;
   getContext(): WebGL2RenderingContext | null;
   resize(cssW: number, cssH: number, dpr?: number): void;

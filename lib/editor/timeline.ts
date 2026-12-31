@@ -1,7 +1,8 @@
-import type { VideoSpec } from '@/lib/engine';
+import type { TransitionIn, VideoSpec } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import { groupCaptionLines } from '@/lib/edit/captionOps';
 import { buildSeekBarMarkers, type ChangeLogEntry, type SeekBarMarker } from '@/lib/edit/changeLog';
+import { getEffectiveClips } from './clipOps';
 
 export const EDITOR_MIN_PX_PER_SEC_LONG = 14;
 export const EDITOR_LONG_VIDEO_THRESHOLD_SEC = 60;
@@ -16,6 +17,22 @@ export interface TimelineSceneBlock {
   dur: number;
   end: number;
   bgHex: string;
+}
+
+export interface TimelineClipBlock {
+  id: string;
+  clipIndex: number;
+  sceneId: string;
+  sceneIndex: number;
+  number: number;
+  title: string;
+  in: number;
+  out: number;
+  start: number;
+  dur: number;
+  end: number;
+  bgHex: string;
+  transition?: TransitionIn;
 }
 
 export interface TimelineCaptionChip {
@@ -106,6 +123,48 @@ export function buildSceneBlocks(
       dur,
       end,
       bgHex: darkenHex(rawBg, 0.58),
+    };
+  });
+}
+
+export function buildClipBlocks(
+  spec: VideoSpec,
+  plan?: VideoPlan
+): TimelineClipBlock[] {
+  const beatTitleById = new Map<string, string>();
+  if (plan?.beats) {
+    for (const beat of plan.beats) {
+      if (beat.id && beat.title) {
+        beatTitleById.set(beat.id, beat.title.trim());
+      }
+    }
+  }
+
+  const clips = getEffectiveClips(spec);
+  return clips.map((clip, clipIndex) => {
+    const scene = spec.scenes[clip.sceneIndex];
+    const mappedTitle = scene?.beatId ? beatTitleById.get(scene.beatId) : undefined;
+    const fallbackPlanTitle = plan?.beats?.[clip.sceneIndex]?.title?.trim();
+    const title = mappedTitle || fallbackPlanTitle || `Scene ${clip.sceneIndex + 1}`;
+    const rawBg =
+      typeof scene?.background === 'string'
+        ? scene.background
+        : scene?.background?.a || spec.palette?.bg;
+
+    return {
+      id: clip.id,
+      clipIndex,
+      sceneId: clip.sceneId,
+      sceneIndex: clip.sceneIndex,
+      number: clip.sceneIndex + 1,
+      title,
+      in: clip.in,
+      out: clip.out,
+      start: clip.start,
+      dur: clip.dur,
+      end: clip.end,
+      bgHex: darkenHex(rawBg, 0.58),
+      ...(clipIndex > 0 && clip.transition ? { transition: clip.transition } : {}),
     };
   });
 }
@@ -471,4 +530,39 @@ export function thumbnailTimes(
   }
 
   return slots;
+}
+
+export interface TimelineClipThumbSlice {
+  slot: TimelineThumbSlot;
+  leftPct: number;
+  widthPct: number;
+}
+
+/**
+ * Projects unedited base-spec thumbnail slots (whose `windowStart`/`windowEnd`
+ * are in base scene-timeline seconds) onto a clip's scene-local `[clipIn, clipOut]` range.
+ */
+export function clipThumbSlices(
+  slotsForScene: readonly TimelineThumbSlot[],
+  sceneBaseStartSec: number,
+  clipIn: number,
+  clipOut: number
+): TimelineClipThumbSlice[] {
+  const clipDur = clipOut - clipIn;
+  if (clipDur <= 1e-6 || slotsForScene.length === 0) return [];
+  const out: TimelineClipThumbSlice[] = [];
+  for (let i = 0; i < slotsForScene.length; i += 1) {
+    const slot = slotsForScene[i];
+    const slotLocalStart = slot.windowStart - sceneBaseStartSec;
+    const slotLocalEnd = slot.windowEnd - sceneBaseStartSec;
+    const overlapStart = Math.max(slotLocalStart, clipIn);
+    const overlapEnd = Math.min(slotLocalEnd, clipOut);
+    if (overlapEnd - overlapStart <= 1e-6) continue;
+    out.push({
+      slot,
+      leftPct: ((overlapStart - clipIn) / clipDur) * 100,
+      widthPct: ((overlapEnd - overlapStart) / clipDur) * 100,
+    });
+  }
+  return out;
 }

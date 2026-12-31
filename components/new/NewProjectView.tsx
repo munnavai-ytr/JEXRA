@@ -81,6 +81,11 @@ import {
   type RecentChatTurn,
 } from '@/lib/edit';
 import {
+  applyClipOp,
+  type ClipOp,
+  type ClipOpResult,
+} from '@/lib/editor/clipOps';
+import {
   buildConnectSettingsUrl,
   buildNewProjectResumeUrl,
   buildNewProjectReturnUrl,
@@ -3764,6 +3769,65 @@ export function NewProjectView() {
     });
   }, [addToast]);
 
+  const handleApplyClipOps = useCallback(
+    (op: ClipOp): ClipOpResult | null => {
+      if (
+        redoing ||
+        restoringHistory ||
+        voiceProcessingStage !== null ||
+        changeSheet?.phase === 'routing' ||
+        changeSheet?.phase === 'applying'
+      ) {
+        return null;
+      }
+      const startSpec = builtSpecRef.current;
+      const startPlan = state.plan;
+      if (!startSpec || !startPlan) return null;
+
+      const result = applyClipOp(startSpec, op);
+      if (!result) return null;
+
+      const snapRes = pushEditSnapshot(editHistoryRef.current, {
+        label: result.label,
+        plan: startPlan,
+        spec: startSpec,
+        buildMeta: buildMetaRef.current ?? buildMeta,
+        changeLog: changeLogRef.current,
+        voiceRef: {
+          mode: fromPlanVoice(startPlan.needs.voice),
+          assetId: startSpec.audio.voice?.assetId,
+          aiVoiceSpeed,
+        },
+      });
+      if (snapRes.pushed) {
+        editHistoryRef.current = snapRes.buffer;
+        setEditHistory(snapRes.buffer);
+        lastUndoCoalesceRef.current = null;
+      } else if (snapRes.skippedReason === 'snapshot_too_large') {
+        addToast({
+          type: 'warning',
+          title: 'Undo skipped (project data is over 3 MB)',
+        });
+      }
+
+      builtSpecRef.current = result.spec;
+      setBuiltSpec(result.spec);
+      void persistVoiceProject(result.spec, buildMetaRef.current ?? buildMeta);
+      return result;
+    },
+    [
+      redoing,
+      restoringHistory,
+      voiceProcessingStage,
+      changeSheet?.phase,
+      state.plan,
+      buildMeta,
+      aiVoiceSpeed,
+      persistVoiceProject,
+      addToast,
+    ]
+  );
+
   const handleRetryChangeSheet = useCallback(() => {
     const ctx = activeEditRef.current;
     if (!ctx) return;
@@ -4639,6 +4703,7 @@ export function NewProjectView() {
             void handleAskAiEdit(text, undefined, fixContext, recentTurns)
           }
           onApplyCaptionOps={handleApplyCaptionOpsQuiet}
+          onApplyClipOps={handleApplyClipOps}
           onNotifyCaptionNoRoom={handleNotifyCaptionNoRoom}
           onCloseChangeSheet={handleCloseChangeSheet}
           onCancelChangeSheet={handleCancelChangeSheet}

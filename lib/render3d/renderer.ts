@@ -473,14 +473,15 @@ export function createVideoRenderer(
       sceneCache.clear();
     },
 
-    renderAt(t: number): FrameState {
-      if (!spec || disposed || contextLost || !rtA || !rtB) {
+    renderAt(t: number, overrideSpec?: VideoSpec): FrameState {
+      const activeSpec = overrideSpec ?? spec;
+      if (!activeSpec || disposed || contextLost || !rtA || !rtB) {
         return lastFrame ?? emptyFrameFallback();
       }
 
       try {
         renderer.info.reset();
-        const frame = evaluateFrame(spec, moduleRegistry, t);
+        const frame = evaluateFrame(activeSpec, moduleRegistry, t);
         // Apply incoming camera BEFORE building/syncing so billboards face this frame's camera
         applyFrameCamera(camera, frame.camera, ASPECT_9_16);
         const inGraph = getOrBuildScene(frame.sceneIndex, frame);
@@ -493,10 +494,10 @@ export function createVideoRenderer(
         let hasTransition = false;
         if (frame.transition) {
           const fromIdx = frame.transition.fromScene;
-          const prevScene = spec.scenes[fromIdx];
+          const prevScene = activeSpec.scenes[fromIdx];
           if (prevScene) {
             const outFrame = evaluateSceneAt(
-              spec,
+              activeSpec,
               moduleRegistry,
               fromIdx,
               frame.transition.fromLocal ?? prevScene.dur
@@ -591,7 +592,7 @@ export function createVideoRenderer(
         compositeMat.uniforms.uTintColor.value.copy(_tintColor);
         compositeMat.uniforms.uTintAmount.value = tintAmount;
         compositeMat.uniforms.uGrainAmount.value = grainAmount;
-        compositeMat.uniforms.uGrainFrame.value = Math.floor(frame.t * spec.meta.fps);
+        compositeMat.uniforms.uGrainFrame.value = Math.floor(frame.t * activeSpec.meta.fps);
 
         renderer.setRenderTarget(null);
         renderer.clear(true, false, false);

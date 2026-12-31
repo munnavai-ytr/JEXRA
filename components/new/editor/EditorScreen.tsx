@@ -17,7 +17,14 @@ import {
   type SeekBarMarker,
 } from '@/lib/edit';
 import type { ExportTier } from '@/lib/export';
-import { formatTime } from '@/lib/editor/timeline';
+import {
+  canSplitClip,
+  getEffectiveClips,
+  type ClipOp,
+  type ClipOpResult,
+  type ClipTransitionType,
+} from '@/lib/editor/clipOps';
+import { formatTime, getSpecDurationSec } from '@/lib/editor/timeline';
 import type { ChangeSheetState } from '@/components/new/ChangeSheet';
 import { ConfirmBottomSheet } from '@/components/settings/SettingsPrimitives';
 import { AiEditPanel } from './AiEditPanel';
@@ -25,10 +32,12 @@ import { CaptionBoxOverlay } from './CaptionBoxOverlay';
 import { computeSheetGeometry } from './CaptionStyleSheet';
 import { CaptionToolBar, type CaptionToolId } from './CaptionToolBar';
 import { CaptionToolPanel } from './CaptionToolPanel';
+import { ClipToolBar } from './ClipToolBar';
 import { EditorTimeline, type EditorTimelineHandle } from './EditorTimeline';
 import { EditorToolbar } from './EditorToolbar';
 import { EditorTopBar } from './EditorTopBar';
 import { SelectionBox } from './SelectionBox';
+import { TransitionSheet } from './TransitionSheet';
 import { VoiceToolBar, type VoiceToolId } from './VoiceToolBar';
 import { VoiceToolPanel } from './VoiceToolPanel';
 import { useTimelineThumbnails } from './useTimelineThumbnails';
@@ -105,6 +114,8 @@ interface EditorScreenProps {
     summary: string,
     opts?: { showToast?: boolean; coalesceKey?: string; seek?: boolean }
   ) => void;
+  onApplyClipOps: (op: ClipOp) => ClipOpResult | null;
+  onAskAiForClip?: (sceneIndex: number, clipStartSec: number) => void;
   onNotifyCaptionNoRoom: () => void;
   onVoiceSyncChange: (offsetSec: number, gain: number, persistNow?: boolean) => void;
   onVoiceFadeChange: (fadeInSec: number, fadeOutSec: number, persistNow?: boolean) => void;
@@ -184,6 +195,8 @@ export function EditorScreen({
   onOpenExport,
   onOpenVoiceSheet,
   onApplyCaptionOps,
+  onApplyClipOps,
+  onAskAiForClip,
   onNotifyCaptionNoRoom,
   onVoiceSyncChange,
   onVoiceFadeChange,
@@ -230,14 +243,22 @@ export function EditorScreen({
   const currentTimeSpanRef = useRef<HTMLSpanElement | null>(null);
   const liveTimeRef = useRef<number>(initialTimeSec);
   const playingRef = useRef<boolean>(false);
-  const frameCaptureRef = useRef<((t: number) => Promise<string | null>) | null>(null);
+  const frameCaptureRef = useRef<
+    ((t: number, opts?: { unedited?: boolean }) => Promise<string | null>) | null
+  >(null);
   const pushedPanelHistoryRef = useRef<boolean>(false);
   const aiPanelOpenRef = useRef<boolean>(aiPanelOpen);
+  const playRequestNonceRef = useRef<number>(0);
 
   const [selectedSceneIndex, setSelectedSceneIndex] = useState(activeSceneIndex);
+  const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [transitionClipId, setTransitionClipId] = useState<string | null>(null);
   const [activeMarker, setActiveMarker] = useState<SeekBarMarker | null>(null);
   const [playing, setPlaying] = useState<boolean>(false);
   const [playToggleNonce, setPlayToggleNonce] = useState<number>(0);
+  const [playRequest, setPlayRequest] = useState<{ t: number; nonce: number } | undefined>(
+    undefined
+  );
   const [timelineForcePause, setTimelineForcePause] = useState<boolean>(false);
   const [timelineInteracting, setTimelineInteracting] = useState<boolean>(false);
   const [toolBarMode, setToolBarMode] = useState<'main' | 'captions' | 'voice'>('main');
@@ -327,6 +348,33 @@ export function EditorScreen({
   }, [effectiveSpec.captions.mode, effectiveSpec.captions.words, panelTimeSec]);
 
   const safeDur = durationSec > 0 ? durationSec : 0;
+  const baseDurationSec = useMemo(() => {
+    const full = getSpecDurationSec(spec);
+    return full > 0 ? full : safeDur;
+  }, [spec, safeDur]);
+  const effectiveClips = useMemo(() => getEffectiveClips(spec), [spec]);
+  const selectedClip = useMemo(
+    () =>
+      selectedClipId
+        ? effectiveClips.find((c) => c.id === selectedClipId) ?? null
+        : null,
+    [effectiveClips, selectedClipId]
+  );
+  const selectedClipIndex = selectedClip
+    ? effectiveClips.findIndex((c) => c.id === selectedClip.id)
+    : -1;
+  const transitionTargetClip = useMemo(
+    () =>
+      transitionClipId
+        ? effectiveClips.find((c, i) => i > 0 && c.id === transitionClipId) ?? null
+        : null,
+    [effectiveClips, transitionClipId]
+  );
+  const canSplitSelected =
+    selectedClip !== null && canSplitClip(spec, selectedClip.id, panelTimeSec);
+  const canTransitionSelected = selectedClipIndex > 0;
+  const canDeleteSelected = selectedClip !== null && effectiveClips.length > 1;
+  const hasClipEdit = Boolean(spec.edit);
   const attachedVoice = spec.audio.voice;
   const hasVoice = Boolean(attachedVoice);
   const voiceAsset = attachedVoice ? spec.assets?.[attachedVoice.assetId] : undefined;
@@ -398,6 +446,7 @@ export function EditorScreen({
         fixMode ||
         aiPanelOpen ||
         activeToolSheet !== null ||
+        transitionTargetClip !== null ||
         anySheetOpen,
       interacting: timelineInteracting,
       captureFrameRef: frameCaptureRef,
@@ -575,6 +624,48 @@ export function EditorScreen({
     setPlayToggleNonce((n) => n + 1);
   }, [forcePause, sleep, cancelCaptionReplay]);
 
+  const triggerPlayFrom = useCallback(
+    (timeSec: number) => {
+      if (forcePause || sleep) return;
+      cancelCaptionReplay();
+      setLookDraft(null);
+      setTimelineForcePause(false);
+      const clamped = Math.max(0, Math.min(safeDur, timeSec));
+      liveTimeRef.current = clamped;
+      updateClockDom(clamped);
+      timelineRef.current?.updatePlayhead(clamped);
+      setPanelTimeSec(clamped);
+      onTimeChange(clamped);
+      playRequestNonceRef.current += 1;
+      setPlayRequest({ t: clamped, nonce: playRequestNonceRef.current });
+    },
+    [forcePause, sleep, cancelCaptionReplay, safeDur, updateClockDom, onTimeChange]
+  );
+
+  const handleSelectTransitionType = useCallback(
+    (type: ClipTransitionType) => {
+      if (busy || !transitionTargetClip) return;
+      const res = onApplyClipOps({
+        kind: 'set_transition',
+        clipId: transitionTargetClip.id,
+        type,
+      });
+      if (res && res.playFromSec !== undefined) {
+        triggerPlayFrom(res.playFromSec);
+      }
+    },
+    [busy, transitionTargetClip, onApplyClipOps, triggerPlayFrom]
+  );
+
+  const handleApplyTransitionToAll = useCallback(() => {
+    if (busy || !transitionTargetClip) return;
+    const type = transitionTargetClip.transition?.type ?? 'cut';
+    const res = onApplyClipOps({ kind: 'apply_transition_all', type });
+    if (res) {
+      triggerPlayFrom(Math.max(0, transitionTargetClip.start - 0.5));
+    }
+  }, [busy, transitionTargetClip, onApplyClipOps, triggerPlayFrom]);
+
   const handlePreviewCaptionLook = useCallback(
     (nextLook: CaptionLook) => {
       setLookDraft({ base: spec.captions.look, look: nextLook });
@@ -590,7 +681,7 @@ export function EditorScreen({
     ) => {
       const allSetLook = ops.length > 0 && ops.every((op) => op.op === 'set_look');
       if (allSetLook) {
-        const previewRes = applyCaptionOps(spec.captions, ops, { durationSec: safeDur });
+        const previewRes = applyCaptionOps(spec.captions, ops, { durationSec: baseDurationSec });
         if (previewRes.ok) {
           if ((previewRes.redundantCount ?? 0) >= ops.length) {
             setLookDraft(null);
@@ -605,7 +696,7 @@ export function EditorScreen({
       }
       onApplyCaptionOps(ops, summary, { ...opts, seek: false });
     },
-    [spec.captions, safeDur, onApplyCaptionOps]
+    [spec.captions, baseDurationSec, onApplyCaptionOps]
   );
 
   const handleCommitCaptionLook = useCallback(
@@ -734,6 +825,7 @@ export function EditorScreen({
             hideControls
             fillParent
             playToggleNonce={playToggleNonce}
+            playRequest={playRequest}
             onPlayingChange={handlePlayingChange}
             frameCaptureRef={frameCaptureRef}
             fixMode={fixMode}
@@ -978,6 +1070,7 @@ export function EditorScreen({
               voiceDurationSec={voiceAsset?.durationSec}
               durationSec={safeDur}
               selectedSceneIndex={selectedSceneIndex}
+              selectedClipId={selectedClip?.id ?? null}
               initialTimeSec={initialTimeSec}
               thumbnails={thumbs}
               thumbnailsEnabled={thumbsEnabled}
@@ -986,8 +1079,49 @@ export function EditorScreen({
               onRequestPause={handleTimelinePauseRequest}
               onInteractingChange={setTimelineInteracting}
               onSelectScene={setSelectedSceneIndex}
+              onSelectClip={(clipId, sceneIdx) => {
+                cancelCaptionReplay();
+                setLookDraft(null);
+                setActiveCaptionTool(null);
+                setActiveVoiceTool(null);
+                setEditingCaptionText(false);
+                setTransitionClipId(null);
+                setToolBarMode('main');
+                setSelectedSceneIndex(sceneIdx);
+                setSelectedClipId(clipId);
+                setPanelTimeSec(liveTimeRef.current);
+              }}
+              onClearSelectedClip={() => {
+                setSelectedClipId(null);
+                setTransitionClipId(null);
+              }}
+              onOpenTransition={(clipId) => {
+                cancelCaptionReplay();
+                setLookDraft(null);
+                setActiveCaptionTool(null);
+                setActiveVoiceTool(null);
+                setEditingCaptionText(false);
+                setToolBarMode('main');
+                setSelectedClipId(clipId);
+                setTransitionClipId(clipId);
+                handleTimelinePauseRequest();
+              }}
               onSelectCaption={(lineIdx, t0) => {
+                cancelCaptionReplay();
+                setLookDraft(null);
+                setSelectedClipId(null);
+                setTransitionClipId(null);
+                setActiveVoiceTool(null);
                 setSelectedCaptionLine(lineIdx);
+                setPanelTimeSec(t0);
+                if (noticeShownOnceRef.current) {
+                  setShowResetNotice(false);
+                } else {
+                  noticeShownOnceRef.current = true;
+                }
+                setEditingCaptionText(false);
+                setToolBarMode('captions');
+                setActiveCaptionTool('edit');
                 handleTimelinePauseRequest();
                 handleTimelineSeek(t0);
               }}
@@ -1005,7 +1139,7 @@ export function EditorScreen({
                 tool={activeCaptionTool}
                 spec={effectiveSpec}
                 currentTimeSec={panelTimeSec}
-                durationSec={safeDur}
+                durationSec={baseDurationSec}
                 selectedLineIndex={selectedCaptionLine}
                 hasCaptionAtPlayhead={activeWordAtPlayhead !== null}
                 disabled={busy}
@@ -1045,7 +1179,78 @@ export function EditorScreen({
               />
             )}
 
-            {toolBarMode === 'main' && (
+            {toolBarMode === 'main' && selectedClip !== null && (
+              <ClipToolBar
+                disabled={busy}
+                canSplit={canSplitSelected}
+                canTransition={canTransitionSelected}
+                canDelete={canDeleteSelected}
+                hasEdit={hasClipEdit}
+                transitionActive={
+                  transitionTargetClip !== null &&
+                  transitionTargetClip.id === selectedClip.id
+                }
+                onBack={() => {
+                  setSelectedClipId(null);
+                  setTransitionClipId(null);
+                }}
+                onSplit={() => {
+                  if (busy || !selectedClip) return;
+                  const res = onApplyClipOps({
+                    kind: 'split',
+                    clipId: selectedClip.id,
+                    playheadTimeSec: liveTimeRef.current,
+                  });
+                  if (res && res.selectedClipId) {
+                    setSelectedClipId(res.selectedClipId);
+                  }
+                }}
+                onOpenTransition={() => {
+                  if (busy || !selectedClip || selectedClipIndex <= 0) return;
+                  handleTimelinePauseRequest();
+                  setTransitionClipId(selectedClip.id);
+                }}
+                onDelete={() => {
+                  if (busy || !selectedClip) return;
+                  const res = onApplyClipOps({
+                    kind: 'delete',
+                    clipId: selectedClip.id,
+                  });
+                  if (res) {
+                    setTransitionClipId(null);
+                    setSelectedClipId(res.selectedClipId ?? null);
+                    const nextDur = res.spec.edit
+                      ? getEffectiveClips(res.spec).reduce((sum, c) => sum + c.dur, 0)
+                      : getSpecDurationSec(res.spec);
+                    if (liveTimeRef.current > nextDur) {
+                      handleTimelineSeek(Math.max(0, nextDur));
+                    }
+                  }
+                }}
+                onAskAi={() => {
+                  if (busy || !selectedClip) return;
+                  const scIdx = selectedClip.sceneIndex;
+                  const startT = selectedClip.start;
+                  setTransitionClipId(null);
+                  setSelectedClipId(null);
+                  if (onAskAiForClip) {
+                    onAskAiForClip(scIdx, startT);
+                  } else {
+                    openAiPanel();
+                  }
+                }}
+                onResetAll={() => {
+                  if (busy || !hasClipEdit) return;
+                  const res = onApplyClipOps({ kind: 'reset_all' });
+                  if (res) {
+                    setTransitionClipId(null);
+                    setSelectedClipId(null);
+                  }
+                }}
+              />
+            )}
+
+            {toolBarMode === 'main' && selectedClip === null && (
               <EditorToolbar
                 disabled={busy}
                 fixActive={fixMode}
@@ -1054,6 +1259,8 @@ export function EditorScreen({
                 onOpenCaptions={() => {
                   cancelCaptionReplay();
                   setLookDraft(null);
+                  setSelectedClipId(null);
+                  setTransitionClipId(null);
                   setPanelTimeSec(liveTimeRef.current);
                   setActiveVoiceTool(null);
                   setToolBarMode('captions');
@@ -1061,6 +1268,8 @@ export function EditorScreen({
                 onOpenVoice={() => {
                   cancelCaptionReplay();
                   setLookDraft(null);
+                  setSelectedClipId(null);
+                  setTransitionClipId(null);
                   setActiveCaptionTool(null);
                   setEditingCaptionText(false);
                   setToolBarMode('voice');
@@ -1068,6 +1277,8 @@ export function EditorScreen({
                 onOpenFix={() => {
                   cancelCaptionReplay();
                   setLookDraft(null);
+                  setSelectedClipId(null);
+                  setTransitionClipId(null);
                   setToolBarMode('main');
                   setActiveCaptionTool(null);
                   setActiveVoiceTool(null);
@@ -1132,7 +1343,7 @@ export function EditorScreen({
               tool={activeCaptionTool}
               spec={effectiveSpec}
               currentTimeSec={panelTimeSec}
-              durationSec={safeDur}
+              durationSec={baseDurationSec}
               selectedLineIndex={selectedCaptionLine}
               hasCaptionAtPlayhead={activeWordAtPlayhead !== null}
               disabled={busy}
@@ -1177,6 +1388,14 @@ export function EditorScreen({
               onRequestRemove={() => setRemoveVoiceConfirmOpen(true)}
             />
           )}
+          <TransitionSheet
+            open={transitionTargetClip !== null}
+            selectedType={transitionTargetClip?.transition?.type ?? 'cut'}
+            disabled={busy}
+            onSelectType={handleSelectTransitionType}
+            onApplyToAll={handleApplyTransitionToAll}
+            onClose={() => setTransitionClipId(null)}
+          />
         </>
       )}
 

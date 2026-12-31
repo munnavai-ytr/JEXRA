@@ -105,8 +105,11 @@ export interface VideoPreviewPlayerProps {
   fillParent?: boolean;
   maxVideoHeight?: string;
   playToggleNonce?: number;
+  playRequest?: { t: number; nonce: number };
   onPlayingChange?: (playing: boolean) => void;
-  frameCaptureRef?: MutableRefObject<((t: number) => Promise<string | null>) | null>;
+  frameCaptureRef?: MutableRefObject<
+    ((t: number, opts?: { unedited?: boolean }) => Promise<string | null>) | null
+  >;
   projectLanguage?: string;
 }
 
@@ -194,6 +197,7 @@ export function VideoPreviewPlayer({
   fillParent = false,
   maxVideoHeight,
   playToggleNonce,
+  playRequest,
   onPlayingChange,
   frameCaptureRef,
   projectLanguage,
@@ -1134,9 +1138,34 @@ export function VideoPreviewPlayer({
     handleTogglePlay();
   }, [playToggleNonce, handleTogglePlay]);
 
+  const lastPlayRequestNonceRef = useRef<number | null>(null);
+  const playReqTime = playRequest?.t;
+  const playReqNonce = playRequest?.nonce;
+  useEffect(() => {
+    if (playReqNonce === undefined || playReqTime === undefined) return;
+    if (lastPlayRequestNonceRef.current === playReqNonce) return;
+    lastPlayRequestNonceRef.current = playReqNonce;
+    if (forcePauseRef.current || isSleepingRef.current) return;
+    const dur = Math.max(0.05, getOutputDurationSec(specRef.current));
+    const clamped = Math.min(dur, Math.max(0, Number.isFinite(playReqTime) ? playReqTime : 0));
+    timeRef.current = clamped;
+    clockRef.current?.seek(clamped);
+    seekAudioTo(clamped);
+    setCurrentTime(clamped);
+    paintFrame(clamped, false);
+    if (safeGfxRef.current) return;
+    if (voiceUrlRef.current && !clockRef.current) {
+      playAudioForTime(clamped);
+    }
+    setPlaying(true);
+  }, [playReqNonce, playReqTime, paintFrame, playAudioForTime, seekAudioTo]);
+
   useEffect(() => {
     if (!frameCaptureRef) return;
-    const captureFn = (t: number): Promise<string | null> => {
+    const captureFn = (
+      t: number,
+      opts?: { unedited?: boolean }
+    ): Promise<string | null> => {
       captureCancelRef.current?.();
       if (
         !mountedRef.current ||
@@ -1156,11 +1185,23 @@ export function VideoPreviewPlayer({
         }
         setPlaying(false);
       }
-      const dur = Math.max(0, getOutputDurationSec(specRef.current));
+      const captureUnedited = Boolean(opts?.unedited && specRef.current.edit);
+      const baseSpecForCapture = captureUnedited
+        ? (() => {
+            const { edit: _drop, ...rest } = specRef.current;
+            void _drop;
+            return rest as VideoSpec;
+          })()
+        : undefined;
+      const dur = captureUnedited
+        ? Math.max(0, specRef.current.meta.durationSec)
+        : Math.max(0, getOutputDurationSec(specRef.current));
       const targetT = Math.min(dur, Math.max(0, Number.isFinite(t) ? t : 0));
-      timeRef.current = targetT;
-      clockRef.current?.seek(targetT);
-      seekAudioTo(targetT);
+      if (!captureUnedited) {
+        timeRef.current = targetT;
+        clockRef.current?.seek(targetT);
+        seekAudioTo(targetT);
+      }
 
       return new Promise<string | null>((resolve) => {
         let cancelled = false;
@@ -1204,7 +1245,7 @@ export function VideoPreviewPlayer({
               return;
             }
             try {
-              renderer.renderAt(targetT);
+              renderer.renderAt(targetT, baseSpecForCapture);
               const dataUrl = capturePosterDataUrl(glCanvas, null, {
                 width: 72,
                 height: 128,

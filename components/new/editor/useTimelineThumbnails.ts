@@ -82,7 +82,9 @@ interface UseTimelineThumbnailsArgs {
   playing: boolean;
   busy: boolean;
   interacting: boolean;
-  captureFrameRef: MutableRefObject<((t: number) => Promise<string | null>) | null>;
+  captureFrameRef: MutableRefObject<
+    ((t: number, opts?: { unedited?: boolean }) => Promise<string | null>) | null
+  >;
   restoreTimeRef: MutableRefObject<number>;
   onRestoreTime: (t: number) => void;
 }
@@ -124,14 +126,22 @@ export function useTimelineThumbnails({
     return () => window.removeEventListener('jexra:timelinethumbs', sync);
   }, []);
 
+  // Thumbnails are always computed from the spec without edit
+  const baseScenes = useMemo(() => {
+    if (!spec.edit) return spec.scenes;
+    const { edit: _drop, ...baseSpec } = spec;
+    void _drop;
+    return baseSpec.scenes;
+  }, [spec]);
+
   const signatures = useMemo(
-    () => spec.scenes.map((s) => sceneSignature(s)),
-    [spec.scenes]
+    () => baseScenes.map((s) => sceneSignature(s)),
+    [baseScenes]
   );
 
   const slots = useMemo(
-    () => thumbnailTimes(spec.scenes, 1.5, 24),
-    [spec.scenes]
+    () => thumbnailTimes(baseScenes, 1.5, 24),
+    [baseScenes]
   );
 
   const slotKeys = useMemo(
@@ -208,7 +218,7 @@ export function useTimelineThumbnails({
 
         didCapture = true;
         const item = queue[i];
-        const dataUrl = await fn(item.slot.t);
+        const dataUrl = await fn(item.slot.t, { unedited: true });
         if (dataUrl) {
           cacheSet(item.cacheKey, dataUrl);
           setRev((r) => r + 1);

@@ -51,6 +51,7 @@ import {
   type RegionSelection,
   type SeekBarMarker,
 } from '@/lib/edit';
+import type { ClipOp, ClipOpResult } from '@/lib/editor/clipOps';
 import type { ExportTier } from '@/lib/export';
 import type { StoredBuildMeta } from '@/lib/newProject/projectVideo';
 import {
@@ -142,6 +143,7 @@ interface PreviewStepProps {
     summary: string,
     opts?: { showToast?: boolean; coalesceKey?: string; seek?: boolean }
   ) => void;
+  onApplyClipOps: (op: ClipOp) => ClipOpResult | null;
   onNotifyCaptionNoRoom: () => void;
   onCloseChangeSheet: () => void;
   onCancelChangeSheet: () => void;
@@ -252,6 +254,7 @@ export function PreviewStep({
   onAiEditInputChange,
   onAskAiEdit,
   onApplyCaptionOps,
+  onApplyClipOps,
   onNotifyCaptionNoRoom,
   onCloseChangeSheet,
   onCancelChangeSheet,
@@ -844,6 +847,25 @@ export function PreviewStep({
     [activeSceneIndex, currentTimeSec, nearbyCaption]
   );
 
+  const handleAskAiForClip = useCallback(
+    (sceneIndex: number, clipStartSec: number) => {
+      const safeIdx = Math.max(0, Math.min(spec.scenes.length - 1, sceneIndex));
+      setSelection({
+        rect: { nx0: 0, ny0: 0, nx1: 1, ny1: 1 },
+        objects: [],
+        sceneIndex: safeIdx,
+        timeSec: clipStartSec,
+        nearbyCaption: findNearbyCaptionAt(spec.captions.words, clipStartSec),
+        isTap: false,
+      });
+      selectionInFlightRef.current = false;
+      setFixMode(false);
+      setAiPanelOpen(true);
+      setOpenAiSheetNonce((n) => n + 1);
+    },
+    [spec.scenes.length, spec.captions.words]
+  );
+
   const openMenuAction = (id: PreviewMenuItemId) => {
     setMoreMenuOpen(false);
     if (id === 'fix_mistake') {
@@ -1091,6 +1113,8 @@ export function PreviewStep({
           onOpenExport={() => setExportSheetOpen(true)}
           onOpenVoiceSheet={() => setEditorToolSheet('voice')}
           onApplyCaptionOps={onApplyCaptionOps}
+          onApplyClipOps={onApplyClipOps}
+          onAskAiForClip={handleAskAiForClip}
           onNotifyCaptionNoRoom={onNotifyCaptionNoRoom}
           onVoiceSyncChange={onVoiceSyncChange}
           onVoiceFadeChange={onVoiceFadeChange}

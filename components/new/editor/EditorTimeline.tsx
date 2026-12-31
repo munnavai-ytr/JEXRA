@@ -9,16 +9,17 @@ import {
   useRef,
   useState,
 } from 'react';
-import { Film, Mic, Subtitles } from 'lucide-react';
+import { Blend, Columns2, Film, Mic, Subtitles } from 'lucide-react';
 import type { VideoSpec } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import { clampFadeSec, fadeGainAt } from '@/lib/engine/voice';
 import type { ChangeLogEntry } from '@/lib/edit';
 import {
   buildCaptionChips,
+  buildClipBlocks,
   buildEditMarks,
-  buildSceneBlocks,
   clampPxPerSecond,
+  clipThumbSlices,
   contentWidthPx,
   EDITOR_DEFAULT_PX_PER_SEC,
   EDITOR_DRAG_THRESHOLD_PX,
@@ -27,6 +28,7 @@ import {
   EDITOR_FLING_MAX_MS,
   EDITOR_FLING_MIN_VELOCITY,
   flingSteps,
+  getSpecDurationSec,
   isHorizontalDrag,
   pinchZoomPxPerSecond,
   rulerTicks,
@@ -53,6 +55,7 @@ interface EditorTimelineProps {
   voiceDurationSec?: number;
   durationSec: number;
   selectedSceneIndex: number;
+  selectedClipId?: string | null;
   initialTimeSec: number;
   thumbnails: Record<string, string>;
   thumbnailsEnabled: boolean;
@@ -61,6 +64,9 @@ interface EditorTimelineProps {
   onRequestPause: () => void;
   onInteractingChange?: (interacting: boolean) => void;
   onSelectScene: (index: number) => void;
+  onSelectClip?: (clipId: string, sceneIndex: number) => void;
+  onClearSelectedClip?: () => void;
+  onOpenTransition?: (clipId: string) => void;
   onSelectCaption?: (lineIndex: number, t0: number) => void;
   onMarkerClick?: (mark: TimelineEditMark) => void;
 }
@@ -223,6 +229,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       voiceDurationSec,
       durationSec,
       selectedSceneIndex,
+      selectedClipId = null,
       initialTimeSec,
       thumbnails,
       thumbnailsEnabled,
@@ -231,6 +238,9 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       onRequestPause,
       onInteractingChange,
       onSelectScene,
+      onSelectClip,
+      onClearSelectedClip,
+      onOpenTransition,
       onSelectCaption,
       onMarkerClick,
     },
@@ -293,13 +303,28 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
     }, [cancelFling]);
 
     const halfVw = viewportWidth / 2;
+    const baseDur = useMemo(() => {
+      const full = getSpecDurationSec(spec);
+      return full > 0 ? Math.max(safeDur, full) : safeDur;
+    }, [spec, safeDur]);
+    const hasCutTail = baseDur > safeDur + 0.01;
     const totalContentW = useMemo(
-      () => contentWidthPx(safeDur, pxPerSec, viewportWidth),
-      [safeDur, pxPerSec, viewportWidth]
+      () => contentWidthPx(Math.max(safeDur, baseDur), pxPerSec, viewportWidth),
+      [safeDur, baseDur, pxPerSec, viewportWidth]
     );
     const trackBodyW = Math.max(1, safeDur * pxPerSec);
+    const fullTrackW = Math.max(trackBodyW, baseDur * pxPerSec);
 
-    const sceneBlocks = useMemo(() => buildSceneBlocks(spec, plan), [spec, plan]);
+    const clipBlocks = useMemo(() => buildClipBlocks(spec, plan), [spec, plan]);
+    const sceneBaseStarts = useMemo(() => {
+      const starts: number[] = [];
+      let cursor = 0;
+      for (const sc of spec.scenes) {
+        starts.push(cursor);
+        cursor += Number.isFinite(sc.dur) && sc.dur > 0 ? sc.dur : 0;
+      }
+      return starts;
+    }, [spec.scenes]);
     const sceneSigs = useMemo(
       () => spec.scenes.map((s) => sceneSignature(s)),
       [spec.scenes]
@@ -602,6 +627,16 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       }
     };
 
+    const handleEmptyTimelineClick = (e: React.MouseEvent<HTMLDivElement>) => {
+      if (suppressClickRef.current) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-tl-button="true"]') || target?.closest('[data-tl-playhead="true"]')) {
+        return;
+      }
+      setSelectedCaptionKey(null);
+      onClearSelectedClip?.();
+    };
+
     const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
       if (safeDur <= 0) return;
       const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
@@ -670,6 +705,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
             onPointerUp={handlePointerEnd}
             onPointerCancel={handlePointerEnd}
             onClickCapture={handleClickCapture}
+            onClick={handleEmptyTimelineClick}
             onWheel={handleWheel}
             className="relative flex-1 min-w-0 overflow-hidden touch-none cursor-grab active:cursor-grabbing"
           >
@@ -736,29 +772,47 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
 
               {/* Tracks stack */}
               <div
-                className="flex flex-col"
+                className="relative flex flex-col"
                 style={{
-                  width: `${trackBodyW}px`,
+                  width: `${fullTrackW}px`,
                   gap: `${trackGap}px`,
                   paddingTop: `${trackPadY}px`,
                   paddingBottom: `${trackPadY}px`,
                 }}
               >
                 {/* Video track */}
-                <div className="relative" style={{ height: `${videoH}px` }}>
-                  {sceneBlocks.map((block) => {
+                <div className="relative" style={{ height: `${videoH}px`, width: `${trackBodyW}px` }}>
+                  {clipBlocks.map((block) => {
                     const leftPx = block.start * pxPerSec;
                     const wPx = Math.max(20, block.dur * pxPerSec - 2);
-                    const selected = block.index === selectedSceneIndex;
-                    const sig = sceneSigs[block.index] ?? block.id;
-                    const sceneSlots = thumbSlotsByScene.get(block.index) ?? [];
+                    const selected =
+                      selectedClipId !== null
+                        ? block.id === selectedClipId
+                        : false;
+                    const sceneActive =
+                      selectedClipId === null && block.sceneIndex === selectedSceneIndex;
+                    const sig = sceneSigs[block.sceneIndex] ?? block.sceneId;
+                    const sceneSlots = thumbSlotsByScene.get(block.sceneIndex) ?? [];
+                    const baseStart = sceneBaseStarts[block.sceneIndex] ?? 0;
+                    const slices = clipThumbSlices(sceneSlots, baseStart, block.in, block.out);
 
                     return (
                       <button
                         key={block.id}
                         type="button"
                         data-tl-button="true"
-                        onClick={() => onSelectScene(block.index)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+                            try {
+                              navigator.vibrate(10);
+                            } catch {
+                              // Ignore unsupported vibration API
+                            }
+                          }
+                          onSelectScene(block.sceneIndex);
+                          onSelectClip?.(block.id, block.sceneIndex);
+                        }}
                         style={{
                           left: `${leftPx}px`,
                           width: `${wPx}px`,
@@ -768,28 +822,26 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                         aria-pressed={selected}
                         className={`absolute inset-y-0 rounded-[6px] text-left overflow-hidden jx-clip-ring ${
                           selected
-                            ? 'border-[1.5px] border-[var(--jx-accent)] z-10'
-                            : 'border border-white/10'
+                            ? 'border-[2px] border-[var(--jx-accent)] z-10'
+                            : sceneActive
+                              ? 'border-[1.5px] border-white/40'
+                              : 'border border-white/10'
                         }`}
                       >
-                        {/* Frame thumbnail strip */}
+                        {/* Frame thumbnail strip sliced by scene-local clip range */}
                         {thumbnailsEnabled &&
                           block.dur > 0 &&
-                          sceneSlots.map((slot) => {
+                          slices.map(({ slot, leftPct, widthPct }) => {
                             const cacheKey = `${sig}:${slot.t}`;
                             const imgUrl = thumbnails[cacheKey];
-                            const tileLeftPct =
-                              ((slot.windowStart - block.start) / block.dur) * 100;
-                            const tileWidthPct =
-                              ((slot.windowEnd - slot.windowStart) / block.dur) * 100;
                             return (
                               <span
-                                key={cacheKey}
+                                key={`${block.id}:${cacheKey}`}
                                 aria-hidden="true"
                                 className="pointer-events-none absolute inset-y-0 block transition-opacity duration-150"
                                 style={{
-                                  left: `${tileLeftPct}%`,
-                                  width: `${tileWidthPct}%`,
+                                  left: `${leftPct}%`,
+                                  width: `${widthPct}%`,
                                   backgroundImage: imgUrl ? `url(${imgUrl})` : undefined,
                                   backgroundSize: 'cover',
                                   backgroundPosition: 'center',
@@ -799,7 +851,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                             );
                           })}
 
-                        {/* Subtle bottom scrim for readable badge (and title only when selected) */}
+                        {/* Subtle bottom scrim for readable badge (original scene number) */}
                         <span
                           aria-hidden="true"
                           className="pointer-events-none absolute inset-x-0 bottom-0 h-[18px] bg-black/45 px-1 flex items-center gap-1"
@@ -807,7 +859,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                           <span className="inline-flex items-center justify-center min-w-[14px] h-[14px] px-1 rounded-[3px] bg-black/65 text-[10px] font-semibold leading-none tabular-nums text-white shrink-0">
                             {block.number}
                           </span>
-                          {selected && (
+                          {(selected || sceneActive) && (
                             <span className="text-[10.5px] font-medium leading-none text-white truncate">
                               {block.title}
                             </span>
@@ -816,10 +868,56 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                       </button>
                     );
                   })}
+
+                  {/* Junction transition buttons (24px visual square, 44px touch target) */}
+                  {clipBlocks.map((block) => {
+                    if (block.clipIndex === 0) return null;
+                    const junctionLeftPx = block.start * pxPerSec - 1;
+                    const trType = block.transition?.type ?? 'cut';
+                    const hasTransition = trType !== 'cut';
+                    return (
+                      <button
+                        key={`tr-${block.id}`}
+                        type="button"
+                        data-tl-button="true"
+                        aria-label={`Transition before Scene ${block.number}: ${trType}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+                            try {
+                              navigator.vibrate(10);
+                            } catch {
+                              // Ignore unsupported vibration API
+                            }
+                          }
+                          onOpenTransition?.(block.id);
+                        }}
+                        style={{ left: `${junctionLeftPx}px` }}
+                        className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-11 h-11 min-w-[44px] min-h-[44px] flex items-center justify-center z-20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-md"
+                      >
+                        <span
+                          className={`w-6 h-6 rounded-[6px] bg-[var(--jx-surface)] flex items-center justify-center border ${
+                            hasTransition
+                              ? 'border-[var(--jx-accent)] text-[var(--jx-accent)]'
+                              : 'border-white/30 text-[var(--jx-text-2)]'
+                          }`}
+                        >
+                          {hasTransition ? (
+                            <Blend className="w-3.5 h-3.5" strokeWidth={2} />
+                          ) : (
+                            <Columns2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                          )}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
 
-                {/* Captions track */}
-                <div className="relative" style={{ height: `${captionsH}px` }}>
+                {/* Captions track (full base length) */}
+                <div
+                  className="relative"
+                  style={{ height: `${captionsH}px`, width: `${fullTrackW}px` }}
+                >
                   {captionChips.map((chip) => {
                     const key = `${chip.index}-${chip.t0}`;
                     const leftPx = chip.t0 * pxPerSec;
@@ -830,7 +928,8 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                         key={key}
                         type="button"
                         data-tl-button="true"
-                        onClick={() => {
+                        onClick={(e) => {
+                          e.stopPropagation();
                           setSelectedCaptionKey(key);
                           onSelectCaption?.(chip.index, chip.t0);
                         }}
@@ -853,11 +952,12 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                   })}
                 </div>
 
-                {/* Voice track */}
+                {/* Voice track (full base length) */}
                 <div
                   className="relative rounded-[6px] overflow-hidden flex items-center"
                   style={{
                     height: `${voiceH}px`,
+                    width: `${fullTrackW}px`,
                     backgroundColor: '#0E2523',
                   }}
                 >
@@ -874,7 +974,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                       >
                         <WaveformCanvas
                           peaks={voicePeaks}
-                          durationSec={safeDur}
+                          durationSec={baseDur}
                           heightClass="h-8"
                           color="#34D1BF"
                           transparent
@@ -883,12 +983,12 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                         {(clampFadeSec(voiceFadeInSec) > 0 || clampFadeSec(voiceFadeOutSec) > 0) && (
                           <VoiceFadeOverlay
                             widthPx={
-                              (voiceDurationSec && voiceDurationSec > 0 ? voiceDurationSec : safeDur) *
+                              (voiceDurationSec && voiceDurationSec > 0 ? voiceDurationSec : baseDur) *
                               pxPerSec
                             }
                             heightPx={voiceH}
                             durationSec={
-                              voiceDurationSec && voiceDurationSec > 0 ? voiceDurationSec : safeDur
+                              voiceDurationSec && voiceDurationSec > 0 ? voiceDurationSec : baseDur
                             }
                             fadeInSec={voiceFadeInSec}
                             fadeOutSec={voiceFadeOutSec}
@@ -905,6 +1005,30 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                     </span>
                   )}
                 </div>
+
+                {/* Dimmed post-end tail (35% visibility) + thin accent end line */}
+                {hasCutTail && (
+                  <>
+                    <div
+                      aria-hidden="true"
+                      style={{
+                        left: `${trackBodyW}px`,
+                        width: `${Math.max(0, fullTrackW - trackBodyW)}px`,
+                        opacity: 0.65,
+                      }}
+                      className="pointer-events-none absolute inset-y-0 bg-[var(--jx-surface)] z-10"
+                    />
+                    <div
+                      aria-hidden="true"
+                      style={{ left: `${trackBodyW}px` }}
+                      className="pointer-events-none absolute inset-y-0 w-[1.5px] bg-[var(--jx-accent)] z-20"
+                    >
+                      <span className="absolute -top-0.5 left-1 text-[9px] font-medium leading-none uppercase tracking-wider text-[var(--jx-accent)] whitespace-nowrap">
+                        end
+                      </span>
+                    </div>
+                  </>
+                )}
               </div>
             </div>
 
