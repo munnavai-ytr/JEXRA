@@ -7,6 +7,7 @@ import {
   getBlockedActionArea,
   type AiAccessConfig,
 } from './aiAccess';
+import { getEditMessages } from './messages';
 import { findNarrationSafetyIssue } from './safety';
 import { applyCaptionOps } from './captionOps';
 import { isNoopChange } from './noop';
@@ -81,9 +82,11 @@ export function buildChangePlan(
   const totalScenes = state.plan.beats.length;
   const warnings: string[] = [];
 
+  const msgs = getEditMessages(state.plan.language);
+
   const blockedArea = getBlockedActionArea(intent.action, state.aiAccess ?? AI_ACCESS);
   if (blockedArea) {
-    const reason = 'Tell me whether you want to change caption look or rewrite the wording.';
+    const reason = msgs.couldntUnderstand;
     return {
       title: "I can't do that one",
       summaryLine: intent.summary || reason,
@@ -100,9 +103,7 @@ export function buildChangePlan(
   }
 
   if (intent.action === 'unsupported') {
-    const reason =
-      intent.reason?.trim() ||
-      "I can't make that change here yet. Tell me what else you want adjusted in this video.";
+    const reason = intent.reason?.trim() || msgs.couldntDoThat;
     return {
       title: "I can't do that one",
       summaryLine: intent.summary || reason,
@@ -392,6 +393,10 @@ export function buildChangePlan(
       };
     }
 
+    const askedForShorter =
+      /\b(?:shorter|short|shorten|trim)\b|কমাও|ছোট/i.test(intent.instruction);
+    let hasMuchShorterLine = false;
+
     const patchMap = new Map<string, string>();
     for (const patch of patches) {
       const info = beatById.get(patch.beatId);
@@ -444,6 +449,11 @@ export function buildChangePlan(
       }
       patchMap.set(patch.beatId, cleanText);
 
+      const origLen = info.beat.narration.trim().length;
+      if (!askedForShorter && origLen > 0 && cleanText.length < origLen * 0.4) {
+        hasMuchShorterLine = true;
+      }
+
       const oldSec = estimateSpeechSeconds(info.beat.narration, state.plan.language);
       const newSec = estimateSpeechSeconds(cleanText, targetLanguage);
       if (oldSec >= 1.5 && newSec > oldSec * 1.2) {
@@ -451,6 +461,10 @@ export function buildChangePlan(
           `Scene ${info.index + 1} line grows from ~${oldSec.toFixed(1)}s to ~${newSec.toFixed(1)}s; scene timing will adjust.`
         );
       }
+    }
+
+    if (hasMuchShorterLine) {
+      warnings.push('Some lines became much shorter than the original.');
     }
 
     const updatedBeats = state.plan.beats.map((b) =>

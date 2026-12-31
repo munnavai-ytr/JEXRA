@@ -91,7 +91,7 @@ function makeContext(plan, spec) {
 
 test('G10 limits, prompt version, and director redo prompt updates match contract', () => {
   assert.equal(EDIT_PROMPT_VERSION, 4);
-  assert.equal(ROUTE_MAX_TOKENS, 2200);
+  assert.equal(ROUTE_MAX_TOKENS, 4000);
   assert.equal(DEFAULT_MAX_CLARIFY_ROUNDS, 3);
   assert.equal(EDIT_LIMITS.maxSceneIds, PLAN_LIMITS.maxBeats);
   assert.equal(EDIT_LIMITS.maxInstructionChars, 600);

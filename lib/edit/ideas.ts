@@ -47,10 +47,20 @@ export function sanitizeEditIdeas(
   return out;
 }
 
+export type EditIdeasSceneInput = {
+  id: string;
+  dur: number;
+  nodes: readonly unknown[];
+};
+
 export function computeEditIdeasContextHash(
   plan: VideoPlan,
-  spec: VideoSpec
+  specOrScenes: Pick<VideoSpec, 'scenes'> | readonly EditIdeasSceneInput[]
 ): string {
+  const scenes: readonly EditIdeasSceneInput[] = Array.isArray(specOrScenes)
+    ? specOrScenes
+    : (specOrScenes as Pick<VideoSpec, 'scenes'>).scenes;
+
   const payload = JSON.stringify({
     lang: plan.language,
     title: plan.title,
@@ -60,22 +70,10 @@ export function computeEditIdeasContextHash(
       n: b.narration,
       v: b.visuals,
     })),
-    captions: {
-      mode: spec.captions.mode,
-      preset: spec.captions.stylePreset ?? 'default',
-      look: spec.captions.look ?? null,
-    },
-    voice: spec.audio.voice
-      ? {
-          gain: spec.audio.voice.gain,
-          in: spec.audio.voice.fadeInSec ?? 0,
-          out: spec.audio.voice.fadeOutSec ?? 0,
-        }
-      : null,
-    scenes: spec.scenes.map((s) => ({
+    scenes: scenes.map((s) => ({
       id: s.id,
       dur: s.dur,
-      n: s.nodes.length,
+      nodeCount: s.nodes.length,
     })),
   });
 

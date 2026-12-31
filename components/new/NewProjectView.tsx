@@ -44,6 +44,7 @@ import { detectLanguage } from '@/lib/connections/elevenlabs/language';
 import { pickTtsModel } from '@/lib/connections/elevenlabs/models';
 import {
   appendChangeLogEntry,
+  appendClarifyAnswerTurn,
   applyCaptionOps,
   applyPatchOps,
   buildChangePlan,
@@ -55,6 +56,7 @@ import {
   DEFAULT_MAX_CLARIFY_ROUNDS,
   EDIT_LIMITS,
   generateEditIdeas,
+  getEditMessages,
   getPreservedAssetIdsFromHistory,
   isNoopChange,
   needsApproval,
@@ -76,6 +78,7 @@ import {
   type EditSnapshot,
   type EditSnapshotInput,
   type FixContext,
+  type RecentChatTurn,
 } from '@/lib/edit';
 import {
   buildConnectSettingsUrl,
@@ -180,6 +183,7 @@ type ActiveEditContext = {
   requestText?: string;
   clarifyHistory?: ClarifyTurn[];
   fixContext?: FixContext;
+  recentTurns?: RecentChatTurn[];
   replaceExistingOnAdd?: boolean;
   intent: EditIntent;
   plan: ChangePlan;
@@ -2925,11 +2929,17 @@ export function NewProjectView() {
   const handleApplyChangeSheetRef = useRef<() => Promise<void>>(async () => {});
 
   const handleAskAiEdit = useCallback(
-    async (requestText: string, clarifyHistoryArg?: ClarifyTurn[], fixContext?: FixContext) => {
+    async (
+      requestText: string,
+      clarifyHistoryArg?: ClarifyTurn[],
+      fixContext?: FixContext,
+      recentTurns?: RecentChatTurn[]
+    ) => {
       const currentSpec = builtSpecRef.current;
       const currentPlan = state.plan;
       if (!currentSpec || !currentPlan) return;
 
+      const editMsgs = getEditMessages(currentPlan.language);
       const history = clarifyHistoryArg ?? [];
       const allowClarify = history.length < DEFAULT_MAX_CLARIFY_ROUNDS;
 
@@ -2986,6 +2996,7 @@ export function NewProjectView() {
             clarifyHistory: history,
             maxClarifyRounds: DEFAULT_MAX_CLARIFY_ROUNDS,
             fixContext,
+            recentTurns,
           }
         );
 
@@ -2996,6 +3007,7 @@ export function NewProjectView() {
             requestText,
             clarifyHistory: history,
             fixContext,
+            recentTurns,
             intent: result.intent,
             plan: {
               title: 'Quick question',
@@ -3020,7 +3032,7 @@ export function NewProjectView() {
           emitEditEvent({
             type: 'clarify',
             requestText,
-            question: result.intent.question || 'Which change did you mean?',
+            question: result.intent.question || editMsgs.defaultClarifyQuestion,
             options: result.intent.options ?? [],
             understanding: result.intent.understanding,
           });
@@ -3048,6 +3060,7 @@ export function NewProjectView() {
           requestText,
           clarifyHistory: history,
           fixContext,
+          recentTurns,
           intent: result.intent,
           plan,
           destructive,
@@ -3070,7 +3083,7 @@ export function NewProjectView() {
             reason:
               plan.blockedReason ||
               result.intent.reason ||
-              "I can't make that change here yet.",
+              editMsgs.couldntDoThat,
             ideas: result.intent.ideas,
           });
         } else if (plan.blocked) {
@@ -3131,6 +3144,7 @@ export function NewProjectView() {
           requestText,
           clarifyHistory: history,
           fixContext,
+          recentTurns,
           intent: {
             action: 'unsupported',
             sceneIds: [],
@@ -3754,7 +3768,7 @@ export function NewProjectView() {
     const ctx = activeEditRef.current;
     if (!ctx) return;
     if (ctx.plan.executionSteps.length === 0 && ctx.requestText) {
-      void handleAskAiEdit(ctx.requestText, ctx.clarifyHistory, ctx.fixContext);
+      void handleAskAiEdit(ctx.requestText, ctx.clarifyHistory, ctx.fixContext, ctx.recentTurns);
       return;
     }
     void handleApplyChangeSheet();
@@ -4621,12 +4635,14 @@ export function NewProjectView() {
           previewSeekBeatId={previewSeekRequest?.beatId}
           previewSeekNonce={previewSeekRequest?.nonce}
           onAiEditInputChange={setAiEditInput}
-          onAskAiEdit={(text, fixContext) => void handleAskAiEdit(text, undefined, fixContext)}
+          onAskAiEdit={(text, fixContext, recentTurns) =>
+            void handleAskAiEdit(text, undefined, fixContext, recentTurns)
+          }
           onApplyCaptionOps={handleApplyCaptionOpsQuiet}
           onNotifyCaptionNoRoom={handleNotifyCaptionNoRoom}
           onCloseChangeSheet={handleCloseChangeSheet}
           onCancelChangeSheet={handleCancelChangeSheet}
-          onClarifyAnswer={(ans) => {
+          onClarifyAnswer={(ans, recentTurns) => {
             const ctx = activeEditRef.current;
             const reqText =
               changeSheet?.phase === 'clarify'
@@ -4634,15 +4650,27 @@ export function NewProjectView() {
                 : ctx?.requestText || aiEditInput.trim();
             if (!reqText) return;
             const prevHistory = ctx?.clarifyHistory ?? [];
+            const fallbackQuestion = getEditMessages(state.plan?.language).defaultClarifyQuestion;
             const prevQuestion =
               changeSheet?.phase === 'clarify'
-                ? changeSheet.intent.question?.trim() || 'Which change did you mean?'
+                ? changeSheet.intent.question?.trim() || fallbackQuestion
                 : ctx?.intent.question?.trim() || '';
-            const nextHistory: ClarifyTurn[] = [
-              ...prevHistory,
-              { question: prevQuestion, answer: ans.trim() },
-            ];
-            void handleAskAiEdit(reqText, nextHistory, ctx?.fixContext);
+            const prevOptions =
+              changeSheet?.phase === 'clarify'
+                ? changeSheet.intent.options
+                : ctx?.intent.options;
+            const nextHistory = appendClarifyAnswerTurn(
+              prevHistory,
+              prevQuestion,
+              ans,
+              prevOptions
+            );
+            void handleAskAiEdit(
+              reqText,
+              nextHistory,
+              ctx?.fixContext,
+              recentTurns ?? ctx?.recentTurns
+            );
           }}
           onApplyChangeSheet={() => void handleApplyChangeSheet()}
           onRetryChangeSheet={handleRetryChangeSheet}

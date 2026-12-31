@@ -18,14 +18,17 @@ import { createRegistry, registerCoreModules, type FrameState, type VideoSpec } 
 import type { VideoPlan } from '@/lib/engine/plan';
 import {
   buildFixContext,
+  buildRecentChatTurns,
   buildSeekBarMarkers,
   buildUserReport,
   changeKindLabel,
   computeEditIdeasContextHash,
+  decideComposerSubmitRoute,
   editIdeasStorageKey,
   findNearbyCaptionAt,
   formatSelectionTag,
   friendlyObjectLabel,
+  getEditMessages,
   hasWholeVideoVoiceChange,
   parseStoredEditIdeas,
   rectToPercentBox,
@@ -35,6 +38,7 @@ import {
   type EditChatEvent,
   type FixContext,
   type NormalizedRect,
+  type RecentChatTurn,
   type RegionHit,
   type RegionSelection,
   type SeekBarMarker,
@@ -120,7 +124,11 @@ interface PreviewStepProps {
   previewSeekBeatId?: string;
   previewSeekNonce?: number;
   onAiEditInputChange: (val: string) => void;
-  onAskAiEdit: (requestText: string, fixContext?: FixContext) => void;
+  onAskAiEdit: (
+    requestText: string,
+    fixContext?: FixContext,
+    recentTurns?: RecentChatTurn[]
+  ) => void;
   onApplyCaptionOps: (
     ops: CaptionEditOp[],
     summary: string,
@@ -129,7 +137,7 @@ interface PreviewStepProps {
   onNotifyCaptionNoRoom: () => void;
   onCloseChangeSheet: () => void;
   onCancelChangeSheet: () => void;
-  onClarifyAnswer: (answer: string) => void;
+  onClarifyAnswer: (answer: string, recentTurns?: RecentChatTurn[]) => void;
   onApplyChangeSheet: () => void;
   onRetryChangeSheet: () => void;
   onOpenModelPicker: () => void;
@@ -413,7 +421,7 @@ export function PreviewStep({
         case 'cancel':
           if (event.phase === 'routing') {
             if (fromChat) {
-              editChat.addAiNotice('info', 'Cancelled.');
+              editChat.addAiNotice('info', getEditMessages(plan.language).canceled);
             }
           } else {
             editChat.markLatestPending({ status: 'cancelled' });
@@ -469,7 +477,7 @@ export function PreviewStep({
           break;
       }
     };
-  }, [editChat, onCloseChangeSheet]);
+  }, [editChat, onCloseChangeSheet, plan.language]);
 
   useEffect(() => {
     if (!onRegisterEditEventListener) return;
@@ -538,8 +546,8 @@ export function PreviewStep({
     editorToolSheet !== null;
 
   const currentIdeasHash = useMemo(
-    () => computeEditIdeasContextHash(plan, spec),
-    [plan, spec]
+    () => computeEditIdeasContextHash(plan, spec.scenes),
+    [plan, spec.scenes]
   );
 
   const starterIdeas = useMemo(() => {
@@ -705,8 +713,31 @@ export function PreviewStep({
     [issueLocalSeek]
   );
 
+  const handleChatClarifyAnswer = useCallback(
+    (answer: string) => {
+      const recentTurns = buildRecentChatTurns(editChat.items);
+      chatRequestActiveRef.current = true;
+      setChatRequestActive(true);
+      setFollowUpIdeas([]);
+      const q = pendingClarifyQuestionRef.current;
+      if (q) {
+        editChat.addAiText(q);
+        pendingClarifyQuestionRef.current = null;
+      }
+      editChat.addUser(answer);
+      onClarifyAnswer(answer, recentTurns);
+    },
+    [editChat, onClarifyAnswer]
+  );
+
   const handleChatSubmitPrompt = useCallback(
     (text: string) => {
+      const route = decideComposerSubmitRoute(changeSheet?.phase, text);
+      if (route.kind === 'clarify_answer') {
+        handleChatClarifyAnswer(route.answer);
+        return;
+      }
+      const recentTurns = buildRecentChatTurns(editChat.items);
       chatRequestActiveRef.current = true;
       setChatRequestActive(true);
       setFollowUpIdeas([]);
@@ -739,28 +770,13 @@ export function PreviewStep({
               }),
         });
         editChat.addUser(text, formatSelectionTag(selection.objects));
-        onAskAiEdit(text, fixCtx);
+        onAskAiEdit(text, fixCtx, recentTurns);
         return;
       }
       editChat.addUser(text);
-      onAskAiEdit(text);
+      onAskAiEdit(text, undefined, recentTurns);
     },
-    [editChat, onAskAiEdit, selection]
-  );
-
-  const handleChatClarifyAnswer = useCallback(
-    (answer: string) => {
-      chatRequestActiveRef.current = true;
-      setChatRequestActive(true);
-      const q = pendingClarifyQuestionRef.current;
-      if (q) {
-        editChat.addAiText(q);
-        pendingClarifyQuestionRef.current = null;
-      }
-      editChat.addUser(answer);
-      onClarifyAnswer(answer);
-    },
-    [editChat, onClarifyAnswer]
+    [changeSheet?.phase, editChat, handleChatClarifyAnswer, onAskAiEdit, selection]
   );
 
   const handlePreviewFrame = useCallback((frame: FrameState) => {

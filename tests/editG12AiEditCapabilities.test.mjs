@@ -282,11 +282,25 @@ test('ideas helpers hash, sanitize, store/parse, and call LLM gracefully', async
   const hash2 = computeEditIdeasContextHash(plan, spec);
   assert.equal(hash1, hash2);
 
-  const modifiedSpec = {
+  // Manual caption look/preset/mode or voice gain/fade tweaks do NOT invalidate starter ideas cache
+  const manualTweakSpec = {
     ...spec,
-    captions: { ...spec.captions, stylePreset: 'xl-yellow-lower' },
+    captions: { ...spec.captions, stylePreset: 'xl-yellow-lower', look: { anim: 'bounce' } },
+    audio: {
+      voice: { ...spec.audio.voice, gain: 1.4, fadeInSec: 0.3, fadeOutSec: 0.5 },
+    },
   };
-  const hash3 = computeEditIdeasContextHash(plan, modifiedSpec);
+  assert.equal(computeEditIdeasContextHash(plan, manualTweakSpec), hash1);
+  assert.equal(computeEditIdeasContextHash(plan, spec.scenes), hash1);
+
+  // Changing plan narration or scene structure DOES change the ideas cache hash
+  const modifiedPlan = {
+    ...plan,
+    beats: plan.beats.map((b, i) =>
+      i === 0 ? { ...b, narration: 'Look at Jupiter storms.' } : b
+    ),
+  };
+  const hash3 = computeEditIdeasContextHash(modifiedPlan, spec);
   assert.notEqual(hash1, hash3);
 
   assert.equal(editIdeasStorageKey('proj_1'), `${EDIT_IDEAS_STORAGE_PREFIX}proj_1`);
@@ -378,6 +392,7 @@ test('G12 static audit: AI Edit code never points to manual Editor tools and aiC
     'lib/edit/approvalPolicy.ts',
     'lib/edit/changePlan.ts',
     'lib/edit/ideas.ts',
+    'lib/edit/messages.ts',
     'lib/edit/patchOps.ts',
     'lib/edit/prompts.ts',
     'lib/edit/route.ts',

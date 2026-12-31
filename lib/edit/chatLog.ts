@@ -412,3 +412,87 @@ export function parseLog(raw: string | null | undefined): ChatItem[] {
   }
   return trimLog(valid);
 }
+
+export interface RecentChatTurn {
+  role: 'user' | 'ai';
+  text: string;
+}
+
+export const MAX_RECENT_CHAT_TURNS = 8;
+export const MAX_RECENT_CHAT_TURN_CHARS = 160;
+export const MAX_RECENT_CHAT_BLOCK_CHARS = 1200;
+
+function cleanRecentTurnText(raw: string, maxLen = MAX_RECENT_CHAT_TURN_CHARS): string {
+  const clean = raw
+    .replace(/```+/g, '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/[<>]/g, '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return '';
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, Math.max(0, maxLen - 1))}…`;
+}
+
+export function formatRecentChatBlock(turns: readonly RecentChatTurn[]): string {
+  return turns
+    .map((t) => `${t.role === 'user' ? 'User' : 'AI'}: ${t.text}`)
+    .join('\n');
+}
+
+export function buildRecentChatTurns(
+  items: readonly ChatItem[],
+  maxTurns = MAX_RECENT_CHAT_TURNS,
+  maxTotalChars = MAX_RECENT_CHAT_BLOCK_CHARS
+): RecentChatTurn[] {
+  const limitTurns = Math.max(0, Math.trunc(maxTurns));
+  const limitChars = Math.max(0, Math.trunc(maxTotalChars));
+  if (limitTurns === 0 || limitChars === 0 || items.length === 0) return [];
+
+  const converted: RecentChatTurn[] = [];
+  for (const item of items) {
+    if (item.role === 'user') {
+      const text = cleanRecentTurnText(item.text);
+      if (text) converted.push({ role: 'user', text });
+      continue;
+    }
+    if (item.kind === 'text' || item.kind === 'notice') {
+      const text = cleanRecentTurnText(item.text);
+      if (text) converted.push({ role: 'ai', text });
+      continue;
+    }
+    if (item.kind === 'proposal') {
+      const statusLabel = item.status === 'superseded' ? 'cancelled' : item.status;
+      const titleClean = cleanRecentTurnText(
+        item.title,
+        Math.max(20, MAX_RECENT_CHAT_TURN_CHARS - statusLabel.length - 3)
+      );
+      if (titleClean) {
+        converted.push({ role: 'ai', text: `${titleClean} (${statusLabel})` });
+      }
+    }
+  }
+
+  const sliced = converted.slice(-limitTurns);
+  while (sliced.length > 0 && formatRecentChatBlock(sliced).length > limitChars) {
+    sliced.shift();
+  }
+  return sliced;
+}
+
+export type ComposerSubmitRoute =
+  | { kind: 'clarify_answer'; answer: string }
+  | { kind: 'new_request'; requestText: string };
+
+export function decideComposerSubmitRoute(
+  phase: string | null | undefined,
+  text: string
+): ComposerSubmitRoute {
+  const clean = text.trim();
+  if (phase === 'clarify') {
+    return { kind: 'clarify_answer', answer: clean };
+  }
+  return { kind: 'new_request', requestText: clean };
+}
+
