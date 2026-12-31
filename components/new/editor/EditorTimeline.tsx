@@ -74,6 +74,8 @@ interface EditorTimelineProps {
   onSelectClip?: (clipId: string, sceneIndex: number) => void;
   onClearSelectedClip?: () => void;
   onOpenTransition?: (clipId: string) => void;
+  onSelectKeyframe?: (clipId: string, keyLocalT: number, outputT: number) => void;
+  activeKeyframeLocalT?: number | null;
   onTrimClip?: (clipId: string, nextIn: number, nextOut: number) => boolean;
   onPreviewTrimEdge?: (sceneIndex: number, localSec: number) => void;
   onMoveClip?: (clipId: string, toIndex: number) => void;
@@ -254,6 +256,8 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       onSelectClip,
       onClearSelectedClip,
       onOpenTransition,
+      onSelectKeyframe,
+      activeKeyframeLocalT = null,
       onTrimClip,
       onPreviewTrimEdge,
       onMoveClip,
@@ -422,6 +426,9 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
     const fullTrackW = Math.max(trackBodyW, baseDur * pxPerSec);
 
     const clipBlocks = useMemo(() => buildClipBlocks(spec, plan), [spec, plan]);
+    useEffect(() => {
+      reorderClipCountRef.current = clipBlocks.length;
+    }, [clipBlocks.length]);
     useEffect(() => {
       reorderClipCountRef.current = clipBlocks.length;
     }, [clipBlocks.length]);
@@ -1418,6 +1425,52 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                           </span>
                         </>
                       );
+                    })()}
+
+                  {/* Small diamond keyframe markers on the selected clip */}
+                  {!reorderState &&
+                    (() => {
+                      const sel = selectedClipId
+                        ? clipBlocks.find((b) => b.id === selectedClipId)
+                        : undefined;
+                      if (!sel || !sel.keys || sel.keys.length === 0) return null;
+                      return sel.keys
+                        .filter((k) => k.t >= sel.in - 1e-4 && k.t <= sel.out + 1e-4)
+                        .map((k, kIdx) => {
+                          const outputT = Math.max(
+                            sel.start,
+                            Math.min(sel.end, sel.start + (k.t - sel.in))
+                          );
+                          const xPx = (k.t - sel.in) * pxPerSec;
+                          const isActive =
+                            activeKeyframeLocalT !== null &&
+                            Math.abs(k.t - activeKeyframeLocalT) <= 0.1;
+                          return (
+                            <button
+                              key={`kf-${sel.id}-${kIdx}-${k.t}`}
+                              type="button"
+                              data-tl-button="true"
+                              aria-label={`Keyframe at ${outputT.toFixed(1)}s`}
+                              aria-pressed={isActive}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                triggerVibrate();
+                                onSelectKeyframe?.(sel.id, k.t, outputT);
+                              }}
+                              style={{ left: `${sel.start * pxPerSec + xPx}px` }}
+                              className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-11 h-11 min-w-[44px] min-h-[44px] flex items-center justify-center z-25 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                            >
+                              <span
+                                aria-hidden="true"
+                                className={`block w-2.5 h-2.5 rotate-45 border transition-colors ${
+                                  isActive
+                                    ? 'bg-[var(--jx-accent)] border-white scale-110'
+                                    : 'bg-white border-[var(--jx-accent)]'
+                                }`}
+                              />
+                            </button>
+                          );
+                        });
                     })()}
 
                   {/* Junction transition buttons (24px visual square, 44px touch target) */}

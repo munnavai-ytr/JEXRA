@@ -1,7 +1,9 @@
 import * as THREE from 'three';
-import { clamp, ease, type FrameState } from '@/lib/engine';
+import { clamp, ease, type FrameState, type FrameView } from '@/lib/engine';
 
 export const ASPECT_9_16 = 9 / 16;
+export const VIEW_FRAME_W = 1080;
+export const VIEW_FRAME_H = 1920;
 export const DEG2RAD = Math.PI / 180;
 
 // Module-scope scratch math objects to prevent per-frame allocations
@@ -42,6 +44,69 @@ export function applyFrameCamera(
   }
 
   camera.updateMatrixWorld(true);
+}
+
+export interface ViewOffsetRect {
+  fullW: number;
+  fullH: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Computes a clamped sub-window inside `fullW × fullH` for a keyframe zoom/pan view.
+ * Always keeps `[x, x + width]` inside `[0, fullW]` and `[y, y + height]` inside `[0, fullH]`
+ * so black edges can never appear. Returns `null` when effectively unzoomed (`zoom <= 1`).
+ */
+export function computeViewOffsetRect(
+  view: FrameView | undefined,
+  fullW: number = VIEW_FRAME_W,
+  fullH: number = VIEW_FRAME_H
+): ViewOffsetRect | null {
+  if (!view || !Number.isFinite(view.zoom)) return null;
+  const zoom = clamp(view.zoom, 1, 3);
+  if (zoom <= 1.0001) return null;
+
+  const width = fullW / zoom;
+  const height = fullH / zoom;
+  const maxX = Math.max(0, fullW - width);
+  const maxY = Math.max(0, fullH - height);
+  const halfMaxX = maxX / 2;
+  const halfMaxY = maxY / 2;
+
+  const panX = Number.isFinite(view.x) ? clamp(view.x / 0.5, -1, 1) : 0;
+  const panY = Number.isFinite(view.y) ? clamp(view.y / 0.5, -1, 1) : 0;
+
+  // Positive x pans window right; positive y pans window up (screen Y grows downward).
+  const x = clamp(halfMaxX + panX * halfMaxX, 0, maxX);
+  const y = clamp(halfMaxY - panY * halfMaxY, 0, maxY);
+
+  return { fullW, fullH, x, y, width, height };
+}
+
+/**
+ * Applies a keyframe view offset via `camera.setViewOffset` on a 1080×1920 frame,
+ * or clears it with `camera.clearViewOffset()`. Always calls `camera.updateProjectionMatrix()`
+ * whenever the view offset changes.
+ */
+export function applyCameraViewOffset(
+  camera: THREE.PerspectiveCamera,
+  view: FrameView | undefined,
+  fullW: number = VIEW_FRAME_W,
+  fullH: number = VIEW_FRAME_H
+): void {
+  const rect = computeViewOffsetRect(view, fullW, fullH);
+  if (rect) {
+    camera.setViewOffset(rect.fullW, rect.fullH, rect.x, rect.y, rect.width, rect.height);
+    camera.updateProjectionMatrix();
+    return;
+  }
+  if (camera.view?.enabled) {
+    camera.clearViewOffset();
+    camera.updateProjectionMatrix();
+  }
 }
 
 export type TransitionType = 'cut' | 'fade' | 'slide' | 'zoom' | 'wipe';

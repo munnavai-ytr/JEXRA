@@ -113,6 +113,9 @@ export interface VideoPreviewPlayerProps {
   previewSceneEdgeRef?: MutableRefObject<
     ((sceneIndex: number, localSec: number) => void) | null
   >;
+  previewSpecOverrideRef?: MutableRefObject<
+    ((overrideSpec: VideoSpec | null, atTimeSec?: number) => void) | null
+  >;
   projectLanguage?: string;
 }
 
@@ -204,6 +207,7 @@ export function VideoPreviewPlayer({
   onPlayingChange,
   frameCaptureRef,
   previewSceneEdgeRef,
+  previewSpecOverrideRef,
   projectLanguage,
 }: VideoPreviewPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -1312,6 +1316,33 @@ export function VideoPreviewPlayer({
       previewSceneEdgeRef.current = null;
     };
   }, [previewSceneEdgeRef]);
+
+  useEffect(() => {
+    if (!previewSpecOverrideRef) return;
+    const overrideFn = (overrideSpec: VideoSpec | null, atTimeSec?: number) => {
+      const renderer = rendererRef.current;
+      const curSpec = specRef.current;
+      if (!renderer || !curSpec || isSleepingRef.current || contextLostRef.current) return;
+      if (playingRef.current) {
+        playingRef.current = false;
+        clockRef.current?.pause();
+        if (audioRef.current && !audioRef.current.paused) {
+          audioRef.current.pause();
+        }
+        setPlaying(false);
+      }
+      const targetSpec = overrideSpec ?? curSpec;
+      const dur = Math.max(0, getOutputDurationSec(targetSpec));
+      const rawT = atTimeSec !== undefined ? atTimeSec : (clockRef.current ? clockRef.current.now() : timeRef.current);
+      const clampedT = Math.min(dur, Math.max(0, Number.isFinite(rawT) ? rawT : 0));
+      const frame = renderer.renderAt(clampedT, overrideSpec ?? undefined);
+      drawFrameToCaptionCanvas(frame);
+    };
+    previewSpecOverrideRef.current = overrideFn;
+    return () => {
+      previewSpecOverrideRef.current = null;
+    };
+  }, [previewSpecOverrideRef, drawFrameToCaptionCanvas]);
 
   const handleScrub = useCallback(
     (nextT: number) => {

@@ -25,7 +25,13 @@ import {
   recordContextRestored,
 } from './gfxStats';
 import { formatPickLabel, normalizedToNdc, type PickResult } from './picking';
-import { applyFrameCamera, ASPECT_9_16, DEG2RAD, transitionParams } from './math';
+import {
+  applyCameraViewOffset,
+  applyFrameCamera,
+  ASPECT_9_16,
+  DEG2RAD,
+  transitionParams,
+} from './math';
 import { createRendererRegistry, type RendererRegistry } from './registry';
 import {
   BACKGROUND_GRADIENT_FRAG,
@@ -484,6 +490,7 @@ export function createVideoRenderer(
         const frame = evaluateFrame(activeSpec, moduleRegistry, t);
         // Apply incoming camera BEFORE building/syncing so billboards face this frame's camera
         applyFrameCamera(camera, frame.camera, ASPECT_9_16);
+        applyCameraViewOffset(camera, frame.view);
         const inGraph = getOrBuildScene(frame.sceneIndex, frame);
         lastIncomingGraph = inGraph;
         pickCamera.copy(camera);
@@ -504,6 +511,7 @@ export function createVideoRenderer(
             );
             // Apply outgoing camera BEFORE building/syncing so outgoing billboards face their own camera
             applyFrameCamera(camera, outFrame.camera, ASPECT_9_16);
+            applyCameraViewOffset(camera, frame.transition.fromView);
             const outGraph = getOrBuildScene(fromIdx, outFrame);
             renderSceneToTarget(outGraph, outFrame, rtB);
             hasTransition = true;

@@ -4,6 +4,7 @@ import {
   resolveClips,
   SPEC_BOUNDS,
   type EditClip,
+  type EditClipKey,
   type ResolvedClip,
   type TransitionIn,
   type VideoSpec,
@@ -20,6 +21,7 @@ export const CLIP_TRANSITION_TYPES: readonly ClipTransitionType[] = [
 ] as const;
 
 export const DEFAULT_CLIP_TRANSITION_DUR_SEC = 0.5;
+export const KEYFRAME_SNAP_SEC = 0.1;
 const EPSILON = 1e-6;
 const MAX_TRANSITION_RATIO = 0.4;
 
@@ -28,6 +30,16 @@ export type ClipOp =
   | { kind: 'delete'; clipId: string }
   | { kind: 'trim'; clipId: string; in: number; out: number }
   | { kind: 'move'; clipId: string; toIndex: number }
+  | {
+      kind: 'upsert_key';
+      clipId: string;
+      t: number;
+      zoom: number;
+      x: number;
+      y: number;
+      label?: string;
+    }
+  | { kind: 'remove_key'; clipId: string; t: number }
   | { kind: 'set_transition'; clipId: string; type: ClipTransitionType }
   | { kind: 'apply_transition_all'; type: ClipTransitionType }
   | { kind: 'reset_all' };
@@ -490,6 +502,148 @@ export function moveClipToIndex(
   };
 }
 
+/**
+ * Finds the index of the closest keyframe within `thresholdSec` (inclusive) of `localT`,
+ * or returns `-1` if none is close enough.
+ */
+export function findNearestKeyIndex(
+  keys: readonly EditClipKey[] | undefined,
+  localT: number,
+  thresholdSec: number = KEYFRAME_SNAP_SEC
+): number {
+  if (!keys || keys.length === 0 || !Number.isFinite(localT)) return -1;
+  let bestIdx = -1;
+  let bestDist = thresholdSec + EPSILON;
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    if (!k || !Number.isFinite(k.t)) continue;
+    const d = Math.abs(k.t - localT);
+    if (d <= bestDist) {
+      bestDist = d;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+/**
+ * Adds a keyframe at scene-local `localT`, or updates the existing keyframe if within 0.1s.
+ * Enforces max `ENGINE_LIMITS.keysPerClip` (10) and clamps values to spec bounds.
+ * Returns `null` when unchanged or invalid.
+ */
+export function upsertClipKey(
+  spec: VideoSpec,
+  clipId: string,
+  localT: number,
+  zoom: number,
+  x: number,
+  y: number,
+  label?: string
+): ClipOpResult | null {
+  if (
+    !Number.isFinite(localT) ||
+    !Number.isFinite(zoom) ||
+    !Number.isFinite(x) ||
+    !Number.isFinite(y)
+  ) {
+    return null;
+  }
+
+  const effective = getEffectiveClips(spec);
+  const idx = effective.findIndex((c) => c.id === clipId);
+  if (idx < 0) return null;
+
+  const target = effective[idx];
+  const clampedT = round4(clampNum(localT, target.in, target.out));
+  const clampedZoom = round4(clampNum(zoom, SPEC_BOUNDS.clipZoomMin, SPEC_BOUNDS.clipZoomMax));
+  const clampedX = round4(clampNum(x, -SPEC_BOUNDS.clipOffsetMax, SPEC_BOUNDS.clipOffsetMax));
+  const clampedY = round4(clampNum(y, -SPEC_BOUNDS.clipOffsetMax, SPEC_BOUNDS.clipOffsetMax));
+
+  const editable = getEditableClips(spec);
+  const cur = editable[idx];
+  if (!cur) return null;
+
+  const existingKeys = cur.keys ? cur.keys.map((k) => ({ ...k })) : [];
+  const nearIdx = findNearestKeyIndex(existingKeys, clampedT, KEYFRAME_SNAP_SEC);
+
+  let nextKeys: EditClipKey[];
+  if (nearIdx >= 0) {
+    const prev = existingKeys[nearIdx];
+    if (
+      Math.abs(prev.zoom - clampedZoom) < 1e-4 &&
+      Math.abs(prev.x - clampedX) < 1e-4 &&
+      Math.abs(prev.y - clampedY) < 1e-4
+    ) {
+      return null;
+    }
+    nextKeys = existingKeys.map((k, i) =>
+      i === nearIdx ? { t: prev.t, zoom: clampedZoom, x: clampedX, y: clampedY } : k
+    );
+  } else {
+    if (existingKeys.length >= ENGINE_LIMITS.keysPerClip) {
+      return null;
+    }
+    nextKeys = [...existingKeys, { t: clampedT, zoom: clampedZoom, x: clampedX, y: clampedY }];
+  }
+
+  nextKeys.sort((a, b) => a.t - b.t);
+
+  const nextClips = editable.map((clip, i) =>
+    i === idx ? { ...clip, keys: nextKeys } : clip
+  );
+
+  return {
+    spec: {
+      ...spec,
+      edit: { clips: nextClips },
+    },
+    label: label ?? (nearIdx >= 0 ? 'Update keyframe' : 'Add keyframe'),
+    selectedClipId: clipId,
+  };
+}
+
+/**
+ * Removes the keyframe within 0.1s of scene-local `localT` on the specified clip.
+ * Returns `null` if no matching keyframe exists.
+ */
+export function removeClipKey(
+  spec: VideoSpec,
+  clipId: string,
+  localT: number
+): ClipOpResult | null {
+  if (!Number.isFinite(localT)) return null;
+  const effective = getEffectiveClips(spec);
+  const idx = effective.findIndex((c) => c.id === clipId);
+  if (idx < 0) return null;
+
+  const editable = getEditableClips(spec);
+  const cur = editable[idx];
+  if (!cur || !cur.keys || cur.keys.length === 0) return null;
+
+  const nearIdx = findNearestKeyIndex(cur.keys, localT, KEYFRAME_SNAP_SEC);
+  if (nearIdx < 0) return null;
+
+  const remaining = cur.keys.filter((_, i) => i !== nearIdx).map((k) => ({ ...k }));
+  const nextClips = editable.map((clip, i) => {
+    if (i !== idx) return clip;
+    if (remaining.length === 0) {
+      const { keys: _drop, ...withoutKeys } = clip;
+      void _drop;
+      return withoutKeys;
+    }
+    return { ...clip, keys: remaining };
+  });
+
+  return {
+    spec: {
+      ...spec,
+      edit: { clips: nextClips },
+    },
+    label: 'Remove keyframe',
+    selectedClipId: clipId,
+  };
+}
+
 export function applyClipOp(spec: VideoSpec, op: ClipOp): ClipOpResult | null {
   switch (op.kind) {
     case 'split':
@@ -500,6 +654,10 @@ export function applyClipOp(spec: VideoSpec, op: ClipOp): ClipOpResult | null {
       return trimClipRange(spec, op.clipId, op.in, op.out);
     case 'move':
       return moveClipToIndex(spec, op.clipId, op.toIndex);
+    case 'upsert_key':
+      return upsertClipKey(spec, op.clipId, op.t, op.zoom, op.x, op.y, op.label);
+    case 'remove_key':
+      return removeClipKey(spec, op.clipId, op.t);
     case 'set_transition':
       return setClipTransition(spec, op.clipId, op.type);
     case 'apply_transition_all':

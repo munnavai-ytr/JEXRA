@@ -16,11 +16,16 @@ export type {
 } from './types';
 export {
   ASPECT_9_16,
+  VIEW_FRAME_W,
+  VIEW_FRAME_H,
   DEG2RAD,
   applyFrameCamera,
+  computeViewOffsetRect,
+  applyCameraViewOffset,
   transitionParams,
 } from './math';
 export type {
+  ViewOffsetRect,
   TransitionType,
   TransitionDir,
   TransitionParams,

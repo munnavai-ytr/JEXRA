@@ -2,8 +2,16 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
-import { Film, Pause, Play, Redo2, Sparkles, Undo2, X } from 'lucide-react';
-import type { CaptionLook, FrameState, ModuleRegistry, VideoSpec } from '@/lib/engine';
+import { DiamondPlus, Film, Pause, Play, Redo2, Sparkles, Undo2, X } from 'lucide-react';
+import {
+  evaluateClipView,
+  initClips,
+  type CaptionLook,
+  type FrameState,
+  type FrameView,
+  type ModuleRegistry,
+  type VideoSpec,
+} from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import {
   applyCaptionOps,
@@ -19,7 +27,9 @@ import {
 import type { ExportTier } from '@/lib/export';
 import {
   canSplitClip,
+  findNearestKeyIndex,
   getEffectiveClips,
+  KEYFRAME_SNAP_SEC,
   type ClipOp,
   type ClipOpResult,
   type ClipTransitionType,
@@ -36,6 +46,7 @@ import { ClipToolBar } from './ClipToolBar';
 import { EditorTimeline, type EditorTimelineHandle } from './EditorTimeline';
 import { EditorToolbar } from './EditorToolbar';
 import { EditorTopBar } from './EditorTopBar';
+import { KeyframePanel } from './KeyframePanel';
 import { SelectionBox } from './SelectionBox';
 import { TransitionSheet } from './TransitionSheet';
 import { VoiceToolBar, type VoiceToolId } from './VoiceToolBar';
@@ -247,6 +258,9 @@ export function EditorScreen({
     ((t: number, opts?: { unedited?: boolean }) => Promise<string | null>) | null
   >(null);
   const previewSceneEdgeRef = useRef<((sceneIndex: number, localSec: number) => void) | null>(null);
+  const previewSpecOverrideRef = useRef<
+    ((overrideSpec: VideoSpec | null, atTimeSec?: number) => void) | null
+  >(null);
   const pushedPanelHistoryRef = useRef<boolean>(false);
   const aiPanelOpenRef = useRef<boolean>(aiPanelOpen);
   const playRequestNonceRef = useRef<number>(0);
@@ -254,6 +268,9 @@ export function EditorScreen({
   const [selectedSceneIndex, setSelectedSceneIndex] = useState(activeSceneIndex);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [transitionClipId, setTransitionClipId] = useState<string | null>(null);
+  const [keyframeOpen, setKeyframeOpen] = useState<boolean>(false);
+  const [keyframeLocalT, setKeyframeLocalT] = useState<number | null>(null);
+  const [keyDraft, setKeyDraft] = useState<FrameView | null>(null);
   const [activeMarker, setActiveMarker] = useState<SeekBarMarker | null>(null);
   const [playing, setPlaying] = useState<boolean>(false);
   const [playToggleNonce, setPlayToggleNonce] = useState<number>(0);
@@ -389,9 +406,12 @@ export function EditorScreen({
     () => computeSheetGeometry(sheetViewport.containerH, sheetViewport.topBarH),
     [sheetViewport.containerH, sheetViewport.topBarH]
   );
+  const keyframeSheetOpen =
+    !fixMode && toolBarMode === 'main' && selectedClip !== null && keyframeOpen;
   const panelOpen =
     !fixMode &&
-    ((toolBarMode === 'captions' && activeCaptionTool !== null) ||
+    (keyframeSheetOpen ||
+      (toolBarMode === 'captions' && activeCaptionTool !== null) ||
       (toolBarMode === 'voice' && effectiveVoiceTool !== null));
   const showCaptionBoxOverlay =
     !fixMode &&
@@ -729,6 +749,144 @@ export function EditorScreen({
     );
   }, [handleCaptionPanelApplyOps]);
 
+  const activeKeyframeInfo = useMemo(() => {
+    if (!keyframeSheetOpen || !selectedClip) return null;
+    const clampedLocal = Math.max(
+      selectedClip.in,
+      Math.min(
+        selectedClip.out,
+        keyframeLocalT ??
+          selectedClip.in +
+            (Math.max(selectedClip.start, Math.min(selectedClip.end, panelTimeSec)) -
+              selectedClip.start)
+      )
+    );
+    const nearIdx = findNearestKeyIndex(
+      selectedClip.keys,
+      clampedLocal,
+      KEYFRAME_SNAP_SEC
+    );
+    const activeKey =
+      nearIdx >= 0 && selectedClip.keys?.[nearIdx]
+        ? selectedClip.keys[nearIdx]
+        : null;
+    const targetLocalT = activeKey ? activeKey.t : clampedLocal;
+    const targetOutputT = Math.max(
+      selectedClip.start,
+      Math.min(
+        selectedClip.end,
+        selectedClip.start + (targetLocalT - selectedClip.in)
+      )
+    );
+    const baseView: FrameView =
+      activeKey ??
+      evaluateClipView(selectedClip.keys, targetLocalT) ?? {
+        zoom: 1,
+        x: 0,
+        y: 0,
+      };
+    return {
+      clipId: selectedClip.id,
+      activeKey,
+      targetLocalT,
+      targetOutputT,
+      baseView,
+    };
+  }, [keyframeSheetOpen, selectedClip, keyframeLocalT, panelTimeSec]);
+
+  const handlePreviewKeyframe = useCallback(
+    (nextView: FrameView) => {
+      if (!activeKeyframeInfo) return;
+      setKeyDraft(nextView);
+      const clips = spec.edit
+        ? spec.edit.clips.map((c) => ({
+            ...c,
+            ...(c.keys ? { keys: c.keys.map((k) => ({ ...k })) } : {}),
+          }))
+        : initClips(spec);
+      const ci = clips.findIndex((c) => c.id === activeKeyframeInfo.clipId);
+      if (ci >= 0) {
+        const existing = clips[ci].keys ? clips[ci].keys!.slice() : [];
+        const ki = findNearestKeyIndex(
+          existing,
+          activeKeyframeInfo.targetLocalT,
+          KEYFRAME_SNAP_SEC
+        );
+        if (ki >= 0) {
+          existing[ki] = {
+            t: existing[ki].t,
+            zoom: nextView.zoom,
+            x: nextView.x,
+            y: nextView.y,
+          };
+        } else {
+          existing.push({
+            t: activeKeyframeInfo.targetLocalT,
+            zoom: nextView.zoom,
+            x: nextView.x,
+            y: nextView.y,
+          });
+          existing.sort((a, b) => a.t - b.t);
+        }
+        clips[ci] = { ...clips[ci], keys: existing };
+      }
+      previewSpecOverrideRef.current?.(
+        { ...spec, edit: { clips } },
+        activeKeyframeInfo.targetOutputT
+      );
+    },
+    [activeKeyframeInfo, spec]
+  );
+
+  const handleCommitKeyframe = useCallback(
+    (nextView: FrameView) => {
+      if (!activeKeyframeInfo) return;
+      setKeyDraft(null);
+      const res = onApplyClipOps({
+        kind: 'upsert_key',
+        clipId: activeKeyframeInfo.clipId,
+        t: activeKeyframeInfo.targetLocalT,
+        zoom: nextView.zoom,
+        x: nextView.x,
+        y: nextView.y,
+      });
+      if (!res) {
+        previewSpecOverrideRef.current?.(null, activeKeyframeInfo.targetOutputT);
+      }
+    },
+    [activeKeyframeInfo, onApplyClipOps]
+  );
+
+  const handleCancelKeyframe = useCallback(() => {
+    setKeyDraft(null);
+    if (activeKeyframeInfo) {
+      previewSpecOverrideRef.current?.(null, activeKeyframeInfo.targetOutputT);
+    }
+  }, [activeKeyframeInfo]);
+
+  const handleRemoveKeyframe = useCallback(() => {
+    if (busy || !activeKeyframeInfo || activeKeyframeInfo.activeKey === null) return;
+    setKeyDraft(null);
+    const res = onApplyClipOps({
+      kind: 'remove_key',
+      clipId: activeKeyframeInfo.clipId,
+      t: activeKeyframeInfo.targetLocalT,
+    });
+    if (res) {
+      setKeyframeOpen(false);
+      setKeyframeLocalT(null);
+    }
+  }, [busy, activeKeyframeInfo, onApplyClipOps]);
+
+  const handleCloseKeyframe = useCallback(() => {
+    setKeyDraft(null);
+    setKeyframeOpen(false);
+    setKeyframeLocalT(null);
+    if (activeKeyframeInfo) {
+      previewSpecOverrideRef.current?.(null, activeKeyframeInfo.targetOutputT);
+    }
+  }, [activeKeyframeInfo]);
+
   const effectiveForcePause = forcePause || timelineForcePause || editingCaptionText;
 
   // Release temporary scrub pause right after it pauses the player so Play works immediately
@@ -830,6 +988,7 @@ export function EditorScreen({
             onPlayingChange={handlePlayingChange}
             frameCaptureRef={frameCaptureRef}
             previewSceneEdgeRef={previewSceneEdgeRef}
+            previewSpecOverrideRef={previewSpecOverrideRef}
             fixMode={fixMode}
             selectionRect={null}
             registerRegionSampler={registerRegionSampler}
@@ -963,7 +1122,7 @@ export function EditorScreen({
       <div
         className={`shrink-0 ${
           panelOpen ? 'h-10' : 'h-11'
-        } bg-[var(--jx-surface)] px-3 flex items-center justify-between gap-2`}
+        } bg-[var(--jx-surface)] px-2.5 flex items-center justify-between gap-1`}
       >
         <div className="flex-1 basis-0 min-w-0 text-[12px] font-mono tabular-nums whitespace-nowrap">
           <span ref={currentTimeSpanRef} className="text-[var(--jx-text)] font-medium">
@@ -990,7 +1149,96 @@ export function EditorScreen({
           </span>
         </button>
 
-        <div className="flex-1 basis-0 min-w-0 flex items-center justify-end gap-0.5">
+        <div className="flex-1 basis-0 min-w-0 flex items-center justify-end gap-0">
+          {selectedClip !== null && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                if (busy || !selectedClip) return;
+                cancelCaptionReplay();
+                setLookDraft(null);
+                setActiveCaptionTool(null);
+                setActiveVoiceTool(null);
+                setEditingCaptionText(false);
+                setTransitionClipId(null);
+                setToolBarMode('main');
+                handleTimelinePauseRequest();
+                const clampedOutT = Math.max(
+                  selectedClip.start,
+                  Math.min(selectedClip.end, liveTimeRef.current)
+                );
+                const rawLocalT = Math.max(
+                  selectedClip.in,
+                  Math.min(
+                    selectedClip.out,
+                    selectedClip.in + (clampedOutT - selectedClip.start)
+                  )
+                );
+                const nearIdx = findNearestKeyIndex(
+                  selectedClip.keys,
+                  rawLocalT,
+                  KEYFRAME_SNAP_SEC
+                );
+                if (nearIdx >= 0 && selectedClip.keys?.[nearIdx]) {
+                  const existing = selectedClip.keys[nearIdx];
+                  const jumpT = Math.max(
+                    selectedClip.start,
+                    Math.min(
+                      selectedClip.end,
+                      selectedClip.start + (existing.t - selectedClip.in)
+                    )
+                  );
+                  setKeyframeLocalT(existing.t);
+                  setKeyDraft(null);
+                  setKeyframeOpen(true);
+                  handleTimelineSeek(jumpT);
+                  return;
+                }
+                const curView = evaluateClipView(selectedClip.keys, rawLocalT) ?? {
+                  zoom: 1,
+                  x: 0,
+                  y: 0,
+                };
+                const res = onApplyClipOps({
+                  kind: 'upsert_key',
+                  clipId: selectedClip.id,
+                  t: rawLocalT,
+                  zoom: curView.zoom,
+                  x: curView.x,
+                  y: curView.y,
+                  label: 'Add keyframe',
+                });
+                if (res) {
+                  setKeyframeLocalT(rawLocalT);
+                  setKeyDraft(null);
+                  setKeyframeOpen(true);
+                  if (Math.abs(clampedOutT - liveTimeRef.current) > 0.01) {
+                    handleTimelineSeek(clampedOutT);
+                  }
+                }
+              }}
+              aria-label={
+                selectedClip.keys &&
+                findNearestKeyIndex(
+                  selectedClip.keys,
+                  selectedClip.in +
+                    (Math.max(selectedClip.start, Math.min(selectedClip.end, panelTimeSec)) -
+                      selectedClip.start),
+                  KEYFRAME_SNAP_SEC
+                ) >= 0
+                  ? 'Edit keyframe'
+                  : 'Add keyframe'
+              }
+              aria-pressed={keyframeSheetOpen}
+              className={`relative w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center jx-press disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                keyframeSheetOpen ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text)]'
+              }`}
+            >
+              <DiamondPlus className="w-5 h-5" strokeWidth={1.75} />
+            </button>
+          )}
+
           <button
             type="button"
             disabled={busy || historyBusy || undoCount === 0}
@@ -1115,14 +1363,42 @@ export function EditorScreen({
                 setActiveVoiceTool(null);
                 setEditingCaptionText(false);
                 setTransitionClipId(null);
+                if (clipId !== selectedClipId) {
+                  setKeyframeOpen(false);
+                  setKeyframeLocalT(null);
+                  setKeyDraft(null);
+                }
                 setToolBarMode('main');
                 setSelectedSceneIndex(sceneIdx);
                 setSelectedClipId(clipId);
                 setPanelTimeSec(liveTimeRef.current);
               }}
+              onSelectKeyframe={(clipId, keyLocalT, outputT) => {
+                cancelCaptionReplay();
+                setLookDraft(null);
+                setActiveCaptionTool(null);
+                setActiveVoiceTool(null);
+                setEditingCaptionText(false);
+                setTransitionClipId(null);
+                setToolBarMode('main');
+                const found = effectiveClips.find((c) => c.id === clipId);
+                if (found) {
+                  setSelectedSceneIndex(found.sceneIndex);
+                }
+                setSelectedClipId(clipId);
+                setKeyframeLocalT(keyLocalT);
+                setKeyDraft(null);
+                setKeyframeOpen(true);
+                handleTimelinePauseRequest();
+                handleTimelineSeek(outputT);
+              }}
+              activeKeyframeLocalT={keyframeSheetOpen ? keyframeLocalT : null}
               onClearSelectedClip={() => {
                 setSelectedClipId(null);
                 setTransitionClipId(null);
+                setKeyframeOpen(false);
+                setKeyframeLocalT(null);
+                setKeyDraft(null);
               }}
               onOpenTransition={(clipId) => {
                 cancelCaptionReplay();
@@ -1130,6 +1406,9 @@ export function EditorScreen({
                 setActiveCaptionTool(null);
                 setActiveVoiceTool(null);
                 setEditingCaptionText(false);
+                setKeyframeOpen(false);
+                setKeyframeLocalT(null);
+                setKeyDraft(null);
                 setToolBarMode('main');
                 setSelectedClipId(clipId);
                 setTransitionClipId(clipId);
@@ -1140,6 +1419,9 @@ export function EditorScreen({
                 setLookDraft(null);
                 setSelectedClipId(null);
                 setTransitionClipId(null);
+                setKeyframeOpen(false);
+                setKeyframeLocalT(null);
+                setKeyDraft(null);
                 setActiveVoiceTool(null);
                 setSelectedCaptionLine(lineIdx);
                 setPanelTimeSec(t0);
@@ -1208,7 +1490,22 @@ export function EditorScreen({
               />
             )}
 
-            {toolBarMode === 'main' && selectedClip !== null && (
+            {activeKeyframeInfo && (
+              <KeyframePanel
+                zoom={(keyDraft ?? activeKeyframeInfo.baseView).zoom}
+                x={(keyDraft ?? activeKeyframeInfo.baseView).x}
+                y={(keyDraft ?? activeKeyframeInfo.baseView).y}
+                canRemove={activeKeyframeInfo.activeKey !== null}
+                disabled={busy}
+                onPreview={handlePreviewKeyframe}
+                onCommit={handleCommitKeyframe}
+                onCancel={handleCancelKeyframe}
+                onRemove={handleRemoveKeyframe}
+                onClose={handleCloseKeyframe}
+              />
+            )}
+
+            {toolBarMode === 'main' && selectedClip !== null && !keyframeSheetOpen && (
               <ClipToolBar
                 disabled={busy}
                 canSplit={canSplitSelected}
@@ -1222,6 +1519,9 @@ export function EditorScreen({
                 onBack={() => {
                   setSelectedClipId(null);
                   setTransitionClipId(null);
+                  setKeyframeOpen(false);
+                  setKeyframeLocalT(null);
+                  setKeyDraft(null);
                 }}
                 onSplit={() => {
                   if (busy || !selectedClip) return;
@@ -1231,12 +1531,18 @@ export function EditorScreen({
                     playheadTimeSec: liveTimeRef.current,
                   });
                   if (res && res.selectedClipId) {
+                    setKeyframeOpen(false);
+                    setKeyframeLocalT(null);
+                    setKeyDraft(null);
                     setSelectedClipId(res.selectedClipId);
                   }
                 }}
                 onOpenTransition={() => {
                   if (busy || !selectedClip || selectedClipIndex <= 0) return;
                   handleTimelinePauseRequest();
+                  setKeyframeOpen(false);
+                  setKeyframeLocalT(null);
+                  setKeyDraft(null);
                   setTransitionClipId(selectedClip.id);
                 }}
                 onDelete={() => {
@@ -1247,6 +1553,9 @@ export function EditorScreen({
                   });
                   if (res) {
                     setTransitionClipId(null);
+                    setKeyframeOpen(false);
+                    setKeyframeLocalT(null);
+                    setKeyDraft(null);
                     setSelectedClipId(res.selectedClipId ?? null);
                     const nextDur = res.spec.edit
                       ? getEffectiveClips(res.spec).reduce((sum, c) => sum + c.dur, 0)
@@ -1261,6 +1570,9 @@ export function EditorScreen({
                   const scIdx = selectedClip.sceneIndex;
                   const startT = selectedClip.start;
                   setTransitionClipId(null);
+                  setKeyframeOpen(false);
+                  setKeyframeLocalT(null);
+                  setKeyDraft(null);
                   setSelectedClipId(null);
                   if (onAskAiForClip) {
                     onAskAiForClip(scIdx, startT);
@@ -1273,6 +1585,9 @@ export function EditorScreen({
                   const res = onApplyClipOps({ kind: 'reset_all' });
                   if (res) {
                     setTransitionClipId(null);
+                    setKeyframeOpen(false);
+                    setKeyframeLocalT(null);
+                    setKeyDraft(null);
                     setSelectedClipId(null);
                   }
                 }}

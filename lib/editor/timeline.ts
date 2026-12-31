@@ -1,4 +1,4 @@
-import type { TransitionIn, VideoSpec } from '@/lib/engine';
+import type { EditClipKey, TransitionIn, VideoSpec } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import { groupCaptionLines } from '@/lib/edit/captionOps';
 import { buildSeekBarMarkers, type ChangeLogEntry, type SeekBarMarker } from '@/lib/edit/changeLog';
@@ -33,6 +33,7 @@ export interface TimelineClipBlock {
   end: number;
   bgHex: string;
   transition?: TransitionIn;
+  keys?: EditClipKey[];
 }
 
 export interface TimelineCaptionChip {
@@ -165,6 +166,7 @@ export function buildClipBlocks(
       end: clip.end,
       bgHex: darkenHex(rawBg, 0.58),
       ...(clipIndex > 0 && clip.transition ? { transition: clip.transition } : {}),
+      ...(clip.keys && clip.keys.length > 0 ? { keys: clip.keys } : {}),
     };
   });
 }

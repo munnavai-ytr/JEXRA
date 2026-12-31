@@ -8,6 +8,13 @@ import {
   type VideoSpec,
 } from '../spec/types';
 import { clamp, roundNum } from '../util/rng';
+import { ease } from './ease';
+
+export interface FrameView {
+  zoom: number;
+  x: number;
+  y: number;
+}
 
 export interface ResolvedClip {
   id: string;
@@ -229,4 +236,69 @@ export function initClips(spec: VideoSpec): EditClip[] {
     });
   }
   return clips;
+}
+
+/**
+ * Evaluates a clip's zoom/pan view at scene-local time `localT`.
+ * Keys are sorted by `t`; values are held before the first key and after the last key,
+ * and smoothly eased (inOutCubic) between adjacent keys.
+ * Returns `undefined` when there are no keyframes.
+ */
+export function evaluateClipView(
+  keys: readonly EditClipKey[] | undefined,
+  localT: number
+): FrameView | undefined {
+  if (!keys || keys.length === 0) return undefined;
+
+  const valid: EditClipKey[] = [];
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    if (
+      k &&
+      Number.isFinite(k.t) &&
+      Number.isFinite(k.zoom) &&
+      Number.isFinite(k.x) &&
+      Number.isFinite(k.y)
+    ) {
+      valid.push(k);
+    }
+  }
+  if (valid.length === 0) return undefined;
+
+  valid.sort((a, b) => a.t - b.t);
+
+  const clampView = (zoom: number, x: number, y: number): FrameView => ({
+    zoom: roundNum(clamp(zoom, SPEC_BOUNDS.clipZoomMin, SPEC_BOUNDS.clipZoomMax), 4),
+    x: roundNum(clamp(x, -SPEC_BOUNDS.clipOffsetMax, SPEC_BOUNDS.clipOffsetMax), 4),
+    y: roundNum(clamp(y, -SPEC_BOUNDS.clipOffsetMax, SPEC_BOUNDS.clipOffsetMax), 4),
+  });
+
+  if (valid.length === 1 || localT <= valid[0].t) {
+    const first = valid[0];
+    return clampView(first.zoom, first.x, first.y);
+  }
+  const last = valid[valid.length - 1];
+  if (localT >= last.t) {
+    return clampView(last.zoom, last.x, last.y);
+  }
+
+  for (let i = 0; i < valid.length - 1; i += 1) {
+    const k0 = valid[i];
+    const k1 = valid[i + 1];
+    if (localT >= k0.t && localT <= k1.t) {
+      const span = k1.t - k0.t;
+      if (span <= EPSILON) {
+        return clampView(k1.zoom, k1.x, k1.y);
+      }
+      const u = clamp((localT - k0.t) / span, 0, 1);
+      const e = ease('inOutCubic', u);
+      return clampView(
+        k0.zoom + (k1.zoom - k0.zoom) * e,
+        k0.x + (k1.x - k0.x) * e,
+        k0.y + (k1.y - k0.y) * e
+      );
+    }
+  }
+
+  return clampView(last.zoom, last.x, last.y);
 }

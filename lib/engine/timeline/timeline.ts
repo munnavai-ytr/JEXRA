@@ -10,7 +10,7 @@ import {
 } from '../spec/types';
 import { clamp, isHexColor, roundNum, type Vec3 } from '../util/rng';
 import { applyBehaviors } from './behaviors';
-import { resolveClips } from './clips';
+import { evaluateClipView, resolveClips, type FrameView } from './clips';
 import {
   evalNumAnim,
   evalScaleAnim,
@@ -43,9 +43,11 @@ export interface LocatedTime {
   t: number;
   sceneIndex: number;
   local: number;
+  view?: FrameView;
   transition?: {
     fromIndex: number;
     fromLocal?: number;
+    fromView?: FrameView;
     progress: number;
     type: TransitionIn['type'];
     dir?: TransitionIn['dir'];
@@ -73,6 +75,7 @@ export function locateTime(spec: VideoSpec, rawT: number): LocatedTime {
     const clip = clips[clipIdx];
     const withinClip = clamp(t - clip.start, 0, clip.dur);
     const local = clamp(clip.in + withinClip, clip.in, clip.out);
+    const view = evaluateClipView(clip.keys, local);
     const tr = clip.transition;
 
     if (
@@ -83,13 +86,16 @@ export function locateTime(spec: VideoSpec, rawT: number): LocatedTime {
       withinClip < tr.dur
     ) {
       const prevClip = clips[clipIdx - 1];
+      const fromView = evaluateClipView(prevClip.keys, prevClip.out);
       return {
         t,
         sceneIndex: clip.sceneIndex,
         local,
+        ...(view ? { view } : {}),
         transition: {
           fromIndex: prevClip.sceneIndex,
           fromLocal: prevClip.out,
+          ...(fromView ? { fromView } : {}),
           progress: clamp(withinClip / tr.dur, 0, 1),
           type: tr.type,
           ...(tr.dir ? { dir: tr.dir } : {}),
@@ -97,7 +103,7 @@ export function locateTime(spec: VideoSpec, rawT: number): LocatedTime {
       };
     }
 
-    return { t, sceneIndex: clip.sceneIndex, local };
+    return { t, sceneIndex: clip.sceneIndex, local, ...(view ? { view } : {}) };
   }
 
   const scenes = spec.scenes;
@@ -181,6 +187,7 @@ export interface FrameState {
     fovDeg: number;
     roll: number;
   };
+  view?: FrameView;
   nodes: FrameNode[];
   effects: FrameEffect[];
   transition?: {
@@ -189,6 +196,7 @@ export interface FrameState {
     dir?: TransitionIn['dir'];
     fromScene: number;
     fromLocal?: number;
+    fromView?: FrameView;
   };
   caption?: FrameCaptionWord[];
   stats: {
@@ -410,6 +418,10 @@ export function evaluateFrame(
     }
   }
 
+  if (located.view) {
+    frame.view = located.view;
+  }
+
   if (located.transition) {
     frame.transition = {
       type: located.transition.type,
@@ -419,6 +431,7 @@ export function evaluateFrame(
       ...(located.transition.fromLocal !== undefined
         ? { fromLocal: located.transition.fromLocal }
         : {}),
+      ...(located.transition.fromView ? { fromView: located.transition.fromView } : {}),
     };
   }
 
