@@ -110,6 +110,9 @@ export interface VideoPreviewPlayerProps {
   frameCaptureRef?: MutableRefObject<
     ((t: number, opts?: { unedited?: boolean }) => Promise<string | null>) | null
   >;
+  previewSceneEdgeRef?: MutableRefObject<
+    ((sceneIndex: number, localSec: number) => void) | null
+  >;
   projectLanguage?: string;
 }
 
@@ -200,6 +203,7 @@ export function VideoPreviewPlayer({
   playRequest,
   onPlayingChange,
   frameCaptureRef,
+  previewSceneEdgeRef,
   projectLanguage,
 }: VideoPreviewPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -1266,6 +1270,48 @@ export function VideoPreviewPlayer({
       frameCaptureRef.current = null;
     };
   }, [frameCaptureRef, seekAudioTo]);
+
+  useEffect(() => {
+    if (!previewSceneEdgeRef) return;
+    const previewFn = (sceneIndex: number, localSec: number) => {
+      const renderer = rendererRef.current;
+      const curSpec = specRef.current;
+      if (!renderer || !curSpec || isSleepingRef.current || contextLostRef.current) return;
+      const sc = curSpec.scenes[sceneIndex];
+      if (!sc) return;
+      if (playingRef.current) {
+        playingRef.current = false;
+        clockRef.current?.pause();
+        if (audioRef.current && !audioRef.current.paused) {
+          audioRef.current.pause();
+        }
+        setPlaying(false);
+      }
+      let baseStart = 0;
+      for (let i = 0; i < sceneIndex; i += 1) {
+        baseStart += Math.max(0, curSpec.scenes[i]?.dur ?? 0);
+      }
+      const clampedLocal = Math.max(0, Math.min(sc.dur, Number.isFinite(localSec) ? localSec : 0));
+      const { edit: _drop, ...baseRest } = curSpec;
+      void _drop;
+      const cleanScenes = sc.transitionIn
+        ? curSpec.scenes.map((s, idx) => {
+            if (idx !== sceneIndex) return s;
+            const { transitionIn: _tr, ...noTr } = s;
+            void _tr;
+            return noTr;
+          })
+        : curSpec.scenes;
+      renderer.renderAt(baseStart + clampedLocal, {
+        ...baseRest,
+        scenes: cleanScenes,
+      });
+    };
+    previewSceneEdgeRef.current = previewFn;
+    return () => {
+      previewSceneEdgeRef.current = null;
+    };
+  }, [previewSceneEdgeRef]);
 
   const handleScrub = useCallback(
     (nextT: number) => {

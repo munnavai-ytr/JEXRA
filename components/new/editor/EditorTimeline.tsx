@@ -14,12 +14,14 @@ import type { VideoSpec } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import { clampFadeSec, fadeGainAt } from '@/lib/engine/voice';
 import type { ChangeLogEntry } from '@/lib/edit';
+import { getClipTrimBounds } from '@/lib/editor/clipOps';
 import {
   buildCaptionChips,
   buildClipBlocks,
   buildEditMarks,
   clampPxPerSecond,
   clipThumbSlices,
+  computeReorderTargetIndex,
   contentWidthPx,
   EDITOR_DEFAULT_PX_PER_SEC,
   EDITOR_DRAG_THRESHOLD_PX,
@@ -31,6 +33,10 @@ import {
   getSpecDurationSec,
   isHorizontalDrag,
   pinchZoomPxPerSecond,
+  REORDER_CANCEL_MOVE_PX,
+  REORDER_GAP_PX,
+  REORDER_LONG_PRESS_MS,
+  REORDER_SQUARE_PX,
   rulerTicks,
   sceneSignature,
   scrollLeftForTime,
@@ -39,6 +45,7 @@ import {
   type TimelineEditMark,
 } from '@/lib/editor/timeline';
 import { WaveformCanvas } from '@/components/new/WaveformCanvas';
+import { readReducedMotionOrLowEnd } from './CaptionStyleSheet';
 
 export interface EditorTimelineHandle {
   updatePlayhead: (timeSec: number) => void;
@@ -67,8 +74,12 @@ interface EditorTimelineProps {
   onSelectClip?: (clipId: string, sceneIndex: number) => void;
   onClearSelectedClip?: () => void;
   onOpenTransition?: (clipId: string) => void;
+  onTrimClip?: (clipId: string, nextIn: number, nextOut: number) => boolean;
+  onPreviewTrimEdge?: (sceneIndex: number, localSec: number) => void;
+  onMoveClip?: (clipId: string, toIndex: number) => void;
   onSelectCaption?: (lineIndex: number, t0: number) => void;
   onMarkerClick?: (mark: TimelineEditMark) => void;
+  disabled?: boolean;
 }
 
 const GUTTER_W = 28;
@@ -112,7 +123,9 @@ type GestureState =
       startDistance: number;
       startPxPerSec: number;
       focusTimeSec: number;
-    };
+    }
+  | { mode: 'trimming' }
+  | { mode: 'reordering' };
 
 function pointerDistance(
   a: { x: number; y: number },
@@ -241,16 +254,36 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       onSelectClip,
       onClearSelectedClip,
       onOpenTransition,
+      onTrimClip,
+      onPreviewTrimEdge,
+      onMoveClip,
       onSelectCaption,
       onMarkerClick,
+      disabled = false,
     },
     ref
   ) {
     const viewportRef = useRef<HTMLDivElement | null>(null);
     const contentRef = useRef<HTMLDivElement | null>(null);
+    const clipElMapRef = useRef<Map<string, HTMLButtonElement>>(new Map());
+    const leftHandleElRef = useRef<HTMLButtonElement | null>(null);
+    const rightHandleElRef = useRef<HTMLButtonElement | null>(null);
+    const trimDurBadgeRef = useRef<HTMLSpanElement | null>(null);
+
     const [viewportWidth, setViewportWidth] = useState(332);
     const [pxPerSec, setPxPerSec] = useState(EDITOR_DEFAULT_PX_PER_SEC);
     const [selectedCaptionKey, setSelectedCaptionKey] = useState<string | null>(null);
+    const [reorderState, setReorderState] = useState<{
+      clipId: string;
+      fromIndex: number;
+      toIndex: number;
+      pointerId: number;
+      dragXInRow: number;
+      scrollX: number;
+    } | null>(null);
+    const [reducedMotion, setReducedMotion] = useState<boolean>(() =>
+      readReducedMotionOrLowEnd()
+    );
 
     const safeDur = durationSec > 0 ? durationSec : 0;
     const ppsRef = useRef(pxPerSec);
@@ -263,6 +296,58 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
     const pendingSeekRef = useRef<number | null>(null);
     const lastSeekSentTsRef = useRef<number>(0);
     const flingRafRef = useRef<number | null>(null);
+
+    const trimDragRef = useRef<{
+      pointerId: number;
+      clipId: string;
+      sceneIndex: number;
+      edge: 'left' | 'right';
+      startX: number;
+      startIn: number;
+      startOut: number;
+      minIn: number;
+      maxOut: number;
+      startLeftPx: number;
+      startWidthPx: number;
+      latestIn: number;
+      latestOut: number;
+      lastEdgePreviewTs: number;
+    } | null>(null);
+    const trimRafRef = useRef<number | null>(null);
+    const pendingTrimEdgeRef = useRef<number | null>(null);
+
+    const longPressTimerRef = useRef<number | null>(null);
+    const longPressCandidateRef = useRef<{
+      pointerId: number;
+      clipId: string;
+      fromIndex: number;
+      startX: number;
+      startY: number;
+    } | null>(null);
+    const reorderStateRef = useRef(reorderState);
+    const reorderRowRef = useRef<HTMLDivElement | null>(null);
+    const reorderPointerXRef = useRef<number>(0);
+    const reorderAutoScrollRafRef = useRef<number | null>(null);
+    const reorderStartOffsetRef = useRef<number>(0);
+    const reorderClipCountRef = useRef<number>(0);
+
+    useEffect(() => {
+      reorderStateRef.current = reorderState;
+    }, [reorderState]);
+
+    useEffect(() => {
+      if (typeof window === 'undefined') return;
+      const sync = () => setReducedMotion(readReducedMotionOrLowEnd());
+      sync();
+      let mq: MediaQueryList | null = null;
+      try {
+        mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+        mq.addEventListener?.('change', sync);
+      } catch {
+        mq = null;
+      }
+      return () => mq?.removeEventListener?.('change', sync);
+    }, []);
 
     useEffect(() => {
       ppsRef.current = pxPerSec;
@@ -288,9 +373,30 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       }
     }, []);
 
+    const cancelLongPress = useCallback(() => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+      longPressCandidateRef.current = null;
+    }, []);
+
+    const cancelReorderAutoScroll = useCallback(() => {
+      if (reorderAutoScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(reorderAutoScrollRafRef.current);
+        reorderAutoScrollRafRef.current = null;
+      }
+    }, []);
+
     useEffect(() => {
       return () => {
         cancelFling();
+        cancelLongPress();
+        cancelReorderAutoScroll();
+        if (trimRafRef.current !== null) {
+          window.cancelAnimationFrame(trimRafRef.current);
+          trimRafRef.current = null;
+        }
         if (seekRafRef.current !== null) {
           window.cancelAnimationFrame(seekRafRef.current);
           seekRafRef.current = null;
@@ -300,7 +406,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
           suppressResetTimerRef.current = null;
         }
       };
-    }, [cancelFling]);
+    }, [cancelFling, cancelLongPress, cancelReorderAutoScroll]);
 
     const halfVw = viewportWidth / 2;
     const baseDur = useMemo(() => {
@@ -316,6 +422,9 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
     const fullTrackW = Math.max(trackBodyW, baseDur * pxPerSec);
 
     const clipBlocks = useMemo(() => buildClipBlocks(spec, plan), [spec, plan]);
+    useEffect(() => {
+      reorderClipCountRef.current = clipBlocks.length;
+    }, [clipBlocks.length]);
     const sceneBaseStarts = useMemo(() => {
       const starts: number[] = [];
       let cursor = 0;
@@ -468,11 +577,368 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       }, delayMs);
     }, []);
 
+    const triggerVibrate = useCallback(() => {
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        try {
+          navigator.vibrate(10);
+        } catch {
+          // Ignore unsupported vibration API
+        }
+      }
+    }, []);
+
+    const updateReorderFromPointer = useCallback((clientX: number, scrollOverride?: number) => {
+      const cur = reorderStateRef.current;
+      const vpEl = viewportRef.current;
+      if (!cur || !vpEl) return;
+      const rect = vpEl.getBoundingClientRect();
+      const scrollX = scrollOverride ?? cur.scrollX;
+      const relX = clientX - rect.left + scrollX;
+      const dragXInRow = relX - reorderStartOffsetRef.current;
+      const centerX = dragXInRow + REORDER_SQUARE_PX / 2;
+      const toIndex = computeReorderTargetIndex(
+        centerX,
+        reorderClipCountRef.current,
+        REORDER_SQUARE_PX,
+        REORDER_GAP_PX
+      );
+      if (
+        Math.abs(dragXInRow - cur.dragXInRow) > 0.25 ||
+        toIndex !== cur.toIndex ||
+        Math.abs(scrollX - cur.scrollX) > 0.25
+      ) {
+        const next = { ...cur, dragXInRow, toIndex, scrollX };
+        reorderStateRef.current = next;
+        setReorderState(next);
+      }
+    }, []);
+
+    const ensureReorderAutoScroll = useCallback(() => {
+      if (reorderAutoScrollRafRef.current !== null) return;
+      const tick = () => {
+        const cur = reorderStateRef.current;
+        const vpEl = viewportRef.current;
+        if (!cur || !vpEl) {
+          reorderAutoScrollRafRef.current = null;
+          return;
+        }
+        const rect = vpEl.getBoundingClientRect();
+        const stride = REORDER_SQUARE_PX + REORDER_GAP_PX;
+        const rowW = Math.max(0, reorderClipCountRef.current * stride - REORDER_GAP_PX + 24);
+        const maxScroll = Math.max(0, rowW - rect.width);
+        if (maxScroll > 0) {
+          const edgeZone = 44;
+          const px = reorderPointerXRef.current;
+          let delta = 0;
+          if (px < rect.left + edgeZone) {
+            delta = -Math.max(2, ((rect.left + edgeZone - px) / edgeZone) * 8);
+          } else if (px > rect.right - edgeZone) {
+            delta = Math.max(2, ((px - (rect.right - edgeZone)) / edgeZone) * 8);
+          }
+          if (delta !== 0) {
+            const nextScroll = Math.max(0, Math.min(maxScroll, cur.scrollX + delta));
+            if (Math.abs(nextScroll - cur.scrollX) > 0.1) {
+              updateReorderFromPointer(px, nextScroll);
+            }
+          }
+        }
+        reorderAutoScrollRafRef.current = window.requestAnimationFrame(tick);
+      };
+      reorderAutoScrollRafRef.current = window.requestAnimationFrame(tick);
+    }, [updateReorderFromPointer]);
+
+    const reorderPointerId = reorderState?.pointerId ?? null;
+
+    useEffect(() => {
+      if (reorderPointerId === null) return;
+      const activePointerId = reorderPointerId;
+      ensureReorderAutoScroll();
+
+      const onWinMove = (e: PointerEvent) => {
+        if (e.pointerId !== activePointerId) return;
+        reorderPointerXRef.current = e.clientX;
+        updateReorderFromPointer(e.clientX);
+      };
+
+      const finish = (e: PointerEvent, cancelled: boolean) => {
+        if (e.pointerId !== activePointerId) return;
+        cancelReorderAutoScroll();
+        const cur = reorderStateRef.current;
+        reorderStateRef.current = null;
+        setReorderState(null);
+        gestureRef.current = { mode: 'idle' };
+        onInteractingChange?.(false);
+        scheduleClearSuppressClick(80);
+        if (!cancelled && cur && cur.toIndex !== cur.fromIndex) {
+          onMoveClip?.(cur.clipId, cur.toIndex);
+        }
+      };
+
+      const onWinUp = (e: PointerEvent) => finish(e, false);
+      const onWinCancel = (e: PointerEvent) => finish(e, true);
+
+      window.addEventListener('pointermove', onWinMove);
+      window.addEventListener('pointerup', onWinUp);
+      window.addEventListener('pointercancel', onWinCancel);
+      return () => {
+        cancelReorderAutoScroll();
+        window.removeEventListener('pointermove', onWinMove);
+        window.removeEventListener('pointerup', onWinUp);
+        window.removeEventListener('pointercancel', onWinCancel);
+      };
+    }, [
+      reorderPointerId,
+      ensureReorderAutoScroll,
+      cancelReorderAutoScroll,
+      updateReorderFromPointer,
+      onInteractingChange,
+      scheduleClearSuppressClick,
+      onMoveClip,
+    ]);
+
+    const applyTrimDomFrame = useCallback(() => {
+      trimRafRef.current = null;
+      const drag = trimDragRef.current;
+      if (!drag) return;
+      const clipEl = clipElMapRef.current.get(drag.clipId);
+      const pps = ppsRef.current;
+      const dur = Math.max(0.5, drag.latestOut - drag.latestIn);
+      const wPx = Math.max(20, dur * pps - 2);
+      const leftPx =
+        drag.edge === 'left'
+          ? drag.startLeftPx + (drag.latestIn - drag.startIn) * pps
+          : drag.startLeftPx;
+
+      if (clipEl) {
+        clipEl.style.left = `${leftPx}px`;
+        clipEl.style.width = `${wPx}px`;
+      }
+      if (leftHandleElRef.current) {
+        leftHandleElRef.current.style.left = `${leftPx - 28}px`;
+      }
+      if (rightHandleElRef.current) {
+        rightHandleElRef.current.style.left = `${leftPx + wPx - 16}px`;
+      }
+      if (trimDurBadgeRef.current) {
+        trimDurBadgeRef.current.textContent = `${dur.toFixed(1)}s`;
+        trimDurBadgeRef.current.style.left = `${leftPx + wPx / 2}px`;
+        trimDurBadgeRef.current.style.opacity = '1';
+      }
+
+      const edgeLocal = pendingTrimEdgeRef.current;
+      if (edgeLocal !== null) {
+        const now = performance.now();
+        if (now - drag.lastEdgePreviewTs >= SEEK_INTERVAL_MS) {
+          drag.lastEdgePreviewTs = now;
+          pendingTrimEdgeRef.current = null;
+          onPreviewTrimEdge?.(drag.sceneIndex, edgeLocal);
+        }
+      }
+    }, [onPreviewTrimEdge]);
+
+    const handleTrimPointerDown = (
+      e: React.PointerEvent<HTMLButtonElement>,
+      block: (typeof clipBlocks)[number],
+      edge: 'left' | 'right'
+    ) => {
+      if (disabled || reorderStateRef.current) return;
+      const bounds = getClipTrimBounds(spec, block.id);
+      if (!bounds) return;
+
+      e.stopPropagation();
+      e.preventDefault();
+      cancelFling();
+      cancelLongPress();
+      onRequestPause();
+      onInteractingChange?.(true);
+      suppressClickRef.current = true;
+      gestureRef.current = { mode: 'trimming' };
+
+      try {
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+      } catch {
+        // Ignore unsupported pointer capture
+      }
+
+      const pps = ppsRef.current;
+      const startLeftPx = block.start * pps;
+      const startWidthPx = Math.max(20, block.dur * pps - 2);
+
+      trimDragRef.current = {
+        pointerId: e.pointerId,
+        clipId: block.id,
+        sceneIndex: block.sceneIndex,
+        edge,
+        startX: e.clientX,
+        startIn: bounds.curIn,
+        startOut: bounds.curOut,
+        minIn: bounds.minIn,
+        maxOut: bounds.maxOut,
+        startLeftPx,
+        startWidthPx,
+        latestIn: bounds.curIn,
+        latestOut: bounds.curOut,
+        lastEdgePreviewTs: 0,
+      };
+      pendingTrimEdgeRef.current = edge === 'left' ? bounds.curIn : bounds.curOut;
+      if (trimDurBadgeRef.current) {
+        trimDurBadgeRef.current.textContent = `${(bounds.curOut - bounds.curIn).toFixed(1)}s`;
+        trimDurBadgeRef.current.style.left = `${startLeftPx + startWidthPx / 2}px`;
+        trimDurBadgeRef.current.style.opacity = '1';
+      }
+    };
+
+    const handleTrimPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+      const drag = trimDragRef.current;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      e.stopPropagation();
+      e.preventDefault();
+
+      const dx = e.clientX - drag.startX;
+      const dt = dx / Math.max(1, ppsRef.current);
+      if (drag.edge === 'left') {
+        const raw = drag.startIn + dt;
+        const maxIn = Math.max(drag.minIn, drag.startOut - 0.5);
+        drag.latestIn = Math.max(drag.minIn, Math.min(maxIn, raw));
+        pendingTrimEdgeRef.current = drag.latestIn;
+      } else {
+        const raw = drag.startOut + dt;
+        const minOut = Math.min(drag.maxOut, drag.startIn + 0.5);
+        drag.latestOut = Math.max(minOut, Math.min(drag.maxOut, raw));
+        pendingTrimEdgeRef.current = drag.latestOut;
+      }
+
+      if (trimRafRef.current === null) {
+        trimRafRef.current = window.requestAnimationFrame(applyTrimDomFrame);
+      }
+    };
+
+    const finishTrim = (
+      e: React.PointerEvent<HTMLButtonElement>,
+      cancelled: boolean
+    ) => {
+      const drag = trimDragRef.current;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      e.stopPropagation();
+      e.preventDefault();
+
+      if (trimRafRef.current !== null) {
+        window.cancelAnimationFrame(trimRafRef.current);
+        trimRafRef.current = null;
+      }
+      pendingTrimEdgeRef.current = null;
+      trimDragRef.current = null;
+
+      try {
+        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+          e.currentTarget.releasePointerCapture?.(e.pointerId);
+        }
+      } catch {
+        // Ignore unsupported pointer capture
+      }
+
+      // Restore inline DOM styles so React's committed values take over cleanly
+      const clipEl = clipElMapRef.current.get(drag.clipId);
+      if (clipEl) {
+        clipEl.style.left = `${drag.startLeftPx}px`;
+        clipEl.style.width = `${drag.startWidthPx}px`;
+      }
+      if (leftHandleElRef.current) {
+        leftHandleElRef.current.style.left = `${drag.startLeftPx - 28}px`;
+      }
+      if (rightHandleElRef.current) {
+        rightHandleElRef.current.style.left = `${drag.startLeftPx + drag.startWidthPx - 16}px`;
+      }
+      if (trimDurBadgeRef.current) {
+        trimDurBadgeRef.current.style.opacity = '0';
+      }
+
+      gestureRef.current = { mode: 'idle' };
+      onInteractingChange?.(false);
+      scheduleClearSuppressClick(60);
+
+      if (cancelled) {
+        onSeek(lastTimeRef.current);
+        return;
+      }
+
+      const applied = onTrimClip?.(drag.clipId, drag.latestIn, drag.latestOut) ?? false;
+      if (!applied) {
+        onSeek(lastTimeRef.current);
+      }
+    };
+
+    const handleClipPointerDown = (
+      e: React.PointerEvent<HTMLButtonElement>,
+      block: (typeof clipBlocks)[number]
+    ) => {
+      if (disabled || reorderStateRef.current || trimDragRef.current) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      cancelLongPress();
+
+      const candidate = {
+        pointerId: e.pointerId,
+        clipId: block.id,
+        fromIndex: block.clipIndex,
+        startX: e.clientX,
+        startY: e.clientY,
+      };
+      longPressCandidateRef.current = candidate;
+
+      longPressTimerRef.current = window.setTimeout(() => {
+        longPressTimerRef.current = null;
+        const c = longPressCandidateRef.current;
+        if (!c || c.pointerId !== candidate.pointerId || trimDragRef.current) return;
+        if (pointersRef.current.size > 1) return;
+
+        longPressCandidateRef.current = null;
+        cancelFling();
+        onRequestPause();
+        onInteractingChange?.(true);
+        suppressClickRef.current = true;
+        gestureRef.current = { mode: 'reordering' };
+        triggerVibrate();
+
+        const vpEl = viewportRef.current;
+        const stride = REORDER_SQUARE_PX + REORDER_GAP_PX;
+        const totalRowW = Math.max(
+          0,
+          reorderClipCountRef.current * stride - REORDER_GAP_PX + 24
+        );
+        const vpW = vpEl ? vpEl.getBoundingClientRect().width : 332;
+        const maxScroll = Math.max(0, totalRowW - vpW);
+        const desiredScroll = Math.max(
+          0,
+          Math.min(maxScroll, c.fromIndex * stride + REORDER_SQUARE_PX / 2 - vpW / 2)
+        );
+        const startSlotX = c.fromIndex * stride;
+        const rectLeft = vpEl ? vpEl.getBoundingClientRect().left : 0;
+        reorderStartOffsetRef.current =
+          c.startX - rectLeft + desiredScroll - startSlotX;
+        reorderPointerXRef.current = c.startX;
+
+        const nextReorder = {
+          clipId: c.clipId,
+          fromIndex: c.fromIndex,
+          toIndex: c.fromIndex,
+          pointerId: c.pointerId,
+          dragXInRow: startSlotX,
+          scrollX: desiredScroll,
+        };
+        reorderStateRef.current = nextReorder;
+        setReorderState(nextReorder);
+      }, REORDER_LONG_PRESS_MS);
+    };
+
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (gestureRef.current.mode === 'trimming' || gestureRef.current.mode === 'reordering') {
+        return;
+      }
       cancelFling();
       pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
       if (pointersRef.current.size === 2) {
+        cancelLongPress();
         const pts = Array.from(pointersRef.current.values());
         suppressClickRef.current = true;
         onRequestPause();
@@ -502,8 +968,18 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
     };
 
     const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (gestureRef.current.mode === 'trimming' || gestureRef.current.mode === 'reordering') {
+        return;
+      }
       if (!pointersRef.current.has(e.pointerId)) return;
       pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      const lp = longPressCandidateRef.current;
+      if (lp && lp.pointerId === e.pointerId) {
+        if (Math.hypot(e.clientX - lp.startX, e.clientY - lp.startY) > REORDER_CANCEL_MOVE_PX) {
+          cancelLongPress();
+        }
+      }
 
       const g = gestureRef.current;
 
@@ -526,6 +1002,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
         const dx = e.clientX - g.startX;
         const dy = e.clientY - g.startY;
         if (isHorizontalDrag(dx, dy, EDITOR_DRAG_THRESHOLD_PX)) {
+          cancelLongPress();
           try {
             e.currentTarget.setPointerCapture?.(e.pointerId);
           } catch {
@@ -574,7 +1051,12 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
 
     const handlePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
       pointersRef.current.delete(e.pointerId);
+      const lp = longPressCandidateRef.current;
+      if (lp && lp.pointerId === e.pointerId) {
+        cancelLongPress();
+      }
       const g = gestureRef.current;
+      if (g.mode === 'trimming' || g.mode === 'reordering') return;
 
       if (g.mode === 'pinching' && pointersRef.current.size < 2) {
         gestureRef.current = { mode: 'idle' };
@@ -781,136 +1263,200 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                 }}
               >
                 {/* Video track */}
-                <div className="relative" style={{ height: `${videoH}px`, width: `${trackBodyW}px` }}>
-                  {clipBlocks.map((block) => {
-                    const leftPx = block.start * pxPerSec;
-                    const wPx = Math.max(20, block.dur * pxPerSec - 2);
-                    const selected =
-                      selectedClipId !== null
-                        ? block.id === selectedClipId
-                        : false;
-                    const sceneActive =
-                      selectedClipId === null && block.sceneIndex === selectedSceneIndex;
-                    const sig = sceneSigs[block.sceneIndex] ?? block.sceneId;
-                    const sceneSlots = thumbSlotsByScene.get(block.sceneIndex) ?? [];
-                    const baseStart = sceneBaseStarts[block.sceneIndex] ?? 0;
-                    const slices = clipThumbSlices(sceneSlots, baseStart, block.in, block.out);
+                <div
+                  className="relative"
+                  style={{
+                    height: `${reorderState ? REORDER_SQUARE_PX : videoH}px`,
+                    width: `${trackBodyW}px`,
+                  }}
+                >
+                  {!reorderState &&
+                    clipBlocks.map((block) => {
+                      const leftPx = block.start * pxPerSec;
+                      const wPx = Math.max(20, block.dur * pxPerSec - 2);
+                      const selected =
+                        selectedClipId !== null
+                          ? block.id === selectedClipId
+                          : false;
+                      const sceneActive =
+                        selectedClipId === null && block.sceneIndex === selectedSceneIndex;
+                      const sig = sceneSigs[block.sceneIndex] ?? block.sceneId;
+                      const sceneSlots = thumbSlotsByScene.get(block.sceneIndex) ?? [];
+                      const baseStart = sceneBaseStarts[block.sceneIndex] ?? 0;
+                      const slices = clipThumbSlices(sceneSlots, baseStart, block.in, block.out);
 
-                    return (
-                      <button
-                        key={block.id}
-                        type="button"
-                        data-tl-button="true"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-                            try {
-                              navigator.vibrate(10);
-                            } catch {
-                              // Ignore unsupported vibration API
-                            }
-                          }
-                          onSelectScene(block.sceneIndex);
-                          onSelectClip?.(block.id, block.sceneIndex);
-                        }}
-                        style={{
-                          left: `${leftPx}px`,
-                          width: `${wPx}px`,
-                          backgroundColor: block.bgHex,
-                        }}
-                        aria-label={`Scene ${block.number}: ${block.title}`}
-                        aria-pressed={selected}
-                        className={`absolute inset-y-0 rounded-[6px] text-left overflow-hidden jx-clip-ring ${
-                          selected
-                            ? 'border-[2px] border-[var(--jx-accent)] z-10'
-                            : sceneActive
-                              ? 'border-[1.5px] border-white/40'
-                              : 'border border-white/10'
-                        }`}
-                      >
-                        {/* Frame thumbnail strip sliced by scene-local clip range */}
-                        {thumbnailsEnabled &&
-                          block.dur > 0 &&
-                          slices.map(({ slot, leftPct, widthPct }) => {
-                            const cacheKey = `${sig}:${slot.t}`;
-                            const imgUrl = thumbnails[cacheKey];
-                            return (
-                              <span
-                                key={`${block.id}:${cacheKey}`}
-                                aria-hidden="true"
-                                className="pointer-events-none absolute inset-y-0 block transition-opacity duration-150"
-                                style={{
-                                  left: `${leftPct}%`,
-                                  width: `${widthPct}%`,
-                                  backgroundImage: imgUrl ? `url(${imgUrl})` : undefined,
-                                  backgroundSize: 'cover',
-                                  backgroundPosition: 'center',
-                                  opacity: imgUrl ? 1 : 0,
-                                }}
-                              />
-                            );
-                          })}
-
-                        {/* Subtle bottom scrim for readable badge (original scene number) */}
-                        <span
-                          aria-hidden="true"
-                          className="pointer-events-none absolute inset-x-0 bottom-0 h-[18px] bg-black/45 px-1 flex items-center gap-1"
-                        >
-                          <span className="inline-flex items-center justify-center min-w-[14px] h-[14px] px-1 rounded-[3px] bg-black/65 text-[10px] font-semibold leading-none tabular-nums text-white shrink-0">
-                            {block.number}
-                          </span>
-                          {(selected || sceneActive) && (
-                            <span className="text-[10.5px] font-medium leading-none text-white truncate">
-                              {block.title}
-                            </span>
-                          )}
-                        </span>
-                      </button>
-                    );
-                  })}
-
-                  {/* Junction transition buttons (24px visual square, 44px touch target) */}
-                  {clipBlocks.map((block) => {
-                    if (block.clipIndex === 0) return null;
-                    const junctionLeftPx = block.start * pxPerSec - 1;
-                    const trType = block.transition?.type ?? 'cut';
-                    const hasTransition = trType !== 'cut';
-                    return (
-                      <button
-                        key={`tr-${block.id}`}
-                        type="button"
-                        data-tl-button="true"
-                        aria-label={`Transition before Scene ${block.number}: ${trType}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-                            try {
-                              navigator.vibrate(10);
-                            } catch {
-                              // Ignore unsupported vibration API
-                            }
-                          }
-                          onOpenTransition?.(block.id);
-                        }}
-                        style={{ left: `${junctionLeftPx}px` }}
-                        className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-11 h-11 min-w-[44px] min-h-[44px] flex items-center justify-center z-20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-md"
-                      >
-                        <span
-                          className={`w-6 h-6 rounded-[6px] bg-[var(--jx-surface)] flex items-center justify-center border ${
-                            hasTransition
-                              ? 'border-[var(--jx-accent)] text-[var(--jx-accent)]'
-                              : 'border-white/30 text-[var(--jx-text-2)]'
+                      return (
+                        <button
+                          key={block.id}
+                          ref={(el) => {
+                            if (el) clipElMapRef.current.set(block.id, el);
+                            else clipElMapRef.current.delete(block.id);
+                          }}
+                          type="button"
+                          data-tl-button="true"
+                          onPointerDown={(e) => handleClipPointerDown(e, block)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            triggerVibrate();
+                            onSelectScene(block.sceneIndex);
+                            onSelectClip?.(block.id, block.sceneIndex);
+                          }}
+                          style={{
+                            left: `${leftPx}px`,
+                            width: `${wPx}px`,
+                            backgroundColor: block.bgHex,
+                          }}
+                          aria-label={`Scene ${block.number}: ${block.title}`}
+                          aria-pressed={selected}
+                          className={`absolute inset-y-0 rounded-[6px] text-left overflow-hidden jx-clip-ring ${
+                            selected
+                              ? 'border-[2px] border-[var(--jx-accent)] z-10'
+                              : sceneActive
+                                ? 'border-[1.5px] border-white/40'
+                                : 'border border-white/10'
                           }`}
                         >
-                          {hasTransition ? (
-                            <Blend className="w-3.5 h-3.5" strokeWidth={2} />
-                          ) : (
-                            <Columns2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                          )}
-                        </span>
-                      </button>
-                    );
-                  })}
+                          {/* Frame thumbnail strip sliced by scene-local clip range */}
+                          {thumbnailsEnabled &&
+                            block.dur > 0 &&
+                            slices.map(({ slot, leftPct, widthPct }) => {
+                              const cacheKey = `${sig}:${slot.t}`;
+                              const imgUrl = thumbnails[cacheKey];
+                              return (
+                                <span
+                                  key={`${block.id}:${cacheKey}`}
+                                  aria-hidden="true"
+                                  className="pointer-events-none absolute inset-y-0 block transition-opacity duration-150"
+                                  style={{
+                                    left: `${leftPct}%`,
+                                    width: `${widthPct}%`,
+                                    backgroundImage: imgUrl ? `url(${imgUrl})` : undefined,
+                                    backgroundSize: 'cover',
+                                    backgroundPosition: 'center',
+                                    opacity: imgUrl ? 1 : 0,
+                                  }}
+                                />
+                              );
+                            })}
+
+                          {/* Subtle bottom scrim for readable badge (original scene number) */}
+                          <span
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-x-0 bottom-0 h-[18px] bg-black/45 px-1 flex items-center gap-1"
+                          >
+                            <span className="inline-flex items-center justify-center min-w-[14px] h-[14px] px-1 rounded-[3px] bg-black/65 text-[10px] font-semibold leading-none tabular-nums text-white shrink-0">
+                              {block.number}
+                            </span>
+                            {(selected || sceneActive) && (
+                              <span className="text-[10.5px] font-medium leading-none text-white truncate">
+                                {block.title}
+                              </span>
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
+
+                  {/* Selected clip trim handles (12px wide visual pill, 44px touch target) */}
+                  {!reorderState &&
+                    !disabled &&
+                    (() => {
+                      const sel = selectedClipId
+                        ? clipBlocks.find((b) => b.id === selectedClipId)
+                        : undefined;
+                      if (!sel) return null;
+                      const leftPx = sel.start * pxPerSec;
+                      const wPx = Math.max(20, sel.dur * pxPerSec - 2);
+                      return (
+                        <>
+                          <button
+                            ref={leftHandleElRef}
+                            type="button"
+                            data-tl-button="true"
+                            data-tl-handle="left"
+                            aria-label={`Trim start of Scene ${sel.number}`}
+                            onPointerDown={(e) => handleTrimPointerDown(e, sel, 'left')}
+                            onPointerMove={handleTrimPointerMove}
+                            onPointerUp={(e) => finishTrim(e, false)}
+                            onPointerCancel={(e) => finishTrim(e, true)}
+                            style={{ left: `${leftPx - 28}px` }}
+                            className="absolute inset-y-0 w-11 min-w-[44px] min-h-[44px] flex items-center justify-end pr-1 z-30 touch-none cursor-ew-resize focus-visible:outline-none"
+                          >
+                            <span className="w-3 h-full rounded-l-[6px] bg-[var(--jx-accent)] flex items-center justify-center">
+                              <span className="w-[2px] h-4 rounded-full bg-[var(--jx-on-accent)]" />
+                            </span>
+                          </button>
+
+                          <button
+                            ref={rightHandleElRef}
+                            type="button"
+                            data-tl-button="true"
+                            data-tl-handle="right"
+                            aria-label={`Trim end of Scene ${sel.number}`}
+                            onPointerDown={(e) => handleTrimPointerDown(e, sel, 'right')}
+                            onPointerMove={handleTrimPointerMove}
+                            onPointerUp={(e) => finishTrim(e, false)}
+                            onPointerCancel={(e) => finishTrim(e, true)}
+                            style={{ left: `${leftPx + wPx - 16}px` }}
+                            className="absolute inset-y-0 w-11 min-w-[44px] min-h-[44px] flex items-center justify-start pl-1 z-30 touch-none cursor-ew-resize focus-visible:outline-none"
+                          >
+                            <span className="w-3 h-full rounded-r-[6px] bg-[var(--jx-accent)] flex items-center justify-center">
+                              <span className="w-[2px] h-4 rounded-full bg-[var(--jx-on-accent)]" />
+                            </span>
+                          </button>
+
+                          <span
+                            ref={trimDurBadgeRef}
+                            aria-hidden="true"
+                            style={{
+                              left: `${leftPx + wPx / 2}px`,
+                              opacity: 0,
+                            }}
+                            className="pointer-events-none absolute -top-6 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[10px] font-mono font-bold tabular-nums leading-none whitespace-nowrap z-30"
+                          >
+                            {sel.dur.toFixed(1)}s
+                          </span>
+                        </>
+                      );
+                    })()}
+
+                  {/* Junction transition buttons (24px visual square, 44px touch target) */}
+                  {!reorderState &&
+                    clipBlocks.map((block) => {
+                      if (block.clipIndex === 0) return null;
+                      const junctionLeftPx = block.start * pxPerSec - 1;
+                      const trType = block.transition?.type ?? 'cut';
+                      const hasTransition = trType !== 'cut';
+                      return (
+                        <button
+                          key={`tr-${block.id}`}
+                          type="button"
+                          data-tl-button="true"
+                          aria-label={`Transition before Scene ${block.number}: ${trType}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            triggerVibrate();
+                            onOpenTransition?.(block.id);
+                          }}
+                          style={{ left: `${junctionLeftPx}px` }}
+                          className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-11 h-11 min-w-[44px] min-h-[44px] flex items-center justify-center z-20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-md"
+                        >
+                          <span
+                            className={`w-6 h-6 rounded-[6px] bg-[var(--jx-surface)] flex items-center justify-center border ${
+                              hasTransition
+                                ? 'border-[var(--jx-accent)] text-[var(--jx-accent)]'
+                                : 'border-white/30 text-[var(--jx-text-2)]'
+                            }`}
+                          >
+                            {hasTransition ? (
+                              <Blend className="w-3.5 h-3.5" strokeWidth={2} />
+                            ) : (
+                              <Columns2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
                 </div>
 
                 {/* Captions track (full base length) */}
@@ -1032,22 +1578,108 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
               </div>
             </div>
 
-            {/* White 2px playhead with 44px transparent hit zone */}
-            <div
-              data-tl-playhead="true"
-              aria-hidden="true"
-              className="pointer-events-auto absolute top-0 bottom-0 left-1/2 -translate-x-1/2 w-11 flex justify-center z-20 cursor-grab active:cursor-grabbing"
-            >
+            {/* Reorder overlay: equal 56px squares, lifted held clip, captions/voice untouched */}
+            {reorderState && (
               <div
-                className="relative h-full w-[2px]"
-                style={{ backgroundColor: 'rgba(255,255,255,0.94)' }}
+                aria-label="Reorder clips"
+                className="absolute inset-x-0 top-0 bottom-0 z-30 flex flex-col justify-start bg-[var(--jx-surface)]/95 overflow-hidden touch-none"
+                style={{ paddingTop: `${rulerH + trackPadY}px` }}
               >
                 <div
-                  className="absolute top-0 left-1/2 -translate-x-1/2 w-2.5 h-1.5 rounded-full"
-                  style={{ backgroundColor: 'rgba(255,255,255,0.98)' }}
-                />
+                  ref={reorderRowRef}
+                  className="relative px-3"
+                  style={{
+                    height: `${REORDER_SQUARE_PX}px`,
+                    transform: `translate3d(${-reorderState.scrollX}px, 0, 0)`,
+                  }}
+                >
+                  {clipBlocks.map((block, idx) => {
+                    const isDragged = block.id === reorderState.clipId;
+                    const stride = REORDER_SQUARE_PX + REORDER_GAP_PX;
+                    let visualIdx = idx;
+                    if (!isDragged) {
+                      if (reorderState.fromIndex < reorderState.toIndex) {
+                        if (idx > reorderState.fromIndex && idx <= reorderState.toIndex) {
+                          visualIdx = idx - 1;
+                        }
+                      } else if (reorderState.fromIndex > reorderState.toIndex) {
+                        if (idx >= reorderState.toIndex && idx < reorderState.fromIndex) {
+                          visualIdx = idx + 1;
+                        }
+                      }
+                    }
+                    const xPx = isDragged ? reorderState.dragXInRow : visualIdx * stride;
+                    const sig = sceneSigs[block.sceneIndex] ?? block.sceneId;
+                    const sceneSlots = thumbSlotsByScene.get(block.sceneIndex) ?? [];
+                    const baseStart = sceneBaseStarts[block.sceneIndex] ?? 0;
+                    const firstSlice = clipThumbSlices(
+                      sceneSlots,
+                      baseStart,
+                      block.in,
+                      block.out
+                    )[0];
+                    const imgUrl = firstSlice
+                      ? thumbnails[`${sig}:${firstSlice.slot.t}`]
+                      : undefined;
+
+                    return (
+                      <div
+                        key={`reorder-${block.id}`}
+                        style={{
+                          width: `${REORDER_SQUARE_PX}px`,
+                          height: `${REORDER_SQUARE_PX}px`,
+                          backgroundColor: block.bgHex,
+                          backgroundImage:
+                            thumbnailsEnabled && imgUrl ? `url(${imgUrl})` : undefined,
+                          backgroundSize: 'cover',
+                          backgroundPosition: 'center',
+                          transform: isDragged
+                            ? reducedMotion
+                              ? `translate3d(${xPx}px, -4px, 0)`
+                              : `translate3d(${xPx}px, -6px, 0) scale(1.06)`
+                            : `translate3d(${xPx}px, 0, 0)`,
+                          transition:
+                            isDragged || reducedMotion
+                              ? 'none'
+                              : 'transform 140ms cubic-bezier(0.22, 1, 0.36, 1)',
+                        }}
+                        className={`absolute left-3 top-0 rounded-[8px] overflow-hidden select-none ${
+                          isDragged
+                            ? 'border-2 border-[var(--jx-accent)] z-20 shadow-lg'
+                            : 'border border-white/15 z-10'
+                        }`}
+                      >
+                        <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-[4px] bg-black/75 text-[11px] font-semibold leading-none tabular-nums text-white absolute bottom-1 left-1">
+                          {block.number}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+                <p className="px-3 pt-2 text-[11px] text-[var(--jx-text-2)] leading-none">
+                  Drag left or right to reorder · Release to drop
+                </p>
               </div>
-            </div>
+            )}
+
+            {/* White 2px playhead with 44px transparent hit zone */}
+            {!reorderState && (
+              <div
+                data-tl-playhead="true"
+                aria-hidden="true"
+                className="pointer-events-auto absolute top-0 bottom-0 left-1/2 -translate-x-1/2 w-11 flex justify-center z-20 cursor-grab active:cursor-grabbing"
+              >
+                <div
+                  className="relative h-full w-[2px]"
+                  style={{ backgroundColor: 'rgba(255,255,255,0.94)' }}
+                >
+                  <div
+                    className="absolute top-0 left-1/2 -translate-x-1/2 w-2.5 h-1.5 rounded-full"
+                    style={{ backgroundColor: 'rgba(255,255,255,0.98)' }}
+                  />
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </section>

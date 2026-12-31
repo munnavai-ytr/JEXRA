@@ -246,6 +246,7 @@ export function EditorScreen({
   const frameCaptureRef = useRef<
     ((t: number, opts?: { unedited?: boolean }) => Promise<string | null>) | null
   >(null);
+  const previewSceneEdgeRef = useRef<((sceneIndex: number, localSec: number) => void) | null>(null);
   const pushedPanelHistoryRef = useRef<boolean>(false);
   const aiPanelOpenRef = useRef<boolean>(aiPanelOpen);
   const playRequestNonceRef = useRef<number>(0);
@@ -828,6 +829,7 @@ export function EditorScreen({
             playRequest={playRequest}
             onPlayingChange={handlePlayingChange}
             frameCaptureRef={frameCaptureRef}
+            previewSceneEdgeRef={previewSceneEdgeRef}
             fixMode={fixMode}
             selectionRect={null}
             registerRegionSampler={registerRegionSampler}
@@ -1075,10 +1077,37 @@ export function EditorScreen({
               thumbnails={thumbs}
               thumbnailsEnabled={thumbsEnabled}
               compact={panelOpen}
+              disabled={busy}
               onSeek={handleTimelineSeek}
               onRequestPause={handleTimelinePauseRequest}
               onInteractingChange={setTimelineInteracting}
               onSelectScene={setSelectedSceneIndex}
+              onPreviewTrimEdge={(sceneIndex, localSec) => {
+                previewSceneEdgeRef.current?.(sceneIndex, localSec);
+              }}
+              onTrimClip={(clipId, nextIn, nextOut) => {
+                if (busy) return false;
+                const res = onApplyClipOps({
+                  kind: 'trim',
+                  clipId,
+                  in: nextIn,
+                  out: nextOut,
+                });
+                if (!res) return false;
+                const nextDur = res.spec.edit
+                  ? getEffectiveClips(res.spec).reduce((sum, c) => sum + c.dur, 0)
+                  : getSpecDurationSec(res.spec);
+                handleTimelineSeek(Math.max(0, Math.min(nextDur, liveTimeRef.current)));
+                return true;
+              }}
+              onMoveClip={(clipId, toIndex) => {
+                if (busy) return;
+                onApplyClipOps({
+                  kind: 'move',
+                  clipId,
+                  toIndex,
+                });
+              }}
               onSelectClip={(clipId, sceneIdx) => {
                 cancelCaptionReplay();
                 setLookDraft(null);

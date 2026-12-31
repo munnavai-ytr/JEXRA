@@ -566,3 +566,24 @@ export function clipThumbSlices(
   }
   return out;
 }
+
+export const REORDER_SQUARE_PX = 56;
+export const REORDER_GAP_PX = 6;
+export const REORDER_LONG_PRESS_MS = 400;
+export const REORDER_CANCEL_MOVE_PX = 8;
+
+/**
+ * Maps the dragged square clip's center X (relative to the start of the reorder row)
+ * to a clamped target index in `[0, clipCount - 1]`.
+ */
+export function computeReorderTargetIndex(
+  draggedCenterX: number,
+  clipCount: number,
+  squarePx: number = REORDER_SQUARE_PX,
+  gapPx: number = REORDER_GAP_PX
+): number {
+  if (!Number.isFinite(draggedCenterX) || clipCount <= 1) return 0;
+  const stride = Math.max(1, squarePx + gapPx);
+  const rawIdx = Math.floor(draggedCenterX / stride);
+  return Math.max(0, Math.min(clipCount - 1, rawIdx));
+}
