@@ -22,6 +22,7 @@ import type { ChangeSheetState } from '@/components/new/ChangeSheet';
 import { ConfirmBottomSheet } from '@/components/settings/SettingsPrimitives';
 import { AiEditPanel } from './AiEditPanel';
 import { CaptionBoxOverlay } from './CaptionBoxOverlay';
+import { computeSheetGeometry, type CaptionStyleSheetTab } from './CaptionStyleSheet';
 import { CaptionToolBar, type CaptionToolId } from './CaptionToolBar';
 import { CaptionToolPanel } from './CaptionToolPanel';
 import { EditorTimeline, type EditorTimelineHandle } from './EditorTimeline';
@@ -253,6 +254,41 @@ export function EditorScreen({
   } | null>(null);
   const noticeShownOnceRef = useRef<boolean>(false);
   const captionReplayRafRef = useRef<number | null>(null);
+  const editorRootRef = useRef<HTMLDivElement | null>(null);
+  const topBarWrapRef = useRef<HTMLDivElement | null>(null);
+  const [sheetViewport, setSheetViewport] = useState<{
+    containerH: number;
+    topBarH: number;
+  }>(() => ({
+    containerH: typeof window !== 'undefined' ? window.innerHeight : 800,
+    topBarH: 52,
+  }));
+
+  useEffect(() => {
+    const rootEl = editorRootRef.current;
+    const topEl = topBarWrapRef.current;
+    if (!rootEl) return;
+
+    const measure = () => {
+      const containerH = Math.round(rootEl.getBoundingClientRect().height || window.innerHeight || 800);
+      const topBarH = Math.round(topEl?.getBoundingClientRect().height || 52);
+      setSheetViewport((prev) =>
+        prev.containerH === containerH && prev.topBarH === topBarH
+          ? prev
+          : { containerH, topBarH }
+      );
+    };
+
+    measure();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure);
+      return () => window.removeEventListener('resize', measure);
+    }
+    const ro = new ResizeObserver(measure);
+    ro.observe(rootEl);
+    if (topEl) ro.observe(topEl);
+    return () => ro.disconnect();
+  }, []);
 
   const cancelCaptionReplay = useCallback(() => {
     if (captionReplayRafRef.current !== null && typeof window !== 'undefined') {
@@ -296,6 +332,14 @@ export function EditorScreen({
   const voiceAsset = attachedVoice ? spec.assets?.[attachedVoice.assetId] : undefined;
   const captionsVisible = spec.captions.mode !== 'none';
   const effectiveVoiceTool = hasVoice ? activeVoiceTool : null;
+  const styleSheetOpen =
+    !fixMode &&
+    toolBarMode === 'captions' &&
+    (activeCaptionTool === 'font' || activeCaptionTool === 'anim');
+  const sheetGeom = useMemo(
+    () => computeSheetGeometry(sheetViewport.containerH, sheetViewport.topBarH),
+    [sheetViewport.containerH, sheetViewport.topBarH]
+  );
   const panelOpen =
     !fixMode &&
     ((toolBarMode === 'captions' && activeCaptionTool !== null) ||
@@ -610,22 +654,54 @@ export function EditorScreen({
     onClose(liveTimeRef.current);
   }, [onClose]);
 
+  const seekToNearestWordIfNeeded = useCallback(
+    (curT: number) => {
+      if (
+        playingRef.current ||
+        spec.captions.mode !== 'words' ||
+        !spec.captions.words?.length
+      ) {
+        return;
+      }
+      const hasWordHere = spec.captions.words.some(
+        (w) => curT >= w.t0 && curT <= w.t1
+      );
+      if (hasWordHere) return;
+      let best = spec.captions.words[0];
+      let bestDist = Infinity;
+      for (const w of spec.captions.words) {
+        const d = curT < w.t0 ? w.t0 - curT : curT > w.t1 ? curT - w.t1 : 0;
+        if (d < bestDist || (d === bestDist && w.t0 < best.t0)) {
+          best = w;
+          bestDist = d;
+        }
+      }
+      const targetT = Math.max(0, Math.min(safeDur, (best.t0 + best.t1) / 2));
+      timelineRef.current?.updatePlayhead(targetT);
+      handleTimelineSeek(targetT);
+    },
+    [spec.captions.mode, spec.captions.words, safeDur, handleTimelineSeek]
+  );
+
   const showAiPendingDot = !aiPanelOpen && aiPending;
 
   return (
     <div
+      ref={editorRootRef}
       role="dialog"
       aria-modal="true"
       aria-label="Video editor"
       className="fixed inset-0 z-40 h-[100dvh] bg-[var(--jx-page)] flex flex-col overflow-hidden"
     >
       {/* 1. Top bar — 52px */}
-      <EditorTopBar
-        title={plan.title}
-        exportQuality={exportQuality}
-        onClose={handleCloseEditor}
-        onOpenExport={onOpenExport}
-      />
+      <div ref={topBarWrapRef} className="shrink-0">
+        <EditorTopBar
+          title={plan.title}
+          exportQuality={exportQuality}
+          onClose={handleCloseEditor}
+          onOpenExport={onOpenExport}
+        />
+      </div>
 
       {/* 2. Canvas — flex:1, unified page bg, full 9:16 video never cropped */}
       <div
@@ -883,41 +959,175 @@ export function EditorScreen({
         </div>
       ) : (
         <>
-          <EditorTimeline
-            ref={timelineRef}
-            spec={spec}
-            plan={plan}
-            changeLog={changeLog}
-            voicePeaks={voicePeaks}
-            voiceOffsetSec={spec.audio.voice?.offsetSec ?? 0}
-            voiceFadeInSec={spec.audio.voice?.fadeInSec ?? 0}
-            voiceFadeOutSec={spec.audio.voice?.fadeOutSec ?? 0}
-            voiceDurationSec={voiceAsset?.durationSec}
-            durationSec={safeDur}
-            selectedSceneIndex={selectedSceneIndex}
-            initialTimeSec={initialTimeSec}
-            thumbnails={thumbs}
-            thumbnailsEnabled={thumbsEnabled}
-            compact={panelOpen}
-            onSeek={handleTimelineSeek}
-            onRequestPause={handleTimelinePauseRequest}
-            onInteractingChange={setTimelineInteracting}
-            onSelectScene={setSelectedSceneIndex}
-            onSelectCaption={(lineIdx, t0) => {
-              setSelectedCaptionLine(lineIdx);
-              handleTimelinePauseRequest();
-              handleTimelineSeek(t0);
-            }}
-            onMarkerClick={(mark) => {
-              const found = markers.find((m) => m.id === mark.id);
-              if (found) {
-                setActiveMarker(found);
-                onMarkerClick(found);
-              }
-            }}
-          />
+          <div
+            aria-hidden={styleSheetOpen || undefined}
+            style={styleSheetOpen ? { height: `${sheetGeom.compactH}px` } : undefined}
+            className={`shrink-0 flex flex-col justify-end overflow-hidden ${
+              styleSheetOpen ? 'pointer-events-none select-none' : ''
+            }`}
+          >
+            <EditorTimeline
+              ref={timelineRef}
+              spec={spec}
+              plan={plan}
+              changeLog={changeLog}
+              voicePeaks={voicePeaks}
+              voiceOffsetSec={spec.audio.voice?.offsetSec ?? 0}
+              voiceFadeInSec={spec.audio.voice?.fadeInSec ?? 0}
+              voiceFadeOutSec={spec.audio.voice?.fadeOutSec ?? 0}
+              voiceDurationSec={voiceAsset?.durationSec}
+              durationSec={safeDur}
+              selectedSceneIndex={selectedSceneIndex}
+              initialTimeSec={initialTimeSec}
+              thumbnails={thumbs}
+              thumbnailsEnabled={thumbsEnabled}
+              compact={panelOpen}
+              onSeek={handleTimelineSeek}
+              onRequestPause={handleTimelinePauseRequest}
+              onInteractingChange={setTimelineInteracting}
+              onSelectScene={setSelectedSceneIndex}
+              onSelectCaption={(lineIdx, t0) => {
+                setSelectedCaptionLine(lineIdx);
+                handleTimelinePauseRequest();
+                handleTimelineSeek(t0);
+              }}
+              onMarkerClick={(mark) => {
+                const found = markers.find((m) => m.id === mark.id);
+                if (found) {
+                  setActiveMarker(found);
+                  onMarkerClick(found);
+                }
+              }}
+            />
 
-          {toolBarMode === 'captions' && activeCaptionTool !== null && (
+            {toolBarMode === 'captions' && activeCaptionTool !== null && !styleSheetOpen && (
+              <CaptionToolPanel
+                tool={activeCaptionTool}
+                spec={effectiveSpec}
+                currentTimeSec={panelTimeSec}
+                durationSec={safeDur}
+                selectedLineIndex={selectedCaptionLine}
+                hasCaptionAtPlayhead={activeWordAtPlayhead !== null}
+                disabled={busy}
+                showResetNotice={showResetNotice}
+                onSelectLine={(lineIdx, t0) => {
+                  setSelectedCaptionLine(lineIdx);
+                  handleTimelinePauseRequest();
+                  handleTimelineSeek(t0);
+                }}
+                onApplyOps={handleCaptionPanelApplyOps}
+                onPreviewLook={handlePreviewCaptionLook}
+                onNotifyNoRoom={onNotifyCaptionNoRoom}
+                onEditingTextChange={setEditingCaptionText}
+                onCloseBasic={() => {
+                  cancelCaptionReplay();
+                  setLookDraft(null);
+                  setActiveCaptionTool(null);
+                }}
+                isVideoPlaying={playing}
+                onReplayCaption={handleReplayCaption}
+                projectLanguage={plan.language}
+              />
+            )}
+
+            {toolBarMode === 'voice' && effectiveVoiceTool !== null && attachedVoice && (
+              <VoiceToolPanel
+                tool={effectiveVoiceTool}
+                gain={attachedVoice.gain}
+                offsetSec={attachedVoice.offsetSec}
+                fadeInSec={attachedVoice.fadeInSec ?? 0}
+                fadeOutSec={attachedVoice.fadeOutSec ?? 0}
+                voiceDurationSec={voiceAsset?.durationSec}
+                totalDurationSec={safeDur}
+                disabled={busy}
+                onChange={(off, g, commit) => onVoiceSyncChange(off, g, Boolean(commit))}
+                onFadeChange={(fi, fo, commit) => onVoiceFadeChange(fi, fo, Boolean(commit))}
+              />
+            )}
+
+            {toolBarMode === 'main' && (
+              <EditorToolbar
+                disabled={busy}
+                fixActive={fixMode}
+                captionsActive={false}
+                voiceActive={activeToolSheet === 'voice'}
+                onOpenCaptions={() => {
+                  cancelCaptionReplay();
+                  setLookDraft(null);
+                  setPanelTimeSec(liveTimeRef.current);
+                  setActiveVoiceTool(null);
+                  setToolBarMode('captions');
+                }}
+                onOpenVoice={() => {
+                  cancelCaptionReplay();
+                  setLookDraft(null);
+                  setActiveCaptionTool(null);
+                  setEditingCaptionText(false);
+                  setToolBarMode('voice');
+                }}
+                onOpenFix={() => {
+                  cancelCaptionReplay();
+                  setLookDraft(null);
+                  setToolBarMode('main');
+                  setActiveCaptionTool(null);
+                  setActiveVoiceTool(null);
+                  setEditingCaptionText(false);
+                  onEnterFix();
+                }}
+              />
+            )}
+
+            {toolBarMode === 'captions' && activeCaptionTool !== 'basic' && (
+              <CaptionToolBar
+                activeTool={activeCaptionTool}
+                captionsVisible={captionsVisible}
+                disabled={busy}
+                onBack={() => {
+                  cancelCaptionReplay();
+                  if (activeCaptionTool === 'edit' && noticeShownOnceRef.current) {
+                    setShowResetNotice(false);
+                  }
+                  setLookDraft(null);
+                  setActiveCaptionTool(null);
+                  setEditingCaptionText(false);
+                  setToolBarMode('main');
+                }}
+                onSelectTool={(nextTool) => {
+                  cancelCaptionReplay();
+                  setLookDraft(null);
+                  const curT = liveTimeRef.current;
+                  setPanelTimeSec(curT);
+                  if (activeCaptionTool === 'edit' && nextTool !== 'edit' && noticeShownOnceRef.current) {
+                    setShowResetNotice(false);
+                  }
+                  if (nextTool === 'edit' && activeCaptionTool !== 'edit') {
+                    if (noticeShownOnceRef.current) {
+                      setShowResetNotice(false);
+                    } else {
+                      noticeShownOnceRef.current = true;
+                    }
+                  }
+                  if (nextTool === 'basic' || nextTool === 'anim') {
+                    seekToNearestWordIfNeeded(curT);
+                  }
+                  setEditingCaptionText(false);
+                  setActiveCaptionTool((cur) => (cur === nextTool ? null : nextTool));
+                }}
+                onToggleVisible={() => {
+                  cancelCaptionReplay();
+                  setLookDraft(null);
+                  const nextMode = captionsVisible ? 'none' : 'words';
+                  onApplyCaptionOps(
+                    [{ op: 'mode', mode: nextMode }],
+                    nextMode === 'none' ? 'Hide captions' : 'Show captions',
+                    { showToast: false, coalesceKey: 'cap_mode', seek: false }
+                  );
+                }}
+              />
+            )}
+          </div>
+
+          {styleSheetOpen && activeCaptionTool !== null && (
             <CaptionToolPanel
               tool={activeCaptionTool}
               spec={effectiveSpec}
@@ -927,6 +1137,8 @@ export function EditorScreen({
               hasCaptionAtPlayhead={activeWordAtPlayhead !== null}
               disabled={busy}
               showResetNotice={showResetNotice}
+              sheetTopBarHeightPx={sheetViewport.topBarH}
+              sheetContainerHeightPx={sheetViewport.containerH}
               onSelectLine={(lineIdx, t0) => {
                 setSelectedCaptionLine(lineIdx);
                 handleTimelinePauseRequest();
@@ -936,17 +1148,17 @@ export function EditorScreen({
               onPreviewLook={handlePreviewCaptionLook}
               onNotifyNoRoom={onNotifyCaptionNoRoom}
               onEditingTextChange={setEditingCaptionText}
-              onCloseBasic={() => {
+              onChangeStyleSheetTab={(nextTab: CaptionStyleSheetTab) => {
                 cancelCaptionReplay();
                 setLookDraft(null);
-                setActiveCaptionTool(null);
+                const curT = liveTimeRef.current;
+                setPanelTimeSec(curT);
+                if (nextTab === 'anim') {
+                  seekToNearestWordIfNeeded(curT);
+                }
+                setActiveCaptionTool(nextTab);
               }}
-              onCloseFont={() => {
-                cancelCaptionReplay();
-                setLookDraft(null);
-                setActiveCaptionTool(null);
-              }}
-              onCloseAnim={() => {
+              onCloseStyleSheet={() => {
                 cancelCaptionReplay();
                 setLookDraft(null);
                 setActiveCaptionTool(null);
@@ -954,126 +1166,6 @@ export function EditorScreen({
               isVideoPlaying={playing}
               onReplayCaption={handleReplayCaption}
               projectLanguage={plan.language}
-            />
-          )}
-
-          {toolBarMode === 'voice' && effectiveVoiceTool !== null && attachedVoice && (
-            <VoiceToolPanel
-              tool={effectiveVoiceTool}
-              gain={attachedVoice.gain}
-              offsetSec={attachedVoice.offsetSec}
-              fadeInSec={attachedVoice.fadeInSec ?? 0}
-              fadeOutSec={attachedVoice.fadeOutSec ?? 0}
-              voiceDurationSec={voiceAsset?.durationSec}
-              totalDurationSec={safeDur}
-              disabled={busy}
-              onChange={(off, g, commit) => onVoiceSyncChange(off, g, Boolean(commit))}
-              onFadeChange={(fi, fo, commit) => onVoiceFadeChange(fi, fo, Boolean(commit))}
-            />
-          )}
-
-          {toolBarMode === 'main' && (
-            <EditorToolbar
-              disabled={busy}
-              fixActive={fixMode}
-              captionsActive={false}
-              voiceActive={activeToolSheet === 'voice'}
-              onOpenCaptions={() => {
-                cancelCaptionReplay();
-                setLookDraft(null);
-                setPanelTimeSec(liveTimeRef.current);
-                setActiveVoiceTool(null);
-                setToolBarMode('captions');
-              }}
-              onOpenVoice={() => {
-                cancelCaptionReplay();
-                setLookDraft(null);
-                setActiveCaptionTool(null);
-                setEditingCaptionText(false);
-                setToolBarMode('voice');
-              }}
-              onOpenFix={() => {
-                cancelCaptionReplay();
-                setLookDraft(null);
-                setToolBarMode('main');
-                setActiveCaptionTool(null);
-                setActiveVoiceTool(null);
-                setEditingCaptionText(false);
-                onEnterFix();
-              }}
-            />
-          )}
-
-          {toolBarMode === 'captions' &&
-            activeCaptionTool !== 'basic' &&
-            activeCaptionTool !== 'font' &&
-            activeCaptionTool !== 'anim' && (
-            <CaptionToolBar
-              activeTool={activeCaptionTool}
-              captionsVisible={captionsVisible}
-              disabled={busy}
-              onBack={() => {
-                cancelCaptionReplay();
-                if (activeCaptionTool === 'edit' && noticeShownOnceRef.current) {
-                  setShowResetNotice(false);
-                }
-                setLookDraft(null);
-                setActiveCaptionTool(null);
-                setEditingCaptionText(false);
-                setToolBarMode('main');
-              }}
-              onSelectTool={(nextTool) => {
-                cancelCaptionReplay();
-                setLookDraft(null);
-                const curT = liveTimeRef.current;
-                setPanelTimeSec(curT);
-                if (activeCaptionTool === 'edit' && nextTool !== 'edit' && noticeShownOnceRef.current) {
-                  setShowResetNotice(false);
-                }
-                if (nextTool === 'edit' && activeCaptionTool !== 'edit') {
-                  if (noticeShownOnceRef.current) {
-                    setShowResetNotice(false);
-                  } else {
-                    noticeShownOnceRef.current = true;
-                  }
-                }
-                if (
-                  (nextTool === 'basic' || nextTool === 'anim') &&
-                  !playingRef.current &&
-                  spec.captions.mode === 'words' &&
-                  spec.captions.words?.length
-                ) {
-                  const hasWordHere = spec.captions.words.some(
-                    (w) => curT >= w.t0 && curT <= w.t1
-                  );
-                  if (!hasWordHere) {
-                    let best = spec.captions.words[0];
-                    let bestDist = Infinity;
-                    for (const w of spec.captions.words) {
-                      const d = curT < w.t0 ? w.t0 - curT : curT > w.t1 ? curT - w.t1 : 0;
-                      if (d < bestDist || (d === bestDist && w.t0 < best.t0)) {
-                        best = w;
-                        bestDist = d;
-                      }
-                    }
-                    const targetT = Math.max(0, Math.min(safeDur, (best.t0 + best.t1) / 2));
-                    timelineRef.current?.updatePlayhead(targetT);
-                    handleTimelineSeek(targetT);
-                  }
-                }
-                setEditingCaptionText(false);
-                setActiveCaptionTool((cur) => (cur === nextTool ? null : nextTool));
-              }}
-              onToggleVisible={() => {
-                cancelCaptionReplay();
-                setLookDraft(null);
-                const nextMode = captionsVisible ? 'none' : 'words';
-                onApplyCaptionOps(
-                  [{ op: 'mode', mode: nextMode }],
-                  nextMode === 'none' ? 'Hide captions' : 'Show captions',
-                  { showToast: false, coalesceKey: 'cap_mode', seek: false }
-                );
-              }}
             />
           )}
 

@@ -1,22 +1,27 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, RotateCcw } from 'lucide-react';
+import { Ban, RotateCcw } from 'lucide-react';
 import type { CaptionLook } from '@/lib/engine';
 import type { CaptionEditOp } from '@/lib/edit';
+import type { ScriptId } from '@/lib/fonts/catalog';
+import { detectTextDirection } from '@/lib/fonts/scripts';
 import {
   CAPTION_ANIM_SPEED_DEFAULT,
   CAPTION_IN_ANIMS,
   CAPTION_IN_ANIM_LABELS,
   CAPTION_OUT_ANIMS,
   CAPTION_OUT_ANIM_LABELS,
+  clampAnimSpeed,
   computeGraphemeReveal,
+  computeInAnimWindow,
+  computeOutAnimWindow,
   computeTypewriterClipRect,
   evalCaptionAnim,
   type CaptionAnimId,
   type CaptionOutAnimId,
 } from '@/lib/render3d/captionAnims';
-import { detectTextDirection } from '@/lib/fonts/scripts';
+import { useCaptionStyleSheet } from './CaptionStyleSheet';
 import { RulerDial } from './RulerDial';
 
 type AnimTab = 'in' | 'out';
@@ -26,7 +31,7 @@ interface AnimationPanelProps {
   activeAnimOut: CaptionOutAnimId;
   activeSpeed: number;
   currentLook?: CaptionLook;
-  sampleText: string;
+  usedScripts: readonly ScriptId[];
   disabled?: boolean;
   isVideoPlaying?: boolean;
   onApplyOps: (
@@ -36,7 +41,6 @@ interface AnimationPanelProps {
   ) => void;
   onPreviewLook?: (nextLook: CaptionLook) => void;
   onReplayCaption?: (phase: AnimTab) => void;
-  onClose: () => void;
 }
 
 interface TileCanvasRecord {
@@ -48,8 +52,9 @@ interface TileCanvasRecord {
 }
 
 const LOOP_INTERVAL_MS = 50; // ~20 fps
-const TILE_CYCLE_MS = 1400;
-const TILE_HOLD_RATIO = 0.25;
+const TILE_BASE_ANIM_MS = 900;
+const TILE_HOLD_MS = 600;
+const TILE_BLANK_MS = 150;
 const MAX_TILE_DPR = 1.5;
 
 const SPEED_SLIDER_MIN = 10; // 0.50x
@@ -71,38 +76,64 @@ function formatSpeed(speed: number): string {
   return `${rounded.toFixed(2).replace(/0$/, '')}x`;
 }
 
-function readReducedMotionOrSafeGfx(): boolean {
-  if (typeof window === 'undefined' || typeof document === 'undefined') return false;
-  const html = document.documentElement;
-  if (
-    html.getAttribute('data-gfx') === 'safe' ||
-    html.classList.contains('low-end-mode') ||
-    document.body?.classList.contains('low-end-mode')
-  ) {
-    return true;
-  }
-  try {
-    return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
-  } catch {
-    return false;
-  }
+export function getAnimationSampleText(usedScripts: readonly ScriptId[]): string {
+  if (usedScripts.includes('bengali')) return 'কখগ১২৩';
+  if (usedScripts.includes('arabic')) return 'أبج١٢٣';
+  return 'ABC123';
 }
 
-function sanitizeSampleText(raw: string): string {
-  const cleaned = raw.trim().replace(/\s+/g, ' ');
-  return cleaned || 'Text';
+export function getTileCycleDurationMs(speed: number): {
+  animDurationMs: number;
+  holdMs: number;
+  blankMs: number;
+  cycleMs: number;
+} {
+  const s = clampAnimSpeed(speed);
+  const animDurationMs = TILE_BASE_ANIM_MS / s;
+  const holdMs = TILE_HOLD_MS;
+  const blankMs = TILE_BLANK_MS;
+  return {
+    animDurationMs,
+    holdMs,
+    blankMs,
+    cycleMs: animDurationMs + holdMs + blankMs,
+  };
 }
 
-function resolveTileProgress(phase: AnimTab, cycleRatio: number): number {
+export function resolveTileFrame(
+  phase: AnimTab,
+  elapsedMs: number,
+  id: CaptionAnimId | CaptionOutAnimId,
+  speed: number
+): { blank: boolean; progress: number } {
+  if (id === 'none') {
+    return { blank: false, progress: phase === 'in' ? 1 : 0 };
+  }
+  const { animDurationMs, holdMs, cycleMs } = getTileCycleDurationMs(speed);
+  const t = ((elapsedMs % cycleMs) + cycleMs) % cycleMs;
+
   if (phase === 'in') {
-    const activePortion = 1 - TILE_HOLD_RATIO;
-    if (cycleRatio >= activePortion) return 1;
-    return Math.max(0, Math.min(1, cycleRatio / activePortion));
+    if (t < animDurationMs) {
+      const u = Math.max(0, Math.min(1, t / animDurationMs));
+      const win = computeInAnimWindow(id as CaptionAnimId, speed);
+      return { blank: false, progress: u * win };
+    }
+    if (t < animDurationMs + holdMs) {
+      return { blank: false, progress: 1 };
+    }
+    return { blank: true, progress: 1 };
   }
-  // Out tile starts settled so user sees the word before it exits
-  const holdPortion = TILE_HOLD_RATIO;
-  if (cycleRatio <= holdPortion) return 0;
-  return Math.max(0, Math.min(1, (cycleRatio - holdPortion) / (1 - holdPortion)));
+
+  // Out animation: hold 600ms -> animate 900/speed ms -> blank 150ms -> repeat
+  if (t < holdMs) {
+    return { blank: false, progress: 0 };
+  }
+  if (t < holdMs + animDurationMs) {
+    const u = Math.max(0, Math.min(1, (t - holdMs) / animDurationMs));
+    const win = computeOutAnimWindow(id as CaptionOutAnimId, speed);
+    return { blank: false, progress: 1 - win + u * win };
+  }
+  return { blank: true, progress: 1 };
 }
 
 function drawTileCanvas(
@@ -112,14 +143,16 @@ function drawTileCanvas(
   speed: number,
   sampleText: string,
   progress: number,
-  direction: 'ltr' | 'rtl',
-  accentText: string,
-  mutedText: string
+  blank: boolean,
+  direction: 'ltr' | 'rtl'
 ): void {
   const rect = canvas.getBoundingClientRect();
-  const cssW = Math.max(1, Math.round(rect.width || canvas.clientWidth || 64));
-  const cssH = Math.max(1, Math.round(rect.height || canvas.clientHeight || 32));
-  const dpr = Math.min(MAX_TILE_DPR, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+  const cssW = Math.max(1, Math.round(rect.width || canvas.clientWidth || 72));
+  const cssH = Math.max(1, Math.round(rect.height || canvas.clientHeight || 72));
+  const dpr = Math.min(
+    MAX_TILE_DPR,
+    typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+  );
   const pxW = Math.max(1, Math.round(cssW * dpr));
   const pxH = Math.max(1, Math.round(cssH * dpr));
 
@@ -134,42 +167,52 @@ function drawTileCanvas(
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, cssW, cssH);
 
-  const fontPx = Math.max(11, Math.min(15, Math.round(cssH * 0.44)));
+  if (blank) return;
+
+  const baseFontPx = 18;
   const maxTextW = Math.max(12, cssW - 10);
-  ctx.font = `700 ${fontPx}px "Noto Sans Bengali","Hind Siliguri","Noto Sans",system-ui,sans-serif`;
+  const fontStack = '"Noto Sans Bengali","Hind Siliguri","Noto Sans",system-ui,sans-serif';
+  ctx.font = `700 ${baseFontPx}px ${fontStack}`;
   const measured = ctx.measureText(sampleText).width;
   const fitScale = measured > maxTextW && measured > 0 ? maxTextW / measured : 1;
-  const finalFontPx = Math.max(9, fontPx * fitScale);
-  ctx.font = `700 ${finalFontPx}px "Noto Sans Bengali","Hind Siliguri","Noto Sans",system-ui,sans-serif`;
+  const finalFontPx = Math.max(10, baseFontPx * fitScale);
+  ctx.font = `700 ${finalFontPx}px ${fontStack}`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.direction = direction;
 
-  const isNone = id === 'none';
   const animTransform = evalCaptionAnim({
     anim: phase === 'in' ? (id as CaptionAnimId) : 'none',
     animOut: phase === 'out' ? (id as CaptionOutAnimId) : 'none',
     speed,
-    progress: isNone ? 0.5 : progress,
+    progress,
   });
 
   const cx = cssW * 0.5;
   const cy = cssH * 0.5;
 
+  // Clip strictly inside the tile
   ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, cssW, cssH);
+  ctx.clip();
+
   ctx.translate(cx, cy);
   if (animTransform.rotationRad !== 0) {
     ctx.rotate(animTransform.rotationRad);
   }
   ctx.scale(animTransform.scale, animTransform.scale);
-  if (animTransform.offsetX !== 0 || animTransform.offsetY !== 0) {
-    ctx.translate(animTransform.offsetX * finalFontPx, animTransform.offsetY * finalFontPx);
+  // Tile previews only: 2x offset multiplier makes motion clearly readable inside small tiles
+  const tileOffsetX = animTransform.offsetX * 2;
+  const tileOffsetY = animTransform.offsetY * 2;
+  if (tileOffsetX !== 0 || tileOffsetY !== 0) {
+    ctx.translate(tileOffsetX * finalFontPx, tileOffsetY * finalFontPx);
   }
   if (animTransform.alpha !== 1) {
     ctx.globalAlpha = Math.max(0, Math.min(1, animTransform.alpha));
   }
 
-  ctx.fillStyle = isNone ? mutedText : accentText;
+  ctx.fillStyle = '#ffffff';
 
   if (animTransform.reveal < 1) {
     const revealInfo = computeGraphemeReveal(sampleText, animTransform.reveal);
@@ -208,20 +251,27 @@ export function AnimationPanel({
   activeAnimOut,
   activeSpeed,
   currentLook,
-  sampleText,
+  usedScripts,
   disabled = false,
   isVideoPlaying = false,
   onApplyOps,
   onPreviewLook,
   onReplayCaption,
-  onClose,
 }: AnimationPanelProps) {
+  const {
+    scrollRoot,
+    snap,
+    isDragging: isSheetDragging,
+    reducedMotion: reducedGfx,
+    setSubHeaderEl,
+    setScrollEl,
+    setFooterEl,
+  } = useCaptionStyleSheet();
+
   const [tab, setTab] = useState<AnimTab>('in');
-  const [scrollRoot, setScrollRoot] = useState<HTMLDivElement | null>(null);
   const [docHidden, setDocHidden] = useState<boolean>(
     () => (typeof document !== 'undefined' ? document.hidden : false)
   );
-  const [reducedGfx, setReducedGfx] = useState<boolean>(() => readReducedMotionOrSafeGfx());
   const [oneShotKey, setOneShotKey] = useState<string | null>(null);
 
   const tilesRef = useRef<Map<string, TileCanvasRecord>>(new Map());
@@ -230,8 +280,8 @@ export function AnimationPanel({
   const startMsRef = useRef<number | null>(null);
   const lastFrameMsRef = useRef<number>(0);
 
-  const cleanSample = useMemo(() => sanitizeSampleText(sampleText), [sampleText]);
-  const sampleDirection = useMemo(() => detectTextDirection(cleanSample), [cleanSample]);
+  const fixedSample = useMemo(() => getAnimationSampleText(usedScripts), [usedScripts]);
+  const sampleDirection = useMemo(() => detectTextDirection(fixedSample), [fixedSample]);
   const speedRef = useRef<number>(activeSpeed);
   useEffect(() => {
     speedRef.current = activeSpeed;
@@ -247,54 +297,24 @@ export function AnimationPanel({
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, []);
 
-  // Track reduced-motion media query and safe-gfx attribute changes.
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof document === 'undefined') return;
-    const sync = () => setReducedGfx(readReducedMotionOrSafeGfx());
-    sync();
-
-    let mq: MediaQueryList | null = null;
-    try {
-      mq = window.matchMedia('(prefers-reduced-motion: reduce)');
-      mq.addEventListener?.('change', sync);
-    } catch {
-      mq = null;
-    }
-
-    const mo =
-      typeof MutationObserver !== 'undefined'
-        ? new MutationObserver(sync)
-        : null;
-    mo?.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-gfx', 'class'],
-    });
-
-    return () => {
-      mq?.removeEventListener?.('change', sync);
-      mo?.disconnect();
-    };
-  }, []);
-
   const drawRestingFrame = useCallback(
     (record: TileCanvasRecord) => {
-      const restingProgress = record.phase === 'in' ? 1 : 0.2;
+      const restingProgress = record.phase === 'in' ? 1 : 0;
       drawTileCanvas(
         record.canvas,
         record.phase,
         record.id,
         speedRef.current,
-        cleanSample,
+        fixedSample,
         restingProgress,
-        sampleDirection,
-        '#f4f4f5',
-        '#71717a'
+        false,
+        sampleDirection
       );
     },
-    [cleanSample, sampleDirection]
+    [fixedSample, sampleDirection]
   );
 
-  // Observe visible tiles inside the scroll container.
+  // Observe visible tiles inside the scroll container (updates on tab or snap changes too).
   useEffect(() => {
     const records = Array.from(tilesRef.current.values());
     if (records.length === 0) return;
@@ -337,15 +357,15 @@ export function AnimationPanel({
       observer.disconnect();
       visibleKeysRef.current.clear();
     };
-  }, [tab, scrollRoot, drawRestingFrame]);
+  }, [tab, snap, scrollRoot, drawRestingFrame]);
 
-  // Single shared requestAnimationFrame loop (~20 fps) for all visible tiles.
+  // Single shared requestAnimationFrame loop (~20 fps) for visible tiles; pauses when
+  // page hidden, main video playing, sheet dragging, or reduced motion / low-end active.
   useEffect(() => {
-    if (docHidden || isVideoPlaying) return;
+    if (docHidden || isVideoPlaying || isSheetDragging) return;
 
     const activeOneShot = oneShotKey;
     if (reducedGfx && !activeOneShot) {
-      // Static mode: ensure every registered tile shows its crisp resting frame.
       for (const rec of tilesRef.current.values()) {
         drawRestingFrame(rec);
       }
@@ -376,41 +396,40 @@ export function AnimationPanel({
           }
           if (state.startMs === null) state.startMs = now;
           const elapsed = now - state.startMs;
-          if (elapsed >= TILE_CYCLE_MS) {
+          const { animDurationMs, holdMs } = getTileCycleDurationMs(speedRef.current);
+          const oneShotMs = animDurationMs + holdMs;
+          if (elapsed >= oneShotMs) {
             drawRestingFrame(rec);
             oneShotStateRef.current = null;
             setOneShotKey(null);
             return;
           }
-          const ratio = elapsed / TILE_CYCLE_MS;
-          const p = resolveTileProgress(rec.phase, ratio);
+          const frame = resolveTileFrame(rec.phase, elapsed, rec.id, speedRef.current);
           drawTileCanvas(
             rec.canvas,
             rec.phase,
             rec.id,
             speedRef.current,
-            cleanSample,
-            p,
-            sampleDirection,
-            '#f4f4f5',
-            '#71717a'
+            fixedSample,
+            frame.progress,
+            frame.blank,
+            sampleDirection
           );
         } else {
-          const cycleRatio = ((now - startMsRef.current) % TILE_CYCLE_MS) / TILE_CYCLE_MS;
+          const elapsed = now - startMsRef.current;
           const visible = visibleKeysRef.current;
           for (const rec of tilesRef.current.values()) {
             if (!visible.has(rec.key)) continue;
-            const p = rec.id === 'none' ? 0.5 : resolveTileProgress(rec.phase, cycleRatio);
+            const frame = resolveTileFrame(rec.phase, elapsed, rec.id, speedRef.current);
             drawTileCanvas(
               rec.canvas,
               rec.phase,
               rec.id,
               speedRef.current,
-              cleanSample,
-              p,
-              sampleDirection,
-              '#f4f4f5',
-              '#71717a'
+              fixedSample,
+              frame.progress,
+              frame.blank,
+              sampleDirection
             );
           }
         }
@@ -424,7 +443,17 @@ export function AnimationPanel({
       cancelled = true;
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [tab, docHidden, isVideoPlaying, reducedGfx, oneShotKey, cleanSample, sampleDirection, drawRestingFrame]);
+  }, [
+    tab,
+    docHidden,
+    isVideoPlaying,
+    isSheetDragging,
+    reducedGfx,
+    oneShotKey,
+    fixedSample,
+    sampleDirection,
+    drawRestingFrame,
+  ]);
 
   // Redraw resting frames immediately when speed changes while paused/reduced.
   useEffect(() => {
@@ -443,7 +472,7 @@ export function AnimationPanel({
       button: HTMLButtonElement | null,
       canvas: HTMLCanvasElement | null
     ) => {
-      if (button && canvas) {
+      if (id !== 'none' && button && canvas) {
         tilesRef.current.set(key, { key, phase, id, button, canvas });
       } else {
         tilesRef.current.delete(key);
@@ -473,6 +502,7 @@ export function AnimationPanel({
     activeAnimOut !== 'none' ||
     Math.abs(activeSpeed - CAPTION_ANIM_SPEED_DEFAULT) >= 0.005;
 
+  const showSpeedRuler = activeAnim !== 'none' || activeAnimOut !== 'none';
   const speedDialValue = speedToDialValue(activeSpeed);
 
   const buildLookWithSpeed = (nextSpeed: number): CaptionLook => ({
@@ -498,7 +528,7 @@ export function AnimationPanel({
       );
     }
 
-    if (reducedGfx) {
+    if (reducedGfx && id !== 'none') {
       oneShotStateRef.current = { key, startMs: null };
       setOneShotKey(key);
     }
@@ -508,51 +538,75 @@ export function AnimationPanel({
 
   return (
     <div
-      role="region"
-      aria-label="Caption animation picker"
-      className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] flex flex-col overflow-hidden"
+      role="tabpanel"
+      aria-label="Caption animations"
+      className="flex-1 min-h-0 flex flex-col relative"
     >
-      {/* 1. Text tabs (no underline, matches Basic and Font) */}
+      {/* Sub-header: In / Out tabs on left, Reset icon button on right */}
       <div
-        role="tablist"
-        aria-label="Animation phase"
-        className="h-11 px-4 flex items-center justify-center gap-8 shrink-0"
+        ref={setSubHeaderEl}
+        className="h-11 px-3 flex items-center justify-between gap-2 shrink-0"
       >
-        {(
-          [
-            { id: 'in', label: 'In' },
-            { id: 'out', label: 'Out' },
-          ] as const
-        ).map((item) => {
-          const selected = tab === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={selected}
-              disabled={disabled}
-              onClick={() => {
-                setOneShotKey(null);
-                oneShotStateRef.current = null;
-                setTab(item.id);
-              }}
-              className={`min-h-[44px] px-3 text-[13px] font-semibold whitespace-nowrap shrink-0 disabled:opacity-40 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
-                selected ? 'text-[var(--jx-text)]' : 'text-[var(--jx-text-3)]'
-              }`}
-            >
-              {item.label}
-            </button>
-          );
-        })}
+        <div role="tablist" aria-label="Animation phase" className="flex items-center gap-5">
+          {(
+            [
+              { id: 'in', label: 'In' },
+              { id: 'out', label: 'Out' },
+            ] as const
+          ).map((item) => {
+            const selected = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                disabled={disabled}
+                onClick={() => {
+                  setOneShotKey(null);
+                  oneShotStateRef.current = null;
+                  setTab(item.id);
+                }}
+                className={`min-h-[44px] px-1.5 text-[13px] font-semibold whitespace-nowrap shrink-0 disabled:opacity-40 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                  selected ? 'text-[var(--jx-text)]' : 'text-[var(--jx-text-3)]'
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <button
+          type="button"
+          aria-label="Reset animation"
+          disabled={disabled || !canReset}
+          onClick={() => {
+            setOneShotKey(null);
+            oneShotStateRef.current = null;
+            onApplyOps(
+              [{ op: 'set_look', reset: ['anim'] }],
+              'Reset caption animation',
+              { showToast: false, coalesceKey: 'caption-look' }
+            );
+          }}
+          className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl text-[var(--jx-text-2)] flex items-center justify-center shrink-0 disabled:opacity-35 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+        >
+          <RotateCcw className="w-4 h-4" strokeWidth={2} />
+        </button>
       </div>
 
-      {/* 2. Fixed-height scrollable 4-column tile grid */}
+      {/* Scrollable 4-column grid of square tiles */}
       <div
-        ref={setScrollRoot}
-        className="h-[86px] shrink-0 overflow-y-auto px-3 pb-1"
+        ref={setScrollEl}
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 pt-1.5 pb-4"
+        style={
+          showSpeedRuler
+            ? undefined
+            : { paddingBottom: 'calc(16px + env(safe-area-inset-bottom))' }
+        }
       >
-        <div className="grid grid-cols-4 gap-1.5">
+        <div className="grid grid-cols-4 gap-2">
           {items.map((item) => {
             const tileKey = `${tab}:${item.id}`;
             return (
@@ -572,88 +626,53 @@ export function AnimationPanel({
         </div>
       </div>
 
-      {/* 3. Speed ruler (0.5x to 2x, default 1x) */}
-      <div className="h-11 px-3 flex items-center gap-2.5 shrink-0 border-t border-[var(--jx-border)]">
-        <span className="w-11 shrink-0 text-[12px] font-medium text-[var(--jx-text-2)] whitespace-nowrap">
-          Speed
-        </span>
-        <div className="flex-1 min-w-0">
-          <RulerDial
-            ariaLabel="Animation speed"
-            value={speedDialValue}
-            min={SPEED_SLIDER_MIN}
-            max={SPEED_SLIDER_MAX}
-            step={1}
-            defaultValue={SPEED_SLIDER_DEFAULT}
-            majorEvery={5}
-            pxPerUnit={12}
-            snapRadius={1}
-            disabled={disabled}
-            valueText={formatSpeed(activeSpeed)}
-            onPreview={(v) => {
-              onPreviewLook?.(buildLookWithSpeed(dialValueToSpeed(v)));
-            }}
-            onCommit={(v) => {
-              const nextSpeed = dialValueToSpeed(v);
-              onApplyOps(
-                [{ op: 'set_look', patch: { animSpeed: nextSpeed } }],
-                'Caption animation speed',
-                { showToast: false, coalesceKey: 'caption-look' }
-              );
-            }}
-            onCancel={(restoreValue) => {
-              onPreviewLook?.(buildLookWithSpeed(dialValueToSpeed(restoreValue)));
-            }}
-          />
+      {/* Footer Speed ruler (only shown when selected In or Out animation is not None) */}
+      {showSpeedRuler && (
+        <div
+          ref={setFooterEl}
+          className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-3 flex items-center gap-2.5 will-change-transform"
+          style={{
+            minHeight: 'calc(48px + env(safe-area-inset-bottom))',
+            paddingBottom: 'env(safe-area-inset-bottom)',
+          }}
+        >
+          <span className="w-11 shrink-0 text-[12px] font-medium text-[var(--jx-text-2)] whitespace-nowrap">
+            Speed
+          </span>
+          <div className="flex-1 min-w-0">
+            <RulerDial
+              ariaLabel="Animation speed"
+              value={speedDialValue}
+              min={SPEED_SLIDER_MIN}
+              max={SPEED_SLIDER_MAX}
+              step={1}
+              defaultValue={SPEED_SLIDER_DEFAULT}
+              majorEvery={5}
+              pxPerUnit={12}
+              snapRadius={1}
+              disabled={disabled}
+              valueText={formatSpeed(activeSpeed)}
+              onPreview={(v) => {
+                onPreviewLook?.(buildLookWithSpeed(dialValueToSpeed(v)));
+              }}
+              onCommit={(v) => {
+                const nextSpeed = dialValueToSpeed(v);
+                onApplyOps(
+                  [{ op: 'set_look', patch: { animSpeed: nextSpeed } }],
+                  'Caption animation speed',
+                  { showToast: false, coalesceKey: 'caption-look' }
+                );
+              }}
+              onCancel={(restoreValue) => {
+                onPreviewLook?.(buildLookWithSpeed(dialValueToSpeed(restoreValue)));
+              }}
+            />
+          </div>
+          <span className="w-11 shrink-0 text-right text-[12px] font-mono tabular-nums text-[var(--jx-text)] whitespace-nowrap">
+            {formatSpeed(activeSpeed)}
+          </span>
         </div>
-        <span className="w-11 shrink-0 text-right text-[12px] font-mono tabular-nums text-[var(--jx-text)] whitespace-nowrap">
-          {formatSpeed(activeSpeed)}
-        </span>
-      </div>
-
-      {/* 4. Bottom bar (48px + safe-area) replacing the caption toolbar */}
-      <div
-        className="border-t border-[var(--jx-border)] px-2 flex items-center justify-between gap-2 shrink-0"
-        style={{
-          minHeight: 'calc(48px + env(safe-area-inset-bottom))',
-          paddingBottom: 'env(safe-area-inset-bottom)',
-        }}
-      >
-        <div className="flex-1 basis-0 min-w-0 flex items-center justify-start">
-          <button
-            type="button"
-            disabled={disabled || !canReset}
-            onClick={() => {
-              setOneShotKey(null);
-              oneShotStateRef.current = null;
-              onApplyOps(
-                [{ op: 'set_look', reset: ['anim'] }],
-                'Reset caption animation',
-                { showToast: false, coalesceKey: 'caption-look' }
-              );
-            }}
-            className="min-h-[44px] px-2.5 rounded-xl text-[12.5px] font-medium text-[var(--jx-text)] inline-flex items-center gap-1.5 disabled:opacity-35 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-          >
-            <RotateCcw className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
-            <span>Reset</span>
-          </button>
-        </div>
-
-        <span className="text-[13px] font-semibold text-[var(--jx-text)] whitespace-nowrap shrink-0">
-          Animation
-        </span>
-
-        <div className="flex-1 basis-0 min-w-0 flex items-center justify-end">
-          <button
-            type="button"
-            aria-label="Done choosing animation"
-            onClick={onClose}
-            className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl text-[var(--jx-text)] flex items-center justify-center jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-          >
-            <Check className="w-5 h-5" strokeWidth={2} />
-          </button>
-        </div>
-      </div>
+      )}
     </div>
   );
 }
@@ -697,6 +716,8 @@ function TileButton({
     };
   }, [tileKey, phase, id, onRegister]);
 
+  const isNone = id === 'none';
+
   return (
     <button
       ref={buttonRef}
@@ -705,21 +726,28 @@ function TileButton({
       disabled={disabled}
       aria-pressed={selected}
       onClick={onTap}
-      className="min-h-[60px] flex flex-col items-center gap-1 text-center disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-xl"
+      className="flex flex-col items-center gap-1 text-center disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] rounded-[8px]"
     >
       <span
-        className={`w-full h-[42px] rounded-lg border bg-[var(--jx-surface-2)] flex items-center justify-center overflow-hidden ${
-          selected ? 'border-[var(--jx-accent)]' : 'border-[var(--jx-border)]'
+        className={`w-full aspect-square rounded-[8px] border-2 bg-[var(--jx-surface-2)] flex items-center justify-center overflow-hidden ${
+          selected ? 'border-[var(--jx-accent)]' : 'border-transparent'
         }`}
       >
-        <canvas
-          ref={canvasRef}
-          aria-hidden="true"
-          className="w-full h-full block"
-        />
+        {isNone ? (
+          <Ban
+            className={`w-5 h-5 ${selected ? 'text-[var(--jx-text)]' : 'text-[var(--jx-text-3)]'}`}
+            strokeWidth={1.75}
+          />
+        ) : (
+          <canvas
+            ref={canvasRef}
+            aria-hidden="true"
+            className="w-full h-full block"
+          />
+        )}
       </span>
       <span
-        className={`w-full text-[10.5px] leading-tight truncate ${
+        className={`w-full text-[11px] leading-tight truncate ${
           selected ? 'font-semibold text-[var(--jx-text)]' : 'font-medium text-[var(--jx-text-2)]'
         }`}
       >

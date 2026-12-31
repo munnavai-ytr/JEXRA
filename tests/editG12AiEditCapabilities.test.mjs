@@ -126,6 +126,40 @@ test('aiCaptionOps updates preset, style fields, anim/animOut/animSpeed, and res
   assert.equal(resetAnim.captions.look?.font, 'anton');
 });
 
+test('aiCaptionOps turns In animation off from default or fade and preserves none across look edits', () => {
+  const base = makeSpec(true).captions;
+
+  // 1. default (undefined -> pop) -> none
+  const fromDefault = applyAiCaptionLook(base, { anim: 'none' });
+  assert.equal(fromDefault.ok, true);
+  assert.equal(fromDefault.changed, true);
+  assert.equal(fromDefault.captions.look?.anim, 'none');
+  assert.match(fromDefault.label, /none in/);
+
+  // 2. fade -> none
+  const withFade = { ...base, look: { anim: 'fade' } };
+  const fromFade = applyAiCaptionLook(withFade, { anim: 'none' });
+  assert.equal(fromFade.ok, true);
+  assert.equal(fromFade.changed, true);
+  assert.equal(fromFade.captions.look?.anim, 'none');
+  assert.match(fromFade.label, /none in/);
+
+  // 3. none + box change keeps anim: 'none'
+  const withBox = applyAiCaptionLook(fromDefault.captions, { box: 'dark' });
+  assert.equal(withBox.ok, true);
+  assert.equal(withBox.changed, true);
+  assert.equal(withBox.captions.look?.anim, 'none');
+  assert.equal(withBox.captions.look?.box, 'dark');
+  assert.match(withBox.label, /dark box/);
+
+  // 4. reset: ['anim'] clears 'none' back to default ('pop' -> omitted)
+  const resetBack = applyAiCaptionLook(withBox.captions, { reset: ['anim'] });
+  assert.equal(resetBack.ok, true);
+  assert.equal(resetBack.changed, true);
+  assert.equal(resetBack.captions.look?.anim, undefined);
+  assert.equal(resetBack.captions.look?.box, 'dark');
+});
+
 test('aiVoiceOps clamps gain and fade and blocks politely when no voice is attached', () => {
   const spec = makeSpec(true);
   const louder = applyAiVoiceVolume(spec, { gain: 99 });
@@ -163,7 +197,7 @@ test('patchOps applies whole-video caption and voice ops cleanly with 0 touched 
   assert.equal(res.ok, true);
   assert.deepEqual(res.touchedSceneIds, []);
   assert.equal(res.spec.captions.stylePreset, 'xl-yellow-lower');
-  assert.equal(res.spec.captions.look?.anim, 'pop');
+  assert.equal(res.spec.captions.look?.anim, undefined);
   assert.equal(res.spec.captions.look?.animOut, 'fade');
   assert.equal(res.spec.audio.voice?.gain, 1.35);
   assert.equal(res.spec.audio.voice?.fadeInSec, 0.2);

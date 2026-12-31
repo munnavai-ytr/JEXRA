@@ -81,7 +81,7 @@ export function normalizeAiCaptionLook(raw: CaptionLook | undefined): CaptionLoo
   const out: CaptionLook = {};
 
   if (v.font && v.font !== 'standard') out.font = v.font;
-  if (v.anim && v.anim !== 'none') out.anim = v.anim;
+  if (v.anim && v.anim !== 'pop') out.anim = v.anim;
   if (v.animOut && v.animOut !== 'none') out.animOut = v.animOut;
   if (
     v.animSpeed !== undefined &&
