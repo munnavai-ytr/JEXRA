@@ -1050,7 +1050,6 @@ export function PreviewStep({
         onClose={() => setEditorToolSheet(null)}
         onAttachFile={onAttachVoice}
         onResync={onResyncVoice}
-        onSyncChange={onVoiceSyncChange}
         onRemove={onRemoveVoice}
         onClearError={onClearVoiceError}
         onConnectElevenLabs={onConnectElevenLabs}
@@ -1060,7 +1059,6 @@ export function PreviewStep({
         onCancelAiVoice={onCancelAiVoice}
         onClearAiVoiceError={onClearAiVoiceError}
         onSheetOpenChange={setVoicePickerOpen}
-        onAskAiEdit={onAskAiEdit}
       />
 
       {/* Edit plan confirmation sheet */}

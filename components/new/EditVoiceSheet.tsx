@@ -8,7 +8,6 @@ import {
   Link2,
   Mic,
   RefreshCw,
-  Send,
   Sparkles,
   Trash2,
   Upload,
@@ -61,7 +60,6 @@ interface EditVoiceSheetProps {
   onClose: () => void;
   onAttachFile: (file: File) => void;
   onResync: () => void;
-  onSyncChange: (offsetSec: number, gain: number) => void;
   onRemove: () => void;
   onClearError: () => void;
   onConnectElevenLabs: () => void;
@@ -71,67 +69,6 @@ interface EditVoiceSheetProps {
   onCancelAiVoice: () => void;
   onClearAiVoiceError: () => void;
   onSheetOpenChange?: (open: boolean) => void;
-  onAskAiEdit: (requestText: string) => void;
-}
-
-const SLIDER_CLASS =
-  'relative z-10 w-full min-h-[44px] bg-transparent cursor-pointer appearance-none disabled:opacity-40 focus-visible:outline-none ' +
-  '[&::-webkit-slider-runnable-track]:h-1 [&::-webkit-slider-runnable-track]:rounded-full [&::-webkit-slider-runnable-track]:bg-transparent ' +
-  '[&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-[18px] [&::-webkit-slider-thumb]:h-[18px] [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white [&::-webkit-slider-thumb]:border-0 [&::-webkit-slider-thumb]:-mt-[7px] ' +
-  '[&::-moz-range-track]:h-1 [&::-moz-range-track]:rounded-full [&::-moz-range-track]:bg-transparent ' +
-  '[&::-moz-range-thumb]:w-[18px] [&::-moz-range-thumb]:h-[18px] [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-white [&::-moz-range-thumb]:border-0';
-
-function SheetSlider({
-  id,
-  min,
-  max,
-  step,
-  value,
-  disabled,
-  defaultTickPct,
-  onChangeValue,
-}: {
-  id: string;
-  min: number;
-  max: number;
-  step: number;
-  value: number;
-  disabled: boolean;
-  defaultTickPct?: number;
-  onChangeValue: (val: number) => void;
-}) {
-  const pct = max > min ? Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100)) : 0;
-  return (
-    <div className="relative flex-1 min-w-0 flex items-center h-11">
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute left-0 right-0 top-1/2 -translate-y-1/2 h-1 rounded-full bg-white/[0.14] overflow-hidden"
-      >
-        <div
-          className="h-full rounded-full bg-[var(--jx-accent)]"
-          style={{ width: `${pct}%` }}
-        />
-      </div>
-      {defaultTickPct !== undefined && (
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-[2px] h-2.5 rounded-full bg-[var(--jx-text-3)]"
-          style={{ left: `calc(9px + (100% - 18px) * ${defaultTickPct / 100})` }}
-        />
-      )}
-      <input
-        id={id}
-        type="range"
-        min={min}
-        max={max}
-        step={step}
-        value={value}
-        disabled={disabled}
-        onChange={(e) => onChangeValue(Number(e.target.value))}
-        className={SLIDER_CLASS}
-      />
-    </div>
-  );
 }
 
 function formatRejectMessage(err: VoiceErrorState): string {
@@ -149,12 +86,6 @@ function formatRejectMessage(err: VoiceErrorState): string {
     default:
       return "This audio format isn't supported on this device. Try m4a, mp3 or wav.";
   }
-}
-
-function formatOffset(sec: number): string {
-  const rounded = Math.round(sec * 100) / 100;
-  if (Math.abs(rounded) < 0.005) return '0.00 s';
-  return `${rounded > 0 ? '+' : ''}${rounded.toFixed(2)} s`;
 }
 
 export function EditVoiceSheet({
@@ -178,7 +109,6 @@ export function EditVoiceSheet({
   onClose,
   onAttachFile,
   onResync,
-  onSyncChange,
   onRemove,
   onClearError,
   onConnectElevenLabs,
@@ -188,7 +118,6 @@ export function EditVoiceSheet({
   onCancelAiVoice,
   onClearAiVoiceError,
   onSheetOpenChange,
-  onAskAiEdit,
 }: EditVoiceSheetProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragStartRef = useRef<{ y: number; t: number } | null>(null);
@@ -197,7 +126,6 @@ export function EditVoiceSheet({
   const [dragY, setDragY] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [isDropActive, setIsDropActive] = useState(false);
-  const [askText, setAskText] = useState('');
   const [copiedErrDetails, setCopiedErrDetails] = useState(false);
   const [prevOpen, setPrevOpen] = useState(open);
   const [replaceOpen, setReplaceOpen] = useState(false);
@@ -460,14 +388,6 @@ export function EditVoiceSheet({
     setReplaceOpen(false);
     onClearAiVoiceError();
     triggerGenerationForVoice(savedVoice);
-  };
-
-  const handleAskSubmit = () => {
-    const clean = askText.trim();
-    if (!clean) return;
-    setAskText('');
-    onClose();
-    onAskAiEdit(clean);
   };
 
   const sceneStarts = spec.scenes.map((s) => s.start);
@@ -822,57 +742,9 @@ export function EditVoiceSheet({
                   {replaceOpen && twoOptionButtons}
                 </div>
               ) : (
-                <>
-                  {/* Lightweight flat Sync & Volume sliders separated by thin divider */}
-                  <div className="divide-y divide-[var(--jx-border)] border-t border-b border-[var(--jx-border)]">
-                    <div className="py-1.5 flex items-center gap-3 min-h-[48px]">
-                      <label
-                        htmlFor="jx-voice-sync"
-                        className="w-[54px] text-[12.5px] font-medium text-[var(--jx-text-2)] shrink-0"
-                      >
-                        Sync
-                      </label>
-                      <SheetSlider
-                        id="jx-voice-sync"
-                        min={-1}
-                        max={1}
-                        step={0.05}
-                        value={Math.max(-1, Math.min(1, attachedVoice.offsetSec))}
-                        disabled={inputDisabled}
-                        defaultTickPct={50}
-                        onChangeValue={(v) => onSyncChange(v, attachedVoice.gain)}
-                      />
-                      <span className="w-16 text-right text-[12.5px] font-semibold text-[var(--jx-text)] font-mono tabular-nums shrink-0">
-                        {formatOffset(attachedVoice.offsetSec)}
-                      </span>
-                    </div>
-
-                    <div className="py-1.5 flex items-center gap-3 min-h-[48px]">
-                      <label
-                        htmlFor="jx-voice-gain"
-                        className="w-[54px] text-[12.5px] font-medium text-[var(--jx-text-2)] shrink-0"
-                      >
-                        Volume
-                      </label>
-                      <SheetSlider
-                        id="jx-voice-gain"
-                        min={0}
-                        max={1.5}
-                        step={0.05}
-                        value={Math.max(0, Math.min(1.5, attachedVoice.gain))}
-                        disabled={inputDisabled}
-                        defaultTickPct={66.67}
-                        onChangeValue={(v) => onSyncChange(attachedVoice.offsetSec, v)}
-                      />
-                      <span className="w-16 text-right text-[12.5px] font-semibold text-[var(--jx-text)] font-mono tabular-nums shrink-0">
-                        {Math.round(attachedVoice.gain * 100)}%
-                      </span>
-                    </div>
-                  </div>
-
+                <div className="space-y-1">
                   {/* Side-by-side Re-sync / Regenerate and Replace */}
-                  <div className="space-y-1 pt-0.5">
-                    <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-2 gap-2">
                       {voiceSource === 'ai' ? (
                         <button
                           type="button"
@@ -930,7 +802,6 @@ export function EditVoiceSheet({
                       <span>Remove voice</span>
                     </button>
                   </div>
-                </>
               )}
 
               {/* Subtle bottom status line */}
@@ -948,32 +819,6 @@ export function EditVoiceSheet({
               </div>
             </div>
           )}
-
-          {/* Describe a change input */}
-          <div className="pt-3 border-t border-[var(--jx-border)] flex items-center gap-2">
-            <input
-              type="text"
-              value={askText}
-              onChange={(e) => setAskText(e.target.value)}
-              maxLength={240}
-              placeholder="Ask AI to adjust voice…"
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && askText.trim() && !disabled) {
-                  handleAskSubmit();
-                }
-              }}
-              className="flex-1 min-h-[44px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] px-3 text-[13px] text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] focus:outline-none focus:ring-2 focus:ring-[var(--jx-accent)]"
-            />
-            <button
-              type="button"
-              disabled={disabled || !askText.trim()}
-              onClick={handleAskSubmit}
-              aria-label="Ask AI to edit voice"
-              className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl bg-[var(--jx-accent)] text-[var(--jx-on-accent)] flex items-center justify-center disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-            >
-              <Send className="w-4 h-4" strokeWidth={2} />
-            </button>
-          </div>
         </div>
       </div>
 
