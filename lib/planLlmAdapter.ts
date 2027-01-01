@@ -7,7 +7,7 @@ import {
   LlmError,
   LlmErrorKind,
 } from '@/lib/ai/types';
-import type { ChatClient, ChatResult } from '@/lib/ai/types';
+import type { ChatClient, ChatResult, LlmActivityEvent } from '@/lib/ai/types';
 import { getActiveClient } from '@/lib/ai/useAiStore';
 import { parsePlanJson, PlanError, type PlanLlm } from '@/lib/engine/plan';
 
@@ -34,7 +34,25 @@ export interface MapUiErrorContext {
 }
 
 const LONG_WAIT_NOTICE_MS = 8000;
-const BUSY_NOTICE = 'Taking longer than usual… (the AI service is busy)';
+
+function formatRetryKindNotice(kind: LlmErrorKind): string {
+  switch (kind) {
+    case 'overloaded':
+      return 'The AI service reported it is overloaded — trying again';
+    case 'rate':
+      return 'The AI service hit a rate limit — trying again';
+    case 'timeout':
+      return 'The AI request timed out — trying again';
+    case 'server':
+      return 'The AI service returned a server error — trying again';
+    case 'network':
+      return 'Network error while reaching the AI service — trying again';
+    case 'empty':
+      return 'The AI returned an empty response — trying again';
+    default:
+      return `The AI request hit an error (${kind}) — trying again`;
+  }
+}
 
 export function mapLlmErrorToUiError(err: unknown, ctx?: MapUiErrorContext): PlanUiError {
   const savedWorking = ctx?.keyId ? getLastWorkingModel(ctx.keyId) : null;
@@ -114,6 +132,8 @@ export interface CreatePlanLlmFromClientOptions {
   keyId: string;
   purpose?: 'plan' | 'revise' | 'scene';
   onNotice?: (message: string | null) => void;
+  onActivity?: (event: LlmActivityEvent) => void;
+  wantReasoning?: boolean;
   retries?: number;
   sleep?: SleepFn;
   now?: () => number;
@@ -132,13 +152,22 @@ export function createPlanLlmFromClient(options: CreatePlanLlmFromClientOptions)
   const nowFn = options.now ?? (() => Date.now());
   const sleepFn = options.sleep;
 
+  const emitActivity = (event: LlmActivityEvent) => {
+    if (!options.onActivity) return;
+    try {
+      options.onActivity(event);
+    } catch {
+      // Activity listeners must never break the AI request.
+    }
+  };
+
   const formatWaitNotice = (info: RetryWaitInfo): string | null => {
     if (info.kind === 'rate' && info.waitMs >= 1000) {
       const secs = Math.max(1, Math.ceil(info.waitMs / 1000));
       return `The AI service asked us to wait — continuing in ${secs}s`;
     }
     if (info.totalWaitedMs > LONG_WAIT_NOTICE_MS) {
-      return BUSY_NOTICE;
+      return formatRetryKindNotice(info.kind);
     }
     // 1st retry (and short waits <= 8s) stay completely silent.
     return null;
@@ -179,6 +208,8 @@ export function createPlanLlmFromClient(options: CreatePlanLlmFromClientOptions)
             onProgress: req.onProgress
               ? (p) => req.onProgress?.({ chars: p.chars })
               : undefined,
+            onActivity: options.onActivity,
+            wantReasoning: options.wantReasoning,
           });
         },
         {
@@ -189,6 +220,12 @@ export function createPlanLlmFromClient(options: CreatePlanLlmFromClientOptions)
           random: options.random,
           onWait: (info) => {
             clearCountdown();
+            emitActivity({
+              kind: 'retry',
+              reason: info.kind,
+              waitMs: info.waitMs,
+              attempt: info.attempt,
+            });
             const elapsed = Math.max(info.totalWaitedMs, nowFn() - callStartedAt);
             const notice = formatWaitNotice({ ...info, totalWaitedMs: elapsed });
             if (notice) {
@@ -255,6 +292,8 @@ export function createPlanLlmFromClient(options: CreatePlanLlmFromClientOptions)
 
 export async function createPlanLlmAdapter(options?: {
   onNotice?: (message: string | null) => void;
+  onActivity?: (event: LlmActivityEvent) => void;
+  wantReasoning?: boolean;
   retries?: number;
   purpose?: 'plan' | 'revise' | 'scene';
 }): Promise<{ llm: PlanLlm; model: string; keyId: string }> {
@@ -272,6 +311,8 @@ export async function createPlanLlmAdapter(options?: {
     keyId: active.keyId,
     purpose: options?.purpose,
     onNotice: options?.onNotice,
+    onActivity: options?.onActivity,
+    wantReasoning: options?.wantReasoning,
     retries: options?.retries,
   });
 

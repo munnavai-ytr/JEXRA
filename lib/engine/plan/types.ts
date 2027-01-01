@@ -60,6 +60,45 @@ export type PlanPacing = VideoPlan['style']['pacing'];
 export type PlanVoice = VideoPlan['needs']['voice'];
 export type PlanStage = 'thinking' | 'checking' | 'repairing' | 'done';
 
+export type LlmActivityPurpose = 'plan' | 'revise' | 'scene' | 'test';
+export type LlmActivityErrorKind =
+  | 'auth'
+  | 'credits'
+  | 'quota_day'
+  | 'rate'
+  | 'overloaded'
+  | 'server'
+  | 'network'
+  | 'cors'
+  | 'timeout'
+  | 'model'
+  | 'context'
+  | 'unsupported_param'
+  | 'blocked'
+  | 'truncated'
+  | 'empty'
+  | 'parse'
+  | 'abort'
+  | 'unknown';
+
+export type LlmActivityEvent =
+  | {
+      kind: 'connecting';
+      purpose?: LlmActivityPurpose;
+      model: string;
+      attempt: number;
+    }
+  | {
+      kind: 'waiting';
+      purpose?: LlmActivityPurpose;
+      model: string;
+      attempt: number;
+    }
+  | { kind: 'reasoning'; delta: string }
+  | { kind: 'writing'; chars: number; text?: string }
+  | { kind: 'retry'; reason: LlmActivityErrorKind; waitMs: number; attempt: number }
+  | { kind: 'done'; ok: boolean; hadReasoning: boolean };
+
 export type PlanErrorKind = 'invalid' | 'truncated' | 'empty_idea';
 
 const PLAN_ERROR_MESSAGES: Record<PlanErrorKind, string> = {

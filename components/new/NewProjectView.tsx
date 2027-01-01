@@ -48,6 +48,7 @@ import {
   appendClarifyAnswerTurn,
   applyCaptionOps,
   applyPatchOps,
+  beginAiActivityRun,
   buildChangePlan,
   buildEditContext,
   clearEditRedoStack,
@@ -56,6 +57,7 @@ import {
   createEditHistoryBuffer,
   DEFAULT_MAX_CLARIFY_ROUNDS,
   EDIT_LIMITS,
+  endAiActivityRun,
   formatAmendBatchSummary,
   formatAmendSceneMessage,
   generateEditIdeas,
@@ -66,9 +68,11 @@ import {
   popLastEditRedoSnapshot,
   popLastEditSnapshot,
   preserveManualSettingsAfterAiEdit,
+  publishLlmActivity,
   pushEditRedoSnapshot,
   pushEditSnapshot,
   routeEdit,
+  setAiActivityStage,
   shouldCoalesceUndo,
   type CaptionEditOp,
   type ChangeLogEntry,
@@ -315,6 +319,7 @@ async function runChangeSheetSteps(params: {
   aiVoiceSpeed: number;
   activeModel: string | null;
   registry: ReturnType<typeof createRegistry>;
+  activityRunId?: number;
   syncProgress: (
     activeIdx: number,
     completedSteps: number,
@@ -413,6 +418,7 @@ async function runChangeSheetSteps(params: {
     aiVoiceSpeed,
     activeModel,
     registry,
+    activityRunId,
     syncProgress,
     onSpecMetaUpdate,
     onSpecUpdate,
@@ -442,6 +448,9 @@ async function runChangeSheetSteps(params: {
         purpose: 'scene',
         onNotice: (notice) =>
           syncProgress(ctx.completedSteps, ctx.completedSteps, undefined, notice),
+        ...(activityRunId !== undefined
+          ? { onActivity: (ev) => publishLlmActivity(ev, Date.now()), wantReasoning: true }
+          : {}),
       });
     }
     return sceneAdapterCache;
@@ -471,6 +480,9 @@ async function runChangeSheetSteps(params: {
       const useAmend = step.mode === 'amend';
 
       if (useAmend) {
+        if (activityRunId !== undefined) {
+          setAiActivityStage(activityRunId, 'amending');
+        }
         const res = await amendScene(
           currentSpec,
           currentPlan,
@@ -479,6 +491,29 @@ async function runChangeSheetSteps(params: {
             llm: sceneAdapter.llm,
             registry,
             signal,
+            onProgress: (ev) => {
+              if (activityRunId !== undefined) {
+                if (ev.stage === 'designing') {
+                  setAiActivityStage(activityRunId, 'amending');
+                } else if (ev.stage === 'repairing') {
+                  setAiActivityStage(activityRunId, 'repairing');
+                } else if (ev.stage === 'done') {
+                  setAiActivityStage(activityRunId, 'checking');
+                }
+              }
+              syncProgress(
+                i,
+                i,
+                ev.stage === 'repairing'
+                  ? `Fixing scene ${sceneNumber}…`
+                  : ev.stage === 'done'
+                    ? `Checking scene ${sceneNumber}…`
+                    : redoStepsTotal > 1
+                      ? `Scene ${sceneOrder} of ${redoStepsTotal}…`
+                      : step.label,
+                ev.retryNotice ?? null
+              );
+            },
           },
           {
             instruction: ctx.intent.instruction || undefined,
@@ -538,6 +573,9 @@ async function runChangeSheetSteps(params: {
           });
         }
       } else {
+        if (activityRunId !== undefined) {
+          setAiActivityStage(activityRunId, 'redoing');
+        }
         const res = await redoScene(
           currentSpec,
           currentPlan,
@@ -762,9 +800,15 @@ async function runChangeSheetSteps(params: {
         changeLog,
       });
     } else if (step.kind === 'revise_plan') {
+      if (activityRunId !== undefined) {
+        setAiActivityStage(activityRunId, 'revising');
+      }
       const reviseAdapter = await createPlanLlmAdapter({
         purpose: 'revise',
         onNotice: (notice) => syncProgress(i, i, undefined, notice),
+        ...(activityRunId !== undefined
+          ? { onActivity: (ev) => publishLlmActivity(ev, Date.now()), wantReasoning: true }
+          : {}),
       });
       const revised = await revisePlan(
         {
@@ -789,6 +833,9 @@ async function runChangeSheetSteps(params: {
         changeLog,
       });
     } else if (step.kind === 'rebuild_video') {
+      if (activityRunId !== undefined) {
+        setAiActivityStage(activityRunId, 'redoing');
+      }
       const sceneAdapter = await getSceneAdapter();
       const planForBuild = currentPlan;
       const maxCalls = planForBuild.beats.length * 2 + 2;
@@ -799,6 +846,15 @@ async function runChangeSheetSteps(params: {
           registry,
           signal,
           onProgress: (ev) => {
+            if (activityRunId !== undefined) {
+              if (ev.stage === 'designing') {
+                setAiActivityStage(activityRunId, 'redoing');
+              } else if (ev.stage === 'repairing') {
+                setAiActivityStage(activityRunId, 'repairing');
+              } else if (ev.stage === 'done') {
+                setAiActivityStage(activityRunId, 'checking');
+              }
+            }
             const idx = Math.max(
               1,
               planForBuild.beats.findIndex((b) => b.id === ev.beatId) + 1
@@ -3141,6 +3197,7 @@ export function NewProjectView() {
       const controller = new AbortController();
       editAbortRef.current = controller;
 
+      const activityRunId = beginAiActivityRun('routing');
       setChangeSheet({ phase: 'routing', requestText });
       if (history.length === 0) {
         emitEditEvent({ type: 'supersede' });
@@ -3149,6 +3206,8 @@ export function NewProjectView() {
       try {
         const adapter = await createPlanLlmAdapter({
           purpose: 'revise',
+          onActivity: (ev) => publishLlmActivity(ev, Date.now()),
+          wantReasoning: true,
           onNotice: (notice) => {
             if (notice && controller.signal.aborted === false) {
               addToast({ type: 'info', title: notice });
@@ -3377,6 +3436,7 @@ export function NewProjectView() {
           completedSteps: 0,
         });
       } finally {
+        endAiActivityRun(activityRunId);
         if (editAbortRef.current === controller) {
           editAbortRef.current = null;
         }
@@ -3590,6 +3650,8 @@ export function NewProjectView() {
       });
     };
 
+    const activityRunId = ctx.quiet ? undefined : beginAiActivityRun(null);
+
     try {
       if (!ctx.quiet) {
         setRedoing(true);
@@ -3608,6 +3670,7 @@ export function NewProjectView() {
         aiVoiceSpeed,
         activeModel,
         registry,
+        activityRunId,
         syncProgress,
         onSpecMetaUpdate: (nextSpec, nextMeta) => {
           builtSpecRef.current = nextSpec;
@@ -3950,6 +4013,9 @@ export function NewProjectView() {
         });
       }
     } finally {
+      if (activityRunId !== undefined) {
+        endAiActivityRun(activityRunId);
+      }
       if (!ctx.quiet) {
         setRedoing(false);
       }

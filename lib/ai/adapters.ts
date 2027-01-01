@@ -444,6 +444,7 @@ export interface ChatBodyFlags {
   omitTemperature: boolean;
   maxTokensToSend: number;
   wantsStream: boolean;
+  includeThoughts?: boolean;
 }
 
 export function buildChatRequestBody(
@@ -527,6 +528,9 @@ export function buildChatRequestBody(
   };
   if (req.temperature !== undefined && !flags.omitTemperature) {
     generationConfig.temperature = req.temperature;
+  }
+  if (flags.includeThoughts && flags.wantsStream) {
+    generationConfig.thinkingConfig = { includeThoughts: true };
   }
 
   const body: Record<string, unknown> = {
@@ -788,6 +792,8 @@ export interface StreamReadContext {
   resetIdle: () => void;
   onStreamingProgress: (chars: number) => void;
   onFirstByte: () => void;
+  onReasoning?: (delta: string) => void;
+  onText?: (text: string) => void;
   nowFn: () => number;
 }
 
@@ -867,6 +873,14 @@ export async function readAnthropicSseStream(
       if (cb && cb.type === 'text' && typeof cb.text === 'string' && cb.text.length > 0) {
         text += cb.text;
         ctx.onStreamingProgress(text.length);
+        ctx.onText?.(text);
+      } else if (
+        cb &&
+        cb.type === 'thinking' &&
+        typeof cb.thinking === 'string' &&
+        cb.thinking.length > 0
+      ) {
+        ctx.onReasoning?.(scrubSecret(cb.thinking, ctx.apiKey));
       }
       return;
     }
@@ -879,6 +893,14 @@ export async function readAnthropicSseStream(
       if (delta && delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text.length > 0) {
         text += delta.text;
         ctx.onStreamingProgress(text.length);
+        ctx.onText?.(text);
+      } else if (
+        delta &&
+        delta.type === 'thinking_delta' &&
+        typeof delta.thinking === 'string' &&
+        delta.thinking.length > 0
+      ) {
+        ctx.onReasoning?.(scrubSecret(delta.thinking, ctx.apiKey));
       }
       return;
     }
@@ -1036,10 +1058,20 @@ export async function readGeminiSseStream(
       cand.content && typeof cand.content === 'object'
         ? (cand.content as Record<string, unknown>)
         : null;
+    if (content && Array.isArray(content.parts) && ctx.onReasoning) {
+      for (const rawPart of content.parts) {
+        if (!rawPart || typeof rawPart !== 'object') continue;
+        const part = rawPart as Record<string, unknown>;
+        if (part.thought === true && typeof part.text === 'string' && part.text.length > 0) {
+          ctx.onReasoning(scrubSecret(part.text, ctx.apiKey));
+        }
+      }
+    }
     const deltaText = content ? extractGeminiPartsText(content.parts) : '';
     if (deltaText) {
       text += deltaText;
       ctx.onStreamingProgress(text.length);
+      ctx.onText?.(text);
     }
   };
 

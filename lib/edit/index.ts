@@ -22,3 +22,5 @@ export * from './aiVoiceOps';
 export * from './approvalPolicy';
 export * from './ideas';
 export * from './messages';
+export * from './partialJsonPeek';
+export * from './activity';

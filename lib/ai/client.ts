@@ -28,10 +28,12 @@ import {
   ChatRequest,
   ChatResult,
   isBlockedFinishReason,
+  isIncludeThoughtsError,
   isMaxTokensParamError,
   isReasoningEffortError,
   isResponseFormatError,
   isTemperatureParamError,
+  LlmActivityEvent,
   LlmError,
   mapFetchErrorToLlmError,
   mapHttpErrorToLlmError,
@@ -39,6 +41,17 @@ import {
   scrubSecret,
   TimeoutPhase,
 } from './types';
+
+// Per-session in-memory cache of provider+model pairs that reject Gemini thinkingConfig.
+const unsupportedIncludeThoughts = new Set<string>();
+
+function makeIncludeThoughtsKey(providerId: string, modelId: string): string {
+  return `${providerId.trim().toLowerCase()}::${modelId.trim().toLowerCase()}`;
+}
+
+export function clearUnsupportedIncludeThoughts(): void {
+  unsupportedIncludeThoughts.clear();
+}
 
 export const DEFAULT_TTFB_TIMEOUT_MS = 120_000;
 export const DEFAULT_IDLE_TIMEOUT_MS = 40_000;
@@ -557,6 +570,7 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
       useMaxCompletionTokens: boolean;
       omitTemperature: boolean;
       maxTokensToSend: number;
+      includeThoughts?: boolean;
     },
     composed: PhasedSignal
   ): Promise<Response> {
@@ -617,7 +631,9 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
     req: ChatRequest,
     composed: PhasedSignal,
     onStreamingProgress: (chars: number) => void,
-    onFirstByte: () => void
+    onFirstByte: () => void,
+    onReasoning?: (delta: string) => void,
+    onText?: (text: string) => void
   ): Promise<ChatResult> {
     if (!res.body) {
       throw new LlmError('parse', { provider: providerId, model: req.model });
@@ -688,6 +704,17 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
         choice.delta && typeof choice.delta === 'object'
           ? (choice.delta as Record<string, unknown>)
           : null;
+      if (delta && onReasoning) {
+        const rawReasoning =
+          typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0
+            ? delta.reasoning_content
+            : typeof delta.reasoning === 'string' && delta.reasoning.length > 0
+              ? delta.reasoning
+              : '';
+        if (rawReasoning) {
+          onReasoning(scrubSecret(rawReasoning, apiKey));
+        }
+      }
       const deltaText = delta
         ? extractTextContent(delta.content)
         : choice.message && typeof choice.message === 'object'
@@ -697,6 +724,7 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
       if (deltaText) {
         text += deltaText;
         onStreamingProgress(text.length);
+        onText?.(text);
       }
     };
 
@@ -797,6 +825,16 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
       req.onProgress({ phase, chars });
     };
 
+    const emitActivity = (event: LlmActivityEvent) => {
+      if (!req.onActivity) return;
+      try {
+        req.onActivity(event);
+      } catch {
+        // Activity listeners must never break the AI request.
+      }
+    };
+
+    const includeThoughtsKey = makeIncludeThoughtsKey(providerId, req.model);
     let includeJsonMode =
       apiFormat === 'openai' &&
       Boolean(req.json && providerSupportsJsonMode) &&
@@ -805,9 +843,30 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
       apiFormat === 'openai' &&
       supportsReasoningEffort(provider, req.model) &&
       !isParamUnsupported(providerId, req.model, 'reasoning_effort');
+    let includeThoughts =
+      apiFormat === 'gemini' &&
+      wantsStream &&
+      Boolean(req.wantReasoning) &&
+      !unsupportedIncludeThoughts.has(includeThoughtsKey);
     let useMaxCompletionTokens =
       apiFormat === 'openai' && isParamUnsupported(providerId, req.model, 'max_tokens');
     let omitTemperature = isParamUnsupported(providerId, req.model, 'temperature');
+    let hadReasoning = false;
+    let callOk = false;
+
+    const handleReasoningDelta = req.onActivity
+      ? (delta: string) => {
+          if (!delta) return;
+          hadReasoning = true;
+          emitActivity({ kind: 'reasoning', delta });
+        }
+      : undefined;
+
+    const handleTextUpdate = req.onActivity
+      ? (fullText: string) => {
+          emitActivity({ kind: 'writing', chars: fullText.length, text: fullText });
+        }
+      : undefined;
 
     const recordFirstByte = () => {
       if (ttfbMs === undefined) {
@@ -817,6 +876,12 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
 
     try {
       emitProgress('connecting', 0, true);
+      emitActivity({
+        kind: 'connecting',
+        purpose: req.purpose,
+        model: req.model,
+        attempt: req.attempt ?? 1,
+      });
 
       let res: Response | null = null;
       let fallbackAdjustments = 0;
@@ -830,6 +895,7 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
             useMaxCompletionTokens,
             omitTemperature,
             maxTokensToSend,
+            includeThoughts,
           },
           composed
         );
@@ -837,6 +903,12 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
 
         if (!res.ok && (res.status === 400 || res.status === 422) && fallbackAdjustments < 4) {
           const bodyText = await res.text().catch(() => '');
+          if (apiFormat === 'gemini' && includeThoughts && isIncludeThoughtsError(res.status, bodyText)) {
+            unsupportedIncludeThoughts.add(includeThoughtsKey);
+            includeThoughts = false;
+            fallbackAdjustments += 1;
+            continue;
+          }
           if (apiFormat === 'openai' && includeReasoningEffort && isReasoningEffortError(res.status, bodyText)) {
             markUnsupportedParam(providerId, req.model, 'reasoning_effort');
             includeReasoningEffort = false;
@@ -885,6 +957,12 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
       let result: ChatResult;
       if (wantsStream && contentType.includes('text/event-stream')) {
         emitProgress('waiting', 0);
+        emitActivity({
+          kind: 'waiting',
+          purpose: req.purpose,
+          model: req.model,
+          attempt: req.attempt ?? 1,
+        });
         const streamCtx = {
           providerId,
           apiKey,
@@ -892,6 +970,8 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
           resetIdle: composed.resetIdle,
           onStreamingProgress: (chars: number) => emitProgress('streaming', chars),
           onFirstByte: recordFirstByte,
+          onReasoning: handleReasoningDelta,
+          onText: handleTextUpdate,
           nowFn,
         };
         if (apiFormat === 'anthropic') {
@@ -904,11 +984,19 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
             req,
             composed,
             (chars) => emitProgress('streaming', chars),
-            recordFirstByte
+            recordFirstByte,
+            handleReasoningDelta,
+            handleTextUpdate
           );
         }
       } else {
         emitProgress('waiting', 0);
+        emitActivity({
+          kind: 'waiting',
+          purpose: req.purpose,
+          model: req.model,
+          attempt: req.attempt ?? 1,
+        });
         const bodyText = await res.text();
         recordFirstByte();
         const parsed =
@@ -972,6 +1060,7 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
         keyLabel: options.keyLabel,
       });
 
+      callOk = true;
       return result;
     } catch (err) {
       const mapped = mapFetchErrorToLlmError(err, {
@@ -1009,6 +1098,7 @@ export function createChatClient(options: CreateChatClientOptions): ChatClient {
 
       throw mapped;
     } finally {
+      emitActivity({ kind: 'done', ok: callOk, hadReasoning });
       composed.cleanup();
     }
   }

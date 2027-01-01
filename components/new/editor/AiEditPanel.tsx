@@ -57,6 +57,7 @@ interface AiEditPanelProps {
   onUndo: () => void;
   onClearChat: () => void;
   onRequestStarterIdeas?: () => void;
+  language?: string;
   onClose: () => void;
 }
 
@@ -89,6 +90,7 @@ export function AiEditPanel({
   onUndo,
   onClearChat,
   onRequestStarterIdeas,
+  language,
   onClose,
 }: AiEditPanelProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -714,6 +716,12 @@ export function AiEditPanel({
                   statusDetail={activeState.phase === 'applying' ? activeState.statusDetail : undefined}
                   retryNotice={activeState.phase === 'applying' ? activeState.retryNotice : null}
                   startedAt={activeState.phase === 'applying' ? applyingStartedAt : null}
+                  language={
+                    language ??
+                    (activeState.requestText && /[\u0980-\u09FF]/.test(activeState.requestText)
+                      ? 'bn'
+                      : undefined)
+                  }
                   onStatusTextChange={setLiveStatusText}
                 />
               )}

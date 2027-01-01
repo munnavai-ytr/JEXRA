@@ -80,6 +80,24 @@ export interface ChatMessage {
   content: string;
 }
 
+export type LlmActivityEvent =
+  | {
+      kind: 'connecting';
+      purpose?: ChatRequest['purpose'];
+      model: string;
+      attempt: number;
+    }
+  | {
+      kind: 'waiting';
+      purpose?: ChatRequest['purpose'];
+      model: string;
+      attempt: number;
+    }
+  | { kind: 'reasoning'; delta: string }
+  | { kind: 'writing'; chars: number; text?: string }
+  | { kind: 'retry'; reason: LlmErrorKind; waitMs: number; attempt: number }
+  | { kind: 'done'; ok: boolean; hadReasoning: boolean };
+
 export interface ChatRequest {
   model: string;
   messages: ChatMessage[];
@@ -96,6 +114,8 @@ export interface ChatRequest {
   purpose?: 'plan' | 'revise' | 'scene' | 'test';
   attempt?: number;
   onProgress?: (p: { phase: 'connecting' | 'waiting' | 'streaming'; chars: number }) => void;
+  onActivity?: (event: LlmActivityEvent) => void;
+  wantReasoning?: boolean;
   allowTruncated?: boolean;
 }
 
@@ -309,6 +329,13 @@ export function isResponseFormatError(status: number, bodyText: string): boolean
 export function isReasoningEffortError(status: number, bodyText: string): boolean {
   if (status !== 400 && status !== 422) return false;
   return /reasoning_effort|reasoning effort|thinking_config/i.test(bodyText || '');
+}
+
+export function isIncludeThoughtsError(status: number, bodyText: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  return /thinkingConfig|thinking_config|includeThoughts|include_thoughts|\bthought\b/i.test(
+    bodyText || ''
+  );
 }
 
 export function isMaxTokensParamError(status: number, bodyText: string): boolean {

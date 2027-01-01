@@ -1030,6 +1030,20 @@ export async function amendScene(
 
   let callsUsed = 0;
 
+  const reportProgress = (stage: 'designing' | 'repairing' | 'done') => {
+    try {
+      host.onProgress?.({
+        sceneIndex,
+        beatId: beat.id,
+        stage,
+        callsUsed,
+        maxCalls,
+      });
+    } catch {
+      // Progress listeners must never break scene amendments.
+    }
+  };
+
   try {
     const prompts = buildAmendPrompts({
       spec,
@@ -1042,6 +1056,7 @@ export async function amendScene(
     });
 
     callsUsed += 1;
+    reportProgress('designing');
     const reply = await host.llm.complete({
       system: prompts.system,
       user: prompts.user,
@@ -1074,6 +1089,7 @@ export async function amendScene(
           registry: host.registry,
         });
         if (outcome.nodeCapExceeded) {
+          reportProgress('done');
           return makeUnchangedResult(spec, sceneIndex, beat, callsUsed, 'This scene is already full.', outcome.warnings);
         }
         if (!outcome.ok) {
@@ -1100,6 +1116,7 @@ export async function amendScene(
       });
 
       callsUsed += 1;
+      reportProgress('repairing');
       const repReply = await host.llm.complete({
         system: repPrompts.system,
         user: repPrompts.user,
@@ -1122,6 +1139,7 @@ export async function amendScene(
             registry: host.registry,
           });
           if (repOutcome.nodeCapExceeded) {
+            reportProgress('done');
             return makeUnchangedResult(
               spec,
               sceneIndex,
@@ -1145,6 +1163,7 @@ export async function amendScene(
         outcome?.reason ||
         lastIssues[0] ||
         'Could not apply that change safely, so nothing was changed.';
+      reportProgress('done');
       return makeUnchangedResult(
         spec,
         sceneIndex,
@@ -1167,6 +1186,7 @@ export async function amendScene(
 
     const val = validateSpec(assembled, host.registry);
     if (!val.ok || !val.spec) {
+      reportProgress('done');
       return makeUnchangedResult(
         spec,
         sceneIndex,
@@ -1206,6 +1226,7 @@ export async function amendScene(
       ...(notes ? { notes } : {}),
     };
 
+    reportProgress('done');
     return {
       spec: finalSpec,
       status,
@@ -1228,6 +1249,7 @@ export async function amendScene(
       err instanceof Error && err.message.trim()
         ? err.message.trim().slice(0, 180)
         : 'Could not apply that change safely, so nothing was changed.';
+    reportProgress('done');
     return makeUnchangedResult(spec, sceneIndex, beat, callsUsed, reason);
   }
 }

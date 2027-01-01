@@ -129,3 +129,59 @@ test('rate wait emits calm countdown without Provider busy or (n/m) and mapLlmEr
   assert.ok(uiErr.details?.includes('UNAVAILABLE'));
   clearLastWorkingModel();
 });
+
+test('planLlmAdapter forwards onActivity/wantReasoning and emits real error-kind wait notices after 8s', async () => {
+  clearLastWorkingModel();
+  const notices = [];
+  const activities = [];
+  const seenRequests = [];
+  let now = 1000;
+  let calls = 0;
+
+  const llm = createPlanLlmFromClient({
+    keyId: 'k4',
+    model: 'gemini-2.5-flash',
+    retries: 2,
+    wantReasoning: true,
+    onNotice: (m) => notices.push(m),
+    onActivity: (ev) => activities.push(ev),
+    now: () => now,
+    random: () => 0.5,
+    sleep: async (ms) => {
+      now += ms + 9000;
+    },
+    client: {
+      async chat(req) {
+        seenRequests.push(req);
+        calls += 1;
+        if (calls === 1) {
+          throw new LlmError('server', { status: 500 });
+        }
+        if (calls === 2) {
+          now += 9000;
+          throw new LlmError('overloaded', { status: 503 });
+        }
+        return { text: '{"ok":true}', finishReason: 'stop', model: req.model };
+      },
+      async listModels() {
+        return [];
+      },
+    },
+  });
+
+  await llm.complete({ system: 'sys', user: 'usr', maxTokens: 1000, json: true });
+
+  assert.equal(seenRequests.length, 3);
+  assert.equal(seenRequests[0].wantReasoning, true);
+  assert.equal(typeof seenRequests[0].onActivity, 'function');
+
+  const retryEvents = activities.filter((e) => e.kind === 'retry');
+  assert.equal(retryEvents.length, 2);
+  assert.equal(retryEvents[0].reason, 'server');
+  assert.equal(retryEvents[1].reason, 'overloaded');
+
+  const visibleNotices = notices.filter(Boolean);
+  assert.ok(visibleNotices.some((n) => /overloaded/i.test(n) && /trying again/i.test(n)));
+  assert.equal(visibleNotices.some((n) => /service is busy/i.test(n)), false);
+  clearLastWorkingModel();
+});
