@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { VoiceToolBar } from '../components/new/editor/VoiceToolBar.tsx';
 import {
   applyVoiceClipOp,
   canSplitVoiceClip,
@@ -543,4 +546,71 @@ test('manual voice clip edits bypass AI access gate and buildChangePlan', () => 
   const body = src.slice(start, start + 1200);
   assert.equal(body.includes('buildChangePlan'), false);
   assert.equal(body.includes('aiAccess'), false);
+});
+
+test('VoiceToolBar shows Reset voice when voiceClips is defined and places it first when all pieces are deleted', () => {
+  const noop = () => {};
+  const baseProps = {
+    hasVoice: true,
+    voiceClipSelected: false,
+    activeTool: null,
+    onBack: noop,
+    onSelectTool: noop,
+    onOpenVoice: noop,
+    onRequestRemove: noop,
+    onResetVoice: noop,
+  };
+
+  // No edit: Reset voice is hidden
+  const uneditedHtml = renderToStaticMarkup(
+    React.createElement(VoiceToolBar, {
+      ...baseProps,
+      hasVoiceEdit: false,
+      allVoiceDeleted: false,
+    })
+  );
+  assert.equal(uneditedHtml.includes('Reset voice'), false);
+  assert.ok(uneditedHtml.includes('Volume'));
+  assert.ok(uneditedHtml.includes('Remove'));
+
+  // Edited (1+ pieces, none selected): Reset voice is shown in main voice toolbar
+  const editedHtml = renderToStaticMarkup(
+    React.createElement(VoiceToolBar, {
+      ...baseProps,
+      hasVoiceEdit: true,
+      allVoiceDeleted: false,
+    })
+  );
+  assert.ok(editedHtml.includes('Reset voice'));
+  assert.ok(editedHtml.includes('Volume'));
+  assert.ok(editedHtml.includes('Sync'));
+  assert.ok(editedHtml.includes('Fade'));
+  assert.ok(editedHtml.includes('Voice'));
+  assert.ok(editedHtml.includes('Remove'));
+
+  // All pieces deleted (empty array): Reset voice is shown FIRST (right after Back button)
+  const deletedHtml = renderToStaticMarkup(
+    React.createElement(VoiceToolBar, {
+      ...baseProps,
+      hasVoiceEdit: true,
+      allVoiceDeleted: true,
+    })
+  );
+  const resetIdx = deletedHtml.indexOf('Reset voice');
+  const voiceIdx = deletedHtml.indexOf('>Voice<');
+  assert.ok(resetIdx > 0, 'Reset voice must be rendered when all pieces are deleted');
+  assert.ok(voiceIdx > resetIdx, 'Reset voice must appear first before Voice');
+
+  // Verify EditorScreen wires hasVoiceEdit, allVoiceDeleted, and reset_voice (one undo step)
+  const screenSrc = fs.readFileSync(
+    path.join(process.cwd(), 'components/new/editor/EditorScreen.tsx'),
+    'utf8'
+  );
+  assert.ok(screenSrc.includes('const hasVoiceEdit = spec.edit?.voiceClips !== undefined;'));
+  assert.ok(
+    screenSrc.includes(
+      'const allVoiceDeleted = hasVoice && hasVoiceEdit && spec.edit!.voiceClips!.length === 0;'
+    )
+  );
+  assert.ok(screenSrc.includes("{ kind: 'reset_voice' }"));
 });

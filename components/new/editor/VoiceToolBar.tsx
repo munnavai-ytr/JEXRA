@@ -190,13 +190,21 @@ export function VoiceToolBar({
           </button>
         </div>
       ) : hasVoice ? (
-        <div className="flex-1 min-w-0 grid grid-cols-5 items-stretch h-16 px-0.5">
+        <div
+          className={
+            hasVoiceEdit
+              ? 'flex-1 min-w-0 flex items-stretch h-16 overflow-x-auto no-scrollbar px-0.5'
+              : 'flex-1 min-w-0 grid grid-cols-5 items-stretch h-16 px-0.5'
+          }
+        >
           <button
             type="button"
             disabled={disabled}
             aria-pressed={activeTool === 'volume'}
             onClick={() => onSelectTool('volume')}
-            className="relative w-full min-w-0 min-h-[52px] px-0.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[10px] font-medium text-[var(--jx-text-2)] disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className={`relative min-h-[52px] rounded-xl flex flex-col items-center justify-center gap-1 text-[10px] font-medium text-[var(--jx-text-2)] disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+              hasVoiceEdit ? 'shrink-0 min-w-[60px] flex-1 px-1.5' : 'w-full min-w-0 px-0.5'
+            }`}
           >
             <Volume2
               strokeWidth={1.75}
@@ -205,9 +213,9 @@ export function VoiceToolBar({
               }`}
             />
             <span
-              className={`leading-none whitespace-nowrap truncate max-w-full ${
-                activeTool === 'volume' ? 'text-[var(--jx-text)]' : ''
-              }`}
+              className={`leading-none whitespace-nowrap ${
+                hasVoiceEdit ? '' : 'truncate max-w-full'
+              } ${activeTool === 'volume' ? 'text-[var(--jx-text)]' : ''}`}
             >
               Volume
             </span>
@@ -224,7 +232,9 @@ export function VoiceToolBar({
             disabled={disabled}
             aria-pressed={activeTool === 'sync'}
             onClick={() => onSelectTool('sync')}
-            className="relative w-full min-w-0 min-h-[52px] px-0.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[10px] font-medium text-[var(--jx-text-2)] disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className={`relative min-h-[52px] rounded-xl flex flex-col items-center justify-center gap-1 text-[10px] font-medium text-[var(--jx-text-2)] disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+              hasVoiceEdit ? 'shrink-0 min-w-[60px] flex-1 px-1.5' : 'w-full min-w-0 px-0.5'
+            }`}
           >
             <AudioLines
               strokeWidth={1.75}
@@ -233,9 +243,9 @@ export function VoiceToolBar({
               }`}
             />
             <span
-              className={`leading-none whitespace-nowrap truncate max-w-full ${
-                activeTool === 'sync' ? 'text-[var(--jx-text)]' : ''
-              }`}
+              className={`leading-none whitespace-nowrap ${
+                hasVoiceEdit ? '' : 'truncate max-w-full'
+              } ${activeTool === 'sync' ? 'text-[var(--jx-text)]' : ''}`}
             >
               Sync
             </span>
@@ -252,7 +262,9 @@ export function VoiceToolBar({
             disabled={disabled}
             aria-pressed={activeTool === 'fade'}
             onClick={() => onSelectTool('fade')}
-            className="relative w-full min-w-0 min-h-[52px] px-0.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[10px] font-medium text-[var(--jx-text-2)] disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className={`relative min-h-[52px] rounded-xl flex flex-col items-center justify-center gap-1 text-[10px] font-medium text-[var(--jx-text-2)] disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+              hasVoiceEdit ? 'shrink-0 min-w-[60px] flex-1 px-1.5' : 'w-full min-w-0 px-0.5'
+            }`}
           >
             <AudioWaveform
               strokeWidth={1.75}
@@ -261,9 +273,9 @@ export function VoiceToolBar({
               }`}
             />
             <span
-              className={`leading-none whitespace-nowrap truncate max-w-full ${
-                activeTool === 'fade' ? 'text-[var(--jx-text)]' : ''
-              }`}
+              className={`leading-none whitespace-nowrap ${
+                hasVoiceEdit ? '' : 'truncate max-w-full'
+              } ${activeTool === 'fade' ? 'text-[var(--jx-text)]' : ''}`}
             >
               Fade
             </span>
@@ -279,21 +291,50 @@ export function VoiceToolBar({
             type="button"
             disabled={disabled}
             onClick={onOpenVoice}
-            className="relative w-full min-w-0 min-h-[52px] px-0.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[10px] font-medium text-[var(--jx-text-2)] disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className={`relative min-h-[52px] rounded-xl flex flex-col items-center justify-center gap-1 text-[10px] font-medium text-[var(--jx-text-2)] disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+              hasVoiceEdit ? 'shrink-0 min-w-[60px] flex-1 px-1.5' : 'w-full min-w-0 px-0.5'
+            }`}
           >
             <Mic strokeWidth={1.75} className="w-[20px] h-[20px] shrink-0 text-[var(--jx-text-2)]" />
-            <span className="leading-none whitespace-nowrap truncate max-w-full">Voice</span>
+            <span
+              className={`leading-none whitespace-nowrap ${
+                hasVoiceEdit ? '' : 'truncate max-w-full'
+              }`}
+            >
+              Voice
+            </span>
             <span aria-hidden="true" className="w-4 h-[2px] rounded-full opacity-0" />
           </button>
+
+          {hasVoiceEdit && (
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onResetVoice?.()}
+              className="relative shrink-0 min-w-[68px] flex-1 min-h-[52px] px-1.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[10px] font-medium text-[var(--jx-text-2)] disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            >
+              <RotateCcw strokeWidth={1.75} className="w-[20px] h-[20px] shrink-0" />
+              <span className="leading-none whitespace-nowrap">Reset voice</span>
+              <span aria-hidden="true" className="w-4 h-[2px] rounded-full opacity-0" />
+            </button>
+          )}
 
           <button
             type="button"
             disabled={disabled}
             onClick={onRequestRemove}
-            className="relative w-full min-w-0 min-h-[52px] px-0.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[10px] font-medium text-[#EF4444] disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+            className={`relative min-h-[52px] rounded-xl flex flex-col items-center justify-center gap-1 text-[10px] font-medium text-[#EF4444] disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+              hasVoiceEdit ? 'shrink-0 min-w-[60px] flex-1 px-1.5' : 'w-full min-w-0 px-0.5'
+            }`}
           >
             <Trash2 strokeWidth={1.75} className="w-[20px] h-[20px] shrink-0 text-[#EF4444]" />
-            <span className="leading-none whitespace-nowrap truncate max-w-full">Remove</span>
+            <span
+              className={`leading-none whitespace-nowrap ${
+                hasVoiceEdit ? '' : 'truncate max-w-full'
+              }`}
+            >
+              Remove
+            </span>
             <span aria-hidden="true" className="w-4 h-[2px] rounded-full opacity-0" />
           </button>
         </div>
