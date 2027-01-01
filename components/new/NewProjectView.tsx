@@ -27,7 +27,7 @@ import {
   type VideoSpec,
   type VoiceRejectReason,
 } from '@/lib/engine';
-import { decodeVoiceFile } from '@/lib/audio/decode';
+import { decodeVoiceFile, decodeVoicePeaks } from '@/lib/audio/decode';
 import { deleteVoice, getVoice, putVoice } from '@/lib/audio/voiceStore';
 import {
   getCachedAiVoice,
@@ -1355,15 +1355,28 @@ export function NewProjectView() {
       if (!rec && currentDraftScopeId !== 'draft') {
         rec = await getVoice('draft', draftMetaAssetId);
       }
-      if (!active) return;
-      if (!rec) {
-        setDraftVoicePeaks(null);
+      if (!active) {
+        if (hydratedDraftVoiceIdRef.current === key) {
+          hydratedDraftVoiceIdRef.current = null;
+        }
         return;
       }
-      const decoded = await decodeVoiceFile(rec.blob);
-      if (!active) return;
-      if (decoded.ok) {
-        setDraftVoicePeaks(decoded.peaks);
+      if (!rec) {
+        setDraftVoicePeaks(null);
+        hydratedDraftVoiceIdRef.current = null;
+        return;
+      }
+      const peaks = await decodeVoicePeaks(rec.blob);
+      if (!active) {
+        if (hydratedDraftVoiceIdRef.current === key) {
+          hydratedDraftVoiceIdRef.current = null;
+        }
+        return;
+      }
+      if (peaks && peaks.length > 0) {
+        setDraftVoicePeaks(peaks);
+      } else {
+        hydratedDraftVoiceIdRef.current = null;
       }
     });
 
@@ -1398,12 +1411,14 @@ export function NewProjectView() {
         active = false;
       };
     }
-    loadedVoiceKeyRef.current = key;
 
+    let finished = false;
     Promise.resolve().then(async () => {
       const record = await getVoice(currentVoiceScopeId, attachedVoiceAssetId);
       if (!active) return;
       if (!record) {
+        finished = true;
+        loadedVoiceKeyRef.current = key;
         replaceVoiceUrl(null);
         setVoicePeaks(null);
         setVoiceMissing(true);
@@ -1423,17 +1438,23 @@ export function NewProjectView() {
           ...(w.brk === true ? { brk: true } : {}),
         }));
       }
-      const decoded = await decodeVoiceFile(record.blob);
+      const peaks = await decodeVoicePeaks(record.blob);
       if (!active) return;
-      if (decoded.ok) {
-        setVoicePeaks(decoded.peaks);
+      finished = true;
+      if (peaks && peaks.length > 0) {
+        loadedVoiceKeyRef.current = key;
+        setVoicePeaks(peaks);
       } else {
+        loadedVoiceKeyRef.current = null;
         setVoicePeaks(null);
       }
     });
 
     return () => {
       active = false;
+      if (!finished && loadedVoiceKeyRef.current === key) {
+        loadedVoiceKeyRef.current = null;
+      }
     };
   }, [state.step, attachedVoiceAssetId, currentVoiceScopeId, replaceVoiceUrl]);
 
@@ -2914,7 +2935,6 @@ export function NewProjectView() {
       if (restoredAssetId) {
         const rec = await getVoice(scopeId, restoredAssetId);
         if (rec) {
-          loadedVoiceKeyRef.current = `${scopeId}::${restoredAssetId}`;
           replaceVoiceUrl(URL.createObjectURL(rec.blob));
           setVoiceMissing(false);
           const off = snap.spec.audio.voice?.offsetSec ?? 0;
@@ -2924,8 +2944,14 @@ export function NewProjectView() {
             text: w.text,
             ...(w.brk === true ? { brk: true } : {}),
           }));
-          const decoded = await decodeVoiceFile(rec.blob);
-          setVoicePeaks(decoded.ok ? decoded.peaks : null);
+          const peaks = await decodeVoicePeaks(rec.blob);
+          if (peaks && peaks.length > 0) {
+            loadedVoiceKeyRef.current = `${scopeId}::${restoredAssetId}`;
+            setVoicePeaks(peaks);
+          } else {
+            loadedVoiceKeyRef.current = null;
+            setVoicePeaks(null);
+          }
         } else {
           loadedVoiceKeyRef.current = null;
           replaceVoiceUrl(null);

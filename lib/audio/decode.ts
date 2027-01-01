@@ -238,3 +238,37 @@ export async function decodeVoiceFile(file: File | Blob): Promise<DecodeVoiceRes
     }
   }
 }
+
+/**
+ * Decodes display waveform peaks without speech detection so quiet or
+ * soft phone recordings still show a real waveform in the timeline.
+ */
+export async function decodeVoicePeaks(file: File | Blob): Promise<Float32Array | null> {
+  const Ctor = getAudioContextCtor();
+  if (!Ctor) return null;
+
+  let ctx: AudioContext | null = null;
+  try {
+    const arrayBuffer = await file.arrayBuffer();
+    if (!arrayBuffer || arrayBuffer.byteLength === 0) return null;
+    ctx = new Ctor();
+    const audioBuffer = await decodeAudioBuffer(ctx, arrayBuffer.slice(0));
+    if (!audioBuffer || audioBuffer.length === 0) return null;
+
+    const { samples: samplesMono16k } = mixAndResampleToMono(
+      audioBuffer,
+      VOICE_LIMITS.maxSampleRate
+    );
+    return computePeaks(samplesMono16k, VOICE_LIMITS.waveformPeaks);
+  } catch {
+    return null;
+  } finally {
+    if (ctx) {
+      try {
+        await ctx.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
