@@ -92,6 +92,7 @@ export interface VoiceMixPiece {
   in: number;
   out: number;
   at: number;
+  lane?: 0 | 1;
 }
 
 /**

@@ -1920,7 +1920,7 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
               continue;
             }
             const vPath = `edit.voiceClips[${i}]`;
-            stripUnknownKeys(rv, ['id', 'in', 'out', 'at'], vPath, fixed);
+            stripUnknownKeys(rv, ['id', 'in', 'out', 'at', 'lane'], vPath, fixed);
             const rawId = typeof rv.id === 'string' ? rv.id.trim() : '';
             if (!rawId) {
               droppedVoice += 1;
@@ -1938,6 +1938,14 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
               droppedVoice += 1;
               continue;
             }
+            let vLane: 0 | 1 = 0;
+            if (rv.lane !== undefined) {
+              if (rv.lane === 0 || rv.lane === 1) {
+                vLane = rv.lane;
+              } else {
+                fixed.push(`Reset invalid ${vPath}.lane to 0`);
+              }
+            }
             const vIn = roundNum(clamp(rv.in, 0, maxFileDur), 4);
             const vOut = roundNum(clamp(rv.out, 0, maxFileDur), 4);
             const vAt = roundNum(clamp(rv.at, 0, 3600), 4);
@@ -1948,19 +1956,40 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
               droppedVoice += 1;
               continue;
             }
-            preVoice.push({ id: safeId, in: vIn, out: vOut, at: vAt, _origIdx: i });
+            preVoice.push({
+              id: safeId,
+              in: vIn,
+              out: vOut,
+              at: vAt,
+              ...(vLane === 1 ? { lane: 1 as const } : {}),
+              _origIdx: i,
+            });
           }
 
-          preVoice.sort((a, b) => a.at - b.at || a.in - b.in || a._origIdx - b._origIdx);
+          preVoice.sort(
+            (a, b) =>
+              a.at - b.at ||
+              a.in - b.in ||
+              (a.lane === 1 ? 1 : 0) - (b.lane === 1 ? 1 : 0) ||
+              a._origIdx - b._origIdx
+          );
           const cleanVoice: EditVoiceClip[] = [];
-          let lastEnd = -1;
+          const lastEndByLane: [number, number] = [-1, -1];
           for (const item of preVoice) {
-            if (cleanVoice.length > 0 && item.at < lastEnd - 1e-6) {
+            const laneIdx: 0 | 1 = item.lane === 1 ? 1 : 0;
+            const lastEnd = lastEndByLane[laneIdx];
+            if (lastEnd >= 0 && item.at < lastEnd - 1e-6) {
               droppedVoice += 1;
               continue;
             }
-            cleanVoice.push({ id: item.id, in: item.in, out: item.out, at: item.at });
-            lastEnd = item.at + (item.out - item.in);
+            cleanVoice.push({
+              id: item.id,
+              in: item.in,
+              out: item.out,
+              at: item.at,
+              ...(laneIdx === 1 ? { lane: 1 as const } : {}),
+            });
+            lastEndByLane[laneIdx] = item.at + (item.out - item.in);
           }
 
           // Empty array is valid and means all voice was deleted

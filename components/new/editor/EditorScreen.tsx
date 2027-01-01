@@ -1642,11 +1642,16 @@ export function EditorScreen({
                 );
                 return Boolean(res);
               }}
-              onMoveVoiceClip={(voiceClipId, nextAt) => {
+              onMoveVoiceClip={(voiceClipId, nextAt, nextLane) => {
                 if (busy || !onApplyVoiceClipOp) return false;
                 clearVoiceHint();
                 const res = onApplyVoiceClipOp(
-                  { kind: 'move', voiceClipId, at: nextAt },
+                  {
+                    kind: 'move',
+                    voiceClipId,
+                    at: nextAt,
+                    ...(nextLane !== undefined ? { lane: nextLane } : {}),
+                  },
                   Math.max(baseDurationSec, effectiveVoiceFileDur),
                   effectiveVoiceFileDur
                 );

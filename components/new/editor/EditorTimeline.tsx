@@ -24,11 +24,14 @@ import {
 } from '@/lib/edit';
 import { getClipTrimBounds } from '@/lib/editor/clipOps';
 import {
+  filterVoiceClipsByLane,
   getEffectiveVoiceClips,
+  getVoiceClipLane,
   getVoiceClipMoveBounds,
   getVoiceClipTrimBounds,
   MIN_VOICE_CLIP_SEC,
   resolveVoiceFileDuration,
+  type VoiceLane,
 } from '@/lib/editor/voiceClipOps';
 import {
   buildCaptionChips,
@@ -104,7 +107,7 @@ interface EditorTimelineProps {
   onSelectVoiceClip?: (voiceClipId: string) => void;
   onClearSelectedVoiceClip?: () => void;
   onTrimVoiceClip?: (voiceClipId: string, nextIn: number, nextOut: number) => boolean;
-  onMoveVoiceClip?: (voiceClipId: string, nextAt: number) => boolean;
+  onMoveVoiceClip?: (voiceClipId: string, nextAt: number, nextLane?: VoiceLane) => boolean;
   onMarkerClick?: (mark: TimelineEditMark) => void;
   disabled?: boolean;
 }
@@ -481,6 +484,8 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
     const voiceRightHandleElRef = useRef<HTMLButtonElement | null>(null);
     const voiceTrimDurBadgeRef = useRef<HTMLSpanElement | null>(null);
     const voiceGhostElRef = useRef<HTMLDivElement | null>(null);
+    const voiceLane0RowRef = useRef<HTMLDivElement | null>(null);
+    const voiceLane1RowRef = useRef<HTMLDivElement | null>(null);
     const snapGuideElRef = useRef<HTMLDivElement | null>(null);
     const dragAutoScrollRafRef = useRef<number | null>(null);
     const activeDragPointerXRef = useRef<number>(0);
@@ -500,6 +505,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
     const [movingVoiceState, setMovingVoiceState] = useState<{
       voiceClipId: string;
       pointerId: number;
+      startLane: VoiceLane;
     } | null>(null);
     const [reorderState, setReorderState] = useState<{
       clipId: string;
@@ -627,8 +633,13 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       pointerId: number;
       voiceClipId: string;
       startX: number;
+      startY: number;
       startScrollX: number;
       startAt: number;
+      startLane: VoiceLane;
+      latestLane: VoiceLane;
+      rowStridePx: number;
+      maxSpan: number;
       dur: number;
       minAt: number;
       maxAt: number;
@@ -834,6 +845,16 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       () => getEffectiveVoiceClips(spec, effectiveVoiceFileDur),
       [spec, effectiveVoiceFileDur]
     );
+    const voiceLane0Pieces = useMemo(
+      () => filterVoiceClipsByLane(voicePieces, 0),
+      [voicePieces]
+    );
+    const voiceLane1Pieces = useMemo(
+      () => filterVoiceClipsByLane(voicePieces, 1),
+      [voicePieces]
+    );
+    const hasLane1Pieces = voiceLane1Pieces.length > 0;
+    const showVoiceLane1 = hasLane1Pieces || movingVoiceState !== null;
     const hasVoiceAttached = Boolean(spec.audio.voice);
     const allVoiceDeleted =
       hasVoiceAttached &&
@@ -2032,13 +2053,27 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       const el = voiceElMapRef.current.get(drag.voiceClipId);
       const pps = ppsRef.current;
       const dxPx = (drag.latestAt - drag.startAt) * pps;
+      const dyLanePx = (drag.latestLane - drag.startLane) * drag.rowStridePx;
       const liftY = reducedMotion ? -2 : -4;
       if (el) {
-        el.style.transform = `translate3d(${dxPx}px, ${liftY}px, 0)`;
+        el.style.transform = `translate3d(${dxPx}px, ${dyLanePx + liftY}px, 0)`;
+      }
+      if (voiceLane0RowRef.current) {
+        voiceLane0RowRef.current.style.outline =
+          drag.latestLane === 0 && drag.latestLane !== drag.startLane
+            ? '1.5px solid rgba(227, 166, 63, 0.7)'
+            : '';
+      }
+      if (voiceLane1RowRef.current) {
+        voiceLane1RowRef.current.style.outline =
+          drag.latestLane === 1
+            ? '1.5px solid rgba(227, 166, 63, 0.75)'
+            : '';
       }
       if (voiceTrimDurBadgeRef.current) {
         voiceTrimDurBadgeRef.current.textContent = `${Math.max(0, drag.latestAt + voiceOffsetSec).toFixed(1)}s`;
         voiceTrimDurBadgeRef.current.style.left = `${drag.startLeftPx + dxPx + drag.widthPx / 2}px`;
+        voiceTrimDurBadgeRef.current.style.top = `${drag.latestLane * drag.rowStridePx - 24}px`;
         voiceTrimDurBadgeRef.current.style.opacity = '1';
       }
     }, [reducedMotion, voiceOffsetSec]);
@@ -2047,15 +2082,32 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
     useEffect(() => {
       if (movingVoicePointerId === null) return;
       const activePointerId = movingVoicePointerId;
+      let lastClientY = voiceMoveDragRef.current?.startY ?? 0;
 
-      const updateVoiceMove = (clientX: number) => {
+      const updateVoiceMove = (clientX: number, clientY: number) => {
         const drag = voiceMoveDragRef.current;
         if (!drag) return;
+        const dy = clientY - drag.startY;
+        const threshold = drag.rowStridePx * 0.45;
+        let nextLane: VoiceLane = drag.startLane;
+        if (drag.startLane === 0 && dy > threshold) nextLane = 1;
+        else if (drag.startLane === 1 && dy < -threshold) nextLane = 0;
+
+        if (nextLane !== drag.latestLane) {
+          drag.latestLane = nextLane;
+          triggerVibrate();
+        }
+
         const pps = Math.max(1, ppsRef.current);
         const curScrollX = scrollLeftForTime(lastTimeRef.current, pps, safeDur);
         const dx = clientX - drag.startX + (curScrollX - drag.startScrollX);
         const rawAt = drag.startAt + dx / pps;
-        let nextAt = Math.max(drag.minAt, Math.min(drag.maxAt, rawAt));
+        const minAt = nextLane === drag.startLane ? drag.minAt : 0;
+        const maxAt =
+          nextLane === drag.startLane
+            ? drag.maxAt
+            : Math.max(0, drag.maxSpan - drag.dur);
+        let nextAt = Math.max(minAt, Math.min(maxAt, rawAt));
 
         const targets = getSnapTargets({ voiceClipId: drag.voiceClipId });
         const timelineStart = nextAt + voiceOffsetSec;
@@ -2066,7 +2118,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
           SNAP_THRESHOLD_PX
         );
         if (snap) {
-          const snappedAt = Math.max(drag.minAt, Math.min(drag.maxAt, nextAt + snap.deltaSec));
+          const snappedAt = Math.max(minAt, Math.min(maxAt, nextAt + snap.deltaSec));
           if (Math.abs(snappedAt - (nextAt + snap.deltaSec)) < 1e-3) {
             nextAt = snappedAt;
             showSnapGuide(snap.snapTimeSec);
@@ -2086,11 +2138,12 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       const onWinMove = (e: PointerEvent) => {
         if (e.pointerId !== activePointerId) return;
         activeDragPointerXRef.current = e.clientX;
-        updateVoiceMove(e.clientX);
+        lastClientY = e.clientY;
+        updateVoiceMove(e.clientX, e.clientY);
       };
 
       ensureDragAutoScroll(() => {
-        updateVoiceMove(activeDragPointerXRef.current);
+        updateVoiceMove(activeDragPointerXRef.current, lastClientY);
       });
 
       const finish = (e: PointerEvent, cancelled: boolean) => {
@@ -2103,6 +2156,8 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
         }
         voiceMoveDragRef.current = null;
         showSnapGuide(null);
+        if (voiceLane0RowRef.current) voiceLane0RowRef.current.style.outline = '';
+        if (voiceLane1RowRef.current) voiceLane1RowRef.current.style.outline = '';
         if (voiceGhostElRef.current) {
           voiceGhostElRef.current.style.opacity = '0';
         }
@@ -2118,22 +2173,40 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
         if (cancelled || !drag) {
           if (drag) {
             const el = voiceElMapRef.current.get(drag.voiceClipId);
-            triggerSettleAnim(el ?? null, (drag.latestAt - drag.startAt) * ppsRef.current, liftY);
+            const dyLanePx = (drag.latestLane - drag.startLane) * drag.rowStridePx;
+            triggerSettleAnim(
+              el ?? null,
+              (drag.latestAt - drag.startAt) * ppsRef.current,
+              dyLanePx + liftY
+            );
           }
           return;
         }
 
         const el = voiceElMapRef.current.get(drag.voiceClipId);
-        if (Math.abs(drag.latestAt - drag.startAt) < 0.005) {
+        const laneChanged = drag.latestLane !== drag.startLane;
+        const atChanged = Math.abs(drag.latestAt - drag.startAt) >= 0.005;
+        if (!laneChanged && !atChanged) {
           triggerSettleAnim(el ?? null, (drag.latestAt - drag.startAt) * ppsRef.current, liftY);
           return;
         }
 
-        const applied = onMoveVoiceClip?.(drag.voiceClipId, drag.latestAt) ?? false;
+        const applied =
+          onMoveVoiceClip?.(drag.voiceClipId, drag.latestAt, drag.latestLane) ?? false;
         if (applied) {
-          triggerSettleAnim(el ?? null, 0, liftY);
+          if (!laneChanged) {
+            triggerSettleAnim(el ?? null, 0, liftY);
+          } else if (el) {
+            el.style.transition = '';
+            el.style.transform = '';
+          }
         } else {
-          triggerSettleAnim(el ?? null, (drag.latestAt - drag.startAt) * ppsRef.current, liftY);
+          const dyLanePx = (drag.latestLane - drag.startLane) * drag.rowStridePx;
+          triggerSettleAnim(
+            el ?? null,
+            (drag.latestAt - drag.startAt) * ppsRef.current,
+            dyLanePx + liftY
+          );
         }
       };
 
@@ -2162,6 +2235,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       showSnapGuide,
       stopDragAutoScroll,
       triggerSettleAnim,
+      triggerVibrate,
       voiceOffsetSec,
     ]);
 
@@ -2226,6 +2300,10 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
         onSelectVoiceClip?.(c.voiceClipId);
 
         const pps = ppsRef.current;
+        const startLane = getVoiceClipLane(piece);
+        const curVoiceH = compact ? COMPACT_VOICE_H : NORMAL_VOICE_H;
+        const curGap = compact ? COMPACT_GAP : NORMAL_GAP;
+        const rowStridePx = curVoiceH + curGap;
         const startScrollX = scrollLeftForTime(lastTimeRef.current, pps, safeDur);
         const startLeftPx = (c.startAt + voiceOffsetSec) * pps;
         const widthPx = Math.max(16, c.dur * pps - 1);
@@ -2234,8 +2312,13 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
           pointerId: c.pointerId,
           voiceClipId: c.voiceClipId,
           startX: c.startX,
+          startY: c.startY,
           startScrollX,
           startAt: c.startAt,
+          startLane,
+          latestLane: startLane,
+          rowStridePx,
+          maxSpan,
           dur: c.dur,
           minAt: c.minAt,
           maxAt: c.maxAt,
@@ -2251,14 +2334,21 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
         if (voiceGhostElRef.current) {
           voiceGhostElRef.current.style.left = `${startLeftPx}px`;
           voiceGhostElRef.current.style.width = `${widthPx}px`;
+          voiceGhostElRef.current.style.top = `${startLane * rowStridePx}px`;
+          voiceGhostElRef.current.style.height = `${curVoiceH}px`;
           voiceGhostElRef.current.style.opacity = '1';
         }
         if (voiceTrimDurBadgeRef.current) {
           voiceTrimDurBadgeRef.current.textContent = `${Math.max(0, c.startAt + voiceOffsetSec).toFixed(1)}s`;
           voiceTrimDurBadgeRef.current.style.left = `${startLeftPx + widthPx / 2}px`;
+          voiceTrimDurBadgeRef.current.style.top = `${startLane * rowStridePx - 24}px`;
           voiceTrimDurBadgeRef.current.style.opacity = '1';
         }
-        setMovingVoiceState({ voiceClipId: c.voiceClipId, pointerId: c.pointerId });
+        setMovingVoiceState({
+          voiceClipId: c.voiceClipId,
+          pointerId: c.pointerId,
+          startLane,
+        });
       }, PICKUP_LONG_PRESS_MS);
     };
 
@@ -2690,7 +2780,13 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       <section
         aria-label="Editor timeline"
         className={`shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] select-none flex flex-col overflow-x-hidden ${
-          compact ? 'h-[112px] overflow-y-hidden justify-center' : 'h-[172px] justify-center overflow-hidden'
+          compact
+            ? showVoiceLane1
+              ? 'h-[138px] overflow-y-hidden justify-center'
+              : 'h-[112px] overflow-y-hidden justify-center'
+            : showVoiceLane1
+              ? 'h-[212px] justify-center overflow-hidden'
+              : 'h-[172px] justify-center overflow-hidden'
         }`}
       >
         <div className="flex items-start w-full">
@@ -2717,6 +2813,14 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
               >
                 <Mic className="w-3.5 h-3.5" />
               </div>
+              {showVoiceLane1 && (
+                <div
+                  className="flex items-center justify-center opacity-60"
+                  style={{ height: `${voiceH}px` }}
+                >
+                  <Mic className="w-3 h-3" />
+                </div>
+              )}
               <div
                 className="flex items-center justify-center"
                 style={{ height: `${captionsH}px` }}
@@ -3039,25 +3143,206 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                     })}
                 </div>
 
-                {/* Voice track (full base length) */}
+                {/* Voice tracks (lane 0 + optional lane 1 layered between voice and captions) */}
                 <div
-                  className="relative rounded-[6px]"
-                  style={{
-                    height: `${voiceH}px`,
-                    width: `${fullTrackW}px`,
-                    backgroundColor: '#0A1A18',
-                  }}
+                  className="relative flex flex-col"
+                  style={{ gap: `${trackGap}px`, width: `${fullTrackW}px` }}
                 >
                   <div
                     ref={voiceGhostElRef}
                     aria-hidden="true"
-                    style={{ opacity: 0 }}
-                    className="pointer-events-none absolute inset-y-0 rounded-[6px] border-[1.5px] border-dashed border-[var(--jx-accent)]/65 bg-[var(--jx-accent)]/10 z-0"
+                    style={{ opacity: 0, height: `${voiceH}px` }}
+                    className="pointer-events-none absolute rounded-[6px] border-[1.5px] border-dashed border-[var(--jx-accent)]/65 bg-[var(--jx-accent)]/10 z-0"
                   />
 
-                  {hasVoiceAttached && voicePieces.length > 0 ? (
-                    <>
-                      {voicePieces.map((piece) => {
+                  <span
+                    ref={voiceTrimDurBadgeRef}
+                    aria-hidden="true"
+                    style={{ opacity: 0, top: '-24px' }}
+                    className="pointer-events-none absolute -translate-x-1/2 px-1.5 py-0.5 rounded bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[10px] font-mono font-bold tabular-nums leading-none whitespace-nowrap z-40"
+                  />
+
+                  {/* Voice lane 0 */}
+                  <div
+                    ref={voiceLane0RowRef}
+                    data-tl-voice-lane="0"
+                    className="relative rounded-[6px]"
+                    style={{
+                      height: `${voiceH}px`,
+                      width: `${fullTrackW}px`,
+                      backgroundColor: '#0A1A18',
+                    }}
+                  >
+                    {hasVoiceAttached && voicePieces.length > 0 ? (
+                      <>
+                        {voiceLane0Pieces.map((piece) => {
+                          const dur = Math.max(0.01, piece.out - piece.in);
+                          const leftPx = (piece.at + voiceOffsetSec) * pxPerSec;
+                          const wPx = Math.max(16, dur * pxPerSec - 1);
+                          const selected = selectedVoiceClipId === piece.id;
+                          const isMoving = movingVoiceState?.voiceClipId === piece.id;
+                          const piecePeaks = slicePeaksForRange(
+                            voicePeaks,
+                            effectiveVoiceFileDur,
+                            piece.in,
+                            piece.out
+                          );
+                          const hasPiecePeaks = Boolean(piecePeaks && piecePeaks.length > 0);
+                          const hasFade =
+                            clampFadeSec(voiceFadeInSec) > 0 || clampFadeSec(voiceFadeOutSec) > 0;
+                          return (
+                            <button
+                              key={piece.id}
+                              ref={(el) => {
+                                if (el) voiceElMapRef.current.set(piece.id, el);
+                                else voiceElMapRef.current.delete(piece.id);
+                              }}
+                              type="button"
+                              data-tl-button="true"
+                              aria-label={`Voice piece from ${Math.max(0, piece.at + voiceOffsetSec).toFixed(1)}s`}
+                              aria-pressed={selected}
+                              onPointerDown={(e) => handleVoiceClipPointerDown(e, piece)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                triggerVibrate();
+                                onSelectVoiceClip?.(piece.id);
+                              }}
+                              style={{
+                                left: `${leftPx}px`,
+                                width: `${wPx}px`,
+                                backgroundColor: '#0E2523',
+                                borderColor:
+                                  selected || isMoving
+                                    ? 'var(--jx-accent)'
+                                    : 'rgba(52, 209, 191, 0.35)',
+                              }}
+                              className={`absolute inset-y-0 rounded-[6px] overflow-hidden flex items-center text-left jx-clip-ring ${
+                                isMoving
+                                  ? 'border-[2px] z-30 shadow-lg'
+                                  : selected
+                                    ? 'border-[2px] z-10'
+                                    : 'border'
+                              }`}
+                            >
+                              {hasPiecePeaks && piecePeaks ? (
+                                <div className="pointer-events-none relative w-full h-full flex items-center">
+                                  <WaveformCanvas
+                                    peaks={piecePeaks}
+                                    durationSec={dur}
+                                    heightClass="h-full"
+                                    color="#34D1BF"
+                                    transparent
+                                    thinBars
+                                  />
+                                  {hasFade && (
+                                    <div
+                                      aria-hidden="true"
+                                      className="pointer-events-none absolute inset-y-0"
+                                      style={{ left: `${-piece.in * pxPerSec}px` }}
+                                    >
+                                      <VoiceFadeOverlay
+                                        widthPx={effectiveVoiceFileDur * pxPerSec}
+                                        heightPx={voiceH}
+                                        durationSec={effectiveVoiceFileDur}
+                                        fadeInSec={voiceFadeInSec}
+                                        fadeOutSec={voiceFadeOutSec}
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="px-1.5 text-[10px] text-white/60 truncate">
+                                  Voice
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+
+                        {!reorderState &&
+                          !disabled &&
+                          movingVoiceState === null &&
+                          selectedVoiceClipId !== null &&
+                          (() => {
+                            const sel = voiceLane0Pieces.find((p) => p.id === selectedVoiceClipId);
+                            if (!sel) return null;
+                            const dur = Math.max(0.01, sel.out - sel.in);
+                            const leftPx = (sel.at + voiceOffsetSec) * pxPerSec;
+                            const wPx = Math.max(16, dur * pxPerSec - 1);
+                            return (
+                              <SelectionTrimHandles
+                                leftPx={leftPx}
+                                widthPx={wPx}
+                                leftRef={voiceLeftHandleElRef}
+                                rightRef={voiceRightHandleElRef}
+                                leftDataAttr={{ 'data-tl-voice-handle': 'left' }}
+                                rightDataAttr={{ 'data-tl-voice-handle': 'right' }}
+                                leftAriaLabel="Trim start of voice piece"
+                                rightAriaLabel="Trim end of voice piece"
+                                onLeftPointerDown={(e) => handleVoiceTrimPointerDown(e, sel, 'left')}
+                                onRightPointerDown={(e) => handleVoiceTrimPointerDown(e, sel, 'right')}
+                                onPointerMove={handleVoiceTrimPointerMove}
+                                onPointerUp={(e) => finishVoiceTrim(e, false)}
+                                onPointerCancel={(e) => finishVoiceTrim(e, true)}
+                              />
+                            );
+                          })()}
+                      </>
+                    ) : hasVoiceAttached && allVoiceDeleted ? (
+                      <div className="h-full flex items-center px-2.5 text-[11px] text-white/55">
+                        Voice deleted
+                      </div>
+                    ) : voicePeaks && voicePeaks.length > 0 ? (
+                      <div
+                        className="relative w-full h-full flex items-center overflow-hidden rounded-[6px]"
+                        style={{
+                          transform:
+                            voiceOffsetPx !== 0
+                              ? `translate3d(${voiceOffsetPx}px, 0, 0)`
+                              : undefined,
+                        }}
+                      >
+                        <WaveformCanvas
+                          peaks={voicePeaks}
+                          durationSec={baseDur}
+                          heightClass="h-full"
+                          color="#34D1BF"
+                          transparent
+                          thinBars
+                        />
+                        {(clampFadeSec(voiceFadeInSec) > 0 || clampFadeSec(voiceFadeOutSec) > 0) && (
+                          <VoiceFadeOverlay
+                            widthPx={effectiveVoiceFileDur * pxPerSec}
+                            heightPx={voiceH}
+                            durationSec={effectiveVoiceFileDur}
+                            fadeInSec={voiceFadeInSec}
+                            fadeOutSec={voiceFadeOutSec}
+                          />
+                        )}
+                      </div>
+                    ) : (
+                      <div className="h-full flex items-center px-2.5 text-[11px] text-white/55">
+                        {hasVoiceAttached ? 'Voice' : 'No voice'}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Voice lane 1 (shown only when lane 1 has pieces or while dragging a voice piece) */}
+                  {showVoiceLane1 && (
+                    <div
+                      ref={voiceLane1RowRef}
+                      data-tl-voice-lane="1"
+                      className={`relative rounded-[6px] ${
+                        hasLane1Pieces
+                          ? 'bg-[#0A1A18]'
+                          : 'border-[1.5px] border-dashed border-[#34D1BF]/45 bg-[#0A1A18]/65'
+                      }`}
+                      style={{
+                        height: `${voiceH}px`,
+                        width: `${fullTrackW}px`,
+                      }}
+                    >
+                      {voiceLane1Pieces.map((piece) => {
                         const dur = Math.max(0.01, piece.out - piece.in);
                         const leftPx = (piece.at + voiceOffsetSec) * pxPerSec;
                         const wPx = Math.max(16, dur * pxPerSec - 1);
@@ -3081,7 +3366,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                             }}
                             type="button"
                             data-tl-button="true"
-                            aria-label={`Voice piece from ${Math.max(0, piece.at + voiceOffsetSec).toFixed(1)}s`}
+                            aria-label={`Voice layer piece from ${Math.max(0, piece.at + voiceOffsetSec).toFixed(1)}s`}
                             aria-pressed={selected}
                             onPointerDown={(e) => handleVoiceClipPointerDown(e, piece)}
                             onClick={(e) => {
@@ -3141,13 +3426,12 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                         );
                       })}
 
-                      {/* Selected voice piece outer trim handles (shared component) */}
                       {!reorderState &&
                         !disabled &&
                         movingVoiceState === null &&
                         selectedVoiceClipId !== null &&
                         (() => {
-                          const sel = voicePieces.find((p) => p.id === selectedVoiceClipId);
+                          const sel = voiceLane1Pieces.find((p) => p.id === selectedVoiceClipId);
                           if (!sel) return null;
                           const dur = Math.max(0.01, sel.out - sel.in);
                           const leftPx = (sel.at + voiceOffsetSec) * pxPerSec;
@@ -3170,49 +3454,6 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                             />
                           );
                         })()}
-
-                      <span
-                        ref={voiceTrimDurBadgeRef}
-                        aria-hidden="true"
-                        style={{ opacity: 0 }}
-                        className="pointer-events-none absolute -top-6 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[10px] font-mono font-bold tabular-nums leading-none whitespace-nowrap z-30"
-                      />
-                    </>
-                  ) : hasVoiceAttached && allVoiceDeleted ? (
-                    <div className="h-full flex items-center px-2.5 text-[11px] text-white/55">
-                      Voice deleted
-                    </div>
-                  ) : voicePeaks && voicePeaks.length > 0 ? (
-                    <div
-                      className="relative w-full h-full flex items-center overflow-hidden rounded-[6px]"
-                      style={{
-                        transform:
-                          voiceOffsetPx !== 0
-                            ? `translate3d(${voiceOffsetPx}px, 0, 0)`
-                            : undefined,
-                      }}
-                    >
-                      <WaveformCanvas
-                        peaks={voicePeaks}
-                        durationSec={baseDur}
-                        heightClass="h-full"
-                        color="#34D1BF"
-                        transparent
-                        thinBars
-                      />
-                      {(clampFadeSec(voiceFadeInSec) > 0 || clampFadeSec(voiceFadeOutSec) > 0) && (
-                        <VoiceFadeOverlay
-                          widthPx={effectiveVoiceFileDur * pxPerSec}
-                          heightPx={voiceH}
-                          durationSec={effectiveVoiceFileDur}
-                          fadeInSec={voiceFadeInSec}
-                          fadeOutSec={voiceFadeOutSec}
-                        />
-                      )}
-                    </div>
-                  ) : (
-                    <div className="h-full flex items-center px-2.5 text-[11px] text-white/55">
-                      {hasVoiceAttached ? 'Voice' : 'No voice'}
                     </div>
                   )}
                 </div>

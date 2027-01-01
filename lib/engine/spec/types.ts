@@ -522,6 +522,7 @@ export const EditVoiceClipSchema = z
     in: FiniteNum.min(0).max(3600),
     out: FiniteNum.min(0).max(3600),
     at: FiniteNum.min(0).max(3600),
+    lane: z.union([z.literal(0), z.literal(1)]).optional(),
   })
   .strict();
 
