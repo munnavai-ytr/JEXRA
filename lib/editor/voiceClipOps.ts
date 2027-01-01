@@ -1,0 +1,536 @@
+import {
+  ENGINE_LIMITS,
+  SPEC_BOUNDS,
+  type EditSpec,
+  type EditVoiceClip,
+  type VideoSpec,
+} from '@/lib/engine';
+
+export const MIN_VOICE_CLIP_SEC = SPEC_BOUNDS.voiceClipDurMin;
+export const MAX_VOICE_CLIPS = ENGINE_LIMITS.voiceClips;
+export const VOICE_CUT_FADE_SEC = 0.01;
+const EPSILON = 1e-6;
+
+export type VoiceClipOp =
+  | { kind: 'split'; voiceClipId: string; playheadTimeSec: number }
+  | { kind: 'delete'; voiceClipId: string }
+  | { kind: 'trim'; voiceClipId: string; in: number; out: number }
+  | { kind: 'move'; voiceClipId: string; at: number }
+  | { kind: 'reset_voice' };
+
+export interface VoiceClipOpResult {
+  spec: VideoSpec;
+  label: string;
+  selectedVoiceClipId?: string | null;
+}
+
+export interface VoiceClipTrimBounds {
+  minIn: number;
+  maxOut: number;
+  fileDur: number;
+  curIn: number;
+  curOut: number;
+  curAt: number;
+  dur: number;
+}
+
+export interface VoiceClipMoveBounds {
+  dur: number;
+  minAt: number;
+  maxAt: number;
+  curAt: number;
+}
+
+export interface ResolvedVoicePieceAtTime {
+  piece: EditVoiceClip | null;
+  pieceIndex: number;
+  audioTimeSec: number;
+  startSec: number;
+  endSec: number;
+  nextPieceStartSec: number | null;
+}
+
+function round4(val: number): number {
+  return Math.round(val * 10000) / 10000;
+}
+
+function clampNum(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
+}
+
+function cloneVoiceClip(v: EditVoiceClip): EditVoiceClip {
+  return { id: v.id, in: v.in, out: v.out, at: v.at };
+}
+
+function buildEditWithVoiceClips(
+  spec: VideoSpec,
+  nextVoiceClips: EditVoiceClip[]
+): EditSpec {
+  return {
+    ...(spec.edit?.clips && spec.edit.clips.length > 0
+      ? {
+          clips: spec.edit.clips.map((c) => ({
+            ...c,
+            ...(c.transition ? { transition: { ...c.transition } } : {}),
+            ...(c.keys ? { keys: c.keys.map((k) => ({ ...k })) } : {}),
+          })),
+        }
+      : {}),
+    voiceClips: nextVoiceClips,
+  };
+}
+
+function makeUniqueVoiceClipId(existing: readonly EditVoiceClip[]): string {
+  const used = new Set(existing.map((c) => c.id));
+  let maxNum = existing.length;
+  for (const c of existing) {
+    const match = /^voice_(\d+)$/.exec(c.id);
+    if (match) {
+      const n = Number.parseInt(match[1], 10);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  }
+  let next = maxNum + 1;
+  while (used.has(`voice_${next}`)) {
+    next += 1;
+  }
+  return `voice_${next}`;
+}
+
+export function resolveVoiceFileDuration(
+  spec: VideoSpec,
+  voiceDurationSec?: number
+): number {
+  if (
+    typeof voiceDurationSec === 'number' &&
+    Number.isFinite(voiceDurationSec) &&
+    voiceDurationSec > 0
+  ) {
+    return voiceDurationSec;
+  }
+  const voice = spec.audio.voice;
+  if (!voice) return 0;
+  const assetDur = spec.assets?.[voice.assetId]?.durationSec;
+  if (typeof assetDur === 'number' && Number.isFinite(assetDur) && assetDur > 0) {
+    return assetDur;
+  }
+  return 0;
+}
+
+/**
+ * Returns the active sorted voice pieces for the timeline.
+ * - Absent `spec.edit.voiceClips` synthesizes one whole voice piece `[0, voiceDur]` at `at: 0`.
+ * - Empty array `[]` returns `[]` (all voice deleted).
+ */
+export function getEffectiveVoiceClips(
+  spec: VideoSpec,
+  voiceDurationSec?: number
+): EditVoiceClip[] {
+  if (!spec.audio.voice) return [];
+  const raw = spec.edit?.voiceClips;
+  if (raw !== undefined) {
+    return raw
+      .map(cloneVoiceClip)
+      .sort((a, b) => a.at - b.at || a.in - b.in);
+  }
+  const dur = resolveVoiceFileDuration(spec, voiceDurationSec);
+  if (dur <= 0) return [];
+  return [{ id: 'voice_1', in: 0, out: round4(dur), at: 0 }];
+}
+
+/**
+ * Resolves which voice piece covers `timelineTimeSec` (after applying `offsetSec`),
+ * plus the corresponding source-file playback time and next upcoming piece start.
+ */
+export function resolveVoicePieceAtTime(
+  pieces: readonly EditVoiceClip[],
+  offsetSec: number,
+  timelineTimeSec: number
+): ResolvedVoicePieceAtTime {
+  const safeOff = Number.isFinite(offsetSec) ? offsetSec : 0;
+  const safeT = Number.isFinite(timelineTimeSec) ? timelineTimeSec : 0;
+
+  let nextPieceStartSec: number | null = null;
+  for (let i = 0; i < pieces.length; i += 1) {
+    const p = pieces[i];
+    const dur = p.out - p.in;
+    if (dur <= EPSILON) continue;
+    const startSec = p.at + safeOff;
+    const endSec = startSec + dur;
+    if (safeT >= startSec - 1e-4 && safeT < endSec - 1e-4) {
+      const local = clampNum(safeT - startSec, 0, dur);
+      return {
+        piece: p,
+        pieceIndex: i,
+        audioTimeSec: clampNum(p.in + local, p.in, p.out),
+        startSec,
+        endSec,
+        nextPieceStartSec:
+          i + 1 < pieces.length ? pieces[i + 1].at + safeOff : null,
+      };
+    }
+    if (startSec > safeT && nextPieceStartSec === null) {
+      nextPieceStartSec = startSec;
+    }
+  }
+
+  return {
+    piece: null,
+    pieceIndex: -1,
+    audioTimeSec: 0,
+    startSec: 0,
+    endSec: 0,
+    nextPieceStartSec,
+  };
+}
+
+export function canSplitVoiceClip(
+  spec: VideoSpec,
+  voiceClipId: string,
+  playheadTimeSec: number,
+  voiceDurationSec?: number
+): { ok: true } | { ok: false; hint: string } {
+  if (!spec.audio.voice) {
+    return { ok: false, hint: 'No voice attached.' };
+  }
+  if (!Number.isFinite(playheadTimeSec)) {
+    return { ok: false, hint: 'Move the playhead inside the voice piece to split.' };
+  }
+  const pieces = getEffectiveVoiceClips(spec, voiceDurationSec);
+  if (pieces.length >= MAX_VOICE_CLIPS) {
+    return { ok: false, hint: `Maximum of ${MAX_VOICE_CLIPS} voice pieces reached.` };
+  }
+  const target = pieces.find((p) => p.id === voiceClipId);
+  if (!target) {
+    return { ok: false, hint: 'Select a voice piece to split.' };
+  }
+  const offset = spec.audio.voice.offsetSec;
+  const start = target.at + offset;
+  const dur = target.out - target.in;
+  const within = playheadTimeSec - start;
+  const minDur = MIN_VOICE_CLIP_SEC - EPSILON;
+  if (within < minDur || dur - within < minDur) {
+    return {
+      ok: false,
+      hint: 'Move the playhead inside the piece to leave at least 0.2s on each side.',
+    };
+  }
+  return { ok: true };
+}
+
+export function splitVoiceClipAtTime(
+  spec: VideoSpec,
+  voiceClipId: string,
+  playheadTimeSec: number,
+  voiceDurationSec?: number
+): VoiceClipOpResult | null {
+  if (!spec.audio.voice || !Number.isFinite(playheadTimeSec)) return null;
+  const pieces = getEffectiveVoiceClips(spec, voiceDurationSec);
+  if (pieces.length >= MAX_VOICE_CLIPS) return null;
+
+  const idx = pieces.findIndex((p) => p.id === voiceClipId);
+  if (idx < 0) return null;
+
+  const target = pieces[idx];
+  const offset = spec.audio.voice.offsetSec;
+  const start = target.at + offset;
+  const leftDur = round4(playheadTimeSec - start);
+  const rightDur = round4(target.out - target.in - leftDur);
+  if (
+    leftDur < MIN_VOICE_CLIP_SEC - EPSILON ||
+    rightDur < MIN_VOICE_CLIP_SEC - EPSILON
+  ) {
+    return null;
+  }
+
+  const cutIn = round4(target.in + leftDur);
+  if (
+    cutIn - target.in < MIN_VOICE_CLIP_SEC - EPSILON ||
+    target.out - cutIn < MIN_VOICE_CLIP_SEC - EPSILON
+  ) {
+    return null;
+  }
+
+  const rightId = makeUniqueVoiceClipId(pieces);
+  const leftPiece: EditVoiceClip = {
+    id: target.id,
+    in: target.in,
+    out: cutIn,
+    at: target.at,
+  };
+  const rightPiece: EditVoiceClip = {
+    id: rightId,
+    in: cutIn,
+    out: target.out,
+    at: round4(target.at + leftDur),
+  };
+
+  const nextPieces = [
+    ...pieces.slice(0, idx),
+    leftPiece,
+    rightPiece,
+    ...pieces.slice(idx + 1),
+  ];
+
+  return {
+    spec: {
+      ...spec,
+      edit: buildEditWithVoiceClips(spec, nextPieces),
+    },
+    label: 'Split voice',
+    selectedVoiceClipId: rightId,
+  };
+}
+
+export function deleteVoiceClipById(
+  spec: VideoSpec,
+  voiceClipId: string,
+  voiceDurationSec?: number
+): VoiceClipOpResult | null {
+  if (!spec.audio.voice) return null;
+  const pieces = getEffectiveVoiceClips(spec, voiceDurationSec);
+  const idx = pieces.findIndex((p) => p.id === voiceClipId);
+  if (idx < 0) return null;
+
+  // Deleting leaves a silent gap; other pieces keep their `at` positions.
+  const nextPieces = pieces.filter((_, i) => i !== idx);
+  return {
+    spec: {
+      ...spec,
+      edit: buildEditWithVoiceClips(spec, nextPieces),
+    },
+    label: 'Delete voice piece',
+    selectedVoiceClipId: null,
+  };
+}
+
+/**
+ * Computes legal source-file `[minIn, maxOut]` trim bounds for a voice piece
+ * so it stays inside the audio file, keeps `at >= 0`, and never overlaps neighbours.
+ */
+export function getVoiceClipTrimBounds(
+  spec: VideoSpec,
+  voiceClipId: string,
+  voiceDurationSec?: number
+): VoiceClipTrimBounds | null {
+  if (!spec.audio.voice) return null;
+  const pieces = getEffectiveVoiceClips(spec, voiceDurationSec);
+  const idx = pieces.findIndex((p) => p.id === voiceClipId);
+  if (idx < 0) return null;
+
+  const target = pieces[idx];
+  const fileDur = Math.max(
+    target.out,
+    resolveVoiceFileDuration(spec, voiceDurationSec)
+  );
+  if (!Number.isFinite(fileDur) || fileDur <= 0) return null;
+
+  // Trimming the left edge shifts `at` by `(nextIn - curIn)` so remaining audio stays synced.
+  // So `nextIn >= curIn - curAt` keeps `at >= 0`, and if there is a previous piece ending at `prevEnd`,
+  // `nextIn >= curIn - (curAt - prevEnd)` prevents overlap.
+  let minAtAllowed = 0;
+  if (idx > 0) {
+    const prev = pieces[idx - 1];
+    minAtAllowed = Math.max(0, prev.at + (prev.out - prev.in));
+  }
+  const minInFromTimeline = target.in - (target.at - minAtAllowed);
+  const minIn = round4(clampNum(Math.max(0, minInFromTimeline), 0, target.out));
+
+  // Trimming the right edge keeps `at` fixed, ending at `at + (nextOut - curIn)`.
+  // If there is a next piece starting at `next.at`, clamp `maxOut`.
+  let maxOutFromTimeline = fileDur;
+  if (idx + 1 < pieces.length) {
+    const next = pieces[idx + 1];
+    maxOutFromTimeline = Math.min(fileDur, target.in + (next.at - target.at));
+  }
+  const maxOut = round4(clampNum(maxOutFromTimeline, target.in, fileDur));
+
+  return {
+    minIn,
+    maxOut,
+    fileDur: round4(fileDur),
+    curIn: round4(target.in),
+    curOut: round4(target.out),
+    curAt: round4(target.at),
+    dur: round4(target.out - target.in),
+  };
+}
+
+export function trimVoiceClipRange(
+  spec: VideoSpec,
+  voiceClipId: string,
+  nextIn: number,
+  nextOut: number,
+  voiceDurationSec?: number
+): VoiceClipOpResult | null {
+  if (!spec.audio.voice || !Number.isFinite(nextIn) || !Number.isFinite(nextOut)) {
+    return null;
+  }
+  const bounds = getVoiceClipTrimBounds(spec, voiceClipId, voiceDurationSec);
+  if (!bounds) return null;
+
+  const minDur = MIN_VOICE_CLIP_SEC;
+  if (bounds.maxOut - bounds.minIn < minDur - EPSILON) return null;
+
+  const inChanged = Math.abs(nextIn - bounds.curIn) >= 1e-4;
+  const outChanged = Math.abs(nextOut - bounds.curOut) >= 1e-4;
+  if (!inChanged && !outChanged) return null;
+
+  let clampedIn = bounds.curIn;
+  let clampedOut = bounds.curOut;
+
+  if (inChanged && !outChanged) {
+    clampedIn = round4(
+      clampNum(nextIn, bounds.minIn, Math.max(bounds.minIn, bounds.curOut - minDur))
+    );
+  } else if (outChanged && !inChanged) {
+    clampedOut = round4(
+      clampNum(nextOut, Math.min(bounds.maxOut, bounds.curIn + minDur), bounds.maxOut)
+    );
+  } else {
+    clampedIn = round4(clampNum(nextIn, bounds.minIn, bounds.maxOut - minDur));
+    clampedOut = round4(clampNum(nextOut, clampedIn + minDur, bounds.maxOut));
+  }
+
+  if (
+    Math.abs(clampedIn - bounds.curIn) < 1e-4 &&
+    Math.abs(clampedOut - bounds.curOut) < 1e-4
+  ) {
+    return null;
+  }
+
+  const pieces = getEffectiveVoiceClips(spec, voiceDurationSec);
+  const idx = pieces.findIndex((p) => p.id === voiceClipId);
+  if (idx < 0) return null;
+
+  const nextAt = Math.max(0, round4(bounds.curAt + (clampedIn - bounds.curIn)));
+  const nextPieces = pieces.map((p, i) =>
+    i === idx ? { id: p.id, in: clampedIn, out: clampedOut, at: nextAt } : p
+  );
+
+  return {
+    spec: {
+      ...spec,
+      edit: buildEditWithVoiceClips(spec, nextPieces),
+    },
+    label: 'Trim voice',
+    selectedVoiceClipId: voiceClipId,
+  };
+}
+
+/**
+ * Computes legal timeline `[minAt, maxAt]` bounds for moving a voice piece
+ * without overlapping neighbouring pieces.
+ */
+export function getVoiceClipMoveBounds(
+  spec: VideoSpec,
+  voiceClipId: string,
+  maxTimelineSec: number,
+  voiceDurationSec?: number
+): VoiceClipMoveBounds | null {
+  if (!spec.audio.voice) return null;
+  const pieces = getEffectiveVoiceClips(spec, voiceDurationSec);
+  const idx = pieces.findIndex((p) => p.id === voiceClipId);
+  if (idx < 0) return null;
+
+  const target = pieces[idx];
+  const dur = round4(target.out - target.in);
+  const minAt =
+    idx > 0
+      ? round4(Math.max(0, pieces[idx - 1].at + (pieces[idx - 1].out - pieces[idx - 1].in)))
+      : 0;
+  const safeMax = Number.isFinite(maxTimelineSec) && maxTimelineSec > 0
+    ? Math.max(maxTimelineSec, target.at + dur)
+    : Math.max(3600, target.at + dur);
+  const maxAt =
+    idx + 1 < pieces.length
+      ? round4(Math.max(minAt, pieces[idx + 1].at - dur))
+      : round4(Math.max(minAt, safeMax - dur));
+
+  return {
+    dur,
+    minAt,
+    maxAt,
+    curAt: round4(target.at),
+  };
+}
+
+export function moveVoiceClipAtTime(
+  spec: VideoSpec,
+  voiceClipId: string,
+  nextAt: number,
+  maxTimelineSec: number,
+  voiceDurationSec?: number
+): VoiceClipOpResult | null {
+  if (!spec.audio.voice || !Number.isFinite(nextAt)) return null;
+  const bounds = getVoiceClipMoveBounds(
+    spec,
+    voiceClipId,
+    maxTimelineSec,
+    voiceDurationSec
+  );
+  if (!bounds) return null;
+
+  const clampedAt = round4(clampNum(nextAt, bounds.minAt, bounds.maxAt));
+  if (Math.abs(clampedAt - bounds.curAt) < 1e-4) return null;
+
+  const pieces = getEffectiveVoiceClips(spec, voiceDurationSec);
+  const idx = pieces.findIndex((p) => p.id === voiceClipId);
+  if (idx < 0) return null;
+
+  const nextPieces = pieces
+    .map((p, i) => (i === idx ? { ...p, at: clampedAt } : p))
+    .sort((a, b) => a.at - b.at || a.in - b.in);
+
+  return {
+    spec: {
+      ...spec,
+      edit: buildEditWithVoiceClips(spec, nextPieces),
+    },
+    label: 'Move voice piece',
+    selectedVoiceClipId: voiceClipId,
+  };
+}
+
+export function resetVoiceClips(spec: VideoSpec): VoiceClipOpResult | null {
+  if (spec.edit?.voiceClips === undefined) return null;
+  const { voiceClips: _drop, ...restEdit } = spec.edit;
+  void _drop;
+  if (restEdit.clips && restEdit.clips.length > 0) {
+    return {
+      spec: {
+        ...spec,
+        edit: restEdit,
+      },
+      label: 'Reset voice',
+      selectedVoiceClipId: null,
+    };
+  }
+  const { edit: _dropEdit, ...restSpec } = spec;
+  void _dropEdit;
+  return {
+    spec: restSpec,
+    label: 'Reset voice',
+    selectedVoiceClipId: null,
+  };
+}
+
+export function applyVoiceClipOp(
+  spec: VideoSpec,
+  op: VoiceClipOp,
+  maxTimelineSec: number,
+  voiceDurationSec?: number
+): VoiceClipOpResult | null {
+  switch (op.kind) {
+    case 'split':
+      return splitVoiceClipAtTime(spec, op.voiceClipId, op.playheadTimeSec, voiceDurationSec);
+    case 'delete':
+      return deleteVoiceClipById(spec, op.voiceClipId, voiceDurationSec);
+    case 'trim':
+      return trimVoiceClipRange(spec, op.voiceClipId, op.in, op.out, voiceDurationSec);
+    case 'move':
+      return moveVoiceClipAtTime(spec, op.voiceClipId, op.at, maxTimelineSec, voiceDurationSec);
+    case 'reset_voice':
+      return resetVoiceClips(spec);
+  }
+}

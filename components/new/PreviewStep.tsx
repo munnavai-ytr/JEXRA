@@ -52,6 +52,7 @@ import {
   type SeekBarMarker,
 } from '@/lib/edit';
 import type { ClipOp, ClipOpResult } from '@/lib/editor/clipOps';
+import type { VoiceClipOp, VoiceClipOpResult } from '@/lib/editor/voiceClipOps';
 import type { ExportTier } from '@/lib/export';
 import type { StoredBuildMeta } from '@/lib/newProject/projectVideo';
 import {
@@ -144,6 +145,7 @@ interface PreviewStepProps {
     opts?: { showToast?: boolean; coalesceKey?: string; seek?: boolean }
   ) => void;
   onApplyClipOps: (op: ClipOp) => ClipOpResult | null;
+  onApplyVoiceClipOp?: (op: VoiceClipOp, maxTimelineSec: number, voiceDurationSec?: number) => VoiceClipOpResult | null;
   onBeforeExport?: () => void | Promise<void>;
   onCloseChangeSheet: () => void;
   onCancelChangeSheet: () => void;
@@ -255,6 +257,7 @@ export function PreviewStep({
   onAskAiEdit,
   onApplyCaptionOps,
   onApplyClipOps,
+  onApplyVoiceClipOp,
   onBeforeExport,
   onCloseChangeSheet,
   onCancelChangeSheet,
@@ -1107,6 +1110,7 @@ export function PreviewStep({
           onOpenVoiceSheet={() => setEditorToolSheet('voice')}
           onApplyCaptionOps={onApplyCaptionOps}
           onApplyClipOps={onApplyClipOps}
+          onApplyVoiceClipOp={onApplyVoiceClipOp}
           onVoiceSyncChange={onVoiceSyncChange}
           onVoiceFadeChange={onVoiceFadeChange}
           onRemoveVoice={onRemoveVoice}

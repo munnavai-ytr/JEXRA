@@ -17,6 +17,7 @@ import {
   type EditClip,
   type EditClipKey,
   type EditSpec,
+  type EditVoiceClip,
   type EffectUse,
   type Scene,
   type SpecNode,
@@ -1561,14 +1562,23 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
     let trimmedOverlap = 0;
     let droppedTooShort = 0;
 
-    const candidates: Array<{ t0: number; t1: number; text: string; origIdx: number }> = [];
+    const candidates: Array<{ t0: number; t1: number; text: string; brk?: true; origIdx: number }> = [];
     for (let i = 0; i < rcap.words.length; i += 1) {
       const w = rcap.words[i];
       if (!isRecord(w) || typeof w.text !== 'string' || !w.text.trim()) {
         droppedEmpty += 1;
         continue;
       }
-      stripUnknownKeys(w, ['t0', 't1', 'text'], `captions.words[${i}]`, fixed);
+      stripUnknownKeys(w, ['t0', 't1', 'text', 'brk'], `captions.words[${i}]`, fixed);
+
+      let brk: true | undefined;
+      if (w.brk !== undefined) {
+        if (typeof w.brk === 'boolean') {
+          if (w.brk) brk = true;
+        } else {
+          fixed.push(`Dropped invalid captions.words[${i}].brk`);
+        }
+      }
 
       let rawT0 = Number.NaN;
       if (typeof w.t0 === 'number' && Number.isFinite(w.t0)) {
@@ -1612,7 +1622,7 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
         fixed.push(`Trimmed captions.words[${i}].text to 40 characters`);
       }
 
-      candidates.push({ t0, t1, text, origIdx: i });
+      candidates.push({ t0, t1, text, ...(brk ? { brk } : {}), origIdx: i });
     }
 
     // Stable-sort by start time
@@ -1629,9 +1639,14 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
     }
 
     // Remove overlaps first (trim w[i].t1 = w[i+1].t0, dropping if < 0.04s)
-    const nonOverlapping: Array<{ t0: number; t1: number; text: string }> = [];
+    const nonOverlapping: Array<{ t0: number; t1: number; text: string; brk?: true }> = [];
     for (let i = 0; i < candidates.length; i += 1) {
-      const cur = { t0: candidates[i].t0, t1: candidates[i].t1, text: candidates[i].text };
+      const cur = {
+        t0: candidates[i].t0,
+        t1: candidates[i].t1,
+        text: candidates[i].text,
+        ...(candidates[i].brk ? { brk: true as const } : {}),
+      };
       while (nonOverlapping.length > 0 && nonOverlapping[nonOverlapping.length - 1].t1 > cur.t0) {
         const prev = nonOverlapping[nonOverlapping.length - 1];
         const nextT1 = roundNum(cur.t0, 4);
@@ -1740,143 +1755,227 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
     if (!isRecord(root.edit)) {
       fixed.push('Dropped invalid edit object');
     } else {
-      stripUnknownKeys(root.edit, ['clips'], 'edit', fixed);
-      if (!Array.isArray(root.edit.clips)) {
-        fixed.push('Dropped invalid edit.clips list');
-      } else {
-        const sceneDurById = new Map<string, number>();
-        for (const sc of laidOut.scenes) {
-          sceneDurById.set(sc.id, sc.dur);
-        }
-        const preClips: EditClip[] = [];
-        let droppedInvalidClips = 0;
-        if (root.edit.clips.length > ENGINE_LIMITS.editClips) {
-          fixed.push(`Trimmed edit.clips to ${ENGINE_LIMITS.editClips} entries`);
-        }
-        const clipCap = Math.min(ENGINE_LIMITS.editClips, root.edit.clips.length);
-        for (let i = 0; i < clipCap; i += 1) {
-          const rc = root.edit.clips[i];
-          if (!isRecord(rc)) {
-            droppedInvalidClips += 1;
-            continue;
-          }
-          const cPath = `edit.clips[${i}]`;
-          stripUnknownKeys(rc, ['id', 'sceneId', 'in', 'out', 'transition', 'keys'], cPath, fixed);
-          const rawId = typeof rc.id === 'string' ? rc.id.trim() : '';
-          const rawSceneId = typeof rc.sceneId === 'string' ? rc.sceneId.trim() : '';
-          const sceneDur = rawSceneId ? sceneDurById.get(rawSceneId) : undefined;
-          if (!rawId || !rawSceneId || sceneDur === undefined) {
-            droppedInvalidClips += 1;
-            continue;
-          }
-          const safeId = rawId.slice(0, 64);
-          if (rawId.length > 64) {
-            fixed.push(`Trimmed ${cPath}.id to 64 characters`);
-          }
-          const rawIn = toNum(rc.in, 0, 0, sceneDur, `${cPath}.in`, fixed);
-          const rawOut = toNum(rc.out, sceneDur, 0, sceneDur, `${cPath}.out`, fixed);
-          if (rawOut - rawIn < SPEC_BOUNDS.clipDurMin - 1e-6) {
-            droppedInvalidClips += 1;
-            continue;
-          }
+      stripUnknownKeys(root.edit, ['clips', 'voiceClips'], 'edit', fixed);
+      let validClips: EditClip[] | undefined;
 
-          let transition: TransitionIn | undefined;
-          if (isRecord(rc.transition)) {
-            stripUnknownKeys(rc.transition, ['type', 'dur', 'dir'], `${cPath}.transition`, fixed);
-            const tType = rc.transition.type;
-            const validType: TransitionIn['type'] =
-              tType === 'cut' || tType === 'fade' || tType === 'slide' || tType === 'zoom' || tType === 'wipe'
-                ? tType
-                : 'cut';
-            if (tType !== validType) {
-              fixed.push(`Replaced invalid transition type at ${cPath}.transition.type`);
-            }
-            const tDur = toNum(
-              rc.transition.dur,
-              0,
-              0,
-              SPEC_BOUNDS.transitionDurMax,
-              `${cPath}.transition.dur`,
-              fixed
-            );
-            transition = { type: validType, dur: tDur };
-            const d = rc.transition.dir;
-            if (d === 'l' || d === 'r' || d === 'u' || d === 'd') {
-              transition.dir = d;
-            } else if (d !== undefined) {
-              fixed.push(`Removed invalid transition dir "${String(d)}" at ${cPath}.transition.dir`);
-            }
-          } else if (rc.transition !== undefined) {
-            fixed.push(`Dropped invalid transition at ${cPath}.transition`);
+      if (root.edit.clips !== undefined) {
+        if (!Array.isArray(root.edit.clips)) {
+          fixed.push('Dropped invalid edit.clips list');
+        } else {
+          const sceneDurById = new Map<string, number>();
+          for (const sc of laidOut.scenes) {
+            sceneDurById.set(sc.id, sc.dur);
           }
-
-          let keys: EditClipKey[] | undefined;
-          if (Array.isArray(rc.keys)) {
-            const cleanKeys: EditClipKey[] = [];
-            if (rc.keys.length > ENGINE_LIMITS.keysPerClip) {
-              fixed.push(`Trimmed ${cPath}.keys to ${ENGINE_LIMITS.keysPerClip} entries`);
+          const preClips: EditClip[] = [];
+          let droppedInvalidClips = 0;
+          if (root.edit.clips.length > ENGINE_LIMITS.editClips) {
+            fixed.push(`Trimmed edit.clips to ${ENGINE_LIMITS.editClips} entries`);
+          }
+          const clipCap = Math.min(ENGINE_LIMITS.editClips, root.edit.clips.length);
+          for (let i = 0; i < clipCap; i += 1) {
+            const rc = root.edit.clips[i];
+            if (!isRecord(rc)) {
+              droppedInvalidClips += 1;
+              continue;
             }
-            const kCap = Math.min(ENGINE_LIMITS.keysPerClip, rc.keys.length);
-            for (let j = 0; j < kCap; j += 1) {
-              const rk = rc.keys[j];
-              if (!isRecord(rk)) {
-                fixed.push(`Dropped invalid keyframe at ${cPath}.keys[${j}]`);
-                continue;
+            const cPath = `edit.clips[${i}]`;
+            stripUnknownKeys(rc, ['id', 'sceneId', 'in', 'out', 'transition', 'keys'], cPath, fixed);
+            const rawId = typeof rc.id === 'string' ? rc.id.trim() : '';
+            const rawSceneId = typeof rc.sceneId === 'string' ? rc.sceneId.trim() : '';
+            const sceneDur = rawSceneId ? sceneDurById.get(rawSceneId) : undefined;
+            if (!rawId || !rawSceneId || sceneDur === undefined) {
+              droppedInvalidClips += 1;
+              continue;
+            }
+            const safeId = rawId.slice(0, 64);
+            if (rawId.length > 64) {
+              fixed.push(`Trimmed ${cPath}.id to 64 characters`);
+            }
+            const rawIn = toNum(rc.in, 0, 0, sceneDur, `${cPath}.in`, fixed);
+            const rawOut = toNum(rc.out, sceneDur, 0, sceneDur, `${cPath}.out`, fixed);
+            if (rawOut - rawIn < SPEC_BOUNDS.clipDurMin - 1e-6) {
+              droppedInvalidClips += 1;
+              continue;
+            }
+
+            let transition: TransitionIn | undefined;
+            if (isRecord(rc.transition)) {
+              stripUnknownKeys(rc.transition, ['type', 'dur', 'dir'], `${cPath}.transition`, fixed);
+              const tType = rc.transition.type;
+              const validType: TransitionIn['type'] =
+                tType === 'cut' || tType === 'fade' || tType === 'slide' || tType === 'zoom' || tType === 'wipe'
+                  ? tType
+                  : 'cut';
+              if (tType !== validType) {
+                fixed.push(`Replaced invalid transition type at ${cPath}.transition.type`);
               }
-              const kPath = `${cPath}.keys[${j}]`;
-              stripUnknownKeys(rk, ['t', 'zoom', 'x', 'y'], kPath, fixed);
-              cleanKeys.push({
-                t: toNum(rk.t, 0, 0, sceneDur, `${kPath}.t`, fixed),
-                zoom: toNum(rk.zoom, 1, SPEC_BOUNDS.clipZoomMin, SPEC_BOUNDS.clipZoomMax, `${kPath}.zoom`, fixed),
-                x: toNum(rk.x, 0, -SPEC_BOUNDS.clipOffsetMax, SPEC_BOUNDS.clipOffsetMax, `${kPath}.x`, fixed),
-                y: toNum(rk.y, 0, -SPEC_BOUNDS.clipOffsetMax, SPEC_BOUNDS.clipOffsetMax, `${kPath}.y`, fixed),
-              });
+              const tDur = toNum(
+                rc.transition.dur,
+                0,
+                0,
+                SPEC_BOUNDS.transitionDurMax,
+                `${cPath}.transition.dur`,
+                fixed
+              );
+              transition = { type: validType, dur: tDur };
+              const d = rc.transition.dir;
+              if (d === 'l' || d === 'r' || d === 'u' || d === 'd') {
+                transition.dir = d;
+              } else if (d !== undefined) {
+                fixed.push(`Removed invalid transition dir "${String(d)}" at ${cPath}.transition.dir`);
+              }
+            } else if (rc.transition !== undefined) {
+              fixed.push(`Dropped invalid transition at ${cPath}.transition`);
             }
-            if (cleanKeys.length > 0) keys = cleanKeys;
-          } else if (rc.keys !== undefined) {
-            fixed.push(`Dropped invalid keys at ${cPath}.keys`);
+
+            let keys: EditClipKey[] | undefined;
+            if (Array.isArray(rc.keys)) {
+              const cleanKeys: EditClipKey[] = [];
+              if (rc.keys.length > ENGINE_LIMITS.keysPerClip) {
+                fixed.push(`Trimmed ${cPath}.keys to ${ENGINE_LIMITS.keysPerClip} entries`);
+              }
+              const kCap = Math.min(ENGINE_LIMITS.keysPerClip, rc.keys.length);
+              for (let j = 0; j < kCap; j += 1) {
+                const rk = rc.keys[j];
+                if (!isRecord(rk)) {
+                  fixed.push(`Dropped invalid keyframe at ${cPath}.keys[${j}]`);
+                  continue;
+                }
+                const kPath = `${cPath}.keys[${j}]`;
+                stripUnknownKeys(rk, ['t', 'zoom', 'x', 'y'], kPath, fixed);
+                cleanKeys.push({
+                  t: toNum(rk.t, 0, 0, sceneDur, `${kPath}.t`, fixed),
+                  zoom: toNum(rk.zoom, 1, SPEC_BOUNDS.clipZoomMin, SPEC_BOUNDS.clipZoomMax, `${kPath}.zoom`, fixed),
+                  x: toNum(rk.x, 0, -SPEC_BOUNDS.clipOffsetMax, SPEC_BOUNDS.clipOffsetMax, `${kPath}.x`, fixed),
+                  y: toNum(rk.y, 0, -SPEC_BOUNDS.clipOffsetMax, SPEC_BOUNDS.clipOffsetMax, `${kPath}.y`, fixed),
+                });
+              }
+              if (cleanKeys.length > 0) keys = cleanKeys;
+            } else if (rc.keys !== undefined) {
+              fixed.push(`Dropped invalid keys at ${cPath}.keys`);
+            }
+
+            preClips.push({
+              id: safeId,
+              sceneId: rawSceneId,
+              in: roundNum(rawIn, 4),
+              out: roundNum(rawOut, 4),
+              ...(transition ? { transition } : {}),
+              ...(keys ? { keys } : {}),
+            });
           }
 
-          preClips.push({
-            id: safeId,
-            sceneId: rawSceneId,
-            in: roundNum(rawIn, 4),
-            out: roundNum(rawOut, 4),
-            ...(transition ? { transition } : {}),
-            ...(keys ? { keys } : {}),
+          const resolved = resolveClips({
+            v: ENGINE_SPEC_VERSION,
+            meta,
+            palette,
+            scenes: laidOut.scenes,
+            captions,
+            audio,
+            ...(Object.keys(assets).length > 0 ? { assets } : {}),
+            edit: { clips: preClips },
           });
-        }
-
-        const resolved = resolveClips({
-          v: ENGINE_SPEC_VERSION,
-          meta,
-          palette,
-          scenes: laidOut.scenes,
-          captions,
-          audio,
-          ...(Object.keys(assets).length > 0 ? { assets } : {}),
-          edit: { clips: preClips },
-        });
-        if (resolved && resolved.length > 0) {
-          if (resolved.length < preClips.length) {
-            droppedInvalidClips += preClips.length - resolved.length;
-          }
-          editSpec = {
-            clips: resolved.map((c) => ({
+          if (resolved && resolved.length > 0) {
+            if (resolved.length < preClips.length) {
+              droppedInvalidClips += preClips.length - resolved.length;
+            }
+            validClips = resolved.map((c) => ({
               id: c.id,
               sceneId: c.sceneId,
               in: c.in,
               out: c.out,
               ...(c.transition ? { transition: c.transition } : {}),
               ...(c.keys ? { keys: c.keys } : {}),
-            })),
-          };
-        } else if (root.edit.clips.length > 0) {
-          fixed.push('Dropped invalid edit layer with no valid clips');
+            }));
+          } else if (root.edit.clips.length > 0) {
+            fixed.push('Dropped invalid edit layer with no valid clips');
+          }
+          if (droppedInvalidClips > 0 && validClips) {
+            fixed.push(`Dropped ${droppedInvalidClips} invalid or overlapping edit clip(s)`);
+          }
         }
-        if (droppedInvalidClips > 0 && editSpec) {
-          fixed.push(`Dropped ${droppedInvalidClips} invalid or overlapping edit clip(s)`);
+      }
+
+      let validVoiceClips: EditVoiceClip[] | undefined;
+      if (root.edit.voiceClips !== undefined) {
+        if (!Array.isArray(root.edit.voiceClips)) {
+          fixed.push('Dropped invalid edit.voiceClips list');
+        } else {
+          const voiceAssetDur = audio.voice ? assets[audio.voice.assetId]?.durationSec : undefined;
+          const maxFileDur =
+            typeof voiceAssetDur === 'number' && Number.isFinite(voiceAssetDur) && voiceAssetDur > 0
+              ? Math.min(3600, voiceAssetDur)
+              : 3600;
+          if (root.edit.voiceClips.length > ENGINE_LIMITS.voiceClips) {
+            fixed.push(`Trimmed edit.voiceClips to ${ENGINE_LIMITS.voiceClips} entries`);
+          }
+          const vCap = Math.min(ENGINE_LIMITS.voiceClips, root.edit.voiceClips.length);
+          const preVoice: Array<EditVoiceClip & { _origIdx: number }> = [];
+          let droppedVoice = 0;
+
+          for (let i = 0; i < vCap; i += 1) {
+            const rv = root.edit.voiceClips[i];
+            if (!isRecord(rv)) {
+              droppedVoice += 1;
+              continue;
+            }
+            const vPath = `edit.voiceClips[${i}]`;
+            stripUnknownKeys(rv, ['id', 'in', 'out', 'at'], vPath, fixed);
+            const rawId = typeof rv.id === 'string' ? rv.id.trim() : '';
+            if (!rawId) {
+              droppedVoice += 1;
+              continue;
+            }
+            const safeId = rawId.slice(0, 64);
+            if (rawId.length > 64) {
+              fixed.push(`Trimmed ${vPath}.id to 64 characters`);
+            }
+            if (
+              typeof rv.in !== 'number' || !Number.isFinite(rv.in) ||
+              typeof rv.out !== 'number' || !Number.isFinite(rv.out) ||
+              typeof rv.at !== 'number' || !Number.isFinite(rv.at)
+            ) {
+              droppedVoice += 1;
+              continue;
+            }
+            const vIn = roundNum(clamp(rv.in, 0, maxFileDur), 4);
+            const vOut = roundNum(clamp(rv.out, 0, maxFileDur), 4);
+            const vAt = roundNum(clamp(rv.at, 0, 3600), 4);
+            if (vIn !== rv.in) fixed.push(`Clamped ${vPath}.in to [0, ${roundNum(maxFileDur, 4)}]`);
+            if (vOut !== rv.out) fixed.push(`Clamped ${vPath}.out to [0, ${roundNum(maxFileDur, 4)}]`);
+            if (vAt !== rv.at) fixed.push(`Clamped ${vPath}.at to [0, 3600]`);
+            if (vOut - vIn < SPEC_BOUNDS.voiceClipDurMin - 1e-6) {
+              droppedVoice += 1;
+              continue;
+            }
+            preVoice.push({ id: safeId, in: vIn, out: vOut, at: vAt, _origIdx: i });
+          }
+
+          preVoice.sort((a, b) => a.at - b.at || a.in - b.in || a._origIdx - b._origIdx);
+          const cleanVoice: EditVoiceClip[] = [];
+          let lastEnd = -1;
+          for (const item of preVoice) {
+            if (cleanVoice.length > 0 && item.at < lastEnd - 1e-6) {
+              droppedVoice += 1;
+              continue;
+            }
+            cleanVoice.push({ id: item.id, in: item.in, out: item.out, at: item.at });
+            lastEnd = item.at + (item.out - item.in);
+          }
+
+          // Empty array is valid and means all voice was deleted
+          validVoiceClips = cleanVoice;
+          if (droppedVoice > 0) {
+            fixed.push(`Dropped ${droppedVoice} invalid or overlapping edit voice clip(s)`);
+          }
         }
+      }
+
+      if (validClips || validVoiceClips !== undefined) {
+        editSpec = {
+          ...(validClips ? { clips: validClips } : {}),
+          ...(validVoiceClips !== undefined ? { voiceClips: validVoiceClips } : {}),
+        };
       }
     }
   }

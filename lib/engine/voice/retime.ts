@@ -142,6 +142,7 @@ function shiftWords(
         t0,
         t1,
         text: w.text.slice(0, 40),
+        ...(w.brk === true ? { brk: true } : {}),
       });
     }
   }
@@ -250,6 +251,16 @@ export function retimeSpec(
     },
     assets: nextAssets,
   };
+
+  if (nextSpec.edit?.voiceClips !== undefined) {
+    const { voiceClips: _dropVoiceClips, ...restEdit } = nextSpec.edit;
+    void _dropVoiceClips;
+    if (restEdit.clips && restEdit.clips.length > 0) {
+      nextSpec.edit = restEdit;
+    } else {
+      delete nextSpec.edit;
+    }
+  }
 
   return {
     spec: nextSpec,
@@ -384,6 +395,16 @@ export function clearVoice(
     nextSpec.assets = nextAssets;
   } else {
     delete nextSpec.assets;
+  }
+
+  if (nextSpec.edit?.voiceClips !== undefined) {
+    const { voiceClips: _dropVoiceClips, ...restEdit } = nextSpec.edit;
+    void _dropVoiceClips;
+    if (restEdit.clips && restEdit.clips.length > 0) {
+      nextSpec.edit = restEdit;
+    } else {
+      delete nextSpec.edit;
+    }
   }
 
   return nextSpec;

@@ -18,6 +18,7 @@ export const ENGINE_LIMITS = {
   seconds: 60,
   editClips: 40,
   keysPerClip: 10,
+  voiceClips: 40,
 } as const;
 
 export const SPEC_BOUNDS = {
@@ -40,6 +41,7 @@ export const SPEC_BOUNDS = {
   voiceGainMax: 1.5,
   voiceFadeMax: 3,
   clipDurMin: 0.5,
+  voiceClipDurMin: 0.2,
   clipZoomMin: 1,
   clipZoomMax: 3,
   clipOffsetMax: 0.5,
@@ -383,6 +385,7 @@ export const CaptionWordSchema = z
     t0: FiniteNum.min(0).max(SPEC_BOUNDS.totalDurMax),
     t1: FiniteNum.min(0).max(SPEC_BOUNDS.totalDurMax),
     text: z.string().min(1).max(40),
+    brk: z.boolean().optional(),
   })
   .strict();
 
@@ -513,9 +516,19 @@ export const EditClipSchema = z
   })
   .strict();
 
+export const EditVoiceClipSchema = z
+  .object({
+    id: z.string().min(1).max(64),
+    in: FiniteNum.min(0).max(3600),
+    out: FiniteNum.min(0).max(3600),
+    at: FiniteNum.min(0).max(3600),
+  })
+  .strict();
+
 export const EditSchema = z
   .object({
-    clips: z.array(EditClipSchema).max(ENGINE_LIMITS.editClips),
+    clips: z.array(EditClipSchema).max(ENGINE_LIMITS.editClips).optional(),
+    voiceClips: z.array(EditVoiceClipSchema).max(ENGINE_LIMITS.voiceClips).optional(),
   })
   .strict();
 
@@ -570,5 +583,6 @@ export type SpecMeta = z.infer<typeof MetaSchema>;
 export type SpecPalette = z.infer<typeof PaletteSchema>;
 export type EditClipKey = z.infer<typeof EditClipKeySchema>;
 export type EditClip = z.infer<typeof EditClipSchema>;
+export type EditVoiceClip = z.infer<typeof EditVoiceClipSchema>;
 export type EditSpec = z.infer<typeof EditSchema>;
 export type VideoSpec = z.infer<typeof VideoSpecSchema>;

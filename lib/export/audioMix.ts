@@ -84,6 +84,106 @@ export function placeWithOffset(
   return out;
 }
 
+/** Default short anti-click fade applied at voice piece cut edges (10ms). */
+export const VOICE_EXPORT_CUT_FADE_SEC = 0.01;
+
+export interface VoiceMixPiece {
+  id?: string;
+  in: number;
+  out: number;
+  at: number;
+}
+
+/**
+ * Places edited voice pieces onto a timeline of exact length `Math.round(totalSec * sampleRate)`.
+ * - `samples` should already have file-level fade, gain+limit, and resampling applied to `sampleRate`.
+ * - Empty array `[]` returns silence of exact length.
+ * - Each piece `[in, out]` is placed at `at + offsetSec`, cut cleanly at `[0, totalSec]`,
+ *   with a short linear fade (`cutFadeSec`, default 10ms) at cut edges to avoid clicks.
+ */
+export function mixVoiceClips(
+  samples: Float32Array,
+  sampleRate: number,
+  voiceClips: readonly VoiceMixPiece[],
+  opts: {
+    offsetSec: number;
+    totalSec: number;
+    cutFadeSec?: number;
+  }
+): Float32Array {
+  const safeRate = Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : 48_000;
+  const safeTotal = Number.isFinite(opts.totalSec) && opts.totalSec > 0 ? opts.totalSec : 0;
+  const targetLen = Math.max(0, Math.round(safeTotal * safeRate));
+  const out = new Float32Array(targetLen);
+  if (targetLen === 0 || samples.length === 0 || voiceClips.length === 0) {
+    return out;
+  }
+
+  const safeOffset = Number.isFinite(opts.offsetSec) ? opts.offsetSec : 0;
+  const cutFadeSec =
+    opts.cutFadeSec !== undefined && Number.isFinite(opts.cutFadeSec) && opts.cutFadeSec > 0
+      ? opts.cutFadeSec
+      : 0;
+  const maxFadeSamples = Math.round(cutFadeSec * safeRate);
+
+  for (let p = 0; p < voiceClips.length; p += 1) {
+    const piece = voiceClips[p];
+    if (
+      !piece ||
+      !Number.isFinite(piece.in) ||
+      !Number.isFinite(piece.out) ||
+      !Number.isFinite(piece.at)
+    ) {
+      continue;
+    }
+    const rawSrcStart = Math.max(0, Math.round(piece.in * safeRate));
+    const rawSrcEnd = Math.min(samples.length, Math.round(piece.out * safeRate));
+    const pieceLen = rawSrcEnd - rawSrcStart;
+    if (pieceLen <= 0) continue;
+
+    const rawDstStart = Math.round((piece.at + safeOffset) * safeRate);
+    const rawDstEnd = rawDstStart + pieceLen;
+    if (rawDstEnd <= 0 || rawDstStart >= targetLen) continue;
+
+    const clipFront = rawDstStart < 0 ? -rawDstStart : 0;
+    const dstStart = rawDstStart + clipFront;
+    const srcStart = rawSrcStart + clipFront;
+    const copyLen = Math.min(rawDstEnd, targetLen) - dstStart;
+    if (copyLen <= 0) continue;
+
+    const fadeLen = Math.min(maxFadeSamples, Math.floor(copyLen / 2));
+
+    for (let i = 0; i < copyLen; i += 1) {
+      let s = samples[srcStart + i];
+      if (!Number.isFinite(s)) s = 0;
+      if (fadeLen > 1) {
+        if (i < fadeLen) {
+          s *= i / (fadeLen - 1);
+        }
+        const rem = copyLen - 1 - i;
+        if (rem < fadeLen) {
+          s *= rem / (fadeLen - 1);
+        }
+      } else if (fadeLen === 1 && (i === 0 || i === copyLen - 1)) {
+        s = 0;
+      }
+      out[dstStart + i] += s;
+    }
+  }
+
+  let safeLimit = Math.fround(AUDIO_HARD_LIMIT);
+  while (safeLimit > AUDIO_HARD_LIMIT) {
+    safeLimit = Math.fround(safeLimit - 1e-7);
+  }
+  for (let i = 0; i < targetLen; i += 1) {
+    const v = out[i];
+    if (v > safeLimit) out[i] = safeLimit;
+    else if (v < -safeLimit) out[i] = -safeLimit;
+  }
+
+  return out;
+}
+
 /**
  * Splits a PCM array into contiguous, non-overlapping chunks of `round(chunkSec * sampleRate)`.
  * Covers every sample exactly once.

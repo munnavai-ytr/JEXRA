@@ -50,6 +50,7 @@ export {
   PaletteSchema,
   EditClipKeySchema,
   EditClipSchema,
+  EditVoiceClipSchema,
   EditSchema,
   VideoSpecSchema,
 } from './types';
@@ -80,6 +81,7 @@ export type {
   SpecPalette,
   EditClipKey,
   EditClip,
+  EditVoiceClip,
   EditSpec,
   VideoSpec,
 } from './types';

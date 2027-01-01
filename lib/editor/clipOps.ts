@@ -5,6 +5,7 @@ import {
   SPEC_BOUNDS,
   type EditClip,
   type EditClipKey,
+  type EditSpec,
   type ResolvedClip,
   type TransitionIn,
   type VideoSpec,
@@ -72,6 +73,15 @@ function cloneEditClip(clip: EditClip | ResolvedClip): EditClip {
     ...(clip.transition ? { transition: { ...clip.transition } } : {}),
     ...(clip.keys && clip.keys.length > 0
       ? { keys: clip.keys.map((k) => ({ ...k })) }
+      : {}),
+  };
+}
+
+function buildEditWithClips(spec: VideoSpec, nextClips: EditClip[]): EditSpec {
+  return {
+    clips: nextClips,
+    ...(spec.edit?.voiceClips !== undefined
+      ? { voiceClips: spec.edit.voiceClips.map((v) => ({ ...v })) }
       : {}),
   };
 }
@@ -238,7 +248,7 @@ export function splitClipAtTime(
   return {
     spec: {
       ...spec,
-      edit: { clips: nextClips },
+      edit: buildEditWithClips(spec, nextClips),
     },
     label: 'Split clip',
     selectedClipId: rightId,
@@ -271,7 +281,7 @@ export function deleteClipById(
   return {
     spec: {
       ...spec,
-      edit: { clips: nextClips },
+      edit: buildEditWithClips(spec, nextClips),
     },
     label: 'Delete clip',
     selectedClipId: nextSelected,
@@ -301,7 +311,7 @@ export function setClipTransition(
   return {
     spec: {
       ...spec,
-      edit: { clips: nextClips },
+      edit: buildEditWithClips(spec, nextClips),
     },
     label: 'Change transition',
     selectedClipId: clipId,
@@ -342,7 +352,7 @@ export function applyTransitionToAllClips(
   return {
     spec: {
       ...spec,
-      edit: { clips: nextClips },
+      edit: buildEditWithClips(spec, nextClips),
     },
     label: 'Apply transition to all',
     playFromSec: focusEff ? Math.max(0, round4(focusEff.start - 0.5)) : undefined,
@@ -350,7 +360,19 @@ export function applyTransitionToAllClips(
 }
 
 export function resetAllClipEdits(spec: VideoSpec): ClipOpResult | null {
-  if (!spec.edit) return null;
+  if (!spec.edit?.clips || spec.edit.clips.length === 0) return null;
+  if (spec.edit.voiceClips !== undefined) {
+    return {
+      spec: {
+        ...spec,
+        edit: {
+          voiceClips: spec.edit.voiceClips.map((v) => ({ ...v })),
+        },
+      },
+      label: 'Reset edits',
+      selectedClipId: null,
+    };
+  }
   const { edit: _drop, ...rest } = spec;
   void _drop;
   return {
@@ -454,7 +476,7 @@ export function trimClipRange(
   return {
     spec: {
       ...spec,
-      edit: { clips: nextClips },
+      edit: buildEditWithClips(spec, nextClips),
     },
     label: 'Trim clip',
     selectedClipId: clipId,
@@ -495,7 +517,7 @@ export function moveClipToIndex(
   return {
     spec: {
       ...spec,
-      edit: { clips: nextClips },
+      edit: buildEditWithClips(spec, nextClips),
     },
     label: 'Reorder clips',
     selectedClipId: clipId,
@@ -595,7 +617,7 @@ export function upsertClipKey(
   return {
     spec: {
       ...spec,
-      edit: { clips: nextClips },
+      edit: buildEditWithClips(spec, nextClips),
     },
     label: label ?? (nearIdx >= 0 ? 'Update keyframe' : 'Add keyframe'),
     selectedClipId: clipId,
@@ -637,7 +659,7 @@ export function removeClipKey(
   return {
     spec: {
       ...spec,
-      edit: { clips: nextClips },
+      edit: buildEditWithClips(spec, nextClips),
     },
     label: 'Remove keyframe',
     selectedClipId: clipId,

@@ -21,6 +21,7 @@ import {
 export const CAPTION_LINE_GAP_SEC = 0.45;
 export const CAPTION_LINE_MAX_WORDS = 7;
 export const MIN_CAPTION_LINE_SEC = 0.3;
+export const MIN_CAPTION_TRIM_SEC = 0.2;
 
 export interface CaptionLine {
   index: number;
@@ -95,7 +96,11 @@ function sanitizeWord(w: CaptionWord): CaptionWord | null {
   if (!text || !Number.isFinite(w.t0) || !Number.isFinite(w.t1)) return null;
   const t0 = Math.max(0, round3(w.t0));
   const t1 = Math.max(round3(t0 + 0.01), round3(w.t1));
-  return { t0, t1, text };
+  return w.brk === true ? { t0, t1, text, brk: true } : { t0, t1, text };
+}
+
+function withBrkTrue(w: CaptionWord): CaptionWord {
+  return w.brk === true ? w : { t0: w.t0, t1: w.t1, text: w.text, brk: true };
 }
 
 function sortAndFixOverlaps(words: readonly CaptionWord[]): CaptionWord[] {
@@ -110,7 +115,11 @@ function sortAndFixOverlaps(words: readonly CaptionWord[]): CaptionWord[] {
     if (prev && w.t0 < prev.t1) {
       const nextT0 = prev.t1;
       const nextT1 = Math.max(round3(nextT0 + 0.01), w.t1);
-      out.push({ t0: nextT0, t1: nextT1, text: w.text });
+      out.push(
+        w.brk === true
+          ? { t0: nextT0, t1: nextT1, text: w.text, brk: true }
+          : { t0: nextT0, t1: nextT1, text: w.text }
+      );
     } else {
       out.push(w);
     }
@@ -184,9 +193,10 @@ export function groupCaptionLines(words: readonly CaptionWord[] | undefined): Ca
     const gapSplit = next !== undefined && next.t0 - cur.t1 >= CAPTION_LINE_GAP_SEC;
     const punctSplit = isSentenceEnding(cur.text);
     const lenSplit = lineLen >= CAPTION_LINE_MAX_WORDS;
+    const brkSplit = next !== undefined && next.brk === true;
     const isLast = i === valid.length - 1;
 
-    if (isLast || gapSplit || punctSplit || lenSplit) {
+    if (isLast || gapSplit || punctSplit || lenSplit || brkSplit) {
       const slice = valid.slice(start, i + 1);
       lines.push({
         index: lines.length,
@@ -249,10 +259,26 @@ export function replaceLineText(
       return { ok: false, words: base, error: 'Enter some caption text or remove the line.' };
     }
     const replacement = distributeWordsInRange(tokens, target.t0, target.t1);
+    if (base[target.startWordIndex]?.brk === true && replacement.length > 0) {
+      replacement[0] = withBrkTrue(replacement[0]);
+    }
+    const tail = base.slice(target.endWordIndex);
+    if (tail.length > 0 && replacement.length > 0) {
+      const oldLast = base[target.endWordIndex - 1];
+      const newLast = replacement[replacement.length - 1];
+      if (
+        oldLast &&
+        isSentenceEnding(oldLast.text) &&
+        !isSentenceEnding(newLast.text) &&
+        tail[0].t0 - newLast.t1 < CAPTION_LINE_GAP_SEC
+      ) {
+        tail[0] = withBrkTrue(tail[0]);
+      }
+    }
     const next = sortAndFixOverlaps([
       ...base.slice(0, target.startWordIndex),
       ...replacement,
-      ...base.slice(target.endWordIndex),
+      ...tail,
     ]);
     const check = validateCaptionsOutput(next);
     if (!check.ok) {
@@ -338,7 +364,8 @@ export function retimeCaptionLine(
   lineIndex: number,
   t0: number,
   t1: number,
-  durationSec: number
+  durationSec: number,
+  opts?: { minDurSec?: number }
 ): CaptionWordsResult {
   try {
     const base = words.map(sanitizeWord).filter((w): w is CaptionWord => w !== null);
@@ -356,7 +383,11 @@ export function retimeCaptionLine(
     const maxDur = Math.max(0.01, round3(durationSec));
     const prevEnd = lineIndex > 0 ? lines[lineIndex - 1].t1 : 0;
     const nextStart = lineIndex < lines.length - 1 ? Math.min(maxDur, lines[lineIndex + 1].t0) : maxDur;
-    const minSpan = Math.min(MIN_CAPTION_LINE_SEC, Math.max(0.01, nextStart - prevEnd));
+    const minRule =
+      opts?.minDurSec !== undefined && Number.isFinite(opts.minDurSec) && opts.minDurSec > 0
+        ? opts.minDurSec
+        : MIN_CAPTION_LINE_SEC;
+    const minSpan = Math.min(minRule, Math.max(0.01, nextStart - prevEnd));
     if (nextStart - prevEnd < 0.01) {
       return { ok: false, words: base, error: 'No room to move this caption line.' };
     }
@@ -392,14 +423,19 @@ export function retimeCaptionLine(
         t0: wT0,
         t1: Math.max(round3(wT0 + 0.001), wT1),
         text: slice[i].text,
+        ...(i === 0 || slice[i].brk === true ? { brk: true } : {}),
       });
       cursor = retimed[retimed.length - 1].t1;
     }
 
+    const tail = base.slice(target.endWordIndex);
+    if (tail.length > 0) {
+      tail[0] = withBrkTrue(tail[0]);
+    }
     const next = [
       ...base.slice(0, target.startWordIndex),
       ...retimed,
-      ...base.slice(target.endWordIndex),
+      ...tail,
     ];
     const check = validateCaptionsOutput(next);
     if (!check.ok) {
@@ -408,6 +444,227 @@ export function retimeCaptionLine(
     return { ok: true, words: check.words };
   } catch {
     return { ok: false, words: [...words], error: 'Could not update caption timing.' };
+  }
+}
+
+export function getCaptionTrimBounds(
+  lines: readonly CaptionLine[],
+  lineIndex: number,
+  durationSec: number,
+  minDurSec: number = MIN_CAPTION_TRIM_SEC
+): { minStart: number; maxStart: number; minEnd: number; maxEnd: number } | null {
+  const target = lines[lineIndex];
+  if (!target || !Number.isFinite(durationSec) || durationSec <= 0) return null;
+  const maxDur = round3(durationSec);
+  const prevEnd = lineIndex > 0 ? lines[lineIndex - 1].t1 : 0;
+  const nextStart = lineIndex < lines.length - 1 ? Math.min(maxDur, lines[lineIndex + 1].t0) : maxDur;
+  const safeMinRule = Number.isFinite(minDurSec) && minDurSec > 0 ? minDurSec : MIN_CAPTION_TRIM_SEC;
+  const minSpan = Math.min(safeMinRule, Math.max(0.01, nextStart - prevEnd));
+  return {
+    minStart: round3(prevEnd),
+    maxStart: round3(Math.max(prevEnd, target.t1 - minSpan)),
+    minEnd: round3(Math.min(nextStart, target.t0 + minSpan)),
+    maxEnd: round3(nextStart),
+  };
+}
+
+export function getCaptionMoveBounds(
+  lines: readonly CaptionLine[],
+  lineIndex: number,
+  durationSec: number
+): { minT0: number; maxT0: number; curT0: number; curT1: number; dur: number } | null {
+  const target = lines[lineIndex];
+  if (!target || !Number.isFinite(durationSec) || durationSec <= 0) return null;
+  const maxDur = round3(durationSec);
+  const prevEnd = lineIndex > 0 ? lines[lineIndex - 1].t1 : 0;
+  const nextStart = lineIndex < lines.length - 1 ? Math.min(maxDur, lines[lineIndex + 1].t0) : maxDur;
+  const dur = Math.max(0.01, round3(target.t1 - target.t0));
+  const minT0 = round3(prevEnd);
+  const maxT0 = round3(Math.max(prevEnd, nextStart - dur));
+  return {
+    minT0,
+    maxT0,
+    curT0: round3(target.t0),
+    curT1: round3(target.t1),
+    dur,
+  };
+}
+
+export type CaptionSplitCheck =
+  | { ok: true; splitWordOffset: number }
+  | { ok: false; reason: 'invalid_line' | 'single_word' | 'outside_playhead'; hint: string };
+
+export function canSplitCaptionLine(
+  words: readonly CaptionWord[] | undefined,
+  lineIndex: number | null,
+  playheadTimeSec: number
+): CaptionSplitCheck {
+  if (!words || lineIndex === null || !Number.isInteger(lineIndex) || lineIndex < 0) {
+    return {
+      ok: false,
+      reason: 'invalid_line',
+      hint: 'Select a caption line to split.',
+    };
+  }
+  const base = words.map(sanitizeWord).filter((w): w is CaptionWord => w !== null);
+  const lines = groupCaptionLines(base);
+  const target = lines[lineIndex];
+  if (!target) {
+    return {
+      ok: false,
+      reason: 'invalid_line',
+      hint: 'Select a caption line to split.',
+    };
+  }
+  if (target.wordCount < 2) {
+    return {
+      ok: false,
+      reason: 'single_word',
+      hint: 'This caption has only one word.',
+    };
+  }
+  if (
+    !Number.isFinite(playheadTimeSec) ||
+    playheadTimeSec <= target.t0 + 1e-4 ||
+    playheadTimeSec >= target.t1 - 1e-4
+  ) {
+    return {
+      ok: false,
+      reason: 'outside_playhead',
+      hint: 'Move the playhead inside the caption to split.',
+    };
+  }
+
+  const slice = base.slice(target.startWordIndex, target.endWordIndex);
+  if (slice.length < 2) {
+    return {
+      ok: false,
+      reason: 'single_word',
+      hint: 'This caption has only one word.',
+    };
+  }
+
+  let bestOffset = 1;
+  let bestDist = Infinity;
+  for (let j = 1; j < slice.length; j += 1) {
+    const boundaryT = (slice[j - 1].t1 + slice[j].t0) / 2;
+    const dist = Math.abs(playheadTimeSec - boundaryT);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestOffset = j;
+    }
+  }
+  return { ok: true, splitWordOffset: bestOffset };
+}
+
+export function splitCaptionLine(
+  words: readonly CaptionWord[],
+  lineIndex: number,
+  playheadTimeSec: number
+): CaptionWordsResult {
+  try {
+    const base = words.map(sanitizeWord).filter((w): w is CaptionWord => w !== null);
+    const check = canSplitCaptionLine(base, lineIndex, playheadTimeSec);
+    if (!check.ok) {
+      return { ok: false, words: base, error: check.hint };
+    }
+    const lines = groupCaptionLines(base);
+    const target = lines[lineIndex];
+    if (!target) {
+      return { ok: false, words: base, error: 'That caption line could not be found.' };
+    }
+    const splitIdx = target.startWordIndex + check.splitWordOffset;
+    const next = base.map((w, idx) => {
+      if (
+        idx === target.startWordIndex ||
+        idx === splitIdx ||
+        idx === target.endWordIndex
+      ) {
+        return withBrkTrue(w);
+      }
+      return w;
+    });
+    const validated = validateCaptionsOutput(next);
+    if (!validated.ok) {
+      return { ok: false, words: base, error: validated.error };
+    }
+    return { ok: true, words: validated.words };
+  } catch {
+    return { ok: false, words: [...words], error: 'Could not split caption line.' };
+  }
+}
+
+export function moveCaptionLine(
+  words: readonly CaptionWord[],
+  lineIndex: number,
+  targetT0: number,
+  durationSec: number
+): CaptionWordsResult {
+  try {
+    const base = words.map(sanitizeWord).filter((w): w is CaptionWord => w !== null);
+    if (!Number.isInteger(lineIndex) || lineIndex < 0) {
+      return { ok: false, words: base, error: 'That caption line could not be found.' };
+    }
+    if (!Number.isFinite(targetT0) || !Number.isFinite(durationSec) || durationSec <= 0) {
+      return { ok: false, words: base, error: 'Invalid caption time.' };
+    }
+    const lines = groupCaptionLines(base);
+    const target = lines[lineIndex];
+    if (!target) {
+      return { ok: false, words: base, error: 'That caption line could not be found.' };
+    }
+    const bounds = getCaptionMoveBounds(lines, lineIndex, durationSec);
+    if (!bounds) {
+      return { ok: false, words: base, error: 'Invalid caption time.' };
+    }
+    const maxDur = Math.max(0.01, round3(durationSec));
+    const nextStart = lineIndex < lines.length - 1 ? Math.min(maxDur, lines[lineIndex + 1].t0) : maxDur;
+    if (nextStart - bounds.minT0 < 0.01) {
+      return { ok: false, words: base, error: 'No room to move this caption line.' };
+    }
+
+    const clampedT0 = round3(Math.max(bounds.minT0, Math.min(bounds.maxT0, targetT0)));
+    const delta = clampedT0 - target.t0;
+
+    const slice = base.slice(target.startWordIndex, target.endWordIndex);
+    if (slice.length === 0) {
+      return { ok: false, words: base, error: 'That caption line could not be found.' };
+    }
+
+    const moved: CaptionWord[] = [];
+    let prevWordEnd = bounds.minT0;
+    for (let i = 0; i < slice.length; i += 1) {
+      const remaining = slice.length - i - 1;
+      const maxWordStart = nextStart - remaining * 0.01 - 0.01;
+      const rawStart = i === 0 ? clampedT0 : slice[i].t0 + delta;
+      const wT0 = round3(Math.max(prevWordEnd, Math.min(maxWordStart, rawStart)));
+      const maxWordEnd = nextStart - remaining * 0.01;
+      const wT1 = round3(Math.max(wT0 + 0.01, Math.min(maxWordEnd, slice[i].t1 + delta)));
+      moved.push({
+        t0: wT0,
+        t1: wT1,
+        text: slice[i].text,
+        ...(i === 0 || slice[i].brk === true ? { brk: true } : {}),
+      });
+      prevWordEnd = wT1;
+    }
+
+    const tail = base.slice(target.endWordIndex);
+    if (tail.length > 0) {
+      tail[0] = withBrkTrue(tail[0]);
+    }
+    const next = [
+      ...base.slice(0, target.startWordIndex),
+      ...moved,
+      ...tail,
+    ];
+    const check = validateCaptionsOutput(next);
+    if (!check.ok) {
+      return { ok: false, words: base, error: check.error };
+    }
+    return { ok: true, words: check.words };
+  } catch {
+    return { ok: false, words: [...words], error: 'Could not move caption line.' };
   }
 }
 
@@ -439,10 +696,12 @@ export interface CaptionStylePatch {
 export type CaptionLookResetKey = 'font' | 'anim' | 'outline' | 'box' | 'basic';
 
 export interface CaptionEditOp {
-  op: 'replace' | 'add' | 'remove' | 'retime' | 'style' | 'mode' | 'set_look';
+  op: 'replace' | 'add' | 'remove' | 'retime' | 'split' | 'move' | 'style' | 'mode' | 'set_look';
   lineIndex?: number;
   t0?: number;
   t1?: number;
+  playheadTimeSec?: number;
+  minDurSec?: number;
   text?: string;
   preset?: string;
   style?: CaptionStylePatch;
@@ -673,7 +932,9 @@ export function applyCaptionOps(
       }
       const nextT0 = op.t0 ?? prevLine.t0;
       const nextT1 = op.t1 ?? prevLine.t1;
-      const res = retimeCaptionLine(words, idx, nextT0, nextT1, opts.durationSec);
+      const res = retimeCaptionLine(words, idx, nextT0, nextT1, opts.durationSec, {
+        minDurSec: op.minDurSec,
+      });
       if (!res.ok) return { ok: false, captions: current, error: res.error };
       const afterLines = groupCaptionLines(res.words);
       const afterLine = afterLines[idx];
@@ -687,6 +948,37 @@ export function applyCaptionOps(
       ) {
         redundantCount += 1;
         redundantReason = 'that caption already uses that timing';
+      }
+      words = res.words;
+    } else if (op.op === 'split') {
+      const idx = op.lineIndex ?? -1;
+      const lines = groupCaptionLines(words);
+      const prevLine = lines[idx];
+      const splitAt = op.playheadTimeSec ?? prevLine?.t0 ?? 0;
+      if (firstChangedTime === undefined && prevLine) {
+        firstChangedTime = splitAt;
+      }
+      const res = splitCaptionLine(words, idx, splitAt);
+      if (!res.ok) return { ok: false, captions: current, error: res.error };
+      words = res.words;
+    } else if (op.op === 'move') {
+      const idx = op.lineIndex ?? -1;
+      const lines = groupCaptionLines(words);
+      const prevLine = lines[idx];
+      if (!prevLine) {
+        return { ok: false, captions: current, error: 'That caption line could not be found.' };
+      }
+      const nextT0 = op.t0 ?? prevLine.t0;
+      const res = moveCaptionLine(words, idx, nextT0, opts.durationSec);
+      if (!res.ok) return { ok: false, captions: current, error: res.error };
+      const afterLines = groupCaptionLines(res.words);
+      const afterLine = afterLines[idx];
+      if (firstChangedTime === undefined) {
+        firstChangedTime = afterLine ? afterLine.t0 : prevLine.t0;
+      }
+      if (afterLine && Math.abs(afterLine.t0 - prevLine.t0) < 0.005) {
+        redundantCount += 1;
+        redundantReason = 'that caption is already at that position';
       }
       words = res.words;
     } else if (op.op === 'remove') {

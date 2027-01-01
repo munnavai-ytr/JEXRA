@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronLeft, ChevronRight, Minus, Plus, RotateCcw, Trash2 } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, Minus, Plus, RotateCcw } from 'lucide-react';
 import type { CaptionLook, VideoSpec } from '@/lib/engine';
 import {
   CAPTION_BOXES,
@@ -91,7 +91,7 @@ const BOX_LABELS: Record<CaptionBoxId, string> = {
 };
 
 const TOOL_TITLES: Record<CaptionToolId, string> = {
-  edit: 'Edit',
+  edit: 'Edit text',
   style: 'Style',
   font: 'Font',
   anim: 'Animation',
@@ -124,6 +124,7 @@ interface CaptionToolPanelProps {
   onEditingTextChange?: (editing: boolean) => void;
   onCloseBasic?: () => void;
   onCloseStyleSheet?: () => void;
+  onCloseEditSheet?: () => void;
   isVideoPlaying?: boolean;
   onReplayCaption?: (phase: 'in' | 'out') => void;
   projectLanguage?: string;
@@ -218,6 +219,7 @@ export function CaptionToolPanel({
   onEditingTextChange,
   onCloseBasic,
   onCloseStyleSheet,
+  onCloseEditSheet,
   isVideoPlaying = false,
   onReplayCaption,
   projectLanguage,
@@ -253,33 +255,92 @@ export function CaptionToolPanel({
     key: lineKey,
     value: activeLine?.text ?? '',
   });
+  const [emptyTextWarning, setEmptyTextWarning] = useState<string | null>(null);
+  const [keyboardInsetPx, setKeyboardInsetPx] = useState<number>(0);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const activeLineRef = useRef(activeLine);
+  const editValueRef = useRef('');
+  const skipUnmountCommitRef = useRef(false);
 
   const editValue = draftState.key === lineKey ? draftState.value : (activeLine?.text ?? '');
 
-  const commitLineText = useCallback(() => {
-    if (!activeLine || disabled) return;
-    const trimmed = editValue.replace(/\s+/g, ' ').trim();
-    if (!trimmed || trimmed === activeLine.text) return;
-    onApplyOps(
-      [{ op: 'replace', lineIndex: activeLine.index, text: trimmed }],
-      'Edit caption text',
-      { showToast: false, coalesceKey: `cap_edit_${activeLine.index}` }
-    );
-  }, [activeLine, disabled, editValue, onApplyOps]);
+  useEffect(() => {
+    activeLineRef.current = activeLine;
+  }, [activeLine]);
 
-  const handleDeleteLine = useCallback(() => {
-    if (!activeLine || disabled) return;
-    const nextIdx = Math.max(0, activeLine.index - 1);
-    onApplyOps(
-      [{ op: 'remove', lineIndex: activeLine.index }],
-      'Deleted caption',
-      { showToast: true }
-    );
-    const fallbackLine = lines[nextIdx] && nextIdx !== activeLine.index ? lines[nextIdx] : undefined;
-    if (fallbackLine) {
-      onSelectLine(Math.min(nextIdx, Math.max(0, lines.length - 2)), fallbackLine.t0);
+  useEffect(() => {
+    editValueRef.current = editValue;
+  }, [editValue]);
+
+  useEffect(() => {
+    if (tool !== 'edit') return;
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const maxH = 128;
+    const nextH = Math.max(54, Math.min(maxH, el.scrollHeight));
+    el.style.height = `${nextH}px`;
+  }, [tool, editValue, lineKey]);
+
+  useEffect(() => {
+    if (tool !== 'edit' || typeof window === 'undefined') {
+      return;
     }
-  }, [activeLine, disabled, lines, onApplyOps, onSelectLine]);
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const update = () => {
+      const inset = Math.max(0, Math.round(window.innerHeight - (vv.height + vv.offsetTop)));
+      setKeyboardInsetPx(inset);
+    };
+    update();
+    vv.addEventListener('resize', update);
+    vv.addEventListener('scroll', update);
+    return () => {
+      vv.removeEventListener('resize', update);
+      vv.removeEventListener('scroll', update);
+      setKeyboardInsetPx(0);
+    };
+  }, [tool]);
+
+  const commitLineText = useCallback(
+    (opts?: { silentEmpty?: boolean }): boolean => {
+      const line = activeLineRef.current;
+      if (!line || disabled) return true;
+      const trimmed = editValueRef.current.replace(/\s+/g, ' ').trim();
+      if (!trimmed) {
+        if (!opts?.silentEmpty) {
+          setEmptyTextWarning('Text cannot be empty. Keeping the previous text.');
+          setDraftState({ key: `${line.index}:${line.text}`, value: line.text });
+        }
+        return false;
+      }
+      setEmptyTextWarning(null);
+      if (trimmed === line.text) return true;
+      onApplyOps(
+        [{ op: 'replace', lineIndex: line.index, text: trimmed }],
+        'Edit caption text',
+        { showToast: false }
+      );
+      return true;
+    },
+    [disabled, onApplyOps]
+  );
+
+  // Save pending edit when unmounting the edit sheet
+  const commitOnCloseRef = useRef<() => boolean>(() => true);
+  useEffect(() => {
+    commitOnCloseRef.current = () => commitLineText({ silentEmpty: true });
+  }, [commitLineText]);
+  useEffect(() => {
+    if (tool !== 'edit') return;
+    skipUnmountCommitRef.current = false;
+    return () => {
+      if (!skipUnmountCommitRef.current) {
+        commitOnCloseRef.current();
+      }
+      onEditingTextChange?.(false);
+    };
+  }, [tool, onEditingTextChange]);
 
   const bounds = useMemo(() => {
     if (!activeLine) return null;
@@ -317,7 +378,6 @@ export function CaptionToolPanel({
   const hasPrev = activeLine !== null && activeLine.index > 0;
   const hasNext = activeLine !== null && activeLine.index < lines.length - 1;
 
-  const isSelectedLineScope = tool === 'edit' || tool === 'timing';
   const basicModified = isCaptionBasicModified(currentLook);
   const captionTextForFonts = useMemo(
     () => collectCaptionText(spec.captions.words),
@@ -327,6 +387,121 @@ export function CaptionToolPanel({
     () => detectScriptsInCaptionWords(spec.captions.words, projectLanguage),
     [spec.captions.words, projectLanguage]
   );
+
+  if (tool === 'edit') {
+    const closeSheet = () => {
+      const ok = commitLineText();
+      if (!ok) return;
+      skipUnmountCommitRef.current = true;
+      onEditingTextChange?.(false);
+      textareaRef.current?.blur();
+      onCloseEditSheet?.();
+    };
+
+    return (
+      <div
+        role="region"
+        aria-label="Edit text sheet"
+        style={{
+          bottom: `${keyboardInsetPx}px`,
+          paddingBottom: keyboardInsetPx > 0 ? '8px' : 'env(safe-area-inset-bottom)',
+        }}
+        className="fixed inset-x-0 z-30 rounded-t-[16px] bg-[var(--jx-surface)] border-t border-[var(--jx-border)] flex flex-col overflow-hidden"
+      >
+        <div className="h-11 px-3 border-b border-[var(--jx-border)] flex items-center justify-between gap-2 shrink-0">
+          <h3 className="px-1 text-[14px] font-semibold text-[var(--jx-text)] truncate min-w-0">
+            Edit text
+          </h3>
+          <button
+            type="button"
+            aria-label="Done editing text"
+            onClick={closeSheet}
+            className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl text-[var(--jx-text)] flex items-center justify-center jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] shrink-0"
+          >
+            <Check className="w-5 h-5" strokeWidth={2} />
+          </button>
+        </div>
+
+        <div className="px-3.5 pt-2.5 pb-3 space-y-2">
+          {activeLine ? (
+            <>
+              <textarea
+                ref={textareaRef}
+                rows={2}
+                value={editValue}
+                disabled={disabled}
+                aria-label="Caption text"
+                enterKeyHint="done"
+                autoFocus
+                onFocus={() => onEditingTextChange?.(true)}
+                onBlur={() => onEditingTextChange?.(false)}
+                onChange={(e) => {
+                  if (emptyTextWarning) setEmptyTextWarning(null);
+                  setDraftState({ key: lineKey, value: e.target.value });
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    closeSheet();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    closeSheet();
+                  }
+                }}
+                className="w-full min-h-[54px] max-h-[128px] px-3 py-2 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[16px] leading-snug text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] resize-none overflow-y-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+              />
+
+              {emptyTextWarning && (
+                <p role="alert" className="text-[12px] text-[var(--jx-accent)] leading-snug">
+                  {emptyTextWarning}
+                </p>
+              )}
+
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={disabled || !hasPrev}
+                  aria-label="Previous line"
+                  onClick={() => {
+                    if (!hasPrev || !activeLine) return;
+                    if (!commitLineText()) return;
+                    const target = lines[activeLine.index - 1];
+                    if (target) onSelectLine(target.index, target.t0);
+                  }}
+                  className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text)] flex items-center justify-center disabled:opacity-35 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] shrink-0"
+                >
+                  <ChevronLeft className="w-5 h-5" strokeWidth={1.75} />
+                </button>
+
+                <span className="text-[13px] font-medium text-[var(--jx-text-2)] tabular-nums whitespace-nowrap">
+                  Line {activeLine.index + 1} of {lines.length}
+                </span>
+
+                <button
+                  type="button"
+                  disabled={disabled || !hasNext}
+                  aria-label="Next line"
+                  onClick={() => {
+                    if (!hasNext || !activeLine) return;
+                    if (!commitLineText()) return;
+                    const target = lines[activeLine.index + 1];
+                    if (target) onSelectLine(target.index, target.t0);
+                  }}
+                  className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text)] flex items-center justify-center disabled:opacity-35 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] shrink-0"
+                >
+                  <ChevronRight className="w-5 h-5" strokeWidth={1.75} />
+                </button>
+              </div>
+            </>
+          ) : (
+            <p className="text-[13px] text-[var(--jx-text-3)] py-2">
+              No caption line selected.
+            </p>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   if (tool === 'font') {
     return (
@@ -617,83 +792,14 @@ export function CaptionToolPanel({
           {TOOL_TITLES[tool]}
         </h3>
         <span className="text-[11px] text-[var(--jx-text-3)] whitespace-nowrap shrink-0">
-          {isSelectedLineScope ? 'Selected line' : 'All captions'}
+          {tool === 'timing' ? 'Selected line' : 'All captions'}
         </span>
       </div>
 
-      {tool === 'edit' && (
-        <div className="space-y-2">
-          {activeLine && (
-            <>
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={editValue}
-                  disabled={disabled}
-                  aria-label="Selected caption text"
-                  enterKeyHint="done"
-                  onFocus={() => onEditingTextChange?.(true)}
-                  onChange={(e) => setDraftState({ key: lineKey, value: e.target.value })}
-                  onBlur={() => {
-                    onEditingTextChange?.(false);
-                    commitLineText();
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      (e.currentTarget as HTMLInputElement).blur();
-                    }
-                  }}
-                  className="flex-1 min-w-0 min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[14px] text-[var(--jx-text)] placeholder:text-[var(--jx-text-3)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-                />
-                <button
-                  type="button"
-                  disabled={disabled}
-                  onClick={handleDeleteLine}
-                  aria-label="Delete line"
-                  className="shrink-0 w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[#EF4444] flex items-center justify-center disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-                >
-                  <Trash2 className="w-4 h-4" strokeWidth={1.75} />
-                </button>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={disabled || !hasPrev}
-                  onClick={() => {
-                    if (!hasPrev || !activeLine) return;
-                    const target = lines[activeLine.index - 1];
-                    if (target) onSelectLine(target.index, target.t0);
-                  }}
-                  className="flex-1 min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[12.5px] font-medium text-[var(--jx-text)] inline-flex items-center justify-center gap-1 disabled:opacity-35 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-                >
-                  <ChevronLeft className="w-4 h-4" strokeWidth={1.75} />
-                  <span>Previous line</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={disabled || !hasNext}
-                  onClick={() => {
-                    if (!hasNext || !activeLine) return;
-                    const target = lines[activeLine.index + 1];
-                    if (target) onSelectLine(target.index, target.t0);
-                  }}
-                  className="flex-1 min-h-[44px] px-3 rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[12.5px] font-medium text-[var(--jx-text)] inline-flex items-center justify-center gap-1 disabled:opacity-35 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
-                >
-                  <span>Next line</span>
-                  <ChevronRight className="w-4 h-4" strokeWidth={1.75} />
-                </button>
-              </div>
-            </>
-          )}
-
-          {showResetNotice && (
-            <p className="text-[11px] text-[var(--jx-text-3)] leading-snug">
-              If you re-sync or regenerate the voice later, manual caption edits may reset.
-            </p>
-          )}
-        </div>
+      {showResetNotice && tool === 'timing' && (
+        <p className="text-[11px] text-[var(--jx-text-3)] leading-snug">
+          If you re-sync or regenerate the voice later, manual caption edits may reset.
+        </p>
       )}
 
       {tool === 'style' && (

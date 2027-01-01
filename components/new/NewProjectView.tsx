@@ -75,6 +75,7 @@ import {
   type ChangeLogKind,
   type ChangePlan,
   type ClarifyTurn,
+  type EditCaptionOp,
   type EditChatEvent,
   type EditHistoryBuffer,
   type EditIntent,
@@ -88,6 +89,12 @@ import {
   type ClipOp,
   type ClipOpResult,
 } from '@/lib/editor/clipOps';
+import {
+  applyVoiceClipOp,
+  type VoiceClipOp,
+  type VoiceClipOpResult,
+} from '@/lib/editor/voiceClipOps';
+import { getSpecDurationSec } from '@/lib/editor/timeline';
 import {
   buildConnectSettingsUrl,
   buildNewProjectResumeUrl,
@@ -1413,6 +1420,7 @@ export function NewProjectView() {
           t0: Math.max(0, w.t0 - off),
           t1: Math.max(0.001, w.t1 - off),
           text: w.text,
+          ...(w.brk === true ? { brk: true } : {}),
         }));
       }
       const decoded = await decodeVoiceFile(record.blob);
@@ -2914,6 +2922,7 @@ export function NewProjectView() {
             t0: Math.max(0, w.t0 - off),
             t1: Math.max(0.001, w.t1 - off),
             text: w.text,
+            ...(w.brk === true ? { brk: true } : {}),
           }));
           const decoded = await decodeVoiceFile(rec.blob);
           setVoicePeaks(decoded.ok ? decoded.peaks : null);
@@ -3750,6 +3759,7 @@ export function NewProjectView() {
           t0: Math.max(0, w.t0 - off),
           t1: Math.max(0.001, w.t1 - off),
           text: w.text,
+          ...(w.brk === true ? { brk: true } : {}),
         }));
       }
 
@@ -3951,7 +3961,7 @@ export function NewProjectView() {
 
   const handleApplyCaptionOpsQuiet = useCallback(
     (
-      ops: CaptionEditOp[],
+      ops: EditCaptionOp[],
       summary: string,
       opts?: { showToast?: boolean; coalesceKey?: string; seek?: boolean }
     ) => {
@@ -3989,6 +3999,149 @@ export function NewProjectView() {
     [state.plan, buildCurrentChangePlanState, handleApplyChangeSheet]
   );
 
+  const handleApplyManualCaptionOps = useCallback(
+    (
+      ops: CaptionEditOp[],
+      summary: string,
+      opts?: { showToast?: boolean; coalesceKey?: string; seek?: boolean }
+    ) => {
+      if (
+        redoing ||
+        restoringHistory ||
+        voiceProcessingStage !== null ||
+        changeSheet?.phase === 'routing' ||
+        changeSheet?.phase === 'applying'
+      ) {
+        return;
+      }
+      const startSpec = builtSpecRef.current;
+      const startPlan = state.plan;
+      if (!startSpec || !startPlan || ops.length === 0) return;
+
+      const durationSec = Math.max(
+        startSpec.meta.durationSec,
+        getSpecDurationSec(startSpec)
+      );
+      const res = applyCaptionOps(startSpec.captions, ops, { durationSec });
+      if (!res.ok) {
+        addToast({
+          type: 'error',
+          title: res.error || 'Could not update captions.',
+        });
+        return;
+      }
+      if ((res.redundantCount ?? 0) >= ops.length) {
+        return;
+      }
+
+      const nextSpec: VideoSpec = {
+        ...startSpec,
+        captions: res.captions,
+      };
+
+      const nowMs = Date.now();
+      const coalesceKey = opts?.coalesceKey;
+      const coalesceHit =
+        Boolean(coalesceKey) &&
+        editHistoryRef.current.entries.length > 0 &&
+        shouldCoalesceUndo(
+          lastUndoCoalesceRef.current?.key,
+          lastUndoCoalesceRef.current?.atMs,
+          coalesceKey ?? '',
+          nowMs
+        );
+
+      let pushedUndo = false;
+      if (coalesceHit && coalesceKey) {
+        lastUndoCoalesceRef.current = { key: coalesceKey, atMs: nowMs };
+        const clearedRedo = clearEditRedoStack(editHistoryRef.current);
+        if (clearedRedo !== editHistoryRef.current) {
+          editHistoryRef.current = clearedRedo;
+          setEditHistory(clearedRedo);
+        }
+      } else {
+        const snapRes = pushEditSnapshot(editHistoryRef.current, {
+          label: summary || 'Edit captions',
+          plan: startPlan,
+          spec: startSpec,
+          buildMeta: buildMetaRef.current ?? buildMeta,
+          changeLog: changeLogRef.current,
+          voiceRef: {
+            mode: fromPlanVoice(startPlan.needs.voice),
+            assetId: startSpec.audio.voice?.assetId,
+            aiVoiceSpeed,
+          },
+        });
+        if (snapRes.pushed) {
+          editHistoryRef.current = snapRes.buffer;
+          setEditHistory(snapRes.buffer);
+          pushedUndo = true;
+          lastUndoCoalesceRef.current = coalesceKey
+            ? { key: coalesceKey, atMs: nowMs }
+            : null;
+        } else if (snapRes.skippedReason === 'snapshot_too_large') {
+          addToast({
+            type: 'warning',
+            title: 'Undo skipped (project data is over 3 MB)',
+          });
+        }
+      }
+
+      if (nextSpec.audio.voice) {
+        const off = nextSpec.audio.voice.offsetSec;
+        voiceBaseWordsRef.current = (nextSpec.captions.words ?? []).map((w) => ({
+          t0: Math.max(0, w.t0 - off),
+          t1: Math.max(0.001, w.t1 - off),
+          text: w.text,
+          ...(w.brk === true ? { brk: true } : {}),
+        }));
+      }
+
+      builtSpecRef.current = nextSpec;
+      setBuiltSpec(nextSpec);
+      pendingClipSaveRef.current = {
+        spec: nextSpec,
+        meta: buildMetaRef.current ?? buildMeta,
+      };
+      if (clipSaveTimerRef.current !== null) {
+        window.clearTimeout(clipSaveTimerRef.current);
+      }
+      clipSaveTimerRef.current = window.setTimeout(() => {
+        clipSaveTimerRef.current = null;
+        const pending = pendingClipSaveRef.current;
+        pendingClipSaveRef.current = null;
+        if (pending) {
+          void persistVoiceProject(pending.spec, pending.meta);
+        }
+      }, 400);
+
+      if (opts?.showToast) {
+        addToast({
+          type: 'success',
+          title: summary || 'Updated captions',
+          ...(pushedUndo
+            ? {
+                actionLabel: 'Undo',
+                onAction: () => void handleUndoLastEdit(),
+              }
+            : {}),
+        });
+      }
+    },
+    [
+      redoing,
+      restoringHistory,
+      voiceProcessingStage,
+      changeSheet?.phase,
+      state.plan,
+      buildMeta,
+      aiVoiceSpeed,
+      persistVoiceProject,
+      addToast,
+      handleUndoLastEdit,
+    ]
+  );
+
   const handleApplyClipOps = useCallback(
     (op: ClipOp): ClipOpResult | null => {
       if (
@@ -4005,6 +4158,83 @@ export function NewProjectView() {
       if (!startSpec || !startPlan) return null;
 
       const result = applyClipOp(startSpec, op);
+      if (!result) return null;
+
+      const snapRes = pushEditSnapshot(editHistoryRef.current, {
+        label: result.label,
+        plan: startPlan,
+        spec: startSpec,
+        buildMeta: buildMetaRef.current ?? buildMeta,
+        changeLog: changeLogRef.current,
+        voiceRef: {
+          mode: fromPlanVoice(startPlan.needs.voice),
+          assetId: startSpec.audio.voice?.assetId,
+          aiVoiceSpeed,
+        },
+      });
+      if (snapRes.pushed) {
+        editHistoryRef.current = snapRes.buffer;
+        setEditHistory(snapRes.buffer);
+        lastUndoCoalesceRef.current = null;
+      } else if (snapRes.skippedReason === 'snapshot_too_large') {
+        addToast({
+          type: 'warning',
+          title: 'Undo skipped (project data is over 3 MB)',
+        });
+      }
+
+      builtSpecRef.current = result.spec;
+      setBuiltSpec(result.spec);
+      pendingClipSaveRef.current = {
+        spec: result.spec,
+        meta: buildMetaRef.current ?? buildMeta,
+      };
+      if (clipSaveTimerRef.current !== null) {
+        window.clearTimeout(clipSaveTimerRef.current);
+      }
+      clipSaveTimerRef.current = window.setTimeout(() => {
+        clipSaveTimerRef.current = null;
+        const pending = pendingClipSaveRef.current;
+        pendingClipSaveRef.current = null;
+        if (pending) {
+          void persistVoiceProject(pending.spec, pending.meta);
+        }
+      }, 400);
+      return result;
+    },
+    [
+      redoing,
+      restoringHistory,
+      voiceProcessingStage,
+      changeSheet?.phase,
+      state.plan,
+      buildMeta,
+      aiVoiceSpeed,
+      persistVoiceProject,
+      addToast,
+    ]
+  );
+
+  const handleApplyVoiceClipOp = useCallback(
+    (
+      op: VoiceClipOp,
+      maxTimelineSec: number,
+      voiceDurationSec?: number
+    ): VoiceClipOpResult | null => {
+      if (
+        redoing ||
+        restoringHistory ||
+        voiceProcessingStage !== null ||
+        changeSheet?.phase === 'routing' ||
+        changeSheet?.phase === 'applying'
+      ) {
+        return null;
+      }
+      const startSpec = builtSpecRef.current;
+      const startPlan = state.plan;
+      if (!startSpec || !startPlan) return null;
+
+      const result = applyVoiceClipOp(startSpec, op, maxTimelineSec, voiceDurationSec);
       if (!result) return null;
 
       const snapRes = pushEditSnapshot(editHistoryRef.current, {
@@ -4936,8 +5166,9 @@ export function NewProjectView() {
           onAskAiEdit={(text, fixContext, recentTurns) =>
             void handleAskAiEdit(text, undefined, fixContext, recentTurns)
           }
-          onApplyCaptionOps={handleApplyCaptionOpsQuiet}
+          onApplyCaptionOps={handleApplyManualCaptionOps}
           onApplyClipOps={handleApplyClipOps}
+          onApplyVoiceClipOp={handleApplyVoiceClipOp}
           onBeforeExport={flushPendingClipPersist}
           onCloseChangeSheet={handleCloseChangeSheet}
           onCancelChangeSheet={handleCancelChangeSheet}

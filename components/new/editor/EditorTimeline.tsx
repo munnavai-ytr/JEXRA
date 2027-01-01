@@ -13,8 +13,23 @@ import { Blend, Columns2, Film, Mic, Subtitles } from 'lucide-react';
 import type { VideoSpec } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import { clampFadeSec, fadeGainAt } from '@/lib/engine/voice';
-import type { ChangeLogEntry } from '@/lib/edit';
+import {
+  getCaptionMoveBounds,
+  getCaptionTrimBounds,
+  groupCaptionLines,
+  MIN_CAPTION_TRIM_SEC,
+  moveCaptionLine,
+  retimeCaptionLine,
+  type ChangeLogEntry,
+} from '@/lib/edit';
 import { getClipTrimBounds } from '@/lib/editor/clipOps';
+import {
+  getEffectiveVoiceClips,
+  getVoiceClipMoveBounds,
+  getVoiceClipTrimBounds,
+  MIN_VOICE_CLIP_SEC,
+  resolveVoiceFileDuration,
+} from '@/lib/editor/voiceClipOps';
 import {
   buildCaptionChips,
   buildClipBlocks,
@@ -63,6 +78,7 @@ interface EditorTimelineProps {
   durationSec: number;
   selectedSceneIndex: number;
   selectedClipId?: string | null;
+  selectedCaptionLine?: number | null;
   initialTimeSec: number;
   thumbnails: Record<string, string>;
   thumbnailsEnabled: boolean;
@@ -79,9 +95,33 @@ interface EditorTimelineProps {
   onTrimClip?: (clipId: string, nextIn: number, nextOut: number) => boolean;
   onPreviewTrimEdge?: (sceneIndex: number, localSec: number) => void;
   onMoveClip?: (clipId: string, toIndex: number) => void;
-  onSelectCaption?: (lineIndex: number, t0: number) => void;
+  onSelectCaption?: (lineIndex: number, t0: number, t1: number) => void;
+  onClearSelectedCaption?: () => void;
+  onTrimCaption?: (lineIndex: number, nextT0: number, nextT1: number) => boolean;
+  onMoveCaption?: (lineIndex: number, nextT0: number) => boolean;
+  onPreviewCaptionSpec?: (overrideSpec: VideoSpec | null, atTimeSec?: number) => void;
+  selectedVoiceClipId?: string | null;
+  onSelectVoiceClip?: (voiceClipId: string) => void;
+  onClearSelectedVoiceClip?: () => void;
+  onTrimVoiceClip?: (voiceClipId: string, nextIn: number, nextOut: number) => boolean;
+  onMoveVoiceClip?: (voiceClipId: string, nextAt: number) => boolean;
   onMarkerClick?: (mark: TimelineEditMark) => void;
   disabled?: boolean;
+}
+
+function slicePeaksForRange(
+  peaks: Float32Array | null,
+  fileDurSec: number,
+  inSec: number,
+  outSec: number
+): Float32Array | null {
+  if (!peaks || peaks.length === 0) return null;
+  if (!Number.isFinite(fileDurSec) || fileDurSec <= 0) return peaks;
+  const startRatio = Math.max(0, Math.min(1, inSec / fileDurSec));
+  const endRatio = Math.max(startRatio, Math.min(1, outSec / fileDurSec));
+  const startIdx = Math.floor(startRatio * peaks.length);
+  const endIdx = Math.min(peaks.length, Math.max(startIdx + 1, Math.ceil(endRatio * peaks.length)));
+  return peaks.subarray(startIdx, endIdx);
 }
 
 function computeTrimHandleRects(
@@ -141,7 +181,11 @@ type GestureState =
       focusTimeSec: number;
     }
   | { mode: 'trimming' }
-  | { mode: 'reordering' };
+  | { mode: 'reordering' }
+  | { mode: 'caption_trimming' }
+  | { mode: 'caption_moving' }
+  | { mode: 'voice_trimming' }
+  | { mode: 'voice_moving' };
 
 function pointerDistance(
   a: { x: number; y: number },
@@ -259,6 +303,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       durationSec,
       selectedSceneIndex,
       selectedClipId = null,
+      selectedCaptionLine,
       initialTimeSec,
       thumbnails,
       thumbnailsEnabled,
@@ -276,6 +321,15 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       onPreviewTrimEdge,
       onMoveClip,
       onSelectCaption,
+      onClearSelectedCaption,
+      onTrimCaption,
+      onMoveCaption,
+      onPreviewCaptionSpec,
+      selectedVoiceClipId = null,
+      onSelectVoiceClip,
+      onClearSelectedVoiceClip,
+      onTrimVoiceClip,
+      onMoveVoiceClip,
       onMarkerClick,
       disabled = false,
     },
@@ -284,13 +338,33 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
     const viewportRef = useRef<HTMLDivElement | null>(null);
     const contentRef = useRef<HTMLDivElement | null>(null);
     const clipElMapRef = useRef<Map<string, HTMLButtonElement>>(new Map());
+    const capChipElMapRef = useRef<Map<number, HTMLButtonElement>>(new Map());
+    const voiceElMapRef = useRef<Map<string, HTMLButtonElement>>(new Map());
     const leftHandleElRef = useRef<HTMLButtonElement | null>(null);
     const rightHandleElRef = useRef<HTMLButtonElement | null>(null);
     const trimDurBadgeRef = useRef<HTMLSpanElement | null>(null);
+    const capLeftHandleElRef = useRef<HTMLButtonElement | null>(null);
+    const capRightHandleElRef = useRef<HTMLButtonElement | null>(null);
+    const capTrimDurBadgeRef = useRef<HTMLSpanElement | null>(null);
+    const voiceLeftHandleElRef = useRef<HTMLButtonElement | null>(null);
+    const voiceRightHandleElRef = useRef<HTMLButtonElement | null>(null);
+    const voiceTrimDurBadgeRef = useRef<HTMLSpanElement | null>(null);
 
     const [viewportWidth, setViewportWidth] = useState(332);
     const [pxPerSec, setPxPerSec] = useState(EDITOR_DEFAULT_PX_PER_SEC);
-    const [selectedCaptionKey, setSelectedCaptionKey] = useState<string | null>(null);
+    const [internalSelectedCaptionLine, setInternalSelectedCaptionLine] = useState<number | null>(
+      null
+    );
+    const activeCaptionLine =
+      selectedCaptionLine !== undefined ? selectedCaptionLine : internalSelectedCaptionLine;
+    const [movingCaptionState, setMovingCaptionState] = useState<{
+      lineIndex: number;
+      pointerId: number;
+    } | null>(null);
+    const [movingVoiceState, setMovingVoiceState] = useState<{
+      voiceClipId: string;
+      pointerId: number;
+    } | null>(null);
     const [reorderState, setReorderState] = useState<{
       clipId: string;
       fromIndex: number;
@@ -333,6 +407,98 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
     } | null>(null);
     const trimRafRef = useRef<number | null>(null);
     const pendingTrimEdgeRef = useRef<number | null>(null);
+
+    const capTrimDragRef = useRef<{
+      pointerId: number;
+      lineIndex: number;
+      edge: 'left' | 'right';
+      startX: number;
+      startT0: number;
+      startT1: number;
+      minStart: number;
+      maxStart: number;
+      minEnd: number;
+      maxEnd: number;
+      startLeftPx: number;
+      startWidthPx: number;
+      latestT0: number;
+      latestT1: number;
+      lastPreviewTs: number;
+    } | null>(null);
+    const capTrimRafRef = useRef<number | null>(null);
+    const pendingCapTrimPreviewRef = useRef<{ t0: number; t1: number; atTime: number } | null>(
+      null
+    );
+
+    const capLongPressTimerRef = useRef<number | null>(null);
+    const capLongPressCandidateRef = useRef<{
+      pointerId: number;
+      lineIndex: number;
+      startX: number;
+      startY: number;
+      startT0: number;
+      startT1: number;
+      dur: number;
+      minT0: number;
+      maxT0: number;
+    } | null>(null);
+    const capMoveDragRef = useRef<{
+      pointerId: number;
+      lineIndex: number;
+      startX: number;
+      startT0: number;
+      dur: number;
+      minT0: number;
+      maxT0: number;
+      startLeftPx: number;
+      widthPx: number;
+      latestT0: number;
+      lastPreviewTs: number;
+    } | null>(null);
+    const capMoveRafRef = useRef<number | null>(null);
+    const pendingCapMovePreviewRef = useRef<{ t0: number; atTime: number } | null>(null);
+
+    const voiceTrimDragRef = useRef<{
+      pointerId: number;
+      voiceClipId: string;
+      edge: 'left' | 'right';
+      startX: number;
+      startIn: number;
+      startOut: number;
+      startAt: number;
+      minIn: number;
+      maxOut: number;
+      startLeftPx: number;
+      startWidthPx: number;
+      latestIn: number;
+      latestOut: number;
+    } | null>(null);
+    const voiceTrimRafRef = useRef<number | null>(null);
+
+    const voiceLongPressTimerRef = useRef<number | null>(null);
+    const voiceLongPressCandidateRef = useRef<{
+      pointerId: number;
+      voiceClipId: string;
+      startX: number;
+      startY: number;
+      startAt: number;
+      dur: number;
+      minAt: number;
+      maxAt: number;
+    } | null>(null);
+    const voiceMoveDragRef = useRef<{
+      pointerId: number;
+      voiceClipId: string;
+      startX: number;
+      startAt: number;
+      dur: number;
+      minAt: number;
+      maxAt: number;
+      startLeftPx: number;
+      widthPx: number;
+      latestAt: number;
+    } | null>(null);
+    const voiceMoveRafRef = useRef<number | null>(null);
 
     const longPressTimerRef = useRef<number | null>(null);
     const longPressCandidateRef = useRef<{
@@ -405,6 +571,22 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       longPressCandidateRef.current = null;
     }, []);
 
+    const cancelCapLongPress = useCallback(() => {
+      if (capLongPressTimerRef.current !== null) {
+        window.clearTimeout(capLongPressTimerRef.current);
+        capLongPressTimerRef.current = null;
+      }
+      capLongPressCandidateRef.current = null;
+    }, []);
+
+    const cancelVoiceLongPress = useCallback(() => {
+      if (voiceLongPressTimerRef.current !== null) {
+        window.clearTimeout(voiceLongPressTimerRef.current);
+        voiceLongPressTimerRef.current = null;
+      }
+      voiceLongPressCandidateRef.current = null;
+    }, []);
+
     const cancelReorderAutoScroll = useCallback(() => {
       if (reorderAutoScrollRafRef.current !== null) {
         window.cancelAnimationFrame(reorderAutoScrollRafRef.current);
@@ -416,10 +598,28 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       return () => {
         cancelFling(false);
         cancelLongPress();
+        cancelCapLongPress();
+        cancelVoiceLongPress();
         cancelReorderAutoScroll();
         if (trimRafRef.current !== null) {
           window.cancelAnimationFrame(trimRafRef.current);
           trimRafRef.current = null;
+        }
+        if (capTrimRafRef.current !== null) {
+          window.cancelAnimationFrame(capTrimRafRef.current);
+          capTrimRafRef.current = null;
+        }
+        if (capMoveRafRef.current !== null) {
+          window.cancelAnimationFrame(capMoveRafRef.current);
+          capMoveRafRef.current = null;
+        }
+        if (voiceTrimRafRef.current !== null) {
+          window.cancelAnimationFrame(voiceTrimRafRef.current);
+          voiceTrimRafRef.current = null;
+        }
+        if (voiceMoveRafRef.current !== null) {
+          window.cancelAnimationFrame(voiceMoveRafRef.current);
+          voiceMoveRafRef.current = null;
         }
         if (seekRafRef.current !== null) {
           window.cancelAnimationFrame(seekRafRef.current);
@@ -430,7 +630,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
           suppressResetTimerRef.current = null;
         }
       };
-    }, [cancelFling, cancelLongPress, cancelReorderAutoScroll]);
+    }, [cancelFling, cancelLongPress, cancelCapLongPress, cancelVoiceLongPress, cancelReorderAutoScroll]);
 
     const halfVw = viewportWidth / 2;
     const baseDur = useMemo(() => {
@@ -475,7 +675,24 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       }
       return map;
     }, [spec.scenes]);
+    const captionLines = useMemo(
+      () => groupCaptionLines(spec.captions.words),
+      [spec.captions.words]
+    );
     const captionChips = useMemo(() => buildCaptionChips(spec), [spec]);
+    const effectiveVoiceFileDur = useMemo(() => {
+      const resolved = resolveVoiceFileDuration(spec, voiceDurationSec);
+      return resolved > 0 ? resolved : baseDur;
+    }, [spec, voiceDurationSec, baseDur]);
+    const voicePieces = useMemo(
+      () => getEffectiveVoiceClips(spec, effectiveVoiceFileDur),
+      [spec, effectiveVoiceFileDur]
+    );
+    const hasVoiceAttached = Boolean(spec.audio.voice);
+    const allVoiceDeleted =
+      hasVoiceAttached &&
+      spec.edit?.voiceClips !== undefined &&
+      spec.edit.voiceClips.length === 0;
     const editMarks = useMemo(
       () => buildEditMarks(changeLog, safeDur),
       [changeLog, safeDur]
@@ -901,13 +1118,795 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       }
     };
 
+    const applyCapTrimDomFrame = useCallback(() => {
+      capTrimRafRef.current = null;
+      const drag = capTrimDragRef.current;
+      if (!drag) return;
+      const chipEl = capChipElMapRef.current.get(drag.lineIndex);
+      const pps = ppsRef.current;
+      const dur = Math.max(0.01, drag.latestT1 - drag.latestT0);
+      const wPx = Math.max(24, dur * pps - 2);
+      const leftPx =
+        drag.edge === 'left'
+          ? drag.startLeftPx + (drag.latestT0 - drag.startT0) * pps
+          : drag.startLeftPx;
+
+      if (chipEl) {
+        chipEl.style.left = `${leftPx}px`;
+        chipEl.style.width = `${wPx}px`;
+      }
+      const handleRects = computeTrimHandleRects(leftPx, wPx);
+      if (capLeftHandleElRef.current) {
+        capLeftHandleElRef.current.style.left = `${handleRects.leftX}px`;
+        capLeftHandleElRef.current.style.width = `${handleRects.width}px`;
+      }
+      if (capRightHandleElRef.current) {
+        capRightHandleElRef.current.style.left = `${handleRects.rightX}px`;
+        capRightHandleElRef.current.style.width = `${handleRects.width}px`;
+      }
+      if (capTrimDurBadgeRef.current) {
+        capTrimDurBadgeRef.current.textContent = `${dur.toFixed(1)}s`;
+        capTrimDurBadgeRef.current.style.left = `${leftPx + wPx / 2}px`;
+        capTrimDurBadgeRef.current.style.opacity = '1';
+      }
+
+      const previewReq = pendingCapTrimPreviewRef.current;
+      if (previewReq && onPreviewCaptionSpec) {
+        const now = performance.now();
+        if (now - drag.lastPreviewTs >= SEEK_INTERVAL_MS) {
+          drag.lastPreviewTs = now;
+          pendingCapTrimPreviewRef.current = null;
+          const res = retimeCaptionLine(
+            spec.captions.words ?? [],
+            drag.lineIndex,
+            previewReq.t0,
+            previewReq.t1,
+            baseDur,
+            { minDurSec: MIN_CAPTION_TRIM_SEC }
+          );
+          if (res.ok) {
+            onPreviewCaptionSpec(
+              {
+                ...spec,
+                captions: {
+                  ...spec.captions,
+                  words: res.words,
+                },
+              },
+              previewReq.atTime
+            );
+          }
+        }
+      }
+    }, [baseDur, onPreviewCaptionSpec, spec]);
+
+    const handleCaptionTrimPointerDown = (
+      e: React.PointerEvent<HTMLButtonElement>,
+      chip: (typeof captionChips)[number],
+      edge: 'left' | 'right'
+    ) => {
+      if (disabled || reorderStateRef.current || capMoveDragRef.current) return;
+      const bounds = getCaptionTrimBounds(captionLines, chip.index, baseDur, MIN_CAPTION_TRIM_SEC);
+      if (!bounds) return;
+
+      e.stopPropagation();
+      e.preventDefault();
+      cancelFling();
+      cancelLongPress();
+      cancelCapLongPress();
+      onRequestPause();
+      onInteractingChange?.(true);
+      suppressClickRef.current = true;
+      gestureRef.current = { mode: 'caption_trimming' };
+
+      try {
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+      } catch {
+        // Ignore unsupported pointer capture
+      }
+
+      const pps = ppsRef.current;
+      const startLeftPx = chip.t0 * pps;
+      const startWidthPx = Math.max(24, chip.dur * pps - 2);
+
+      capTrimDragRef.current = {
+        pointerId: e.pointerId,
+        lineIndex: chip.index,
+        edge,
+        startX: e.clientX,
+        startT0: chip.t0,
+        startT1: chip.t1,
+        minStart: bounds.minStart,
+        maxStart: bounds.maxStart,
+        minEnd: bounds.minEnd,
+        maxEnd: bounds.maxEnd,
+        startLeftPx,
+        startWidthPx,
+        latestT0: chip.t0,
+        latestT1: chip.t1,
+        lastPreviewTs: 0,
+      };
+      const edgeT =
+        edge === 'left'
+          ? chip.t0 + Math.min(0.02, chip.dur * 0.2)
+          : Math.max(chip.t0, chip.t1 - Math.min(0.02, chip.dur * 0.2));
+      pendingCapTrimPreviewRef.current = {
+        t0: chip.t0,
+        t1: chip.t1,
+        atTime: edgeT,
+      };
+      if (capTrimDurBadgeRef.current) {
+        capTrimDurBadgeRef.current.textContent = `${(chip.t1 - chip.t0).toFixed(1)}s`;
+        capTrimDurBadgeRef.current.style.left = `${startLeftPx + startWidthPx / 2}px`;
+        capTrimDurBadgeRef.current.style.opacity = '1';
+      }
+      onPreviewCaptionSpec?.(spec, edgeT);
+    };
+
+    const handleCaptionTrimPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+      const drag = capTrimDragRef.current;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      e.stopPropagation();
+      e.preventDefault();
+
+      const dx = e.clientX - drag.startX;
+      const dt = dx / Math.max(1, ppsRef.current);
+      if (drag.edge === 'left') {
+        const raw = drag.startT0 + dt;
+        drag.latestT0 = Math.max(drag.minStart, Math.min(drag.maxStart, raw));
+        pendingCapTrimPreviewRef.current = {
+          t0: drag.latestT0,
+          t1: drag.latestT1,
+          atTime: Math.min(
+            Math.max(drag.latestT0, drag.latestT1 - 0.02),
+            drag.latestT0 + 0.02
+          ),
+        };
+      } else {
+        const raw = drag.startT1 + dt;
+        drag.latestT1 = Math.max(drag.minEnd, Math.min(drag.maxEnd, raw));
+        pendingCapTrimPreviewRef.current = {
+          t0: drag.latestT0,
+          t1: drag.latestT1,
+          atTime: Math.max(drag.latestT0, drag.latestT1 - 0.02),
+        };
+      }
+
+      if (capTrimRafRef.current === null) {
+        capTrimRafRef.current = window.requestAnimationFrame(applyCapTrimDomFrame);
+      }
+    };
+
+    const finishCaptionTrim = (
+      e: React.PointerEvent<HTMLButtonElement>,
+      cancelled: boolean
+    ) => {
+      const drag = capTrimDragRef.current;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      e.stopPropagation();
+      e.preventDefault();
+
+      if (capTrimRafRef.current !== null) {
+        window.cancelAnimationFrame(capTrimRafRef.current);
+        capTrimRafRef.current = null;
+      }
+      pendingCapTrimPreviewRef.current = null;
+      capTrimDragRef.current = null;
+
+      try {
+        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+          e.currentTarget.releasePointerCapture?.(e.pointerId);
+        }
+      } catch {
+        // Ignore unsupported pointer capture
+      }
+
+      const chipEl = capChipElMapRef.current.get(drag.lineIndex);
+      if (chipEl) {
+        chipEl.style.left = `${drag.startLeftPx}px`;
+        chipEl.style.width = `${drag.startWidthPx}px`;
+      }
+      const restoreRects = computeTrimHandleRects(drag.startLeftPx, drag.startWidthPx);
+      if (capLeftHandleElRef.current) {
+        capLeftHandleElRef.current.style.left = `${restoreRects.leftX}px`;
+        capLeftHandleElRef.current.style.width = `${restoreRects.width}px`;
+      }
+      if (capRightHandleElRef.current) {
+        capRightHandleElRef.current.style.left = `${restoreRects.rightX}px`;
+        capRightHandleElRef.current.style.width = `${restoreRects.width}px`;
+      }
+      if (capTrimDurBadgeRef.current) {
+        capTrimDurBadgeRef.current.style.opacity = '0';
+      }
+
+      gestureRef.current = { mode: 'idle' };
+      onInteractingChange?.(false);
+      scheduleClearSuppressClick(60);
+
+      if (cancelled) {
+        onPreviewCaptionSpec?.(null, lastTimeRef.current);
+        return;
+      }
+
+      const changed =
+        Math.abs(drag.latestT0 - drag.startT0) >= 0.005 ||
+        Math.abs(drag.latestT1 - drag.startT1) >= 0.005;
+      if (!changed) {
+        onPreviewCaptionSpec?.(null, lastTimeRef.current);
+        return;
+      }
+
+      const applied = onTrimCaption?.(drag.lineIndex, drag.latestT0, drag.latestT1) ?? false;
+      if (!applied) {
+        onPreviewCaptionSpec?.(null, lastTimeRef.current);
+      }
+    };
+
+    const applyCapMoveDomFrame = useCallback(() => {
+      capMoveRafRef.current = null;
+      const drag = capMoveDragRef.current;
+      if (!drag) return;
+      const chipEl = capChipElMapRef.current.get(drag.lineIndex);
+      const pps = ppsRef.current;
+      const leftPx = drag.latestT0 * pps;
+
+      if (chipEl) {
+        chipEl.style.left = `${leftPx}px`;
+      }
+      if (capTrimDurBadgeRef.current) {
+        capTrimDurBadgeRef.current.textContent = `${drag.latestT0.toFixed(1)}s`;
+        capTrimDurBadgeRef.current.style.left = `${leftPx + drag.widthPx / 2}px`;
+        capTrimDurBadgeRef.current.style.opacity = '1';
+      }
+
+      const previewReq = pendingCapMovePreviewRef.current;
+      if (previewReq && onPreviewCaptionSpec) {
+        const now = performance.now();
+        if (now - drag.lastPreviewTs >= SEEK_INTERVAL_MS) {
+          drag.lastPreviewTs = now;
+          pendingCapMovePreviewRef.current = null;
+          const res = moveCaptionLine(
+            spec.captions.words ?? [],
+            drag.lineIndex,
+            previewReq.t0,
+            baseDur
+          );
+          if (res.ok) {
+            onPreviewCaptionSpec(
+              {
+                ...spec,
+                captions: {
+                  ...spec.captions,
+                  words: res.words,
+                },
+              },
+              previewReq.atTime
+            );
+          }
+        }
+      }
+    }, [baseDur, onPreviewCaptionSpec, spec]);
+
+    const movingCaptionPointerId = movingCaptionState?.pointerId ?? null;
+    useEffect(() => {
+      if (movingCaptionPointerId === null) return;
+      const activePointerId = movingCaptionPointerId;
+
+      const onWinMove = (e: PointerEvent) => {
+        if (e.pointerId !== activePointerId) return;
+        const drag = capMoveDragRef.current;
+        if (!drag) return;
+        const dx = e.clientX - drag.startX;
+        const dt = dx / Math.max(1, ppsRef.current);
+        drag.latestT0 = Math.max(drag.minT0, Math.min(drag.maxT0, drag.startT0 + dt));
+        pendingCapMovePreviewRef.current = {
+          t0: drag.latestT0,
+          atTime: drag.latestT0 + Math.min(0.1, drag.dur * 0.5),
+        };
+        if (capMoveRafRef.current === null) {
+          capMoveRafRef.current = window.requestAnimationFrame(applyCapMoveDomFrame);
+        }
+      };
+
+      const finish = (e: PointerEvent, cancelled: boolean) => {
+        if (e.pointerId !== activePointerId) return;
+        const drag = capMoveDragRef.current;
+        if (capMoveRafRef.current !== null) {
+          window.cancelAnimationFrame(capMoveRafRef.current);
+          capMoveRafRef.current = null;
+        }
+        pendingCapMovePreviewRef.current = null;
+        capMoveDragRef.current = null;
+        setMovingCaptionState(null);
+        gestureRef.current = { mode: 'idle' };
+        onInteractingChange?.(false);
+        scheduleClearSuppressClick(80);
+
+        if (drag) {
+          const chipEl = capChipElMapRef.current.get(drag.lineIndex);
+          if (chipEl) {
+            chipEl.style.left = `${drag.startLeftPx}px`;
+          }
+        }
+        if (capTrimDurBadgeRef.current) {
+          capTrimDurBadgeRef.current.style.opacity = '0';
+        }
+
+        if (cancelled || !drag) {
+          onPreviewCaptionSpec?.(null, lastTimeRef.current);
+          return;
+        }
+
+        if (Math.abs(drag.latestT0 - drag.startT0) < 0.005) {
+          onPreviewCaptionSpec?.(null, lastTimeRef.current);
+          return;
+        }
+
+        const applied = onMoveCaption?.(drag.lineIndex, drag.latestT0) ?? false;
+        if (!applied) {
+          onPreviewCaptionSpec?.(null, lastTimeRef.current);
+        }
+      };
+
+      const onWinUp = (e: PointerEvent) => finish(e, false);
+      const onWinCancel = (e: PointerEvent) => finish(e, true);
+
+      window.addEventListener('pointermove', onWinMove);
+      window.addEventListener('pointerup', onWinUp);
+      window.addEventListener('pointercancel', onWinCancel);
+      return () => {
+        window.removeEventListener('pointermove', onWinMove);
+        window.removeEventListener('pointerup', onWinUp);
+        window.removeEventListener('pointercancel', onWinCancel);
+      };
+    }, [
+      movingCaptionPointerId,
+      applyCapMoveDomFrame,
+      onInteractingChange,
+      onMoveCaption,
+      onPreviewCaptionSpec,
+      scheduleClearSuppressClick,
+    ]);
+
+    const applyVoiceTrimDomFrame = useCallback(() => {
+      voiceTrimRafRef.current = null;
+      const drag = voiceTrimDragRef.current;
+      if (!drag) return;
+      const el = voiceElMapRef.current.get(drag.voiceClipId);
+      const pps = ppsRef.current;
+      const dur = Math.max(MIN_VOICE_CLIP_SEC, drag.latestOut - drag.latestIn);
+      const wPx = Math.max(16, dur * pps - 1);
+      const leftPx =
+        drag.edge === 'left'
+          ? drag.startLeftPx + (drag.latestIn - drag.startIn) * pps
+          : drag.startLeftPx;
+
+      if (el) {
+        el.style.left = `${leftPx}px`;
+        el.style.width = `${wPx}px`;
+      }
+      const handleRects = computeTrimHandleRects(leftPx, wPx);
+      if (voiceLeftHandleElRef.current) {
+        voiceLeftHandleElRef.current.style.left = `${handleRects.leftX}px`;
+        voiceLeftHandleElRef.current.style.width = `${handleRects.width}px`;
+      }
+      if (voiceRightHandleElRef.current) {
+        voiceRightHandleElRef.current.style.left = `${handleRects.rightX}px`;
+        voiceRightHandleElRef.current.style.width = `${handleRects.width}px`;
+      }
+      if (voiceTrimDurBadgeRef.current) {
+        voiceTrimDurBadgeRef.current.textContent = `${dur.toFixed(1)}s`;
+        voiceTrimDurBadgeRef.current.style.left = `${leftPx + wPx / 2}px`;
+        voiceTrimDurBadgeRef.current.style.opacity = '1';
+      }
+    }, []);
+
+    const handleVoiceTrimPointerDown = (
+      e: React.PointerEvent<HTMLButtonElement>,
+      piece: (typeof voicePieces)[number],
+      edge: 'left' | 'right'
+    ) => {
+      if (
+        disabled ||
+        reorderStateRef.current ||
+        trimDragRef.current ||
+        capTrimDragRef.current ||
+        capMoveDragRef.current ||
+        voiceMoveDragRef.current
+      ) {
+        return;
+      }
+      const bounds = getVoiceClipTrimBounds(spec, piece.id, effectiveVoiceFileDur);
+      if (!bounds) return;
+
+      e.stopPropagation();
+      e.preventDefault();
+      cancelFling();
+      cancelLongPress();
+      cancelCapLongPress();
+      cancelVoiceLongPress();
+      onRequestPause();
+      onInteractingChange?.(true);
+      suppressClickRef.current = true;
+      gestureRef.current = { mode: 'voice_trimming' };
+
+      try {
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+      } catch {
+        // Ignore unsupported pointer capture
+      }
+
+      const pps = ppsRef.current;
+      const startLeftPx = (piece.at + voiceOffsetSec) * pps;
+      const startWidthPx = Math.max(16, (piece.out - piece.in) * pps - 1);
+
+      voiceTrimDragRef.current = {
+        pointerId: e.pointerId,
+        voiceClipId: piece.id,
+        edge,
+        startX: e.clientX,
+        startIn: bounds.curIn,
+        startOut: bounds.curOut,
+        startAt: bounds.curAt,
+        minIn: bounds.minIn,
+        maxOut: bounds.maxOut,
+        startLeftPx,
+        startWidthPx,
+        latestIn: bounds.curIn,
+        latestOut: bounds.curOut,
+      };
+      if (voiceTrimDurBadgeRef.current) {
+        voiceTrimDurBadgeRef.current.textContent = `${bounds.dur.toFixed(1)}s`;
+        voiceTrimDurBadgeRef.current.style.left = `${startLeftPx + startWidthPx / 2}px`;
+        voiceTrimDurBadgeRef.current.style.opacity = '1';
+      }
+    };
+
+    const handleVoiceTrimPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+      const drag = voiceTrimDragRef.current;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      e.stopPropagation();
+      e.preventDefault();
+
+      const dx = e.clientX - drag.startX;
+      const dt = dx / Math.max(1, ppsRef.current);
+      if (drag.edge === 'left') {
+        const raw = drag.startIn + dt;
+        const maxIn = Math.max(drag.minIn, drag.startOut - MIN_VOICE_CLIP_SEC);
+        drag.latestIn = Math.max(drag.minIn, Math.min(maxIn, raw));
+      } else {
+        const raw = drag.startOut + dt;
+        const minOut = Math.min(drag.maxOut, drag.startIn + MIN_VOICE_CLIP_SEC);
+        drag.latestOut = Math.max(minOut, Math.min(drag.maxOut, raw));
+      }
+
+      if (voiceTrimRafRef.current === null) {
+        voiceTrimRafRef.current = window.requestAnimationFrame(applyVoiceTrimDomFrame);
+      }
+    };
+
+    const finishVoiceTrim = (
+      e: React.PointerEvent<HTMLButtonElement>,
+      cancelled: boolean
+    ) => {
+      const drag = voiceTrimDragRef.current;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      e.stopPropagation();
+      e.preventDefault();
+
+      if (voiceTrimRafRef.current !== null) {
+        window.cancelAnimationFrame(voiceTrimRafRef.current);
+        voiceTrimRafRef.current = null;
+      }
+      voiceTrimDragRef.current = null;
+
+      try {
+        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+          e.currentTarget.releasePointerCapture?.(e.pointerId);
+        }
+      } catch {
+        // Ignore unsupported pointer capture
+      }
+
+      const el = voiceElMapRef.current.get(drag.voiceClipId);
+      if (el) {
+        el.style.left = `${drag.startLeftPx}px`;
+        el.style.width = `${drag.startWidthPx}px`;
+      }
+      const restoreRects = computeTrimHandleRects(drag.startLeftPx, drag.startWidthPx);
+      if (voiceLeftHandleElRef.current) {
+        voiceLeftHandleElRef.current.style.left = `${restoreRects.leftX}px`;
+        voiceLeftHandleElRef.current.style.width = `${restoreRects.width}px`;
+      }
+      if (voiceRightHandleElRef.current) {
+        voiceRightHandleElRef.current.style.left = `${restoreRects.rightX}px`;
+        voiceRightHandleElRef.current.style.width = `${restoreRects.width}px`;
+      }
+      if (voiceTrimDurBadgeRef.current) {
+        voiceTrimDurBadgeRef.current.style.opacity = '0';
+      }
+
+      gestureRef.current = { mode: 'idle' };
+      onInteractingChange?.(false);
+      scheduleClearSuppressClick(60);
+
+      if (cancelled) return;
+      const changed =
+        Math.abs(drag.latestIn - drag.startIn) >= 0.005 ||
+        Math.abs(drag.latestOut - drag.startOut) >= 0.005;
+      if (!changed) return;
+      onTrimVoiceClip?.(drag.voiceClipId, drag.latestIn, drag.latestOut);
+    };
+
+    const applyVoiceMoveDomFrame = useCallback(() => {
+      voiceMoveRafRef.current = null;
+      const drag = voiceMoveDragRef.current;
+      if (!drag) return;
+      const el = voiceElMapRef.current.get(drag.voiceClipId);
+      const pps = ppsRef.current;
+      const leftPx = (drag.latestAt + voiceOffsetSec) * pps;
+      if (el) {
+        el.style.left = `${leftPx}px`;
+      }
+      if (voiceTrimDurBadgeRef.current) {
+        voiceTrimDurBadgeRef.current.textContent = `${Math.max(0, drag.latestAt + voiceOffsetSec).toFixed(1)}s`;
+        voiceTrimDurBadgeRef.current.style.left = `${leftPx + drag.widthPx / 2}px`;
+        voiceTrimDurBadgeRef.current.style.opacity = '1';
+      }
+    }, [voiceOffsetSec]);
+
+    const movingVoicePointerId = movingVoiceState?.pointerId ?? null;
+    useEffect(() => {
+      if (movingVoicePointerId === null) return;
+      const activePointerId = movingVoicePointerId;
+
+      const onWinMove = (e: PointerEvent) => {
+        if (e.pointerId !== activePointerId) return;
+        const drag = voiceMoveDragRef.current;
+        if (!drag) return;
+        const dx = e.clientX - drag.startX;
+        const dt = dx / Math.max(1, ppsRef.current);
+        drag.latestAt = Math.max(drag.minAt, Math.min(drag.maxAt, drag.startAt + dt));
+        if (voiceMoveRafRef.current === null) {
+          voiceMoveRafRef.current = window.requestAnimationFrame(applyVoiceMoveDomFrame);
+        }
+      };
+
+      const finish = (e: PointerEvent, cancelled: boolean) => {
+        if (e.pointerId !== activePointerId) return;
+        const drag = voiceMoveDragRef.current;
+        if (voiceMoveRafRef.current !== null) {
+          window.cancelAnimationFrame(voiceMoveRafRef.current);
+          voiceMoveRafRef.current = null;
+        }
+        voiceMoveDragRef.current = null;
+        setMovingVoiceState(null);
+        gestureRef.current = { mode: 'idle' };
+        onInteractingChange?.(false);
+        scheduleClearSuppressClick(80);
+
+        if (drag) {
+          const el = voiceElMapRef.current.get(drag.voiceClipId);
+          if (el) {
+            el.style.left = `${drag.startLeftPx}px`;
+          }
+        }
+        if (voiceTrimDurBadgeRef.current) {
+          voiceTrimDurBadgeRef.current.style.opacity = '0';
+        }
+
+        if (cancelled || !drag) return;
+        if (Math.abs(drag.latestAt - drag.startAt) < 0.005) return;
+        onMoveVoiceClip?.(drag.voiceClipId, drag.latestAt);
+      };
+
+      const onWinUp = (e: PointerEvent) => finish(e, false);
+      const onWinCancel = (e: PointerEvent) => finish(e, true);
+
+      window.addEventListener('pointermove', onWinMove);
+      window.addEventListener('pointerup', onWinUp);
+      window.addEventListener('pointercancel', onWinCancel);
+      return () => {
+        window.removeEventListener('pointermove', onWinMove);
+        window.removeEventListener('pointerup', onWinUp);
+        window.removeEventListener('pointercancel', onWinCancel);
+      };
+    }, [
+      movingVoicePointerId,
+      applyVoiceMoveDomFrame,
+      onInteractingChange,
+      onMoveVoiceClip,
+      scheduleClearSuppressClick,
+    ]);
+
+    const handleVoiceClipPointerDown = (
+      e: React.PointerEvent<HTMLButtonElement>,
+      piece: (typeof voicePieces)[number]
+    ) => {
+      if (
+        disabled ||
+        reorderStateRef.current ||
+        trimDragRef.current ||
+        capTrimDragRef.current ||
+        capMoveDragRef.current ||
+        voiceTrimDragRef.current ||
+        voiceMoveDragRef.current
+      ) {
+        return;
+      }
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      cancelLongPress();
+      cancelCapLongPress();
+      cancelVoiceLongPress();
+
+      const maxSpan = Math.max(baseDur, effectiveVoiceFileDur, piece.at + (piece.out - piece.in));
+      const bounds = getVoiceClipMoveBounds(spec, piece.id, maxSpan, effectiveVoiceFileDur);
+      if (!bounds) return;
+
+      const candidate = {
+        pointerId: e.pointerId,
+        voiceClipId: piece.id,
+        startX: e.clientX,
+        startY: e.clientY,
+        startAt: bounds.curAt,
+        dur: bounds.dur,
+        minAt: bounds.minAt,
+        maxAt: bounds.maxAt,
+      };
+      voiceLongPressCandidateRef.current = candidate;
+
+      voiceLongPressTimerRef.current = window.setTimeout(() => {
+        voiceLongPressTimerRef.current = null;
+        const c = voiceLongPressCandidateRef.current;
+        if (
+          !c ||
+          c.pointerId !== candidate.pointerId ||
+          trimDragRef.current ||
+          capTrimDragRef.current ||
+          voiceTrimDragRef.current ||
+          reorderStateRef.current
+        ) {
+          return;
+        }
+        if (pointersRef.current.size > 1) return;
+
+        voiceLongPressCandidateRef.current = null;
+        cancelFling();
+        onRequestPause();
+        onInteractingChange?.(true);
+        suppressClickRef.current = true;
+        gestureRef.current = { mode: 'voice_moving' };
+        triggerVibrate();
+        onSelectVoiceClip?.(c.voiceClipId);
+
+        const pps = ppsRef.current;
+        const startLeftPx = (c.startAt + voiceOffsetSec) * pps;
+        const widthPx = Math.max(16, c.dur * pps - 1);
+        voiceMoveDragRef.current = {
+          pointerId: c.pointerId,
+          voiceClipId: c.voiceClipId,
+          startX: c.startX,
+          startAt: c.startAt,
+          dur: c.dur,
+          minAt: c.minAt,
+          maxAt: c.maxAt,
+          startLeftPx,
+          widthPx,
+          latestAt: c.startAt,
+        };
+        if (voiceTrimDurBadgeRef.current) {
+          voiceTrimDurBadgeRef.current.textContent = `${Math.max(0, c.startAt + voiceOffsetSec).toFixed(1)}s`;
+          voiceTrimDurBadgeRef.current.style.left = `${startLeftPx + widthPx / 2}px`;
+          voiceTrimDurBadgeRef.current.style.opacity = '1';
+        }
+        setMovingVoiceState({ voiceClipId: c.voiceClipId, pointerId: c.pointerId });
+      }, REORDER_LONG_PRESS_MS);
+    };
+
+    const handleCaptionPointerDown = (
+      e: React.PointerEvent<HTMLButtonElement>,
+      chip: (typeof captionChips)[number]
+    ) => {
+      if (
+        disabled ||
+        reorderStateRef.current ||
+        trimDragRef.current ||
+        capTrimDragRef.current ||
+        capMoveDragRef.current ||
+        voiceTrimDragRef.current ||
+        voiceMoveDragRef.current
+      ) {
+        return;
+      }
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      cancelLongPress();
+      cancelCapLongPress();
+      cancelVoiceLongPress();
+
+      const bounds = getCaptionMoveBounds(captionLines, chip.index, baseDur);
+      if (!bounds) return;
+
+      const candidate = {
+        pointerId: e.pointerId,
+        lineIndex: chip.index,
+        startX: e.clientX,
+        startY: e.clientY,
+        startT0: chip.t0,
+        startT1: chip.t1,
+        dur: bounds.dur,
+        minT0: bounds.minT0,
+        maxT0: bounds.maxT0,
+      };
+      capLongPressCandidateRef.current = candidate;
+
+      capLongPressTimerRef.current = window.setTimeout(() => {
+        capLongPressTimerRef.current = null;
+        const c = capLongPressCandidateRef.current;
+        if (
+          !c ||
+          c.pointerId !== candidate.pointerId ||
+          trimDragRef.current ||
+          capTrimDragRef.current ||
+          reorderStateRef.current
+        ) {
+          return;
+        }
+        if (pointersRef.current.size > 1) return;
+
+        capLongPressCandidateRef.current = null;
+        cancelFling();
+        onRequestPause();
+        onInteractingChange?.(true);
+        suppressClickRef.current = true;
+        gestureRef.current = { mode: 'caption_moving' };
+        triggerVibrate();
+        setInternalSelectedCaptionLine(c.lineIndex);
+        onSelectCaption?.(c.lineIndex, c.startT0, c.startT1);
+
+        const pps = ppsRef.current;
+        const startLeftPx = c.startT0 * pps;
+        const widthPx = Math.max(24, (c.startT1 - c.startT0) * pps - 2);
+        capMoveDragRef.current = {
+          pointerId: c.pointerId,
+          lineIndex: c.lineIndex,
+          startX: c.startX,
+          startT0: c.startT0,
+          dur: c.dur,
+          minT0: c.minT0,
+          maxT0: c.maxT0,
+          startLeftPx,
+          widthPx,
+          latestT0: c.startT0,
+          lastPreviewTs: 0,
+        };
+        if (capTrimDurBadgeRef.current) {
+          capTrimDurBadgeRef.current.textContent = `${c.startT0.toFixed(1)}s`;
+          capTrimDurBadgeRef.current.style.left = `${startLeftPx + widthPx / 2}px`;
+          capTrimDurBadgeRef.current.style.opacity = '1';
+        }
+        setMovingCaptionState({ lineIndex: c.lineIndex, pointerId: c.pointerId });
+      }, REORDER_LONG_PRESS_MS);
+    };
+
     const handleClipPointerDown = (
       e: React.PointerEvent<HTMLButtonElement>,
       block: (typeof clipBlocks)[number]
     ) => {
-      if (disabled || reorderStateRef.current || trimDragRef.current) return;
+      if (
+        disabled ||
+        reorderStateRef.current ||
+        trimDragRef.current ||
+        capTrimDragRef.current ||
+        capMoveDragRef.current ||
+        voiceTrimDragRef.current ||
+        voiceMoveDragRef.current
+      ) {
+        return;
+      }
       if (e.pointerType === 'mouse' && e.button !== 0) return;
       cancelLongPress();
+      cancelCapLongPress();
+      cancelVoiceLongPress();
 
       const candidate = {
         pointerId: e.pointerId,
@@ -964,7 +1963,14 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
     };
 
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-      if (gestureRef.current.mode === 'trimming' || gestureRef.current.mode === 'reordering') {
+      if (
+        gestureRef.current.mode === 'trimming' ||
+        gestureRef.current.mode === 'reordering' ||
+        gestureRef.current.mode === 'caption_trimming' ||
+        gestureRef.current.mode === 'caption_moving' ||
+        gestureRef.current.mode === 'voice_trimming' ||
+        gestureRef.current.mode === 'voice_moving'
+      ) {
         return;
       }
       cancelFling(true);
@@ -972,6 +1978,8 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
 
       if (pointersRef.current.size === 2) {
         cancelLongPress();
+        cancelCapLongPress();
+        cancelVoiceLongPress();
         const pts = Array.from(pointersRef.current.values());
         suppressClickRef.current = true;
         onRequestPause();
@@ -1001,7 +2009,14 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
     };
 
     const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-      if (gestureRef.current.mode === 'trimming' || gestureRef.current.mode === 'reordering') {
+      if (
+        gestureRef.current.mode === 'trimming' ||
+        gestureRef.current.mode === 'reordering' ||
+        gestureRef.current.mode === 'caption_trimming' ||
+        gestureRef.current.mode === 'caption_moving' ||
+        gestureRef.current.mode === 'voice_trimming' ||
+        gestureRef.current.mode === 'voice_moving'
+      ) {
         return;
       }
       if (!pointersRef.current.has(e.pointerId)) return;
@@ -1011,6 +2026,18 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       if (lp && lp.pointerId === e.pointerId) {
         if (Math.hypot(e.clientX - lp.startX, e.clientY - lp.startY) > REORDER_CANCEL_MOVE_PX) {
           cancelLongPress();
+        }
+      }
+      const clp = capLongPressCandidateRef.current;
+      if (clp && clp.pointerId === e.pointerId) {
+        if (Math.hypot(e.clientX - clp.startX, e.clientY - clp.startY) > REORDER_CANCEL_MOVE_PX) {
+          cancelCapLongPress();
+        }
+      }
+      const vlp = voiceLongPressCandidateRef.current;
+      if (vlp && vlp.pointerId === e.pointerId) {
+        if (Math.hypot(e.clientX - vlp.startX, e.clientY - vlp.startY) > REORDER_CANCEL_MOVE_PX) {
+          cancelVoiceLongPress();
         }
       }
 
@@ -1036,6 +2063,8 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
         const dy = e.clientY - g.startY;
         if (isHorizontalDrag(dx, dy, EDITOR_DRAG_THRESHOLD_PX)) {
           cancelLongPress();
+          cancelCapLongPress();
+          cancelVoiceLongPress();
           try {
             e.currentTarget.setPointerCapture?.(e.pointerId);
           } catch {
@@ -1088,8 +2117,25 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       if (lp && lp.pointerId === e.pointerId) {
         cancelLongPress();
       }
+      const clp = capLongPressCandidateRef.current;
+      if (clp && clp.pointerId === e.pointerId) {
+        cancelCapLongPress();
+      }
+      const vlp = voiceLongPressCandidateRef.current;
+      if (vlp && vlp.pointerId === e.pointerId) {
+        cancelVoiceLongPress();
+      }
       const g = gestureRef.current;
-      if (g.mode === 'trimming' || g.mode === 'reordering') return;
+      if (
+        g.mode === 'trimming' ||
+        g.mode === 'reordering' ||
+        g.mode === 'caption_trimming' ||
+        g.mode === 'caption_moving' ||
+        g.mode === 'voice_trimming' ||
+        g.mode === 'voice_moving'
+      ) {
+        return;
+      }
 
       if (g.mode === 'pinching' && pointersRef.current.size < 2) {
         gestureRef.current = { mode: 'idle' };
@@ -1142,8 +2188,10 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       if (target?.closest('[data-tl-button="true"]')) {
         return;
       }
-      setSelectedCaptionKey(null);
+      setInternalSelectedCaptionLine(null);
+      onClearSelectedCaption?.();
       onClearSelectedClip?.();
+      onClearSelectedVoiceClip?.();
     };
 
     const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
@@ -1542,49 +2590,282 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                     const key = `${chip.index}-${chip.t0}`;
                     const leftPx = chip.t0 * pxPerSec;
                     const wPx = Math.max(24, chip.dur * pxPerSec - 2);
-                    const selected = selectedCaptionKey === key;
+                    const selected = activeCaptionLine === chip.index;
+                    const isMoving = movingCaptionState?.lineIndex === chip.index;
                     return (
                       <button
                         key={key}
+                        ref={(el) => {
+                          if (el) capChipElMapRef.current.set(chip.index, el);
+                          else capChipElMapRef.current.delete(chip.index);
+                        }}
                         type="button"
                         data-tl-button="true"
+                        onPointerDown={(e) => handleCaptionPointerDown(e, chip)}
                         onClick={(e) => {
                           e.stopPropagation();
-                          setSelectedCaptionKey(key);
-                          onSelectCaption?.(chip.index, chip.t0);
+                          triggerVibrate();
+                          setInternalSelectedCaptionLine(chip.index);
+                          onSelectCaption?.(chip.index, chip.t0, chip.t1);
                         }}
                         aria-pressed={selected}
                         style={{
                           left: `${leftPx}px`,
                           width: `${wPx}px`,
                           backgroundColor: '#2B2214',
-                          borderColor: selected
-                            ? 'var(--jx-accent)'
-                            : 'rgba(227,166,63,0.35)',
+                          borderColor:
+                            selected || isMoving
+                              ? 'var(--jx-accent)'
+                              : 'rgba(227,166,63,0.35)',
                         }}
                         className={`absolute inset-y-0 rounded-[6px] px-2 text-[10.5px] text-[#F3DDAE] truncate text-left flex items-center jx-clip-ring ${
-                          selected ? 'border-[1.5px] z-10' : 'border'
+                          isMoving
+                            ? reducedMotion
+                              ? 'border-[2px] z-20 -translate-y-0.5'
+                              : 'border-[2px] z-20 -translate-y-1 shadow-lg'
+                            : selected
+                              ? 'border-[2px] z-10'
+                              : 'border'
                         }`}
                       >
                         {chip.text}
                       </button>
                     );
                   })}
+
+                  {/* Selected caption trim handles (12px wide visual pill, 44px touch target, max 10px outward) */}
+                  {!reorderState &&
+                    !disabled &&
+                    movingCaptionState === null &&
+                    activeCaptionLine !== null &&
+                    (() => {
+                      const sel = captionChips.find((c) => c.index === activeCaptionLine);
+                      if (!sel) return null;
+                      const leftPx = sel.t0 * pxPerSec;
+                      const wPx = Math.max(24, sel.dur * pxPerSec - 2);
+                      const handleRects = computeTrimHandleRects(leftPx, wPx);
+                      return (
+                        <>
+                          <button
+                            ref={capLeftHandleElRef}
+                            type="button"
+                            data-tl-button="true"
+                            data-tl-cap-handle="left"
+                            aria-label={`Trim start of caption ${sel.index + 1}`}
+                            onPointerDown={(e) => handleCaptionTrimPointerDown(e, sel, 'left')}
+                            onPointerMove={handleCaptionTrimPointerMove}
+                            onPointerUp={(e) => finishCaptionTrim(e, false)}
+                            onPointerCancel={(e) => finishCaptionTrim(e, true)}
+                            style={{ left: `${handleRects.leftX}px`, width: `${handleRects.width}px` }}
+                            className="absolute inset-y-0 min-h-[44px] flex items-center justify-start pl-[10px] z-30 touch-none cursor-ew-resize focus-visible:outline-none"
+                          >
+                            <span className="pointer-events-none w-3 shrink-0 h-full rounded-l-[6px] bg-[var(--jx-accent)] flex items-center justify-center">
+                              <span className="w-[2px] h-3.5 rounded-full bg-[var(--jx-on-accent)]" />
+                            </span>
+                          </button>
+
+                          <button
+                            ref={capRightHandleElRef}
+                            type="button"
+                            data-tl-button="true"
+                            data-tl-cap-handle="right"
+                            aria-label={`Trim end of caption ${sel.index + 1}`}
+                            onPointerDown={(e) => handleCaptionTrimPointerDown(e, sel, 'right')}
+                            onPointerMove={handleCaptionTrimPointerMove}
+                            onPointerUp={(e) => finishCaptionTrim(e, false)}
+                            onPointerCancel={(e) => finishCaptionTrim(e, true)}
+                            style={{ left: `${handleRects.rightX}px`, width: `${handleRects.width}px` }}
+                            className="absolute inset-y-0 min-h-[44px] flex items-center justify-end pr-[10px] z-30 touch-none cursor-ew-resize focus-visible:outline-none"
+                          >
+                            <span className="pointer-events-none w-3 shrink-0 h-full rounded-r-[6px] bg-[var(--jx-accent)] flex items-center justify-center">
+                              <span className="w-[2px] h-3.5 rounded-full bg-[var(--jx-on-accent)]" />
+                            </span>
+                          </button>
+                        </>
+                      );
+                    })()}
+
+                  <span
+                    ref={capTrimDurBadgeRef}
+                    aria-hidden="true"
+                    style={{ opacity: 0 }}
+                    className="pointer-events-none absolute -top-6 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[10px] font-mono font-bold tabular-nums leading-none whitespace-nowrap z-30"
+                  />
                 </div>
 
                 {/* Voice track (full base length) */}
                 <div
-                  className="relative rounded-[6px] overflow-hidden flex items-center"
+                  className="relative rounded-[6px]"
                   style={{
                     height: `${voiceH}px`,
                     width: `${fullTrackW}px`,
-                    backgroundColor: '#0E2523',
+                    backgroundColor: '#0A1A18',
                   }}
                 >
-                  {voicePeaks && voicePeaks.length > 0 ? (
+                  {hasVoiceAttached && voicePieces.length > 0 ? (
+                    <>
+                      {voicePieces.map((piece) => {
+                        const dur = Math.max(0.01, piece.out - piece.in);
+                        const leftPx = (piece.at + voiceOffsetSec) * pxPerSec;
+                        const wPx = Math.max(16, dur * pxPerSec - 1);
+                        const selected = selectedVoiceClipId === piece.id;
+                        const isMoving = movingVoiceState?.voiceClipId === piece.id;
+                        const piecePeaks = slicePeaksForRange(
+                          voicePeaks,
+                          effectiveVoiceFileDur,
+                          piece.in,
+                          piece.out
+                        );
+                        const hasFade =
+                          clampFadeSec(voiceFadeInSec) > 0 || clampFadeSec(voiceFadeOutSec) > 0;
+                        return (
+                          <button
+                            key={piece.id}
+                            ref={(el) => {
+                              if (el) voiceElMapRef.current.set(piece.id, el);
+                              else voiceElMapRef.current.delete(piece.id);
+                            }}
+                            type="button"
+                            data-tl-button="true"
+                            aria-label={`Voice piece from ${Math.max(0, piece.at + voiceOffsetSec).toFixed(1)}s`}
+                            aria-pressed={selected}
+                            onPointerDown={(e) => handleVoiceClipPointerDown(e, piece)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              triggerVibrate();
+                              onSelectVoiceClip?.(piece.id);
+                            }}
+                            style={{
+                              left: `${leftPx}px`,
+                              width: `${wPx}px`,
+                              backgroundColor: '#0E2523',
+                              borderColor:
+                                selected || isMoving
+                                  ? 'var(--jx-accent)'
+                                  : 'rgba(52, 209, 191, 0.35)',
+                            }}
+                            className={`absolute inset-y-0 rounded-[6px] overflow-hidden flex items-center text-left jx-clip-ring ${
+                              isMoving
+                                ? reducedMotion
+                                  ? 'border-[2px] z-20 -translate-y-0.5'
+                                  : 'border-[2px] z-20 -translate-y-1 shadow-lg'
+                                : selected
+                                  ? 'border-[2px] z-10'
+                                  : 'border'
+                            }`}
+                          >
+                            {piecePeaks && piecePeaks.length > 0 ? (
+                              <div className="pointer-events-none relative w-full h-full flex items-center">
+                                <WaveformCanvas
+                                  peaks={piecePeaks}
+                                  durationSec={dur}
+                                  heightClass="h-8"
+                                  color="#34D1BF"
+                                  transparent
+                                  thinBars
+                                />
+                                {hasFade && (
+                                  <div
+                                    aria-hidden="true"
+                                    className="pointer-events-none absolute inset-y-0"
+                                    style={{ left: `${-piece.in * pxPerSec}px` }}
+                                  >
+                                    <VoiceFadeOverlay
+                                      widthPx={effectiveVoiceFileDur * pxPerSec}
+                                      heightPx={voiceH}
+                                      durationSec={effectiveVoiceFileDur}
+                                      fadeInSec={voiceFadeInSec}
+                                      fadeOutSec={voiceFadeOutSec}
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="px-1.5 text-[10px] text-white/60 truncate">
+                                Voice
+                              </span>
+                            )}
+                            <span className="pointer-events-none absolute left-1.5 top-0.5 text-[9.5px] font-medium text-white/70 leading-none">
+                              Voice
+                            </span>
+                          </button>
+                        );
+                      })}
+
+                      {/* Selected voice piece trim handles (12px pill, 44px touch target, max 10px outward) */}
+                      {!reorderState &&
+                        !disabled &&
+                        movingVoiceState === null &&
+                        selectedVoiceClipId !== null &&
+                        (() => {
+                          const sel = voicePieces.find((p) => p.id === selectedVoiceClipId);
+                          if (!sel) return null;
+                          const dur = Math.max(0.01, sel.out - sel.in);
+                          const leftPx = (sel.at + voiceOffsetSec) * pxPerSec;
+                          const wPx = Math.max(16, dur * pxPerSec - 1);
+                          const handleRects = computeTrimHandleRects(leftPx, wPx);
+                          return (
+                            <>
+                              <button
+                                ref={voiceLeftHandleElRef}
+                                type="button"
+                                data-tl-button="true"
+                                data-tl-voice-handle="left"
+                                aria-label="Trim start of voice piece"
+                                onPointerDown={(e) => handleVoiceTrimPointerDown(e, sel, 'left')}
+                                onPointerMove={handleVoiceTrimPointerMove}
+                                onPointerUp={(e) => finishVoiceTrim(e, false)}
+                                onPointerCancel={(e) => finishVoiceTrim(e, true)}
+                                style={{
+                                  left: `${handleRects.leftX}px`,
+                                  width: `${handleRects.width}px`,
+                                }}
+                                className="absolute inset-y-0 min-h-[44px] flex items-center justify-start pl-[10px] z-30 touch-none cursor-ew-resize focus-visible:outline-none"
+                              >
+                                <span className="pointer-events-none w-3 shrink-0 h-full rounded-l-[6px] bg-[var(--jx-accent)] flex items-center justify-center">
+                                  <span className="w-[2px] h-3.5 rounded-full bg-[var(--jx-on-accent)]" />
+                                </span>
+                              </button>
+
+                              <button
+                                ref={voiceRightHandleElRef}
+                                type="button"
+                                data-tl-button="true"
+                                data-tl-voice-handle="right"
+                                aria-label="Trim end of voice piece"
+                                onPointerDown={(e) => handleVoiceTrimPointerDown(e, sel, 'right')}
+                                onPointerMove={handleVoiceTrimPointerMove}
+                                onPointerUp={(e) => finishVoiceTrim(e, false)}
+                                onPointerCancel={(e) => finishVoiceTrim(e, true)}
+                                style={{
+                                  left: `${handleRects.rightX}px`,
+                                  width: `${handleRects.width}px`,
+                                }}
+                                className="absolute inset-y-0 min-h-[44px] flex items-center justify-end pr-[10px] z-30 touch-none cursor-ew-resize focus-visible:outline-none"
+                              >
+                                <span className="pointer-events-none w-3 shrink-0 h-full rounded-r-[6px] bg-[var(--jx-accent)] flex items-center justify-center">
+                                  <span className="w-[2px] h-3.5 rounded-full bg-[var(--jx-on-accent)]" />
+                                </span>
+                              </button>
+                            </>
+                          );
+                        })()}
+
+                      <span
+                        ref={voiceTrimDurBadgeRef}
+                        aria-hidden="true"
+                        style={{ opacity: 0 }}
+                        className="pointer-events-none absolute -top-6 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[var(--jx-accent)] text-[var(--jx-on-accent)] text-[10px] font-mono font-bold tabular-nums leading-none whitespace-nowrap z-30"
+                      />
+                    </>
+                  ) : hasVoiceAttached && allVoiceDeleted ? (
+                    <div className="h-full flex items-center px-2.5 text-[11px] text-white/55">
+                      Voice deleted
+                    </div>
+                  ) : voicePeaks && voicePeaks.length > 0 ? (
                     <>
                       <div
-                        className="relative w-full h-full flex items-center"
+                        className="relative w-full h-full flex items-center overflow-hidden rounded-[6px]"
                         style={{
                           transform:
                             voiceOffsetPx !== 0
@@ -1602,14 +2883,9 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                         />
                         {(clampFadeSec(voiceFadeInSec) > 0 || clampFadeSec(voiceFadeOutSec) > 0) && (
                           <VoiceFadeOverlay
-                            widthPx={
-                              (voiceDurationSec && voiceDurationSec > 0 ? voiceDurationSec : baseDur) *
-                              pxPerSec
-                            }
+                            widthPx={effectiveVoiceFileDur * pxPerSec}
                             heightPx={voiceH}
-                            durationSec={
-                              voiceDurationSec && voiceDurationSec > 0 ? voiceDurationSec : baseDur
-                            }
+                            durationSec={effectiveVoiceFileDur}
                             fadeInSec={voiceFadeInSec}
                             fadeOutSec={voiceFadeOutSec}
                           />
@@ -1620,9 +2896,9 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                       </span>
                     </>
                   ) : (
-                    <span className="px-2.5 text-[11px] text-white/55">
+                    <div className="h-full flex items-center px-2.5 text-[11px] text-white/55">
                       No voice
-                    </span>
+                    </div>
                   )}
                 </div>
 

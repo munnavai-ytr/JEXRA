@@ -24,6 +24,7 @@ import {
   type VideoSpec,
 } from '@/lib/engine';
 import { fadeGainAt } from '@/lib/engine/voice';
+import { resolveVoicePieceAtTime } from '@/lib/editor/voiceClipOps';
 import { collectCaptionText } from '@/lib/fonts/scripts';
 import { ensureFontLoaded } from '@/lib/fonts/store';
 import {
@@ -265,6 +266,7 @@ export function VideoPreviewPlayer({
   const voiceOffsetRef = useRef<number>(voiceOffsetSec);
   const voiceFadeInRef = useRef<number>(voiceFadeInSec);
   const voiceFadeOutRef = useRef<number>(voiceFadeOutSec);
+  const activeVoicePieceIdRef = useRef<string | null>(null);
   const projectLanguageRef = useRef<string | undefined>(projectLanguage);
   const mutedRef = useRef<boolean>(effectiveMuted);
   const audioErrorRef = useRef<boolean>(false);
@@ -473,6 +475,27 @@ export function VideoPreviewPlayer({
     (timelineT: number) => {
       const audio = audioRef.current;
       if (!audio || !voiceUrlRef.current || audioErrorRef.current) return;
+      const voiceClips = specRef.current.edit?.voiceClips;
+      if (voiceClips !== undefined) {
+        const sorted = voiceClips.slice().sort((a, b) => a.at - b.at || a.in - b.in);
+        const res = resolveVoicePieceAtTime(sorted, voiceOffsetRef.current, timelineT);
+        if (!res.piece) {
+          activeVoicePieceIdRef.current = null;
+          if (!audio.paused) audio.pause();
+          return;
+        }
+        activeVoicePieceIdRef.current = res.piece.id;
+        try {
+          const maxDur =
+            Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : res.audioTimeSec;
+          audio.currentTime = Math.min(maxDur, Math.max(0, res.audioTimeSec));
+        } catch {
+          // Element may not have metadata loaded yet
+        }
+        applyAudioVolume(voiceGainRef.current, mutedRef.current);
+        return;
+      }
+      activeVoicePieceIdRef.current = null;
       const targetAudioT = Math.max(0, timelineT - voiceOffsetRef.current);
       try {
         const maxDur =
@@ -490,6 +513,54 @@ export function VideoPreviewPlayer({
     (timelineT: number) => {
       const audio = audioRef.current;
       if (!audio || !voiceUrlRef.current || audioErrorRef.current) return;
+      const voiceClips = specRef.current.edit?.voiceClips;
+      if (voiceClips !== undefined) {
+        const sorted = voiceClips.slice().sort((a, b) => a.at - b.at || a.in - b.in);
+        const res = resolveVoicePieceAtTime(sorted, voiceOffsetRef.current, timelineT);
+        if (!res.piece) {
+          activeVoicePieceIdRef.current = null;
+          if (!audio.paused) audio.pause();
+          return;
+        }
+        const boundaryChanged = activeVoicePieceIdRef.current !== res.piece.id;
+        const targetAudioT = res.audioTimeSec;
+        if (
+          Number.isFinite(audio.duration) &&
+          audio.duration > 0 &&
+          targetAudioT >= audio.duration - 0.02
+        ) {
+          activeVoicePieceIdRef.current = null;
+          if (!audio.paused) audio.pause();
+          return;
+        }
+        if (boundaryChanged || Math.abs(audio.currentTime - targetAudioT) > 0.15) {
+          try {
+            audio.currentTime = Math.max(0, targetAudioT);
+          } catch {
+            // ignore
+          }
+        }
+        activeVoicePieceIdRef.current = res.piece.id;
+        ensureGainBoost(voiceGainRef.current, mutedRef.current);
+        if (gainCtxRef.current && gainCtxRef.current.state === 'suspended') {
+          void gainCtxRef.current.resume().catch(() => {});
+        }
+        applyAudioVolume(voiceGainRef.current, mutedRef.current);
+        try {
+          audio.playbackRate = speedRef.current;
+        } catch {
+          // ignore
+        }
+        if (audio.paused) {
+          audioBlockedRef.current = false;
+          void audio.play().catch(() => {
+            audioBlockedRef.current = true;
+          });
+        }
+        return;
+      }
+
+      activeVoicePieceIdRef.current = null;
       const targetAudioT = timelineT - voiceOffsetRef.current;
       if (targetAudioT < 0) {
         if (!audio.paused) audio.pause();
@@ -867,8 +938,16 @@ export function VideoPreviewPlayer({
       timeRef.current = 0;
       clockRef.current?.seek(0);
     }
-    paintFrame(clockRef.current ? clockRef.current.now() : timeRef.current, false);
-  }, [spec, paintFrame]);
+    const curT = clockRef.current ? clockRef.current.now() : timeRef.current;
+    if (spec.edit?.voiceClips !== undefined && voiceUrlRef.current) {
+      if (playingRef.current) {
+        playAudioForTime(curT);
+      } else {
+        seekAudioTo(curT);
+      }
+    }
+    paintFrame(curT, false);
+  }, [spec, paintFrame, playAudioForTime, seekAudioTo]);
 
   // Sync project language ref
   useEffect(() => {
@@ -1043,7 +1122,24 @@ export function VideoPreviewPlayer({
           !audioErrorRef.current &&
           !audioBlockedRef.current;
 
-        if (hasAudio && audio) {
+        const voiceClips = specRef.current.edit?.voiceClips;
+        if (hasAudio && audio && voiceClips !== undefined) {
+          nextT = internalNext;
+          const sorted = voiceClips.slice().sort((a, b) => a.at - b.at || a.in - b.in);
+          const res = resolveVoicePieceAtTime(sorted, voiceOffsetRef.current, internalNext);
+          if (!res.piece) {
+            activeVoicePieceIdRef.current = null;
+            if (!audio.paused) audio.pause();
+          } else {
+            const boundaryChanged = activeVoicePieceIdRef.current !== res.piece.id;
+            const drift = Math.abs(audio.currentTime - res.audioTimeSec);
+            if (boundaryChanged || audio.paused || audio.ended || drift > 0.15) {
+              playAudioForTime(internalNext);
+            } else if (voiceFadeInRef.current > 0 || voiceFadeOutRef.current > 0) {
+              applyAudioVolume(voiceGainRef.current, mutedRef.current);
+            }
+          }
+        } else if (hasAudio && audio) {
           const offset = voiceOffsetRef.current;
           if (internalNext >= offset && audio.paused && !audio.ended) {
             const audioHasMore =
@@ -1071,8 +1167,11 @@ export function VideoPreviewPlayer({
           if (loopRef.current) {
             nextT = 0;
             if (hasAudio && audio) {
+              activeVoicePieceIdRef.current = null;
               seekAudioTo(0);
-              if (voiceOffsetRef.current <= 0) {
+              if (voiceClips !== undefined) {
+                playAudioForTime(0);
+              } else if (voiceOffsetRef.current <= 0) {
                 playAudioForTime(0);
               } else {
                 audio.pause();
@@ -1080,6 +1179,7 @@ export function VideoPreviewPlayer({
             }
           } else {
             nextT = dur;
+            activeVoicePieceIdRef.current = null;
             if (audio && !audio.paused) {
               audio.pause();
             }

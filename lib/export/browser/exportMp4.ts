@@ -10,10 +10,13 @@ import {
 } from '@/lib/render3d';
 import {
   applyGainAndLimit,
+  mixVoiceClips,
   packPlanarFloat32,
   placeWithOffset,
   resampleLinear,
   splitIntoChunks,
+  VOICE_EXPORT_CUT_FADE_SEC,
+  type VoiceMixPiece,
 } from '../audioMix';
 import type { CopyStrategyId } from '../chain';
 import { classifyExportRuntimeError, ExportError } from '../errors';
@@ -218,7 +221,8 @@ async function prepareVoiceAudio(
   offsetSec: number,
   targetDurationSec: number,
   fadeInSec = 0,
-  fadeOutSec = 0
+  fadeOutSec = 0,
+  voiceClips?: readonly VoiceMixPiece[]
 ): Promise<PreparedAudio | null> {
   const win = window as unknown as {
     AudioContext?: typeof AudioContext;
@@ -242,7 +246,14 @@ async function prepareVoiceAudio(
       const faded = applyFadeEnvelope(raw, decoded.sampleRate, fadeInSec, fadeOutSec);
       const limited = applyGainAndLimit(faded, gain);
       const resampled = resampleLinear(limited, decoded.sampleRate, audioCfg.sampleRate);
-      const placed = placeWithOffset(resampled, audioCfg.sampleRate, offsetSec, targetDurationSec, 0.15);
+      const placed =
+        voiceClips !== undefined
+          ? mixVoiceClips(resampled, audioCfg.sampleRate, voiceClips, {
+              offsetSec,
+              totalSec: targetDurationSec,
+              cutFadeSec: VOICE_EXPORT_CUT_FADE_SEC,
+            })
+          : placeWithOffset(resampled, audioCfg.sampleRate, offsetSec, targetDurationSec, 0.15);
       channels.push(placed);
     }
 
@@ -294,11 +305,13 @@ async function runSingleTierExport(
   // Lazy-load mp4-muxer only on actual export start
   const { Muxer, ArrayBufferTarget } = await import('mp4-muxer');
 
-  // Prepare voice audio track if attached
+  // Prepare voice audio track if attached (empty voiceClips means all voice was deleted)
   const hasVoiceSpec = Boolean(spec.audio.voice);
+  const voiceClips = spec.edit?.voiceClips;
+  const allVoiceDeleted = voiceClips !== undefined && voiceClips.length === 0;
   let audioMissing = false;
   let preparedAudio: PreparedAudio | null = null;
-  if (hasVoiceSpec) {
+  if (hasVoiceSpec && !allVoiceDeleted) {
     if (voiceBlob) {
       preparedAudio = await prepareVoiceAudio(
         voiceBlob,
@@ -306,7 +319,8 @@ async function runSingleTierExport(
         spec.audio.voice!.offsetSec,
         plan.durationSec,
         spec.audio.voice!.fadeInSec ?? 0,
-        spec.audio.voice!.fadeOutSec ?? 0
+        spec.audio.voice!.fadeOutSec ?? 0,
+        voiceClips
       );
       if (!preparedAudio) {
         audioMissing = true;

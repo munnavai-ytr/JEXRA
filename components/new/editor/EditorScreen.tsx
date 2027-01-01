@@ -15,7 +15,11 @@ import {
 import type { VideoPlan } from '@/lib/engine/plan';
 import {
   applyCaptionOps,
+  canSplitCaptionLine,
   changeKindLabel,
+  groupCaptionLines,
+  MIN_CAPTION_TRIM_SEC,
+  pickCurrentLineIndex,
   type CaptionEditOp,
   type ChangeLogEntry,
   type ChatItem,
@@ -34,6 +38,13 @@ import {
   type ClipOpResult,
   type ClipTransitionType,
 } from '@/lib/editor/clipOps';
+import {
+  canSplitVoiceClip,
+  getEffectiveVoiceClips,
+  resolveVoiceFileDuration,
+  type VoiceClipOp,
+  type VoiceClipOpResult,
+} from '@/lib/editor/voiceClipOps';
 import { formatTime, getSpecDurationSec } from '@/lib/editor/timeline';
 import type { ChangeSheetState } from '@/components/new/ChangeSheet';
 import { ConfirmBottomSheet } from '@/components/settings/SettingsPrimitives';
@@ -126,6 +137,7 @@ interface EditorScreenProps {
     opts?: { showToast?: boolean; coalesceKey?: string; seek?: boolean }
   ) => void;
   onApplyClipOps: (op: ClipOp) => ClipOpResult | null;
+  onApplyVoiceClipOp?: (op: VoiceClipOp, maxTimelineSec: number, voiceDurationSec?: number) => VoiceClipOpResult | null;
   onVoiceSyncChange: (offsetSec: number, gain: number, persistNow?: boolean) => void;
   onVoiceFadeChange: (fadeInSec: number, fadeOutSec: number, persistNow?: boolean) => void;
   onRemoveVoice: () => void;
@@ -205,6 +217,7 @@ export function EditorScreen({
   onOpenVoiceSheet,
   onApplyCaptionOps,
   onApplyClipOps,
+  onApplyVoiceClipOp,
   onVoiceSyncChange,
   onVoiceFadeChange,
   onRemoveVoice,
@@ -279,7 +292,12 @@ export function EditorScreen({
   const [activeCaptionTool, setActiveCaptionTool] = useState<CaptionToolId | null>(null);
   const [activeVoiceTool, setActiveVoiceTool] = useState<VoiceToolId | null>(null);
   const [selectedCaptionLine, setSelectedCaptionLine] = useState<number | null>(null);
+  const [selectedVoiceClipId, setSelectedVoiceClipId] = useState<string | null>(null);
   const [editingCaptionText, setEditingCaptionText] = useState<boolean>(false);
+  const [captionHint, setCaptionHint] = useState<string | null>(null);
+  const captionHintTimerRef = useRef<number | null>(null);
+  const [voiceHint, setVoiceHint] = useState<string | null>(null);
+  const voiceHintTimerRef = useRef<number | null>(null);
   const [panelTimeSec, setPanelTimeSec] = useState<number>(initialTimeSec);
   const [showResetNotice, setShowResetNotice] = useState<boolean>(true);
   const [removeVoiceConfirmOpen, setRemoveVoiceConfirmOpen] = useState<boolean>(false);
@@ -332,7 +350,59 @@ export function EditorScreen({
     }
   }, []);
 
-  useEffect(() => cancelCaptionReplay, [cancelCaptionReplay]);
+  const showCaptionHint = useCallback((text: string) => {
+    setCaptionHint(text);
+    if (captionHintTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(captionHintTimerRef.current);
+    }
+    if (typeof window !== 'undefined') {
+      captionHintTimerRef.current = window.setTimeout(() => {
+        captionHintTimerRef.current = null;
+        setCaptionHint(null);
+      }, 2600);
+    }
+  }, []);
+
+  const clearCaptionHint = useCallback(() => {
+    if (captionHintTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(captionHintTimerRef.current);
+      captionHintTimerRef.current = null;
+    }
+    setCaptionHint(null);
+  }, []);
+
+  const showVoiceHint = useCallback((text: string) => {
+    setVoiceHint(text);
+    if (voiceHintTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(voiceHintTimerRef.current);
+    }
+    if (typeof window !== 'undefined') {
+      voiceHintTimerRef.current = window.setTimeout(() => {
+        voiceHintTimerRef.current = null;
+        setVoiceHint(null);
+      }, 2600);
+    }
+  }, []);
+
+  const clearVoiceHint = useCallback(() => {
+    if (voiceHintTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(voiceHintTimerRef.current);
+      voiceHintTimerRef.current = null;
+    }
+    setVoiceHint(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cancelCaptionReplay();
+      if (captionHintTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(captionHintTimerRef.current);
+      }
+      if (voiceHintTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(voiceHintTimerRef.current);
+      }
+    };
+  }, [cancelCaptionReplay]);
 
   const effectiveLook =
     lookDraft && lookDraft.base === spec.captions.look ? lookDraft.look : spec.captions.look;
@@ -388,16 +458,54 @@ export function EditorScreen({
     selectedClip !== null && canSplitClip(spec, selectedClip.id, panelTimeSec);
   const canTransitionSelected = selectedClipIndex > 0;
   const canDeleteSelected = selectedClip !== null && effectiveClips.length > 1;
-  const hasClipEdit = Boolean(spec.edit);
+  const hasClipEdit = Boolean(spec.edit?.clips && spec.edit.clips.length > 0);
   const attachedVoice = spec.audio.voice;
   const hasVoice = Boolean(attachedVoice);
   const voiceAsset = attachedVoice ? spec.assets?.[attachedVoice.assetId] : undefined;
+  const effectiveVoiceFileDur = useMemo(() => {
+    const resolved = resolveVoiceFileDuration(spec, voiceAsset?.durationSec);
+    return resolved > 0 ? resolved : baseDurationSec;
+  }, [spec, voiceAsset?.durationSec, baseDurationSec]);
+  const voicePieces = useMemo(
+    () => getEffectiveVoiceClips(spec, effectiveVoiceFileDur),
+    [spec, effectiveVoiceFileDur]
+  );
+  const hasVoiceEdit = spec.edit?.voiceClips !== undefined;
+  const allVoiceDeleted = hasVoice && hasVoiceEdit && spec.edit!.voiceClips!.length === 0;
+  const validSelectedVoiceClip = useMemo(
+    () =>
+      selectedVoiceClipId && hasVoice
+        ? voicePieces.find((p) => p.id === selectedVoiceClipId) ?? null
+        : null,
+    [selectedVoiceClipId, hasVoice, voicePieces]
+  );
+  const splitVoiceCheck = useMemo(
+    () =>
+      validSelectedVoiceClip
+        ? canSplitVoiceClip(spec, validSelectedVoiceClip.id, panelTimeSec, effectiveVoiceFileDur)
+        : { ok: false as const, hint: 'Select a voice piece to split.' },
+    [spec, validSelectedVoiceClip, panelTimeSec, effectiveVoiceFileDur]
+  );
   const captionsVisible = spec.captions.mode !== 'none';
+  const captionLines = useMemo(
+    () => groupCaptionLines(spec.captions.words),
+    [spec.captions.words]
+  );
+  const validSelectedCaptionLine =
+    selectedCaptionLine !== null && captionLines[selectedCaptionLine]
+      ? selectedCaptionLine
+      : null;
+  const splitCaptionCheck = useMemo(
+    () => canSplitCaptionLine(spec.captions.words, validSelectedCaptionLine, panelTimeSec),
+    [spec.captions.words, validSelectedCaptionLine, panelTimeSec]
+  );
   const effectiveVoiceTool = hasVoice ? activeVoiceTool : null;
   const styleSheetOpen =
     !fixMode &&
     toolBarMode === 'captions' &&
     (activeCaptionTool === 'font' || activeCaptionTool === 'anim');
+  const editSheetOpen =
+    !fixMode && toolBarMode === 'captions' && activeCaptionTool === 'edit';
   const sheetGeom = useMemo(
     () => computeSheetGeometry(sheetViewport.containerH, sheetViewport.topBarH),
     [sheetViewport.containerH, sheetViewport.topBarH]
@@ -407,7 +515,9 @@ export function EditorScreen({
   const panelOpen =
     !fixMode &&
     (keyframeSheetOpen ||
-      (toolBarMode === 'captions' && activeCaptionTool !== null) ||
+      (toolBarMode === 'captions' &&
+        activeCaptionTool !== null &&
+        activeCaptionTool !== 'edit') ||
       (toolBarMode === 'voice' && effectiveVoiceTool !== null));
   const showCaptionBoxOverlay =
     !fixMode &&
@@ -794,12 +904,13 @@ export function EditorScreen({
     (nextView: FrameView) => {
       if (!activeKeyframeInfo) return;
       setKeyDraft(nextView);
-      const clips = spec.edit
-        ? spec.edit.clips.map((c) => ({
-            ...c,
-            ...(c.keys ? { keys: c.keys.map((k) => ({ ...k })) } : {}),
-          }))
-        : initClips(spec);
+      const clips =
+        spec.edit?.clips && spec.edit.clips.length > 0
+          ? spec.edit.clips.map((c) => ({
+              ...c,
+              ...(c.keys ? { keys: c.keys.map((k) => ({ ...k })) } : {}),
+            }))
+          : initClips(spec);
       const ci = clips.findIndex((c) => c.id === activeKeyframeInfo.clipId);
       if (ci >= 0) {
         const existing = clips[ci].keys ? clips[ci].keys!.slice() : [];
@@ -827,7 +938,15 @@ export function EditorScreen({
         clips[ci] = { ...clips[ci], keys: existing };
       }
       previewSpecOverrideRef.current?.(
-        { ...spec, edit: { clips } },
+        {
+          ...spec,
+          edit: {
+            clips,
+            ...(spec.edit?.voiceClips !== undefined
+              ? { voiceClips: spec.edit.voiceClips }
+              : {}),
+          },
+        },
         activeKeyframeInfo.targetOutputT
       );
     },
@@ -1317,6 +1436,7 @@ export function EditorScreen({
               durationSec={safeDur}
               selectedSceneIndex={selectedSceneIndex}
               selectedClipId={selectedClip?.id ?? null}
+              selectedCaptionLine={validSelectedCaptionLine}
               initialTimeSec={initialTimeSec}
               thumbnails={thumbs}
               thumbnailsEnabled={thumbsEnabled}
@@ -1338,7 +1458,7 @@ export function EditorScreen({
                   out: nextOut,
                 });
                 if (!res) return false;
-                const nextDur = res.spec.edit
+                const nextDur = res.spec.edit?.clips?.length
                   ? getEffectiveClips(res.spec).reduce((sum, c) => sum + c.dur, 0)
                   : getSpecDurationSec(res.spec);
                 handleTimelineSeek(Math.max(0, Math.min(nextDur, liveTimeRef.current)));
@@ -1354,7 +1474,11 @@ export function EditorScreen({
               }}
               onSelectClip={(clipId, sceneIdx) => {
                 cancelCaptionReplay();
+                clearCaptionHint();
+                clearVoiceHint();
                 setLookDraft(null);
+                setSelectedCaptionLine(null);
+                setSelectedVoiceClipId(null);
                 setActiveCaptionTool(null);
                 setActiveVoiceTool(null);
                 setEditingCaptionText(false);
@@ -1371,7 +1495,11 @@ export function EditorScreen({
               }}
               onSelectKeyframe={(clipId, keyLocalT, outputT) => {
                 cancelCaptionReplay();
+                clearCaptionHint();
+                clearVoiceHint();
                 setLookDraft(null);
+                setSelectedCaptionLine(null);
+                setSelectedVoiceClipId(null);
                 setActiveCaptionTool(null);
                 setActiveVoiceTool(null);
                 setEditingCaptionText(false);
@@ -1396,9 +1524,21 @@ export function EditorScreen({
                 setKeyframeLocalT(null);
                 setKeyDraft(null);
               }}
+              onClearSelectedCaption={() => {
+                clearCaptionHint();
+                setSelectedCaptionLine(null);
+                setEditingCaptionText(false);
+                if (activeCaptionTool === 'edit' || activeCaptionTool === 'timing') {
+                  setActiveCaptionTool(null);
+                }
+              }}
               onOpenTransition={(clipId) => {
                 cancelCaptionReplay();
+                clearCaptionHint();
+                clearVoiceHint();
                 setLookDraft(null);
+                setSelectedCaptionLine(null);
+                setSelectedVoiceClipId(null);
                 setActiveCaptionTool(null);
                 setActiveVoiceTool(null);
                 setEditingCaptionText(false);
@@ -1410,17 +1550,19 @@ export function EditorScreen({
                 setTransitionClipId(clipId);
                 handleTimelinePauseRequest();
               }}
-              onSelectCaption={(lineIdx, t0) => {
+              onSelectCaption={(lineIdx, t0, t1) => {
                 cancelCaptionReplay();
+                clearCaptionHint();
+                clearVoiceHint();
                 setLookDraft(null);
                 setSelectedClipId(null);
+                setSelectedVoiceClipId(null);
                 setTransitionClipId(null);
                 setKeyframeOpen(false);
                 setKeyframeLocalT(null);
                 setKeyDraft(null);
                 setActiveVoiceTool(null);
                 setSelectedCaptionLine(lineIdx);
-                setPanelTimeSec(t0);
                 if (noticeShownOnceRef.current) {
                   setShowResetNotice(false);
                 } else {
@@ -1428,9 +1570,87 @@ export function EditorScreen({
                 }
                 setEditingCaptionText(false);
                 setToolBarMode('captions');
-                setActiveCaptionTool('edit');
+                setActiveCaptionTool((cur) => (cur === 'edit' ? 'edit' : null));
                 handleTimelinePauseRequest();
-                handleTimelineSeek(t0);
+                const curT = liveTimeRef.current;
+                if (curT < t0 || curT > t1) {
+                  handleTimelineSeek(t0);
+                } else {
+                  setPanelTimeSec(curT);
+                }
+              }}
+              onTrimCaption={(lineIndex, nextT0, nextT1) => {
+                if (busy) return false;
+                clearCaptionHint();
+                onApplyCaptionOps(
+                  [
+                    {
+                      op: 'retime',
+                      lineIndex,
+                      t0: nextT0,
+                      t1: nextT1,
+                      minDurSec: MIN_CAPTION_TRIM_SEC,
+                    },
+                  ],
+                  'Trim caption',
+                  { showToast: false, seek: false }
+                );
+                return true;
+              }}
+              onMoveCaption={(lineIndex, nextT0) => {
+                if (busy) return false;
+                clearCaptionHint();
+                onApplyCaptionOps(
+                  [{ op: 'move', lineIndex, t0: nextT0 }],
+                  'Move caption',
+                  { showToast: false, seek: false }
+                );
+                return true;
+              }}
+              onPreviewCaptionSpec={(overrideSpec, atTimeSec) => {
+                previewSpecOverrideRef.current?.(overrideSpec, atTimeSec);
+              }}
+              selectedVoiceClipId={validSelectedVoiceClip?.id ?? null}
+              onSelectVoiceClip={(voiceClipId) => {
+                cancelCaptionReplay();
+                clearCaptionHint();
+                clearVoiceHint();
+                setLookDraft(null);
+                setSelectedClipId(null);
+                setSelectedCaptionLine(null);
+                setTransitionClipId(null);
+                setKeyframeOpen(false);
+                setKeyframeLocalT(null);
+                setKeyDraft(null);
+                setActiveCaptionTool(null);
+                setEditingCaptionText(false);
+                setSelectedVoiceClipId(voiceClipId);
+                setToolBarMode('voice');
+                setPanelTimeSec(liveTimeRef.current);
+              }}
+              onClearSelectedVoiceClip={() => {
+                clearVoiceHint();
+                setSelectedVoiceClipId(null);
+              }}
+              onTrimVoiceClip={(voiceClipId, nextIn, nextOut) => {
+                if (busy || !onApplyVoiceClipOp) return false;
+                clearVoiceHint();
+                const res = onApplyVoiceClipOp(
+                  { kind: 'trim', voiceClipId, in: nextIn, out: nextOut },
+                  Math.max(baseDurationSec, effectiveVoiceFileDur),
+                  effectiveVoiceFileDur
+                );
+                return Boolean(res);
+              }}
+              onMoveVoiceClip={(voiceClipId, nextAt) => {
+                if (busy || !onApplyVoiceClipOp) return false;
+                clearVoiceHint();
+                const res = onApplyVoiceClipOp(
+                  { kind: 'move', voiceClipId, at: nextAt },
+                  Math.max(baseDurationSec, effectiveVoiceFileDur),
+                  effectiveVoiceFileDur
+                );
+                return Boolean(res);
               }}
               onMarkerClick={(mark) => {
                 const found = markers.find((m) => m.id === mark.id);
@@ -1441,34 +1661,57 @@ export function EditorScreen({
               }}
             />
 
-            {toolBarMode === 'captions' && activeCaptionTool !== null && !styleSheetOpen && (
-              <CaptionToolPanel
-                tool={activeCaptionTool}
-                spec={effectiveSpec}
-                currentTimeSec={panelTimeSec}
-                durationSec={baseDurationSec}
-                selectedLineIndex={selectedCaptionLine}
-                hasCaptionAtPlayhead={activeWordAtPlayhead !== null}
-                disabled={busy}
-                showResetNotice={showResetNotice}
-                onSelectLine={(lineIdx, t0) => {
-                  setSelectedCaptionLine(lineIdx);
-                  handleTimelinePauseRequest();
-                  handleTimelineSeek(t0);
-                }}
-                onApplyOps={handleCaptionPanelApplyOps}
-                onPreviewLook={handlePreviewCaptionLook}
-                onEditingTextChange={setEditingCaptionText}
-                onCloseBasic={() => {
-                  cancelCaptionReplay();
-                  setLookDraft(null);
-                  setActiveCaptionTool(null);
-                }}
-                isVideoPlaying={playing}
-                onReplayCaption={handleReplayCaption}
-                projectLanguage={plan.language}
-              />
+            {toolBarMode === 'captions' && captionHint && !styleSheetOpen && !editSheetOpen && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="shrink-0 bg-[var(--jx-surface-2)] border-t border-[var(--jx-border)] px-3.5 py-2 text-[12px] text-[var(--jx-text)] leading-snug"
+              >
+                {captionHint}
+              </div>
             )}
+
+            {toolBarMode === 'voice' && voiceHint && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="shrink-0 bg-[var(--jx-surface-2)] border-t border-[var(--jx-border)] px-3.5 py-2 text-[12px] text-[var(--jx-text)] leading-snug"
+              >
+                {voiceHint}
+              </div>
+            )}
+
+            {toolBarMode === 'captions' &&
+              activeCaptionTool !== null &&
+              !styleSheetOpen &&
+              !editSheetOpen && (
+                <CaptionToolPanel
+                  tool={activeCaptionTool}
+                  spec={effectiveSpec}
+                  currentTimeSec={panelTimeSec}
+                  durationSec={baseDurationSec}
+                  selectedLineIndex={validSelectedCaptionLine}
+                  hasCaptionAtPlayhead={activeWordAtPlayhead !== null}
+                  disabled={busy}
+                  showResetNotice={showResetNotice}
+                  onSelectLine={(lineIdx, t0) => {
+                    setSelectedCaptionLine(lineIdx);
+                    handleTimelinePauseRequest();
+                    handleTimelineSeek(t0);
+                  }}
+                  onApplyOps={handleCaptionPanelApplyOps}
+                  onPreviewLook={handlePreviewCaptionLook}
+                  onEditingTextChange={setEditingCaptionText}
+                  onCloseBasic={() => {
+                    cancelCaptionReplay();
+                    setLookDraft(null);
+                    setActiveCaptionTool(null);
+                  }}
+                  isVideoPlaying={playing}
+                  onReplayCaption={handleReplayCaption}
+                  projectLanguage={plan.language}
+                />
+              )}
 
             {toolBarMode === 'voice' && effectiveVoiceTool !== null && attachedVoice && (
               <VoiceToolPanel
@@ -1552,7 +1795,7 @@ export function EditorScreen({
                     setKeyframeLocalT(null);
                     setKeyDraft(null);
                     setSelectedClipId(res.selectedClipId ?? null);
-                    const nextDur = res.spec.edit
+                    const nextDur = res.spec.edit?.clips?.length
                       ? getEffectiveClips(res.spec).reduce((sum, c) => sum + c.dur, 0)
                       : getSpecDurationSec(res.spec);
                     if (liveTimeRef.current > nextDur) {
@@ -1582,6 +1825,7 @@ export function EditorScreen({
                 voiceActive={activeToolSheet === 'voice'}
                 onOpenCaptions={() => {
                   cancelCaptionReplay();
+                  clearCaptionHint();
                   setLookDraft(null);
                   setSelectedClipId(null);
                   setTransitionClipId(null);
@@ -1591,8 +1835,10 @@ export function EditorScreen({
                 }}
                 onOpenVoice={() => {
                   cancelCaptionReplay();
+                  clearCaptionHint();
                   setLookDraft(null);
                   setSelectedClipId(null);
+                  setSelectedCaptionLine(null);
                   setTransitionClipId(null);
                   setActiveCaptionTool(null);
                   setEditingCaptionText(false);
@@ -1600,8 +1846,10 @@ export function EditorScreen({
                 }}
                 onOpenFix={() => {
                   cancelCaptionReplay();
+                  clearCaptionHint();
                   setLookDraft(null);
                   setSelectedClipId(null);
+                  setSelectedCaptionLine(null);
                   setTransitionClipId(null);
                   setToolBarMode('main');
                   setActiveCaptionTool(null);
@@ -1616,19 +1864,25 @@ export function EditorScreen({
               <CaptionToolBar
                 activeTool={activeCaptionTool}
                 captionsVisible={captionsVisible}
+                captionSelected={validSelectedCaptionLine !== null}
+                canSplit={splitCaptionCheck.ok}
+                splitHint={splitCaptionCheck.ok ? undefined : splitCaptionCheck.hint}
                 disabled={busy}
                 onBack={() => {
                   cancelCaptionReplay();
+                  clearCaptionHint();
                   if (activeCaptionTool === 'edit' && noticeShownOnceRef.current) {
                     setShowResetNotice(false);
                   }
                   setLookDraft(null);
+                  setSelectedCaptionLine(null);
                   setActiveCaptionTool(null);
                   setEditingCaptionText(false);
                   setToolBarMode('main');
                 }}
                 onSelectTool={(nextTool) => {
                   cancelCaptionReplay();
+                  clearCaptionHint();
                   setLookDraft(null);
                   const curT = liveTimeRef.current;
                   setPanelTimeSec(curT);
@@ -1641,6 +1895,10 @@ export function EditorScreen({
                     } else {
                       noticeShownOnceRef.current = true;
                     }
+                    if (validSelectedCaptionLine === null) {
+                      const picked = pickCurrentLineIndex(captionLines, curT);
+                      if (picked !== null) setSelectedCaptionLine(picked);
+                    }
                   }
                   if (nextTool === 'basic' || nextTool === 'anim') {
                     seekToNearestWordIfNeeded(curT);
@@ -1648,8 +1906,51 @@ export function EditorScreen({
                   setEditingCaptionText(false);
                   setActiveCaptionTool((cur) => (cur === nextTool ? null : nextTool));
                 }}
+                onSplit={() => {
+                  if (busy || validSelectedCaptionLine === null) return;
+                  const check = canSplitCaptionLine(
+                    spec.captions.words,
+                    validSelectedCaptionLine,
+                    liveTimeRef.current
+                  );
+                  if (!check.ok) {
+                    showCaptionHint(check.hint);
+                    return;
+                  }
+                  clearCaptionHint();
+                  onApplyCaptionOps(
+                    [
+                      {
+                        op: 'split',
+                        lineIndex: validSelectedCaptionLine,
+                        playheadTimeSec: liveTimeRef.current,
+                      },
+                    ],
+                    'Split caption',
+                    { showToast: false, seek: false }
+                  );
+                }}
+                onSplitDisabledTap={(hint) => {
+                  showCaptionHint(hint);
+                }}
+                onDelete={() => {
+                  if (busy || validSelectedCaptionLine === null) return;
+                  clearCaptionHint();
+                  const delIdx = validSelectedCaptionLine;
+                  setSelectedCaptionLine(null);
+                  setEditingCaptionText(false);
+                  if (activeCaptionTool === 'edit' || activeCaptionTool === 'timing') {
+                    setActiveCaptionTool(null);
+                  }
+                  onApplyCaptionOps(
+                    [{ op: 'remove', lineIndex: delIdx }],
+                    'Delete caption',
+                    { showToast: true, seek: false }
+                  );
+                }}
                 onToggleVisible={() => {
                   cancelCaptionReplay();
+                  clearCaptionHint();
                   setLookDraft(null);
                   const nextMode = captionsVisible ? 'none' : 'words';
                   onApplyCaptionOps(
@@ -1662,13 +1963,13 @@ export function EditorScreen({
             )}
           </div>
 
-          {styleSheetOpen && activeCaptionTool !== null && (
+          {(styleSheetOpen || editSheetOpen) && activeCaptionTool !== null && (
             <CaptionToolPanel
               tool={activeCaptionTool}
               spec={effectiveSpec}
               currentTimeSec={panelTimeSec}
               durationSec={baseDurationSec}
-              selectedLineIndex={selectedCaptionLine}
+              selectedLineIndex={validSelectedCaptionLine}
               hasCaptionAtPlayhead={activeWordAtPlayhead !== null}
               disabled={busy}
               showResetNotice={showResetNotice}
@@ -1687,6 +1988,11 @@ export function EditorScreen({
                 setLookDraft(null);
                 setActiveCaptionTool(null);
               }}
+              onCloseEditSheet={() => {
+                cancelCaptionReplay();
+                setEditingCaptionText(false);
+                setActiveCaptionTool(null);
+              }}
               isVideoPlaying={playing}
               onReplayCaption={handleReplayCaption}
               projectLanguage={plan.language}
@@ -1696,14 +2002,74 @@ export function EditorScreen({
           {toolBarMode === 'voice' && (
             <VoiceToolBar
               hasVoice={hasVoice}
+              voiceClipSelected={validSelectedVoiceClip !== null}
+              hasVoiceEdit={hasVoiceEdit}
+              allVoiceDeleted={allVoiceDeleted}
+              canSplit={splitVoiceCheck.ok}
+              splitHint={splitVoiceCheck.ok ? undefined : splitVoiceCheck.hint}
               activeTool={effectiveVoiceTool}
               disabled={busy}
               onBack={() => {
+                clearVoiceHint();
+                setSelectedVoiceClipId(null);
                 setActiveVoiceTool(null);
                 setToolBarMode('main');
               }}
               onSelectTool={(nextTool) => {
+                clearVoiceHint();
                 setActiveVoiceTool((cur) => (cur === nextTool ? null : nextTool));
+              }}
+              onSplit={() => {
+                if (busy || !validSelectedVoiceClip || !onApplyVoiceClipOp) return;
+                const check = canSplitVoiceClip(
+                  spec,
+                  validSelectedVoiceClip.id,
+                  liveTimeRef.current,
+                  effectiveVoiceFileDur
+                );
+                if (!check.ok) {
+                  showVoiceHint(check.hint);
+                  return;
+                }
+                clearVoiceHint();
+                const res = onApplyVoiceClipOp(
+                  {
+                    kind: 'split',
+                    voiceClipId: validSelectedVoiceClip.id,
+                    playheadTimeSec: liveTimeRef.current,
+                  },
+                  Math.max(baseDurationSec, effectiveVoiceFileDur),
+                  effectiveVoiceFileDur
+                );
+                if (res && res.selectedVoiceClipId) {
+                  setSelectedVoiceClipId(res.selectedVoiceClipId);
+                }
+              }}
+              onSplitDisabledTap={(hint) => {
+                showVoiceHint(hint);
+              }}
+              onDelete={() => {
+                if (busy || !validSelectedVoiceClip || !onApplyVoiceClipOp) return;
+                clearVoiceHint();
+                const delId = validSelectedVoiceClip.id;
+                setSelectedVoiceClipId(null);
+                setActiveVoiceTool(null);
+                onApplyVoiceClipOp(
+                  { kind: 'delete', voiceClipId: delId },
+                  Math.max(baseDurationSec, effectiveVoiceFileDur),
+                  effectiveVoiceFileDur
+                );
+              }}
+              onResetVoice={() => {
+                if (busy || !hasVoiceEdit || !onApplyVoiceClipOp) return;
+                clearVoiceHint();
+                setSelectedVoiceClipId(null);
+                setActiveVoiceTool(null);
+                onApplyVoiceClipOp(
+                  { kind: 'reset_voice' },
+                  Math.max(baseDurationSec, effectiveVoiceFileDur),
+                  effectiveVoiceFileDur
+                );
               }}
               onOpenVoice={() => {
                 onOpenVoiceSheet();

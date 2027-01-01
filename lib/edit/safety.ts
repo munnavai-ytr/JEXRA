@@ -212,7 +212,8 @@ export function preserveManualSettingsAfterAiEdit(
 
   const prevEdit = prevSpec.edit;
   let carriedEdit: VideoSpec['edit'] | undefined;
-  if (prevEdit && prevEdit.clips.length > 0) {
+  let carriedClips: NonNullable<VideoSpec['edit']>['clips'] | undefined;
+  if (prevEdit?.clips && prevEdit.clips.length > 0) {
     const durBySceneId = new Map(nextSpec.scenes.map((s) => [s.id, s.dur]));
     const nextClips = [];
     for (const clip of prevEdit.clips) {
@@ -236,8 +237,18 @@ export function preserveManualSettingsAfterAiEdit(
       });
     }
     if (nextClips.length > 0) {
-      carriedEdit = { clips: nextClips };
+      carriedClips = nextClips;
     }
+  }
+  const carriedVoiceClips =
+    prevEdit?.voiceClips !== undefined
+      ? prevEdit.voiceClips.map((v) => ({ ...v }))
+      : undefined;
+  if (carriedClips || carriedVoiceClips !== undefined) {
+    carriedEdit = {
+      ...(carriedClips ? { clips: carriedClips } : {}),
+      ...(carriedVoiceClips !== undefined ? { voiceClips: carriedVoiceClips } : {}),
+    };
   }
 
   return {
