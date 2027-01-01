@@ -359,6 +359,8 @@ export async function saveProjectWithLocalMirror(
     migrateExportsProjectId,
   } = await import('@/lib/cryptoVault');
 
+  const { migrateVoiceScope } = await import('@/lib/audio/voiceStore');
+
   const supabase = getSupabaseClient();
   let effectiveUserId = fallbackUserId;
   if (supabase) {
@@ -393,8 +395,9 @@ export async function saveProjectWithLocalMirror(
   try {
     const saved = await saveProjectDraft(effectiveUserId, payload);
     if (localId !== saved.id) {
-      await deleteLocalProject(localId);
+      await migrateVoiceScope(localId, saved.id);
       await migrateExportsProjectId(localId, saved.id);
+      await deleteLocalProject(localId);
     }
     await saveLocalProject({
       ...saved,
@@ -434,10 +437,18 @@ export async function saveProjectWithLocalMirror(
   }
 }
 
+export interface MigratedProjectEntry {
+  oldId: string;
+  newId: string;
+  record: ProjectRecord;
+}
+
 export async function syncUnsyncedProjects(userId: string): Promise<{
   syncedCount: number;
   failedCount: number;
   lastError: SupabaseErrorDetails | null;
+  migrated: MigratedProjectEntry[];
+  syncedRecords: ProjectRecord[];
 }> {
   const {
     loadLocalProjects,
@@ -445,6 +456,7 @@ export async function syncUnsyncedProjects(userId: string): Promise<{
     deleteLocalProject,
     migrateExportsProjectId,
   } = await import('@/lib/cryptoVault');
+  const { migrateVoiceScope } = await import('@/lib/audio/voiceStore');
 
   const localRows = await loadLocalProjects(userId);
   const pending = localRows.filter((row) => !row.synced);
@@ -452,6 +464,8 @@ export async function syncUnsyncedProjects(userId: string): Promise<{
   let syncedCount = 0;
   let failedCount = 0;
   let lastError: SupabaseErrorDetails | null = null;
+  const migrated: MigratedProjectEntry[] = [];
+  const syncedRecords: ProjectRecord[] = [];
 
   for (const row of pending) {
     try {
@@ -466,9 +480,20 @@ export async function syncUnsyncedProjects(userId: string): Promise<{
         status: row.status,
       });
 
+      const syncedRecord: ProjectRecord = { ...saved, unsynced: false };
+
       if (row.id !== saved.id) {
-        await deleteLocalProject(row.id);
+        await migrateVoiceScope(row.id, saved.id);
         await migrateExportsProjectId(row.id, saved.id);
+        await deleteLocalProject(row.id);
+        migrated.push({ oldId: row.id, newId: saved.id, record: syncedRecord });
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('jexra:project-migrated', {
+              detail: { oldId: row.id, newId: saved.id, record: syncedRecord },
+            })
+          );
+        }
       }
 
       await saveLocalProject({
@@ -476,6 +501,7 @@ export async function syncUnsyncedProjects(userId: string): Promise<{
         synced: true,
         updatedAt: new Date().toISOString(),
       });
+      syncedRecords.push(syncedRecord);
       syncedCount += 1;
     } catch (err) {
       failedCount += 1;
@@ -489,7 +515,7 @@ export async function syncUnsyncedProjects(userId: string): Promise<{
     }
   }
 
-  return { syncedCount, failedCount, lastError };
+  return { syncedCount, failedCount, lastError, migrated, syncedRecords };
 }
 
 export async function fetchAndMergeUserProjects(userId: string): Promise<{

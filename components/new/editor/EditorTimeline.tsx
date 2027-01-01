@@ -104,6 +104,8 @@ interface EditorTimelineProps {
   onMoveCaption?: (lineIndex: number, nextT0: number) => boolean;
   onPreviewCaptionSpec?: (overrideSpec: VideoSpec | null, atTimeSec?: number) => void;
   selectedVoiceClipId?: string | null;
+  voiceMissing?: boolean;
+  onVoiceMissingClick?: () => void;
   onSelectVoiceClip?: (voiceClipId: string) => void;
   onClearSelectedVoiceClip?: () => void;
   onTrimVoiceClip?: (voiceClipId: string, nextIn: number, nextOut: number) => boolean;
@@ -459,6 +461,8 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       onMoveCaption,
       onPreviewCaptionSpec,
       selectedVoiceClipId = null,
+      voiceMissing = false,
+      onVoiceMissingClick,
       onSelectVoiceClip,
       onClearSelectedVoiceClip,
       onTrimVoiceClip,
@@ -853,8 +857,8 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       () => filterVoiceClipsByLane(voicePieces, 1),
       [voicePieces]
     );
-    const hasLane1Pieces = voiceLane1Pieces.length > 0;
-    const showVoiceLane1 = hasLane1Pieces || movingVoiceState !== null;
+    const hasLane1Pieces = !voiceMissing && voiceLane1Pieces.length > 0;
+    const showVoiceLane1 = !voiceMissing && (hasLane1Pieces || movingVoiceState !== null);
     const hasVoiceAttached = Boolean(spec.audio.voice);
     const allVoiceDeleted =
       hasVoiceAttached &&
@@ -2949,8 +2953,12 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                           onClick={(e) => {
                             e.stopPropagation();
                             triggerVibrate();
-                            onSelectScene(block.sceneIndex);
-                            onSelectClip?.(block.id, block.sceneIndex);
+                            if (selected) {
+                              onClearSelectedClip?.();
+                            } else {
+                              onSelectScene(block.sceneIndex);
+                              onSelectClip?.(block.id, block.sceneIndex);
+                            }
                           }}
                           style={{
                             left: `${leftPx}px`,
@@ -3173,7 +3181,20 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                       backgroundColor: '#0A1A18',
                     }}
                   >
-                    {hasVoiceAttached && voicePieces.length > 0 ? (
+                    {hasVoiceAttached && voiceMissing ? (
+                      <button
+                        type="button"
+                        data-tl-button="true"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          triggerVibrate();
+                          onVoiceMissingClick?.();
+                        }}
+                        className="w-full h-full rounded-[6px] border border-[#E3A63F]/55 bg-[#2A1F0A]/75 px-2.5 flex items-center text-left text-[11px] font-medium text-[#FDE68A] truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                      >
+                        Voice file is missing on this device. Add it again.
+                      </button>
+                    ) : hasVoiceAttached && voicePieces.length > 0 ? (
                       <>
                         {voiceLane0Pieces.map((piece) => {
                           const dur = Math.max(0.01, piece.out - piece.in);
@@ -3205,7 +3226,11 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                               onClick={(e) => {
                                 e.stopPropagation();
                                 triggerVibrate();
-                                onSelectVoiceClip?.(piece.id);
+                                if (selected) {
+                                  onClearSelectedVoiceClip?.();
+                                } else {
+                                  onSelectVoiceClip?.(piece.id);
+                                }
                               }}
                               style={{
                                 left: `${leftPx}px`,
@@ -3372,7 +3397,11 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                             onClick={(e) => {
                               e.stopPropagation();
                               triggerVibrate();
-                              onSelectVoiceClip?.(piece.id);
+                              if (selected) {
+                                onClearSelectedVoiceClip?.();
+                              } else {
+                                onSelectVoiceClip?.(piece.id);
+                              }
                             }}
                             style={{
                               left: `${leftPx}px`,
@@ -3489,8 +3518,13 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                         onClick={(e) => {
                           e.stopPropagation();
                           triggerVibrate();
-                          setInternalSelectedCaptionLine(chip.index);
-                          onSelectCaption?.(chip.index, chip.t0, chip.t1);
+                          if (selected) {
+                            setInternalSelectedCaptionLine(null);
+                            onClearSelectedCaption?.();
+                          } else {
+                            setInternalSelectedCaptionLine(chip.index);
+                            onSelectCaption?.(chip.index, chip.t0, chip.t1);
+                          }
                         }}
                         aria-pressed={selected}
                         style={{

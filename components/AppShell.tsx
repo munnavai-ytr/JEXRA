@@ -147,6 +147,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       syncUnsyncedProjects(user.id)
         .then((res) => {
+          if (res.syncedRecords.length > 0) {
+            const migratedOldIds = new Set(res.migrated.map((m) => m.oldId));
+            const syncedById = new Map(res.syncedRecords.map((r) => [r.id, r]));
+            const currentProjects = useAppStore.getState().projects;
+            useAppStore.getState().setProjects([
+              ...res.syncedRecords,
+              ...currentProjects.filter(
+                (p) => !migratedOldIds.has(p.id) && !syncedById.has(p.id)
+              ),
+            ]);
+          }
           if (res.syncedCount > 0) {
             addToast({
               type: 'success',

@@ -6,6 +6,7 @@ import {
   createEditHistoryBuffer,
   getPreservedAssetIdsFromHistory,
   MAX_EDIT_HISTORY,
+  MAX_TOTAL_HISTORY_BYTES,
   popLastEditRedoSnapshot,
   popLastEditSnapshot,
   pushEditRedoSnapshot,
@@ -44,10 +45,13 @@ function tinySpec(assetId) {
   };
 }
 
-test('editHistory ring buffer caps at MAX_EDIT_HISTORY (3) and pops LIFO cleanly', () => {
+test('editHistory ring buffer caps at MAX_EDIT_HISTORY (20) and pops LIFO cleanly', () => {
+  assert.equal(MAX_EDIT_HISTORY, 20);
+  assert.equal(MAX_TOTAL_HISTORY_BYTES, 8 * 1024 * 1024);
+
   let buf = createEditHistoryBuffer();
 
-  for (let i = 1; i <= 4; i += 1) {
+  for (let i = 1; i <= 21; i += 1) {
     const res = pushEditSnapshot(buf, {
       label: `Edit ${i}`,
       plan: tinyPlan(`V${i}`),
@@ -58,27 +62,54 @@ test('editHistory ring buffer caps at MAX_EDIT_HISTORY (3) and pops LIFO cleanly
   }
 
   assert.equal(buf.entries.length, MAX_EDIT_HISTORY);
-  assert.deepEqual(
-    buf.entries.map((e) => e.label),
-    ['Edit 4', 'Edit 3', 'Edit 2']
-  );
+  assert.equal(buf.entries[0]?.label, 'Edit 21');
+  assert.equal(buf.entries[buf.entries.length - 1]?.label, 'Edit 2');
 
   const preserved = getPreservedAssetIdsFromHistory(buf);
   assert.equal(preserved.has('asset_2'), true);
   assert.equal(preserved.has('asset_1'), false);
 
-  const pop4 = popLastEditSnapshot(buf);
-  assert.equal(pop4.snapshot?.label, 'Edit 4');
-  assert.equal(pop4.buffer.entries.length, 2);
+  const pop21 = popLastEditSnapshot(buf);
+  assert.equal(pop21.snapshot?.label, 'Edit 21');
+  assert.equal(pop21.buffer.entries.length, 19);
 
-  const pop3 = popLastEditSnapshot(pop4.buffer);
-  assert.equal(pop3.snapshot?.label, 'Edit 3');
+  let cur = pop21.buffer;
+  for (let expected = 20; expected >= 2; expected -= 1) {
+    const p = popLastEditSnapshot(cur);
+    assert.equal(p.snapshot?.label, `Edit ${expected}`);
+    cur = p.buffer;
+  }
 
-  const pop2 = popLastEditSnapshot(pop3.buffer);
-  assert.equal(pop2.snapshot?.label, 'Edit 2');
-
-  const emptyPop = popLastEditSnapshot(pop2.buffer);
+  const emptyPop = popLastEditSnapshot(cur);
   assert.equal(emptyPop.snapshot, null);
+});
+
+test('editHistory enforces total byte budget by dropping oldest entries first', () => {
+  let buf = createEditHistoryBuffer();
+  const padded = 'a'.repeat(500);
+
+  // Each snapshot is roughly ~1280 bytes; cap total buffer at 3000 bytes -> keeps newest 2
+  for (let i = 1; i <= 4; i += 1) {
+    const res = pushEditSnapshot(
+      buf,
+      {
+        label: `Sized ${i}`,
+        plan: tinyPlan(`${padded}_${i}`),
+        spec: tinySpec(`s_${i}`),
+      },
+      { maxBytes: 2000, maxTotalBytes: 3000 }
+    );
+    assert.equal(res.pushed, true);
+    buf = res.buffer;
+  }
+
+  const totalBytes = buf.entries.reduce((s, e) => s + e.approxBytes, 0);
+  assert.ok(totalBytes <= 3000);
+  assert.equal(buf.entries.length, 2);
+  assert.deepEqual(
+    buf.entries.map((e) => e.label),
+    ['Sized 4', 'Sized 3']
+  );
 });
 
 test('pushEditSnapshot skips snapshots exceeding maxBytes cleanly without breaking buffer', () => {
@@ -203,10 +234,10 @@ test('rollback push/pop keeps redo stack intact without creating redo items', ()
   assert.equal(cleared.entries.length, 1);
 });
 
-test('getPreservedAssetIdsFromHistory preserves voice asset ids from redo stack and caps redo at 3', () => {
+test('getPreservedAssetIdsFromHistory preserves voice asset ids from redo stack and caps redo at 20', () => {
   let buf = createEditHistoryBuffer();
 
-  for (let i = 1; i <= 4; i += 1) {
+  for (let i = 1; i <= 21; i += 1) {
     const res = pushEditRedoSnapshot(
       buf,
       {
@@ -222,15 +253,13 @@ test('getPreservedAssetIdsFromHistory preserves voice asset ids from redo stack 
   }
 
   assert.equal(buf.redo.length, MAX_EDIT_HISTORY);
-  assert.deepEqual(
-    buf.redo.map((e) => e.snapshot.label),
-    ['Redo 4', 'Redo 3', 'Redo 2']
-  );
+  assert.equal(buf.redo[0]?.snapshot.label, 'Redo 21');
+  assert.equal(buf.redo[buf.redo.length - 1]?.snapshot.label, 'Redo 2');
 
   const preserved = getPreservedAssetIdsFromHistory(buf);
   assert.equal(preserved.has('redo_spec_1'), false);
   assert.equal(preserved.has('redo_ref_1'), false);
-  for (let i = 2; i <= 4; i += 1) {
+  for (let i = 2; i <= 21; i += 1) {
     assert.equal(preserved.has(`redo_spec_${i}`), true);
     assert.equal(preserved.has(`redo_ref_${i}`), true);
   }

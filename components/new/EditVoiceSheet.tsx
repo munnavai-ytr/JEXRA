@@ -712,7 +712,7 @@ export function EditVoiceSheet({
               {voiceMissing ? (
                 <div className="space-y-2.5">
                   <p className="text-xs text-[#E3A63F]">
-                    Voice file isn&apos;t on this device — add or regenerate it to hear it
+                    Voice file is missing on this device. Add it again.
                   </p>
                   <div className="grid grid-cols-2 gap-2">
                     <button

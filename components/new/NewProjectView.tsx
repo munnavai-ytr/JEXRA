@@ -28,7 +28,10 @@ import {
   type VoiceRejectReason,
 } from '@/lib/engine';
 import { decodeVoiceFile, decodeVoicePeaks } from '@/lib/audio/decode';
-import { deleteVoice, getVoice, putVoice } from '@/lib/audio/voiceStore';
+import { deleteVoice, getVoice, migrateVoiceScope, putVoice } from '@/lib/audio/voiceStore';
+
+const VOICE_SAVE_ERROR_TITLE =
+  'Voice could not be saved on this device. Free some storage and try again.';
 import {
   getCachedAiVoice,
   putCachedAiVoice,
@@ -340,6 +343,7 @@ async function runChangeSheetSteps(params: {
     languageCode: string;
     resolvedVoiceId: string;
     resolvedVoiceName: string;
+    stored?: boolean;
   }) => void;
   changeLog?: ChangeLogEntry[];
   persistVoiceProject: (
@@ -778,6 +782,7 @@ async function runChangeSheetSteps(params: {
         languageCode: resolved.req.languageCode,
         resolvedVoiceId: resolved.req.voiceId,
         resolvedVoiceName: resolved.req.voiceName,
+        stored: aiRes.stored,
       });
 
       const syncedVoiceSpec =
@@ -1028,7 +1033,6 @@ export function NewProjectView() {
   const [buildMeta, setBuildMeta] = useState<StoredBuildMeta | undefined>(undefined);
   const [building, setBuilding] = useState(false);
   const [redoing, setRedoing] = useState(false);
-  const [restoringHistory, setRestoringHistory] = useState(false);
   const [aiEditInput, setAiEditInput] = useState('');
   const [changeSheet, setChangeSheet] = useState<ChangeSheetState | null>(null);
   const [editHistory, setEditHistory] = useState<EditHistoryBuffer>(() =>
@@ -1088,17 +1092,43 @@ export function NewProjectView() {
   const pendingClipSaveRef = useRef<{
     spec: VideoSpec;
     meta: StoredBuildMeta | undefined;
+    override?: {
+      plan: VideoPlan;
+      projectId: string;
+      confirmedAt: string;
+      changeLog?: ChangeLogEntry[];
+    };
   } | null>(null);
   const builtSpecRef = useRef<VideoSpec | null>(null);
   const buildMetaRef = useRef<StoredBuildMeta | undefined>(undefined);
   const editHistoryRef = useRef<EditHistoryBuffer>(editHistory);
-  const historyOpLockRef = useRef(false);
   const changeLogRef = useRef<ChangeLogEntry[]>(changeLog);
   const seekNonceRef = useRef(0);
   const activeEditRef = useRef<ActiveEditContext | null>(null);
   const hydratedDraftVoiceIdRef = useRef<string | null>(null);
   const editEventListenerRef = useRef<((event: EditChatEvent) => void) | null>(null);
   const lastUndoCoalesceRef = useRef<{ key: string; atMs: number } | null>(null);
+  const historyRestoreSeqRef = useRef(0);
+  const projectIdRef = useRef<string | undefined>(state.projectId);
+  useEffect(() => {
+    projectIdRef.current = state.projectId;
+  }, [state.projectId]);
+  const planRef = useRef<VideoPlan | null>(state.plan);
+  useEffect(() => {
+    planRef.current = state.plan;
+  }, [state.plan]);
+  const confirmedAtRef = useRef<string | undefined>(state.confirmedAt);
+  useEffect(() => {
+    confirmedAtRef.current = state.confirmedAt;
+  }, [state.confirmedAt]);
+  const aiVoiceSpeedRef = useRef<number>(aiVoiceSpeed);
+  useEffect(() => {
+    aiVoiceSpeedRef.current = aiVoiceSpeed;
+  }, [aiVoiceSpeed]);
+  const voiceMissingRef = useRef<boolean>(voiceMissing);
+  useEffect(() => {
+    voiceMissingRef.current = voiceMissing;
+  }, [voiceMissing]);
 
   const emitEditEvent = useCallback((event: EditChatEvent) => {
     editEventListenerRef.current?.(event);
@@ -1646,13 +1676,21 @@ export function NewProjectView() {
         const scopeId = state.projectId || 'draft';
         const prevAssetId = state.draftVoiceMeta?.assetId;
         const fileName = file.name || 'Voice recording';
-        await putVoice(scopeId, decoded.assetId, file, {
+        const stored = await putVoice(scopeId, decoded.assetId, file, {
           fileName,
           mime: decoded.mime,
           bytes: decoded.bytes,
           durationSec: decoded.durationSec,
           updatedAt: Date.now(),
         });
+        if (!stored) {
+          setDraftVoiceError(VOICE_SAVE_ERROR_TITLE);
+          addToast({
+            type: 'error',
+            title: VOICE_SAVE_ERROR_TITLE,
+          });
+          return;
+        }
         if (prevAssetId && prevAssetId !== decoded.assetId) {
           await deleteVoice(scopeId, prevAssetId);
         }
@@ -1673,7 +1711,7 @@ export function NewProjectView() {
         setReadingDraftVoice(false);
       }
     },
-    [state.projectId, state.draftVoiceMeta]
+    [state.projectId, state.draftVoiceMeta, addToast]
   );
 
   const handleRemoveDraftVoiceFile = useCallback(() => {
@@ -1914,7 +1952,7 @@ export function NewProjectView() {
     ) => {
       const targetPlan = override?.plan ?? state.plan;
       if (!targetPlan) return;
-      const targetProjectId = override?.projectId ?? state.projectId;
+      const targetProjectId = override?.projectId ?? projectIdRef.current ?? state.projectId;
       const targetConfirmedAt =
         override?.confirmedAt ?? state.confirmedAt ?? new Date().toISOString();
       const targetLog = override?.changeLog ?? changeLogRef.current;
@@ -1941,6 +1979,26 @@ export function NewProjectView() {
         })
       );
       syncProjectRecordToStore(saved.record, targetProjectId);
+      if (saved.record.id !== targetProjectId) {
+        const oldScope = targetProjectId || 'draft';
+        if (oldScope === 'draft') {
+          await migrateVoiceScope('draft', saved.record.id);
+        }
+        if (loadedVoiceKeyRef.current?.startsWith(`${oldScope}::`)) {
+          loadedVoiceKeyRef.current = `${saved.record.id}::${loadedVoiceKeyRef.current.slice(oldScope.length + 2)}`;
+        }
+        if (hydratedDraftVoiceIdRef.current?.startsWith(`${oldScope}::`)) {
+          hydratedDraftVoiceIdRef.current = `${saved.record.id}::${hydratedDraftVoiceIdRef.current.slice(oldScope.length + 2)}`;
+        }
+        if (projectIdRef.current === targetProjectId) {
+          projectIdRef.current = saved.record.id;
+          dispatch({ type: 'SET_PROJECT_ID', projectId: saved.record.id });
+          if (projectParam && projectParam === targetProjectId) {
+            lastLoadedParamRef.current = saved.record.id;
+            router.replace(`/new?project=${encodeURIComponent(saved.record.id)}`);
+          }
+        }
+      }
     },
     [
       state.plan,
@@ -1952,6 +2010,8 @@ export function NewProjectView() {
       state.narrationScript,
       activeModel,
       user,
+      projectParam,
+      router,
       syncProjectRecordToStore,
     ]
   );
@@ -1961,6 +2021,33 @@ export function NewProjectView() {
     persistVoiceProjectRef.current = persistVoiceProject;
   }, [persistVoiceProject]);
 
+  useEffect(() => {
+    const onProjectMigrated = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ oldId: string; newId: string; record: ProjectRecord }>
+      ).detail;
+      if (!detail || !detail.oldId || !detail.newId || detail.oldId === detail.newId) return;
+      if (projectIdRef.current !== detail.oldId) return;
+
+      const oldScope = detail.oldId;
+      if (loadedVoiceKeyRef.current?.startsWith(`${oldScope}::`)) {
+        loadedVoiceKeyRef.current = `${detail.newId}::${loadedVoiceKeyRef.current.slice(oldScope.length + 2)}`;
+      }
+      if (hydratedDraftVoiceIdRef.current?.startsWith(`${oldScope}::`)) {
+        hydratedDraftVoiceIdRef.current = `${detail.newId}::${hydratedDraftVoiceIdRef.current.slice(oldScope.length + 2)}`;
+      }
+      projectIdRef.current = detail.newId;
+      dispatch({ type: 'SET_PROJECT_ID', projectId: detail.newId });
+      syncProjectRecordToStore(detail.record, detail.oldId);
+      if (projectParam === detail.oldId) {
+        lastLoadedParamRef.current = detail.newId;
+        router.replace(`/new?project=${encodeURIComponent(detail.newId)}`);
+      }
+    };
+    window.addEventListener('jexra:project-migrated', onProjectMigrated);
+    return () => window.removeEventListener('jexra:project-migrated', onProjectMigrated);
+  }, [projectParam, router, syncProjectRecordToStore]);
+
   const cancelPendingClipPersist = useCallback(() => {
     if (clipSaveTimerRef.current !== null) {
       window.clearTimeout(clipSaveTimerRef.current);
@@ -1968,6 +2055,40 @@ export function NewProjectView() {
     }
     pendingClipSaveRef.current = null;
   }, []);
+
+  const persistVoiceProjectDebounced = useCallback(
+    (
+      spec: VideoSpec,
+      meta: StoredBuildMeta | undefined,
+      override?: {
+        plan: VideoPlan;
+        projectId: string;
+        confirmedAt: string;
+        changeLog?: ChangeLogEntry[];
+      }
+    ) => {
+      pendingClipSaveRef.current = { spec, meta, override };
+      if (clipSaveTimerRef.current !== null) {
+        window.clearTimeout(clipSaveTimerRef.current);
+      }
+      clipSaveTimerRef.current = window.setTimeout(() => {
+        clipSaveTimerRef.current = null;
+        const pending = pendingClipSaveRef.current;
+        pendingClipSaveRef.current = null;
+        if (!pending) return;
+        persistVoiceProjectRef
+          .current(pending.spec, pending.meta, pending.override)
+          .catch(() => {
+            addToast({
+              type: 'error',
+              title: 'Could not save changes',
+              message: 'Check your connection or storage and try again.',
+            });
+          });
+      }, 400);
+    },
+    [addToast]
+  );
 
   const flushPendingClipPersist = useCallback(async () => {
     if (clipSaveTimerRef.current !== null) {
@@ -1977,7 +2098,7 @@ export function NewProjectView() {
     const pending = pendingClipSaveRef.current;
     pendingClipSaveRef.current = null;
     if (pending) {
-      await persistVoiceProjectRef.current(pending.spec, pending.meta);
+      await persistVoiceProjectRef.current(pending.spec, pending.meta, pending.override);
     }
   }, []);
 
@@ -2579,6 +2700,9 @@ export function NewProjectView() {
             projectId: params.projectId,
             confirmedAt: params.confirmedAt,
           });
+          if (!aligned.stored) {
+            addToast({ type: 'error', title: VOICE_SAVE_ERROR_TITLE });
+          }
           postBuildVoiceDispatch({ type: 'SUCCEED' });
           return { aborted: false, spec: aligned.spec, meta: aligned.meta };
         }
@@ -2632,6 +2756,9 @@ export function NewProjectView() {
           projectId: params.projectId,
           confirmedAt: params.confirmedAt,
         });
+        if (!aiResult.stored) {
+          addToast({ type: 'error', title: VOICE_SAVE_ERROR_TITLE });
+        }
         postBuildVoiceDispatch({ type: 'SUCCEED' });
         return { aborted: false, spec: aiResult.spec, meta: aiResult.meta };
       }
@@ -2659,6 +2786,7 @@ export function NewProjectView() {
       resolveAutoAiVoiceRequest,
       persistVoiceProject,
       replaceVoiceUrl,
+      addToast,
     ]
   );
 
@@ -2881,13 +3009,15 @@ export function NewProjectView() {
         const oldScope = state.projectId || 'draft';
         const draftRec = await getVoice(oldScope, state.draftVoiceMeta.assetId);
         if (draftRec) {
-          await putVoice(
+          const stored = await putVoice(
             saved.record.id,
             state.draftVoiceMeta.assetId,
             draftRec.blob,
             draftRec.meta
           );
-          if (oldScope === 'draft') {
+          if (!stored) {
+            addToast({ type: 'error', title: VOICE_SAVE_ERROR_TITLE });
+          } else if (oldScope === 'draft') {
             await deleteVoice('draft', state.draftVoiceMeta.assetId);
           }
         }
@@ -2954,7 +3084,7 @@ export function NewProjectView() {
 
   const captureCurrentSnapshotInput = useCallback(
     (label: string): EditSnapshotInput | null => {
-      const currentPlan = state.plan;
+      const currentPlan = planRef.current ?? state.plan;
       const currentSpec = builtSpecRef.current ?? builtSpec;
       if (!currentPlan || !currentSpec) return null;
       return {
@@ -2966,59 +3096,83 @@ export function NewProjectView() {
         voiceRef: {
           mode: fromPlanVoice(currentPlan.needs.voice),
           assetId: currentSpec.audio.voice?.assetId,
-          aiVoiceSpeed,
+          aiVoiceSpeed: aiVoiceSpeedRef.current,
         },
       };
     },
-    [state.plan, builtSpec, buildMeta, aiVoiceSpeed]
+    [state.plan, builtSpec, buildMeta]
   );
 
   const restoreEditSnapshot = useCallback(
-    async (snap: EditSnapshot) => {
-      const scopeId = state.projectId || 'draft';
+    (snap: EditSnapshot) => {
+      const scopeId = projectIdRef.current || 'draft';
       cancelPendingClipPersist();
+      historyRestoreSeqRef.current += 1;
+      const restoreSeq = historyRestoreSeqRef.current;
 
       builtSpecRef.current = snap.spec;
       buildMetaRef.current = snap.buildMeta;
+      planRef.current = snap.plan;
       setBuiltSpec(snap.spec);
       setBuildMeta(snap.buildMeta);
       dispatch({ type: 'SET_PREVIEW_PLAN', plan: snap.plan });
       if (snap.voiceRef) {
+        aiVoiceSpeedRef.current = snap.voiceRef.aiVoiceSpeed;
         setAiVoiceSpeed(snap.voiceRef.aiVoiceSpeed);
       }
 
       const restoredAssetId = snap.spec.audio.voice?.assetId;
       if (restoredAssetId) {
-        const rec = await getVoice(scopeId, restoredAssetId);
-        if (rec) {
-          replaceVoiceUrl(URL.createObjectURL(rec.blob));
-          setVoiceMissing(false);
-          const off = snap.spec.audio.voice?.offsetSec ?? 0;
-          voiceBaseWordsRef.current = (snap.spec.captions.words ?? []).map((w) => ({
-            t0: Math.max(0, w.t0 - off),
-            t1: Math.max(0.001, w.t1 - off),
-            text: w.text,
-            ...(w.brk === true ? { brk: true } : {}),
-          }));
-          const peaks = await decodeVoicePeaks(rec.blob);
-          if (peaks && peaks.length > 0) {
-            loadedVoiceKeyRef.current = `${scopeId}::${restoredAssetId}`;
-            setVoicePeaks(peaks);
-          } else {
-            loadedVoiceKeyRef.current = null;
-            setVoicePeaks(null);
-          }
+        const off = snap.spec.audio.voice?.offsetSec ?? 0;
+        voiceBaseWordsRef.current = (snap.spec.captions.words ?? []).map((w) => ({
+          t0: Math.max(0, w.t0 - off),
+          t1: Math.max(0.001, w.t1 - off),
+          text: w.text,
+          ...(w.brk === true ? { brk: true } : {}),
+        }));
+
+        const targetKey = `${scopeId}::${restoredAssetId}`;
+        const loadedKey = loadedVoiceKeyRef.current;
+        const alreadyLoaded =
+          Boolean(voiceUrlRef.current) &&
+          !voiceMissingRef.current &&
+          loadedKey !== null &&
+          (loadedKey === targetKey || loadedKey.endsWith(`::${restoredAssetId}`));
+
+        if (alreadyLoaded) {
+          loadedVoiceKeyRef.current = targetKey;
         } else {
-          loadedVoiceKeyRef.current = null;
-          replaceVoiceUrl(null);
-          setVoicePeaks(null);
-          setVoiceMissing(true);
+          loadedVoiceKeyRef.current = targetKey;
+          void (async () => {
+            const rec = await getVoice(scopeId, restoredAssetId);
+            if (restoreSeq !== historyRestoreSeqRef.current) return;
+            if (rec) {
+              replaceVoiceUrl(URL.createObjectURL(rec.blob));
+              voiceMissingRef.current = false;
+              setVoiceMissing(false);
+              const peaks = await decodeVoicePeaks(rec.blob);
+              if (restoreSeq !== historyRestoreSeqRef.current) return;
+              if (peaks && peaks.length > 0) {
+                loadedVoiceKeyRef.current = targetKey;
+                setVoicePeaks(peaks);
+              } else {
+                setVoicePeaks(null);
+              }
+            } else {
+              loadedVoiceKeyRef.current = null;
+              replaceVoiceUrl(null);
+              setVoicePeaks(null);
+              voiceMissingRef.current = true;
+              setVoiceMissing(true);
+            }
+          })();
         }
       } else {
         loadedVoiceKeyRef.current = null;
         voiceBaseWordsRef.current = [];
         replaceVoiceUrl(null);
         setVoicePeaks(null);
+        voiceMissingRef.current = false;
         setVoiceMissing(false);
       }
 
@@ -3026,66 +3180,48 @@ export function NewProjectView() {
       changeLogRef.current = restoredLog;
       setChangeLog(restoredLog);
 
-      await persistVoiceProject(snap.spec, snap.buildMeta, {
+      persistVoiceProjectDebounced(snap.spec, snap.buildMeta, {
         plan: snap.plan,
-        projectId: state.projectId || 'draft',
-        confirmedAt: state.confirmedAt ?? new Date().toISOString(),
+        projectId: scopeId,
+        confirmedAt: confirmedAtRef.current ?? new Date().toISOString(),
         changeLog: restoredLog,
       });
-
-      seekNonceRef.current += 1;
-      setPreviewSeekRequest({
-        beatId: snap.plan.beats[0]?.id ?? '',
-        nonce: seekNonceRef.current,
-      });
     },
-    [
-      state.projectId,
-      state.confirmedAt,
-      cancelPendingClipPersist,
-      replaceVoiceUrl,
-      persistVoiceProject,
-    ]
+    [cancelPendingClipPersist, replaceVoiceUrl, persistVoiceProjectDebounced]
   );
 
-  const handleUndoLastEdit = useCallback(async () => {
-    if (historyOpLockRef.current || redoing) return;
+  const handleUndoLastEdit = useCallback(() => {
+    if (redoing) return;
     const popped = popLastEditSnapshot(editHistoryRef.current);
     if (!popped.snapshot) return;
 
-    historyOpLockRef.current = true;
-    setRestoringHistory(true);
-    try {
-      const snap = popped.snapshot;
-      let nextBuffer = popped.buffer;
-      const currentInput = captureCurrentSnapshotInput(snap.label);
-      if (currentInput) {
-        const baseKey = computeEditHistoryKey(snap.spec, snap.plan);
-        const redoRes = pushEditRedoSnapshot(nextBuffer, currentInput, baseKey);
-        if (redoRes.pushed) {
-          nextBuffer = redoRes.buffer;
-        }
+    const snap = popped.snapshot;
+    let nextBuffer = popped.buffer;
+    const currentInput = captureCurrentSnapshotInput(snap.label);
+    if (currentInput) {
+      const baseKey = computeEditHistoryKey(snap.spec, snap.plan);
+      const redoRes = pushEditRedoSnapshot(nextBuffer, currentInput, baseKey);
+      if (redoRes.pushed) {
+        nextBuffer = redoRes.buffer;
       }
-
-      lastUndoCoalesceRef.current = null;
-      editHistoryRef.current = nextBuffer;
-      setEditHistory(nextBuffer);
-
-      await restoreEditSnapshot(snap);
-
-      addToast({
-        type: 'info',
-        title: `Undid: ${snap.label}`,
-      });
-      emitEditEvent({
-        type: 'undo',
-        label: snap.label,
-        remainingUndoCount: nextBuffer.entries.length,
-      });
-    } finally {
-      historyOpLockRef.current = false;
-      setRestoringHistory(false);
     }
+
+    lastUndoCoalesceRef.current = null;
+    editHistoryRef.current = nextBuffer;
+    setEditHistory(nextBuffer);
+
+    restoreEditSnapshot(snap);
+
+    addToast({
+      type: 'info',
+      title: `Undid: ${snap.label}`,
+      groupKey: 'edit-history',
+    });
+    emitEditEvent({
+      type: 'undo',
+      label: snap.label,
+      remainingUndoCount: nextBuffer.entries.length,
+    });
   }, [
     redoing,
     captureCurrentSnapshotInput,
@@ -3094,11 +3230,11 @@ export function NewProjectView() {
     emitEditEvent,
   ]);
 
-  const handleRedoLastEdit = useCallback(async () => {
-    if (historyOpLockRef.current || redoing) return;
+  const handleRedoLastEdit = useCallback(() => {
+    if (redoing) return;
     const topRedo = editHistoryRef.current.redo[0];
     if (!topRedo) return;
-    const currentPlan = state.plan;
+    const currentPlan = planRef.current ?? state.plan;
     const currentSpec = builtSpecRef.current ?? builtSpec;
     if (!currentPlan || !currentSpec) return;
     if (topRedo.baseKey !== computeEditHistoryKey(currentSpec, currentPlan)) {
@@ -3108,33 +3244,27 @@ export function NewProjectView() {
     const popped = popLastEditRedoSnapshot(editHistoryRef.current);
     if (!popped.entry) return;
 
-    historyOpLockRef.current = true;
-    setRestoringHistory(true);
-    try {
-      const snap = popped.entry.snapshot;
-      let nextBuffer = popped.buffer;
-      const currentInput = captureCurrentSnapshotInput(snap.label);
-      if (currentInput) {
-        const undoRes = pushEditSnapshot(nextBuffer, currentInput);
-        if (undoRes.pushed) {
-          nextBuffer = undoRes.buffer;
-        }
+    const snap = popped.entry.snapshot;
+    let nextBuffer = popped.buffer;
+    const currentInput = captureCurrentSnapshotInput(snap.label);
+    if (currentInput) {
+      const undoRes = pushEditSnapshot(nextBuffer, currentInput);
+      if (undoRes.pushed) {
+        nextBuffer = undoRes.buffer;
       }
-
-      lastUndoCoalesceRef.current = null;
-      editHistoryRef.current = nextBuffer;
-      setEditHistory(nextBuffer);
-
-      await restoreEditSnapshot(snap);
-
-      addToast({
-        type: 'info',
-        title: `Redid: ${snap.label}`,
-      });
-    } finally {
-      historyOpLockRef.current = false;
-      setRestoringHistory(false);
     }
+
+    lastUndoCoalesceRef.current = null;
+    editHistoryRef.current = nextBuffer;
+    setEditHistory(nextBuffer);
+
+    restoreEditSnapshot(snap);
+
+    addToast({
+      type: 'info',
+      title: `Redid: ${snap.label}`,
+      groupKey: 'edit-history',
+    });
   }, [
     redoing,
     state.plan,
@@ -3702,6 +3832,9 @@ export function NewProjectView() {
               voiceName: info.resolvedVoiceName,
             });
           }
+          if (info.stored === false) {
+            addToast({ type: 'error', title: VOICE_SAVE_ERROR_TITLE });
+          }
         },
         changeLog: changeLogRef.current,
         persistVoiceProject,
@@ -4099,7 +4232,6 @@ export function NewProjectView() {
     ) => {
       if (
         redoing ||
-        restoringHistory ||
         voiceProcessingStage !== null ||
         changeSheet?.phase === 'routing' ||
         changeSheet?.phase === 'applying'
@@ -4107,7 +4239,7 @@ export function NewProjectView() {
         return;
       }
       const startSpec = builtSpecRef.current;
-      const startPlan = state.plan;
+      const startPlan = planRef.current ?? state.plan;
       if (!startSpec || !startPlan || ops.length === 0) return;
 
       const durationSec = Math.max(
@@ -4161,7 +4293,7 @@ export function NewProjectView() {
           voiceRef: {
             mode: fromPlanVoice(startPlan.needs.voice),
             assetId: startSpec.audio.voice?.assetId,
-            aiVoiceSpeed,
+            aiVoiceSpeed: aiVoiceSpeedRef.current,
           },
         });
         if (snapRes.pushed) {
@@ -4191,21 +4323,7 @@ export function NewProjectView() {
 
       builtSpecRef.current = nextSpec;
       setBuiltSpec(nextSpec);
-      pendingClipSaveRef.current = {
-        spec: nextSpec,
-        meta: buildMetaRef.current ?? buildMeta,
-      };
-      if (clipSaveTimerRef.current !== null) {
-        window.clearTimeout(clipSaveTimerRef.current);
-      }
-      clipSaveTimerRef.current = window.setTimeout(() => {
-        clipSaveTimerRef.current = null;
-        const pending = pendingClipSaveRef.current;
-        pendingClipSaveRef.current = null;
-        if (pending) {
-          void persistVoiceProject(pending.spec, pending.meta);
-        }
-      }, 400);
+      persistVoiceProjectDebounced(nextSpec, buildMetaRef.current ?? buildMeta);
 
       if (opts?.showToast) {
         addToast({
@@ -4214,7 +4332,7 @@ export function NewProjectView() {
           ...(pushedUndo
             ? {
                 actionLabel: 'Undo',
-                onAction: () => void handleUndoLastEdit(),
+                onAction: () => handleUndoLastEdit(),
               }
             : {}),
         });
@@ -4222,13 +4340,11 @@ export function NewProjectView() {
     },
     [
       redoing,
-      restoringHistory,
       voiceProcessingStage,
       changeSheet?.phase,
       state.plan,
       buildMeta,
-      aiVoiceSpeed,
-      persistVoiceProject,
+      persistVoiceProjectDebounced,
       addToast,
       handleUndoLastEdit,
     ]
@@ -4238,7 +4354,6 @@ export function NewProjectView() {
     (op: ClipOp): ClipOpResult | null => {
       if (
         redoing ||
-        restoringHistory ||
         voiceProcessingStage !== null ||
         changeSheet?.phase === 'routing' ||
         changeSheet?.phase === 'applying'
@@ -4246,7 +4361,7 @@ export function NewProjectView() {
         return null;
       }
       const startSpec = builtSpecRef.current;
-      const startPlan = state.plan;
+      const startPlan = planRef.current ?? state.plan;
       if (!startSpec || !startPlan) return null;
 
       const result = applyClipOp(startSpec, op);
@@ -4261,7 +4376,7 @@ export function NewProjectView() {
         voiceRef: {
           mode: fromPlanVoice(startPlan.needs.voice),
           assetId: startSpec.audio.voice?.assetId,
-          aiVoiceSpeed,
+          aiVoiceSpeed: aiVoiceSpeedRef.current,
         },
       });
       if (snapRes.pushed) {
@@ -4277,32 +4392,16 @@ export function NewProjectView() {
 
       builtSpecRef.current = result.spec;
       setBuiltSpec(result.spec);
-      pendingClipSaveRef.current = {
-        spec: result.spec,
-        meta: buildMetaRef.current ?? buildMeta,
-      };
-      if (clipSaveTimerRef.current !== null) {
-        window.clearTimeout(clipSaveTimerRef.current);
-      }
-      clipSaveTimerRef.current = window.setTimeout(() => {
-        clipSaveTimerRef.current = null;
-        const pending = pendingClipSaveRef.current;
-        pendingClipSaveRef.current = null;
-        if (pending) {
-          void persistVoiceProject(pending.spec, pending.meta);
-        }
-      }, 400);
+      persistVoiceProjectDebounced(result.spec, buildMetaRef.current ?? buildMeta);
       return result;
     },
     [
       redoing,
-      restoringHistory,
       voiceProcessingStage,
       changeSheet?.phase,
       state.plan,
       buildMeta,
-      aiVoiceSpeed,
-      persistVoiceProject,
+      persistVoiceProjectDebounced,
       addToast,
     ]
   );
@@ -4315,7 +4414,6 @@ export function NewProjectView() {
     ): VoiceClipOpResult | null => {
       if (
         redoing ||
-        restoringHistory ||
         voiceProcessingStage !== null ||
         changeSheet?.phase === 'routing' ||
         changeSheet?.phase === 'applying'
@@ -4323,7 +4421,7 @@ export function NewProjectView() {
         return null;
       }
       const startSpec = builtSpecRef.current;
-      const startPlan = state.plan;
+      const startPlan = planRef.current ?? state.plan;
       if (!startSpec || !startPlan) return null;
 
       const result = applyVoiceClipOp(startSpec, op, maxTimelineSec, voiceDurationSec);
@@ -4338,7 +4436,7 @@ export function NewProjectView() {
         voiceRef: {
           mode: fromPlanVoice(startPlan.needs.voice),
           assetId: startSpec.audio.voice?.assetId,
-          aiVoiceSpeed,
+          aiVoiceSpeed: aiVoiceSpeedRef.current,
         },
       });
       if (snapRes.pushed) {
@@ -4354,32 +4452,16 @@ export function NewProjectView() {
 
       builtSpecRef.current = result.spec;
       setBuiltSpec(result.spec);
-      pendingClipSaveRef.current = {
-        spec: result.spec,
-        meta: buildMetaRef.current ?? buildMeta,
-      };
-      if (clipSaveTimerRef.current !== null) {
-        window.clearTimeout(clipSaveTimerRef.current);
-      }
-      clipSaveTimerRef.current = window.setTimeout(() => {
-        clipSaveTimerRef.current = null;
-        const pending = pendingClipSaveRef.current;
-        pendingClipSaveRef.current = null;
-        if (pending) {
-          void persistVoiceProject(pending.spec, pending.meta);
-        }
-      }, 400);
+      persistVoiceProjectDebounced(result.spec, buildMetaRef.current ?? buildMeta);
       return result;
     },
     [
       redoing,
-      restoringHistory,
       voiceProcessingStage,
       changeSheet?.phase,
       state.plan,
       buildMeta,
-      aiVoiceSpeed,
-      persistVoiceProject,
+      persistVoiceProjectDebounced,
       addToast,
     ]
   );
@@ -4462,10 +4544,8 @@ export function NewProjectView() {
       await persistVoiceProject(res.spec, res.meta);
 
       addToast({
-        type: res.stored ? 'success' : 'warning',
-        title: res.stored
-          ? 'Voice matched to captions'
-          : 'Voice matched (could not persist locally on this browser)',
+        type: res.stored ? 'success' : 'error',
+        title: res.stored ? 'Voice matched to captions' : VOICE_SAVE_ERROR_TITLE,
       });
     },
     [
@@ -4630,12 +4710,19 @@ export function NewProjectView() {
 
       await persistVoiceProject(res.spec, res.meta);
 
-      addToast({
-        type: res.stored ? 'success' : 'warning',
-        title: res.reused
-          ? 'Reused last AI voice (0 credits)'
-          : 'AI voice ready with exact captions',
-      });
+      if (res.stored) {
+        addToast({
+          type: 'success',
+          title: res.reused
+            ? 'Reused last AI voice (0 credits)'
+            : 'AI voice ready with exact captions',
+        });
+      } else {
+        addToast({
+          type: 'error',
+          title: VOICE_SAVE_ERROR_TITLE,
+        });
+      }
     },
     [
       state.plan,
@@ -4694,7 +4781,11 @@ export function NewProjectView() {
         setBuildMeta(aligned.meta);
         postBuildVoiceDispatch({ type: 'SUCCEED' });
         await persistVoiceProject(aligned.spec, aligned.meta);
-        addToast({ type: 'success', title: 'Voice matched to captions' });
+        addToast(
+          aligned.stored
+            ? { type: 'success', title: 'Voice matched to captions' }
+            : { type: 'error', title: VOICE_SAVE_ERROR_TITLE }
+        );
       } else {
         postBuildVoiceDispatch({ type: 'FAIL', reason: aligned.reason });
       }
@@ -4736,10 +4827,14 @@ export function NewProjectView() {
         setBuildMeta(res.meta);
         postBuildVoiceDispatch({ type: 'SUCCEED' });
         await persistVoiceProject(res.spec, res.meta);
-        addToast({
-          type: 'success',
-          title: res.reused ? 'Reused last AI voice' : 'AI voice ready with exact captions',
-        });
+        addToast(
+          res.stored
+            ? {
+                type: 'success',
+                title: res.reused ? 'Reused last AI voice' : 'AI voice ready with exact captions',
+              }
+            : { type: 'error', title: VOICE_SAVE_ERROR_TITLE }
+        );
       } else if (!res.aborted) {
         postBuildVoiceDispatch({ type: 'FAIL', reason: res.reason });
       }
@@ -4788,17 +4883,21 @@ export function NewProjectView() {
         voiceSaveTimerRef.current = null;
       }
       if (persistNow) {
-        void persistVoiceProject(updated, buildMetaRef.current);
+        persistVoiceProject(updated, buildMetaRef.current).catch(() => {
+          addToast({ type: 'error', title: 'Could not save changes' });
+        });
         return;
       }
       voiceSaveTimerRef.current = window.setTimeout(() => {
         voiceSaveTimerRef.current = null;
         if (builtSpecRef.current) {
-          void persistVoiceProject(builtSpecRef.current, buildMetaRef.current);
+          persistVoiceProject(builtSpecRef.current, buildMetaRef.current).catch(() => {
+            addToast({ type: 'error', title: 'Could not save changes' });
+          });
         }
       }, 450);
     },
-    [persistVoiceProject]
+    [persistVoiceProject, addToast]
   );
 
   const handleVoiceFadeChange = useCallback(
@@ -4817,17 +4916,21 @@ export function NewProjectView() {
         voiceSaveTimerRef.current = null;
       }
       if (persistNow) {
-        void persistVoiceProject(updated, buildMetaRef.current);
+        persistVoiceProject(updated, buildMetaRef.current).catch(() => {
+          addToast({ type: 'error', title: 'Could not save changes' });
+        });
         return;
       }
       voiceSaveTimerRef.current = window.setTimeout(() => {
         voiceSaveTimerRef.current = null;
         if (builtSpecRef.current) {
-          void persistVoiceProject(builtSpecRef.current, buildMetaRef.current);
+          persistVoiceProject(builtSpecRef.current, buildMetaRef.current).catch(() => {
+            addToast({ type: 'error', title: 'Could not save changes' });
+          });
         }
       }, 450);
     },
-    [persistVoiceProject]
+    [persistVoiceProject, addToast]
   );
 
   const handleRemoveVoice = useCallback(async () => {
@@ -5251,7 +5354,7 @@ export function NewProjectView() {
           redoCount={editHistory.redo.length}
           canRedo={canRedoEdit}
           lastRedoLabel={topRedoEntry?.snapshot.label}
-          historyBusy={restoringHistory}
+          historyBusy={false}
           previewSeekBeatId={previewSeekRequest?.beatId}
           previewSeekNonce={previewSeekRequest?.nonce}
           onAiEditInputChange={setAiEditInput}

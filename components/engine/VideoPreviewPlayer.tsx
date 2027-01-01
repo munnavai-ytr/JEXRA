@@ -25,6 +25,11 @@ import {
 } from '@/lib/engine';
 import { fadeGainAt } from '@/lib/engine/voice';
 import { filterVoiceClipsByLane, resolveVoicePieceAtTime, type VoiceLane } from '@/lib/editor/voiceClipOps';
+import {
+  BOUNDARY_SEEK_TOLERANCE_SEC,
+  stepVoicePlaybackClock,
+  type LanePlaybackCommand,
+} from '@/lib/editor/voicePlaybackClock';
 import { collectCaptionText } from '@/lib/fonts/scripts';
 import { ensureFontLoaded } from '@/lib/fonts/store';
 import {
@@ -271,6 +276,9 @@ export function VideoPreviewPlayer({
   const voiceFadeOutRef = useRef<number>(voiceFadeOutSec);
   const activeVoicePieceIdRef = useRef<string | null>(null);
   const activeVoicePieceId2Ref = useRef<string | null>(null);
+  const voiceClockHoldStartRef = useRef<number | null>(null);
+  const audioLastReseekMsRef = useRef<number | null>(null);
+  const audio2LastReseekMsRef = useRef<number | null>(null);
   const projectLanguageRef = useRef<string | undefined>(projectLanguage);
   const mutedRef = useRef<boolean>(effectiveMuted);
   const audioErrorRef = useRef<boolean>(false);
@@ -517,6 +525,7 @@ export function VideoPreviewPlayer({
   );
 
   const pauseAllAudio = useCallback(() => {
+    voiceClockHoldStartRef.current = null;
     if (audioRef.current && !audioRef.current.paused) {
       audioRef.current.pause();
     }
@@ -527,6 +536,7 @@ export function VideoPreviewPlayer({
 
   const releaseLane1Audio = useCallback(() => {
     activeVoicePieceId2Ref.current = null;
+    audio2LastReseekMsRef.current = null;
     audio2ErrorRef.current = false;
     audio2BlockedRef.current = false;
     audio2UnlockedRef.current = false;
@@ -549,6 +559,61 @@ export function VideoPreviewPlayer({
     sourceNode2Ref.current = null;
     gainNode2Ref.current = null;
   }, []);
+
+  const applyLaneCommand = useCallback(
+    (lane: VoiceLane, cmd: LanePlaybackCommand, nowMs: number) => {
+      const audio = lane === 1 ? audio2Ref.current : audioRef.current;
+      const errRef = lane === 1 ? audio2ErrorRef : audioErrorRef;
+      const blockedRef = lane === 1 ? audio2BlockedRef : audioBlockedRef;
+      const activeIdRef = lane === 1 ? activeVoicePieceId2Ref : activeVoicePieceIdRef;
+      const lastReseekRef = lane === 1 ? audio2LastReseekMsRef : audioLastReseekMsRef;
+
+      activeIdRef.current = cmd.activePieceId;
+      if (!audio || !voiceUrlRef.current || errRef.current) return;
+
+      if (cmd.pause) {
+        if (!audio.paused && !audio.seeking) {
+          audio.pause();
+        }
+        return;
+      }
+
+      if (cmd.activePieceId === null) return;
+      if (audio.seeking) return;
+
+      if (cmd.seekToSec !== null) {
+        try {
+          audio.currentTime = Math.max(0, cmd.seekToSec);
+          if (cmd.didReseek) {
+            lastReseekRef.current = nowMs;
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (lane === 1) audio2UnlockedRef.current = true;
+      ensureLaneGainBoost(lane, voiceGainRef.current, mutedRef.current);
+      if (gainCtxRef.current && gainCtxRef.current.state === 'suspended') {
+        void gainCtxRef.current.resume().catch(() => {});
+      }
+      applyLaneAudioVolume(lane, voiceGainRef.current, mutedRef.current);
+      try {
+        if (audio.playbackRate !== speedRef.current) {
+          audio.playbackRate = speedRef.current;
+        }
+      } catch {
+        // ignore
+      }
+      if (cmd.play && (audio.paused || audio.ended)) {
+        blockedRef.current = false;
+        void audio.play().catch(() => {
+          blockedRef.current = true;
+        });
+      }
+    },
+    [applyLaneAudioVolume, ensureLaneGainBoost]
+  );
 
   const seekLaneTo = useCallback(
     (lane: VoiceLane, timelineT: number, sortedLanePieces: readonly import('@/lib/engine').EditVoiceClip[]) => {
@@ -577,6 +642,9 @@ export function VideoPreviewPlayer({
 
   const seekAudioTo = useCallback(
     (timelineT: number) => {
+      voiceClockHoldStartRef.current = null;
+      audioLastReseekMsRef.current = null;
+      audio2LastReseekMsRef.current = null;
       const audio = audioRef.current;
       if (!audio || !voiceUrlRef.current) return;
       const voiceClips = specRef.current.edit?.voiceClips;
@@ -651,6 +719,8 @@ export function VideoPreviewPlayer({
         return;
       }
 
+      if (audio.seeking) return;
+
       const boundaryChanged = activeIdRef.current !== res.piece.id;
       const targetAudioT = res.audioTimeSec;
       if (
@@ -662,7 +732,10 @@ export function VideoPreviewPlayer({
         if (!audio.paused) audio.pause();
         return;
       }
-      if (boundaryChanged || Math.abs(audio.currentTime - targetAudioT) > 0.15) {
+      if (
+        (boundaryChanged || audio.paused || audio.ended) &&
+        Math.abs(audio.currentTime - targetAudioT) > BOUNDARY_SEEK_TOLERANCE_SEC
+      ) {
         try {
           audio.currentTime = Math.max(0, targetAudioT);
         } catch {
@@ -1095,8 +1168,8 @@ export function VideoPreviewPlayer({
     renderer.setSpec(spec);
     const dur = Math.max(0, getOutputDurationSec(spec));
     if (timeRef.current > dur) {
-      timeRef.current = 0;
-      clockRef.current?.seek(0);
+      timeRef.current = dur;
+      clockRef.current?.seek(dur);
     }
     const curT = clockRef.current ? clockRef.current.now() : timeRef.current;
     if (spec.edit?.voiceClips !== undefined && voiceUrlRef.current) {
@@ -1290,39 +1363,43 @@ export function VideoPreviewPlayer({
 
         const voiceClips = specRef.current.edit?.voiceClips;
         if (voiceClips !== undefined && (hasAudio || hasAudio2)) {
-          nextT = internalNext;
-          const sorted = voiceClips.slice().sort((a, b) => a.at - b.at || a.in - b.in);
-          if (hasAudio && audio) {
-            const lane0 = filterVoiceClipsByLane(sorted, 0);
-            const res0 = resolveVoicePieceAtTime(lane0, voiceOffsetRef.current, internalNext);
-            if (!res0.piece) {
-              activeVoicePieceIdRef.current = null;
-              if (!audio.paused) audio.pause();
-            } else {
-              const boundaryChanged = activeVoicePieceIdRef.current !== res0.piece.id;
-              const drift = Math.abs(audio.currentTime - res0.audioTimeSec);
-              if (boundaryChanged || audio.paused || audio.ended || drift > 0.15) {
-                playLaneForTime(0, internalNext, lane0, false);
-              } else if (voiceFadeInRef.current > 0 || voiceFadeOutRef.current > 0) {
-                applyLaneAudioVolume(0, voiceGainRef.current, mutedRef.current);
-              }
-            }
-          }
-          if (hasAudio2 && audio2) {
-            const lane1 = filterVoiceClipsByLane(sorted, 1);
-            const res1 = resolveVoicePieceAtTime(lane1, voiceOffsetRef.current, internalNext);
-            if (!res1.piece) {
-              activeVoicePieceId2Ref.current = null;
-              if (!audio2.paused) audio2.pause();
-            } else {
-              const boundaryChanged = activeVoicePieceId2Ref.current !== res1.piece.id;
-              const drift = Math.abs(audio2.currentTime - res1.audioTimeSec);
-              if (boundaryChanged || audio2.paused || audio2.ended || drift > 0.15) {
-                playLaneForTime(1, internalNext, lane1, false);
-              } else if (voiceFadeInRef.current > 0 || voiceFadeOutRef.current > 0) {
-                applyLaneAudioVolume(1, voiceGainRef.current, mutedRef.current);
-              }
-            }
+          const step = stepVoicePlaybackClock({
+            voiceClips,
+            voiceOffsetSec: voiceOffsetRef.current,
+            prevTimeSec: timeRef.current,
+            internalNextSec: internalNext,
+            nowMs: ts,
+            holdStartedMs: voiceClockHoldStartRef.current,
+            lane0: {
+              available: hasAudio,
+              currentTime: audio?.currentTime ?? 0,
+              paused: audio?.paused ?? true,
+              ended: audio?.ended ?? false,
+              seeking: audio?.seeking ?? false,
+              readyState: audio?.readyState ?? 0,
+              duration: audio?.duration ?? 0,
+              activePieceId: activeVoicePieceIdRef.current,
+              lastReseekMs: audioLastReseekMsRef.current,
+            },
+            lane1: {
+              available: hasAudio2,
+              currentTime: audio2?.currentTime ?? 0,
+              paused: audio2?.paused ?? true,
+              ended: audio2?.ended ?? false,
+              seeking: audio2?.seeking ?? false,
+              readyState: audio2?.readyState ?? 0,
+              duration: audio2?.duration ?? 0,
+              activePieceId: activeVoicePieceId2Ref.current,
+              lastReseekMs: audio2LastReseekMsRef.current,
+            },
+          });
+          voiceClockHoldStartRef.current = step.holdStartedMs;
+          nextT = step.nextTimeSec;
+          applyLaneCommand(0, step.lane0, ts);
+          if (hasAudio2) {
+            applyLaneCommand(1, step.lane1, ts);
+          } else {
+            activeVoicePieceId2Ref.current = null;
           }
         } else if (hasAudio && audio) {
           const offset = voiceOffsetRef.current;
@@ -1351,6 +1428,7 @@ export function VideoPreviewPlayer({
         if (nextT >= dur) {
           if (loopRef.current) {
             nextT = 0;
+            voiceClockHoldStartRef.current = null;
             if ((hasAudio && audio) || (hasAudio2 && audio2)) {
               activeVoicePieceIdRef.current = null;
               activeVoicePieceId2Ref.current = null;
@@ -1365,6 +1443,7 @@ export function VideoPreviewPlayer({
             }
           } else {
             nextT = dur;
+            voiceClockHoldStartRef.current = null;
             activeVoicePieceIdRef.current = null;
             activeVoicePieceId2Ref.current = null;
             pauseAllAudio();
@@ -1387,7 +1466,7 @@ export function VideoPreviewPlayer({
       window.cancelAnimationFrame(rafId);
       lastFrameTsRef.current = null;
     };
-  }, [playing, initError, forcePause, safeGfx, isSleeping, paintFrame, playAudioForTime, playLaneForTime, seekAudioTo, applyLaneAudioVolume, pauseAllAudio]);
+  }, [playing, initError, forcePause, safeGfx, isSleeping, paintFrame, playAudioForTime, applyLaneCommand, seekAudioTo, applyLaneAudioVolume, pauseAllAudio]);
 
   const outputDurationSec = getOutputDurationSec(spec);
   const durationSec = Math.max(0.05, outputDurationSec);

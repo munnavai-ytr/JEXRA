@@ -4,8 +4,9 @@ import type { StoredBuildMeta } from '@/lib/newProject/projectVideo';
 import type { VoiceChoiceMode } from '@/lib/newProject/voiceChoice';
 import type { ChangeLogEntry } from './changeLog';
 
-export const MAX_EDIT_HISTORY = 3;
+export const MAX_EDIT_HISTORY = 20;
 export const MAX_SNAPSHOT_BYTES = 3 * 1024 * 1024;
+export const MAX_TOTAL_HISTORY_BYTES = 8 * 1024 * 1024;
 
 export interface EditSnapshotVoiceRef {
   mode: VoiceChoiceMode;
@@ -122,10 +123,66 @@ function buildSizedSnapshot(
   };
 }
 
+function trimStacksForUndoPush(
+  entries: EditSnapshot[],
+  redo: EditRedoEntry[],
+  maxTotalBytes: number
+): { entries: EditSnapshot[]; redo: EditRedoEntry[] } {
+  const nextEntries = [...entries];
+  const nextRedo = [...redo];
+  let totalBytes = 0;
+  for (const e of nextEntries) totalBytes += e.approxBytes;
+  for (const r of nextRedo) totalBytes += r.snapshot.approxBytes;
+
+  while (totalBytes > maxTotalBytes) {
+    if (nextEntries.length > 1) {
+      const removed = nextEntries.pop();
+      if (removed) totalBytes -= removed.approxBytes;
+    } else if (nextRedo.length > 0) {
+      const removed = nextRedo.pop();
+      if (removed) totalBytes -= removed.snapshot.approxBytes;
+    } else if (nextEntries.length > 0) {
+      const removed = nextEntries.pop();
+      if (removed) totalBytes -= removed.approxBytes;
+    } else {
+      break;
+    }
+  }
+  return { entries: nextEntries, redo: nextRedo };
+}
+
+function trimStacksForRedoPush(
+  entries: EditSnapshot[],
+  redo: EditRedoEntry[],
+  maxTotalBytes: number
+): { entries: EditSnapshot[]; redo: EditRedoEntry[] } {
+  const nextEntries = [...entries];
+  const nextRedo = [...redo];
+  let totalBytes = 0;
+  for (const e of nextEntries) totalBytes += e.approxBytes;
+  for (const r of nextRedo) totalBytes += r.snapshot.approxBytes;
+
+  while (totalBytes > maxTotalBytes) {
+    if (nextRedo.length > 1) {
+      const removed = nextRedo.pop();
+      if (removed) totalBytes -= removed.snapshot.approxBytes;
+    } else if (nextEntries.length > 0) {
+      const removed = nextEntries.pop();
+      if (removed) totalBytes -= removed.approxBytes;
+    } else if (nextRedo.length > 0) {
+      const removed = nextRedo.pop();
+      if (removed) totalBytes -= removed.snapshot.approxBytes;
+    } else {
+      break;
+    }
+  }
+  return { entries: nextEntries, redo: nextRedo };
+}
+
 export function pushEditSnapshot(
   buffer: EditHistoryBuffer,
   input: EditSnapshotInput,
-  opts: { maxBytes?: number; maxEntries?: number } = {}
+  opts: { maxBytes?: number; maxEntries?: number; maxTotalBytes?: number } = {}
 ): {
   buffer: EditHistoryBuffer;
   pushed: boolean;
@@ -134,6 +191,7 @@ export function pushEditSnapshot(
 } {
   const maxBytes = opts.maxBytes ?? MAX_SNAPSHOT_BYTES;
   const maxEntries = opts.maxEntries ?? MAX_EDIT_HISTORY;
+  const maxTotalBytes = opts.maxTotalBytes ?? MAX_TOTAL_HISTORY_BYTES;
 
   const nextSeq = buffer.seq + 1;
   const built = buildSizedSnapshot(input, `undo_${nextSeq}`, maxBytes);
@@ -145,9 +203,10 @@ export function pushEditSnapshot(
     };
   }
 
-  const nextEntries = [built.snapshot, ...buffer.entries].slice(0, maxEntries);
+  const cappedEntries = [built.snapshot, ...buffer.entries].slice(0, maxEntries);
+  const trimmed = trimStacksForUndoPush(cappedEntries, buffer.redo, maxTotalBytes);
   return {
-    buffer: { seq: nextSeq, entries: nextEntries, redo: buffer.redo },
+    buffer: { seq: nextSeq, entries: trimmed.entries, redo: trimmed.redo },
     pushed: true,
     snapshot: built.snapshot,
   };
@@ -171,7 +230,7 @@ export function pushEditRedoSnapshot(
   buffer: EditHistoryBuffer,
   input: EditSnapshotInput,
   baseKey: string,
-  opts: { maxBytes?: number; maxEntries?: number } = {}
+  opts: { maxBytes?: number; maxEntries?: number; maxTotalBytes?: number } = {}
 ): {
   buffer: EditHistoryBuffer;
   pushed: boolean;
@@ -180,6 +239,7 @@ export function pushEditRedoSnapshot(
 } {
   const maxBytes = opts.maxBytes ?? MAX_SNAPSHOT_BYTES;
   const maxEntries = opts.maxEntries ?? MAX_EDIT_HISTORY;
+  const maxTotalBytes = opts.maxTotalBytes ?? MAX_TOTAL_HISTORY_BYTES;
 
   const nextSeq = buffer.seq + 1;
   const built = buildSizedSnapshot(input, `redo_${nextSeq}`, maxBytes);
@@ -192,9 +252,10 @@ export function pushEditRedoSnapshot(
   }
 
   const entry: EditRedoEntry = { snapshot: built.snapshot, baseKey };
-  const nextRedo = [entry, ...buffer.redo].slice(0, maxEntries);
+  const cappedRedo = [entry, ...buffer.redo].slice(0, maxEntries);
+  const trimmed = trimStacksForRedoPush(buffer.entries, cappedRedo, maxTotalBytes);
   return {
-    buffer: { seq: nextSeq, entries: buffer.entries, redo: nextRedo },
+    buffer: { seq: nextSeq, entries: trimmed.entries, redo: trimmed.redo },
     pushed: true,
     entry,
   };

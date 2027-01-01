@@ -204,7 +204,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   addToast: (toast) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const item: ToastItem = { id, durationMs: 4500, ...toast };
-    set((state) => ({ toasts: [...state.toasts.slice(-3), item] }));
+    set((state) => {
+      const base = item.groupKey
+        ? state.toasts.filter((t) => t.groupKey !== item.groupKey)
+        : state.toasts;
+      return { toasts: [...base.slice(-3), item] };
+    });
 
     if (typeof window !== 'undefined' && item.durationMs !== 0) {
       setTimeout(() => {

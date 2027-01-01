@@ -1523,14 +1523,16 @@ export function EditorScreen({
                 setKeyframeOpen(false);
                 setKeyframeLocalT(null);
                 setKeyDraft(null);
+                setToolBarMode('main');
               }}
               onClearSelectedCaption={() => {
+                cancelCaptionReplay();
                 clearCaptionHint();
+                setLookDraft(null);
                 setSelectedCaptionLine(null);
                 setEditingCaptionText(false);
-                if (activeCaptionTool === 'edit' || activeCaptionTool === 'timing') {
-                  setActiveCaptionTool(null);
-                }
+                setActiveCaptionTool(null);
+                setToolBarMode('main');
               }}
               onOpenTransition={(clipId) => {
                 cancelCaptionReplay();
@@ -1611,6 +1613,23 @@ export function EditorScreen({
                 previewSpecOverrideRef.current?.(overrideSpec, atTimeSec);
               }}
               selectedVoiceClipId={validSelectedVoiceClip?.id ?? null}
+              voiceMissing={voiceMissing}
+              onVoiceMissingClick={() => {
+                cancelCaptionReplay();
+                clearCaptionHint();
+                clearVoiceHint();
+                setLookDraft(null);
+                setSelectedClipId(null);
+                setSelectedCaptionLine(null);
+                setTransitionClipId(null);
+                setKeyframeOpen(false);
+                setKeyframeLocalT(null);
+                setKeyDraft(null);
+                setActiveCaptionTool(null);
+                setEditingCaptionText(false);
+                setToolBarMode('voice');
+                onOpenVoiceSheet();
+              }}
               onSelectVoiceClip={(voiceClipId) => {
                 cancelCaptionReplay();
                 clearCaptionHint();
@@ -1631,6 +1650,8 @@ export function EditorScreen({
               onClearSelectedVoiceClip={() => {
                 clearVoiceHint();
                 setSelectedVoiceClipId(null);
+                setActiveVoiceTool(null);
+                setToolBarMode('main');
               }}
               onTrimVoiceClip={(voiceClipId, nextIn, nextOut) => {
                 if (busy || !onApplyVoiceClipOp) return false;
@@ -1673,6 +1694,16 @@ export function EditorScreen({
                 className="shrink-0 bg-[var(--jx-surface-2)] border-t border-[var(--jx-border)] px-3.5 py-2 text-[12px] text-[var(--jx-text)] leading-snug"
               >
                 {captionHint}
+              </div>
+            )}
+
+            {toolBarMode === 'voice' && voiceMissing && hasVoice && !voiceHint && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="shrink-0 bg-[#2A1F0A] border-t border-[#E3A63F]/45 px-3.5 py-2 text-[12px] text-[#FDE68A] leading-snug"
+              >
+                Voice file is missing on this device. Add it again.
               </div>
             )}
 

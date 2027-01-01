@@ -343,7 +343,9 @@ test('EditorTimeline and VideoPreviewPlayer wire conditional second voice lane c
     path.join(process.cwd(), 'components/new/editor/EditorTimeline.tsx'),
     'utf8'
   );
-  assert.ok(timelineSrc.includes('const showVoiceLane1 = hasLane1Pieces || movingVoiceState !== null;'));
+  assert.ok(
+    timelineSrc.includes('const showVoiceLane1 = !voiceMissing && (hasLane1Pieces || movingVoiceState !== null);')
+  );
   assert.ok(timelineSrc.includes('data-tl-voice-lane="0"'));
   assert.ok(timelineSrc.includes('data-tl-voice-lane="1"'));
   assert.ok(timelineSrc.includes('onMoveVoiceClip?.(drag.voiceClipId, drag.latestAt, drag.latestLane)'));

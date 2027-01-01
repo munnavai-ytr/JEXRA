@@ -76,6 +76,7 @@ export interface ToastItem {
   durationMs?: number;
   actionLabel?: string;
   onAction?: () => void;
+  groupKey?: string;
 }
 
 export interface AppSettings {
