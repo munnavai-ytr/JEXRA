@@ -126,7 +126,20 @@ export function mixVoiceClips(
       ? opts.cutFadeSec
       : 0;
   const maxFadeSamples = Math.round(cutFadeSec * safeRate);
+  const CONTINUITY_TOLERANCE_SEC = 0.002;
 
+  interface MixEntry {
+    piece: VoiceMixPiece;
+    lane: 0 | 1;
+    rawSrcStart: number;
+    rawSrcEnd: number;
+    rawDstStart: number;
+    rawDstEnd: number;
+    fadeIn: boolean;
+    fadeOut: boolean;
+  }
+
+  const entries: MixEntry[] = [];
   for (let p = 0; p < voiceClips.length; p += 1) {
     const piece = voiceClips[p];
     if (
@@ -146,26 +159,75 @@ export function mixVoiceClips(
     const rawDstEnd = rawDstStart + pieceLen;
     if (rawDstEnd <= 0 || rawDstStart >= targetLen) continue;
 
-    const clipFront = rawDstStart < 0 ? -rawDstStart : 0;
-    const dstStart = rawDstStart + clipFront;
-    const srcStart = rawSrcStart + clipFront;
-    const copyLen = Math.min(rawDstEnd, targetLen) - dstStart;
+    entries.push({
+      piece,
+      lane: piece.lane === 1 ? 1 : 0,
+      rawSrcStart,
+      rawSrcEnd,
+      rawDstStart,
+      rawDstEnd,
+      fadeIn: true,
+      fadeOut: true,
+    });
+  }
+
+  // Same-lane adjacent pieces that are continuous in both source and timeline (within 2ms)
+  // share an unbroken join — omit the cut fade on that shared edge so splits never dip.
+  for (const lane of [0, 1] as const) {
+    const laneEntries = entries
+      .filter((e) => e.lane === lane)
+      .sort((a, b) => a.piece.at - b.piece.at || a.piece.in - b.piece.in);
+    for (let i = 1; i < laneEntries.length; i += 1) {
+      const prev = laneEntries[i - 1];
+      const curr = laneEntries[i];
+      const prevEndAt = prev.piece.at + (prev.piece.out - prev.piece.in);
+      if (
+        Math.abs(prev.piece.out - curr.piece.in) <= CONTINUITY_TOLERANCE_SEC &&
+        Math.abs(prevEndAt - curr.piece.at) <= CONTINUITY_TOLERANCE_SEC
+      ) {
+        prev.fadeOut = false;
+        curr.fadeIn = false;
+        if (Math.abs(prev.rawSrcEnd - curr.rawSrcStart) <= 1) {
+          curr.rawSrcStart = prev.rawSrcEnd;
+        }
+        if (Math.abs(prev.rawDstEnd - curr.rawDstStart) <= 1) {
+          curr.rawDstStart = prev.rawDstEnd;
+          curr.rawDstEnd = curr.rawDstStart + (curr.rawSrcEnd - curr.rawSrcStart);
+        }
+      }
+    }
+  }
+
+  for (let p = 0; p < entries.length; p += 1) {
+    const entry = entries[p];
+    const pieceLen = entry.rawSrcEnd - entry.rawSrcStart;
+    if (pieceLen <= 0) continue;
+
+    const clipFront = entry.rawDstStart < 0 ? -entry.rawDstStart : 0;
+    const dstStart = entry.rawDstStart + clipFront;
+    const srcStart = entry.rawSrcStart + clipFront;
+    const copyLen = Math.min(entry.rawDstEnd, targetLen) - dstStart;
     if (copyLen <= 0) continue;
 
-    const fadeLen = Math.min(maxFadeSamples, Math.floor(copyLen / 2));
+    const maxPerEdge =
+      entry.fadeIn && entry.fadeOut
+        ? Math.min(maxFadeSamples, Math.floor(copyLen / 2))
+        : Math.min(maxFadeSamples, copyLen);
+    const fadeInLen = entry.fadeIn ? maxPerEdge : 0;
+    const fadeOutLen = entry.fadeOut ? maxPerEdge : 0;
 
     for (let i = 0; i < copyLen; i += 1) {
       let s = samples[srcStart + i];
       if (!Number.isFinite(s)) s = 0;
-      if (fadeLen > 1) {
-        if (i < fadeLen) {
-          s *= i / (fadeLen - 1);
-        }
-        const rem = copyLen - 1 - i;
-        if (rem < fadeLen) {
-          s *= rem / (fadeLen - 1);
-        }
-      } else if (fadeLen === 1 && (i === 0 || i === copyLen - 1)) {
+      if (fadeInLen > 1 && i < fadeInLen) {
+        s *= i / (fadeInLen - 1);
+      } else if (fadeInLen === 1 && i === 0) {
+        s = 0;
+      }
+      const rem = copyLen - 1 - i;
+      if (fadeOutLen > 1 && rem < fadeOutLen) {
+        s *= rem / (fadeOutLen - 1);
+      } else if (fadeOutLen === 1 && rem === 0) {
         s = 0;
       }
       out[dstStart + i] += s;

@@ -358,4 +358,10 @@ test('EditorTimeline and VideoPreviewPlayer wire conditional second voice lane c
   assert.ok(playerSrc.includes('filterVoiceClipsByLane'));
   assert.ok(playerSrc.includes('releaseLane1Audio'));
   assert.ok(playerSrc.includes('audio2UnlockedRef'));
+  assert.ok(playerSrc.includes('const setLane1AudioEl = useCallback('));
+  assert.ok(playerSrc.includes('ref={setLane1AudioEl}'));
+  assert.equal(playerSrc.includes('ref={(el) =>'), false);
+  assert.ok(playerSrc.includes("isAbortPlayError"));
+  assert.ok(playerSrc.includes('lane1NeedsSeekOnLoadRef'));
+  assert.ok(playerSrc.includes('syncLane1OnReady'));
 });

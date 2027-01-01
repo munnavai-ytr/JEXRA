@@ -286,6 +286,7 @@ export function VideoPreviewPlayer({
   const audio2ErrorRef = useRef<boolean>(false);
   const audio2BlockedRef = useRef<boolean>(false);
   const audio2UnlockedRef = useRef<boolean>(false);
+  const lane1NeedsSeekOnLoadRef = useRef<boolean>(false);
   const forcePauseRef = useRef<boolean>(forcePause);
   const hasLane1Audio = Boolean(
     voiceUrl && spec.edit?.voiceClips?.some((p) => p.lane === 1)
@@ -540,6 +541,7 @@ export function VideoPreviewPlayer({
     audio2ErrorRef.current = false;
     audio2BlockedRef.current = false;
     audio2UnlockedRef.current = false;
+    lane1NeedsSeekOnLoadRef.current = false;
     const audio2 = audio2Ref.current;
     if (audio2) {
       try {
@@ -560,6 +562,24 @@ export function VideoPreviewPlayer({
     gainNode2Ref.current = null;
   }, []);
 
+  const setLane1AudioEl = useCallback((el: HTMLAudioElement | null) => {
+    if (!el && audio2Ref.current) {
+      try {
+        audio2Ref.current.pause();
+        audio2Ref.current.removeAttribute('src');
+        audio2Ref.current.load();
+      } catch {
+        // ignore cleanup
+      }
+    }
+    audio2Ref.current = el;
+  }, []);
+
+  const isAbortPlayError = (err: unknown): boolean =>
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { name?: unknown }).name === 'AbortError';
+
   const applyLaneCommand = useCallback(
     (lane: VoiceLane, cmd: LanePlaybackCommand, nowMs: number) => {
       const audio = lane === 1 ? audio2Ref.current : audioRef.current;
@@ -572,6 +592,9 @@ export function VideoPreviewPlayer({
       if (!audio || !voiceUrlRef.current || errRef.current) return;
 
       if (cmd.pause) {
+        if (lane === 1) {
+          lane1NeedsSeekOnLoadRef.current = false;
+        }
         if (!audio.paused && !audio.seeking) {
           audio.pause();
         }
@@ -582,6 +605,9 @@ export function VideoPreviewPlayer({
       if (audio.seeking) return;
 
       if (cmd.seekToSec !== null) {
+        if (lane === 1 && audio.readyState === 0) {
+          lane1NeedsSeekOnLoadRef.current = true;
+        }
         try {
           audio.currentTime = Math.max(0, cmd.seekToSec);
           if (cmd.didReseek) {
@@ -607,8 +633,10 @@ export function VideoPreviewPlayer({
       }
       if (cmd.play && (audio.paused || audio.ended)) {
         blockedRef.current = false;
-        void audio.play().catch(() => {
-          blockedRef.current = true;
+        void audio.play().catch((err: unknown) => {
+          if (!isAbortPlayError(err)) {
+            blockedRef.current = true;
+          }
         });
       }
     },
@@ -624,10 +652,14 @@ export function VideoPreviewPlayer({
       const res = resolveVoicePieceAtTime(sortedLanePieces, voiceOffsetRef.current, timelineT);
       if (!res.piece) {
         activeIdRef.current = null;
+        if (lane === 1) lane1NeedsSeekOnLoadRef.current = false;
         if (!audio.paused) audio.pause();
         return;
       }
       activeIdRef.current = res.piece.id;
+      if (lane === 1 && audio.readyState === 0) {
+        lane1NeedsSeekOnLoadRef.current = true;
+      }
       try {
         const maxDur =
           Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : res.audioTimeSec;
@@ -690,6 +722,7 @@ export function VideoPreviewPlayer({
       const res = resolveVoicePieceAtTime(sortedLanePieces, voiceOffsetRef.current, timelineT);
       if (!res.piece) {
         activeIdRef.current = null;
+        if (lane === 1) lane1NeedsSeekOnLoadRef.current = false;
         // On mobile Play tap, unlock lane 1 silently so it can start later at its gap boundary
         if (lane === 1 && unlockFromGesture && !audio2UnlockedRef.current && sortedLanePieces.length > 0 && audio.paused) {
           audio2UnlockedRef.current = true;
@@ -706,9 +739,13 @@ export function VideoPreviewPlayer({
                   applyLaneAudioVolume(1, voiceGainRef.current, mutedRef.current);
                 }
               })
-              .catch(() => {
+              .catch((err: unknown) => {
                 audio.volume = prevVol;
-                blockedRef.current = true;
+                if (isAbortPlayError(err)) {
+                  audio2UnlockedRef.current = false;
+                } else {
+                  blockedRef.current = true;
+                }
               });
           } catch {
             // ignore
@@ -729,8 +766,12 @@ export function VideoPreviewPlayer({
         targetAudioT >= audio.duration - 0.02
       ) {
         activeIdRef.current = null;
+        if (lane === 1) lane1NeedsSeekOnLoadRef.current = false;
         if (!audio.paused) audio.pause();
         return;
+      }
+      if (lane === 1 && audio.readyState === 0) {
+        lane1NeedsSeekOnLoadRef.current = true;
       }
       if (
         (boundaryChanged || audio.paused || audio.ended) &&
@@ -756,8 +797,10 @@ export function VideoPreviewPlayer({
       }
       if (audio.paused) {
         blockedRef.current = false;
-        void audio.play().catch(() => {
-          blockedRef.current = true;
+        void audio.play().catch((err: unknown) => {
+          if (!isAbortPlayError(err)) {
+            blockedRef.current = true;
+          }
         });
       }
     },
@@ -811,12 +854,97 @@ export function VideoPreviewPlayer({
       }
       if (audio.paused) {
         audioBlockedRef.current = false;
-        void audio.play().catch(() => {
-          audioBlockedRef.current = true;
+        void audio.play().catch((err: unknown) => {
+          if (!isAbortPlayError(err)) {
+            audioBlockedRef.current = true;
+          }
         });
       }
     },
     [applyLaneAudioVolume, ensureLaneGainBoost, playLaneForTime]
+  );
+
+  const syncLane1OnReady = useCallback(
+    (el: HTMLAudioElement) => {
+      audio2ErrorRef.current = false;
+      applyLaneAudioVolume(1, voiceGainRef.current, mutedRef.current);
+      try {
+        if (el.playbackRate !== speedRef.current) {
+          el.playbackRate = speedRef.current;
+        }
+      } catch {
+        // ignore
+      }
+      const voiceClips = specRef.current.edit?.voiceClips;
+      if (!voiceClips || !voiceUrlRef.current) return;
+      const sorted = voiceClips.slice().sort((a, b) => a.at - b.at || a.in - b.in);
+      const lane1Pieces = filterVoiceClipsByLane(sorted, 1);
+
+      if (!playingRef.current || forcePauseRef.current) {
+        if (el.readyState >= 1) {
+          lane1NeedsSeekOnLoadRef.current = false;
+        }
+        seekLaneTo(1, timeRef.current, lane1Pieces);
+        return;
+      }
+
+      const res = resolveVoicePieceAtTime(lane1Pieces, voiceOffsetRef.current, timeRef.current);
+      if (!res.piece) {
+        activeVoicePieceId2Ref.current = null;
+        if (el.readyState >= 1) {
+          lane1NeedsSeekOnLoadRef.current = false;
+        }
+        if (!el.paused && !el.seeking) {
+          el.pause();
+        }
+        return;
+      }
+
+      if (
+        Number.isFinite(el.duration) &&
+        el.duration > 0 &&
+        res.audioTimeSec >= el.duration - 0.02
+      ) {
+        activeVoicePieceId2Ref.current = null;
+        if (el.readyState >= 1) {
+          lane1NeedsSeekOnLoadRef.current = false;
+        }
+        if (!el.paused && !el.seeking) el.pause();
+        return;
+      }
+
+      const needsSeek =
+        lane1NeedsSeekOnLoadRef.current ||
+        Math.abs(el.currentTime - res.audioTimeSec) > BOUNDARY_SEEK_TOLERANCE_SEC;
+      if (el.readyState >= 1) {
+        lane1NeedsSeekOnLoadRef.current = false;
+        if (needsSeek && !el.seeking) {
+          try {
+            const maxDur =
+              Number.isFinite(el.duration) && el.duration > 0 ? el.duration : res.audioTimeSec;
+            el.currentTime = Math.min(maxDur, Math.max(0, res.audioTimeSec));
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      activeVoicePieceId2Ref.current = res.piece.id;
+      ensureLaneGainBoost(1, voiceGainRef.current, mutedRef.current);
+      if (gainCtxRef.current && gainCtxRef.current.state === 'suspended') {
+        void gainCtxRef.current.resume().catch(() => {});
+      }
+      applyLaneAudioVolume(1, voiceGainRef.current, mutedRef.current);
+      if (!audio2BlockedRef.current && !el.seeking && (el.paused || el.ended)) {
+        audio2UnlockedRef.current = true;
+        void el.play().catch((err: unknown) => {
+          if (!isAbortPlayError(err)) {
+            audio2BlockedRef.current = true;
+          }
+        });
+      }
+    },
+    [applyLaneAudioVolume, ensureLaneGainBoost, seekLaneTo]
   );
 
   // Sync voice props into refs & elements
@@ -1780,18 +1908,7 @@ export function VideoPreviewPlayer({
       />
       {hasLane1Audio && (
         <audio
-          ref={(el) => {
-            if (!el && audio2Ref.current) {
-              try {
-                audio2Ref.current.pause();
-                audio2Ref.current.removeAttribute('src');
-                audio2Ref.current.load();
-              } catch {
-                // ignore cleanup
-              }
-            }
-            audio2Ref.current = el;
-          }}
+          ref={setLane1AudioEl}
           src={voiceUrl ?? undefined}
           preload="auto"
           playsInline
@@ -1799,12 +1916,11 @@ export function VideoPreviewPlayer({
           onError={() => {
             audio2ErrorRef.current = true;
           }}
-          onLoadedMetadata={() => {
-            audio2ErrorRef.current = false;
-            applyLaneAudioVolume(1, voiceGainRef.current, mutedRef.current);
-            if (!playingRef.current) {
-              seekAudioTo(timeRef.current);
-            }
+          onLoadedMetadata={(e) => {
+            syncLane1OnReady(e.currentTarget);
+          }}
+          onCanPlay={(e) => {
+            syncLane1OnReady(e.currentTarget);
           }}
         />
       )}

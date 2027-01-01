@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import {
   applyGainAndLimit,
   AUDIO_HARD_LIMIT,
+  mixVoiceClips,
   packPlanarFloat32,
   placeWithOffset,
   resampleLinear,
   splitIntoChunks,
+  VOICE_EXPORT_CUT_FADE_SEC,
 } from '../lib/export/index.ts';
 
 test('applyGainAndLimit scales and hard-limits strictly within ±0.98', () => {
@@ -75,3 +77,81 @@ test('packPlanarFloat32 places channels contiguously', () => {
   const packed = packPlanarFloat32([l, r]);
   assert.deepEqual(Array.from(packed), [1, 2, 3, 4, 5, 6]);
 });
+
+test('mixVoiceClips mixes a split voice to exact same samples as unsplit voice', () => {
+  const sr = 44_100;
+  const srcLen = sr * 4;
+  const source = new Float32Array(srcLen);
+  for (let i = 0; i < srcLen; i += 1) {
+    source[i] = 0.55 * Math.sin((2 * Math.PI * 220 * i) / sr);
+  }
+
+  const unsplit = mixVoiceClips(
+    source,
+    sr,
+    [{ id: 'v1', in: 0, out: 3.0, at: 0 }],
+    {
+      offsetSec: 0.1233,
+      totalSec: 3.5,
+      cutFadeSec: VOICE_EXPORT_CUT_FADE_SEC,
+    }
+  );
+
+  // Fractional split point + non-zero offset + unsorted order
+  const splitTwice = mixVoiceClips(
+    source,
+    sr,
+    [
+      { id: 'v3', in: 2.15, out: 3.0, at: 2.15, lane: 0 },
+      { id: 'v1', in: 0, out: 1.3673, at: 0 },
+      { id: 'v2', in: 1.3673, out: 2.15, at: 1.3673, lane: 0 },
+    ],
+    {
+      offsetSec: 0.1233,
+      totalSec: 3.5,
+      cutFadeSec: VOICE_EXPORT_CUT_FADE_SEC,
+    }
+  );
+
+  assert.deepEqual(Array.from(splitTwice), Array.from(unsplit));
+});
+
+test('mixVoiceClips keeps 10ms cut fades on real cut, moved, and cross-lane edges', () => {
+  const sr = 1000;
+  const source = new Float32Array(3000).fill(0.5);
+
+  // Gap between source segments (deleted middle chunk [1.0, 1.5])
+  const deletedMiddle = mixVoiceClips(
+    source,
+    sr,
+    [
+      { id: 'a', in: 0, out: 1.0, at: 0 },
+      { id: 'b', in: 1.5, out: 2.5, at: 1.0 },
+    ],
+    {
+      offsetSec: 0,
+      totalSec: 3.0,
+      cutFadeSec: VOICE_EXPORT_CUT_FADE_SEC,
+    }
+  );
+  assert.equal(deletedMiddle[999], 0);
+  assert.equal(deletedMiddle[1000], 0);
+
+  // Continuous timestamps placed across DIFFERENT lanes still fade each clip edge
+  const crossLane = mixVoiceClips(
+    source,
+    sr,
+    [
+      { id: 'a', in: 0, out: 1.0, at: 0, lane: 0 },
+      { id: 'b', in: 1.0, out: 2.0, at: 1.0, lane: 1 },
+    ],
+    {
+      offsetSec: 0,
+      totalSec: 2.5,
+      cutFadeSec: VOICE_EXPORT_CUT_FADE_SEC,
+    }
+  );
+  assert.equal(crossLane[999], 0);
+  assert.equal(crossLane[1000], 0);
+});
+
