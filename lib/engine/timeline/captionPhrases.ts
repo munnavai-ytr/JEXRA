@@ -33,6 +33,7 @@ export interface CaptionPhrase {
   end: number;
   visibleEnd: number;
   phraseStyle?: CaptionPhraseStyleId;
+  hasWordStyleOverride?: boolean;
 }
 
 export interface BuildCaptionPhrasesOptions {
@@ -258,6 +259,7 @@ export function buildCaptionPhrases(
       end,
       visibleEnd,
       phraseStyle: wordStyle ?? globalStyle,
+      ...(wordStyle ? { hasWordStyleOverride: true } : {}),
     };
   }
 

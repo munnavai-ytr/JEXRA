@@ -452,6 +452,17 @@ export const CaptionAnimOutSchema = z.enum(CAPTION_OUT_ANIM_IDS);
 export const CaptionOutlineSchema = z.enum(['none', 'thin', 'normal', 'thick']);
 export const CaptionBoxSchema = z.enum(['none', 'dark', 'light', 'yellow']);
 
+export const STYLE_RESET_LOOK_KEYS = [
+  'font',
+  'anim',
+  'animOut',
+  'animSpeed',
+  'outline',
+  'box',
+] as const;
+
+export type StyleResetLookKey = (typeof STYLE_RESET_LOOK_KEYS)[number];
+
 export const CaptionLookSchema = z
   .object({
     font: CaptionFontSchema.optional(),
@@ -467,12 +478,24 @@ export const CaptionLookSchema = z
   })
   .strict();
 
+export const CaptionLookBeforeStyleSchema = z
+  .object({
+    font: CaptionFontSchema.optional(),
+    anim: CaptionAnimSchema.optional(),
+    animOut: CaptionAnimOutSchema.optional(),
+    animSpeed: FiniteNum.min(CAPTION_ANIM_SPEED_MIN).max(CAPTION_ANIM_SPEED_MAX).optional(),
+    outline: CaptionOutlineSchema.optional(),
+    box: CaptionBoxSchema.optional(),
+  })
+  .strict();
+
 export const CaptionsSchema = z
   .object({
     mode: z.enum(['none', 'words']),
     words: z.array(CaptionWordSchema).max(ENGINE_LIMITS.captionWords).optional(),
     stylePreset: z.string().min(1).max(48).optional(),
     look: CaptionLookSchema.optional(),
+    lookBeforeStyle: CaptionLookBeforeStyleSchema.optional(),
     phraseStyle: CaptionPhraseStyleSchema.optional(),
   })
   .strict();
@@ -606,7 +629,63 @@ export type CaptionAnimOut = z.infer<typeof CaptionAnimOutSchema>;
 export type CaptionOutline = z.infer<typeof CaptionOutlineSchema>;
 export type CaptionBox = z.infer<typeof CaptionBoxSchema>;
 export type CaptionLook = z.infer<typeof CaptionLookSchema>;
+export type CaptionLookBeforeStyle = z.infer<typeof CaptionLookBeforeStyleSchema>;
 export type Captions = z.infer<typeof CaptionsSchema>;
+
+export function extractStyleResetLookKeys(
+  look?: CaptionLook
+): CaptionLookBeforeStyle {
+  if (!look) return {};
+  const out: CaptionLookBeforeStyle = {};
+  if (look.font !== undefined) out.font = look.font;
+  if (look.anim !== undefined) out.anim = look.anim;
+  if (look.animOut !== undefined) out.animOut = look.animOut;
+  if (look.animSpeed !== undefined) out.animSpeed = look.animSpeed;
+  if (look.outline !== undefined) out.outline = look.outline;
+  if (look.box !== undefined) out.box = look.box;
+  return out;
+}
+
+export function hasAnyStyleResetLookKeys(look?: CaptionLook): boolean {
+  if (!look) return false;
+  return (
+    look.font !== undefined ||
+    look.anim !== undefined ||
+    look.animOut !== undefined ||
+    look.animSpeed !== undefined ||
+    look.outline !== undefined ||
+    look.box !== undefined
+  );
+}
+
+export function stripStyleResetLookKeys(look?: CaptionLook): CaptionLook | undefined {
+  if (!look) return undefined;
+  const out: CaptionLook = {};
+  if (look.dx !== undefined) out.dx = look.dx;
+  if (look.dy !== undefined) out.dy = look.dy;
+  if (look.zoom !== undefined) out.zoom = look.zoom;
+  if (look.rotate !== undefined) out.rotate = look.rotate;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function applySavedStyleLookKeys(
+  look: CaptionLook | undefined,
+  saved: CaptionLookBeforeStyle | undefined
+): CaptionLook | undefined {
+  const out: CaptionLook = {
+    ...(saved?.font !== undefined ? { font: saved.font } : {}),
+    ...(saved?.anim !== undefined ? { anim: saved.anim } : {}),
+    ...(saved?.animOut !== undefined ? { animOut: saved.animOut } : {}),
+    ...(saved?.animSpeed !== undefined ? { animSpeed: saved.animSpeed } : {}),
+    ...(saved?.outline !== undefined ? { outline: saved.outline } : {}),
+    ...(saved?.box !== undefined ? { box: saved.box } : {}),
+    ...(look?.dx !== undefined ? { dx: look.dx } : {}),
+    ...(look?.dy !== undefined ? { dy: look.dy } : {}),
+    ...(look?.zoom !== undefined ? { zoom: look.zoom } : {}),
+    ...(look?.rotate !== undefined ? { rotate: look.rotate } : {}),
+  };
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 export type VoiceTrack = z.infer<typeof VoiceTrackSchema>;
 export type AudioSpec = z.infer<typeof AudioSchema>;
 export type AssetRef = z.infer<typeof AssetRefSchema>;

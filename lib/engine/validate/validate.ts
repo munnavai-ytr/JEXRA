@@ -14,6 +14,7 @@ import {
   isValidCaptionPhraseStyleId,
   type Behavior,
   type CaptionLook,
+  type CaptionLookBeforeStyle,
   type CaptionPhraseStyleId,
   type Ease,
   type EditClip,
@@ -201,6 +202,70 @@ function sanitizeCaptionLook(
   if (rotate !== undefined) out.rotate = rotate;
 
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function sanitizeCaptionLookBeforeStyle(
+  raw: unknown,
+  fixed: string[]
+): CaptionLookBeforeStyle | undefined {
+  if (raw === undefined) return undefined;
+  if (!isRecord(raw)) {
+    fixed.push('Dropped invalid captions.lookBeforeStyle');
+    return undefined;
+  }
+  stripUnknownKeys(
+    raw,
+    ['font', 'anim', 'animOut', 'animSpeed', 'outline', 'box'],
+    'captions.lookBeforeStyle',
+    fixed
+  );
+  const out: CaptionLookBeforeStyle = {};
+
+  if (raw.font !== undefined) {
+    if (typeof raw.font === 'string' && CAPTION_LOOK_FONTS.has(raw.font)) {
+      out.font = raw.font as CaptionLookBeforeStyle['font'];
+    } else {
+      fixed.push('Dropped invalid captions.lookBeforeStyle.font');
+    }
+  }
+  if (raw.anim !== undefined) {
+    if (typeof raw.anim === 'string' && CAPTION_LOOK_ANIMS.has(raw.anim)) {
+      out.anim = raw.anim as CaptionLookBeforeStyle['anim'];
+    } else {
+      fixed.push('Dropped invalid captions.lookBeforeStyle.anim');
+    }
+  }
+  if (raw.animOut !== undefined) {
+    if (typeof raw.animOut === 'string' && CAPTION_LOOK_OUT_ANIMS.has(raw.animOut)) {
+      out.animOut = raw.animOut as CaptionLookBeforeStyle['animOut'];
+    } else {
+      fixed.push('Dropped invalid captions.lookBeforeStyle.animOut');
+    }
+  }
+  const animSpeed = sanitizeCaptionLookNum(
+    raw.animSpeed,
+    CAPTION_ANIM_SPEED_MIN,
+    CAPTION_ANIM_SPEED_MAX,
+    'captions.lookBeforeStyle.animSpeed',
+    fixed
+  );
+  if (animSpeed !== undefined) out.animSpeed = animSpeed;
+  if (raw.outline !== undefined) {
+    if (typeof raw.outline === 'string' && CAPTION_LOOK_OUTLINES.has(raw.outline)) {
+      out.outline = raw.outline as CaptionLookBeforeStyle['outline'];
+    } else {
+      fixed.push('Dropped invalid captions.lookBeforeStyle.outline');
+    }
+  }
+  if (raw.box !== undefined) {
+    if (typeof raw.box === 'string' && CAPTION_LOOK_BOXES.has(raw.box)) {
+      out.box = raw.box as CaptionLookBeforeStyle['box'];
+    } else {
+      fixed.push('Dropped invalid captions.lookBeforeStyle.box');
+    }
+  }
+
+  return out;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -1528,7 +1593,12 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
   // 5. Captions (normalised strictly after meta.durationSec is final)
   const rcap = isRecord(root.captions) ? root.captions : {};
   if (isRecord(root.captions)) {
-    stripUnknownKeys(rcap, ['mode', 'words', 'stylePreset', 'look', 'phraseStyle'], 'captions', fixed);
+    stripUnknownKeys(
+      rcap,
+      ['mode', 'words', 'stylePreset', 'look', 'lookBeforeStyle', 'phraseStyle'],
+      'captions',
+      fixed
+    );
   } else if (root.captions !== undefined) {
     fixed.push('Replaced invalid captions with defaults');
   }
@@ -1566,6 +1636,10 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
   const cleanLook = sanitizeCaptionLook(rcap.look, fixed);
   if (cleanLook) {
     captions.look = cleanLook;
+  }
+  const cleanLookBeforeStyle = sanitizeCaptionLookBeforeStyle(rcap.lookBeforeStyle, fixed);
+  if (cleanLookBeforeStyle !== undefined) {
+    captions.lookBeforeStyle = cleanLookBeforeStyle;
   }
   if (rcap.words !== undefined && !Array.isArray(rcap.words)) {
     fixed.push('Replaced invalid captions.words with empty list');

@@ -223,6 +223,50 @@ export const FONT_CATALOG: readonly CatalogFontEntry[] = [
     builtIn: false,
     googleFamily: 'Lobster',
   },
+  {
+    id: 'archivo-black',
+    name: 'Archivo Black',
+    family: 'Archivo Black',
+    registeredFamily: 'JX Archivo Black',
+    category: 'Bold',
+    weight: 400,
+    scripts: ['latin'],
+    builtIn: false,
+    googleFamily: 'Archivo+Black',
+  },
+  {
+    id: 'bangers',
+    name: 'Bangers',
+    family: 'Bangers',
+    registeredFamily: 'JX Bangers',
+    category: 'Bold',
+    weight: 400,
+    scripts: ['latin'],
+    builtIn: false,
+    googleFamily: 'Bangers',
+  },
+  {
+    id: 'luckiest-guy',
+    name: 'Luckiest Guy',
+    family: 'Luckiest Guy',
+    registeredFamily: 'JX Luckiest Guy',
+    category: 'Bold',
+    weight: 400,
+    scripts: ['latin'],
+    builtIn: false,
+    googleFamily: 'Luckiest+Guy',
+  },
+  {
+    id: 'permanent-marker',
+    name: 'Permanent Marker',
+    family: 'Permanent Marker',
+    registeredFamily: 'JX Permanent Marker',
+    category: 'Handwriting',
+    weight: 400,
+    scripts: ['latin'],
+    builtIn: false,
+    googleFamily: 'Permanent+Marker',
+  },
 
   // Bengali downloadable fonts
   {
@@ -291,6 +335,39 @@ export const FONT_CATALOG: readonly CatalogFontEntry[] = [
     builtIn: false,
     googleFamily: 'Tiro+Bangla',
   },
+  {
+    id: 'alkatra',
+    name: 'Alkatra',
+    family: 'Alkatra',
+    registeredFamily: 'JX Alkatra',
+    category: 'Stylish',
+    weight: 700,
+    scripts: ['bengali', 'devanagari', 'latin'],
+    builtIn: false,
+    googleFamily: 'Alkatra',
+  },
+  {
+    id: 'noto-serif-bengali',
+    name: 'Noto Serif Bengali',
+    family: 'Noto Serif Bengali',
+    registeredFamily: 'JX Noto Serif Bengali',
+    category: 'Stylish',
+    weight: 800,
+    scripts: ['bengali', 'latin'],
+    builtIn: false,
+    googleFamily: 'Noto+Serif+Bengali',
+  },
+  {
+    id: 'mina',
+    name: 'Mina',
+    family: 'Mina',
+    registeredFamily: 'JX Mina',
+    category: 'Clean',
+    weight: 700,
+    scripts: ['bengali', 'latin'],
+    builtIn: false,
+    googleFamily: 'Mina',
+  },
 
   // Arabic downloadable font
   {
@@ -328,6 +405,39 @@ export const FONT_CATALOG: readonly CatalogFontEntry[] = [
     builtIn: false,
     googleFamily: 'Hind',
   },
+  {
+    id: 'teko',
+    name: 'Teko',
+    family: 'Teko',
+    registeredFamily: 'JX Teko',
+    category: 'Bold',
+    weight: 600,
+    scripts: ['devanagari', 'latin'],
+    builtIn: false,
+    googleFamily: 'Teko',
+  },
+  {
+    id: 'kalam',
+    name: 'Kalam',
+    family: 'Kalam',
+    registeredFamily: 'JX Kalam',
+    category: 'Handwriting',
+    weight: 700,
+    scripts: ['devanagari', 'latin'],
+    builtIn: false,
+    googleFamily: 'Kalam',
+  },
+  {
+    id: 'rozha-one',
+    name: 'Rozha One',
+    family: 'Rozha One',
+    registeredFamily: 'JX Rozha One',
+    category: 'Stylish',
+    weight: 400,
+    scripts: ['devanagari', 'latin'],
+    builtIn: false,
+    googleFamily: 'Rozha+One',
+  },
 ] as const;
 
 export const CAPTION_FONT_IDS = [
@@ -342,15 +452,25 @@ export const CAPTION_FONT_IDS = [
   'playfair-display',
   'pacifico',
   'lobster',
+  'archivo-black',
+  'bangers',
+  'luckiest-guy',
+  'permanent-marker',
   'hind-siliguri',
   'atma',
   'baloo-da-2',
   'galada',
   'anek-bangla',
   'tiro-bangla',
+  'alkatra',
+  'noto-serif-bengali',
+  'mina',
   'cairo',
   'baloo-2',
   'hind',
+  'teko',
+  'kalam',
+  'rozha-one',
 ] as const;
 
 export type CaptionCatalogFontId = (typeof CAPTION_FONT_IDS)[number];
@@ -386,6 +506,35 @@ export function getCatalogFontOrDefault(id: string | undefined | null): CatalogF
 
 export function getPreviewFamilyName(entry: CatalogFontEntry): string {
   return entry.builtIn ? entry.registeredFamily : `JX Preview ${entry.name}`;
+}
+
+const SCRIPT_PREVIEW_SAMPLES: Partial<Record<ScriptId, string>> = {
+  bengali: 'কখগ',
+  devanagari: 'कखग',
+  arabic: 'أبجد',
+};
+
+/**
+ * Returns a short sample string in the font's primary non-Latin script (for FontPanel preview tiles),
+ * or undefined when the font name itself already renders in its primary script.
+ */
+export function getFontPreviewSample(entry: CatalogFontEntry): string | undefined {
+  if (entry.builtIn) return undefined;
+  for (const script of entry.scripts) {
+    if (script === 'latin') continue;
+    const sample = SCRIPT_PREVIEW_SAMPLES[script];
+    if (sample) return sample;
+  }
+  return undefined;
+}
+
+/**
+ * Returns the full text subset to request from Google Fonts when loading a font preview tile
+ * (always includes the font name plus its native script sample when applicable).
+ */
+export function getFontPreviewRequestText(entry: CatalogFontEntry): string {
+  const sample = getFontPreviewSample(entry);
+  return sample ? `${entry.name} ${sample}` : entry.name;
 }
 
 /**

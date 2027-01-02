@@ -3,6 +3,7 @@ import {
   ease,
   evaluateCaptionsAt,
   isValidCaptionPhraseStyleId,
+  stripStyleResetLookKeys,
   type CaptionLook,
   type CaptionPhraseStyleId,
   type FrameCaptionWord,
@@ -690,14 +691,14 @@ export function collectRequiredCaptionFontLoads(
     .filter(Boolean)
     .join(' ');
   const explicitFont = captions.look?.font;
-  if (explicitFont && explicitFont !== 'standard') {
-    return [{ fontId: explicitFont, text: fullText, phraseStyle: captions.phraseStyle }];
-  }
-
   const globalStyle = isValidCaptionPhraseStyleId(captions.phraseStyle)
     ? captions.phraseStyle
     : undefined;
   const hasWordStyles = words.some((w) => isValidCaptionPhraseStyleId(w.phraseStyle));
+
+  if (explicitFont && explicitFont !== 'standard' && !hasWordStyles) {
+    return [{ fontId: explicitFont, text: fullText, phraseStyle: captions.phraseStyle }];
+  }
 
   if (!globalStyle && !hasWordStyles) {
     return [{ fontId: explicitFont, text: fullText }];
@@ -721,10 +722,15 @@ export function collectRequiredCaptionFontLoads(
   for (const w of words) {
     const trimmed = w.text.trim();
     if (!trimmed) continue;
-    const style = isValidCaptionPhraseStyleId(w.phraseStyle) ? w.phraseStyle : globalStyle;
-    const fontId: CaptionFontId = style
-      ? getPhraseStyleDefaultFontId(style, resolvePhraseStyleLanguageTab(trimmed, language))
-      : 'standard';
+    const wordStyle = isValidCaptionPhraseStyleId(w.phraseStyle) ? w.phraseStyle : undefined;
+    const style = wordStyle ?? globalStyle;
+    const fontId: CaptionFontId = wordStyle
+      ? getPhraseStyleDefaultFontId(wordStyle, resolvePhraseStyleLanguageTab(trimmed, language))
+      : explicitFont && explicitFont !== 'standard'
+        ? explicitFont
+        : style
+          ? getPhraseStyleDefaultFontId(style, resolvePhraseStyleLanguageTab(trimmed, language))
+          : 'standard';
     const key = `${fontId}|${style ?? ''}`;
     let bucket = grouped.get(key);
     if (!bucket) {
@@ -875,17 +881,18 @@ export function computeCaptionBounds(
   const resolvedPhraseStyle = words[0]?.phraseStyle ?? opts.phraseStyle;
 
   if (isValidCaptionPhraseStyleId(resolvedPhraseStyle)) {
+    const effectiveLook = words[0]?.isWordPhraseStyle ? stripStyleResetLookKeys(look) : look;
     const fullText = words.map((w) => w.text).join(' ');
     const { fontFamily, fontWeight } = resolveFontConfig(
       preset,
-      look,
+      effectiveLook,
       fullText,
       language,
       resolvedPhraseStyle
     );
     const baseFontPx = resolvePhraseBaseFontPx(height, preset);
-    const placement = resolveCaptionPlacement(width, height, preset, look);
-    const strokeRatio = resolveCaptionStrokeRatio(preset, look, resolvedPhraseStyle);
+    const placement = resolveCaptionPlacement(width, height, preset, effectiveLook);
+    const strokeRatio = resolveCaptionStrokeRatio(preset, effectiveLook, resolvedPhraseStyle);
     const content = computePhraseContentBounds({
       ctx,
       words,
@@ -1013,17 +1020,18 @@ export function drawCaptions(
 
   const resolvedPhraseStyle = words[0]?.phraseStyle ?? opts.phraseStyle;
   if (isValidCaptionPhraseStyleId(resolvedPhraseStyle)) {
+    const effectiveLook = words[0]?.isWordPhraseStyle ? stripStyleResetLookKeys(look) : look;
     const fullText = words.map((w) => w.text).join(' ');
     const { fontFamily, fontWeight } = resolveFontConfig(
       preset,
-      look,
+      effectiveLook,
       fullText,
       language,
       resolvedPhraseStyle
     );
     const baseFontPx = resolvePhraseBaseFontPx(height, preset);
-    const placement = resolveCaptionPlacement(width, height, preset, look);
-    const strokeRatio = resolveCaptionStrokeRatio(preset, look, resolvedPhraseStyle);
+    const placement = resolveCaptionPlacement(width, height, preset, effectiveLook);
+    const strokeRatio = resolveCaptionStrokeRatio(preset, effectiveLook, resolvedPhraseStyle);
     drawPhraseCaptions({
       ctx,
       words,
@@ -1040,7 +1048,7 @@ export function drawCaptions(
       direction: detectTextDirection(fullText),
       zoom: placement.zoom,
       rotationRad: placement.rotationRad,
-      look,
+      look: effectiveLook,
       popWindow: preset.popWindow,
       popStartScale: preset.popStartScale,
     });

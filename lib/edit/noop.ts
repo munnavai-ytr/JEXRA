@@ -58,6 +58,7 @@ function normalizeSpecForCompare(spec: VideoSpec): unknown {
       phraseStyle: spec.captions.phraseStyle ?? '',
       words: spec.captions.words ?? [],
       look: cleanCaptionLook(spec.captions.look) ?? {},
+      lookBeforeStyle: spec.captions.lookBeforeStyle ?? null,
     },
     audio: spec.audio.voice
       ? {

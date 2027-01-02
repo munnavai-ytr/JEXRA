@@ -138,8 +138,6 @@ function drawStyleCardCanvas({
   const fullText = sample.join(' ');
   const direction = detectTextDirection(fullText);
   const preset = getCaptionPreset(presetKey);
-  const explicitFont =
-    currentLook?.font && currentLook.font !== 'standard' ? currentLook.font : undefined;
 
   if (id === 'none') {
     const wordText = sample[1];
@@ -181,10 +179,9 @@ function drawStyleCardCanvas({
     return;
   }
 
-  const targetFontId: CaptionFontId = explicitFont ?? getPhraseStyleDefaultFontId(id, tab);
+  const targetFontId: CaptionFontId = getPhraseStyleDefaultFontId(id, tab);
   const fontEntry = getCatalogFont(targetFontId);
   const cardLook: CaptionLook = {
-    ...(currentLook ?? {}),
     box: 'none',
     anim: 'none',
   };
@@ -204,10 +201,7 @@ function drawStyleCardCanvas({
       : id === 'stack'
         ? Math.max(13, Math.min(16, cssH * 0.23))
         : Math.max(13, Math.min(17, cssH * 0.25));
-  const strokeRatio =
-    currentLook?.outline !== undefined
-      ? resolveCaptionStrokeRatio(preset, cardLook, id)
-      : PHRASE_DEFAULT_STROKE_RATIO;
+  const strokeRatio = PHRASE_DEFAULT_STROKE_RATIO;
   const words = buildPhraseSampleWords(tab, elapsedMs);
   const cy = id === 'emoji_pop' ? cssH * 0.62 : cssH * 0.5;
 
@@ -335,15 +329,12 @@ export function CaptionStylesPanel({
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, []);
 
-  const explicitFontId =
-    currentLook?.font && currentLook.font !== 'standard' ? currentLook.font : undefined;
-
   const getTargetFontId = useCallback(
     (styleId: CaptionStyleCardId): CaptionFontId | null => {
-      if (styleId === 'none') return explicitFontId ?? 'standard';
-      return explicitFontId ?? getPhraseStyleDefaultFontId(styleId, tab);
+      if (styleId === 'none') return 'standard';
+      return getPhraseStyleDefaultFontId(styleId, tab);
     },
-    [explicitFontId, tab]
+    [tab]
   );
 
   const selectedStyle: CaptionStyleCardId = useMemo(() => {

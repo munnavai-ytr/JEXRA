@@ -5,6 +5,8 @@ import { AlertCircle, Download, Loader2, RotateCcw } from 'lucide-react';
 import {
   FONT_CATALOG,
   FONT_CATEGORIES,
+  getFontPreviewRequestText,
+  getFontPreviewSample,
   getPreviewFamilyName,
   type CatalogFontEntry,
   type FontCategory,
@@ -95,6 +97,7 @@ function FontTile({
       ? `"${getPreviewFamilyName(entry)}", system-ui, sans-serif`
       : 'system-ui, sans-serif';
 
+  const previewSample = getFontPreviewSample(entry);
   const statusText = selected
     ? 'Selected'
     : downloading
@@ -111,7 +114,7 @@ function FontTile({
       aria-pressed={selected}
       aria-label={`${displayLabel}, ${statusText}`}
       onClick={() => onTap(entry)}
-      className={`relative h-[44px] min-h-[44px] px-2.5 rounded-[8px] border-2 bg-[var(--jx-surface-2)] flex items-center justify-center text-center disabled:opacity-40 jx-press overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+      className={`relative min-h-[48px] px-2 py-1 rounded-[8px] border-2 bg-[var(--jx-surface-2)] flex flex-col items-center justify-center text-center disabled:opacity-40 jx-press overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
         selected
           ? 'border-[var(--jx-accent)] text-[var(--jx-text)]'
           : 'border-transparent text-[var(--jx-text)]'
@@ -134,15 +137,33 @@ function FontTile({
         </span>
       ) : null}
 
-      <span
-        className="w-full px-1 text-[15px] leading-tight truncate text-[var(--jx-text)]"
-        style={{
-          fontFamily: previewFamily,
-          fontWeight: entry.weight,
-        }}
-      >
-        {displayLabel}
-      </span>
+      {previewSample ? (
+        <>
+          <span
+            aria-hidden="true"
+            className="w-full px-1 text-[15px] leading-tight truncate text-[var(--jx-text)]"
+            style={{
+              fontFamily: previewFamily,
+              fontWeight: entry.weight,
+            }}
+          >
+            {previewSample}
+          </span>
+          <span className="w-full px-0.5 text-[10px] leading-tight font-medium truncate text-[var(--jx-text-3)]">
+            {displayLabel}
+          </span>
+        </>
+      ) : (
+        <span
+          className="w-full px-1 text-[14px] leading-tight truncate text-[var(--jx-text)]"
+          style={{
+            fontFamily: previewFamily,
+            fontWeight: entry.weight,
+          }}
+        >
+          {displayLabel}
+        </span>
+      )}
     </button>
   );
 }
@@ -189,7 +210,7 @@ export function FontPanel({
 
   const handleTileVisible = useCallback((entry: CatalogFontEntry) => {
     if (entry.builtIn) return;
-    void ensurePreviewFontLoaded(entry, entry.name).then((ok) => {
+    void ensurePreviewFontLoaded(entry, getFontPreviewRequestText(entry)).then((ok) => {
       if (!mountedRef.current || !ok) return;
       setPreviewReadyIds((prev) => {
         if (prev.has(entry.id)) return prev;

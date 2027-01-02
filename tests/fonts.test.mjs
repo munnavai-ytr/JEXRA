@@ -8,6 +8,8 @@ import {
   FONT_CATEGORIES,
   NOTO_FALLBACK_FONTS,
   getCatalogFont,
+  getFontPreviewRequestText,
+  getFontPreviewSample,
   isValidCaptionFontId,
 } from '../lib/fonts/catalog.ts';
 import {
@@ -117,8 +119,8 @@ test('downloadable catalog fonts use unique JX prefix, valid categories, and pas
   registerCoreModules(reg);
 
   const downloadable = FONT_CATALOG.filter((e) => !e.builtIn);
-  assert.equal(downloadable.length, 16);
-  assert.equal(CAPTION_FONT_IDS.length, 20);
+  assert.equal(downloadable.length, 26);
+  assert.equal(CAPTION_FONT_IDS.length, 30);
 
   const seenIds = new Set();
   const seenFamilies = new Set();
@@ -373,4 +375,47 @@ test('drawCaptions sets RTL direction and adds Noto fallbacks for missing script
 test('public/sw.js preserves jexra-fonts-* caches on activate', () => {
   const sw = readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8');
   assert.ok(sw.includes("!key.startsWith('jexra-fonts-')"));
+});
+
+test('10 new caption fonts are catalogued with verified weights, categories, scripts, and native preview samples', () => {
+  const expected = [
+    { id: 'archivo-black', name: 'Archivo Black', weight: 400, category: 'Bold', scripts: ['latin'], sample: undefined },
+    { id: 'bangers', name: 'Bangers', weight: 400, category: 'Bold', scripts: ['latin'], sample: undefined },
+    { id: 'luckiest-guy', name: 'Luckiest Guy', weight: 400, category: 'Bold', scripts: ['latin'], sample: undefined },
+    { id: 'permanent-marker', name: 'Permanent Marker', weight: 400, category: 'Handwriting', scripts: ['latin'], sample: undefined },
+    { id: 'alkatra', name: 'Alkatra', weight: 700, category: 'Stylish', scripts: ['bengali', 'devanagari', 'latin'], sample: 'কখগ' },
+    { id: 'noto-serif-bengali', name: 'Noto Serif Bengali', weight: 800, category: 'Stylish', scripts: ['bengali', 'latin'], sample: 'কখগ' },
+    { id: 'mina', name: 'Mina', weight: 700, category: 'Clean', scripts: ['bengali', 'latin'], sample: 'কখগ' },
+    { id: 'teko', name: 'Teko', weight: 600, category: 'Bold', scripts: ['devanagari', 'latin'], sample: 'कखग' },
+    { id: 'kalam', name: 'Kalam', weight: 700, category: 'Handwriting', scripts: ['devanagari', 'latin'], sample: 'कखग' },
+    { id: 'rozha-one', name: 'Rozha One', weight: 400, category: 'Stylish', scripts: ['devanagari', 'latin'], sample: 'कखग' },
+  ];
+
+  for (const spec of expected) {
+    const entry = getCatalogFont(spec.id);
+    assert.ok(entry, `missing font ${spec.id}`);
+    assert.equal(entry.builtIn, false);
+    assert.equal(entry.name, spec.name);
+    assert.equal(entry.weight, spec.weight);
+    assert.equal(entry.category, spec.category);
+    assert.deepEqual([...entry.scripts], spec.scripts);
+    assert.equal(getFontPreviewSample(entry), spec.sample);
+    assert.equal(
+      getFontPreviewRequestText(entry),
+      spec.sample ? `${spec.name} ${spec.sample}` : spec.name
+    );
+    const url = buildGoogleFontsCssUrl(entry.googleFamily, entry.weight, getFontPreviewRequestText(entry));
+    assert.ok(url.includes(`wght@${spec.weight}`));
+  }
+
+  // Arabic font preview sample check
+  const cairo = getCatalogFont('cairo');
+  assert.ok(cairo);
+  assert.equal(getFontPreviewSample(cairo), 'أبجد');
+  assert.equal(getFontPreviewRequestText(cairo), 'Cairo أبجد');
+
+  // Alkatra supports both Bengali and Devanagari without extra fallback fonts
+  const alkatra = getCatalogFont('alkatra');
+  assert.equal(fontSupportsAllScripts(alkatra, ['bengali', 'devanagari', 'latin']), true);
+  assert.deepEqual(getFallbackScriptsForFont(alkatra, ['bengali', 'devanagari']), []);
 });

@@ -1116,3 +1116,375 @@ test('computeCaptionBoundsForSpec is stable across phrase progress, honors per-w
   assert.equal(legacyBounds.height, legacyLayout.boxH * legacyLayout.zoom);
 });
 
+test('phrase_style resets the six look keys, saves lookBeforeStyle, preserves transforms, and restores exact values on None', () => {
+  const reg = createRegistry();
+  registerCoreModules(reg);
+
+  const words = [
+    { t0: 0, t1: 0.4, text: 'Hello', brk: true },
+    { t0: 0.4, t1: 0.8, text: 'world' },
+  ];
+  const initialLook = {
+    font: 'anton',
+    anim: 'rise',
+    animOut: 'fade',
+    animSpeed: 1.5,
+    outline: 'thick',
+    box: 'dark',
+    dx: 0.12,
+    dy: -0.08,
+    zoom: 1.25,
+    rotate: 15,
+  };
+  const startCaptions = {
+    mode: 'words',
+    words,
+    look: initialLook,
+  };
+
+  // 1. Applying first style saves the six keys, resets them, keeps dx/dy/zoom/rotate
+  const r1 = applyCaptionOps(
+    startCaptions,
+    [{ op: 'phrase_style', phraseStyle: 'box_pop', applyToAll: true }],
+    { durationSec: 5 }
+  );
+  assert.equal(r1.ok, true);
+  assert.equal(r1.captions.phraseStyle, 'box_pop');
+  assert.deepEqual(r1.captions.look, {
+    dx: 0.12,
+    dy: -0.08,
+    zoom: 1.25,
+    rotate: 15,
+  });
+  assert.deepEqual(r1.captions.lookBeforeStyle, {
+    font: 'anton',
+    anim: 'rise',
+    animOut: 'fade',
+    animSpeed: 1.5,
+    outline: 'thick',
+    box: 'dark',
+  });
+
+  // 2. Customizing font/anim/outline while style is active works on top and does NOT overwrite lookBeforeStyle
+  const rCustom = applyCaptionOps(
+    r1.captions,
+    [{ op: 'set_look', patch: { font: 'poppins', anim: 'fade', outline: 'thin', box: 'yellow' } }],
+    { durationSec: 5 }
+  );
+  assert.equal(rCustom.ok, true);
+  assert.equal(rCustom.captions.look?.font, 'poppins');
+  assert.equal(rCustom.captions.look?.anim, 'fade');
+  assert.equal(rCustom.captions.look?.outline, 'thin');
+  assert.equal(rCustom.captions.look?.box, 'yellow');
+  assert.deepEqual(rCustom.captions.lookBeforeStyle, r1.captions.lookBeforeStyle);
+
+  // 3. Switching to another style resets the six keys again and does NOT overwrite lookBeforeStyle
+  const r2 = applyCaptionOps(
+    rCustom.captions,
+    [{ op: 'phrase_style', phraseStyle: 'yellow_word', applyToAll: true }],
+    { durationSec: 5 }
+  );
+  assert.equal(r2.ok, true);
+  assert.equal(r2.captions.phraseStyle, 'yellow_word');
+  assert.deepEqual(r2.captions.look, {
+    dx: 0.12,
+    dy: -0.08,
+    zoom: 1.25,
+    rotate: 15,
+  });
+  assert.deepEqual(r2.captions.lookBeforeStyle, {
+    font: 'anton',
+    anim: 'rise',
+    animOut: 'fade',
+    animSpeed: 1.5,
+    outline: 'thick',
+    box: 'dark',
+  });
+
+  // Move caption while style is active — transform updates must be preserved on None
+  const rMoved = applyCaptionOps(
+    r2.captions,
+    [{ op: 'set_look', patch: { dx: -0.05, zoom: 1.4, font: 'lobster' } }],
+    { durationSec: 5 }
+  );
+  assert.equal(rMoved.ok, true);
+
+  // 4. Choosing None restores saved six keys exactly (dropping edits made during style), keeps new transforms, clears lookBeforeStyle
+  const rNone = applyCaptionOps(
+    rMoved.captions,
+    [{ op: 'phrase_style', phraseStyle: 'none', applyToAll: true }],
+    { durationSec: 5 }
+  );
+  assert.equal(rNone.ok, true);
+  assert.equal(rNone.captions.phraseStyle, undefined);
+  assert.equal(rNone.captions.lookBeforeStyle, undefined);
+  assert.deepEqual(rNone.captions.look, {
+    font: 'anton',
+    anim: 'rise',
+    animOut: 'fade',
+    animSpeed: 1.5,
+    outline: 'thick',
+    box: 'dark',
+    dx: -0.05,
+    dy: -0.08,
+    zoom: 1.4,
+    rotate: 15,
+  });
+
+  // 5. Starting from "not set" (no custom keys), editing while style is on, then switching to None restores "not set"
+  const rEmptyStart = applyCaptionOps(
+    { mode: 'words', words, look: { zoom: 1.1 } },
+    [{ op: 'phrase_style', phraseStyle: 'blue_word', applyToAll: true }],
+    { durationSec: 5 }
+  );
+  assert.equal(rEmptyStart.ok, true);
+  assert.deepEqual(rEmptyStart.captions.lookBeforeStyle, {});
+  assert.deepEqual(rEmptyStart.captions.look, { zoom: 1.1 });
+
+  const rEmptyEdited = applyCaptionOps(
+    rEmptyStart.captions,
+    [{ op: 'set_look', patch: { font: 'archivo-black', outline: 'thick', anim: 'bounce' } }],
+    { durationSec: 5 }
+  );
+  assert.equal(rEmptyEdited.ok, true);
+  assert.deepEqual(rEmptyEdited.captions.lookBeforeStyle, {});
+
+  const rEmptyNone = applyCaptionOps(
+    rEmptyEdited.captions,
+    [{ op: 'phrase_style', phraseStyle: null, applyToAll: true }],
+    { durationSec: 5 }
+  );
+  assert.equal(rEmptyNone.ok, true);
+  assert.equal(rEmptyNone.captions.phraseStyle, undefined);
+  assert.equal(rEmptyNone.captions.lookBeforeStyle, undefined);
+  assert.deepEqual(rEmptyNone.captions.look, { zoom: 1.1 });
+
+  // 6. Calling None when already None with no lookBeforeStyle does not wipe existing look
+  const rNoopNone = applyCaptionOps(
+    startCaptions,
+    [{ op: 'phrase_style', phraseStyle: 'none', applyToAll: true }],
+    { durationSec: 5 }
+  );
+  assert.equal(rNoopNone.ok, true);
+  assert.equal(rNoopNone.redundantCount, 1);
+  assert.deepEqual(rNoopNone.captions.look, initialLook);
+  assert.equal(rNoopNone.captions.lookBeforeStyle, undefined);
+
+  // 7. Re-tapping the same active style after customizing font resets it (not flagged redundant)
+  const rRetap = applyCaptionOps(
+    rCustom.captions,
+    [{ op: 'phrase_style', phraseStyle: 'box_pop', applyToAll: true }],
+    { durationSec: 5 }
+  );
+  assert.equal(rRetap.ok, true);
+  assert.equal(rRetap.redundantCount, 0);
+  assert.deepEqual(rRetap.captions.look, {
+    dx: 0.12,
+    dy: -0.08,
+    zoom: 1.25,
+    rotate: 15,
+  });
+  assert.deepEqual(rRetap.captions.lookBeforeStyle, r1.captions.lookBeforeStyle);
+
+  // 8. Validation, save/reload JSON roundtrip, AI edit preservation, retime, and noop detection
+  const specWithSaved = structuredClone(SAMPLE_ORBIT_CUBE);
+  specWithSaved.captions = r1.captions;
+  const roundtripped = JSON.parse(JSON.stringify(specWithSaved));
+  const validated = validateSpec(roundtripped, reg);
+  assert.equal(validated.ok, true);
+  assert.deepEqual(validated.spec?.captions.lookBeforeStyle, r1.captions.lookBeforeStyle);
+  assert.equal(validated.spec?.captions.phraseStyle, 'box_pop');
+
+  // Legacy spec without lookBeforeStyle validates with zero lookBeforeStyle field added
+  const legacySpec = structuredClone(SAMPLE_ORBIT_CUBE);
+  legacySpec.captions = { mode: 'words', words, look: { font: 'anton' } };
+  const validatedLegacy = validateSpec(legacySpec, reg);
+  assert.equal(validatedLegacy.ok, true);
+  assert.equal('lookBeforeStyle' in (validatedLegacy.spec?.captions ?? {}), false);
+
+  // Empty lookBeforeStyle {} survives validation & noop check
+  const emptySavedSpec = structuredClone(SAMPLE_ORBIT_CUBE);
+  emptySavedSpec.captions = rEmptyStart.captions;
+  const validatedEmpty = validateSpec(emptySavedSpec, reg);
+  assert.equal(validatedEmpty.ok, true);
+  assert.deepEqual(validatedEmpty.spec?.captions.lookBeforeStyle, {});
+  assert.equal(
+    isNoopChange({ spec: legacySpec }, { spec: emptySavedSpec }),
+    false
+  );
+  const specWithoutSaved = structuredClone(emptySavedSpec);
+  delete specWithoutSaved.captions.lookBeforeStyle;
+  assert.equal(
+    isNoopChange({ spec: emptySavedSpec }, { spec: specWithoutSaved }),
+    false
+  );
+
+  // preserveManualSettingsAfterAiEdit preserves lookBeforeStyle (including empty {})
+  const aiNext = structuredClone(SAMPLE_ORBIT_CUBE);
+  aiNext.captions = { mode: 'words', words };
+  const preserved = preserveManualSettingsAfterAiEdit(specWithSaved, aiNext);
+  assert.deepEqual(preserved.captions.lookBeforeStyle, r1.captions.lookBeforeStyle);
+  assert.equal(preserved.captions.phraseStyle, 'box_pop');
+  const preservedEmpty = preserveManualSettingsAfterAiEdit(emptySavedSpec, aiNext);
+  assert.deepEqual(preservedEmpty.captions.lookBeforeStyle, {});
+
+  // retimeSpec preserves lookBeforeStyle
+  const retimed = retimeSpec(
+    specWithSaved,
+    {
+      words: specWithSaved.captions.words,
+      beatSpans: [{ id: specWithSaved.scenes[0].beatId ?? 'b1', t0: 0, t1: 2 }],
+    },
+    { assetId: 'v1', mime: 'audio/mp3', bytes: 1000, audioDurationSec: 4, offsetSec: 0.2 }
+  );
+  assert.deepEqual(retimed.spec.captions.lookBeforeStyle, r1.captions.lookBeforeStyle);
+});
+
+test('per-word phraseStyle (Apply to all off) leaves global look untouched, ignores all six keys in preview/export/bounds/font-loads, and restores on removal', () => {
+  const words = [
+    { t0: 0, t1: 0.5, text: 'Global', brk: true },
+    { t0: 0.5, t1: 1.0, text: 'line' },
+    { t0: 1.2, t1: 1.7, text: 'Styled', brk: true },
+    { t0: 1.7, t1: 2.2, text: 'piece' },
+  ];
+  const globalLook = {
+    font: 'lobster',
+    anim: 'rise',
+    animOut: 'fade',
+    animSpeed: 1.6,
+    outline: 'thick',
+    box: 'dark',
+    dx: 0.05,
+    dy: -0.05,
+    zoom: 1.2,
+    rotate: 8,
+  };
+  const startCaptions = { mode: 'words', words, look: globalLook };
+
+  // Apply yellow_word ONLY to words [2..4)
+  const applied = applyCaptionOps(
+    startCaptions,
+    [
+      {
+        op: 'phrase_style',
+        phraseStyle: 'yellow_word',
+        applyToAll: false,
+        wordStartIndex: 2,
+        wordEndIndex: 4,
+      },
+    ],
+    { durationSec: 5 }
+  );
+  assert.equal(applied.ok, true);
+  assert.equal(applied.captions.phraseStyle, undefined);
+  assert.equal(applied.captions.lookBeforeStyle, undefined);
+  assert.deepEqual(applied.captions.look, globalLook);
+  assert.equal(applied.captions.words?.[0]?.phraseStyle, undefined);
+  assert.equal(applied.captions.words?.[2]?.phraseStyle, 'yellow_word');
+  assert.equal(applied.captions.words?.[3]?.phraseStyle, 'yellow_word');
+
+  const spec = structuredClone(SAMPLE_ORBIT_CUBE);
+  spec.captions = applied.captions;
+
+  // Unstyled word keeps global look (isWordPhraseStyle omitted)
+  const unstyledEval = evaluateCaptionsAt(spec, 0.25);
+  assert.ok(unstyledEval && unstyledEval.length === 1);
+  assert.equal(unstyledEval[0].isWordPhraseStyle, undefined);
+
+  // Styled phrase carries isWordPhraseStyle: true
+  const styledEval = evaluateCaptionsAt(spec, 1.4);
+  assert.ok(styledEval && styledEval.length === 2);
+  assert.equal(styledEval[0].isWordPhraseStyle, true);
+
+  // Render & bounds for styled phrase MUST match a spec with the 6 global look keys stripped
+  const strippedSpec = structuredClone(spec);
+  strippedSpec.captions.look = {
+    dx: globalLook.dx,
+    dy: globalLook.dy,
+    zoom: globalLook.zoom,
+    rotate: globalLook.rotate,
+  };
+
+  const withGlobalCtx = createPhraseMockCtx();
+  const strippedCtx = createPhraseMockCtx();
+  drawCaptions(
+    withGlobalCtx.ctx,
+    styledEval,
+    getCaptionDrawOptions(720, 1280, spec, false, 'en')
+  );
+  drawCaptions(
+    strippedCtx.ctx,
+    styledEval,
+    getCaptionDrawOptions(720, 1280, strippedSpec, false, 'en')
+  );
+  assert.deepEqual(withGlobalCtx.events, strippedCtx.events);
+
+  // Export uses exact same options
+  const exportCtx = createPhraseMockCtx();
+  drawCaptions(
+    exportCtx.ctx,
+    styledEval,
+    getCaptionDrawOptions(720, 1280, spec, false, 'en')
+  );
+  assert.deepEqual(withGlobalCtx.events, exportCtx.events);
+
+  // Font used for styled phrase is yellow_word's default (Poppins), NOT global Lobster
+  const styledFills = foregroundFills(withGlobalCtx.events);
+  assert.ok(styledFills.some((f) => f[6].includes('JX Poppins')));
+  assert.equal(styledFills.some((f) => f[6].includes('JX Lobster')), false);
+
+  // Bounds match strippedSpec identically
+  const bGlobal = computeCaptionBoundsForSpec({
+    ctx: createPhraseMockCtx().ctx,
+    spec,
+    timeSec: 1.4,
+    width: 360,
+    height: 640,
+    language: 'en',
+  });
+  const bStripped = computeCaptionBoundsForSpec({
+    ctx: createPhraseMockCtx().ctx,
+    spec: strippedSpec,
+    timeSec: 1.4,
+    width: 360,
+    height: 640,
+    language: 'en',
+  });
+  assert.deepEqual(bGlobal, bStripped);
+
+  // collectRequiredCaptionFontLoads collects BOTH Lobster (for unstyled words) and Poppins (for yellow_word words)
+  const loads = collectRequiredCaptionFontLoads(spec.captions, 'en');
+  const fontIds = new Set(loads.map((l) => l.fontId));
+  assert.equal(fontIds.has('lobster'), true);
+  assert.equal(fontIds.has('poppins'), true);
+
+  // Removing per-word style restores global look on those words again
+  const removed = applyCaptionOps(
+    applied.captions,
+    [
+      {
+        op: 'phrase_style',
+        phraseStyle: null,
+        applyToAll: false,
+        wordStartIndex: 2,
+        wordEndIndex: 4,
+      },
+    ],
+    { durationSec: 5 }
+  );
+  assert.equal(removed.ok, true);
+  assert.deepEqual(removed.captions.look, globalLook);
+  const afterRemoveSpec = structuredClone(spec);
+  afterRemoveSpec.captions = removed.captions;
+  const restoredEval = evaluateCaptionsAt(afterRemoveSpec, 1.4);
+  assert.ok(restoredEval && restoredEval.length === 1);
+  assert.equal(restoredEval[0].isWordPhraseStyle, undefined);
+  const restoredCtx = createPhraseMockCtx();
+  drawCaptions(
+    restoredCtx.ctx,
+    restoredEval,
+    getCaptionDrawOptions(720, 1280, afterRemoveSpec, false, 'en')
+  );
+  assert.ok(foregroundFills(restoredCtx.events).some((f) => f[6].includes('JX Lobster')));
+});
+

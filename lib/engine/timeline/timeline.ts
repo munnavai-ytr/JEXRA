@@ -176,6 +176,7 @@ export interface FrameCaptionWord {
   activePhraseIndex?: number;
   phraseProgress?: number;
   phraseStyle?: CaptionPhraseStyleId;
+  isWordPhraseStyle?: boolean;
   phraseIndex?: number;
 }
 
@@ -307,6 +308,7 @@ export function evaluateCaptionsAt(spec: VideoSpec, t: number): FrameCaptionWord
       activePhraseIndex: activeIdx,
       phraseProgress,
       phraseStyle,
+      ...(activePhrase.hasWordStyleOverride ? { isWordPhraseStyle: true } : {}),
       phraseIndex: activePhrase.index,
     };
   });

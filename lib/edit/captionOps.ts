@@ -1,9 +1,14 @@
 import {
+  applySavedStyleLookKeys,
   CaptionLookSchema,
   CaptionsSchema,
   ENGINE_LIMITS,
+  extractStyleResetLookKeys,
+  hasAnyStyleResetLookKeys,
   isValidCaptionPhraseStyleId,
+  stripStyleResetLookKeys,
   type CaptionLook,
+  type CaptionLookBeforeStyle,
   type CaptionPhraseStyleId,
   type Captions,
   type CaptionWord,
@@ -857,6 +862,8 @@ export function applyCaptionOps(
       ? current.phraseStyle
       : undefined;
   let look: CaptionLook | undefined = current.look ? { ...current.look } : undefined;
+  let lookBeforeStyle: CaptionLookBeforeStyle | undefined =
+    current.lookBeforeStyle !== undefined ? { ...current.lookBeforeStyle } : undefined;
   let firstChangedTime: number | undefined;
   let redundantCount = 0;
   let redundantReason: string | undefined;
@@ -910,12 +917,34 @@ export function applyCaptionOps(
       const applyAll = op.applyToAll !== false;
       if (applyAll) {
         const hadWordOverrides = words.some((w) => w.phraseStyle !== undefined);
-        if (phraseStyle === nextStyle && !hadWordOverrides) {
-          redundantCount += 1;
-          redundantReason =
-            nextStyle === undefined
-              ? 'captions already have no phrase style'
-              : 'the captions already use that style';
+        const hadGlobalStyle = phraseStyle !== undefined;
+        const cleanedCurrentLook = cleanCaptionLook(look);
+        if (nextStyle !== undefined) {
+          if (
+            phraseStyle === nextStyle &&
+            !hadWordOverrides &&
+            !hasAnyStyleResetLookKeys(cleanedCurrentLook)
+          ) {
+            redundantCount += 1;
+            redundantReason = 'the captions already use that style';
+          }
+          if (!hadGlobalStyle && lookBeforeStyle === undefined) {
+            lookBeforeStyle = extractStyleResetLookKeys(cleanedCurrentLook);
+          }
+          look = stripStyleResetLookKeys(look);
+        } else {
+          if (
+            !hadGlobalStyle &&
+            !hadWordOverrides &&
+            lookBeforeStyle === undefined
+          ) {
+            redundantCount += 1;
+            redundantReason = 'captions already have no phrase style';
+          }
+          if (hadGlobalStyle || lookBeforeStyle !== undefined) {
+            look = cleanCaptionLook(applySavedStyleLookKeys(look, lookBeforeStyle));
+            lookBeforeStyle = undefined;
+          }
         }
         phraseStyle = nextStyle;
         if (hadWordOverrides) {
@@ -1125,6 +1154,7 @@ export function applyCaptionOps(
     ...(stylePreset ? { stylePreset } : {}),
     ...(phraseStyle ? { phraseStyle } : {}),
     ...(cleanedLook ? { look: cleanedLook } : {}),
+    ...(lookBeforeStyle !== undefined ? { lookBeforeStyle } : {}),
   };
   const check = CaptionsSchema.safeParse(next);
   if (!check.success) {

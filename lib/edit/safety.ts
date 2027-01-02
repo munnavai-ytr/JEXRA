@@ -187,6 +187,9 @@ export function preserveManualSettingsAfterAiEdit(
     ...(prevCaptions.stylePreset ? { stylePreset: prevCaptions.stylePreset } : {}),
     ...(prevCaptions.phraseStyle ? { phraseStyle: prevCaptions.phraseStyle } : {}),
     ...(cleanedLook ? { look: cleanedLook } : {}),
+    ...(prevCaptions.lookBeforeStyle !== undefined
+      ? { lookBeforeStyle: { ...prevCaptions.lookBeforeStyle } }
+      : {}),
     mode: prevCaptions.mode === 'none' ? 'none' : nextCaptions.mode,
     ...(opts?.preserveCaptionWords &&
     prevCaptions.words &&
