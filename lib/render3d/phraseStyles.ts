@@ -423,6 +423,20 @@ export interface PhraseCachedLayout {
   spaceW: number;
 }
 
+export type PhraseMeasureContext = Pick<
+  CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  'font' | 'measureText'
+>;
+
+export interface PhraseContentBounds {
+  localCenterX: number;
+  localCenterY: number;
+  width: number;
+  height: number;
+  baseFontPx: number;
+  layout: PhraseCachedLayout;
+}
+
 const ctxIds = new WeakMap<object, number>();
 let nextCtxId = 1;
 
@@ -438,6 +452,10 @@ function getCtxCacheId(ctx: object): number {
 
 const MAX_PHRASE_LAYOUT_CACHE = 256;
 const phraseLayoutCache = new Map<string, PhraseCachedLayout>();
+
+export function clearPhraseLayoutCache(): void {
+  phraseLayoutCache.clear();
+}
 
 function getCachedOrBuildLayout(
   cacheKey: string,
@@ -455,7 +473,7 @@ function getCachedOrBuildLayout(
 }
 
 function measureWithFont(
-  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  ctx: PhraseMeasureContext,
   fontCss: string,
   text: string
 ): { width: number; textH: number } {
@@ -478,7 +496,7 @@ function measureWithFont(
 }
 
 function computeRowSpaceWidth(
-  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  ctx: PhraseMeasureContext,
   fontCss: string,
   fontPx: number,
   extraBoxGap: boolean
@@ -491,7 +509,7 @@ function computeRowSpaceWidth(
 }
 
 function fitPhraseFontSize(
-  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  ctx: PhraseMeasureContext,
   fontWeight: number,
   fontFamily: string,
   words: readonly FrameCaptionWord[],
@@ -540,7 +558,7 @@ function fitPhraseFontSize(
 }
 
 function layoutRowsUnscaled(params: {
-  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+  ctx: PhraseMeasureContext;
   fontWeight: number;
   fontFamily: string;
   words: readonly FrameCaptionWord[];
@@ -683,7 +701,7 @@ function layoutRowsUnscaled(params: {
 }
 
 function layoutStackPhrase(params: {
-  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+  ctx: PhraseMeasureContext;
   fontWeight: number;
   fontFamily: string;
   words: readonly FrameCaptionWord[];
@@ -882,30 +900,24 @@ function resolveActiveWordIndex(words: readonly FrameCaptionWord[]): number {
   return lastStarted;
 }
 
-export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
-  const {
-    ctx,
-    words,
-    phraseStyle,
-    width,
-    cx,
-    cy,
-    baseFontPx,
-    fontFamily,
-    fontWeight,
-    normalFillColor,
-    strokeRatio,
-    direction,
-    zoom,
-    rotationRad,
-    look,
-    popWindow,
-    popStartScale,
-  } = input;
+export interface ResolvePhraseLayoutInput {
+  ctx: PhraseMeasureContext;
+  words: readonly FrameCaptionWord[];
+  phraseStyle: CaptionPhraseStyleId;
+  width: number;
+  baseFontPx: number;
+  fontFamily: string;
+  fontWeight: number;
+  direction: 'ltr' | 'rtl';
+}
 
+export function resolvePhraseLayout(
+  input: ResolvePhraseLayoutInput
+): { layout: PhraseCachedLayout; activeIdx: number; activeWord: FrameCaptionWord } | null {
+  const { ctx, words, phraseStyle, width, baseFontPx, fontFamily, fontWeight, direction } = input;
   const activeIdx = resolveActiveWordIndex(words);
   const activeWord = words[activeIdx] ?? words[0];
-  if (!activeWord) return;
+  if (!activeWord) return null;
 
   const maxRowWidthPx = width * CAPTION_PHRASE_MAX_WIDTH_RATIO;
   const ctxId = getCtxCacheId(ctx);
@@ -952,6 +964,167 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
       extraBoxGap,
     });
   });
+
+  return { layout, activeIdx, activeWord };
+}
+
+/**
+ * Pure shared bounds calculator for all caption phrase styles in caption-local
+ * coordinates (before look.zoom, look.rotate, and entry/exit animations).
+ * Includes all rows, stack hierarchy, big_word scale, black_bar / box_pop / marker padding,
+ * emoji_pop emoji row, build_up slide offset, typing cursor, and outline/shadow bleed,
+ * while staying stable across animation progress for the same phrase.
+ */
+export function computePhraseContentBounds(
+  input: ResolvePhraseLayoutInput & { strokeRatio: number }
+): PhraseContentBounds | null {
+  const resolved = resolvePhraseLayout(input);
+  if (!resolved) return null;
+
+  const { ctx, words, phraseStyle, direction, strokeRatio } = input;
+  const { layout } = resolved;
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  const includeRect = (x0: number, y0: number, x1: number, y1: number) => {
+    if (x0 < minX) minX = x0;
+    if (y0 < minY) minY = y0;
+    if (x1 > maxX) maxX = x1;
+    if (y1 > maxY) maxY = y1;
+  };
+
+  if (phraseStyle === 'black_bar') {
+    const padX = layout.baseFontPx * 0.4;
+    const padY = layout.baseFontPx * 0.22;
+    includeRect(
+      -layout.boundsW * 0.5 - padX,
+      layout.topY - padY,
+      layout.boundsW * 0.5 + padX,
+      layout.bottomY + padY
+    );
+  }
+
+  if (phraseStyle === 'emoji_pop') {
+    const matchedEmoji = matchPhraseEmoji(words, -1);
+    if (matchedEmoji) {
+      const emojiPx = Math.max(16, layout.baseFontPx * 1.15);
+      const emojiY = layout.topY - emojiPx * 0.68;
+      const emojiCss = `${emojiPx.toFixed(1)}px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif`;
+      const m = measureWithFont(ctx, emojiCss, matchedEmoji);
+      const maxScale = 1.04;
+      const halfW = Math.max(emojiPx * 0.65, m.width * 0.55) * maxScale;
+      const halfH = Math.max(emojiPx * 0.6, m.textH * 0.55) * maxScale;
+      includeRect(-halfW, emojiY - halfH, halfW, emojiY + halfH);
+    }
+  }
+
+  for (const slot of layout.slots) {
+    let maxWordScale = 1;
+    if (phraseStyle === 'big_word') {
+      maxWordScale = 1.02;
+    } else if (phraseStyle === 'box_pop') {
+      const padX = slot.fontPx * 0.18;
+      const maxPopExtra =
+        layout.spaceW > padX
+          ? Math.min(
+              0.08,
+              Math.max(
+                0.01,
+                (layout.spaceW - padX * 1.08 - 2) / Math.max(1, slot.width * 0.5 + padX)
+              )
+            )
+          : 0.03;
+      maxWordScale = 1 + maxPopExtra;
+    } else if (phraseStyle === 'yellow_word' || phraseStyle === 'emoji_pop') {
+      maxWordScale = 1.12;
+    } else if (phraseStyle === 'blue_word') {
+      maxWordScale = 1.08;
+    } else if (phraseStyle === 'stack') {
+      maxWordScale = slot.phraseWordIndex === words.length - 1 ? 1.05 : 1;
+    } else if (phraseStyle === 'black_bar') {
+      maxWordScale = 1.04;
+    }
+
+    const pillPadX = phraseStyle === 'box_pop' || phraseStyle === 'marker' ? slot.fontPx * 0.18 : 0;
+    const pillPadY = phraseStyle === 'box_pop' || phraseStyle === 'marker' ? slot.fontPx * 0.06 : 0;
+    const strokeHalf = strokeRatio > 0 ? Math.max(1, slot.fontPx * strokeRatio) * 0.5 : 0;
+    const shadowRight = Math.max(1, slot.fontPx * 0.03);
+    const shadowBottom = Math.max(1.5, slot.fontPx * 0.065);
+    const typingCursorW = phraseStyle === 'typing' ? Math.max(2, slot.fontPx * 0.07) : 0;
+    const buildUpExtraDown = phraseStyle === 'build_up' ? slot.fontPx * 0.28 : 0;
+
+    const leftRel = -Math.max(
+      slot.width * 0.5 + pillPadX,
+      slot.width * 0.5 + strokeHalf + (direction === 'rtl' ? typingCursorW : 0)
+    );
+    const rightRel = Math.max(
+      slot.width * 0.5 + pillPadX,
+      slot.width * 0.5 + strokeHalf + shadowRight + (direction === 'ltr' ? typingCursorW : 0)
+    );
+    const topRel = -Math.max(slot.textH * 0.5 + pillPadY, slot.textH * 0.5 + strokeHalf);
+    const bottomRel = Math.max(
+      slot.textH * 0.5 + pillPadY,
+      slot.textH * 0.5 + strokeHalf + shadowBottom + buildUpExtraDown
+    );
+
+    includeRect(
+      slot.cx + leftRel * maxWordScale,
+      slot.cy + topRel * maxWordScale,
+      slot.cx + rightRel * maxWordScale,
+      slot.cy + bottomRel * maxWordScale
+    );
+  }
+
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+    return null;
+  }
+
+  return {
+    localCenterX: (minX + maxX) * 0.5,
+    localCenterY: (minY + maxY) * 0.5,
+    width: Math.max(0, maxX - minX),
+    height: Math.max(0, maxY - minY),
+    baseFontPx: layout.baseFontPx,
+    layout,
+  };
+}
+
+export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
+  const {
+    ctx,
+    words,
+    phraseStyle,
+    width,
+    cx,
+    cy,
+    baseFontPx,
+    fontFamily,
+    fontWeight,
+    normalFillColor,
+    strokeRatio,
+    direction,
+    zoom,
+    rotationRad,
+    look,
+    popWindow,
+    popStartScale,
+  } = input;
+
+  const resolved = resolvePhraseLayout({
+    ctx,
+    words,
+    phraseStyle,
+    width,
+    baseFontPx,
+    fontFamily,
+    fontWeight,
+    direction,
+  });
+  if (!resolved) return;
+  const { layout, activeIdx, activeWord } = resolved;
 
   // Whole-phrase entry / exit animation from look.anim / look.animOut / look.animSpeed
   const phraseProgress = clamp(

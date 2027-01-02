@@ -5,11 +5,14 @@ import {
   CAPTION_DX_MIN,
   CAPTION_DY_MAX,
   CAPTION_DY_MIN,
+  CAPTION_OVERLAY_CIRCLE_SIZE_PX,
+  CAPTION_OVERLAY_TOUCH_SIZE_PX,
   CAPTION_ROTATE_MAX,
   CAPTION_ROTATE_MIN,
   CAPTION_ZOOM_MAX,
   CAPTION_ZOOM_MIN,
   clampCaptionRotate,
+  computeCaptionOverlayButtonPositions,
   dxToSliderValue,
   dyToSliderValue,
   formatSignedInt,
@@ -122,3 +125,46 @@ test('isCaptionBasicModified detects default vs adjusted basic transform values'
   assert.equal(isCaptionBasicModified({ zoom: 1.1 }), true);
   assert.equal(isCaptionBasicModified({ rotate: -5 }), true);
 });
+
+test('computeCaptionOverlayButtonPositions places 28px circles outside corners and clamps 44px touch targets inside video stage', () => {
+  const circleR = CAPTION_OVERLAY_CIRCLE_SIZE_PX * 0.5;
+  const touchR = CAPTION_OVERLAY_TOUCH_SIZE_PX * 0.5;
+
+  // 1) Centered box: every button circle edge sits strictly outside the box bounds
+  const pos = computeCaptionOverlayButtonPositions({
+    cx: 180,
+    cy: 400,
+    boxW: 200,
+    boxH: 80,
+    rotationRad: 0,
+    stageW: 360,
+    stageH: 640,
+  });
+  const left = 180 - 100;
+  const right = 180 + 100;
+  const top = 400 - 40;
+  const bottom = 400 + 40;
+
+  assert.ok(pos.reset.x + circleR < left);
+  assert.ok(pos.reset.y + circleR < top);
+  assert.ok(pos.edit.x - circleR > right);
+  assert.ok(pos.edit.y + circleR < top);
+  assert.ok(pos.transform.x - circleR > right);
+  assert.ok(pos.transform.y - circleR > bottom);
+
+  // 2) Wide phrase near stage side edges + top/bottom extremes: keep 44px targets inside stage
+  const wide = computeCaptionOverlayButtonPositions({
+    cx: 180,
+    cy: 25,
+    boxW: 332,
+    boxH: 140,
+    rotationRad: Math.PI / 6,
+    stageW: 360,
+    stageH: 640,
+  });
+  for (const btn of [wide.reset, wide.edit, wide.transform]) {
+    assert.ok(btn.x - touchR >= 0 && btn.x + touchR <= 360, `button x=${btn.x} must stay tappable inside [0, 360]`);
+    assert.ok(btn.y - touchR >= 0 && btn.y + touchR <= 640, `button y=${btn.y} must stay tappable inside [0, 640]`);
+  }
+});
+

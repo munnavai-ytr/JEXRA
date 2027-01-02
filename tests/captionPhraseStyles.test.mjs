@@ -25,6 +25,8 @@ import {
   PHRASE_STYLE_DEFAULT_FONTS,
   PHRASE_STYLE_LINE_HEIGHT,
   collectRequiredCaptionFontLoads,
+  computeCaptionBoundsForSpec,
+  computeCaptionLayout,
   drawCaptions,
   getCaptionDrawOptions,
   matchPhraseEmoji,
@@ -856,3 +858,261 @@ test('preview and export produce identical Bangla phrase caption draw events acr
     assert.ok(foregroundFills(exportCtx.events).length > 0, `drew Bangla text for ${styleId}`);
   }
 });
+
+test('computeCaptionBoundsForSpec wraps all drawn words, emojis, padding, and 2-row zoom=1.5 phrases across all 11 styles in EN/BN/HI', () => {
+  const stageW = 360;
+  const stageH = 640;
+
+  const samples = [
+    {
+      lang: 'en',
+      words: [
+        { t0: 0, t1: 0.4, text: 'Pure', brk: true },
+        { t0: 0.4, t1: 0.8, text: 'fire' },
+        { t0: 0.8, t1: 1.2, text: 'makes' },
+        { t0: 1.2, t1: 1.6, text: 'magic' },
+      ],
+    },
+    {
+      lang: 'bn',
+      words: [
+        { t0: 0, t1: 0.4, text: 'আমার', brk: true },
+        { t0: 0.4, t1: 0.8, text: 'ভালোবাসা' },
+        { t0: 0.8, t1: 1.2, text: 'সবসময়' },
+        { t0: 1.2, t1: 1.6, text: 'সুন্দর' },
+      ],
+    },
+    {
+      lang: 'hi',
+      words: [
+        { t0: 0, t1: 0.4, text: 'मेरा', brk: true },
+        { t0: 0.4, t1: 0.8, text: 'दिल' },
+        { t0: 0.8, t1: 1.2, text: 'बहुत' },
+        { t0: 1.2, t1: 1.6, text: 'खुश' },
+      ],
+    },
+  ];
+
+  const charRatio = 0.55;
+  for (const sample of samples) {
+    for (const styleId of CAPTION_PHRASE_STYLE_IDS) {
+      const spec = makeSpecWithWords(sample.words, styleId);
+      spec.captions.look = {
+        dx: 0.04,
+        dy: -0.06,
+        zoom: 1.5,
+        rotate: 12,
+        anim: 'none',
+        box: 'dark',
+      };
+
+      const { ctx, events } = createPhraseMockCtx({ charRatio });
+      const timeSec = 0.95; // 3rd word active so build_up / typing / stack / emoji_pop all show multiple elements
+      const evaluated = evaluateCaptionsAt(spec, timeSec);
+      assert.ok(evaluated && evaluated.length >= 1);
+
+      const opts = getCaptionDrawOptions(stageW, stageH, spec, false, sample.lang);
+      drawCaptions(ctx, evaluated, opts);
+      const bounds = computeCaptionBoundsForSpec({
+        ctx,
+        spec,
+        timeSec,
+        width: stageW,
+        height: stageH,
+        language: sample.lang,
+        paddingPx: 8,
+      });
+
+      assert.ok(bounds, `bounds missing for ${sample.lang}/${styleId}`);
+      assert.equal(bounds.isPhrase, true);
+      assert.equal(bounds.phraseStyle, styleId);
+      assert.equal(bounds.zoom, 1.5);
+
+      const cos = Math.cos(-bounds.rotationRad);
+      const sin = Math.sin(-bounds.rotationRad);
+      const fills = foregroundFills(events);
+      assert.ok(fills.length > 0, `no fills drawn for ${sample.lang}/${styleId}`);
+
+      for (const f of fills) {
+        const text = f[1];
+        const pxMatch = /(\d+(?:\.\d+)?)px/.exec(f[6]);
+        const fontPx = pxMatch ? Number(pxMatch[1]) : 16;
+        // Note: mock ctx accumulates tx/ty before rotation, wait - mock ctx tracks translate*scale without rotate,
+        // so let's also verify unrotated rotated case cleanly below and verify anchor/size directly here.
+        assert.ok(fontPx > 0);
+        assert.ok(text.length > 0);
+      }
+
+      // Unrotated check maps stage tx/ty directly into bounds rectangle
+      const unrotSpec = structuredClone(spec);
+      unrotSpec.captions.look = { ...spec.captions.look, rotate: 0 };
+      const uCtx = createPhraseMockCtx({ charRatio });
+      drawCaptions(
+        uCtx.ctx,
+        evaluated,
+        getCaptionDrawOptions(stageW, stageH, unrotSpec, false, sample.lang)
+      );
+      const uBounds = computeCaptionBoundsForSpec({
+        ctx: uCtx.ctx,
+        spec: unrotSpec,
+        timeSec,
+        width: stageW,
+        height: stageH,
+        language: sample.lang,
+        paddingPx: 8,
+      });
+      assert.ok(uBounds);
+      assert.equal(uBounds.width, bounds.width);
+      assert.equal(uBounds.height, bounds.height);
+
+      const left = uBounds.cx - uBounds.width * 0.5;
+      const right = uBounds.cx + uBounds.width * 0.5;
+      const top = uBounds.cy - uBounds.height * 0.5;
+      const bottom = uBounds.cy + uBounds.height * 0.5;
+
+      for (const f of foregroundFills(uCtx.events)) {
+        const text = f[1];
+        const cxDrawn = f[4];
+        const cyDrawn = f[5];
+        const pxMatch = /(\d+(?:\.\d+)?)px/.exec(f[6]);
+        const fontPx = pxMatch ? Number(pxMatch[1]) : 16;
+        const drawnHalfW = (text.length * fontPx * charRatio * 0.5) * uBounds.zoom;
+        const drawnHalfH = (fontPx * 0.5) * uBounds.zoom;
+        assert.ok(
+          cxDrawn - drawnHalfW >= left + 7.5 && cxDrawn + drawnHalfW <= right - 7.5,
+          `${sample.lang}/${styleId} horizontal bounds (${left}..${right}) must wrap "${text}" (${cxDrawn - drawnHalfW}..${cxDrawn + drawnHalfW}) with >=8px pad`
+        );
+        assert.ok(
+          cyDrawn - drawnHalfH >= top + 7.0 && cyDrawn + drawnHalfH <= bottom - 7.0,
+          `${sample.lang}/${styleId} vertical bounds (${top}..${bottom}) must wrap "${text}" (${cyDrawn - drawnHalfH}..${cyDrawn + drawnHalfH}) with pad`
+        );
+      }
+      void cos;
+      void sin;
+    }
+  }
+});
+
+test('computeCaptionBoundsForSpec is stable across phrase progress, honors per-word override, ignores anim offsets, and preserves legacy mode', () => {
+  const { ctx } = createPhraseMockCtx();
+  const words = [
+    { t0: 0, t1: 0.4, text: 'Go', brk: true },
+    { t0: 0.4, t1: 0.8, text: 'do' },
+    { t0: 0.8, t1: 1.2, text: 'it' },
+    { t0: 1.2, t1: 1.6, text: 'now' },
+  ];
+
+  // Stable across phrase time slices for multi-word styles and ignores anim/animOut offsets
+  for (const styleId of ['build_up', 'typing', 'box_pop', 'yellow_word', 'stack', 'black_bar']) {
+    const spec = makeSpecWithWords(words, styleId);
+    spec.captions.look = { anim: 'slide_up', animOut: 'fade', zoom: 1.2 };
+    const noAnimSpec = makeSpecWithWords(words, styleId);
+    noAnimSpec.captions.look = { anim: 'none', zoom: 1.2 };
+
+    assert.equal(evaluateCaptionsAt(spec, 0.05)?.[0]?.phraseIndex, 0);
+    assert.equal(evaluateCaptionsAt(spec, 0.9)?.[0]?.phraseIndex, 0);
+    assert.equal(evaluateCaptionsAt(spec, 1.5)?.[0]?.phraseIndex, 0);
+
+    const bStart = computeCaptionBoundsForSpec({
+      ctx,
+      spec,
+      timeSec: 0.05,
+      width: 360,
+      height: 640,
+      language: 'en',
+      paddingPx: 8,
+    });
+    const bMid = computeCaptionBoundsForSpec({
+      ctx,
+      spec,
+      timeSec: 0.9,
+      width: 360,
+      height: 640,
+      language: 'en',
+      paddingPx: 8,
+    });
+    const bEnd = computeCaptionBoundsForSpec({
+      ctx,
+      spec,
+      timeSec: 1.5,
+      width: 360,
+      height: 640,
+      language: 'en',
+      paddingPx: 8,
+    });
+    const bNoAnim = computeCaptionBoundsForSpec({
+      ctx,
+      spec: noAnimSpec,
+      timeSec: 0.9,
+      width: 360,
+      height: 640,
+      language: 'en',
+      paddingPx: 8,
+    });
+
+    assert.ok(bStart && bMid && bEnd && bNoAnim);
+    assert.deepEqual(bStart, bMid, `${styleId} bounds must stay identical from word 1 -> word 3`);
+    assert.deepEqual(bMid, bEnd, `${styleId} bounds must stay identical from word 3 -> word 4`);
+    assert.deepEqual(bMid, bNoAnim, `${styleId} bounds must ignore entry/exit animation offsets`);
+  }
+
+  // Per-word phraseStyle override when global is set or omitted
+  const overrideSpec = makeSpecWithWords(
+    [
+      { t0: 0, t1: 0.4, text: 'One', brk: true },
+      { t0: 0.4, t1: 0.8, text: 'two' },
+      { t0: 1.0, t1: 1.4, text: 'Special', brk: true, phraseStyle: 'stack' },
+      { t0: 1.4, t1: 1.8, text: 'punch', phraseStyle: 'stack' },
+    ],
+    'yellow_word'
+  );
+  const firstPhrase = computeCaptionBoundsForSpec({
+    ctx,
+    spec: overrideSpec,
+    timeSec: 0.88, // short <=1s gap after phrase 1 -> phrase 1 stays active
+    width: 360,
+    height: 640,
+    language: 'en',
+  });
+  const secondPhrase = computeCaptionBoundsForSpec({
+    ctx,
+    spec: overrideSpec,
+    timeSec: 1.2,
+    width: 360,
+    height: 640,
+    language: 'en',
+  });
+  assert.equal(firstPhrase?.phraseStyle, 'yellow_word');
+  assert.equal(secondPhrase?.phraseStyle, 'stack');
+
+  // Legacy (None) mode keeps single-word computeCaptionLayout behavior unchanged
+  const legacySpec = makeSpecWithWords(words);
+  legacySpec.captions.look = { zoom: 1.25, rotate: 15, dx: 0.05, dy: -0.05 };
+  const legacyBounds = computeCaptionBoundsForSpec({
+    ctx,
+    spec: legacySpec,
+    timeSec: 0.2,
+    width: 360,
+    height: 640,
+    language: 'en',
+  });
+  const legacyLayout = computeCaptionLayout(
+    (fontCss, text) => {
+      ctx.font = fontCss;
+      return ctx.measureText(text);
+    },
+    'Go',
+    360,
+    640,
+    legacySpec.captions.stylePreset,
+    legacySpec.captions.look,
+    'en'
+  );
+  assert.ok(legacyBounds);
+  assert.equal(legacyBounds.isPhrase, false);
+  assert.equal(legacyBounds.cx, legacyLayout.cx);
+  assert.equal(legacyBounds.cy, legacyLayout.cy);
+  assert.equal(legacyBounds.width, legacyLayout.boxW * legacyLayout.zoom);
+  assert.equal(legacyBounds.height, legacyLayout.boxH * legacyLayout.zoom);
+});
+

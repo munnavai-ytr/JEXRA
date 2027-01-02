@@ -37,6 +37,7 @@ import {
 } from '@/lib/editor/previewVoiceMix';
 import { ensureFontLoaded } from '@/lib/fonts/store';
 import {
+  clearPhraseLayoutCache,
   collectRequiredCaptionFontLoads,
   createVideoRenderer,
   drawCaptions,
@@ -1177,6 +1178,7 @@ export function VideoPreviewPlayer({
         );
       }
       if (!active || isSleepingRef.current || initErrorRef.current || !rendererRef.current) return;
+      clearPhraseLayoutCache();
       const t = clockRef.current ? clockRef.current.now() : timeRef.current;
       paintFrame(t, false);
     };

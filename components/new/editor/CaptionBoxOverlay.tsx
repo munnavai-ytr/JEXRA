@@ -9,21 +9,23 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { Pencil, RotateCcw, Scaling } from 'lucide-react';
-import type { CaptionLook } from '@/lib/engine';
+import type { CaptionLook, VideoSpec } from '@/lib/engine';
+import { ensureFontLoaded } from '@/lib/fonts/store';
 import {
-  computeCaptionLayout,
-  getCaptionPreset,
-  type CaptionTextMeasureResult,
-} from '@/lib/render3d/captions';
+  clearPhraseLayoutCache,
+  collectRequiredCaptionFontLoads,
+  computeCaptionBoundsForSpec,
+  ensureCaptionFontsLoaded,
+} from '@/lib/render3d';
 import {
+  computeCaptionOverlayButtonPositions,
   moveCaptionLookByDeltaPx,
   transformCaptionLookFromCornerHandle,
 } from '@/lib/edit';
 
 interface CaptionBoxOverlayProps {
-  text: string;
-  preset?: string;
-  look?: CaptionLook;
+  spec: VideoSpec;
+  timeSec: number;
   language?: string;
   disabled?: boolean;
   onPreviewLook: (nextLook: CaptionLook) => void;
@@ -59,33 +61,18 @@ type DragState =
 
 let sharedMeasureCtx: CanvasRenderingContext2D | null = null;
 
-function measureCaptionCanvasText(
-  fontCss: string,
-  text: string
-): CaptionTextMeasureResult {
-  if (typeof document === 'undefined') {
-    return { width: text.length * 16 };
-  }
+function getSharedMeasureCtx(): CanvasRenderingContext2D | null {
+  if (typeof document === 'undefined') return null;
   if (!sharedMeasureCtx) {
     const canvas = document.createElement('canvas');
     sharedMeasureCtx = canvas.getContext('2d');
   }
-  if (!sharedMeasureCtx) {
-    return { width: text.length * 16 };
-  }
-  sharedMeasureCtx.font = fontCss;
-  const m = sharedMeasureCtx.measureText(text);
-  return {
-    width: m.width,
-    actualBoundingBoxAscent: m.actualBoundingBoxAscent,
-    actualBoundingBoxDescent: m.actualBoundingBoxDescent,
-  };
+  return sharedMeasureCtx;
 }
 
 export function CaptionBoxOverlay({
-  text,
-  preset,
-  look,
+  spec,
+  timeSec,
   language,
   disabled = false,
   onPreviewLook,
@@ -105,6 +92,7 @@ export function CaptionBoxOverlay({
 
   const [dragLook, setDragLook] = useState<CaptionLook | null>(null);
   const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [fontRevision, setFontRevision] = useState(0);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -135,6 +123,75 @@ export function CaptionBoxOverlay({
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
+    };
+  }, []);
+
+  const shownLook = dragLook ?? spec.captions.look;
+  const shownSpec = useMemo<VideoSpec>(
+    () =>
+      shownLook === spec.captions.look
+        ? spec
+        : {
+            ...spec,
+            captions: {
+              ...spec.captions,
+              look: shownLook,
+            },
+          },
+    [spec, shownLook]
+  );
+
+  // Preload required caption fonts and re-measure once registered fonts finish loading
+  const captionFont = shownLook?.font;
+  const captionFontLoads = useMemo(
+    () =>
+      collectRequiredCaptionFontLoads(
+        {
+          phraseStyle: spec.captions.phraseStyle,
+          look: captionFont ? { font: captionFont } : undefined,
+          words: spec.captions.words,
+        },
+        language
+      ),
+    [spec.captions.phraseStyle, captionFont, spec.captions.words, language]
+  );
+
+  useEffect(() => {
+    let active = true;
+    const run = async () => {
+      for (const req of captionFontLoads) {
+        if (!active) return;
+        const lookObj = req.fontId ? { font: req.fontId } : undefined;
+        await ensureFontLoaded(req.fontId, req.text, {
+          projectLanguage: language,
+        });
+        await ensureCaptionFontsLoaded(
+          lookObj,
+          typeof document !== 'undefined' ? document.fonts : undefined,
+          req.text,
+          language,
+          req.phraseStyle
+        );
+      }
+      if (!active) return;
+      clearPhraseLayoutCache();
+      setFontRevision((v) => v + 1);
+    };
+    void run();
+    return () => {
+      active = false;
+    };
+  }, [captionFontLoads, language]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || !document.fonts?.addEventListener) return;
+    const handleFontsLoaded = () => {
+      clearPhraseLayoutCache();
+      setFontRevision((v) => v + 1);
+    };
+    document.fonts.addEventListener('loadingdone', handleFontsLoaded);
+    return () => {
+      document.fonts?.removeEventListener?.('loadingdone', handleFontsLoaded);
     };
   }, []);
 
@@ -173,30 +230,49 @@ export function CaptionBoxOverlay({
     }
   };
 
-  const shownLook = dragLook ?? look;
-  const layout = useMemo(() => {
-    if (stageSize.w <= 0 || stageSize.h <= 0 || !text) return null;
-    return computeCaptionLayout(
-      measureCaptionCanvasText,
-      text,
-      stageSize.w,
-      stageSize.h,
-      preset,
-      shownLook,
-      language
-    );
-  }, [stageSize.w, stageSize.h, text, preset, shownLook, language]);
+  const bounds = useMemo(() => {
+    void fontRevision;
+    if (stageSize.w <= 0 || stageSize.h <= 0) return null;
+    const ctx = getSharedMeasureCtx();
+    if (!ctx) return null;
+    return computeCaptionBoundsForSpec({
+      ctx,
+      spec: shownSpec,
+      timeSec,
+      width: stageSize.w,
+      height: stageSize.h,
+      language,
+      paddingPx: 8,
+    });
+  }, [fontRevision, stageSize.w, stageSize.h, shownSpec, timeSec, language]);
+
+  const visualW = bounds ? Math.max(44, bounds.width) : 0;
+  const visualH = bounds ? Math.max(36, bounds.height) : 0;
+  const rotateDeg = bounds ? (bounds.rotationRad * 180) / Math.PI : 0;
+
+  const buttonPositions = useMemo(() => {
+    if (!bounds || stageSize.w <= 0 || stageSize.h <= 0) return null;
+    return computeCaptionOverlayButtonPositions({
+      cx: bounds.cx,
+      cy: bounds.cy,
+      boxW: visualW,
+      boxH: visualH,
+      rotationRad: bounds.rotationRad,
+      stageW: stageSize.w,
+      stageH: stageSize.h,
+    });
+  }, [bounds, visualW, visualH, stageSize.w, stageSize.h]);
 
   const startMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (disabled || !layout) return;
+    if (disabled || !bounds) return;
     if ((e.target as HTMLElement | null)?.closest('button')) return;
-    const bounds = containerRef.current?.getBoundingClientRect();
-    if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
 
     e.stopPropagation();
     e.preventDefault();
 
-    const baseLook: CaptionLook = { ...(look ?? {}) };
+    const baseLook: CaptionLook = { ...(spec.captions.look ?? {}) };
     dragRef.current = {
       mode: 'move',
       pointerId: e.pointerId,
@@ -205,9 +281,9 @@ export function CaptionBoxOverlay({
       startDx: baseLook.dx ?? 0,
       startDy: baseLook.dy ?? 0,
       baseLook,
-      stageW: bounds.width,
-      stageH: bounds.height,
-      baseYRatio: getCaptionPreset(preset).yRatio,
+      stageW: rect.width,
+      stageH: rect.height,
+      baseYRatio: bounds.baseYRatio,
     };
     latestDraftRef.current = baseLook;
     setDragLook(baseLook);
@@ -215,19 +291,19 @@ export function CaptionBoxOverlay({
   };
 
   const startCornerTransform = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (disabled || !layout) return;
-    const bounds = containerRef.current?.getBoundingClientRect();
-    if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
+    if (disabled || !bounds) return;
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
 
     e.stopPropagation();
     e.preventDefault();
 
-    const baseLook: CaptionLook = { ...(look ?? {}) };
+    const baseLook: CaptionLook = { ...(spec.captions.look ?? {}) };
     dragRef.current = {
       mode: 'transform',
       pointerId: e.pointerId,
-      centerClientX: bounds.left + layout.cx,
-      centerClientY: bounds.top + layout.cy,
+      centerClientX: rect.left + bounds.anchorCx,
+      centerClientY: rect.top + bounds.anchorCy,
       startClientX: e.clientX,
       startClientY: e.clientY,
       startZoom: baseLook.zoom ?? 1,
@@ -299,38 +375,34 @@ export function CaptionBoxOverlay({
     }
   };
 
-  if (!text) return null;
-
-  const visualW = layout ? Math.max(44, layout.boxW * layout.zoom) : 0;
-  const visualH = layout ? Math.max(36, layout.boxH * layout.zoom) : 0;
-  const rotateDeg = layout ? (layout.rotationRad * 180) / Math.PI : 0;
-
   return (
     <div
       ref={containerRef}
       aria-label="Caption adjustment box"
       className="pointer-events-none absolute inset-0 z-10"
     >
-      {layout && (
-        <div
-          onClick={(e) => e.stopPropagation()}
-          onPointerDown={startMove}
-          onPointerMove={handlePointerMove}
-          onPointerUp={(e) => finishDrag(e, false)}
-          onPointerCancel={(e) => finishDrag(e, true)}
-          style={{
-            left: `${layout.cx}px`,
-            top: `${layout.cy}px`,
-            width: `${visualW}px`,
-            height: `${visualH}px`,
-            transform: `translate(-50%, -50%) rotate(${rotateDeg}deg)`,
-            touchAction: 'none',
-          }}
-          className={`absolute rounded-[6px] border-[1.5px] border-white ${
-            disabled ? 'pointer-events-none opacity-55' : 'pointer-events-auto cursor-move'
-          }`}
-        >
-          {!disabled && (
+      {bounds && (
+        <>
+          <div
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={startMove}
+            onPointerMove={handlePointerMove}
+            onPointerUp={(e) => finishDrag(e, false)}
+            onPointerCancel={(e) => finishDrag(e, true)}
+            style={{
+              left: `${bounds.cx}px`,
+              top: `${bounds.cy}px`,
+              width: `${visualW}px`,
+              height: `${visualH}px`,
+              transform: `translate(-50%, -50%) rotate(${rotateDeg}deg)`,
+              touchAction: 'none',
+            }}
+            className={`absolute rounded-[6px] border-[1.5px] border-white ${
+              disabled ? 'pointer-events-none opacity-55' : 'pointer-events-auto cursor-move'
+            }`}
+          />
+
+          {!disabled && buttonPositions && (
             <>
               <button
                 type="button"
@@ -340,7 +412,12 @@ export function CaptionBoxOverlay({
                   onResetBasic();
                 }}
                 onPointerDown={(e) => e.stopPropagation()}
-                className="pointer-events-auto absolute top-0 left-0 -translate-x-1/2 -translate-y-1/2 w-11 h-11 flex items-center justify-center bg-transparent border-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                style={{
+                  left: `${buttonPositions.reset.x}px`,
+                  top: `${buttonPositions.reset.y}px`,
+                  transform: 'translate(-50%, -50%)',
+                }}
+                className="pointer-events-auto absolute w-11 h-11 flex items-center justify-center bg-transparent border-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
               >
                 <span className="w-7 h-7 rounded-full bg-[var(--jx-surface)] border border-white/25 text-[var(--jx-text)] flex items-center justify-center">
                   <RotateCcw className="w-3.5 h-3.5" strokeWidth={2.25} />
@@ -355,7 +432,12 @@ export function CaptionBoxOverlay({
                   onOpenEdit();
                 }}
                 onPointerDown={(e) => e.stopPropagation()}
-                className="pointer-events-auto absolute top-0 right-0 translate-x-1/2 -translate-y-1/2 w-11 h-11 flex items-center justify-center bg-transparent border-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                style={{
+                  left: `${buttonPositions.edit.x}px`,
+                  top: `${buttonPositions.edit.y}px`,
+                  transform: 'translate(-50%, -50%)',
+                }}
+                className="pointer-events-auto absolute w-11 h-11 flex items-center justify-center bg-transparent border-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
               >
                 <span className="w-7 h-7 rounded-full bg-[var(--jx-surface)] border border-white/25 text-[var(--jx-text)] flex items-center justify-center">
                   <Pencil className="w-3.5 h-3.5" strokeWidth={2} />
@@ -370,8 +452,13 @@ export function CaptionBoxOverlay({
                 onPointerMove={handlePointerMove}
                 onPointerUp={(e) => finishDrag(e, false)}
                 onPointerCancel={(e) => finishDrag(e, true)}
-                style={{ touchAction: 'none' }}
-                className="pointer-events-auto absolute bottom-0 right-0 translate-x-1/2 translate-y-1/2 w-11 h-11 flex items-center justify-center bg-transparent border-0 cursor-nwse-resize rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+                style={{
+                  left: `${buttonPositions.transform.x}px`,
+                  top: `${buttonPositions.transform.y}px`,
+                  transform: 'translate(-50%, -50%)',
+                  touchAction: 'none',
+                }}
+                className="pointer-events-auto absolute w-11 h-11 flex items-center justify-center bg-transparent border-0 cursor-nwse-resize rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
               >
                 <span className="w-7 h-7 rounded-full bg-white border border-black/15 text-[#09090b] flex items-center justify-center">
                   <Scaling className="w-3.5 h-3.5" strokeWidth={2.25} />
@@ -379,7 +466,7 @@ export function CaptionBoxOverlay({
               </button>
             </>
           )}
-        </div>
+        </>
       )}
     </div>
   );

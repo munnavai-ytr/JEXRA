@@ -72,7 +72,11 @@ export {
   getCaptionPreset,
   fitFontSize,
   captionPopScale,
+  computeCaptionBounds,
+  computeCaptionBoundsForSpec,
   computeCaptionLayout,
+  resolveCaptionPlacement,
+  resolvePhraseBaseFontPx,
   resolveEffectiveCaptionFontId,
   resolveFontConfig,
   collectRequiredCaptionFontLoads,
@@ -82,6 +86,8 @@ export {
   drawCaptions,
 } from './captions';
 export type {
+  CaptionBounds,
+  CaptionPlacement,
   CaptionPreset,
   CaptionSize,
   CaptionColor,
@@ -130,13 +136,21 @@ export {
   CAPTION_PHRASE_STYLE_LABELS,
   PHRASE_STYLE_DEFAULT_FONTS,
   PHRASE_STYLE_LINE_HEIGHT,
+  clearPhraseLayoutCache,
+  computePhraseContentBounds,
   drawPhraseCaptions,
   getPhraseStyleDefaultFontId,
   matchPhraseEmoji,
   resolveInitialPhraseStyleTab,
+  resolvePhraseLayout,
   resolvePhraseStyleLanguageTab,
 } from './phraseStyles';
-export type { PhraseStyleLanguageTab } from './phraseStyles';
+export type {
+  PhraseContentBounds,
+  PhraseMeasureContext,
+  PhraseStyleLanguageTab,
+  ResolvePhraseLayoutInput,
+} from './phraseStyles';
 export { createProceduralAssetCanvas } from './env';
 export {
   ENV_INTENSITY,

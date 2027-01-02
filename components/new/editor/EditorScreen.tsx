@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { DiamondPlus, Film, Loader2, Pause, Play, Redo2, Sparkles, Undo2, X } from 'lucide-react';
 import {
+  evaluateCaptionsAt,
   evaluateClipView,
   initClips,
   type CaptionLook,
@@ -422,15 +423,10 @@ export function EditorScreen({
     [spec, effectiveLook]
   );
 
-  const activeWordAtPlayhead = useMemo(() => {
-    if (effectiveSpec.captions.mode !== 'words' || !effectiveSpec.captions.words?.length) {
-      return null;
-    }
-    const match = effectiveSpec.captions.words.find(
-      (w) => panelTimeSec >= w.t0 && panelTimeSec <= w.t1
-    );
-    return match?.text ? match.text : null;
-  }, [effectiveSpec.captions.mode, effectiveSpec.captions.words, panelTimeSec]);
+  const activeCaptionAtPlayhead = useMemo(
+    () => evaluateCaptionsAt(effectiveSpec, panelTimeSec) ?? null,
+    [effectiveSpec, panelTimeSec]
+  );
 
   const safeDur = durationSec > 0 ? durationSec : 0;
   const baseDurationSec = useMemo(() => {
@@ -528,7 +524,7 @@ export function EditorScreen({
     activeCaptionTool === 'basic' &&
     !playing &&
     !busy &&
-    activeWordAtPlayhead !== null;
+    activeCaptionAtPlayhead !== null;
 
   useEffect(() => {
     aiPanelOpenRef.current = aiPanelOpen;
@@ -1115,9 +1111,8 @@ export function EditorScreen({
             stageOverlay={
               showCaptionBoxOverlay ? (
                 <CaptionBoxOverlay
-                  text={activeWordAtPlayhead}
-                  preset={effectiveSpec.captions.stylePreset}
-                  look={effectiveLook}
+                  spec={effectiveSpec}
+                  timeSec={panelTimeSec}
                   language={plan.language}
                   disabled={busy}
                   onPreviewLook={handlePreviewCaptionLook}
@@ -1736,7 +1731,7 @@ export function EditorScreen({
                   currentTimeSec={panelTimeSec}
                   durationSec={baseDurationSec}
                   selectedLineIndex={validSelectedCaptionLine}
-                  hasCaptionAtPlayhead={activeWordAtPlayhead !== null}
+                  hasCaptionAtPlayhead={activeCaptionAtPlayhead !== null}
                   disabled={busy}
                   showResetNotice={showResetNotice}
                   onSelectLine={(lineIdx, t0) => {
@@ -2015,7 +2010,7 @@ export function EditorScreen({
               currentTimeSec={panelTimeSec}
               durationSec={baseDurationSec}
               selectedLineIndex={validSelectedCaptionLine}
-              hasCaptionAtPlayhead={activeWordAtPlayhead !== null}
+              hasCaptionAtPlayhead={activeCaptionAtPlayhead !== null}
               disabled={busy}
               showResetNotice={showResetNotice}
               sheetTopBarHeightPx={sheetViewport.topBarH}

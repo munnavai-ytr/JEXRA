@@ -1,10 +1,12 @@
 import {
   clamp,
   ease,
+  evaluateCaptionsAt,
   isValidCaptionPhraseStyleId,
   type CaptionLook,
   type CaptionPhraseStyleId,
   type FrameCaptionWord,
+  type VideoSpec,
 } from '@/lib/engine';
 import {
   FONT_CATALOG,
@@ -28,9 +30,11 @@ import {
   type CaptionOutAnimId,
 } from './captionAnims';
 import {
+  computePhraseContentBounds,
   drawPhraseCaptions,
   getPhraseStyleDefaultFontId,
   resolvePhraseStyleLanguageTab,
+  type PhraseMeasureContext,
 } from './phraseStyles';
 
 export interface CaptionPreset {
@@ -520,6 +524,41 @@ function fitFontSizeAndCaptureMetrics(
   return { fontPx: size, fontCss: finalCss, metrics: lastMetrics };
 }
 
+export interface CaptionPlacement {
+  cx: number;
+  cy: number;
+  zoom: number;
+  rotateDeg: number;
+  rotationRad: number;
+}
+
+export function resolveCaptionPlacement(
+  width: number,
+  height: number,
+  preset: CaptionPreset,
+  look?: CaptionLook
+): CaptionPlacement {
+  const dx = look?.dx !== undefined && Number.isFinite(look.dx) ? clamp(look.dx, -0.45, 0.45) : 0;
+  const dy = look?.dy !== undefined && Number.isFinite(look.dy) ? clamp(look.dy, -0.45, 0.45) : 0;
+  const cx = dx === 0 ? width * 0.5 : clamp(width * (0.5 + dx), width * 0.05, width * 0.95);
+  const cy =
+    dy === 0
+      ? height * preset.yRatio
+      : clamp(height * (preset.yRatio + dy), height * 0.05, height * 0.95);
+
+  const zoom =
+    look?.zoom !== undefined && Number.isFinite(look.zoom) ? clamp(look.zoom, 0.5, 2.0) : 1;
+  const rotateDeg =
+    look?.rotate !== undefined && Number.isFinite(look.rotate) ? clamp(look.rotate, -180, 180) : 0;
+  const rotationRad = rotateDeg === 0 ? 0 : (rotateDeg * Math.PI) / 180;
+
+  return { cx, cy, zoom, rotateDeg, rotationRad };
+}
+
+export function resolvePhraseBaseFontPx(height: number, preset: CaptionPreset): number {
+  return Math.max(10, height * preset.baseHeightRatio * PHRASE_FONT_SIZE_SCALE);
+}
+
 function computeCaptionLayoutInternal(
   measure: CaptionTextMeasurer,
   text: string,
@@ -560,31 +599,19 @@ function computeCaptionLayoutInternal(
   const boxW = textW + fontPx * 0.7;
   const boxH = textH + fontPx * 0.4;
 
-  const dx = look?.dx !== undefined && Number.isFinite(look.dx) ? clamp(look.dx, -0.45, 0.45) : 0;
-  const dy = look?.dy !== undefined && Number.isFinite(look.dy) ? clamp(look.dy, -0.45, 0.45) : 0;
-  const cx = dx === 0 ? width * 0.5 : clamp(width * (0.5 + dx), width * 0.05, width * 0.95);
-  const cy =
-    dy === 0
-      ? height * preset.yRatio
-      : clamp(height * (preset.yRatio + dy), height * 0.05, height * 0.95);
-
-  const zoom =
-    look?.zoom !== undefined && Number.isFinite(look.zoom) ? clamp(look.zoom, 0.5, 2.0) : 1;
-  const rotateDeg =
-    look?.rotate !== undefined && Number.isFinite(look.rotate) ? clamp(look.rotate, -180, 180) : 0;
-  const rotationRad = rotateDeg === 0 ? 0 : (rotateDeg * Math.PI) / 180;
+  const placement = resolveCaptionPlacement(width, height, preset, look);
 
   return {
-    cx,
-    cy,
+    cx: placement.cx,
+    cy: placement.cy,
     fontCss,
     fontPx,
     textW,
     textH,
     boxW,
     boxH,
-    rotationRad,
-    zoom,
+    rotationRad: placement.rotationRad,
+    zoom: placement.zoom,
   };
 }
 
@@ -799,6 +826,157 @@ export function resolveCaptionStrokeRatio(
   return preset.strokeWidthRatio;
 }
 
+export interface CaptionBounds {
+  /** Center X of the adjust rectangle in stage/video pixels (accounts for asymmetric content such as emoji_pop). */
+  cx: number;
+  /** Center Y of the adjust rectangle in stage/video pixels. */
+  cy: number;
+  /** Anchor pivot X (`dx`-adjusted) used by the renderer for zoom and rotation. */
+  anchorCx: number;
+  /** Anchor pivot Y (`dy`-adjusted) used by the renderer for zoom and rotation. */
+  anchorCy: number;
+  /** Full adjust rectangle width in stage/video pixels (already includes `zoom` and phrase `paddingPx * 2`). */
+  width: number;
+  /** Full adjust rectangle height in stage/video pixels (already includes `zoom` and phrase `paddingPx * 2`). */
+  height: number;
+  zoom: number;
+  rotationRad: number;
+  isPhrase: boolean;
+  phraseStyle?: CaptionPhraseStyleId;
+  baseYRatio: number;
+}
+
+/**
+ * Shared pure bounds calculator used by both `CaptionBoxOverlay` and tests.
+ * Uses the exact same layout code (`resolvePhraseLayout` / `computeCaptionLayoutInternal`),
+ * font config (`resolveFontConfig`), font sizing, 85% phrase max width, and `dx`/`dy`/`zoom`/`rotate`
+ * placement rules (`resolveCaptionPlacement`) as `drawCaptions`.
+ */
+export function computeCaptionBounds(
+  ctx: PhraseMeasureContext,
+  words: readonly FrameCaptionWord[] | undefined,
+  opts: {
+    width: number;
+    height: number;
+    preset?: string;
+    look?: CaptionLook;
+    language?: string;
+    phraseStyle?: CaptionPhraseStyleId;
+    paddingPx?: number;
+  }
+): CaptionBounds | null {
+  const { width, height, look, language, paddingPx = 8 } = opts;
+  if (!words || words.length === 0 || width <= 0 || height <= 0) return null;
+
+  const active = words[0];
+  if (!active || !active.text) return null;
+
+  const preset = getCaptionPreset(opts.preset);
+  const resolvedPhraseStyle = words[0]?.phraseStyle ?? opts.phraseStyle;
+
+  if (isValidCaptionPhraseStyleId(resolvedPhraseStyle)) {
+    const fullText = words.map((w) => w.text).join(' ');
+    const { fontFamily, fontWeight } = resolveFontConfig(
+      preset,
+      look,
+      fullText,
+      language,
+      resolvedPhraseStyle
+    );
+    const baseFontPx = resolvePhraseBaseFontPx(height, preset);
+    const placement = resolveCaptionPlacement(width, height, preset, look);
+    const strokeRatio = resolveCaptionStrokeRatio(preset, look, resolvedPhraseStyle);
+    const content = computePhraseContentBounds({
+      ctx,
+      words,
+      phraseStyle: resolvedPhraseStyle,
+      width,
+      baseFontPx,
+      fontFamily,
+      fontWeight,
+      strokeRatio,
+      direction: detectTextDirection(fullText),
+    });
+    if (!content) return null;
+
+    const cos = placement.rotationRad === 0 ? 1 : Math.cos(placement.rotationRad);
+    const sin = placement.rotationRad === 0 ? 0 : Math.sin(placement.rotationRad);
+    const scaledX = content.localCenterX * placement.zoom;
+    const scaledY = content.localCenterY * placement.zoom;
+    const boxCx = placement.cx + scaledX * cos - scaledY * sin;
+    const boxCy = placement.cy + scaledX * sin + scaledY * cos;
+    const pad = Math.max(0, paddingPx);
+
+    return {
+      cx: boxCx,
+      cy: boxCy,
+      anchorCx: placement.cx,
+      anchorCy: placement.cy,
+      width: content.width * placement.zoom + pad * 2,
+      height: content.height * placement.zoom + pad * 2,
+      zoom: placement.zoom,
+      rotationRad: placement.rotationRad,
+      isPhrase: true,
+      phraseStyle: resolvedPhraseStyle,
+      baseYRatio: preset.yRatio,
+    };
+  }
+
+  const layout = computeCaptionLayoutInternal(
+    (fontCss, text) => {
+      ctx.font = fontCss;
+      return ctx.measureText(text);
+    },
+    active.text,
+    width,
+    height,
+    opts.preset,
+    look,
+    true,
+    language
+  );
+
+  return {
+    cx: layout.cx,
+    cy: layout.cy,
+    anchorCx: layout.cx,
+    anchorCy: layout.cy,
+    width: layout.boxW * layout.zoom,
+    height: layout.boxH * layout.zoom,
+    zoom: layout.zoom,
+    rotationRad: layout.rotationRad,
+    isPhrase: false,
+    baseYRatio: preset.yRatio,
+  };
+}
+
+/**
+ * Evaluates the active caption/phrase at `timeSec` via `evaluateCaptionsAt` (matching preview & export)
+ * and returns the exact adjust box bounds via `computeCaptionBounds`.
+ */
+export function computeCaptionBoundsForSpec(params: {
+  ctx: PhraseMeasureContext;
+  spec: VideoSpec;
+  timeSec: number;
+  width: number;
+  height: number;
+  language?: string;
+  paddingPx?: number;
+}): CaptionBounds | null {
+  const { ctx, spec, timeSec, width, height, language, paddingPx } = params;
+  const words = evaluateCaptionsAt(spec, timeSec);
+  if (!words || words.length === 0) return null;
+  return computeCaptionBounds(ctx, words, {
+    width,
+    height,
+    preset: spec.captions.stylePreset,
+    look: spec.captions.look,
+    language,
+    phraseStyle: spec.captions.phraseStyle,
+    paddingPx,
+  });
+}
+
 /**
  * Draws active caption word onto a 2D canvas context.
  * Defaults to clearing the canvas (`clear !== false`) for Preview overlay canvases;
@@ -843,19 +1021,8 @@ export function drawCaptions(
       language,
       resolvedPhraseStyle
     );
-    const baseFontPx = Math.max(10, height * preset.baseHeightRatio * PHRASE_FONT_SIZE_SCALE);
-    const dx = look?.dx !== undefined && Number.isFinite(look.dx) ? clamp(look.dx, -0.45, 0.45) : 0;
-    const dy = look?.dy !== undefined && Number.isFinite(look.dy) ? clamp(look.dy, -0.45, 0.45) : 0;
-    const cx = dx === 0 ? width * 0.5 : clamp(width * (0.5 + dx), width * 0.05, width * 0.95);
-    const cy =
-      dy === 0
-        ? height * preset.yRatio
-        : clamp(height * (preset.yRatio + dy), height * 0.05, height * 0.95);
-    const zoom =
-      look?.zoom !== undefined && Number.isFinite(look.zoom) ? clamp(look.zoom, 0.5, 2.0) : 1;
-    const rotateDeg =
-      look?.rotate !== undefined && Number.isFinite(look.rotate) ? clamp(look.rotate, -180, 180) : 0;
-    const rotationRad = rotateDeg === 0 ? 0 : (rotateDeg * Math.PI) / 180;
+    const baseFontPx = resolvePhraseBaseFontPx(height, preset);
+    const placement = resolveCaptionPlacement(width, height, preset, look);
     const strokeRatio = resolveCaptionStrokeRatio(preset, look, resolvedPhraseStyle);
     drawPhraseCaptions({
       ctx,
@@ -863,16 +1030,16 @@ export function drawCaptions(
       phraseStyle: resolvedPhraseStyle,
       width,
       height,
-      cx,
-      cy,
+      cx: placement.cx,
+      cy: placement.cy,
       baseFontPx,
       fontFamily,
       fontWeight,
       normalFillColor: preset.fillColor,
       strokeRatio,
       direction: detectTextDirection(fullText),
-      zoom,
-      rotationRad,
+      zoom: placement.zoom,
+      rotationRad: placement.rotationRad,
       look,
       popWindow: preset.popWindow,
       popStartScale: preset.popStartScale,

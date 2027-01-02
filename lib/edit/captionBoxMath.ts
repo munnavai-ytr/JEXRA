@@ -171,3 +171,60 @@ export function isCaptionBasicModified(look?: CaptionLook): boolean {
     (look.rotate !== undefined && Math.abs(look.rotate) >= 0.05)
   );
 }
+
+export const CAPTION_OVERLAY_TOUCH_SIZE_PX = 44;
+export const CAPTION_OVERLAY_CIRCLE_SIZE_PX = 28;
+export const CAPTION_OVERLAY_BUTTON_GAP_PX = 2;
+export const CAPTION_OVERLAY_CORNER_OFFSET_PX =
+  CAPTION_OVERLAY_CIRCLE_SIZE_PX * 0.5 + CAPTION_OVERLAY_BUTTON_GAP_PX;
+
+export interface CaptionOverlayButtonPositions {
+  reset: { x: number; y: number };
+  edit: { x: number; y: number };
+  transform: { x: number; y: number };
+}
+
+/**
+ * Places the three 28px button circles fully outside the caption adjust box corners
+ * (`14px` circle radius + `2px` gap beyond each edge along X and Y) while clamping each
+ * 44px touch target's center inside `[edgePad, stageSize - edgePad]` so buttons stay
+ * visible and tappable near video edges.
+ */
+export function computeCaptionOverlayButtonPositions(params: {
+  cx: number;
+  cy: number;
+  boxW: number;
+  boxH: number;
+  rotationRad: number;
+  stageW: number;
+  stageH: number;
+}): CaptionOverlayButtonPositions {
+  const { cx, cy, boxW, boxH, rotationRad, stageW, stageH } = params;
+  const halfW = Math.max(0, boxW) * 0.5;
+  const halfH = Math.max(0, boxH) * 0.5;
+  const offset = CAPTION_OVERLAY_CORNER_OFFSET_PX;
+
+  const cos = rotationRad === 0 ? 1 : Math.cos(rotationRad);
+  const sin = rotationRad === 0 ? 0 : Math.sin(rotationRad);
+  const touchHalf = CAPTION_OVERLAY_TOUCH_SIZE_PX * 0.5;
+  const padX = Math.min(touchHalf, Math.max(0, stageW * 0.5));
+  const padY = Math.min(touchHalf, Math.max(0, stageH * 0.5));
+  const maxX = Math.max(padX, stageW - padX);
+  const maxY = Math.max(padY, stageH - padY);
+
+  const place = (lx: number, ly: number): { x: number; y: number } => {
+    const rx = cx + lx * cos - ly * sin;
+    const ry = cy + lx * sin + ly * cos;
+    return {
+      x: clamp(rx, padX, maxX),
+      y: clamp(ry, padY, maxY),
+    };
+  };
+
+  return {
+    reset: place(-halfW - offset, -halfH - offset),
+    edit: place(halfW + offset, -halfH - offset),
+    transform: place(halfW + offset, halfH + offset),
+  };
+}
+
