@@ -31,7 +31,7 @@ test('planExport computes exact frame counts (30.2 s -> 906, 30.21 s -> 907 @ 30
   }
 });
 
-test('planExport clamps duration to 60 s and fps (< 27 -> 24, >= 27 -> 30)', () => {
+test('planExport clamps duration to 180 s and fps (< 27 -> 24, >= 27 -> 30)', () => {
   assert.equal(clampExportFps(24), 24);
   assert.equal(clampExportFps(25), 24);
   assert.equal(clampExportFps(26.9), 24);
@@ -39,10 +39,10 @@ test('planExport clamps duration to 60 s and fps (< 27 -> 24, >= 27 -> 30)', () 
   assert.equal(clampExportFps(60), 30);
   assert.equal(clampExportFps(Number.NaN), 30);
 
-  const clamped = planExport({ durationSec: 120, fps: 25, quality: 'medium' });
-  assert.equal(clamped.durationSec, 60);
+  const clamped = planExport({ durationSec: 240, fps: 25, quality: 'medium' });
+  assert.equal(clamped.durationSec, 180);
   assert.equal(clamped.fps, 24);
-  assert.equal(clamped.frames, 1440);
+  assert.equal(clamped.frames, 4320);
   assert.equal(clamped.width, 720);
   assert.equal(clamped.height, 1280);
   assert.equal(clamped.bitrate, 4_500_000);

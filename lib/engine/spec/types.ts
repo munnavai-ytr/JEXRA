@@ -45,6 +45,9 @@ export const SPEC_BOUNDS = {
   clipZoomMin: 1,
   clipZoomMax: 3,
   clipOffsetMax: 0.5,
+  editedTotalDurMax: 180,
+  speedMin: 0.25,
+  speedMax: 4,
 } as const;
 
 export const HEX_REGEX = /^#[0-9a-fA-F]{6}$/;
@@ -410,8 +413,8 @@ export const CaptionPhraseStyleSchema = z.enum(CAPTION_PHRASE_STYLE_IDS);
 
 export const CaptionWordSchema = z
   .object({
-    t0: FiniteNum.min(0).max(SPEC_BOUNDS.totalDurMax),
-    t1: FiniteNum.min(0).max(SPEC_BOUNDS.totalDurMax),
+    t0: FiniteNum.min(0).max(SPEC_BOUNDS.editedTotalDurMax),
+    t1: FiniteNum.min(0).max(SPEC_BOUNDS.editedTotalDurMax),
     text: z.string().min(1).max(40),
     brk: z.boolean().optional(),
     phraseStyle: CaptionPhraseStyleSchema.optional(),
@@ -564,6 +567,7 @@ export const EditClipSchema = z
     sceneId: z.string().min(1).max(64),
     in: FiniteNum.min(0).max(SPEC_BOUNDS.sceneDurMax),
     out: FiniteNum.min(0).max(SPEC_BOUNDS.sceneDurMax),
+    speed: FiniteNum.min(SPEC_BOUNDS.speedMin).max(SPEC_BOUNDS.speedMax).optional(),
     transition: TransitionInSchema.optional(),
     keys: z.array(EditClipKeySchema).max(ENGINE_LIMITS.keysPerClip).optional(),
   })
@@ -576,6 +580,40 @@ export const EditVoiceClipSchema = z
     out: FiniteNum.min(0).max(3600),
     at: FiniteNum.min(0).max(3600),
     lane: z.union([z.literal(0), z.literal(1)]).optional(),
+    speed: FiniteNum.min(SPEC_BOUNDS.speedMin).max(SPEC_BOUNDS.speedMax).optional(),
+    changePitch: z.boolean().optional(),
+  })
+  .strict();
+
+export const EditSpeedBaselineClipSchema = z
+  .object({
+    id: z.string().min(1).max(64),
+    speed: FiniteNum.min(SPEC_BOUNDS.speedMin).max(SPEC_BOUNDS.speedMax).optional(),
+  })
+  .strict();
+
+export const EditSpeedBaselineVoiceClipSchema = z
+  .object({
+    id: z.string().min(1).max(64),
+    at: FiniteNum.min(0).max(3600),
+    speed: FiniteNum.min(SPEC_BOUNDS.speedMin).max(SPEC_BOUNDS.speedMax).optional(),
+    changePitch: z.boolean().optional(),
+  })
+  .strict();
+
+export const EditSpeedBaselineWordSchema = z
+  .object({
+    t0: FiniteNum.min(0).max(SPEC_BOUNDS.editedTotalDurMax),
+    t1: FiniteNum.min(0).max(SPEC_BOUNDS.editedTotalDurMax),
+  })
+  .strict();
+
+export const EditSpeedBaselineSchema = z
+  .object({
+    clips: z.array(EditSpeedBaselineClipSchema).max(ENGINE_LIMITS.editClips).optional(),
+    voiceClips: z.array(EditSpeedBaselineVoiceClipSchema).max(ENGINE_LIMITS.voiceClips).optional(),
+    captions: z.array(EditSpeedBaselineWordSchema).max(ENGINE_LIMITS.captionWords).optional(),
+    voiceOffsetSec: FiniteNum.min(-10).max(SPEC_BOUNDS.totalDurMax).optional(),
   })
   .strict();
 
@@ -583,6 +621,8 @@ export const EditSchema = z
   .object({
     clips: z.array(EditClipSchema).max(ENGINE_LIMITS.editClips).optional(),
     voiceClips: z.array(EditVoiceClipSchema).max(ENGINE_LIMITS.voiceClips).optional(),
+    globalSpeed: FiniteNum.min(SPEC_BOUNDS.speedMin).max(SPEC_BOUNDS.speedMax).optional(),
+    speedBaseline: EditSpeedBaselineSchema.optional(),
   })
   .strict();
 
@@ -694,5 +734,6 @@ export type SpecPalette = z.infer<typeof PaletteSchema>;
 export type EditClipKey = z.infer<typeof EditClipKeySchema>;
 export type EditClip = z.infer<typeof EditClipSchema>;
 export type EditVoiceClip = z.infer<typeof EditVoiceClipSchema>;
+export type EditSpeedBaseline = z.infer<typeof EditSpeedBaselineSchema>;
 export type EditSpec = z.infer<typeof EditSchema>;
 export type VideoSpec = z.infer<typeof VideoSpecSchema>;

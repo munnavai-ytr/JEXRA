@@ -9,6 +9,7 @@ import {
 } from '../spec/types';
 import { clamp, roundNum } from '../util/rng';
 import { ease } from './ease';
+import { getClipOutputDuration, normalizeClipSpeed } from './speed';
 
 export interface FrameView {
   zoom: number;
@@ -22,6 +23,7 @@ export interface ResolvedClip {
   sceneIndex: number;
   in: number;
   out: number;
+  speed: number;
   dur: number;
   start: number;
   end: number;
@@ -170,8 +172,9 @@ export function resolveClips(spec: VideoSpec): ResolvedClip[] | null {
     if (!span) continue;
 
     const [clipIn, clipOut] = span;
-    const dur = roundNum(clipOut - clipIn, 4);
-    if (dur < SPEC_BOUNDS.clipDurMin - EPSILON) continue;
+    const clipSpeed = normalizeClipSpeed(clip.speed);
+    const dur = roundNum(getClipOutputDuration(clipIn, clipOut, clipSpeed), 4);
+    if (dur <= EPSILON) continue;
 
     used.push([clipIn, clipOut]);
     usedByScene.set(clip.sceneId, used);
@@ -192,6 +195,7 @@ export function resolveClips(spec: VideoSpec): ResolvedClip[] | null {
       sceneIndex: info.sceneIndex,
       in: clipIn,
       out: clipOut,
+      speed: clipSpeed,
       dur,
       start,
       end,

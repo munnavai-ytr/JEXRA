@@ -1,5 +1,10 @@
 import {
   ENGINE_LIMITS,
+  getClipOutputDuration,
+  getClipSourceDuration,
+  isDefaultSpeed,
+  normalizeClipSpeed,
+  outputToSourceTime,
   SPEC_BOUNDS,
   type EditSpec,
   type EditVoiceClip,
@@ -34,6 +39,7 @@ export interface VoiceClipTrimBounds {
   curOut: number;
   curAt: number;
   dur: number;
+  speed: number;
 }
 
 export interface VoiceClipMoveBounds {
@@ -72,9 +78,16 @@ export function filterVoiceClipsByLane(
 }
 
 function cloneVoiceClip(v: EditVoiceClip): EditVoiceClip {
-  return v.lane === 1
-    ? { id: v.id, in: v.in, out: v.out, at: v.at, lane: 1 }
-    : { id: v.id, in: v.in, out: v.out, at: v.at };
+  const speed = normalizeClipSpeed(v.speed);
+  return {
+    id: v.id,
+    in: v.in,
+    out: v.out,
+    at: v.at,
+    ...(v.lane === 1 ? { lane: 1 as const } : {}),
+    ...(!isDefaultSpeed(speed) ? { speed } : {}),
+    ...(v.changePitch ? { changePitch: true } : {}),
+  };
 }
 
 function buildEditWithVoiceClips(
@@ -92,6 +105,8 @@ function buildEditWithVoiceClips(
         }
       : {}),
     voiceClips: nextVoiceClips,
+    ...(spec.edit?.globalSpeed !== undefined ? { globalSpeed: spec.edit.globalSpeed } : {}),
+    ...(spec.edit?.speedBaseline !== undefined ? { speedBaseline: spec.edit.speedBaseline } : {}),
   };
 }
 
@@ -168,7 +183,7 @@ export function resolveVoicePieceAtTime(
   let nextPieceStartSec: number | null = null;
   for (let i = 0; i < pieces.length; i += 1) {
     const p = pieces[i];
-    const dur = p.out - p.in;
+    const dur = getClipOutputDuration(p.in, p.out, p.speed);
     if (dur <= EPSILON) continue;
     const startSec = p.at + safeOff;
     const endSec = startSec + dur;
@@ -177,7 +192,11 @@ export function resolveVoicePieceAtTime(
       return {
         piece: p,
         pieceIndex: i,
-        audioTimeSec: clampNum(p.in + local, p.in, p.out),
+        audioTimeSec: clampNum(
+          outputToSourceTime(startSec, p.in, p.speed, startSec + local),
+          p.in,
+          p.out
+        ),
         startSec,
         endSec,
         nextPieceStartSec:
@@ -220,11 +239,18 @@ export function canSplitVoiceClip(
     return { ok: false, hint: 'Select a voice piece to split.' };
   }
   const offset = spec.audio.voice.offsetSec;
+  const speed = normalizeClipSpeed(target.speed);
   const start = target.at + offset;
-  const dur = target.out - target.in;
+  const dur = getClipOutputDuration(target.in, target.out, speed);
   const within = playheadTimeSec - start;
-  const minDur = MIN_VOICE_CLIP_SEC - EPSILON;
-  if (within < minDur || dur - within < minDur) {
+  const cutIn = outputToSourceTime(start, target.in, speed, playheadTimeSec);
+  const minSrcDur = MIN_VOICE_CLIP_SEC - EPSILON;
+  if (
+    within <= EPSILON ||
+    dur - within <= EPSILON ||
+    cutIn - target.in < minSrcDur ||
+    target.out - cutIn < minSrcDur
+  ) {
     return {
       ok: false,
       hint: 'Move the playhead inside the piece to leave at least 0.2s on each side.',
@@ -247,18 +273,16 @@ export function splitVoiceClipAtTime(
   if (idx < 0) return null;
 
   const target = pieces[idx];
+  const speed = normalizeClipSpeed(target.speed);
   const offset = spec.audio.voice.offsetSec;
   const start = target.at + offset;
-  const leftDur = round4(playheadTimeSec - start);
-  const rightDur = round4(target.out - target.in - leftDur);
-  if (
-    leftDur < MIN_VOICE_CLIP_SEC - EPSILON ||
-    rightDur < MIN_VOICE_CLIP_SEC - EPSILON
-  ) {
+  const outDur = getClipOutputDuration(target.in, target.out, speed);
+  const leftOutDur = round4(playheadTimeSec - start);
+  if (leftOutDur <= EPSILON || outDur - leftOutDur <= EPSILON) {
     return null;
   }
 
-  const cutIn = round4(target.in + leftDur);
+  const cutIn = round4(outputToSourceTime(start, target.in, speed, playheadTimeSec));
   if (
     cutIn - target.in < MIN_VOICE_CLIP_SEC - EPSILON ||
     target.out - cutIn < MIN_VOICE_CLIP_SEC - EPSILON
@@ -267,21 +291,25 @@ export function splitVoiceClipAtTime(
   }
 
   const targetLane = getVoiceClipLane(target);
-  const laneField = targetLane === 1 ? { lane: 1 as const } : {};
+  const extraFields = {
+    ...(targetLane === 1 ? { lane: 1 as const } : {}),
+    ...(!isDefaultSpeed(speed) ? { speed } : {}),
+    ...(target.changePitch ? { changePitch: true } : {}),
+  };
   const rightId = makeUniqueVoiceClipId(pieces);
   const leftPiece: EditVoiceClip = {
     id: target.id,
     in: target.in,
     out: cutIn,
     at: target.at,
-    ...laneField,
+    ...extraFields,
   };
   const rightPiece: EditVoiceClip = {
     id: rightId,
     in: cutIn,
     out: target.out,
-    at: round4(target.at + leftDur),
-    ...laneField,
+    at: round4(target.at + getClipOutputDuration(target.in, cutIn, speed)),
+    ...extraFields,
   };
 
   const nextPieces = [
@@ -351,20 +379,23 @@ export function getVoiceClipTrimBounds(
   // Trimming the left edge shifts `at` by `(nextIn - curIn)` so remaining audio stays synced.
   // So `nextIn >= curIn - curAt` keeps `at >= 0`, and if there is a previous piece ending at `prevEnd`
   // in the same lane, `nextIn >= curIn - (curAt - prevEnd)` prevents overlap.
+  const speed = normalizeClipSpeed(target.speed);
   let minAtAllowed = 0;
   if (laneIdx > 0) {
     const prev = sameLanePieces[laneIdx - 1];
-    minAtAllowed = Math.max(0, prev.at + (prev.out - prev.in));
+    minAtAllowed = Math.max(0, prev.at + getClipOutputDuration(prev.in, prev.out, prev.speed));
   }
-  const minInFromTimeline = target.in - (target.at - minAtAllowed);
+  const minInFromTimeline =
+    target.in - getClipSourceDuration(target.at - minAtAllowed, speed);
   const minIn = round4(clampNum(Math.max(0, minInFromTimeline), 0, target.out));
 
-  // Trimming the right edge keeps `at` fixed, ending at `at + (nextOut - curIn)`.
-  // If there is a next piece in the same lane starting at `next.at`, clamp `maxOut`.
   let maxOutFromTimeline = fileDur;
   if (laneIdx >= 0 && laneIdx + 1 < sameLanePieces.length) {
     const next = sameLanePieces[laneIdx + 1];
-    maxOutFromTimeline = Math.min(fileDur, target.in + (next.at - target.at));
+    maxOutFromTimeline = Math.min(
+      fileDur,
+      target.in + getClipSourceDuration(next.at - target.at, speed)
+    );
   }
   const maxOut = round4(clampNum(maxOutFromTimeline, target.in, fileDur));
 
@@ -375,7 +406,8 @@ export function getVoiceClipTrimBounds(
     curIn: round4(target.in),
     curOut: round4(target.out),
     curAt: round4(target.at),
-    dur: round4(target.out - target.in),
+    dur: round4(getClipOutputDuration(target.in, target.out, speed)),
+    speed,
   };
 }
 
@@ -426,7 +458,12 @@ export function trimVoiceClipRange(
   const idx = pieces.findIndex((p) => p.id === voiceClipId);
   if (idx < 0) return null;
 
-  const nextAt = Math.max(0, round4(bounds.curAt + (clampedIn - bounds.curIn)));
+  const speed = normalizeClipSpeed(bounds.speed);
+  const deltaOut =
+    clampedIn >= bounds.curIn
+      ? getClipOutputDuration(bounds.curIn, clampedIn, speed)
+      : -getClipOutputDuration(clampedIn, bounds.curIn, speed);
+  const nextAt = Math.max(0, round4(bounds.curAt + deltaOut));
   const nextPieces = pieces.map((p, i) =>
     i === idx
       ? {
@@ -435,6 +472,8 @@ export function trimVoiceClipRange(
           out: clampedOut,
           at: nextAt,
           ...(p.lane === 1 ? { lane: 1 as const } : {}),
+          ...(!isDefaultSpeed(p.speed) ? { speed: normalizeClipSpeed(p.speed) } : {}),
+          ...(p.changePitch ? { changePitch: true } : {}),
         }
       : p
   );
@@ -491,7 +530,7 @@ export function resolveNearestFreeAtForLane(
 
   for (const b of blockers) {
     testGap(cursor, b.at);
-    cursor = Math.max(cursor, b.at + (b.out - b.in));
+    cursor = Math.max(cursor, b.at + getClipOutputDuration(b.in, b.out, b.speed));
   }
   testGap(cursor, safeMax);
 
@@ -518,14 +557,18 @@ export function getVoiceClipMoveBounds(
   const sameLanePieces = pieces.filter((p) => getVoiceClipLane(p) === targetLane);
   const laneIdx = sameLanePieces.findIndex((p) => p.id === voiceClipId);
 
-  const dur = round4(target.out - target.in);
+  const dur = round4(getClipOutputDuration(target.in, target.out, target.speed));
   const minAt =
     laneIdx > 0
       ? round4(
           Math.max(
             0,
             sameLanePieces[laneIdx - 1].at +
-              (sameLanePieces[laneIdx - 1].out - sameLanePieces[laneIdx - 1].in)
+              getClipOutputDuration(
+                sameLanePieces[laneIdx - 1].in,
+                sameLanePieces[laneIdx - 1].out,
+                sameLanePieces[laneIdx - 1].speed
+              )
           )
         )
       : 0;
@@ -561,7 +604,7 @@ export function moveVoiceClipAtTime(
   const target = pieces[idx];
   const currentLane = getVoiceClipLane(target);
   const targetLane: VoiceLane = nextLane === 1 ? 1 : nextLane === 0 ? 0 : currentLane;
-  const dur = round4(target.out - target.in);
+  const dur = round4(getClipOutputDuration(target.in, target.out, target.speed));
 
   let resolvedAt: number | null = null;
   if (targetLane === currentLane) {
@@ -599,9 +642,16 @@ export function moveVoiceClipAtTime(
   const nextPieces = pieces
     .map((p, i) => {
       if (i !== idx) return p;
-      return targetLane === 1
-        ? { id: p.id, in: p.in, out: p.out, at: resolvedAt, lane: 1 as const }
-        : { id: p.id, in: p.in, out: p.out, at: resolvedAt };
+      const pSpeed = normalizeClipSpeed(p.speed);
+      return {
+        id: p.id,
+        in: p.in,
+        out: p.out,
+        at: resolvedAt,
+        ...(targetLane === 1 ? { lane: 1 as const } : {}),
+        ...(!isDefaultSpeed(pSpeed) ? { speed: pSpeed } : {}),
+        ...(p.changePitch ? { changePitch: true } : {}),
+      };
     })
     .sort((a, b) => a.at - b.at || a.in - b.in || getVoiceClipLane(a) - getVoiceClipLane(b));
 

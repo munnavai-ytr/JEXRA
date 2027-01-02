@@ -146,6 +146,12 @@ interface PreviewStepProps {
   ) => void;
   onApplyClipOps: (op: ClipOp) => ClipOpResult | null;
   onApplyVoiceClipOp?: (op: VoiceClipOp, maxTimelineSec: number, voiceDurationSec?: number) => VoiceClipOpResult | null;
+  onApplySpeedOp?: (
+    op:
+      | { kind: 'video'; clipId: string; speed: number }
+      | { kind: 'voice'; voiceClipId: string; speed: number; changePitch?: boolean; voiceDurationSec?: number }
+      | { kind: 'all'; speed: number; changePitch?: boolean; voiceDurationSec?: number }
+  ) => import('@/lib/editor/speedOps').SpeedOpResult | null;
   onBeforeExport?: () => void | Promise<void>;
   onCloseChangeSheet: () => void;
   onCancelChangeSheet: () => void;
@@ -258,6 +264,7 @@ export function PreviewStep({
   onApplyCaptionOps,
   onApplyClipOps,
   onApplyVoiceClipOp,
+  onApplySpeedOp,
   onBeforeExport,
   onCloseChangeSheet,
   onCancelChangeSheet,
@@ -1111,6 +1118,7 @@ export function PreviewStep({
           onApplyCaptionOps={onApplyCaptionOps}
           onApplyClipOps={onApplyClipOps}
           onApplyVoiceClipOp={onApplyVoiceClipOp}
+          onApplySpeedOp={onApplySpeedOp}
           onVoiceSyncChange={onVoiceSyncChange}
           onVoiceFadeChange={onVoiceFadeChange}
           onRemoveVoice={onRemoveVoice}

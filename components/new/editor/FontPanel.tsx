@@ -319,7 +319,7 @@ export function FontPanel({
         <div
           role="tablist"
           aria-label="Font categories"
-          className="flex-1 min-w-0 flex items-center justify-start gap-1 overflow-x-auto jx-ai-ideas-scroll"
+          className="flex-1 min-w-0 flex items-center justify-start gap-0.5 overflow-x-auto overscroll-x-contain touch-pan-x scroll-pl-1 scroll-pr-3 pr-3 jx-ai-ideas-scroll"
         >
           {CATEGORY_TABS.map((tab) => {
             const selected = category === tab;
@@ -330,8 +330,15 @@ export function FontPanel({
                 role="tab"
                 aria-selected={selected}
                 disabled={disabled}
-                onClick={() => setCategory(tab)}
-                className={`min-h-[44px] px-2.5 text-[13px] font-semibold whitespace-nowrap shrink-0 disabled:opacity-40 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                onClick={(e) => {
+                  setCategory(tab);
+                  e.currentTarget.scrollIntoView?.({
+                    behavior: 'smooth',
+                    block: 'nearest',
+                    inline: 'nearest',
+                  });
+                }}
+                className={`min-h-[44px] px-2 text-[13px] font-semibold whitespace-nowrap shrink-0 disabled:opacity-40 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
                   selected ? 'text-[var(--jx-text)]' : 'text-[var(--jx-text-3)]'
                 }`}
               >

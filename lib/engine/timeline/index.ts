@@ -36,6 +36,25 @@ export type {
 } from './captionPhrases';
 export { resolveClips, getOutputDurationSec, initClips, evaluateClipView } from './clips';
 export type { ResolvedClip, FrameView } from './clips';
+export {
+  MIN_CLIP_SPEED,
+  MAX_CLIP_SPEED,
+  DEFAULT_CLIP_SPEED,
+  MAX_EDITED_VIDEO_SEC,
+  SPEED_TOO_LONG_MESSAGE,
+  SPEED_QUICK_CHIPS,
+  SPEED_SNAP_TOLERANCE,
+  normalizeClipSpeed,
+  isDefaultSpeed,
+  formatSpeedBadge,
+  getClipOutputDuration,
+  getClipSourceDuration,
+  outputToSourceTime,
+  sourceToOutputTime,
+  mapOutputTimeInClip,
+  speedToSlider,
+  sliderToSpeed,
+} from './speed';
 export type {
   SceneLayoutResult,
   LocatedTime,

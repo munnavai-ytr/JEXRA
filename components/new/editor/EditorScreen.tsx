@@ -6,7 +6,9 @@ import { DiamondPlus, Film, Loader2, Pause, Play, Redo2, Sparkles, Undo2, X } fr
 import {
   evaluateCaptionsAt,
   evaluateClipView,
+  getClipOutputDuration,
   initClips,
+  MAX_EDITED_VIDEO_SEC,
   type CaptionLook,
   type FrameState,
   type FrameView,
@@ -59,7 +61,9 @@ import { EditorTimeline, type EditorTimelineHandle } from './EditorTimeline';
 import { EditorToolbar } from './EditorToolbar';
 import { EditorTopBar } from './EditorTopBar';
 import { KeyframePanel } from './KeyframePanel';
+import { previewSpeedDuration, type SpeedOpResult } from '@/lib/editor/speedOps';
 import { SelectionBox } from './SelectionBox';
+import { SpeedSheet } from './SpeedSheet';
 import { TransitionSheet } from './TransitionSheet';
 import { VoiceToolBar, type VoiceToolId } from './VoiceToolBar';
 import { VoiceToolPanel } from './VoiceToolPanel';
@@ -139,6 +143,12 @@ interface EditorScreenProps {
   ) => void;
   onApplyClipOps: (op: ClipOp) => ClipOpResult | null;
   onApplyVoiceClipOp?: (op: VoiceClipOp, maxTimelineSec: number, voiceDurationSec?: number) => VoiceClipOpResult | null;
+  onApplySpeedOp?: (
+    op:
+      | { kind: 'video'; clipId: string; speed: number }
+      | { kind: 'voice'; voiceClipId: string; speed: number; changePitch?: boolean; voiceDurationSec?: number }
+      | { kind: 'all'; speed: number; changePitch?: boolean; voiceDurationSec?: number }
+  ) => SpeedOpResult | null;
   onVoiceSyncChange: (offsetSec: number, gain: number, persistNow?: boolean) => void;
   onVoiceFadeChange: (fadeInSec: number, fadeOutSec: number, persistNow?: boolean) => void;
   onRemoveVoice: () => void;
@@ -219,6 +229,7 @@ export function EditorScreen({
   onApplyCaptionOps,
   onApplyClipOps,
   onApplyVoiceClipOp,
+  onApplySpeedOp,
   onVoiceSyncChange,
   onVoiceFadeChange,
   onRemoveVoice,
@@ -278,6 +289,11 @@ export function EditorScreen({
   const [selectedSceneIndex, setSelectedSceneIndex] = useState(activeSceneIndex);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [transitionClipId, setTransitionClipId] = useState<string | null>(null);
+  const [speedSheetTarget, setSpeedSheetTarget] = useState<
+    { kind: 'video'; id: string } | { kind: 'voice'; id: string } | null
+  >(null);
+  const [speedApplyToAll, setSpeedApplyToAll] = useState<boolean>(false);
+  const [speedError, setSpeedError] = useState<string | null>(null);
   const [keyframeOpen, setKeyframeOpen] = useState<boolean>(false);
   const [keyframeLocalT, setKeyframeLocalT] = useState<number | null>(null);
   const [keyDraft, setKeyDraft] = useState<FrameView | null>(null);
@@ -476,6 +492,63 @@ export function EditorScreen({
         : null,
     [selectedVoiceClipId, hasVoice, voicePieces]
   );
+  const editedVideoDurationSec = useMemo(
+    () => effectiveClips.reduce((sum, c) => sum + c.dur, 0),
+    [effectiveClips]
+  );
+  const maxVoiceTimelineSec = useMemo(() => {
+    const voiceEnd = voicePieces.reduce(
+      (m, p) => Math.max(m, p.at + getClipOutputDuration(p.in, p.out, p.speed)),
+      0
+    );
+    return Math.min(
+      MAX_EDITED_VIDEO_SEC,
+      Math.max(editedVideoDurationSec, baseDurationSec, effectiveVoiceFileDur, voiceEnd)
+    );
+  }, [editedVideoDurationSec, baseDurationSec, effectiveVoiceFileDur, voicePieces]);
+  const activeSpeedTarget = useMemo(() => {
+    if (!speedSheetTarget) return null;
+    if (speedSheetTarget.kind === 'video') {
+      if (toolBarMode !== 'main' || !selectedClip || selectedClip.id !== speedSheetTarget.id) {
+        return null;
+      }
+      const clip = effectiveClips.find((c) => c.id === speedSheetTarget.id);
+      if (!clip) return null;
+      return {
+        kind: 'video' as const,
+        id: clip.id,
+        speed: clip.speed ?? 1,
+        changePitch: false,
+        sourceDur: Math.max(0.05, clip.out - clip.in),
+        outputDur: clip.dur,
+      };
+    }
+    if (
+      toolBarMode !== 'voice' ||
+      !validSelectedVoiceClip ||
+      validSelectedVoiceClip.id !== speedSheetTarget.id
+    ) {
+      return null;
+    }
+    const piece = voicePieces.find((p) => p.id === speedSheetTarget.id);
+    if (!piece) return null;
+    const outDur = getClipOutputDuration(piece.in, piece.out, piece.speed);
+    return {
+      kind: 'voice' as const,
+      id: piece.id,
+      speed: piece.speed ?? 1,
+      changePitch: Boolean(piece.changePitch),
+      sourceDur: Math.max(0.05, piece.out - piece.in),
+      outputDur: outDur,
+    };
+  }, [
+    speedSheetTarget,
+    toolBarMode,
+    selectedClip,
+    validSelectedVoiceClip,
+    effectiveClips,
+    voicePieces,
+  ]);
   const splitVoiceCheck = useMemo(
     () =>
       validSelectedVoiceClip
@@ -1655,6 +1728,8 @@ export function EditorScreen({
                 clearVoiceHint();
                 setSelectedVoiceClipId(null);
                 setActiveVoiceTool(null);
+                setSpeedSheetTarget(null);
+                setSpeedError(null);
                 setToolBarMode('main');
               }}
               onTrimVoiceClip={(voiceClipId, nextIn, nextOut) => {
@@ -1662,7 +1737,7 @@ export function EditorScreen({
                 clearVoiceHint();
                 const res = onApplyVoiceClipOp(
                   { kind: 'trim', voiceClipId, in: nextIn, out: nextOut },
-                  Math.max(baseDurationSec, effectiveVoiceFileDur),
+                  maxVoiceTimelineSec,
                   effectiveVoiceFileDur
                 );
                 return Boolean(res);
@@ -1677,7 +1752,7 @@ export function EditorScreen({
                     at: nextAt,
                     ...(nextLane !== undefined ? { lane: nextLane } : {}),
                   },
-                  Math.max(baseDurationSec, effectiveVoiceFileDur),
+                  maxVoiceTimelineSec,
                   effectiveVoiceFileDur
                 );
                 return Boolean(res);
@@ -1794,9 +1869,15 @@ export function EditorScreen({
                   transitionTargetClip !== null &&
                   transitionTargetClip.id === selectedClip.id
                 }
+                speedActive={
+                  speedSheetTarget?.kind === 'video' &&
+                  speedSheetTarget.id === selectedClip.id
+                }
                 onBack={() => {
                   setSelectedClipId(null);
                   setTransitionClipId(null);
+                  setSpeedSheetTarget(null);
+                  setSpeedError(null);
                   setKeyframeOpen(false);
                   setKeyframeLocalT(null);
                   setKeyDraft(null);
@@ -1815,9 +1896,21 @@ export function EditorScreen({
                     setSelectedClipId(res.selectedClipId);
                   }
                 }}
+                onOpenSpeed={() => {
+                  if (busy || !selectedClip) return;
+                  handleTimelinePauseRequest();
+                  setTransitionClipId(null);
+                  setKeyframeOpen(false);
+                  setKeyframeLocalT(null);
+                  setKeyDraft(null);
+                  setSpeedError(null);
+                  setSpeedSheetTarget({ kind: 'video', id: selectedClip.id });
+                }}
                 onOpenTransition={() => {
                   if (busy || !selectedClip || selectedClipIndex <= 0) return;
                   handleTimelinePauseRequest();
+                  setSpeedSheetTarget(null);
+                  setSpeedError(null);
                   setKeyframeOpen(false);
                   setKeyframeLocalT(null);
                   setKeyDraft(null);
@@ -2048,16 +2141,33 @@ export function EditorScreen({
               canSplit={splitVoiceCheck.ok}
               splitHint={splitVoiceCheck.ok ? undefined : splitVoiceCheck.hint}
               activeTool={effectiveVoiceTool}
+              speedActive={
+                speedSheetTarget?.kind === 'voice' &&
+                validSelectedVoiceClip !== null &&
+                speedSheetTarget.id === validSelectedVoiceClip.id
+              }
               disabled={busy}
               onBack={() => {
                 clearVoiceHint();
                 setSelectedVoiceClipId(null);
                 setActiveVoiceTool(null);
+                setSpeedSheetTarget(null);
+                setSpeedError(null);
                 setToolBarMode('main');
               }}
               onSelectTool={(nextTool) => {
                 clearVoiceHint();
+                setSpeedSheetTarget(null);
+                setSpeedError(null);
                 setActiveVoiceTool((cur) => (cur === nextTool ? null : nextTool));
+              }}
+              onOpenSpeed={() => {
+                if (busy || !validSelectedVoiceClip) return;
+                handleTimelinePauseRequest();
+                clearVoiceHint();
+                setActiveVoiceTool(null);
+                setSpeedError(null);
+                setSpeedSheetTarget({ kind: 'voice', id: validSelectedVoiceClip.id });
               }}
               onSplit={() => {
                 if (busy || !validSelectedVoiceClip || !onApplyVoiceClipOp) return;
@@ -2078,7 +2188,7 @@ export function EditorScreen({
                     voiceClipId: validSelectedVoiceClip.id,
                     playheadTimeSec: liveTimeRef.current,
                   },
-                  Math.max(baseDurationSec, effectiveVoiceFileDur),
+                  maxVoiceTimelineSec,
                   effectiveVoiceFileDur
                 );
                 if (res && res.selectedVoiceClipId) {
@@ -2094,9 +2204,11 @@ export function EditorScreen({
                 const delId = validSelectedVoiceClip.id;
                 setSelectedVoiceClipId(null);
                 setActiveVoiceTool(null);
+                setSpeedSheetTarget(null);
+                setSpeedError(null);
                 onApplyVoiceClipOp(
                   { kind: 'delete', voiceClipId: delId },
-                  Math.max(baseDurationSec, effectiveVoiceFileDur),
+                  maxVoiceTimelineSec,
                   effectiveVoiceFileDur
                 );
               }}
@@ -2105,9 +2217,11 @@ export function EditorScreen({
                 clearVoiceHint();
                 setSelectedVoiceClipId(null);
                 setActiveVoiceTool(null);
+                setSpeedSheetTarget(null);
+                setSpeedError(null);
                 onApplyVoiceClipOp(
                   { kind: 'reset_voice' },
-                  Math.max(baseDurationSec, effectiveVoiceFileDur),
+                  maxVoiceTimelineSec,
                   effectiveVoiceFileDur
                 );
               }}
@@ -2124,6 +2238,72 @@ export function EditorScreen({
             onSelectType={handleSelectTransitionType}
             onApplyToAll={handleApplyTransitionToAll}
             onClose={() => setTransitionClipId(null)}
+          />
+          <SpeedSheet
+            open={activeSpeedTarget !== null}
+            kind={activeSpeedTarget?.kind ?? 'video'}
+            currentSpeed={
+              speedApplyToAll
+                ? spec.edit?.globalSpeed ?? 1
+                : activeSpeedTarget?.speed ?? 1
+            }
+            currentChangePitch={activeSpeedTarget?.changePitch ?? false}
+            applyToAll={speedApplyToAll}
+            baseDurationSec={
+              speedApplyToAll
+                ? editedVideoDurationSec
+                : activeSpeedTarget?.outputDur ?? 0
+            }
+            computeProjectedDuration={(nextSpeed, applyAll) => {
+              if (!activeSpeedTarget) return 0;
+              return previewSpeedDuration({
+                clipSourceDurSec: activeSpeedTarget.sourceDur,
+                currentSpeed: activeSpeedTarget.speed,
+                nextSpeed,
+                totalDurationSec: editedVideoDurationSec,
+                applyToAll: applyAll,
+                globalSpeedBaseline: spec.edit?.globalSpeed ?? 1,
+              }).afterSec;
+            }}
+            processingAudio={voicePreparing}
+            error={speedError}
+            disabled={busy}
+            onToggleApplyToAll={(next) => {
+              setSpeedApplyToAll(next);
+              setSpeedError(null);
+            }}
+            onCommit={({ speed, changePitch, applyAll }) => {
+              if (!activeSpeedTarget || !onApplySpeedOp) return;
+              const res = applyAll
+                ? onApplySpeedOp({
+                    kind: 'all',
+                    speed,
+                    changePitch: activeSpeedTarget.kind === 'voice' ? changePitch : undefined,
+                    voiceDurationSec: effectiveVoiceFileDur,
+                  })
+                : activeSpeedTarget.kind === 'video'
+                  ? onApplySpeedOp({
+                      kind: 'video',
+                      clipId: activeSpeedTarget.id,
+                      speed,
+                    })
+                  : onApplySpeedOp({
+                      kind: 'voice',
+                      voiceClipId: activeSpeedTarget.id,
+                      speed,
+                      changePitch,
+                      voiceDurationSec: effectiveVoiceFileDur,
+                    });
+              if (res && !res.ok) {
+                setSpeedError(res.error);
+              } else {
+                setSpeedError(null);
+              }
+            }}
+            onClose={() => {
+              setSpeedSheetTarget(null);
+              setSpeedError(null);
+            }}
           />
         </>
       )}

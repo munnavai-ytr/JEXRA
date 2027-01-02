@@ -758,6 +758,11 @@ export function VideoPreviewPlayer({
       const latest = mixParamsRef.current;
       if (!latest.voiceUrl || latest.voiceClips === undefined) return;
 
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 0);
+      });
+      if (cancelled || !mountedRef.current) return;
+
       const mixed = buildEditedVoiceMixSamples(decodedSamples, {
         voiceClips: latest.voiceClips,
         offsetSec: latest.offsetSec,
@@ -765,6 +770,7 @@ export function VideoPreviewPlayer({
         fadeInSec: latest.fadeInSec,
         fadeOutSec: latest.fadeOutSec,
         sampleRate: PREVIEW_MIX_SAMPLE_RATE,
+        cacheKeyPrefix: srcUrl,
       });
       const blob = encodeWavPcm16Blob(mixed, PREVIEW_MIX_SAMPLE_RATE);
       const blobUrl = URL.createObjectURL(blob);

@@ -14,6 +14,7 @@ import { clamp, isHexColor, roundNum, type Vec3 } from '../util/rng';
 import { applyBehaviors } from './behaviors';
 import { getPhrasesForSpec } from './captionPhrases';
 import { evaluateClipView, resolveClips, type FrameView } from './clips';
+import { outputToSourceTime } from './speed';
 import {
   evalNumAnim,
   evalScaleAnim,
@@ -77,7 +78,11 @@ export function locateTime(spec: VideoSpec, rawT: number): LocatedTime {
 
     const clip = clips[clipIdx];
     const withinClip = clamp(t - clip.start, 0, clip.dur);
-    const local = clamp(clip.in + withinClip, clip.in, clip.out);
+    const local = clamp(
+      outputToSourceTime(clip.start, clip.in, clip.speed, clip.start + withinClip),
+      clip.in,
+      clip.out
+    );
     const view = evaluateClipView(clip.keys, local);
     const tr = clip.transition;
 

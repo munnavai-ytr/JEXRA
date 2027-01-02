@@ -1,3 +1,10 @@
+import { stretchAudioClip } from './timeStretch';
+import {
+  getClipOutputDuration,
+  isDefaultSpeed,
+  normalizeClipSpeed,
+} from '@/lib/engine/timeline/speed';
+
 export const AUDIO_HARD_LIMIT = 0.98;
 
 /**
@@ -93,7 +100,12 @@ export interface VoiceMixPiece {
   out: number;
   at: number;
   lane?: 0 | 1;
+  speed?: number;
+  changePitch?: boolean;
 }
+
+/** Generic alias so future sound effects can reuse the exact same mixing & stretch pipeline. */
+export type AudioMixPiece = VoiceMixPiece;
 
 /**
  * Places edited voice pieces onto a timeline of exact length `Math.round(totalSec * sampleRate)`.
@@ -110,6 +122,8 @@ export function mixVoiceClips(
     offsetSec: number;
     totalSec: number;
     cutFadeSec?: number;
+    /** Optional cache scope prefix (e.g. voice URL) so stretched clips are cached across re-mixes. */
+    cacheKeyPrefix?: string;
   }
 ): Float32Array {
   const safeRate = Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : 48_000;
@@ -131,10 +145,14 @@ export function mixVoiceClips(
   interface MixEntry {
     piece: VoiceMixPiece;
     lane: 0 | 1;
+    speed: number;
+    changePitch: boolean;
     rawSrcStart: number;
     rawSrcEnd: number;
     rawDstStart: number;
     rawDstEnd: number;
+    audioBuf: Float32Array;
+    isStretched: boolean;
     fadeIn: boolean;
     fadeOut: boolean;
   }
@@ -150,9 +168,26 @@ export function mixVoiceClips(
     ) {
       continue;
     }
+    const speed = normalizeClipSpeed(piece.speed);
+    const changePitch = Boolean(piece.changePitch);
+    const isStretched = !isDefaultSpeed(speed);
     const rawSrcStart = Math.max(0, Math.round(piece.in * safeRate));
     const rawSrcEnd = Math.min(samples.length, Math.round(piece.out * safeRate));
-    const pieceLen = rawSrcEnd - rawSrcStart;
+    const srcLen = rawSrcEnd - rawSrcStart;
+    if (srcLen <= 0) continue;
+
+    const audioBuf = isStretched
+      ? stretchAudioClip(samples.subarray(rawSrcStart, rawSrcEnd), safeRate, {
+          speed,
+          changePitch,
+          ...(opts.cacheKeyPrefix
+            ? {
+                cacheKey: `${opts.cacheKeyPrefix}|${rawSrcStart}-${rawSrcEnd}`,
+              }
+            : {}),
+        })
+      : samples.subarray(rawSrcStart, rawSrcEnd);
+    const pieceLen = audioBuf.length;
     if (pieceLen <= 0) continue;
 
     const rawDstStart = Math.round((piece.at + safeOffset) * safeRate);
@@ -162,16 +197,20 @@ export function mixVoiceClips(
     entries.push({
       piece,
       lane: piece.lane === 1 ? 1 : 0,
-      rawSrcStart,
-      rawSrcEnd,
+      speed,
+      changePitch,
+      rawSrcStart: isStretched ? 0 : rawSrcStart,
+      rawSrcEnd: isStretched ? pieceLen : rawSrcEnd,
       rawDstStart,
       rawDstEnd,
+      audioBuf,
+      isStretched,
       fadeIn: true,
       fadeOut: true,
     });
   }
 
-  // Same-lane adjacent pieces that are continuous in both source and timeline (within 2ms)
+  // Same-lane adjacent unstretched pieces that are continuous in both source and timeline (within 2ms)
   // share an unbroken join — omit the cut fade on that shared edge so splits never dip.
   for (const lane of [0, 1] as const) {
     const laneEntries = entries
@@ -180,7 +219,9 @@ export function mixVoiceClips(
     for (let i = 1; i < laneEntries.length; i += 1) {
       const prev = laneEntries[i - 1];
       const curr = laneEntries[i];
-      const prevEndAt = prev.piece.at + (prev.piece.out - prev.piece.in);
+      if (prev.isStretched || curr.isStretched) continue;
+      const prevEndAt =
+        prev.piece.at + getClipOutputDuration(prev.piece.in, prev.piece.out, prev.speed);
       if (
         Math.abs(prev.piece.out - curr.piece.in) <= CONTINUITY_TOLERANCE_SEC &&
         Math.abs(prevEndAt - curr.piece.at) <= CONTINUITY_TOLERANCE_SEC
@@ -200,6 +241,7 @@ export function mixVoiceClips(
 
   for (let p = 0; p < entries.length; p += 1) {
     const entry = entries[p];
+    const buf = entry.isStretched ? entry.audioBuf : samples;
     const pieceLen = entry.rawSrcEnd - entry.rawSrcStart;
     if (pieceLen <= 0) continue;
 
@@ -217,7 +259,7 @@ export function mixVoiceClips(
     const fadeOutLen = entry.fadeOut ? maxPerEdge : 0;
 
     for (let i = 0; i < copyLen; i += 1) {
-      let s = samples[srcStart + i];
+      let s = buf[srcStart + i];
       if (!Number.isFinite(s)) s = 0;
       if (fadeInLen > 1 && i < fadeInLen) {
         s *= i / (fadeInLen - 1);
@@ -246,6 +288,8 @@ export function mixVoiceClips(
 
   return out;
 }
+
+export const mixAudioClips = mixVoiceClips;
 
 /**
  * Splits a PCM array into contiguous, non-overlapping chunks of `round(chunkSec * sampleRate)`.

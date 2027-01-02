@@ -61,6 +61,10 @@ export {
   EditClipKeySchema,
   EditClipSchema,
   EditVoiceClipSchema,
+  EditSpeedBaselineClipSchema,
+  EditSpeedBaselineVoiceClipSchema,
+  EditSpeedBaselineWordSchema,
+  EditSpeedBaselineSchema,
   EditSchema,
   VideoSpecSchema,
 } from './types';
@@ -95,6 +99,7 @@ export type {
   EditClipKey,
   EditClip,
   EditVoiceClip,
+  EditSpeedBaseline,
   EditSpec,
   VideoSpec,
 } from './types';

@@ -3,6 +3,7 @@
 import {
   Blend,
   ChevronLeft,
+  Gauge,
   RotateCcw,
   Scissors,
   Trash2,
@@ -15,8 +16,10 @@ interface ClipToolBarProps {
   canDelete: boolean;
   hasEdit: boolean;
   transitionActive?: boolean;
+  speedActive?: boolean;
   onBack: () => void;
   onSplit: () => void;
+  onOpenSpeed: () => void;
   onOpenTransition: () => void;
   onDelete: () => void;
   onResetAll: () => void;
@@ -29,8 +32,10 @@ export function ClipToolBar({
   canDelete,
   hasEdit,
   transitionActive = false,
+  speedActive = false,
   onBack,
   onSplit,
+  onOpenSpeed,
   onOpenTransition,
   onDelete,
   onResetAll,
@@ -43,6 +48,14 @@ export function ClipToolBar({
       active: false,
       onClick: onSplit,
       Icon: Scissors,
+    },
+    {
+      id: 'speed',
+      label: 'Speed',
+      disabled,
+      active: speedActive,
+      onClick: onOpenSpeed,
+      Icon: Gauge,
     },
     {
       id: 'transition',

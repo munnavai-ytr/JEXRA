@@ -101,6 +101,12 @@ import {
   type VoiceClipOp,
   type VoiceClipOpResult,
 } from '@/lib/editor/voiceClipOps';
+import {
+  applyWholeVideoSpeed,
+  setAudioClipSpeed,
+  setVideoClipSpeed,
+  type SpeedOpResult,
+} from '@/lib/editor/speedOps';
 import { getSpecDurationSec } from '@/lib/editor/timeline';
 import {
   buildConnectSettingsUrl,
@@ -4470,6 +4476,95 @@ export function NewProjectView() {
     ]
   );
 
+  const handleApplySpeedOp = useCallback(
+    (
+      op:
+        | { kind: 'video'; clipId: string; speed: number }
+        | {
+            kind: 'voice';
+            voiceClipId: string;
+            speed: number;
+            changePitch?: boolean;
+            voiceDurationSec?: number;
+          }
+        | {
+            kind: 'all';
+            speed: number;
+            changePitch?: boolean;
+            voiceDurationSec?: number;
+          }
+    ): SpeedOpResult | null => {
+      if (
+        redoing ||
+        voiceProcessingStage !== null ||
+        changeSheet?.phase === 'routing' ||
+        changeSheet?.phase === 'applying'
+      ) {
+        return null;
+      }
+      const startSpec = builtSpecRef.current;
+      const startPlan = planRef.current ?? state.plan;
+      if (!startSpec || !startPlan) return null;
+
+      let result: SpeedOpResult | null = null;
+      if (op.kind === 'video') {
+        result = setVideoClipSpeed(startSpec, op.clipId, op.speed);
+      } else if (op.kind === 'voice') {
+        result = setAudioClipSpeed(
+          startSpec,
+          op.voiceClipId,
+          op.speed,
+          op.changePitch,
+          op.voiceDurationSec
+        );
+      } else {
+        result = applyWholeVideoSpeed(startSpec, op.speed, {
+          changePitch: op.changePitch,
+          voiceDurationSec: op.voiceDurationSec,
+        });
+      }
+      if (!result) return null;
+      if (!result.ok) return result;
+
+      const snapRes = pushEditSnapshot(editHistoryRef.current, {
+        label: result.label,
+        plan: startPlan,
+        spec: startSpec,
+        buildMeta: buildMetaRef.current ?? buildMeta,
+        changeLog: changeLogRef.current,
+        voiceRef: {
+          mode: fromPlanVoice(startPlan.needs.voice),
+          assetId: startSpec.audio.voice?.assetId,
+          aiVoiceSpeed: aiVoiceSpeedRef.current,
+        },
+      });
+      if (snapRes.pushed) {
+        editHistoryRef.current = snapRes.buffer;
+        setEditHistory(snapRes.buffer);
+        lastUndoCoalesceRef.current = null;
+      } else if (snapRes.skippedReason === 'snapshot_too_large') {
+        addToast({
+          type: 'warning',
+          title: 'Undo skipped (project data is over 3 MB)',
+        });
+      }
+
+      builtSpecRef.current = result.spec;
+      setBuiltSpec(result.spec);
+      persistVoiceProjectDebounced(result.spec, buildMetaRef.current ?? buildMeta);
+      return result;
+    },
+    [
+      redoing,
+      voiceProcessingStage,
+      changeSheet?.phase,
+      state.plan,
+      buildMeta,
+      persistVoiceProjectDebounced,
+      addToast,
+    ]
+  );
+
   const handleRetryChangeSheet = useCallback(() => {
     const ctx = activeEditRef.current;
     if (!ctx) return;
@@ -5368,6 +5463,7 @@ export function NewProjectView() {
           onApplyCaptionOps={handleApplyManualCaptionOps}
           onApplyClipOps={handleApplyClipOps}
           onApplyVoiceClipOp={handleApplyVoiceClipOp}
+          onApplySpeedOp={handleApplySpeedOp}
           onBeforeExport={flushPendingClipPersist}
           onCloseChangeSheet={handleCloseChangeSheet}
           onCancelChangeSheet={handleCancelChangeSheet}

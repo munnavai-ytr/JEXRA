@@ -1,4 +1,5 @@
 import { applyFadeEnvelope, clampFadeSec } from '@/lib/engine/voice';
+import { normalizeClipSpeed } from '@/lib/engine/timeline/speed';
 import {
   mixVoiceClips,
   resampleLinear,
@@ -37,7 +38,11 @@ export function buildVoiceMixKey(input: VoiceMixKeyInput): string | null {
       const o = Math.round((Number.isFinite(c.out) ? c.out : 0) * 10000);
       const a = Math.round((Number.isFinite(c.at) ? c.at : 0) * 10000);
       const l = c.lane === 1 ? 1 : 0;
-      return `${i},${o},${a},${l}`;
+      const sp = Math.round(normalizeClipSpeed(c.speed) * 10000);
+      const cp = c.changePitch ? 1 : 0;
+      return sp === 10000 && cp === 0
+        ? `${i},${o},${a},${l}`
+        : `${i},${o},${a},${l},${sp},${cp}`;
     })
     .join(';');
   return `${input.voiceUrl}|${off}|${tot}|${fin}|${fout}|${clipsKey}`;
@@ -50,11 +55,12 @@ export interface BuildEditedVoiceMixOptions {
   fadeInSec: number;
   fadeOutSec: number;
   sampleRate?: number;
+  cacheKeyPrefix?: string;
 }
 
 /**
  * Renders the single pre-mixed preview track using the exact same fade envelope
- * and `mixVoiceClips` algorithm as export (10ms cut fades, both rows mixed, hard-limited).
+ * and `mixVoiceClips` algorithm as export (10ms cut fades, WSOLA stretch, both rows mixed, hard-limited).
  * Track gain, mute, and playback speed remain live on the `<audio>` element.
  */
 export function buildEditedVoiceMixSamples(
@@ -70,6 +76,7 @@ export function buildEditedVoiceMixSamples(
     offsetSec: opts.offsetSec,
     totalSec: opts.totalSec,
     cutFadeSec: VOICE_EXPORT_CUT_FADE_SEC,
+    ...(opts.cacheKeyPrefix ? { cacheKeyPrefix: opts.cacheKeyPrefix } : {}),
   });
 }
 

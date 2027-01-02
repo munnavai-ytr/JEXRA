@@ -10,7 +10,13 @@ import {
   useState,
 } from 'react';
 import { Blend, Columns2, Film, Mic, Subtitles } from 'lucide-react';
-import type { VideoSpec } from '@/lib/engine';
+import {
+  formatSpeedBadge,
+  getClipOutputDuration,
+  getClipSourceDuration,
+  isDefaultSpeed,
+  type VideoSpec,
+} from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
 import { clampFadeSec, fadeGainAt } from '@/lib/engine/voice';
 import {
@@ -540,6 +546,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       clipId: string;
       sceneIndex: number;
       edge: 'left' | 'right';
+      speed: number;
       startX: number;
       startIn: number;
       startOut: number;
@@ -609,6 +616,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       pointerId: number;
       voiceClipId: string;
       edge: 'left' | 'right';
+      speed: number;
       startX: number;
       startIn: number;
       startOut: number;
@@ -1027,7 +1035,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
         for (const v of voicePieces) {
           if (exclude?.voiceClipId && v.id === exclude.voiceClipId) continue;
           const s = v.at + voiceOffsetSec;
-          targets.push(s, s + (v.out - v.in));
+          targets.push(s, s + getClipOutputDuration(v.in, v.out, v.speed));
         }
         return targets;
       },
@@ -1214,11 +1222,14 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       if (!drag) return;
       const clipEl = clipElMapRef.current.get(drag.clipId);
       const pps = ppsRef.current;
-      const dur = Math.max(0.5, drag.latestOut - drag.latestIn);
+      const dur = getClipOutputDuration(drag.latestIn, drag.latestOut, drag.speed);
       const wPx = Math.max(20, dur * pps - 2);
       const leftPx =
         drag.edge === 'left'
-          ? drag.startLeftPx + (drag.latestIn - drag.startIn) * pps
+          ? drag.startLeftPx +
+            getClipOutputDuration(drag.startIn, drag.latestIn, drag.speed) *
+              (drag.latestIn >= drag.startIn ? 1 : -1) *
+              pps
           : drag.startLeftPx;
 
       if (clipEl) {
@@ -1284,6 +1295,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
         clipId: block.id,
         sceneIndex: block.sceneIndex,
         edge,
+        speed: bounds.speed,
         startX: e.clientX,
         startIn: bounds.curIn,
         startOut: bounds.curOut,
@@ -1297,7 +1309,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       };
       pendingTrimEdgeRef.current = edge === 'left' ? bounds.curIn : bounds.curOut;
       if (trimDurBadgeRef.current) {
-        trimDurBadgeRef.current.textContent = `${(bounds.curOut - bounds.curIn).toFixed(1)}s`;
+        trimDurBadgeRef.current.textContent = `${getClipOutputDuration(bounds.curIn, bounds.curOut, bounds.speed).toFixed(1)}s`;
         trimDurBadgeRef.current.style.left = `${startLeftPx + startWidthPx / 2}px`;
         trimDurBadgeRef.current.style.opacity = '1';
       }
@@ -1311,7 +1323,8 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
 
       const pps = Math.max(1, ppsRef.current);
       const dx = e.clientX - drag.startX;
-      const dt = dx / pps;
+      const dtOut = dx / pps;
+      const dt = getClipSourceDuration(dtOut, drag.speed);
       const targets = getSnapTargets({ clipId: drag.clipId });
       const blockStart = drag.startLeftPx / pps;
 
@@ -1319,11 +1332,12 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
         const raw = drag.startIn + dt;
         const maxIn = Math.max(drag.minIn, drag.startOut - 0.5);
         let nextIn = Math.max(drag.minIn, Math.min(maxIn, raw));
-        const edgeTime = blockStart + (nextIn - drag.startIn);
+        const edgeTime = blockStart + (nextIn - drag.startIn) / drag.speed;
         const snap = findBestSnapTime([edgeTime], targets, pps, SNAP_THRESHOLD_PX);
         if (snap) {
-          const snappedIn = Math.max(drag.minIn, Math.min(maxIn, nextIn + snap.deltaSec));
-          if (Math.abs(snappedIn - (nextIn + snap.deltaSec)) < 1e-3) {
+          const snapDeltaSrc = getClipSourceDuration(snap.deltaSec, drag.speed);
+          const snappedIn = Math.max(drag.minIn, Math.min(maxIn, nextIn + snapDeltaSrc));
+          if (Math.abs(snappedIn - (nextIn + snapDeltaSrc)) < 1e-3) {
             nextIn = snappedIn;
             showSnapGuide(snap.snapTimeSec);
           } else {
@@ -1338,11 +1352,12 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
         const raw = drag.startOut + dt;
         const minOut = Math.min(drag.maxOut, drag.startIn + 0.5);
         let nextOut = Math.max(minOut, Math.min(drag.maxOut, raw));
-        const edgeTime = blockStart + (nextOut - drag.startIn);
+        const edgeTime = blockStart + (nextOut - drag.startIn) / drag.speed;
         const snap = findBestSnapTime([edgeTime], targets, pps, SNAP_THRESHOLD_PX);
         if (snap) {
-          const snappedOut = Math.max(minOut, Math.min(drag.maxOut, nextOut + snap.deltaSec));
-          if (Math.abs(snappedOut - (nextOut + snap.deltaSec)) < 1e-3) {
+          const snapDeltaSrc = getClipSourceDuration(snap.deltaSec, drag.speed);
+          const snappedOut = Math.max(minOut, Math.min(drag.maxOut, nextOut + snapDeltaSrc));
+          if (Math.abs(snappedOut - (nextOut + snapDeltaSrc)) < 1e-3) {
             nextOut = snappedOut;
             showSnapGuide(snap.snapTimeSec);
           } else {
@@ -1854,11 +1869,14 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       if (!drag) return;
       const el = voiceElMapRef.current.get(drag.voiceClipId);
       const pps = ppsRef.current;
-      const dur = Math.max(MIN_VOICE_CLIP_SEC, drag.latestOut - drag.latestIn);
+      const dur = getClipOutputDuration(drag.latestIn, drag.latestOut, drag.speed);
       const wPx = Math.max(16, dur * pps - 1);
       const leftPx =
         drag.edge === 'left'
-          ? drag.startLeftPx + (drag.latestIn - drag.startIn) * pps
+          ? drag.startLeftPx +
+            getClipOutputDuration(drag.startIn, drag.latestIn, drag.speed) *
+              (drag.latestIn >= drag.startIn ? 1 : -1) *
+              pps
           : drag.startLeftPx;
 
       if (el) {
@@ -1918,12 +1936,13 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
 
       const pps = ppsRef.current;
       const startLeftPx = (piece.at + voiceOffsetSec) * pps;
-      const startWidthPx = Math.max(16, (piece.out - piece.in) * pps - 1);
+      const startWidthPx = Math.max(16, getClipOutputDuration(piece.in, piece.out, piece.speed) * pps - 1);
 
       voiceTrimDragRef.current = {
         pointerId: e.pointerId,
         voiceClipId: piece.id,
         edge,
+        speed: bounds.speed,
         startX: e.clientX,
         startIn: bounds.curIn,
         startOut: bounds.curOut,
@@ -1950,18 +1969,20 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
 
       const pps = Math.max(1, ppsRef.current);
       const dx = e.clientX - drag.startX;
-      const dt = dx / pps;
+      const dtOut = dx / pps;
+      const dt = getClipSourceDuration(dtOut, drag.speed);
       const targets = getSnapTargets({ voiceClipId: drag.voiceClipId });
 
       if (drag.edge === 'left') {
         const raw = drag.startIn + dt;
         const maxIn = Math.max(drag.minIn, drag.startOut - MIN_VOICE_CLIP_SEC);
         let nextIn = Math.max(drag.minIn, Math.min(maxIn, raw));
-        const edgeTime = drag.startAt + voiceOffsetSec + (nextIn - drag.startIn);
+        const edgeTime = drag.startAt + voiceOffsetSec + (nextIn - drag.startIn) / drag.speed;
         const snap = findBestSnapTime([edgeTime], targets, pps, SNAP_THRESHOLD_PX);
         if (snap) {
-          const snappedIn = Math.max(drag.minIn, Math.min(maxIn, nextIn + snap.deltaSec));
-          if (Math.abs(snappedIn - (nextIn + snap.deltaSec)) < 1e-3) {
+          const snapDeltaSrc = getClipSourceDuration(snap.deltaSec, drag.speed);
+          const snappedIn = Math.max(drag.minIn, Math.min(maxIn, nextIn + snapDeltaSrc));
+          if (Math.abs(snappedIn - (nextIn + snapDeltaSrc)) < 1e-3) {
             nextIn = snappedIn;
             showSnapGuide(snap.snapTimeSec);
           } else {
@@ -1975,11 +1996,12 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
         const raw = drag.startOut + dt;
         const minOut = Math.min(drag.maxOut, drag.startIn + MIN_VOICE_CLIP_SEC);
         let nextOut = Math.max(minOut, Math.min(drag.maxOut, raw));
-        const edgeTime = drag.startAt + voiceOffsetSec + (nextOut - drag.startIn);
+        const edgeTime = drag.startAt + voiceOffsetSec + (nextOut - drag.startIn) / drag.speed;
         const snap = findBestSnapTime([edgeTime], targets, pps, SNAP_THRESHOLD_PX);
         if (snap) {
-          const snappedOut = Math.max(minOut, Math.min(drag.maxOut, nextOut + snap.deltaSec));
-          if (Math.abs(snappedOut - (nextOut + snap.deltaSec)) < 1e-3) {
+          const snapDeltaSrc = getClipSourceDuration(snap.deltaSec, drag.speed);
+          const snappedOut = Math.max(minOut, Math.min(drag.maxOut, nextOut + snapDeltaSrc));
+          if (Math.abs(snappedOut - (nextOut + snapDeltaSrc)) < 1e-3) {
             nextOut = snappedOut;
             showSnapGuide(snap.snapTimeSec);
           } else {
@@ -2263,7 +2285,11 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       cancelCapLongPress();
       cancelVoiceLongPress();
 
-      const maxSpan = Math.max(baseDur, effectiveVoiceFileDur, piece.at + (piece.out - piece.in));
+      const maxSpan = Math.max(
+        baseDur,
+        effectiveVoiceFileDur,
+        piece.at + getClipOutputDuration(piece.in, piece.out, piece.speed)
+      );
       const bounds = getVoiceClipMoveBounds(spec, piece.id, maxSpan, effectiveVoiceFileDur);
       if (!bounds) return;
 
@@ -2998,6 +3024,16 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                               );
                             })}
 
+                          {/* Speed badge when clip speed differs from 1x */}
+                          {!isDefaultSpeed(block.speed) && (
+                            <span
+                              aria-hidden="true"
+                              className="pointer-events-none absolute top-1 right-1 px-1 py-0.5 rounded bg-black/75 border border-white/15 text-[9.5px] font-mono font-semibold leading-none tabular-nums text-[var(--jx-accent)] z-10"
+                            >
+                              {formatSpeedBadge(block.speed)}
+                            </span>
+                          )}
+
                           {/* Subtle bottom scrim for readable badge (length when selected, else scene number) */}
                           <span
                             aria-hidden="true"
@@ -3197,7 +3233,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                     ) : hasVoiceAttached && voicePieces.length > 0 ? (
                       <>
                         {voiceLane0Pieces.map((piece) => {
-                          const dur = Math.max(0.01, piece.out - piece.in);
+                          const dur = Math.max(0.01, getClipOutputDuration(piece.in, piece.out, piece.speed));
                           const leftPx = (piece.at + voiceOffsetSec) * pxPerSec;
                           const wPx = Math.max(16, dur * pxPerSec - 1);
                           const selected = selectedVoiceClipId === piece.id;
@@ -3280,6 +3316,14 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                                   Voice
                                 </span>
                               )}
+                              {!isDefaultSpeed(piece.speed) && (
+                                <span
+                                  aria-hidden="true"
+                                  className="pointer-events-none absolute top-0.5 right-1 px-1 py-0.5 rounded bg-black/75 border border-white/15 text-[9px] font-mono font-semibold leading-none tabular-nums text-[var(--jx-accent)] z-10"
+                                >
+                                  {formatSpeedBadge(piece.speed)}
+                                </span>
+                              )}
                             </button>
                           );
                         })}
@@ -3291,7 +3335,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                           (() => {
                             const sel = voiceLane0Pieces.find((p) => p.id === selectedVoiceClipId);
                             if (!sel) return null;
-                            const dur = Math.max(0.01, sel.out - sel.in);
+                            const dur = Math.max(0.01, getClipOutputDuration(sel.in, sel.out, sel.speed));
                             const leftPx = (sel.at + voiceOffsetSec) * pxPerSec;
                             const wPx = Math.max(16, dur * pxPerSec - 1);
                             return (
@@ -3368,7 +3412,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                       }}
                     >
                       {voiceLane1Pieces.map((piece) => {
-                        const dur = Math.max(0.01, piece.out - piece.in);
+                        const dur = Math.max(0.01, getClipOutputDuration(piece.in, piece.out, piece.speed));
                         const leftPx = (piece.at + voiceOffsetSec) * pxPerSec;
                         const wPx = Math.max(16, dur * pxPerSec - 1);
                         const selected = selectedVoiceClipId === piece.id;
@@ -3451,6 +3495,14 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                                 Voice
                               </span>
                             )}
+                            {!isDefaultSpeed(piece.speed) && (
+                              <span
+                                aria-hidden="true"
+                                className="pointer-events-none absolute top-0.5 right-1 px-1 py-0.5 rounded bg-black/75 border border-white/15 text-[9px] font-mono font-semibold leading-none tabular-nums text-[var(--jx-accent)] z-10"
+                              >
+                                {formatSpeedBadge(piece.speed)}
+                              </span>
+                            )}
                           </button>
                         );
                       })}
@@ -3462,7 +3514,7 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                         (() => {
                           const sel = voiceLane1Pieces.find((p) => p.id === selectedVoiceClipId);
                           if (!sel) return null;
-                          const dur = Math.max(0.01, sel.out - sel.in);
+                          const dur = Math.max(0.01, getClipOutputDuration(sel.in, sel.out, sel.speed));
                           const leftPx = (sel.at + voiceOffsetSec) * pxPerSec;
                           const wPx = Math.max(16, dur * pxPerSec - 1);
                           return (

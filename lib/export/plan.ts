@@ -55,7 +55,7 @@ export const EXPORT_TIERS: Record<ExportTier, ExportTierConfig> = {
   },
 };
 
-export const EXPORT_MAX_DURATION_SEC = 60;
+export const EXPORT_MAX_DURATION_SEC = 180;
 export const EXPORT_MIN_DURATION_SEC = 0.5;
 export const EXPORT_QUEUE_HIGH_WATER = 8;
 

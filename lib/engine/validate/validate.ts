@@ -20,6 +20,7 @@ import {
   type EditClip,
   type EditClipKey,
   type EditSpec,
+  type EditSpeedBaseline,
   type EditVoiceClip,
   type EffectUse,
   type Scene,
@@ -29,6 +30,7 @@ import {
   type VideoSpec,
 } from '../spec/types';
 import { resolveClips } from '../timeline/clips';
+import { getClipOutputDuration, isDefaultSpeed, normalizeClipSpeed } from '../timeline/speed';
 import { layoutScenes } from '../timeline/timeline';
 import { clamp, roundNum, utf8ByteLength, type Vec3 } from '../util/rng';
 
@@ -1644,7 +1646,50 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
   if (rcap.words !== undefined && !Array.isArray(rcap.words)) {
     fixed.push('Replaced invalid captions.words with empty list');
   } else if (Array.isArray(rcap.words)) {
-    const dur = meta.durationSec;
+    let dur = meta.durationSec;
+    if (isRecord(root.edit)) {
+      let editedSpan = 0;
+      if (Array.isArray(root.edit.clips)) {
+        let clipTotal = 0;
+        const sceneDurById = new Map<string, number>();
+        for (const sc of laidOut.scenes) sceneDurById.set(sc.id, sc.dur);
+        for (const rc of root.edit.clips.slice(0, ENGINE_LIMITS.editClips)) {
+          if (!isRecord(rc) || typeof rc.sceneId !== 'string') continue;
+          const sDur = sceneDurById.get(rc.sceneId.trim());
+          if (sDur === undefined) continue;
+          const cIn = typeof rc.in === 'number' && Number.isFinite(rc.in) ? clamp(rc.in, 0, sDur) : 0;
+          const cOut = typeof rc.out === 'number' && Number.isFinite(rc.out) ? clamp(rc.out, 0, sDur) : sDur;
+          const cSpeed = typeof rc.speed === 'number' && Number.isFinite(rc.speed) ? normalizeClipSpeed(rc.speed) : 1;
+          clipTotal += getClipOutputDuration(cIn, cOut, cSpeed);
+        }
+        editedSpan = Math.max(editedSpan, clipTotal);
+      }
+      if (Array.isArray(root.edit.voiceClips)) {
+        const rawOffset =
+          isRecord(root.audio) &&
+          isRecord(root.audio.voice) &&
+          typeof root.audio.voice.offsetSec === 'number' &&
+          Number.isFinite(root.audio.voice.offsetSec)
+            ? root.audio.voice.offsetSec
+            : 0;
+        for (const rv of root.edit.voiceClips.slice(0, ENGINE_LIMITS.voiceClips)) {
+          if (
+            !isRecord(rv) ||
+            typeof rv.in !== 'number' || !Number.isFinite(rv.in) ||
+            typeof rv.out !== 'number' || !Number.isFinite(rv.out) ||
+            typeof rv.at !== 'number' || !Number.isFinite(rv.at)
+          ) {
+            continue;
+          }
+          const vSpeed = typeof rv.speed === 'number' && Number.isFinite(rv.speed) ? normalizeClipSpeed(rv.speed) : 1;
+          const vEnd = rv.at + rawOffset + getClipOutputDuration(rv.in, rv.out, vSpeed);
+          if (vEnd > editedSpan) editedSpan = vEnd;
+        }
+      }
+      if (editedSpan > dur) {
+        dur = Math.min(SPEC_BOUNDS.editedTotalDurMax, roundNum(editedSpan, 4));
+      }
+    }
     let droppedEmpty = 0;
     let droppedInvalidOrRange = 0;
     let clampedT1 = 0;
@@ -1882,7 +1927,7 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
     if (!isRecord(root.edit)) {
       fixed.push('Dropped invalid edit object');
     } else {
-      stripUnknownKeys(root.edit, ['clips', 'voiceClips'], 'edit', fixed);
+      stripUnknownKeys(root.edit, ['clips', 'voiceClips', 'globalSpeed', 'speedBaseline'], 'edit', fixed);
       let validClips: EditClip[] | undefined;
 
       if (root.edit.clips !== undefined) {
@@ -1906,7 +1951,7 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
               continue;
             }
             const cPath = `edit.clips[${i}]`;
-            stripUnknownKeys(rc, ['id', 'sceneId', 'in', 'out', 'transition', 'keys'], cPath, fixed);
+            stripUnknownKeys(rc, ['id', 'sceneId', 'in', 'out', 'speed', 'transition', 'keys'], cPath, fixed);
             const rawId = typeof rc.id === 'string' ? rc.id.trim() : '';
             const rawSceneId = typeof rc.sceneId === 'string' ? rc.sceneId.trim() : '';
             const sceneDur = rawSceneId ? sceneDurById.get(rawSceneId) : undefined;
@@ -1982,11 +2027,30 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
               fixed.push(`Dropped invalid keys at ${cPath}.keys`);
             }
 
+            let clipSpeed: number | undefined;
+            if (rc.speed !== undefined) {
+              if (typeof rc.speed === 'number' && Number.isFinite(rc.speed)) {
+                const clampedSpeed = toNum(
+                  rc.speed,
+                  1,
+                  SPEC_BOUNDS.speedMin,
+                  SPEC_BOUNDS.speedMax,
+                  `${cPath}.speed`,
+                  fixed
+                );
+                const normSpeed = normalizeClipSpeed(clampedSpeed);
+                if (!isDefaultSpeed(normSpeed)) clipSpeed = normSpeed;
+              } else {
+                fixed.push(`Dropped invalid ${cPath}.speed`);
+              }
+            }
+
             preClips.push({
               id: safeId,
               sceneId: rawSceneId,
               in: roundNum(rawIn, 4),
               out: roundNum(rawOut, 4),
+              ...(clipSpeed !== undefined ? { speed: clipSpeed } : {}),
               ...(transition ? { transition } : {}),
               ...(keys ? { keys } : {}),
             });
@@ -2011,6 +2075,7 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
               sceneId: c.sceneId,
               in: c.in,
               out: c.out,
+              ...(!isDefaultSpeed(c.speed) ? { speed: c.speed } : {}),
               ...(c.transition ? { transition: c.transition } : {}),
               ...(c.keys ? { keys: c.keys } : {}),
             }));
@@ -2047,7 +2112,7 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
               continue;
             }
             const vPath = `edit.voiceClips[${i}]`;
-            stripUnknownKeys(rv, ['id', 'in', 'out', 'at', 'lane'], vPath, fixed);
+            stripUnknownKeys(rv, ['id', 'in', 'out', 'at', 'lane', 'speed', 'changePitch'], vPath, fixed);
             const rawId = typeof rv.id === 'string' ? rv.id.trim() : '';
             if (!rawId) {
               droppedVoice += 1;
@@ -2073,6 +2138,31 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
                 fixed.push(`Reset invalid ${vPath}.lane to 0`);
               }
             }
+            let vSpeed: number | undefined;
+            if (rv.speed !== undefined) {
+              if (typeof rv.speed === 'number' && Number.isFinite(rv.speed)) {
+                const clampedSpeed = toNum(
+                  rv.speed,
+                  1,
+                  SPEC_BOUNDS.speedMin,
+                  SPEC_BOUNDS.speedMax,
+                  `${vPath}.speed`,
+                  fixed
+                );
+                const normSpeed = normalizeClipSpeed(clampedSpeed);
+                if (!isDefaultSpeed(normSpeed)) vSpeed = normSpeed;
+              } else {
+                fixed.push(`Dropped invalid ${vPath}.speed`);
+              }
+            }
+            let vChangePitch = false;
+            if (rv.changePitch !== undefined) {
+              if (typeof rv.changePitch === 'boolean') {
+                vChangePitch = rv.changePitch;
+              } else {
+                fixed.push(`Dropped invalid ${vPath}.changePitch`);
+              }
+            }
             const vIn = roundNum(clamp(rv.in, 0, maxFileDur), 4);
             const vOut = roundNum(clamp(rv.out, 0, maxFileDur), 4);
             const vAt = roundNum(clamp(rv.at, 0, 3600), 4);
@@ -2089,6 +2179,8 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
               out: vOut,
               at: vAt,
               ...(vLane === 1 ? { lane: 1 as const } : {}),
+              ...(vSpeed !== undefined ? { speed: vSpeed } : {}),
+              ...(vChangePitch ? { changePitch: true } : {}),
               _origIdx: i,
             });
           }
@@ -2115,8 +2207,13 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
               out: item.out,
               at: item.at,
               ...(laneIdx === 1 ? { lane: 1 as const } : {}),
+              ...(item.speed !== undefined && !isDefaultSpeed(item.speed)
+                ? { speed: item.speed }
+                : {}),
+              ...(item.changePitch ? { changePitch: true } : {}),
             });
-            lastEndByLane[laneIdx] = item.at + (item.out - item.in);
+            lastEndByLane[laneIdx] =
+              item.at + getClipOutputDuration(item.in, item.out, item.speed);
           }
 
           // Empty array is valid and means all voice was deleted
@@ -2127,10 +2224,111 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
         }
       }
 
-      if (validClips || validVoiceClips !== undefined) {
+      let validGlobalSpeed: number | undefined;
+      if (root.edit.globalSpeed !== undefined) {
+        if (typeof root.edit.globalSpeed === 'number' && Number.isFinite(root.edit.globalSpeed)) {
+          const clampedG = toNum(
+            root.edit.globalSpeed,
+            1,
+            SPEC_BOUNDS.speedMin,
+            SPEC_BOUNDS.speedMax,
+            'edit.globalSpeed',
+            fixed
+          );
+          const normG = normalizeClipSpeed(clampedG);
+          if (!isDefaultSpeed(normG)) validGlobalSpeed = normG;
+        } else {
+          fixed.push('Dropped invalid edit.globalSpeed');
+        }
+      }
+
+      let validSpeedBaseline: EditSpeedBaseline | undefined;
+      if (root.edit.speedBaseline !== undefined) {
+        if (isRecord(root.edit.speedBaseline)) {
+          const rb = root.edit.speedBaseline;
+          stripUnknownKeys(rb, ['clips', 'voiceClips', 'captions', 'voiceOffsetSec'], 'edit.speedBaseline', fixed);
+          const base: EditSpeedBaseline = {};
+          if (Array.isArray(rb.clips)) {
+            const bClips: NonNullable<EditSpeedBaseline['clips']> = [];
+            for (const bc of rb.clips.slice(0, ENGINE_LIMITS.editClips)) {
+              if (!isRecord(bc) || typeof bc.id !== 'string' || !bc.id.trim()) continue;
+              const spd =
+                typeof bc.speed === 'number' && Number.isFinite(bc.speed)
+                  ? normalizeClipSpeed(bc.speed)
+                  : undefined;
+              bClips.push({
+                id: bc.id.trim().slice(0, 64),
+                ...(spd !== undefined && !isDefaultSpeed(spd) ? { speed: spd } : {}),
+              });
+            }
+            if (bClips.length > 0) base.clips = bClips;
+          }
+          if (Array.isArray(rb.voiceClips)) {
+            const bVoice: NonNullable<EditSpeedBaseline['voiceClips']> = [];
+            for (const bv of rb.voiceClips.slice(0, ENGINE_LIMITS.voiceClips)) {
+              if (
+                !isRecord(bv) ||
+                typeof bv.id !== 'string' || !bv.id.trim() ||
+                typeof bv.at !== 'number' || !Number.isFinite(bv.at)
+              ) {
+                continue;
+              }
+              const spd =
+                typeof bv.speed === 'number' && Number.isFinite(bv.speed)
+                  ? normalizeClipSpeed(bv.speed)
+                  : undefined;
+              bVoice.push({
+                id: bv.id.trim().slice(0, 64),
+                at: roundNum(clamp(bv.at, 0, 3600), 4),
+                ...(spd !== undefined && !isDefaultSpeed(spd) ? { speed: spd } : {}),
+                ...(bv.changePitch === true ? { changePitch: true } : {}),
+              });
+            }
+            if (bVoice.length > 0) base.voiceClips = bVoice;
+          }
+          if (Array.isArray(rb.captions)) {
+            const bCaps: NonNullable<EditSpeedBaseline['captions']> = [];
+            for (const bw of rb.captions.slice(0, ENGINE_LIMITS.captionWords)) {
+              if (
+                !isRecord(bw) ||
+                typeof bw.t0 !== 'number' || !Number.isFinite(bw.t0) ||
+                typeof bw.t1 !== 'number' || !Number.isFinite(bw.t1)
+              ) {
+                continue;
+              }
+              const t0 = roundNum(clamp(bw.t0, 0, SPEC_BOUNDS.editedTotalDurMax), 4);
+              const t1 = roundNum(clamp(bw.t1, t0, SPEC_BOUNDS.editedTotalDurMax), 4);
+              bCaps.push({ t0, t1 });
+            }
+            if (bCaps.length > 0) base.captions = bCaps;
+          }
+          if (typeof rb.voiceOffsetSec === 'number' && Number.isFinite(rb.voiceOffsetSec)) {
+            base.voiceOffsetSec = roundNum(clamp(rb.voiceOffsetSec, -10, SPEC_BOUNDS.totalDurMax), 4);
+          }
+          if (
+            base.clips ||
+            base.voiceClips ||
+            base.captions ||
+            base.voiceOffsetSec !== undefined
+          ) {
+            validSpeedBaseline = base;
+          }
+        } else {
+          fixed.push('Dropped invalid edit.speedBaseline');
+        }
+      }
+
+      if (
+        validClips ||
+        validVoiceClips !== undefined ||
+        validGlobalSpeed !== undefined ||
+        validSpeedBaseline !== undefined
+      ) {
         editSpec = {
           ...(validClips ? { clips: validClips } : {}),
           ...(validVoiceClips !== undefined ? { voiceClips: validVoiceClips } : {}),
+          ...(validGlobalSpeed !== undefined ? { globalSpeed: validGlobalSpeed } : {}),
+          ...(validSpeedBaseline !== undefined ? { speedBaseline: validSpeedBaseline } : {}),
         };
       }
     }

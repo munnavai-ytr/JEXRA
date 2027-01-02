@@ -1,6 +1,10 @@
 import {
   ENGINE_LIMITS,
+  getClipOutputDuration,
   initClips,
+  isDefaultSpeed,
+  normalizeClipSpeed,
+  outputToSourceTime,
   resolveClips,
   SPEC_BOUNDS,
   type EditClip,
@@ -51,6 +55,7 @@ export interface ClipTrimBounds {
   sceneDur: number;
   curIn: number;
   curOut: number;
+  speed: number;
 }
 
 export interface ClipOpResult {
@@ -65,11 +70,13 @@ function round4(val: number): number {
 }
 
 function cloneEditClip(clip: EditClip | ResolvedClip): EditClip {
+  const speed = normalizeClipSpeed(clip.speed);
   return {
     id: clip.id,
     sceneId: clip.sceneId,
     in: clip.in,
     out: clip.out,
+    ...(!isDefaultSpeed(speed) ? { speed } : {}),
     ...(clip.transition ? { transition: { ...clip.transition } } : {}),
     ...(clip.keys && clip.keys.length > 0
       ? { keys: clip.keys.map((k) => ({ ...k })) }
@@ -83,6 +90,8 @@ function buildEditWithClips(spec: VideoSpec, nextClips: EditClip[]): EditSpec {
     ...(spec.edit?.voiceClips !== undefined
       ? { voiceClips: spec.edit.voiceClips.map((v) => ({ ...v })) }
       : {}),
+    ...(spec.edit?.globalSpeed !== undefined ? { globalSpeed: spec.edit.globalSpeed } : {}),
+    ...(spec.edit?.speedBaseline !== undefined ? { speedBaseline: spec.edit.speedBaseline } : {}),
   };
 }
 
@@ -148,6 +157,7 @@ export function getEffectiveClips(spec: VideoSpec): ResolvedClip[] {
       sceneIndex: i,
       in: 0,
       out: dur,
+      speed: 1,
       dur,
       start,
       end,
@@ -178,8 +188,13 @@ export function canSplitClip(
   const target = clips.find((c) => c.id === clipId);
   if (!target) return false;
   const within = playheadTimeSec - target.start;
-  const minDur = SPEC_BOUNDS.clipDurMin - EPSILON;
-  return within >= minDur && target.dur - within >= minDur;
+  const minSrcDur = SPEC_BOUNDS.clipDurMin - EPSILON;
+  if (within <= EPSILON || target.dur - within <= EPSILON) return false;
+  const cutLocal = outputToSourceTime(target.start, target.in, target.speed, playheadTimeSec);
+  const leftSrc = cutLocal - target.in;
+  const rightSrc = target.out - cutLocal;
+  const minOut = Math.min(SPEC_BOUNDS.clipDurMin, getClipOutputDuration(0, SPEC_BOUNDS.clipDurMin, target.speed)) - EPSILON;
+  return within >= minOut && target.dur - within >= minOut && leftSrc >= minSrcDur && rightSrc >= minSrcDur;
 }
 
 export function splitClipAtTime(
@@ -196,12 +211,7 @@ export function splitClipAtTime(
 
   const target = effective[idx];
   const within = playheadTimeSec - target.start;
-  const leftDur = round4(within);
-  const rightDur = round4(target.dur - leftDur);
-  if (
-    leftDur < SPEC_BOUNDS.clipDurMin - EPSILON ||
-    rightDur < SPEC_BOUNDS.clipDurMin - EPSILON
-  ) {
+  if (within <= EPSILON || target.dur - within <= EPSILON) {
     return null;
   }
 
@@ -209,7 +219,8 @@ export function splitClipAtTime(
   const cur = editable[idx];
   if (!cur) return null;
 
-  const cutLocal = round4(cur.in + leftDur);
+  const speed = normalizeClipSpeed(cur.speed);
+  const cutLocal = round4(outputToSourceTime(target.start, cur.in, speed, playheadTimeSec));
   if (
     cutLocal - cur.in < SPEC_BOUNDS.clipDurMin - EPSILON ||
     cur.out - cutLocal < SPEC_BOUNDS.clipDurMin - EPSILON
@@ -220,12 +231,14 @@ export function splitClipAtTime(
   const rightId = makeUniqueClipId(editable);
   const leftKeys = cur.keys ? cur.keys.map((k) => ({ ...k })) : undefined;
   const rightKeys = cur.keys ? cur.keys.map((k) => ({ ...k })) : undefined;
+  const speedField = !isDefaultSpeed(speed) ? { speed } : {};
 
   const leftClip: EditClip = {
     id: cur.id,
     sceneId: cur.sceneId,
     in: cur.in,
     out: cutLocal,
+    ...speedField,
     ...(idx > 0 && cur.transition ? { transition: { ...cur.transition } } : {}),
     ...(leftKeys ? { keys: leftKeys } : {}),
   };
@@ -234,6 +247,7 @@ export function splitClipAtTime(
     sceneId: cur.sceneId,
     in: cutLocal,
     out: cur.out,
+    ...speedField,
     transition: { type: 'cut', dur: 0 },
     ...(rightKeys ? { keys: rightKeys } : {}),
   };
@@ -419,6 +433,7 @@ export function getClipTrimBounds(
     sceneDur: round4(scene.dur),
     curIn: round4(target.in),
     curOut: round4(target.out),
+    speed: normalizeClipSpeed(target.speed),
   };
 }
 

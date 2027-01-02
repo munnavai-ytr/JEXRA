@@ -28,6 +28,7 @@ export interface TimelineClipBlock {
   title: string;
   in: number;
   out: number;
+  speed: number;
   start: number;
   dur: number;
   end: number;
@@ -161,6 +162,7 @@ export function buildClipBlocks(
       title,
       in: clip.in,
       out: clip.out,
+      speed: clip.speed,
       start: clip.start,
       dur: clip.dur,
       end: clip.end,

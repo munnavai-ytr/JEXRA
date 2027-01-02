@@ -4,6 +4,7 @@ import {
   AudioLines,
   AudioWaveform,
   ChevronLeft,
+  Gauge,
   Mic,
   RotateCcw,
   Scissors,
@@ -21,9 +22,11 @@ interface VoiceToolBarProps {
   canSplit?: boolean;
   splitHint?: string;
   activeTool: VoiceToolId | null;
+  speedActive?: boolean;
   disabled?: boolean;
   onBack: () => void;
   onSelectTool: (tool: VoiceToolId) => void;
+  onOpenSpeed?: () => void;
   onSplit?: () => void;
   onSplitDisabledTap?: (hint: string) => void;
   onDelete?: () => void;
@@ -40,9 +43,11 @@ export function VoiceToolBar({
   canSplit = false,
   splitHint,
   activeTool,
+  speedActive = false,
   disabled = false,
   onBack,
   onSelectTool,
+  onOpenSpeed,
   onSplit,
   onSplitDisabledTap,
   onDelete,
@@ -99,6 +104,34 @@ export function VoiceToolBar({
             <Trash2 strokeWidth={1.75} className="w-[20px] h-[20px] shrink-0 text-[#EF4444]" />
             <span className="leading-none whitespace-nowrap">Delete</span>
             <span aria-hidden="true" className="w-4 h-[2px] rounded-full opacity-0" />
+          </button>
+
+          <button
+            type="button"
+            disabled={disabled}
+            aria-pressed={speedActive}
+            onClick={() => onOpenSpeed?.()}
+            className="relative shrink-0 min-w-[60px] flex-1 min-h-[52px] px-1.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[10px] font-medium text-[var(--jx-text-2)] disabled:opacity-45 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+          >
+            <Gauge
+              strokeWidth={1.75}
+              className={`w-[20px] h-[20px] shrink-0 ${
+                speedActive ? 'text-[var(--jx-accent)]' : 'text-[var(--jx-text-2)]'
+              }`}
+            />
+            <span
+              className={`leading-none whitespace-nowrap ${
+                speedActive ? 'text-[var(--jx-text)]' : ''
+              }`}
+            >
+              Speed
+            </span>
+            <span
+              aria-hidden="true"
+              className={`w-4 h-[2px] rounded-full bg-[var(--jx-accent)] ${
+                speedActive ? 'opacity-100' : 'opacity-0'
+              }`}
+            />
           </button>
 
           <button
