@@ -1,0 +1,360 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: var(--font-dm-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-display: var(--font-jakarta), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains), ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  --jx-page: #f6f7f9;
+  --jx-surface: #ffffff;
+  --jx-surface-2: #f1f2f5;
+  --jx-border: rgba(24, 24, 27, 0.08);
+  --jx-text: #18181b;
+  --jx-text-2: #52525b;
+  --jx-text-3: #71717a;
+  --jx-accent: #9A5B0C;
+  --jx-on-accent: #FFFFFF;
+}
+
+.dark {
+  --jx-page: #09090b;
+  --jx-surface: #13141a;
+  --jx-surface-2: #1a1b23;
+  --jx-border: rgba(255, 255, 255, 0.08);
+  --jx-text: #f4f4f5;
+  --jx-text-2: #a1a1aa;
+  --jx-text-3: #71717a;
+  --jx-accent: #E3A63F;
+  --jx-on-accent: #1A1203;
+}
+
+@layer base {
+  html {
+    -webkit-tap-highlight-color: transparent;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--jx-page);
+    color: var(--jx-text);
+    @apply antialiased selection:bg-[#F5C451]/30 selection:text-zinc-950 dark:selection:text-white;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+/* Primary JEXRA flat accent surface */
+.jexra-gradient {
+  background: var(--jx-accent);
+  color: var(--jx-on-accent) !important;
+}
+
+.jexra-gradient-text {
+  color: var(--jx-accent);
+}
+
+/* Safe area padding for iOS/Android PWA bottom nav */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+/* Low-end mode, Safe graphics mode & reduced motion optimization */
+.low-end-mode *,
+.low-end-mode *::before,
+.low-end-mode *::after,
+html[data-gfx="safe"] *,
+html[data-gfx="safe"] *::before,
+html[data-gfx="safe"] *::after {
+  animation: none !important;
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition: none !important;
+  transition-duration: 0.01ms !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@keyframes jx-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.jx-shimmer {
+  animation: jx-shimmer 1.6s ease-in-out infinite;
+  will-change: transform;
+}
+
+@keyframes jx-toast-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+}
+
+.jx-toast-in {
+  animation: jx-toast-in 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+@keyframes jx-toast-out {
+  to {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+}
+
+.jx-toast-out {
+  animation: jx-toast-out 140ms ease-in forwards;
+}
+
+@keyframes jx-sheet-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.jx-sheet-enter {
+  animation: jx-sheet-enter 200ms ease-out forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes jx-backdrop-enter {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.jx-backdrop-enter {
+  animation: jx-backdrop-enter 200ms ease-out forwards;
+  will-change: opacity;
+}
+
+/* G1.2 Editor & Preview polish (disabled automatically under Safe graphics / reduced motion) */
+.jx-press {
+  transition: transform 120ms ease-out, background-color 120ms ease-out, border-color 150ms ease-out;
+}
+
+.jx-press:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.jx-clip-ring {
+  transition: border-color 150ms ease-out, opacity 150ms ease-out;
+}
+
+.jx-seek-slim {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+}
+
+.jx-seek-slim::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.jx-seek-slim::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: #ffffff;
+  margin-top: -4.5px;
+  border: 0;
+}
+
+.jx-seek-slim::-moz-range-track {
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.jx-seek-slim::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 0;
+}
+
+@keyframes jx-icon-swap {
+  0% {
+    opacity: 0.4;
+    transform: scale(0.88);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.jx-icon-swap {
+  animation: jx-icon-swap 120ms ease-out;
+}
+
+@keyframes jx-skeleton-pulse {
+  0%, 100% {
+    background-color: #13141a;
+  }
+  50% {
+    background-color: #1e202a;
+  }
+}
+
+.jx-skeleton {
+  background-color: var(--jx-surface);
+  animation: jx-skeleton-pulse 1.4s ease-in-out infinite;
+}
+
+/* Paint/layout containment to minimize GPU compositor repaints on busy cards */
+.jx-contain {
+  contain: layout paint style;
+}
+
+.jx-no-anchor {
+  overflow-anchor: none;
+}
+
+/* AI Edit panel visual redesign (scoped to .jx-ai) */
+.jx-ai {
+  --jx-ai-send-bg: var(--jx-text);
+  --jx-ai-send-fg: var(--jx-surface);
+}
+
+.dark .jx-ai {
+  --jx-surface: #0F1015;
+  --jx-surface-2: #171821;
+  --jx-text-3: #8B8B96;
+  --jx-ai-send-bg: #FFFFFF;
+  --jx-ai-send-fg: #0F1015;
+}
+
+@keyframes jx-ai-panel-in-mobile {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 20px, 0);
+  }
+}
+
+@keyframes jx-ai-panel-in-desktop {
+  from {
+    opacity: 0;
+    transform: translate3d(16px, 0, 0);
+  }
+}
+
+@keyframes jx-ai-msg-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+}
+
+@keyframes jx-ai-dot-pulse {
+  0%, 80%, 100% {
+    opacity: 0.3;
+    transform: scale(0.85);
+  }
+  40% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes jx-ai-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.jx-ai-panel {
+  animation: jx-ai-panel-in-mobile 200ms ease-out backwards;
+}
+
+@media (min-width: 768px) {
+  .jx-ai-panel {
+    animation: jx-ai-panel-in-desktop 180ms ease-out backwards;
+  }
+}
+
+.jx-ai-msg {
+  animation: jx-ai-msg-in 160ms ease-out backwards;
+}
+
+.jx-ai-dot {
+  animation: jx-ai-dot-pulse 900ms ease-in-out infinite;
+}
+
+.jx-ai-dot:nth-child(2) {
+  animation-delay: 150ms;
+}
+
+.jx-ai-dot:nth-child(3) {
+  animation-delay: 300ms;
+}
+
+.jx-ai-spin {
+  animation: jx-ai-spin 800ms linear infinite;
+}
+
+.jx-ai-tap {
+  position: relative;
+}
+
+.jx-ai-tap::before {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+
+.jx-ai-tap-send {
+  position: relative;
+}
+
+.jx-ai-tap-send::before {
+  content: "";
+  position: absolute;
+  inset: -5px;
+}
+
+.jx-ai-ideas-scroll {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.jx-ai-ideas-scroll::-webkit-scrollbar {
+  display: none;
+}
