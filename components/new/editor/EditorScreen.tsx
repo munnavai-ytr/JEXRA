@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
-import { DiamondPlus, Film, Pause, Play, Redo2, Sparkles, Undo2, X } from 'lucide-react';
+import { DiamondPlus, Film, Loader2, Pause, Play, Redo2, Sparkles, Undo2, X } from 'lucide-react';
 import {
   evaluateClipView,
   initClips,
@@ -282,6 +282,7 @@ export function EditorScreen({
   const [keyDraft, setKeyDraft] = useState<FrameView | null>(null);
   const [activeMarker, setActiveMarker] = useState<SeekBarMarker | null>(null);
   const [playing, setPlaying] = useState<boolean>(false);
+  const [voicePreparing, setVoicePreparing] = useState<boolean>(false);
   const [playToggleNonce, setPlayToggleNonce] = useState<number>(0);
   const [playRequest, setPlayRequest] = useState<{ t: number; nonce: number } | undefined>(
     undefined
@@ -744,16 +745,16 @@ export function EditorScreen({
   );
 
   const triggerTogglePlay = useCallback(() => {
-    if (forcePause || sleep) return;
+    if (forcePause || sleep || voicePreparing) return;
     cancelCaptionReplay();
     setLookDraft(null);
     setTimelineForcePause(false);
     setPlayToggleNonce((n) => n + 1);
-  }, [forcePause, sleep, cancelCaptionReplay]);
+  }, [forcePause, sleep, voicePreparing, cancelCaptionReplay]);
 
   const triggerPlayFrom = useCallback(
     (timeSec: number) => {
-      if (forcePause || sleep) return;
+      if (forcePause || sleep || voicePreparing) return;
       cancelCaptionReplay();
       setLookDraft(null);
       setTimelineForcePause(false);
@@ -766,7 +767,7 @@ export function EditorScreen({
       playRequestNonceRef.current += 1;
       setPlayRequest({ t: clamped, nonce: playRequestNonceRef.current });
     },
-    [forcePause, sleep, cancelCaptionReplay, safeDur, updateClockDom, onTimeChange]
+    [forcePause, sleep, voicePreparing, cancelCaptionReplay, safeDur, updateClockDom, onTimeChange]
   );
 
   const handleSelectTransitionType = useCallback(
@@ -1101,6 +1102,7 @@ export function EditorScreen({
             playToggleNonce={playToggleNonce}
             playRequest={playRequest}
             onPlayingChange={handlePlayingChange}
+            onVoicePreparingChange={setVoicePreparing}
             frameCaptureRef={frameCaptureRef}
             previewSceneEdgeRef={previewSceneEdgeRef}
             previewSpecOverrideRef={previewSpecOverrideRef}
@@ -1249,13 +1251,18 @@ export function EditorScreen({
         <button
           type="button"
           onClick={triggerTogglePlay}
-          disabled={sleep || forcePause}
-          aria-label={playing ? 'Pause video' : 'Play video'}
+          disabled={sleep || forcePause || voicePreparing}
+          aria-label={voicePreparing ? 'Preparing audio' : playing ? 'Pause video' : 'Play video'}
           className="shrink-0 w-11 h-11 min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center jx-press disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
         >
           <span className="w-10 h-10 rounded-full bg-[var(--jx-text)] text-[var(--jx-page)] flex items-center justify-center">
-            <span key={playing ? 'pause' : 'play'} className="jx-icon-swap flex items-center justify-center">
-              {playing ? (
+            <span
+              key={voicePreparing ? 'loading' : playing ? 'pause' : 'play'}
+              className="jx-icon-swap flex items-center justify-center"
+            >
+              {voicePreparing ? (
+                <Loader2 className="w-[18px] h-[18px] animate-spin" />
+              ) : playing ? (
                 <Pause className="w-[18px] h-[18px] fill-current" />
               ) : (
                 <Play className="w-[18px] h-[18px] ml-0.5 fill-current" />

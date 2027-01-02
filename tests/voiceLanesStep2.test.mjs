@@ -354,14 +354,12 @@ test('EditorTimeline and VideoPreviewPlayer wire conditional second voice lane c
     path.join(process.cwd(), 'components/engine/VideoPreviewPlayer.tsx'),
     'utf8'
   );
-  assert.ok(playerSrc.includes('hasLane1Audio'));
-  assert.ok(playerSrc.includes('filterVoiceClipsByLane'));
-  assert.ok(playerSrc.includes('releaseLane1Audio'));
-  assert.ok(playerSrc.includes('audio2UnlockedRef'));
-  assert.ok(playerSrc.includes('const setLane1AudioEl = useCallback('));
-  assert.ok(playerSrc.includes('ref={setLane1AudioEl}'));
-  assert.equal(playerSrc.includes('ref={(el) =>'), false);
-  assert.ok(playerSrc.includes("isAbortPlayError"));
-  assert.ok(playerSrc.includes('lane1NeedsSeekOnLoadRef'));
-  assert.ok(playerSrc.includes('syncLane1OnReady'));
+  assert.ok(playerSrc.includes('buildVoiceMixKey'));
+  assert.ok(playerSrc.includes('buildEditedVoiceMixSamples'));
+  assert.ok(playerSrc.includes('encodeWavPcm16Blob'));
+  assert.ok(playerSrc.includes('voiceTrackPreparing'));
+  assert.ok(playerSrc.includes('onVoicePreparingChange'));
+  assert.equal(playerSrc.includes('audio2Ref'), false);
+  assert.equal(playerSrc.includes('voicePlaybackClock'), false);
+  assert.equal(playerSrc.match(/<audio\b/g)?.length ?? 0, 1);
 });

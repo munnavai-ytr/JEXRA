@@ -10,6 +10,7 @@ import {
 } from 'react';
 import {
   AlertTriangle,
+  Loader2,
   Pause,
   Play,
   RefreshCw,
@@ -19,17 +20,20 @@ import {
 } from 'lucide-react';
 import {
   getOutputDurationSec,
+  type EditVoiceClip,
   type FrameState,
   type ModuleRegistry,
   type VideoSpec,
 } from '@/lib/engine';
 import { fadeGainAt } from '@/lib/engine/voice';
-import { filterVoiceClipsByLane, resolveVoicePieceAtTime, type VoiceLane } from '@/lib/editor/voiceClipOps';
 import {
-  BOUNDARY_SEEK_TOLERANCE_SEC,
-  stepVoicePlaybackClock,
-  type LanePlaybackCommand,
-} from '@/lib/editor/voicePlaybackClock';
+  buildEditedVoiceMixSamples,
+  buildVoiceMixKey,
+  decodeVoiceUrlToMono24k,
+  encodeWavPcm16Blob,
+  PREVIEW_MIX_DEBOUNCE_MS,
+  PREVIEW_MIX_SAMPLE_RATE,
+} from '@/lib/editor/previewVoiceMix';
 import { collectCaptionText } from '@/lib/fonts/scripts';
 import { ensureFontLoaded } from '@/lib/fonts/store';
 import {
@@ -113,6 +117,7 @@ export interface VideoPreviewPlayerProps {
   playToggleNonce?: number;
   playRequest?: { t: number; nonce: number };
   onPlayingChange?: (playing: boolean) => void;
+  onVoicePreparingChange?: (preparing: boolean) => void;
   frameCaptureRef?: MutableRefObject<
     ((t: number, opts?: { unedited?: boolean }) => Promise<string | null>) | null
   >;
@@ -211,6 +216,7 @@ export function VideoPreviewPlayer({
   playToggleNonce,
   playRequest,
   onPlayingChange,
+  onVoicePreparingChange,
   frameCaptureRef,
   previewSceneEdgeRef,
   previewSpecOverrideRef,
@@ -221,12 +227,9 @@ export function VideoPreviewPlayer({
   const glCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const captionCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const audio2Ref = useRef<HTMLAudioElement | null>(null);
   const gainCtxRef = useRef<AudioContext | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
   const sourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
-  const gainNode2Ref = useRef<GainNode | null>(null);
-  const sourceNode2Ref = useRef<MediaElementAudioSourceNode | null>(null);
 
   const rendererRef = useRef<VideoRenderer | null>(null);
   const specRef = useRef<VideoSpec>(spec);
@@ -268,29 +271,51 @@ export function VideoPreviewPlayer({
   const speedRef = useRef<1 | 0.5>(speed);
   const qualityRef = useRef<RenderQuality>(quality);
   const lookRef = useRef<RenderLook>(look);
+  const outputDurationSec = getOutputDurationSec(spec);
+  const voiceMixKey = buildVoiceMixKey({
+    voiceUrl,
+    voiceClips: spec.edit?.voiceClips,
+    offsetSec: voiceOffsetSec,
+    totalSec: outputDurationSec,
+    fadeInSec: voiceFadeInSec,
+    fadeOutSec: voiceFadeOutSec,
+  });
+  const isEditedVoice = voiceMixKey !== null;
+
+  const [mixedVoice, setMixedVoice] = useState<{ key: string; url: string } | null>(null);
+  const [voiceMixFailedKey, setVoiceMixFailedKey] = useState<string | null>(null);
+
+  const voiceTrackPreparing =
+    Boolean(voiceMixKey) &&
+    mixedVoice?.key !== voiceMixKey &&
+    voiceMixFailedKey !== voiceMixKey;
+  const activeAudioSrc = isEditedVoice
+    ? mixedVoice?.key === voiceMixKey
+      ? mixedVoice.url
+      : undefined
+    : (voiceUrl ?? undefined);
+
   const contextLostRef = useRef<boolean>(false);
   const voiceUrlRef = useRef<string | null>(voiceUrl);
+  const activeAudioSrcRef = useRef<string | undefined>(activeAudioSrc);
+  const isEditedVoiceRef = useRef<boolean>(isEditedVoice);
+  const voiceTrackPreparingRef = useRef<boolean>(voiceTrackPreparing);
   const voiceGainRef = useRef<number>(voiceGain);
   const voiceOffsetRef = useRef<number>(voiceOffsetSec);
   const voiceFadeInRef = useRef<number>(voiceFadeInSec);
   const voiceFadeOutRef = useRef<number>(voiceFadeOutSec);
-  const activeVoicePieceIdRef = useRef<string | null>(null);
-  const activeVoicePieceId2Ref = useRef<string | null>(null);
-  const voiceClockHoldStartRef = useRef<number | null>(null);
-  const audioLastReseekMsRef = useRef<number | null>(null);
-  const audio2LastReseekMsRef = useRef<number | null>(null);
   const projectLanguageRef = useRef<string | undefined>(projectLanguage);
   const mutedRef = useRef<boolean>(effectiveMuted);
   const audioErrorRef = useRef<boolean>(false);
   const audioBlockedRef = useRef<boolean>(false);
-  const audio2ErrorRef = useRef<boolean>(false);
-  const audio2BlockedRef = useRef<boolean>(false);
-  const audio2UnlockedRef = useRef<boolean>(false);
-  const lane1NeedsSeekOnLoadRef = useRef<boolean>(false);
+  const voiceAudioNeedsSeekOnLoadRef = useRef<boolean>(false);
+  const decodedVoiceCacheRef = useRef<{ url: string; samples: Float32Array } | null>(null);
+  const pendingDecodeRef = useRef<{
+    url: string;
+    promise: Promise<Float32Array | null>;
+    abort: AbortController;
+  } | null>(null);
   const forcePauseRef = useRef<boolean>(forcePause);
-  const hasLane1Audio = Boolean(
-    voiceUrl && spec.edit?.voiceClips?.some((p) => p.lane === 1)
-  );
   const safeGfxRef = useRef<boolean>(safeGfx);
   const hudExpandedRef = useRef<boolean>(hudExpanded);
   const sleepStateRef = useRef<PreviewSleepState>(sleepState);
@@ -303,15 +328,25 @@ export function VideoPreviewPlayer({
   const captureCancelRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
+    isEditedVoiceRef.current = isEditedVoice;
+    voiceTrackPreparingRef.current = voiceTrackPreparing;
+  }, [isEditedVoice, voiceTrackPreparing]);
+
+  useEffect(() => {
     initErrorRef.current = initError;
   }, [initError]);
 
   useEffect(() => {
     mountedRef.current = true;
     const cancelPending = captureCancelRef;
+    const pendingDecode = pendingDecodeRef;
+    const decodedCache = decodedVoiceCacheRef;
     return () => {
       mountedRef.current = false;
       cancelPending.current?.();
+      pendingDecode.current?.abort.abort();
+      pendingDecode.current = null;
+      decodedCache.current = null;
     };
   }, []);
 
@@ -405,9 +440,6 @@ export function VideoPreviewPlayer({
     if (audioRef.current && !audioRef.current.paused) {
       audioRef.current.pause();
     }
-    if (audio2Ref.current && !audio2Ref.current.paused) {
-      audio2Ref.current.pause();
-    }
     clockRef.current?.pause();
     if (playingRef.current) {
       playingRef.current = false;
@@ -421,25 +453,25 @@ export function VideoPreviewPlayer({
 
   useEffect(() => {
     speedRef.current = speed;
-    for (const el of [audioRef.current, audio2Ref.current]) {
-      if (!el) continue;
-      try {
-        el.playbackRate = speed;
-      } catch {
-        // ignore unsupported playbackRate
-      }
+    const audio = audioRef.current;
+    if (!audio) return;
+    try {
+      audio.playbackRate = speed;
+    } catch {
+      // ignore unsupported playbackRate
     }
   }, [speed]);
 
-  const applyLaneAudioVolume = useCallback((lane: VoiceLane, gainVal: number, isMuted: boolean) => {
-    const audio = lane === 1 ? audio2Ref.current : audioRef.current;
+  const applyAudioVolume = useCallback((gainVal: number, isMuted: boolean) => {
+    const audio = audioRef.current;
     if (!audio) return;
-    const gainNode = lane === 1 ? gainNode2Ref.current : gainNodeRef.current;
+    const gainNode = gainNodeRef.current;
     const baseGain = Math.max(0, Math.min(1.5, Number.isFinite(gainVal) ? gainVal : 1));
     const fin = voiceFadeInRef.current;
     const fout = voiceFadeOutRef.current;
-    const factor =
-      fin > 0 || fout > 0 ? fadeGainAt(audio.currentTime, audio.duration, fin, fout) : 1;
+    // Edited voice pre-bakes fade-in/out into the mixed WAV track, so never apply fade twice live.
+    const applyLiveFades = !isEditedVoiceRef.current && (fin > 0 || fout > 0);
+    const factor = applyLiveFades ? fadeGainAt(audio.currentTime, audio.duration, fin, fout) : 1;
     const effectiveGain = baseGain * factor;
     if (gainNode) {
       if (Math.abs(audio.volume - 1) >= 0.005) {
@@ -457,122 +489,52 @@ export function VideoPreviewPlayer({
     }
   }, []);
 
-  const applyAudioVolume = useCallback(
-    (gainVal: number, isMuted: boolean) => {
-      applyLaneAudioVolume(0, gainVal, isMuted);
-      if (audio2Ref.current) {
-        applyLaneAudioVolume(1, gainVal, isMuted);
+  const ensureGainBoost = useCallback((gainVal: number, isMuted: boolean) => {
+    const hasLiveFade =
+      !isEditedVoiceRef.current &&
+      (voiceFadeInRef.current > 0 || voiceFadeOutRef.current > 0);
+    if ((gainVal <= 1 && !hasLiveFade) || isMuted || gainNodeRef.current || sourceNodeRef.current) {
+      return;
+    }
+    const audio = audioRef.current;
+    if (!audio || typeof window === 'undefined') return;
+    const win = window as unknown as {
+      AudioContext?: typeof AudioContext;
+      webkitAudioContext?: typeof AudioContext;
+    };
+    const Ctor = win.AudioContext ?? win.webkitAudioContext;
+    if (!Ctor) return;
+    try {
+      let ctx = gainCtxRef.current;
+      if (!ctx) {
+        ctx = new Ctor();
+        gainCtxRef.current = ctx;
       }
-    },
-    [applyLaneAudioVolume]
-  );
-
-  const ensureLaneGainBoost = useCallback(
-    (lane: VoiceLane, gainVal: number, isMuted: boolean) => {
-      const hasFade = voiceFadeInRef.current > 0 || voiceFadeOutRef.current > 0;
-      const existingGain = lane === 1 ? gainNode2Ref.current : gainNodeRef.current;
-      const existingSrc = lane === 1 ? sourceNode2Ref.current : sourceNodeRef.current;
-      if ((gainVal <= 1 && !hasFade) || isMuted || existingGain || existingSrc) return;
-      const audio = lane === 1 ? audio2Ref.current : audioRef.current;
-      if (!audio || typeof window === 'undefined') return;
-      const win = window as unknown as {
-        AudioContext?: typeof AudioContext;
-        webkitAudioContext?: typeof AudioContext;
-      };
-      const Ctor = win.AudioContext ?? win.webkitAudioContext;
-      if (!Ctor) return;
-      try {
-        let ctx = gainCtxRef.current;
-        if (!ctx) {
-          ctx = new Ctor();
-          gainCtxRef.current = ctx;
-        }
-        const src = ctx.createMediaElementSource(audio);
-        const node = ctx.createGain();
-        const baseGain = Math.max(0, Math.min(1.5, Number.isFinite(gainVal) ? gainVal : 1));
-        const factor = hasFade
-          ? fadeGainAt(audio.currentTime, audio.duration, voiceFadeInRef.current, voiceFadeOutRef.current)
-          : 1;
-        node.gain.value = baseGain * factor;
-        src.connect(node);
-        node.connect(ctx.destination);
-        if (lane === 1) {
-          sourceNode2Ref.current = src;
-          gainNode2Ref.current = node;
-        } else {
-          sourceNodeRef.current = src;
-          gainNodeRef.current = node;
-        }
-        audio.volume = 1;
-        if (ctx.state === 'suspended') {
-          void ctx.resume().catch(() => {});
-        }
-      } catch {
-        // Fallback to standard element volume clamped to 1
-        audio.volume = Math.min(1, gainVal);
+      const src = ctx.createMediaElementSource(audio);
+      const node = ctx.createGain();
+      const baseGain = Math.max(0, Math.min(1.5, Number.isFinite(gainVal) ? gainVal : 1));
+      const factor = hasLiveFade
+        ? fadeGainAt(audio.currentTime, audio.duration, voiceFadeInRef.current, voiceFadeOutRef.current)
+        : 1;
+      node.gain.value = baseGain * factor;
+      src.connect(node);
+      node.connect(ctx.destination);
+      sourceNodeRef.current = src;
+      gainNodeRef.current = node;
+      audio.volume = 1;
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
       }
-    },
-    []
-  );
-
-  const ensureGainBoost = useCallback(
-    (gainVal: number, isMuted: boolean) => {
-      ensureLaneGainBoost(0, gainVal, isMuted);
-      if (audio2Ref.current) {
-        ensureLaneGainBoost(1, gainVal, isMuted);
-      }
-    },
-    [ensureLaneGainBoost]
-  );
+    } catch {
+      // Fallback to standard element volume clamped to 1
+      audio.volume = Math.min(1, gainVal);
+    }
+  }, []);
 
   const pauseAllAudio = useCallback(() => {
-    voiceClockHoldStartRef.current = null;
     if (audioRef.current && !audioRef.current.paused) {
       audioRef.current.pause();
     }
-    if (audio2Ref.current && !audio2Ref.current.paused) {
-      audio2Ref.current.pause();
-    }
-  }, []);
-
-  const releaseLane1Audio = useCallback(() => {
-    activeVoicePieceId2Ref.current = null;
-    audio2LastReseekMsRef.current = null;
-    audio2ErrorRef.current = false;
-    audio2BlockedRef.current = false;
-    audio2UnlockedRef.current = false;
-    lane1NeedsSeekOnLoadRef.current = false;
-    const audio2 = audio2Ref.current;
-    if (audio2) {
-      try {
-        audio2.pause();
-        audio2.removeAttribute('src');
-        audio2.load();
-      } catch {
-        // ignore cleanup
-      }
-    }
-    try {
-      sourceNode2Ref.current?.disconnect();
-      gainNode2Ref.current?.disconnect();
-    } catch {
-      // ignore cleanup
-    }
-    sourceNode2Ref.current = null;
-    gainNode2Ref.current = null;
-  }, []);
-
-  const setLane1AudioEl = useCallback((el: HTMLAudioElement | null) => {
-    if (!el && audio2Ref.current) {
-      try {
-        audio2Ref.current.pause();
-        audio2Ref.current.removeAttribute('src');
-        audio2Ref.current.load();
-      } catch {
-        // ignore cleanup
-      }
-    }
-    audio2Ref.current = el;
   }, []);
 
   const isAbortPlayError = (err: unknown): boolean =>
@@ -580,120 +542,16 @@ export function VideoPreviewPlayer({
     err !== null &&
     (err as { name?: unknown }).name === 'AbortError';
 
-  const applyLaneCommand = useCallback(
-    (lane: VoiceLane, cmd: LanePlaybackCommand, nowMs: number) => {
-      const audio = lane === 1 ? audio2Ref.current : audioRef.current;
-      const errRef = lane === 1 ? audio2ErrorRef : audioErrorRef;
-      const blockedRef = lane === 1 ? audio2BlockedRef : audioBlockedRef;
-      const activeIdRef = lane === 1 ? activeVoicePieceId2Ref : activeVoicePieceIdRef;
-      const lastReseekRef = lane === 1 ? audio2LastReseekMsRef : audioLastReseekMsRef;
-
-      activeIdRef.current = cmd.activePieceId;
-      if (!audio || !voiceUrlRef.current || errRef.current) return;
-
-      if (cmd.pause) {
-        if (lane === 1) {
-          lane1NeedsSeekOnLoadRef.current = false;
-        }
-        if (!audio.paused && !audio.seeking) {
-          audio.pause();
-        }
-        return;
-      }
-
-      if (cmd.activePieceId === null) return;
-      if (audio.seeking) return;
-
-      if (cmd.seekToSec !== null) {
-        if (lane === 1 && audio.readyState === 0) {
-          lane1NeedsSeekOnLoadRef.current = true;
-        }
-        try {
-          audio.currentTime = Math.max(0, cmd.seekToSec);
-          if (cmd.didReseek) {
-            lastReseekRef.current = nowMs;
-          }
-        } catch {
-          // ignore
-        }
-      }
-
-      if (lane === 1) audio2UnlockedRef.current = true;
-      ensureLaneGainBoost(lane, voiceGainRef.current, mutedRef.current);
-      if (gainCtxRef.current && gainCtxRef.current.state === 'suspended') {
-        void gainCtxRef.current.resume().catch(() => {});
-      }
-      applyLaneAudioVolume(lane, voiceGainRef.current, mutedRef.current);
-      try {
-        if (audio.playbackRate !== speedRef.current) {
-          audio.playbackRate = speedRef.current;
-        }
-      } catch {
-        // ignore
-      }
-      if (cmd.play && (audio.paused || audio.ended)) {
-        blockedRef.current = false;
-        void audio.play().catch((err: unknown) => {
-          if (!isAbortPlayError(err)) {
-            blockedRef.current = true;
-          }
-        });
-      }
-    },
-    [applyLaneAudioVolume, ensureLaneGainBoost]
-  );
-
-  const seekLaneTo = useCallback(
-    (lane: VoiceLane, timelineT: number, sortedLanePieces: readonly import('@/lib/engine').EditVoiceClip[]) => {
-      const audio = lane === 1 ? audio2Ref.current : audioRef.current;
-      const errRef = lane === 1 ? audio2ErrorRef : audioErrorRef;
-      const activeIdRef = lane === 1 ? activeVoicePieceId2Ref : activeVoicePieceIdRef;
-      if (!audio || !voiceUrlRef.current || errRef.current) return;
-      const res = resolveVoicePieceAtTime(sortedLanePieces, voiceOffsetRef.current, timelineT);
-      if (!res.piece) {
-        activeIdRef.current = null;
-        if (lane === 1) lane1NeedsSeekOnLoadRef.current = false;
-        if (!audio.paused) audio.pause();
-        return;
-      }
-      activeIdRef.current = res.piece.id;
-      if (lane === 1 && audio.readyState === 0) {
-        lane1NeedsSeekOnLoadRef.current = true;
-      }
-      try {
-        const maxDur =
-          Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : res.audioTimeSec;
-        audio.currentTime = Math.min(maxDur, Math.max(0, res.audioTimeSec));
-      } catch {
-        // Element may not have metadata loaded yet
-      }
-      applyLaneAudioVolume(lane, voiceGainRef.current, mutedRef.current);
-    },
-    [applyLaneAudioVolume]
-  );
-
   const seekAudioTo = useCallback(
     (timelineT: number) => {
-      voiceClockHoldStartRef.current = null;
-      audioLastReseekMsRef.current = null;
-      audio2LastReseekMsRef.current = null;
       const audio = audioRef.current;
-      if (!audio || !voiceUrlRef.current) return;
-      const voiceClips = specRef.current.edit?.voiceClips;
-      if (voiceClips !== undefined) {
-        const sorted = voiceClips.slice().sort((a, b) => a.at - b.at || a.in - b.in);
-        seekLaneTo(0, timelineT, filterVoiceClipsByLane(sorted, 0));
-        if (audio2Ref.current) {
-          seekLaneTo(1, timelineT, filterVoiceClipsByLane(sorted, 1));
-        } else {
-          activeVoicePieceId2Ref.current = null;
-        }
-        return;
+      if (!audio || !activeAudioSrcRef.current || audioErrorRef.current) return;
+      const targetAudioT = isEditedVoiceRef.current
+        ? Math.max(0, timelineT)
+        : Math.max(0, timelineT - voiceOffsetRef.current);
+      if (audio.readyState === 0) {
+        voiceAudioNeedsSeekOnLoadRef.current = true;
       }
-      if (audioErrorRef.current) return;
-      activeVoicePieceIdRef.current = null;
-      activeVoicePieceId2Ref.current = null;
-      const targetAudioT = Math.max(0, timelineT - voiceOffsetRef.current);
       try {
         const maxDur =
           Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : targetAudioT;
@@ -701,139 +559,39 @@ export function VideoPreviewPlayer({
       } catch {
         // Element may not have metadata loaded yet
       }
-      applyLaneAudioVolume(0, voiceGainRef.current, mutedRef.current);
+      applyAudioVolume(voiceGainRef.current, mutedRef.current);
     },
-    [applyLaneAudioVolume, seekLaneTo]
+    [applyAudioVolume]
   );
 
-  const playLaneForTime = useCallback(
-    (
-      lane: VoiceLane,
-      timelineT: number,
-      sortedLanePieces: readonly import('@/lib/engine').EditVoiceClip[],
-      unlockFromGesture: boolean
-    ) => {
-      const audio = lane === 1 ? audio2Ref.current : audioRef.current;
-      const errRef = lane === 1 ? audio2ErrorRef : audioErrorRef;
-      const blockedRef = lane === 1 ? audio2BlockedRef : audioBlockedRef;
-      const activeIdRef = lane === 1 ? activeVoicePieceId2Ref : activeVoicePieceIdRef;
-      if (!audio || !voiceUrlRef.current || errRef.current) return;
-
-      const res = resolveVoicePieceAtTime(sortedLanePieces, voiceOffsetRef.current, timelineT);
-      if (!res.piece) {
-        activeIdRef.current = null;
-        if (lane === 1) lane1NeedsSeekOnLoadRef.current = false;
-        // On mobile Play tap, unlock lane 1 silently so it can start later at its gap boundary
-        if (lane === 1 && unlockFromGesture && !audio2UnlockedRef.current && sortedLanePieces.length > 0 && audio.paused) {
-          audio2UnlockedRef.current = true;
-          try {
-            const prevVol = audio.volume;
-            audio.volume = 0;
-            void audio
-              .play()
-              .then(() => {
-                if (activeVoicePieceId2Ref.current === null) {
-                  audio.pause();
-                  audio.volume = prevVol;
-                } else {
-                  applyLaneAudioVolume(1, voiceGainRef.current, mutedRef.current);
-                }
-              })
-              .catch((err: unknown) => {
-                audio.volume = prevVol;
-                if (isAbortPlayError(err)) {
-                  audio2UnlockedRef.current = false;
-                } else {
-                  blockedRef.current = true;
-                }
-              });
-          } catch {
-            // ignore
-          }
-          return;
-        }
+  const playAudioForTime = useCallback(
+    (timelineT: number) => {
+      const audio = audioRef.current;
+      if (
+        !audio ||
+        !activeAudioSrcRef.current ||
+        audioErrorRef.current ||
+        voiceTrackPreparingRef.current
+      ) {
+        return;
+      }
+      const targetAudioT = isEditedVoiceRef.current
+        ? Math.max(0, timelineT)
+        : timelineT - voiceOffsetRef.current;
+      if (targetAudioT < 0) {
         if (!audio.paused) audio.pause();
         return;
       }
-
-      if (audio.seeking) return;
-
-      const boundaryChanged = activeIdRef.current !== res.piece.id;
-      const targetAudioT = res.audioTimeSec;
       if (
         Number.isFinite(audio.duration) &&
         audio.duration > 0 &&
         targetAudioT >= audio.duration - 0.02
       ) {
-        activeIdRef.current = null;
-        if (lane === 1) lane1NeedsSeekOnLoadRef.current = false;
         if (!audio.paused) audio.pause();
         return;
       }
-      if (lane === 1 && audio.readyState === 0) {
-        lane1NeedsSeekOnLoadRef.current = true;
-      }
-      if (
-        (boundaryChanged || audio.paused || audio.ended) &&
-        Math.abs(audio.currentTime - targetAudioT) > BOUNDARY_SEEK_TOLERANCE_SEC
-      ) {
-        try {
-          audio.currentTime = Math.max(0, targetAudioT);
-        } catch {
-          // ignore
-        }
-      }
-      activeIdRef.current = res.piece.id;
-      if (lane === 1) audio2UnlockedRef.current = true;
-      ensureLaneGainBoost(lane, voiceGainRef.current, mutedRef.current);
-      if (gainCtxRef.current && gainCtxRef.current.state === 'suspended') {
-        void gainCtxRef.current.resume().catch(() => {});
-      }
-      applyLaneAudioVolume(lane, voiceGainRef.current, mutedRef.current);
-      try {
-        audio.playbackRate = speedRef.current;
-      } catch {
-        // ignore
-      }
-      if (audio.paused) {
-        blockedRef.current = false;
-        void audio.play().catch((err: unknown) => {
-          if (!isAbortPlayError(err)) {
-            blockedRef.current = true;
-          }
-        });
-      }
-    },
-    [applyLaneAudioVolume, ensureLaneGainBoost]
-  );
-
-  const playAudioForTime = useCallback(
-    (timelineT: number, unlockFromGesture = false) => {
-      const audio = audioRef.current;
-      if (!audio || !voiceUrlRef.current) return;
-      const voiceClips = specRef.current.edit?.voiceClips;
-      if (voiceClips !== undefined) {
-        const sorted = voiceClips.slice().sort((a, b) => a.at - b.at || a.in - b.in);
-        playLaneForTime(0, timelineT, filterVoiceClipsByLane(sorted, 0), unlockFromGesture);
-        if (audio2Ref.current) {
-          playLaneForTime(1, timelineT, filterVoiceClipsByLane(sorted, 1), unlockFromGesture);
-        } else {
-          activeVoicePieceId2Ref.current = null;
-        }
-        return;
-      }
-
-      if (audioErrorRef.current) return;
-      activeVoicePieceIdRef.current = null;
-      activeVoicePieceId2Ref.current = null;
-      const targetAudioT = timelineT - voiceOffsetRef.current;
-      if (targetAudioT < 0) {
-        if (!audio.paused) audio.pause();
-        return;
-      }
-      if (Number.isFinite(audio.duration) && audio.duration > 0 && targetAudioT >= audio.duration - 0.02) {
-        if (!audio.paused) audio.pause();
-        return;
+      if (audio.readyState === 0) {
+        voiceAudioNeedsSeekOnLoadRef.current = true;
       }
       if (Math.abs(audio.currentTime - targetAudioT) > 0.08) {
         try {
@@ -842,17 +600,19 @@ export function VideoPreviewPlayer({
           // ignore
         }
       }
-      ensureLaneGainBoost(0, voiceGainRef.current, mutedRef.current);
+      ensureGainBoost(voiceGainRef.current, mutedRef.current);
       if (gainCtxRef.current && gainCtxRef.current.state === 'suspended') {
         void gainCtxRef.current.resume().catch(() => {});
       }
-      applyLaneAudioVolume(0, voiceGainRef.current, mutedRef.current);
+      applyAudioVolume(voiceGainRef.current, mutedRef.current);
       try {
-        audio.playbackRate = speedRef.current;
+        if (audio.playbackRate !== speedRef.current) {
+          audio.playbackRate = speedRef.current;
+        }
       } catch {
         // ignore
       }
-      if (audio.paused) {
+      if (audio.paused || audio.ended) {
         audioBlockedRef.current = false;
         void audio.play().catch((err: unknown) => {
           if (!isAbortPlayError(err)) {
@@ -861,107 +621,185 @@ export function VideoPreviewPlayer({
         });
       }
     },
-    [applyLaneAudioVolume, ensureLaneGainBoost, playLaneForTime]
+    [applyAudioVolume, ensureGainBoost]
   );
 
-  const syncLane1OnReady = useCallback(
-    (el: HTMLAudioElement) => {
-      audio2ErrorRef.current = false;
-      applyLaneAudioVolume(1, voiceGainRef.current, mutedRef.current);
-      try {
-        if (el.playbackRate !== speedRef.current) {
-          el.playbackRate = speedRef.current;
-        }
-      } catch {
-        // ignore
-      }
-      const voiceClips = specRef.current.edit?.voiceClips;
-      if (!voiceClips || !voiceUrlRef.current) return;
-      const sorted = voiceClips.slice().sort((a, b) => a.at - b.at || a.in - b.in);
-      const lane1Pieces = filterVoiceClipsByLane(sorted, 1);
-
-      if (!playingRef.current || forcePauseRef.current) {
-        if (el.readyState >= 1) {
-          lane1NeedsSeekOnLoadRef.current = false;
-        }
-        seekLaneTo(1, timeRef.current, lane1Pieces);
-        return;
-      }
-
-      const res = resolveVoicePieceAtTime(lane1Pieces, voiceOffsetRef.current, timeRef.current);
-      if (!res.piece) {
-        activeVoicePieceId2Ref.current = null;
-        if (el.readyState >= 1) {
-          lane1NeedsSeekOnLoadRef.current = false;
-        }
-        if (!el.paused && !el.seeking) {
-          el.pause();
-        }
-        return;
-      }
-
-      if (
-        Number.isFinite(el.duration) &&
-        el.duration > 0 &&
-        res.audioTimeSec >= el.duration - 0.02
-      ) {
-        activeVoicePieceId2Ref.current = null;
-        if (el.readyState >= 1) {
-          lane1NeedsSeekOnLoadRef.current = false;
-        }
-        if (!el.paused && !el.seeking) el.pause();
-        return;
-      }
-
-      const needsSeek =
-        lane1NeedsSeekOnLoadRef.current ||
-        Math.abs(el.currentTime - res.audioTimeSec) > BOUNDARY_SEEK_TOLERANCE_SEC;
-      if (el.readyState >= 1) {
-        lane1NeedsSeekOnLoadRef.current = false;
-        if (needsSeek && !el.seeking) {
-          try {
-            const maxDur =
-              Number.isFinite(el.duration) && el.duration > 0 ? el.duration : res.audioTimeSec;
-            el.currentTime = Math.min(maxDur, Math.max(0, res.audioTimeSec));
-          } catch {
-            // ignore
-          }
-        }
-      }
-
-      activeVoicePieceId2Ref.current = res.piece.id;
-      ensureLaneGainBoost(1, voiceGainRef.current, mutedRef.current);
-      if (gainCtxRef.current && gainCtxRef.current.state === 'suspended') {
-        void gainCtxRef.current.resume().catch(() => {});
-      }
-      applyLaneAudioVolume(1, voiceGainRef.current, mutedRef.current);
-      if (!audio2BlockedRef.current && !el.seeking && (el.paused || el.ended)) {
-        audio2UnlockedRef.current = true;
-        void el.play().catch((err: unknown) => {
-          if (!isAbortPlayError(err)) {
-            audio2BlockedRef.current = true;
-          }
-        });
-      }
-    },
-    [applyLaneAudioVolume, ensureLaneGainBoost, seekLaneTo]
+  // Notify parent when pre-mixed preview track is rebuilding so its Play button shows loading
+  const onVoicePreparingChangeRef = useRef<((preparing: boolean) => void) | undefined>(
+    onVoicePreparingChange
   );
+  useEffect(() => {
+    onVoicePreparingChangeRef.current = onVoicePreparingChange;
+  }, [onVoicePreparingChange]);
+  useEffect(() => {
+    onVoicePreparingChangeRef.current?.(voiceTrackPreparing);
+  }, [voiceTrackPreparing]);
+  useEffect(() => {
+    return () => {
+      onVoicePreparingChangeRef.current?.(false);
+    };
+  }, []);
 
-  // Sync voice props into refs & elements
+  // Reset decoded mono cache only when the attached voice asset changes
   useEffect(() => {
     voiceUrlRef.current = voiceUrl;
+    if (decodedVoiceCacheRef.current && decodedVoiceCacheRef.current.url !== voiceUrl) {
+      decodedVoiceCacheRef.current = null;
+    }
+    if (pendingDecodeRef.current && pendingDecodeRef.current.url !== voiceUrl) {
+      pendingDecodeRef.current.abort.abort();
+      pendingDecodeRef.current = null;
+    }
+  }, [voiceUrl]);
+
+  // Revoke old mixed WAV object URL cleanly after replacement or unmount
+  const mixedVoiceUrl = mixedVoice?.url ?? null;
+  useEffect(() => {
+    return () => {
+      if (mixedVoiceUrl) {
+        try {
+          URL.revokeObjectURL(mixedVoiceUrl);
+        } catch {
+          // ignore revoke failure
+        }
+      }
+    };
+  }, [mixedVoiceUrl]);
+
+  // Never play stale audio while a debounced WAV rebuild is pending
+  useEffect(() => {
+    if (!voiceTrackPreparing) return;
+    if (audioRef.current && !audioRef.current.paused) {
+      audioRef.current.pause();
+    }
+    if (playingRef.current) {
+      playingRef.current = false;
+      clockRef.current?.pause();
+      Promise.resolve().then(() => setPlaying(false));
+    }
+  }, [voiceTrackPreparing]);
+
+  const mixParamsRef = useRef<{
+    voiceUrl: string | null;
+    voiceClips: readonly EditVoiceClip[] | undefined;
+    offsetSec: number;
+    totalSec: number;
+    fadeInSec: number;
+    fadeOutSec: number;
+  }>({
+    voiceUrl,
+    voiceClips: spec.edit?.voiceClips,
+    offsetSec: voiceOffsetSec,
+    totalSec: outputDurationSec,
+    fadeInSec: voiceFadeInSec,
+    fadeOutSec: voiceFadeOutSec,
+  });
+  useEffect(() => {
+    mixParamsRef.current = {
+      voiceUrl,
+      voiceClips: spec.edit?.voiceClips,
+      offsetSec: voiceOffsetSec,
+      totalSec: outputDurationSec,
+      fadeInSec: voiceFadeInSec,
+      fadeOutSec: voiceFadeOutSec,
+    };
+  }, [voiceUrl, spec.edit?.voiceClips, voiceOffsetSec, outputDurationSec, voiceFadeInSec, voiceFadeOutSec]);
+
+  // Debounced (150ms) single WAV track builder for edited voice (spec.edit.voiceClips)
+  useEffect(() => {
+    if (!voiceMixKey) {
+      Promise.resolve().then(() => {
+        setMixedVoice((prev) => (prev === null ? prev : null));
+        setVoiceMixFailedKey((prev) => (prev === null ? prev : null));
+      });
+      return;
+    }
+    if (mixedVoice?.key === voiceMixKey) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      if (cancelled) return;
+      const params = mixParamsRef.current;
+      if (!params.voiceUrl || params.voiceClips === undefined) return;
+      const srcUrl = params.voiceUrl;
+
+      let decodedSamples: Float32Array | null =
+        decodedVoiceCacheRef.current?.url === srcUrl
+          ? decodedVoiceCacheRef.current.samples
+          : null;
+
+      if (!decodedSamples) {
+        let pending = pendingDecodeRef.current;
+        if (!pending || pending.url !== srcUrl) {
+          pending?.abort.abort();
+          const abort = new AbortController();
+          pending = {
+            url: srcUrl,
+            abort,
+            promise: decodeVoiceUrlToMono24k(srcUrl, abort.signal),
+          };
+          pendingDecodeRef.current = pending;
+        }
+        decodedSamples = await pending.promise;
+        if (pendingDecodeRef.current === pending) {
+          pendingDecodeRef.current = null;
+        }
+        if (cancelled || !mountedRef.current) return;
+        if (!decodedSamples) {
+          setVoiceMixFailedKey(voiceMixKey);
+          return;
+        }
+        decodedVoiceCacheRef.current = { url: srcUrl, samples: decodedSamples };
+      }
+
+      if (cancelled || !mountedRef.current) return;
+      const latest = mixParamsRef.current;
+      if (!latest.voiceUrl || latest.voiceClips === undefined) return;
+
+      const mixed = buildEditedVoiceMixSamples(decodedSamples, {
+        voiceClips: latest.voiceClips,
+        offsetSec: latest.offsetSec,
+        totalSec: latest.totalSec,
+        fadeInSec: latest.fadeInSec,
+        fadeOutSec: latest.fadeOutSec,
+        sampleRate: PREVIEW_MIX_SAMPLE_RATE,
+      });
+      const blob = encodeWavPcm16Blob(mixed, PREVIEW_MIX_SAMPLE_RATE);
+      const blobUrl = URL.createObjectURL(blob);
+      if (cancelled || !mountedRef.current) {
+        try {
+          URL.revokeObjectURL(blobUrl);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      voiceAudioNeedsSeekOnLoadRef.current = true;
+      setVoiceMixFailedKey(null);
+      setMixedVoice({ key: voiceMixKey, url: blobUrl });
+    }, PREVIEW_MIX_DEBOUNCE_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // Rebuild only when voiceMixKey changes (voice pieces, offset, fades, video length, or voice asset)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voiceMixKey]);
+
+  // Sync active audio element src into refs & keep current timeline position
+  useEffect(() => {
+    activeAudioSrcRef.current = activeAudioSrc;
     audioErrorRef.current = false;
     audioBlockedRef.current = false;
-    audio2ErrorRef.current = false;
-    audio2BlockedRef.current = false;
-    audio2UnlockedRef.current = false;
     const audio = audioRef.current;
     if (!audio) return;
-    if (!voiceUrl) {
+    if (!activeAudioSrc) {
       audio.pause();
-      audio.removeAttribute('src');
-      audio.load();
-      releaseLane1Audio();
+      if (audio.hasAttribute('src')) {
+        audio.removeAttribute('src');
+        audio.load();
+      }
       return;
     }
     if (playingRef.current) {
@@ -969,18 +807,11 @@ export function VideoPreviewPlayer({
     } else {
       seekAudioTo(timeRef.current);
     }
-  }, [voiceUrl, playAudioForTime, seekAudioTo, releaseLane1Audio]);
-
-  // Release lane 1 audio element and nodes whenever lane 1 becomes empty
-  useEffect(() => {
-    if (!hasLane1Audio) {
-      releaseLane1Audio();
-    }
-  }, [hasLane1Audio, releaseLane1Audio]);
+  }, [activeAudioSrc, playAudioForTime, seekAudioTo]);
 
   useEffect(() => {
     voiceGainRef.current = voiceGain;
-    if (playingRef.current && voiceUrlRef.current) {
+    if (playingRef.current && activeAudioSrcRef.current) {
       ensureGainBoost(voiceGain, mutedRef.current);
     }
     applyAudioVolume(voiceGain, mutedRef.current);
@@ -993,7 +824,7 @@ export function VideoPreviewPlayer({
 
   useEffect(() => {
     voiceOffsetRef.current = voiceOffsetSec;
-    if (voiceUrlRef.current) {
+    if (activeAudioSrcRef.current && !isEditedVoiceRef.current) {
       seekAudioTo(timeRef.current);
     }
   }, [voiceOffsetSec, seekAudioTo]);
@@ -1001,24 +832,25 @@ export function VideoPreviewPlayer({
   useEffect(() => {
     voiceFadeInRef.current = voiceFadeInSec;
     voiceFadeOutRef.current = voiceFadeOutSec;
-    if (playingRef.current && voiceUrlRef.current) {
-      ensureGainBoost(voiceGainRef.current, mutedRef.current);
+    if (!isEditedVoiceRef.current) {
+      if (playingRef.current && activeAudioSrcRef.current) {
+        ensureGainBoost(voiceGainRef.current, mutedRef.current);
+      }
+      applyAudioVolume(voiceGainRef.current, mutedRef.current);
     }
-    applyAudioVolume(voiceGainRef.current, mutedRef.current);
   }, [voiceFadeInSec, voiceFadeOutSec, applyAudioVolume, ensureGainBoost]);
 
-  // Keep both audio elements paused when playing toggles off
+  // Keep audio element paused when playing toggles off
   useEffect(() => {
     if (!playing) {
       pauseAllAudio();
     }
   }, [playing, pauseAllAudio]);
 
-  // Close optional gain AudioContext and stop both audio elements on unmount
+  // Close optional gain AudioContext and stop audio element on unmount
   useEffect(() => {
     return () => {
       pauseAllAudio();
-      releaseLane1Audio();
       try {
         sourceNodeRef.current?.disconnect();
         gainNodeRef.current?.disconnect();
@@ -1032,7 +864,7 @@ export function VideoPreviewPlayer({
       gainNodeRef.current = null;
       gainCtxRef.current = null;
     };
-  }, [pauseAllAudio, releaseLane1Audio]);
+  }, [pauseAllAudio]);
 
   const drawFrameToCaptionCanvas = useCallback((frame: FrameState) => {
     const capCanvas = captionCanvasRef.current;
@@ -1300,15 +1132,8 @@ export function VideoPreviewPlayer({
       clockRef.current?.seek(dur);
     }
     const curT = clockRef.current ? clockRef.current.now() : timeRef.current;
-    if (spec.edit?.voiceClips !== undefined && voiceUrlRef.current) {
-      if (playingRef.current) {
-        playAudioForTime(curT);
-      } else {
-        seekAudioTo(curT);
-      }
-    }
     paintFrame(curT, false);
-  }, [spec, paintFrame, playAudioForTime, seekAudioTo]);
+  }, [spec, paintFrame]);
 
   // Sync project language ref
   useEffect(() => {
@@ -1477,61 +1302,15 @@ export function VideoPreviewPlayer({
         const internalNext = timeRef.current + dt;
 
         const audio = audioRef.current;
-        const audio2 = audio2Ref.current;
         const hasAudio =
-          Boolean(voiceUrlRef.current) &&
+          Boolean(activeAudioSrcRef.current) &&
           Boolean(audio) &&
           !audioErrorRef.current &&
           !audioBlockedRef.current;
-        const hasAudio2 =
-          Boolean(voiceUrlRef.current) &&
-          Boolean(audio2) &&
-          !audio2ErrorRef.current &&
-          !audio2BlockedRef.current;
 
-        const voiceClips = specRef.current.edit?.voiceClips;
-        if (voiceClips !== undefined && (hasAudio || hasAudio2)) {
-          const step = stepVoicePlaybackClock({
-            voiceClips,
-            voiceOffsetSec: voiceOffsetRef.current,
-            prevTimeSec: timeRef.current,
-            internalNextSec: internalNext,
-            nowMs: ts,
-            holdStartedMs: voiceClockHoldStartRef.current,
-            lane0: {
-              available: hasAudio,
-              currentTime: audio?.currentTime ?? 0,
-              paused: audio?.paused ?? true,
-              ended: audio?.ended ?? false,
-              seeking: audio?.seeking ?? false,
-              readyState: audio?.readyState ?? 0,
-              duration: audio?.duration ?? 0,
-              activePieceId: activeVoicePieceIdRef.current,
-              lastReseekMs: audioLastReseekMsRef.current,
-            },
-            lane1: {
-              available: hasAudio2,
-              currentTime: audio2?.currentTime ?? 0,
-              paused: audio2?.paused ?? true,
-              ended: audio2?.ended ?? false,
-              seeking: audio2?.seeking ?? false,
-              readyState: audio2?.readyState ?? 0,
-              duration: audio2?.duration ?? 0,
-              activePieceId: activeVoicePieceId2Ref.current,
-              lastReseekMs: audio2LastReseekMsRef.current,
-            },
-          });
-          voiceClockHoldStartRef.current = step.holdStartedMs;
-          nextT = step.nextTimeSec;
-          applyLaneCommand(0, step.lane0, ts);
-          if (hasAudio2) {
-            applyLaneCommand(1, step.lane1, ts);
-          } else {
-            activeVoicePieceId2Ref.current = null;
-          }
-        } else if (hasAudio && audio) {
-          const offset = voiceOffsetRef.current;
-          if (internalNext >= offset && audio.paused && !audio.ended) {
+        if (hasAudio && audio) {
+          const offset = isEditedVoiceRef.current ? 0 : voiceOffsetRef.current;
+          if (internalNext >= offset && audio.paused && !audio.ended && !audio.seeking) {
             const audioHasMore =
               !Number.isFinite(audio.duration) ||
               audio.duration <= 0 ||
@@ -1541,11 +1320,16 @@ export function VideoPreviewPlayer({
             }
           }
 
-          if (!audio.paused && audio.readyState >= 2 && !audio.ended) {
-            if (voiceFadeInRef.current > 0 || voiceFadeOutRef.current > 0) {
-              applyLaneAudioVolume(0, voiceGainRef.current, mutedRef.current);
+          if (!audio.paused && !audio.seeking && audio.readyState >= 2 && !audio.ended) {
+            if (
+              !isEditedVoiceRef.current &&
+              (voiceFadeInRef.current > 0 || voiceFadeOutRef.current > 0)
+            ) {
+              applyAudioVolume(voiceGainRef.current, mutedRef.current);
             }
             nextT = Math.max(0, audio.currentTime + offset);
+          } else if (audio.seeking) {
+            nextT = timeRef.current;
           } else {
             nextT = internalNext;
           }
@@ -1556,14 +1340,9 @@ export function VideoPreviewPlayer({
         if (nextT >= dur) {
           if (loopRef.current) {
             nextT = 0;
-            voiceClockHoldStartRef.current = null;
-            if ((hasAudio && audio) || (hasAudio2 && audio2)) {
-              activeVoicePieceIdRef.current = null;
-              activeVoicePieceId2Ref.current = null;
+            if (hasAudio && audio) {
               seekAudioTo(0);
-              if (voiceClips !== undefined) {
-                playAudioForTime(0);
-              } else if (voiceOffsetRef.current <= 0) {
+              if (isEditedVoiceRef.current || voiceOffsetRef.current <= 0) {
                 playAudioForTime(0);
               } else {
                 pauseAllAudio();
@@ -1571,9 +1350,6 @@ export function VideoPreviewPlayer({
             }
           } else {
             nextT = dur;
-            voiceClockHoldStartRef.current = null;
-            activeVoicePieceIdRef.current = null;
-            activeVoicePieceId2Ref.current = null;
             pauseAllAudio();
             setPlaying(false);
           }
@@ -1594,15 +1370,14 @@ export function VideoPreviewPlayer({
       window.cancelAnimationFrame(rafId);
       lastFrameTsRef.current = null;
     };
-  }, [playing, initError, forcePause, safeGfx, isSleeping, paintFrame, playAudioForTime, applyLaneCommand, seekAudioTo, applyLaneAudioVolume, pauseAllAudio]);
+  }, [playing, initError, forcePause, safeGfx, isSleeping, paintFrame, playAudioForTime, seekAudioTo, applyAudioVolume, pauseAllAudio]);
 
-  const outputDurationSec = getOutputDurationSec(spec);
   const durationSec = Math.max(0.05, outputDurationSec);
   const clampedTime = Math.min(durationSec, Math.max(0, currentTime));
-  const controlsDisabled = Boolean(initError) || isSleeping;
+  const controlsDisabled = Boolean(initError) || isSleeping || voiceTrackPreparing;
 
   const handleTogglePlay = useCallback(() => {
-    if (forcePauseRef.current || isSleepingRef.current) return;
+    if (forcePauseRef.current || isSleepingRef.current || voiceTrackPreparingRef.current) return;
     if (safeGfxRef.current) {
       // Safe graphics mode renders at most one frame per user action (no continuous rAF loop)
       const dur = Math.max(0.05, getOutputDurationSec(specRef.current));
@@ -1621,8 +1396,8 @@ export function VideoPreviewPlayer({
         clockRef.current?.seek(0);
         seekAudioTo(0);
       }
-      if (voiceUrlRef.current && !clockRef.current) {
-        playAudioForTime(timeRef.current, true);
+      if (activeAudioSrcRef.current && !clockRef.current) {
+        playAudioForTime(timeRef.current);
       }
     } else {
       pauseAllAudio();
@@ -1645,7 +1420,7 @@ export function VideoPreviewPlayer({
     if (playReqNonce === undefined || playReqTime === undefined) return;
     if (lastPlayRequestNonceRef.current === playReqNonce) return;
     lastPlayRequestNonceRef.current = playReqNonce;
-    if (forcePauseRef.current || isSleepingRef.current) return;
+    if (forcePauseRef.current || isSleepingRef.current || voiceTrackPreparingRef.current) return;
     const dur = Math.max(0.05, getOutputDurationSec(specRef.current));
     const clamped = Math.min(dur, Math.max(0, Number.isFinite(playReqTime) ? playReqTime : 0));
     timeRef.current = clamped;
@@ -1654,7 +1429,7 @@ export function VideoPreviewPlayer({
     setCurrentTime(clamped);
     paintFrame(clamped, false);
     if (safeGfxRef.current) return;
-    if (voiceUrlRef.current && !clockRef.current) {
+    if (activeAudioSrcRef.current && !clockRef.current) {
       playAudioForTime(clamped);
     }
     setPlaying(true);
@@ -1843,7 +1618,7 @@ export function VideoPreviewPlayer({
       timeRef.current = clamped;
       clockRef.current?.seek(clamped);
       seekAudioTo(clamped);
-      if (playingRef.current && voiceUrlRef.current && !clockRef.current) {
+      if (playingRef.current && activeAudioSrcRef.current && !clockRef.current) {
         playAudioForTime(clamped);
       }
       setCurrentTime(clamped);
@@ -1871,7 +1646,13 @@ export function VideoPreviewPlayer({
   }, [registerRegionSampler, isSleeping, initError]);
 
   const showPausedOverlay =
-    minimalControls && !hideControls && !playing && !isSleeping && !initError && !fixMode;
+    minimalControls &&
+    !hideControls &&
+    !playing &&
+    !isSleeping &&
+    !initError &&
+    !fixMode &&
+    !voiceTrackPreparing;
   const tapToToggle = minimalControls && !hideControls && !fixMode;
 
   return (
@@ -1888,42 +1669,57 @@ export function VideoPreviewPlayer({
           : `w-full max-w-full overflow-x-hidden ${hideControls ? '' : 'space-y-3'} ${className}`
       }
     >
-      {/* Hidden voice playback element (master clock when attached) */}
+      {/* Hidden voice playback element (single track, master clock when playing) */}
       <audio
         ref={audioRef}
-        src={voiceUrl ?? undefined}
+        src={activeAudioSrc}
         preload="auto"
         playsInline
         className="hidden"
         onError={() => {
-          audioErrorRef.current = true;
+          if (activeAudioSrcRef.current) {
+            audioErrorRef.current = true;
+          }
         }}
-        onLoadedMetadata={() => {
+        onLoadedMetadata={(e) => {
+          const el = e.currentTarget;
           audioErrorRef.current = false;
-          applyLaneAudioVolume(0, voiceGainRef.current, mutedRef.current);
-          if (!playingRef.current) {
+          applyAudioVolume(voiceGainRef.current, mutedRef.current);
+          try {
+            if (el.playbackRate !== speedRef.current) {
+              el.playbackRate = speedRef.current;
+            }
+          } catch {
+            // ignore
+          }
+          if (!playingRef.current || voiceAudioNeedsSeekOnLoadRef.current) {
+            voiceAudioNeedsSeekOnLoadRef.current = false;
             seekAudioTo(timeRef.current);
+          }
+          if (
+            playingRef.current &&
+            !forcePauseRef.current &&
+            !voiceTrackPreparingRef.current &&
+            el.paused &&
+            !el.seeking
+          ) {
+            playAudioForTime(timeRef.current);
+          }
+        }}
+        onCanPlay={(e) => {
+          const el = e.currentTarget;
+          if (
+            playingRef.current &&
+            !forcePauseRef.current &&
+            !voiceTrackPreparingRef.current &&
+            !audioBlockedRef.current &&
+            el.paused &&
+            !el.seeking
+          ) {
+            playAudioForTime(timeRef.current);
           }
         }}
       />
-      {hasLane1Audio && (
-        <audio
-          ref={setLane1AudioEl}
-          src={voiceUrl ?? undefined}
-          preload="auto"
-          playsInline
-          className="hidden"
-          onError={() => {
-            audio2ErrorRef.current = true;
-          }}
-          onLoadedMetadata={(e) => {
-            syncLane1OnReady(e.currentTarget);
-          }}
-          onCanPlay={(e) => {
-            syncLane1OnReady(e.currentTarget);
-          }}
-        />
-      )}
       {/* 9:16 Stage */}
       <div
         className={
@@ -2156,11 +1952,21 @@ export function VideoPreviewPlayer({
               <button
                 type="button"
                 disabled={controlsDisabled}
-                aria-label={safeGfx ? 'Step forward 0.5 seconds' : playing ? 'Pause preview' : 'Play preview'}
+                aria-label={
+                  voiceTrackPreparing
+                    ? 'Preparing audio'
+                    : safeGfx
+                      ? 'Step forward 0.5 seconds'
+                      : playing
+                        ? 'Pause preview'
+                        : 'Play preview'
+                }
                 onClick={handleTogglePlay}
                 className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[var(--jx-text)] inline-flex items-center justify-center shrink-0 disabled:opacity-40 jx-press"
               >
-                {safeGfx ? (
+                {voiceTrackPreparing ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : safeGfx ? (
                   <Play className="w-4 h-4 fill-current" />
                 ) : playing ? (
                   <Pause className="w-4 h-4 fill-current" />
@@ -2305,10 +2111,24 @@ export function VideoPreviewPlayer({
           <button
             type="button"
             disabled={controlsDisabled}
+            aria-label={
+              voiceTrackPreparing
+                ? 'Preparing audio'
+                : safeGfx
+                  ? 'Step forward 0.5 seconds'
+                  : playing
+                    ? 'Pause preview'
+                    : 'Play preview'
+            }
             onClick={handleTogglePlay}
             className="min-h-[44px] min-w-[84px] px-4 rounded-xl jexra-gradient text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-40"
           >
-            {safeGfx ? (
+            {voiceTrackPreparing ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Preparing</span>
+              </>
+            ) : safeGfx ? (
               <>
                 <Play className="w-4 h-4" />
                 <span>Step +0.5s</span>
