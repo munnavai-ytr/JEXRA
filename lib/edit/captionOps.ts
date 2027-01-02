@@ -2,7 +2,9 @@ import {
   CaptionLookSchema,
   CaptionsSchema,
   ENGINE_LIMITS,
+  isValidCaptionPhraseStyleId,
   type CaptionLook,
+  type CaptionPhraseStyleId,
   type Captions,
   type CaptionWord,
 } from '@/lib/engine';
@@ -96,11 +98,19 @@ function sanitizeWord(w: CaptionWord): CaptionWord | null {
   if (!text || !Number.isFinite(w.t0) || !Number.isFinite(w.t1)) return null;
   const t0 = Math.max(0, round3(w.t0));
   const t1 = Math.max(round3(t0 + 0.01), round3(w.t1));
-  return w.brk === true ? { t0, t1, text, brk: true } : { t0, t1, text };
+  const phraseStyle =
+    w.phraseStyle && isValidCaptionPhraseStyleId(w.phraseStyle) ? w.phraseStyle : undefined;
+  return {
+    t0,
+    t1,
+    text,
+    ...(w.brk === true ? { brk: true } : {}),
+    ...(phraseStyle ? { phraseStyle } : {}),
+  };
 }
 
 function withBrkTrue(w: CaptionWord): CaptionWord {
-  return w.brk === true ? w : { t0: w.t0, t1: w.t1, text: w.text, brk: true };
+  return w.brk === true ? w : { ...w, brk: true };
 }
 
 function sortAndFixOverlaps(words: readonly CaptionWord[]): CaptionWord[] {
@@ -115,11 +125,13 @@ function sortAndFixOverlaps(words: readonly CaptionWord[]): CaptionWord[] {
     if (prev && w.t0 < prev.t1) {
       const nextT0 = prev.t1;
       const nextT1 = Math.max(round3(nextT0 + 0.01), w.t1);
-      out.push(
-        w.brk === true
-          ? { t0: nextT0, t1: nextT1, text: w.text, brk: true }
-          : { t0: nextT0, t1: nextT1, text: w.text }
-      );
+      out.push({
+        t0: nextT0,
+        t1: nextT1,
+        text: w.text,
+        ...(w.brk === true ? { brk: true } : {}),
+        ...(w.phraseStyle ? { phraseStyle: w.phraseStyle } : {}),
+      });
     } else {
       out.push(w);
     }
@@ -130,7 +142,8 @@ function sortAndFixOverlaps(words: readonly CaptionWord[]): CaptionWord[] {
 function validateCaptionsOutput(
   words: CaptionWord[],
   mode: 'none' | 'words' = 'words',
-  stylePreset?: string
+  stylePreset?: string,
+  phraseStyle?: CaptionPhraseStyleId
 ): { ok: true; words: CaptionWord[] } | { ok: false; error: string } {
   if (words.length > ENGINE_LIMITS.captionWords) {
     return {
@@ -142,6 +155,7 @@ function validateCaptionsOutput(
     mode,
     words,
     ...(stylePreset ? { stylePreset } : {}),
+    ...(phraseStyle ? { phraseStyle } : {}),
   };
   const parsed = CaptionsSchema.safeParse(candidate);
   if (!parsed.success) {
@@ -258,7 +272,11 @@ export function replaceLineText(
     if (tokens.length === 0) {
       return { ok: false, words: base, error: 'Enter some caption text or remove the line.' };
     }
-    const replacement = distributeWordsInRange(tokens, target.t0, target.t1);
+    const targetStyle = base[target.startWordIndex]?.phraseStyle;
+    const rawReplacement = distributeWordsInRange(tokens, target.t0, target.t1);
+    const replacement = targetStyle
+      ? rawReplacement.map((w) => ({ ...w, phraseStyle: targetStyle }))
+      : rawReplacement;
     if (base[target.startWordIndex]?.brk === true && replacement.length > 0) {
       replacement[0] = withBrkTrue(replacement[0]);
     }
@@ -424,6 +442,7 @@ export function retimeCaptionLine(
         t1: Math.max(round3(wT0 + 0.001), wT1),
         text: slice[i].text,
         ...(i === 0 || slice[i].brk === true ? { brk: true } : {}),
+        ...(slice[i].phraseStyle ? { phraseStyle: slice[i].phraseStyle } : {}),
       });
       cursor = retimed[retimed.length - 1].t1;
     }
@@ -645,6 +664,7 @@ export function moveCaptionLine(
         t1: wT1,
         text: slice[i].text,
         ...(i === 0 || slice[i].brk === true ? { brk: true } : {}),
+        ...(slice[i].phraseStyle ? { phraseStyle: slice[i].phraseStyle } : {}),
       });
       prevWordEnd = wT1;
     }
@@ -696,7 +716,17 @@ export interface CaptionStylePatch {
 export type CaptionLookResetKey = 'font' | 'anim' | 'outline' | 'box' | 'basic';
 
 export interface CaptionEditOp {
-  op: 'replace' | 'add' | 'remove' | 'retime' | 'split' | 'move' | 'style' | 'mode' | 'set_look';
+  op:
+    | 'replace'
+    | 'add'
+    | 'remove'
+    | 'retime'
+    | 'split'
+    | 'move'
+    | 'style'
+    | 'mode'
+    | 'set_look'
+    | 'phrase_style';
   lineIndex?: number;
   t0?: number;
   t1?: number;
@@ -705,6 +735,7 @@ export interface CaptionEditOp {
   text?: string;
   preset?: string;
   style?: CaptionStylePatch;
+  phraseStyle?: CaptionPhraseStyleId | 'none' | null;
   mode?: 'none' | 'words';
   patch?: CaptionLook;
   reset?: CaptionLookResetKey[];
@@ -818,6 +849,10 @@ export function applyCaptionOps(
   let words: CaptionWord[] = [...(current.words ?? [])];
   let mode: 'none' | 'words' = current.mode;
   let stylePreset = current.stylePreset;
+  let phraseStyle: CaptionPhraseStyleId | undefined =
+    current.phraseStyle && isValidCaptionPhraseStyleId(current.phraseStyle)
+      ? current.phraseStyle
+      : undefined;
   let look: CaptionLook | undefined = current.look ? { ...current.look } : undefined;
   let firstChangedTime: number | undefined;
   let redundantCount = 0;
@@ -856,6 +891,25 @@ export function applyCaptionOps(
         redundantReason = 'the captions already use that style';
       }
       stylePreset = nextPreset === 'm-white-lower' ? 'default' : nextPreset;
+    } else if (op.op === 'phrase_style') {
+      const rawStyle = op.phraseStyle;
+      if (rawStyle === null || rawStyle === undefined || rawStyle === 'none') {
+        if (phraseStyle === undefined) {
+          redundantCount += 1;
+          redundantReason = 'captions already have no phrase style';
+        }
+        phraseStyle = undefined;
+      } else {
+        const clean = typeof rawStyle === 'string' ? rawStyle.trim() : '';
+        if (!isValidCaptionPhraseStyleId(clean)) {
+          return { ok: false, captions: current, error: 'That caption style is not available.' };
+        }
+        if (phraseStyle === clean) {
+          redundantCount += 1;
+          redundantReason = 'the captions already use that style';
+        }
+        phraseStyle = clean;
+      }
     } else if (op.op === 'set_look') {
       const prevLook = look ? { ...look } : undefined;
       const working: CaptionLook = look ? { ...look } : {};
@@ -998,6 +1052,7 @@ export function applyCaptionOps(
     mode,
     words,
     ...(stylePreset ? { stylePreset } : {}),
+    ...(phraseStyle ? { phraseStyle } : {}),
     ...(cleanedLook ? { look: cleanedLook } : {}),
   };
   const check = CaptionsSchema.safeParse(next);

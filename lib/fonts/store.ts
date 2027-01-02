@@ -2,6 +2,7 @@ import {
   FONT_CATALOG,
   NOTO_FALLBACK_FONTS,
   getCatalogFontOrDefault,
+  getDefaultScriptCatalogFont,
   getPreviewFamilyName,
   type CatalogFontEntry,
   type ScriptId,
@@ -384,21 +385,30 @@ export async function ensureFontLoaded(
   const failedFallbackScripts: ScriptId[] = [];
 
   for (const script of missingScripts) {
+    const scriptDefault = entry.id === 'standard' ? getDefaultScriptCatalogFont(script) : undefined;
     const fallback = NOTO_FALLBACK_FONTS[script];
-    if (!fallback) continue;
+    const targetFamily =
+      scriptDefault && !scriptDefault.builtIn && scriptDefault.googleFamily
+        ? scriptDefault.registeredFamily
+        : fallback?.registeredFamily;
+    const targetGoogle =
+      scriptDefault && !scriptDefault.builtIn && scriptDefault.googleFamily
+        ? scriptDefault.googleFamily
+        : fallback?.googleFamily;
+    const targetWeight =
+      scriptDefault && !scriptDefault.builtIn && scriptDefault.googleFamily
+        ? scriptDefault.weight
+        : fallback?.weight ?? 700;
+
+    if (!targetFamily || !targetGoogle) continue;
     // Note: latin, cyrillic, greek share Noto Sans; call once per script with full text
     // so unicode-range picks all needed subsets cleanly.
-    const familyKey = `${fallback.registeredFamily}::${script}`;
+    const familyKey = `${targetFamily}::${script}`;
     if (seenFallbackFamilies.has(familyKey)) continue;
     seenFallbackFamilies.add(familyKey);
 
     try {
-      await loadGoogleFontForText(
-        fallback.googleFamily,
-        fallback.registeredFamily,
-        fallback.weight,
-        text
-      );
+      await loadGoogleFontForText(targetGoogle, targetFamily, targetWeight, text);
     } catch (err) {
       failedFallbackScripts.push(script);
       if (!firstError) {

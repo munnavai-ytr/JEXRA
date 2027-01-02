@@ -380,12 +380,41 @@ export const SceneSchema = z
     }
   });
 
+export const CAPTION_PHRASE_STYLE_IDS = [
+  'box_pop',
+  'yellow_word',
+  'blue_word',
+  'stack',
+  'build_up',
+  'typing',
+  'big_word',
+  'dim_to_white',
+  'marker',
+  'black_bar',
+  'emoji_pop',
+] as const;
+
+export type CaptionPhraseStyleId = (typeof CAPTION_PHRASE_STYLE_IDS)[number];
+
+export const CAPTION_PHRASE_STYLE_ID_SET: ReadonlySet<string> = new Set<string>(
+  CAPTION_PHRASE_STYLE_IDS
+);
+
+export function isValidCaptionPhraseStyleId(
+  id: string | undefined | null
+): id is CaptionPhraseStyleId {
+  return typeof id === 'string' && CAPTION_PHRASE_STYLE_ID_SET.has(id);
+}
+
+export const CaptionPhraseStyleSchema = z.enum(CAPTION_PHRASE_STYLE_IDS);
+
 export const CaptionWordSchema = z
   .object({
     t0: FiniteNum.min(0).max(SPEC_BOUNDS.totalDurMax),
     t1: FiniteNum.min(0).max(SPEC_BOUNDS.totalDurMax),
     text: z.string().min(1).max(40),
     brk: z.boolean().optional(),
+    phraseStyle: CaptionPhraseStyleSchema.optional(),
   })
   .strict();
 
@@ -444,6 +473,7 @@ export const CaptionsSchema = z
     words: z.array(CaptionWordSchema).max(ENGINE_LIMITS.captionWords).optional(),
     stylePreset: z.string().min(1).max(48).optional(),
     look: CaptionLookSchema.optional(),
+    phraseStyle: CaptionPhraseStyleSchema.optional(),
   })
   .strict();
 

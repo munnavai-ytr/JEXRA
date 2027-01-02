@@ -185,6 +185,7 @@ export function preserveManualSettingsAfterAiEdit(
   const mergedCaptions: VideoSpec['captions'] = {
     ...nextCaptions,
     ...(prevCaptions.stylePreset ? { stylePreset: prevCaptions.stylePreset } : {}),
+    ...(prevCaptions.phraseStyle ? { phraseStyle: prevCaptions.phraseStyle } : {}),
     ...(cleanedLook ? { look: cleanedLook } : {}),
     mode: prevCaptions.mode === 'none' ? 'none' : nextCaptions.mode,
     ...(opts?.preserveCaptionWords &&

@@ -143,6 +143,7 @@ function shiftWords(
         t1,
         text: w.text.slice(0, 40),
         ...(w.brk === true ? { brk: true } : {}),
+        ...(w.phraseStyle ? { phraseStyle: w.phraseStyle } : {}),
       });
     }
   }

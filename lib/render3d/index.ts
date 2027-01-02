@@ -120,6 +120,11 @@ export type {
 } from './captionAnims';
 export { getCaptionDrawOptions } from './captionOptions';
 export type { CaptionDrawOptions } from './captionOptions';
+export {
+  BIG_WORD_COLORS,
+  drawPhraseCaptions,
+  matchPhraseEmoji,
+} from './phraseStyles';
 export { createProceduralAssetCanvas } from './env';
 export {
   ENV_INTENSITY,

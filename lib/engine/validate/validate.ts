@@ -11,8 +11,10 @@ import {
   PALETTE_REF_REGEX,
   SPEC_BOUNDS,
   VideoSpecSchema,
+  isValidCaptionPhraseStyleId,
   type Behavior,
   type CaptionLook,
+  type CaptionPhraseStyleId,
   type Ease,
   type EditClip,
   type EditClipKey,
@@ -1526,7 +1528,7 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
   // 5. Captions (normalised strictly after meta.durationSec is final)
   const rcap = isRecord(root.captions) ? root.captions : {};
   if (isRecord(root.captions)) {
-    stripUnknownKeys(rcap, ['mode', 'words', 'stylePreset', 'look'], 'captions', fixed);
+    stripUnknownKeys(rcap, ['mode', 'words', 'stylePreset', 'look', 'phraseStyle'], 'captions', fixed);
   } else if (root.captions !== undefined) {
     fixed.push('Replaced invalid captions with defaults');
   }
@@ -1547,6 +1549,20 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
       fixed.push('Dropped invalid captions.stylePreset');
     }
   }
+  if (rcap.phraseStyle !== undefined) {
+    if (typeof rcap.phraseStyle === 'string') {
+      const trimmedPhraseStyle = rcap.phraseStyle.trim();
+      if (isValidCaptionPhraseStyleId(trimmedPhraseStyle)) {
+        captions.phraseStyle = trimmedPhraseStyle;
+      } else if (trimmedPhraseStyle) {
+        fixed.push(`Dropped unknown captions.phraseStyle "${trimmedPhraseStyle.slice(0, 32)}"`);
+      } else {
+        fixed.push('Dropped empty captions.phraseStyle');
+      }
+    } else {
+      fixed.push('Dropped invalid captions.phraseStyle');
+    }
+  }
   const cleanLook = sanitizeCaptionLook(rcap.look, fixed);
   if (cleanLook) {
     captions.look = cleanLook;
@@ -1562,14 +1578,21 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
     let trimmedOverlap = 0;
     let droppedTooShort = 0;
 
-    const candidates: Array<{ t0: number; t1: number; text: string; brk?: true; origIdx: number }> = [];
+    const candidates: Array<{
+      t0: number;
+      t1: number;
+      text: string;
+      brk?: true;
+      phraseStyle?: CaptionPhraseStyleId;
+      origIdx: number;
+    }> = [];
     for (let i = 0; i < rcap.words.length; i += 1) {
       const w = rcap.words[i];
       if (!isRecord(w) || typeof w.text !== 'string' || !w.text.trim()) {
         droppedEmpty += 1;
         continue;
       }
-      stripUnknownKeys(w, ['t0', 't1', 'text', 'brk'], `captions.words[${i}]`, fixed);
+      stripUnknownKeys(w, ['t0', 't1', 'text', 'brk', 'phraseStyle'], `captions.words[${i}]`, fixed);
 
       let brk: true | undefined;
       if (w.brk !== undefined) {
@@ -1577,6 +1600,22 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
           if (w.brk) brk = true;
         } else {
           fixed.push(`Dropped invalid captions.words[${i}].brk`);
+        }
+      }
+
+      let wordPhraseStyle: CaptionPhraseStyleId | undefined;
+      if (w.phraseStyle !== undefined) {
+        if (typeof w.phraseStyle === 'string') {
+          const trimmedWordStyle = w.phraseStyle.trim();
+          if (isValidCaptionPhraseStyleId(trimmedWordStyle)) {
+            wordPhraseStyle = trimmedWordStyle;
+          } else if (trimmedWordStyle) {
+            fixed.push(`Dropped unknown captions.words[${i}].phraseStyle "${trimmedWordStyle.slice(0, 32)}"`);
+          } else {
+            fixed.push(`Dropped empty captions.words[${i}].phraseStyle`);
+          }
+        } else {
+          fixed.push(`Dropped invalid captions.words[${i}].phraseStyle`);
         }
       }
 
@@ -1622,7 +1661,14 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
         fixed.push(`Trimmed captions.words[${i}].text to 40 characters`);
       }
 
-      candidates.push({ t0, t1, text, ...(brk ? { brk } : {}), origIdx: i });
+      candidates.push({
+        t0,
+        t1,
+        text,
+        ...(brk ? { brk } : {}),
+        ...(wordPhraseStyle ? { phraseStyle: wordPhraseStyle } : {}),
+        origIdx: i,
+      });
     }
 
     // Stable-sort by start time
@@ -1639,13 +1685,20 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
     }
 
     // Remove overlaps first (trim w[i].t1 = w[i+1].t0, dropping if < 0.04s)
-    const nonOverlapping: Array<{ t0: number; t1: number; text: string; brk?: true }> = [];
+    const nonOverlapping: Array<{
+      t0: number;
+      t1: number;
+      text: string;
+      brk?: true;
+      phraseStyle?: CaptionPhraseStyleId;
+    }> = [];
     for (let i = 0; i < candidates.length; i += 1) {
       const cur = {
         t0: candidates[i].t0,
         t1: candidates[i].t1,
         text: candidates[i].text,
         ...(candidates[i].brk ? { brk: true as const } : {}),
+        ...(candidates[i].phraseStyle ? { phraseStyle: candidates[i].phraseStyle } : {}),
       };
       while (nonOverlapping.length > 0 && nonOverlapping[nonOverlapping.length - 1].t1 > cur.t0) {
         const prev = nonOverlapping[nonOverlapping.length - 1];

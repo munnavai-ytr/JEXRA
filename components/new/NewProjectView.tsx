@@ -1522,6 +1522,7 @@ export function NewProjectView() {
           t1: Math.max(0.001, w.t1 - off),
           text: w.text,
           ...(w.brk === true ? { brk: true } : {}),
+          ...(w.phraseStyle ? { phraseStyle: w.phraseStyle } : {}),
         }));
       }
       const peaks = await decodeVoicePeaks(record.blob);
@@ -3129,6 +3130,7 @@ export function NewProjectView() {
           t1: Math.max(0.001, w.t1 - off),
           text: w.text,
           ...(w.brk === true ? { brk: true } : {}),
+          ...(w.phraseStyle ? { phraseStyle: w.phraseStyle } : {}),
         }));
 
         const targetKey = `${scopeId}::${restoredAssetId}`;
@@ -3982,6 +3984,7 @@ export function NewProjectView() {
           t1: Math.max(0.001, w.t1 - off),
           text: w.text,
           ...(w.brk === true ? { brk: true } : {}),
+          ...(w.phraseStyle ? { phraseStyle: w.phraseStyle } : {}),
         }));
       }
 
@@ -4318,6 +4321,7 @@ export function NewProjectView() {
           t1: Math.max(0.001, w.t1 - off),
           text: w.text,
           ...(w.brk === true ? { brk: true } : {}),
+          ...(w.phraseStyle ? { phraseStyle: w.phraseStyle } : {}),
         }));
       }
 

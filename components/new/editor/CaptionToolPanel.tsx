@@ -2,7 +2,11 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, Minus, Plus, RotateCcw } from 'lucide-react';
-import type { CaptionLook, VideoSpec } from '@/lib/engine';
+import {
+  CAPTION_PHRASE_STYLE_IDS,
+  type CaptionLook,
+  type VideoSpec,
+} from '@/lib/engine';
 import {
   CAPTION_BOXES,
   CAPTION_COLOR_HEX,
@@ -826,6 +830,54 @@ export function CaptionToolPanel({
                   }`}
                 >
                   {preset.label}
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex flex-wrap gap-1.5 pt-1 border-t border-[var(--jx-border)]">
+            <button
+              type="button"
+              disabled={disabled}
+              aria-pressed={!spec.captions.phraseStyle}
+              onClick={() =>
+                onApplyOps([{ op: 'phrase_style', phraseStyle: null }], 'Caption phrase style', {
+                  showToast: false,
+                  coalesceKey: 'cap_phrase_style',
+                })
+              }
+              className={`min-h-[44px] px-3 rounded-xl border text-[12px] font-medium disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                !spec.captions.phraseStyle
+                  ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)] border-[var(--jx-accent)]'
+                  : 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] border-[var(--jx-border)]'
+              }`}
+            >
+              None
+            </button>
+            {CAPTION_PHRASE_STYLE_IDS.map((styleId) => {
+              const selected = spec.captions.phraseStyle === styleId;
+              return (
+                <button
+                  key={styleId}
+                  type="button"
+                  disabled={disabled}
+                  aria-pressed={selected}
+                  onClick={() =>
+                    onApplyOps(
+                      [{ op: 'phrase_style', phraseStyle: styleId }],
+                      'Caption phrase style',
+                      {
+                        showToast: false,
+                        coalesceKey: 'cap_phrase_style',
+                      }
+                    )
+                  }
+                  className={`min-h-[44px] px-3 rounded-xl border text-[12px] font-medium disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
+                    selected
+                      ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)] border-[var(--jx-accent)]'
+                      : 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] border-[var(--jx-border)]'
+                  }`}
+                >
+                  {styleId}
                 </button>
               );
             })}

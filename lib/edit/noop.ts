@@ -55,6 +55,7 @@ function normalizeSpecForCompare(spec: VideoSpec): unknown {
     captions: {
       mode: spec.captions.mode,
       stylePreset: spec.captions.stylePreset ?? 'default',
+      phraseStyle: spec.captions.phraseStyle ?? '',
       words: spec.captions.words ?? [],
       look: cleanCaptionLook(spec.captions.look) ?? {},
     },

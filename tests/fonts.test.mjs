@@ -117,8 +117,8 @@ test('downloadable catalog fonts use unique JX prefix, valid categories, and pas
   registerCoreModules(reg);
 
   const downloadable = FONT_CATALOG.filter((e) => !e.builtIn);
-  assert.equal(downloadable.length, 14);
-  assert.equal(CAPTION_FONT_IDS.length, 18);
+  assert.equal(downloadable.length, 16);
+  assert.equal(CAPTION_FONT_IDS.length, 20);
 
   const seenIds = new Set();
   const seenFamilies = new Set();
@@ -347,6 +347,26 @@ test('drawCaptions sets RTL direction and adds Noto fallbacks for missing script
     assert.equal(fill[3], 'ltr');
     assert.ok(fill[2].includes(CAPTION_FONT_SPECS.standard.fontFamily));
     assert.equal(fill[2].includes('JX Noto'), false);
+  }
+
+  // Hindi / Devanagari default resolves to downloadable Hind font without explicit selection
+  {
+    const baloo2 = getCatalogFont('baloo-2');
+    const hind = getCatalogFont('hind');
+    assert.ok(baloo2 && !baloo2.builtIn && baloo2.scripts.includes('devanagari'));
+    assert.ok(hind && !hind.builtIn && hind.scripts.includes('devanagari'));
+
+    const hindiReqs = getCaptionFontRequests(undefined, 'नमस्ते दुनिया', 'hi');
+    assert.ok(hindiReqs.some((r) => r.includes('"JX Hind"')));
+
+    const { ctx, events } = createMockCtx();
+    drawCaptions(ctx, [{ text: 'नमस्ते', progress: 1 }], {
+      width: 720,
+      height: 1280,
+    });
+    const fill = events.find((e) => e[0] === 'fillText');
+    assert.ok(fill);
+    assert.ok(fill[2].includes('"JX Hind"'));
   }
 });
 

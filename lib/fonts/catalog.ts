@@ -304,6 +304,30 @@ export const FONT_CATALOG: readonly CatalogFontEntry[] = [
     builtIn: false,
     googleFamily: 'Cairo',
   },
+
+  // Hindi / Devanagari downloadable fonts
+  {
+    id: 'baloo-2',
+    name: 'Baloo 2',
+    family: 'Baloo 2',
+    registeredFamily: 'JX Baloo 2',
+    category: 'Bold',
+    weight: 700,
+    scripts: ['devanagari', 'latin'],
+    builtIn: false,
+    googleFamily: 'Baloo+2',
+  },
+  {
+    id: 'hind',
+    name: 'Hind',
+    family: 'Hind',
+    registeredFamily: 'JX Hind',
+    category: 'Clean',
+    weight: 700,
+    scripts: ['devanagari', 'latin'],
+    builtIn: false,
+    googleFamily: 'Hind',
+  },
 ] as const;
 
 export const CAPTION_FONT_IDS = [
@@ -325,6 +349,8 @@ export const CAPTION_FONT_IDS = [
   'anek-bangla',
   'tiro-bangla',
   'cairo',
+  'baloo-2',
+  'hind',
 ] as const;
 
 export type CaptionCatalogFontId = (typeof CAPTION_FONT_IDS)[number];
@@ -332,6 +358,16 @@ export type CaptionCatalogFontId = (typeof CAPTION_FONT_IDS)[number];
 const CATALOG_BY_ID = new Map<string, CatalogFontEntry>(
   FONT_CATALOG.map((entry) => [entry.id, entry])
 );
+
+export const DEFAULT_SCRIPT_FONT_ID: Partial<Record<ScriptId, CaptionCatalogFontId>> = {
+  devanagari: 'hind',
+  arabic: 'cairo',
+};
+
+export function getDefaultScriptCatalogFont(script: ScriptId): CatalogFontEntry | undefined {
+  const mappedId = DEFAULT_SCRIPT_FONT_ID[script];
+  return mappedId ? CATALOG_BY_ID.get(mappedId) : undefined;
+}
 
 export const CAPTION_FONT_ID_SET: ReadonlySet<string> = new Set<string>(CAPTION_FONT_IDS);
 

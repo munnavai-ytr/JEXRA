@@ -1,8 +1,16 @@
-import { clamp, ease, type CaptionLook, type FrameCaptionWord } from '@/lib/engine';
+import {
+  clamp,
+  ease,
+  isValidCaptionPhraseStyleId,
+  type CaptionLook,
+  type CaptionPhraseStyleId,
+  type FrameCaptionWord,
+} from '@/lib/engine';
 import {
   FONT_CATALOG,
   NOTO_FALLBACK_FONTS,
   getCatalogFont,
+  getDefaultScriptCatalogFont,
   type CaptionCatalogFontId,
 } from '@/lib/fonts/catalog';
 import {
@@ -19,6 +27,7 @@ import {
   type CaptionAnimId,
   type CaptionOutAnimId,
 } from './captionAnims';
+import { drawPhraseCaptions } from './phraseStyles';
 
 export interface CaptionPreset {
   fontFamily: string;
@@ -365,9 +374,14 @@ function buildFallbackFamiliesForText(
   const seen = new Set<string>();
   const families: string[] = [];
   for (const script of missingScripts) {
+    const scriptDefault = fontId === 'standard' ? getDefaultScriptCatalogFont(script) : undefined;
     const fb = NOTO_FALLBACK_FONTS[script];
-    if (!fb) continue;
-    const quoted = `"${fb.registeredFamily}"`;
+    const targetFamily =
+      scriptDefault && !scriptDefault.builtIn
+        ? scriptDefault.registeredFamily
+        : fb?.registeredFamily;
+    if (!targetFamily) continue;
+    const quoted = `"${targetFamily}"`;
     if (!seen.has(quoted)) {
       seen.add(quoted);
       families.push(quoted);
@@ -688,6 +702,7 @@ export function drawCaptions(
     clear?: boolean;
     look?: CaptionLook;
     language?: string;
+    phraseStyle?: CaptionPhraseStyleId;
   }
 ): void {
   const { width, height, clear = true, look, language } = opts;
@@ -705,6 +720,48 @@ export function drawCaptions(
       ? look.box
       : 'none';
   const hasBox = box !== 'none';
+
+  const resolvedPhraseStyle = words[0]?.phraseStyle ?? opts.phraseStyle;
+  if (isValidCaptionPhraseStyleId(resolvedPhraseStyle)) {
+    const fullText = words.map((w) => w.text).join(' ');
+    const { fontFamily, fontWeight } = resolveFontConfig(preset, look, fullText, language);
+    const baseFontPx = Math.max(10, height * preset.baseHeightRatio);
+    const dx = look?.dx !== undefined && Number.isFinite(look.dx) ? clamp(look.dx, -0.45, 0.45) : 0;
+    const dy = look?.dy !== undefined && Number.isFinite(look.dy) ? clamp(look.dy, -0.45, 0.45) : 0;
+    const cx = dx === 0 ? width * 0.5 : clamp(width * (0.5 + dx), width * 0.05, width * 0.95);
+    const cy =
+      dy === 0
+        ? height * preset.yRatio
+        : clamp(height * (preset.yRatio + dy), height * 0.05, height * 0.95);
+    const zoom =
+      look?.zoom !== undefined && Number.isFinite(look.zoom) ? clamp(look.zoom, 0.5, 2.0) : 1;
+    const rotateDeg =
+      look?.rotate !== undefined && Number.isFinite(look.rotate) ? clamp(look.rotate, -180, 180) : 0;
+    const rotationRad = rotateDeg === 0 ? 0 : (rotateDeg * Math.PI) / 180;
+    const strokeRatio = resolveCaptionStrokeRatio(preset, look);
+    drawPhraseCaptions({
+      ctx,
+      words,
+      phraseStyle: resolvedPhraseStyle,
+      width,
+      height,
+      cx,
+      cy,
+      baseFontPx,
+      fontFamily,
+      fontWeight,
+      normalFillColor: preset.fillColor,
+      strokeRatio,
+      boxColor: hasBox ? CAPTION_BOX_COLORS[box] : null,
+      direction: detectTextDirection(fullText),
+      zoom,
+      rotationRad,
+      look,
+      popWindow: preset.popWindow,
+      popStartScale: preset.popStartScale,
+    });
+    return;
+  }
 
   ctx.save();
   ctx.direction = detectTextDirection(active.text);

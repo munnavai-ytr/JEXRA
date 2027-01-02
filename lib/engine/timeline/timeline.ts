@@ -3,6 +3,8 @@ import type { ModuleRegistry } from '../registry/registry';
 import {
   ENGINE_SPEC_VERSION,
   SPEC_BOUNDS,
+  isValidCaptionPhraseStyleId,
+  type CaptionPhraseStyleId,
   type Scene,
   type SpecNode,
   type TransitionIn,
@@ -10,6 +12,7 @@ import {
 } from '../spec/types';
 import { clamp, isHexColor, roundNum, type Vec3 } from '../util/rng';
 import { applyBehaviors } from './behaviors';
+import { getPhrasesForSpec } from './captionPhrases';
 import { evaluateClipView, resolveClips, type FrameView } from './clips';
 import {
   evalNumAnim,
@@ -169,6 +172,11 @@ export interface FrameCaptionWord {
   text: string;
   wordIndex: number;
   progress: number;
+  active?: boolean;
+  activePhraseIndex?: number;
+  phraseProgress?: number;
+  phraseStyle?: CaptionPhraseStyleId;
+  phraseIndex?: number;
 }
 
 export interface FrameState {
@@ -215,23 +223,93 @@ function isNodeVisible(node: SpecNode, localT: number, parentVisible: boolean): 
   return true;
 }
 
-function evaluateCaptionsAt(spec: VideoSpec, t: number): FrameCaptionWord[] | undefined {
-  if (spec.captions.mode !== 'words' || !spec.captions.words || spec.captions.words.length === 0) {
+export function evaluateCaptionsAt(spec: VideoSpec, t: number): FrameCaptionWord[] | undefined {
+  const words = spec.captions.words;
+  if (spec.captions.mode !== 'words' || !words || words.length === 0) {
     return undefined;
   }
-  const active: FrameCaptionWord[] = [];
-  for (let i = 0; i < spec.captions.words.length; i += 1) {
-    const w = spec.captions.words[i];
-    if (t >= w.t0 && t <= w.t1) {
-      const span = Math.max(0.001, w.t1 - w.t0);
-      active.push({
-        text: w.text,
-        wordIndex: i,
-        progress: clamp((t - w.t0) / span, 0, 1),
-      });
+
+  const globalStyle = isValidCaptionPhraseStyleId(spec.captions.phraseStyle)
+    ? spec.captions.phraseStyle
+    : undefined;
+  const hasWordStyle = !globalStyle && words.some((w) => isValidCaptionPhraseStyleId(w.phraseStyle));
+
+  // Preserve exact legacy 1-word behavior when no phrase style is set anywhere
+  if (!globalStyle && !hasWordStyle) {
+    const active: FrameCaptionWord[] = [];
+    for (let i = 0; i < words.length; i += 1) {
+      const w = words[i];
+      if (t >= w.t0 && t <= w.t1) {
+        const span = Math.max(0.001, w.t1 - w.t0);
+        active.push({
+          text: w.text,
+          wordIndex: i,
+          progress: clamp((t - w.t0) / span, 0, 1),
+        });
+      }
+    }
+    return active.length > 0 ? active : undefined;
+  }
+
+  const phrases = getPhrasesForSpec(spec);
+  if (phrases.length === 0) return undefined;
+
+  let activePhrase = undefined as (typeof phrases)[number] | undefined;
+  for (let p = 0; p < phrases.length; p += 1) {
+    const cur = phrases[p];
+    const next = phrases[p + 1];
+    const bridgesRight = next !== undefined && Math.abs(cur.visibleEnd - next.start) < 1e-6;
+    if (t >= cur.start && (bridgesRight ? t < cur.visibleEnd : t <= cur.visibleEnd)) {
+      activePhrase = cur;
+      break;
     }
   }
-  return active.length > 0 ? active : undefined;
+  if (!activePhrase) return undefined;
+
+  const phraseStyle = activePhrase.phraseStyle;
+  if (!phraseStyle) {
+    // Fallback to exact legacy 1-word rendering for unstyled spans when global phraseStyle is absent
+    const active: FrameCaptionWord[] = [];
+    for (const w of activePhrase.words) {
+      if (t >= w.t0 && t <= w.t1) {
+        const span = Math.max(0.001, w.t1 - w.t0);
+        active.push({
+          text: w.text,
+          wordIndex: w.wordIndex,
+          progress: clamp((t - w.t0) / span, 0, 1),
+        });
+      }
+    }
+    return active.length > 0 ? active : undefined;
+  }
+
+  const pw = activePhrase.words;
+  let activeIdx = 0;
+  for (let k = 0; k < pw.length; k += 1) {
+    if (pw[k].t0 <= t) {
+      activeIdx = k;
+    } else {
+      break;
+    }
+  }
+
+  const phraseSpan = Math.max(0.001, activePhrase.visibleEnd - activePhrase.start);
+  const phraseProgress = clamp((t - activePhrase.start) / phraseSpan, 0, 1);
+
+  return pw.map((w, k) => {
+    const wSpan = Math.max(0.001, w.t1 - w.t0);
+    const wordProgress = t < w.t0 ? 0 : t >= w.t1 ? 1 : clamp((t - w.t0) / wSpan, 0, 1);
+    return {
+      text: w.text,
+      wordIndex: w.wordIndex,
+      progress: wordProgress,
+      active: k === activeIdx,
+      activePhraseIndex: activeIdx,
+      phraseProgress,
+      phraseStyle,
+      phraseIndex: activePhrase.index,
+    };
+  });
 }
 
 /**
