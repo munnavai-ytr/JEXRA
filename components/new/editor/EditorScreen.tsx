@@ -504,7 +504,9 @@ export function EditorScreen({
   const styleSheetOpen =
     !fixMode &&
     toolBarMode === 'captions' &&
-    (activeCaptionTool === 'font' || activeCaptionTool === 'anim');
+    (activeCaptionTool === 'font' ||
+      activeCaptionTool === 'anim' ||
+      activeCaptionTool === 'style');
   const editSheetOpen =
     !fixMode && toolBarMode === 'captions' && activeCaptionTool === 'edit';
   const sheetGeom = useMemo(

@@ -12,6 +12,18 @@ import {
   resolveTileFrame,
 } from '../components/new/editor/AnimationPanel.tsx';
 import {
+  PHRASE_STYLE_CYCLE_MS,
+  PHRASE_STYLE_FRAME_INTERVAL_MS,
+  PHRASE_STYLE_LANGUAGE_TABS,
+  PHRASE_STYLE_SAMPLES,
+  buildPhraseSampleWords,
+} from '../components/new/editor/CaptionStylesPanel.tsx';
+import {
+  CAPTION_PHRASE_STYLE_LABELS,
+  matchPhraseEmoji,
+  resolveInitialPhraseStyleTab,
+} from '../lib/render3d/phraseStyles.ts';
+import {
   computeInAnimWindow,
   computeOutAnimWindow,
 } from '../lib/render3d/captionAnims.ts';
@@ -174,16 +186,54 @@ test('AnimationPanel fixed sample text and tile timing cycle match specification
   assert.equal(outBlank.blank, true);
 });
 
-test('UI components use Lucide icons only, no custom SVGs, and separate Font/Animation sheets without tab switcher', () => {
+test('CaptionStylesPanel sample phrases, language tabs, and ~15fps loop timing match specification', () => {
+  assert.equal(PHRASE_STYLE_CYCLE_MS, 1800);
+  assert.equal(PHRASE_STYLE_FRAME_INTERVAL_MS, 66);
+  assert.deepEqual(
+    PHRASE_STYLE_LANGUAGE_TABS.map((t) => t.label),
+    ['Bangla', 'English', 'Hindi']
+  );
+
+  // Auto-picks tab matching video language
+  assert.equal(resolveInitialPhraseStyleTab('bn', []), 'bn');
+  assert.equal(resolveInitialPhraseStyleTab('Bangla', []), 'bn');
+  assert.equal(resolveInitialPhraseStyleTab('hi', []), 'hi');
+  assert.equal(resolveInitialPhraseStyleTab('Hindi', []), 'hi');
+  assert.equal(resolveInitialPhraseStyleTab('en', []), 'en');
+  assert.equal(resolveInitialPhraseStyleTab(undefined, ['bengali']), 'bn');
+  assert.equal(resolveInitialPhraseStyleTab(undefined, ['devanagari']), 'hi');
+
+  // All 3 sample phrases have 3 words and trigger an Emoji Pop match cleanly
+  for (const tab of ['bn', 'en', 'hi']) {
+    const words = PHRASE_STYLE_SAMPLES[tab];
+    assert.equal(words.length, 3);
+    assert.ok(
+      matchPhraseEmoji(words.map((text) => ({ text })), 1),
+      `${tab} preview sample matches an Emoji Pop keyword`
+    );
+    const frame0 = buildPhraseSampleWords(tab, 0);
+    assert.equal(frame0[0].active, true);
+    const frame1 = buildPhraseSampleWords(tab, 840);
+    assert.equal(frame1[1].active, true);
+    const frame2 = buildPhraseSampleWords(tab, 1500);
+    assert.equal(frame2[2].active, true);
+  }
+});
+
+test('UI components use Lucide icons only, no custom SVGs, and Font/Animation/Styles use CaptionStyleSheet cleanly', () => {
   const sheetSrc = fs.readFileSync(path.join(ROOT, 'components/new/editor/CaptionStyleSheet.tsx'), 'utf8');
+  const toolBarSrc = fs.readFileSync(path.join(ROOT, 'components/new/editor/CaptionToolBar.tsx'), 'utf8');
+  const editorSrc = fs.readFileSync(path.join(ROOT, 'components/new/editor/EditorScreen.tsx'), 'utf8');
   const toolPanelSrc = fs.readFileSync(path.join(ROOT, 'components/new/editor/CaptionToolPanel.tsx'), 'utf8');
   const fontSrc = fs.readFileSync(path.join(ROOT, 'components/new/editor/FontPanel.tsx'), 'utf8');
   const animSrc = fs.readFileSync(path.join(ROOT, 'components/new/editor/AnimationPanel.tsx'), 'utf8');
+  const stylesSrc = fs.readFileSync(path.join(ROOT, 'components/new/editor/CaptionStylesPanel.tsx'), 'utf8');
 
   for (const [name, src] of [
     ['CaptionStyleSheet.tsx', sheetSrc],
     ['FontPanel.tsx', fontSrc],
     ['AnimationPanel.tsx', animSrc],
+    ['CaptionStylesPanel.tsx', stylesSrc],
   ]) {
     assert.equal(/<svg[\s>]/i.test(src), false, `${name} must not render custom <svg> elements`);
   }
@@ -191,10 +241,24 @@ test('UI components use Lucide icons only, no custom SVGs, and separate Font/Ani
   assert.equal(/role="tablist"/.test(sheetSrc), false);
   assert.equal(/'Fonts'/.test(sheetSrc), false);
   assert.equal(/'Animations'/.test(sheetSrc), false);
+  assert.match(toolBarSrc, /label:\s*'Styles'/);
+  assert.match(editorSrc, /activeCaptionTool === 'style'/);
   assert.match(toolPanelSrc, /key="font"/);
   assert.match(toolPanelSrc, /title="Font"/);
   assert.match(toolPanelSrc, /key="anim"/);
   assert.match(toolPanelSrc, /title="Animation"/);
+  assert.match(toolPanelSrc, /key="style"/);
+  assert.match(toolPanelSrc, /title="Caption Styles"/);
+  assert.equal(/cap_phrase_style/.test(toolPanelSrc), false);
+  assert.match(stylesSrc, /grid-cols-2/);
+  assert.match(stylesSrc, /Apply to all/);
+  assert.match(stylesSrc, /IntersectionObserver/);
+  assert.match(stylesSrc, /reducedGfx/);
+  assert.match(stylesSrc, /drawPhraseCaptions/);
+  assert.match(stylesSrc, /ensureFontLoaded/);
+  assert.match(stylesSrc, /presetChoices/);
+  assert.equal(/coalesceKey:\s*'cap_phrase_style'/.test(stylesSrc), false);
+  assert.equal(Object.keys(CAPTION_PHRASE_STYLE_LABELS).length, 11);
   assert.match(fontSrc, /'System'/);
   assert.match(fontSrc, /Other languages/);
   assert.match(fontSrc, /aria-label="Reset font"/);
@@ -204,3 +268,4 @@ test('UI components use Lucide icons only, no custom SVGs, and separate Font/Ani
   assert.match(animSrc, /aria-label="Reset animation"/);
   assert.equal(/Done choosing animation/.test(animSrc), false);
 });
+

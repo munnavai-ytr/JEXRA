@@ -60,7 +60,7 @@ export function CaptionToolBar({
   onToggleVisible,
 }: CaptionToolBarProps) {
   const trailingTools: Array<{ id: CaptionToolId; label: string; Icon: typeof Pencil }> = [
-    { id: 'style', label: 'Style', Icon: Sparkles },
+    { id: 'style', label: 'Styles', Icon: Sparkles },
     { id: 'font', label: 'Font', Icon: CaseSensitive },
     { id: 'anim', label: 'Animation', Icon: Play },
     { id: 'colour', label: 'Colour', Icon: Palette },

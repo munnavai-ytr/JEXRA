@@ -312,12 +312,17 @@ export function getPhrasesForSpec(spec: Pick<VideoSpec, 'meta' | 'captions'>): C
 
   const width = spec.meta.width > 0 ? spec.meta.width : 1080;
   const height = spec.meta.height > 0 ? spec.meta.height : 1920;
-  const estFontPx = estimateCaptionFontPx(height, spec.captions.stylePreset, spec.captions.look);
   const globalStyle = isValidCaptionPhraseStyleId(spec.captions.phraseStyle)
     ? spec.captions.phraseStyle
     : undefined;
+  const hasAnyPhraseStyle = Boolean(
+    globalStyle || words.some((w) => isValidCaptionPhraseStyleId(w.phraseStyle))
+  );
+  const estFontPx =
+    estimateCaptionFontPx(height, spec.captions.stylePreset, spec.captions.look) *
+    (hasAnyPhraseStyle ? 1.2 : 1);
 
-  const key = `${globalStyle ?? ''}|${width}x${height}|${Math.round(estFontPx * 10)}`;
+  const key = `${globalStyle ?? ''}|${hasAnyPhraseStyle ? 'p' : 's'}|${width}x${height}|${Math.round(estFontPx * 10)}`;
   let inner = phrasesByWordsCache.get(words);
   if (inner) {
     const cached = inner.get(key);

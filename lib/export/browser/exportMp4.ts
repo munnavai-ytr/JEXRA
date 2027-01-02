@@ -1,8 +1,8 @@
 import { getOutputDurationSec, type ModuleRegistry, type VideoSpec } from '@/lib/engine';
 import { applyFadeEnvelope } from '@/lib/engine/voice';
-import { collectCaptionText } from '@/lib/fonts/scripts';
 import { ensureFontLoaded, type FontLoadResult } from '@/lib/fonts/store';
 import {
+  collectRequiredCaptionFontLoads,
   drawCaptions,
   ensureCaptionFontsLoaded,
   getCaptionDrawOptions,
@@ -163,20 +163,26 @@ async function warmCaptionFonts(
   language?: string,
   allowFontFallback?: boolean
 ): Promise<void> {
-  const captionText = collectCaptionText(spec.captions.words);
-  const loadResult = await ensureFontLoaded(spec.captions.look?.font, captionText, {
-    projectLanguage: language,
-  });
-  if (!loadResult.ok && !allowFontFallback) {
-    throw new CaptionFontLoadError(loadResult);
-  }
+  const fontLoads = collectRequiredCaptionFontLoads(spec.captions, language);
+  for (const req of fontLoads) {
+    const loadResult = await ensureFontLoaded(req.fontId, req.text, {
+      projectLanguage: language,
+    });
+    if (!loadResult.ok && !allowFontFallback) {
+      throw new CaptionFontLoadError(loadResult);
+    }
 
-  await ensureCaptionFontsLoaded(
-    spec.captions.look,
-    typeof document !== 'undefined' ? document.fonts : undefined,
-    captionText,
-    language
-  );
+    const reqLook = req.fontId
+      ? { ...(spec.captions.look ?? {}), font: req.fontId }
+      : spec.captions.look;
+    await ensureCaptionFontsLoaded(
+      reqLook,
+      typeof document !== 'undefined' ? document.fonts : undefined,
+      req.text,
+      language,
+      req.phraseStyle
+    );
+  }
   const sampleText =
     spec.captions.words?.find((w) => w.text.trim().length > 0)?.text ?? 'Sample বাংলা';
 

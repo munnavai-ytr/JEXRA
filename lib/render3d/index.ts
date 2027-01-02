@@ -64,6 +64,8 @@ export {
   CAPTION_POSITION_Y,
   DEFAULT_CAPTION_STYLE,
   MAX_CAPTION_STYLE_ID_LEN,
+  PHRASE_FONT_SIZE_SCALE,
+  PHRASE_DEFAULT_STROKE_RATIO,
   clampCaptionSizeStep,
   parseCaptionStyleId,
   captionStyleId,
@@ -71,6 +73,9 @@ export {
   fitFontSize,
   captionPopScale,
   computeCaptionLayout,
+  resolveEffectiveCaptionFontId,
+  resolveFontConfig,
+  collectRequiredCaptionFontLoads,
   getCaptionFontRequests,
   ensureCaptionFontsLoaded,
   resolveCaptionStrokeRatio,
@@ -122,9 +127,16 @@ export { getCaptionDrawOptions } from './captionOptions';
 export type { CaptionDrawOptions } from './captionOptions';
 export {
   BIG_WORD_COLORS,
+  CAPTION_PHRASE_STYLE_LABELS,
+  PHRASE_STYLE_DEFAULT_FONTS,
+  PHRASE_STYLE_LINE_HEIGHT,
   drawPhraseCaptions,
+  getPhraseStyleDefaultFontId,
   matchPhraseEmoji,
+  resolveInitialPhraseStyleTab,
+  resolvePhraseStyleLanguageTab,
 } from './phraseStyles';
+export type { PhraseStyleLanguageTab } from './phraseStyles';
 export { createProceduralAssetCanvas } from './env';
 export {
   ENV_INTENSITY,

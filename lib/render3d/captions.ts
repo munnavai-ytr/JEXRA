@@ -27,7 +27,11 @@ import {
   type CaptionAnimId,
   type CaptionOutAnimId,
 } from './captionAnims';
-import { drawPhraseCaptions } from './phraseStyles';
+import {
+  drawPhraseCaptions,
+  getPhraseStyleDefaultFontId,
+  resolvePhraseStyleLanguageTab,
+} from './phraseStyles';
 
 export interface CaptionPreset {
   fontFamily: string;
@@ -390,24 +394,49 @@ function buildFallbackFamiliesForText(
   return families;
 }
 
-function resolveFontConfig(
+export const PHRASE_FONT_SIZE_SCALE = 1.2;
+export const PHRASE_DEFAULT_STROKE_RATIO = 0.14;
+
+export function resolveEffectiveCaptionFontId(
+  look?: CaptionLook,
+  phraseStyle?: CaptionPhraseStyleId,
+  text?: string,
+  language?: string
+): { fontId: CaptionFontId; useCatalogSpec: boolean } {
+  if (
+    look?.font &&
+    look.font !== 'standard' &&
+    Object.prototype.hasOwnProperty.call(CAPTION_FONT_SPECS, look.font)
+  ) {
+    return { fontId: look.font, useCatalogSpec: true };
+  }
+  if (phraseStyle && isValidCaptionPhraseStyleId(phraseStyle)) {
+    const langTab = resolvePhraseStyleLanguageTab(text, language);
+    return { fontId: getPhraseStyleDefaultFontId(phraseStyle, langTab), useCatalogSpec: true };
+  }
+  const hasExplicitStandard = look?.font === 'standard';
+  return { fontId: 'standard', useCatalogSpec: hasExplicitStandard };
+}
+
+export function resolveFontConfig(
   preset: CaptionPreset,
   look?: CaptionLook,
   text?: string,
-  language?: string
+  language?: string,
+  phraseStyle?: CaptionPhraseStyleId
 ): {
   fontFamily: string;
   fontWeight: number;
 } {
-  const fontId: CaptionFontId =
-    look?.font && Object.prototype.hasOwnProperty.call(CAPTION_FONT_SPECS, look.font)
-      ? look.font
-      : 'standard';
+  const { fontId, useCatalogSpec } = resolveEffectiveCaptionFontId(
+    look,
+    phraseStyle,
+    text,
+    language
+  );
   const entry = getCatalogFont(fontId);
-  const hasExplicitFont =
-    Boolean(look?.font) && Object.prototype.hasOwnProperty.call(CAPTION_FONT_SPECS, look!.font!);
-  const baseFamily = hasExplicitFont ? CAPTION_FONT_SPECS[fontId].fontFamily : preset.fontFamily;
-  const baseWeight = hasExplicitFont ? CAPTION_FONT_SPECS[fontId].fontWeight : preset.fontWeight;
+  const baseFamily = useCatalogSpec ? CAPTION_FONT_SPECS[fontId].fontFamily : preset.fontFamily;
+  const baseWeight = useCatalogSpec ? CAPTION_FONT_SPECS[fontId].fontWeight : preset.fontWeight;
 
   const fallbackFamilies = buildFallbackFamiliesForText(fontId, text, language);
   if (fallbackFamilies.length === 0) {
@@ -587,12 +616,10 @@ export interface CaptionFontFaceLoader {
 export function getCaptionFontRequests(
   look?: CaptionLook,
   sampleText?: string,
-  language?: string
+  language?: string,
+  phraseStyle?: CaptionPhraseStyleId
 ): string[] {
-  const fontId: CaptionFontId =
-    look?.font && Object.prototype.hasOwnProperty.call(CAPTION_FONT_SPECS, look.font)
-      ? look.font
-      : 'standard';
+  const { fontId } = resolveEffectiveCaptionFontId(look, phraseStyle, sampleText, language);
   const entry = getCatalogFont(fontId);
   const weight = CAPTION_FONT_SPECS[fontId].fontWeight;
 
@@ -619,6 +646,83 @@ export function getCaptionFontRequests(
 }
 
 /**
+ * Returns the deduplicated `(fontId, text)` pairs needed so both custom font choices
+ * and per-style default fonts are preloaded for preview and export.
+ */
+export function collectRequiredCaptionFontLoads(
+  captions: {
+    phraseStyle?: CaptionPhraseStyleId;
+    look?: CaptionLook;
+    words?: readonly { text: string; phraseStyle?: CaptionPhraseStyleId }[];
+  },
+  language?: string
+): Array<{ fontId: CaptionFontId | undefined; text: string; phraseStyle?: CaptionPhraseStyleId }> {
+  const words = captions.words ?? [];
+  const fullText = words
+    .map((w) => w.text.trim())
+    .filter(Boolean)
+    .join(' ');
+  const explicitFont = captions.look?.font;
+  if (explicitFont && explicitFont !== 'standard') {
+    return [{ fontId: explicitFont, text: fullText, phraseStyle: captions.phraseStyle }];
+  }
+
+  const globalStyle = isValidCaptionPhraseStyleId(captions.phraseStyle)
+    ? captions.phraseStyle
+    : undefined;
+  const hasWordStyles = words.some((w) => isValidCaptionPhraseStyleId(w.phraseStyle));
+
+  if (!globalStyle && !hasWordStyles) {
+    return [{ fontId: explicitFont, text: fullText }];
+  }
+
+  if (words.length === 0 && globalStyle) {
+    const langTab = resolvePhraseStyleLanguageTab('', language);
+    return [
+      {
+        fontId: getPhraseStyleDefaultFontId(globalStyle, langTab),
+        text: '',
+        phraseStyle: globalStyle,
+      },
+    ];
+  }
+
+  const grouped = new Map<
+    string,
+    { fontId: CaptionFontId; texts: string[]; phraseStyle?: CaptionPhraseStyleId }
+  >();
+  for (const w of words) {
+    const trimmed = w.text.trim();
+    if (!trimmed) continue;
+    const style = isValidCaptionPhraseStyleId(w.phraseStyle) ? w.phraseStyle : globalStyle;
+    const fontId: CaptionFontId = style
+      ? getPhraseStyleDefaultFontId(style, resolvePhraseStyleLanguageTab(trimmed, language))
+      : 'standard';
+    const key = `${fontId}|${style ?? ''}`;
+    let bucket = grouped.get(key);
+    if (!bucket) {
+      bucket = { fontId, texts: [], ...(style ? { phraseStyle: style } : {}) };
+      grouped.set(key, bucket);
+    }
+    bucket.texts.push(trimmed);
+  }
+
+  if (grouped.size === 0) {
+    const fallbackStyle = globalStyle;
+    const fontId: CaptionFontId | undefined = fallbackStyle
+      ? getPhraseStyleDefaultFontId(fallbackStyle, resolvePhraseStyleLanguageTab('', language))
+      : explicitFont;
+    return [{ fontId, text: fullText, ...(fallbackStyle ? { phraseStyle: fallbackStyle } : {}) }];
+  }
+
+  return Array.from(grouped.values()).map((entry) => ({
+    fontId: entry.fontId,
+    text: entry.texts.join(' '),
+    ...(entry.phraseStyle ? { phraseStyle: entry.phraseStyle } : {}),
+  }));
+}
+
+/**
  * Preloads the web fonts needed for caption rendering (Montserrat / Noto Sans Bengali).
  * Safe to call in SSR or headless tests (resolves immediately when no FontFaceSet is passed).
  */
@@ -626,13 +730,14 @@ export async function ensureCaptionFontsLoaded(
   look?: CaptionLook,
   fonts?: CaptionFontFaceLoader | null,
   sampleText?: string,
-  language?: string
+  language?: string,
+  phraseStyle?: CaptionPhraseStyleId
 ): Promise<void> {
   if (!fonts) return;
 
   const loads: Promise<unknown>[] = [];
   if (typeof fonts.load === 'function') {
-    for (const req of getCaptionFontRequests(look, sampleText, language)) {
+    for (const req of getCaptionFontRequests(look, sampleText, language, phraseStyle)) {
       loads.push(fonts.load(req));
     }
   }
@@ -675,8 +780,15 @@ function drawRoundedRectPath(
 
 export function resolveCaptionStrokeRatio(
   preset: CaptionPreset,
-  look?: CaptionLook
+  look?: CaptionLook,
+  phraseStyle?: CaptionPhraseStyleId
 ): number {
+  if (phraseStyle && isValidCaptionPhraseStyleId(phraseStyle)) {
+    if (look?.outline && Object.prototype.hasOwnProperty.call(CAPTION_OUTLINE_RATIOS, look.outline)) {
+      return CAPTION_OUTLINE_RATIOS[look.outline];
+    }
+    return PHRASE_DEFAULT_STROKE_RATIO;
+  }
   if (look?.outline && Object.prototype.hasOwnProperty.call(CAPTION_OUTLINE_RATIOS, look.outline)) {
     return CAPTION_OUTLINE_RATIOS[look.outline];
   }
@@ -724,8 +836,14 @@ export function drawCaptions(
   const resolvedPhraseStyle = words[0]?.phraseStyle ?? opts.phraseStyle;
   if (isValidCaptionPhraseStyleId(resolvedPhraseStyle)) {
     const fullText = words.map((w) => w.text).join(' ');
-    const { fontFamily, fontWeight } = resolveFontConfig(preset, look, fullText, language);
-    const baseFontPx = Math.max(10, height * preset.baseHeightRatio);
+    const { fontFamily, fontWeight } = resolveFontConfig(
+      preset,
+      look,
+      fullText,
+      language,
+      resolvedPhraseStyle
+    );
+    const baseFontPx = Math.max(10, height * preset.baseHeightRatio * PHRASE_FONT_SIZE_SCALE);
     const dx = look?.dx !== undefined && Number.isFinite(look.dx) ? clamp(look.dx, -0.45, 0.45) : 0;
     const dy = look?.dy !== undefined && Number.isFinite(look.dy) ? clamp(look.dy, -0.45, 0.45) : 0;
     const cx = dx === 0 ? width * 0.5 : clamp(width * (0.5 + dx), width * 0.05, width * 0.95);
@@ -738,7 +856,7 @@ export function drawCaptions(
     const rotateDeg =
       look?.rotate !== undefined && Number.isFinite(look.rotate) ? clamp(look.rotate, -180, 180) : 0;
     const rotationRad = rotateDeg === 0 ? 0 : (rotateDeg * Math.PI) / 180;
-    const strokeRatio = resolveCaptionStrokeRatio(preset, look);
+    const strokeRatio = resolveCaptionStrokeRatio(preset, look, resolvedPhraseStyle);
     drawPhraseCaptions({
       ctx,
       words,
@@ -752,7 +870,6 @@ export function drawCaptions(
       fontWeight,
       normalFillColor: preset.fillColor,
       strokeRatio,
-      boxColor: hasBox ? CAPTION_BOX_COLORS[box] : null,
       direction: detectTextDirection(fullText),
       zoom,
       rotationRad,

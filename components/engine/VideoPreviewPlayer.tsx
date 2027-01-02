@@ -3,6 +3,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type MutableRefObject,
@@ -34,9 +35,9 @@ import {
   PREVIEW_MIX_DEBOUNCE_MS,
   PREVIEW_MIX_SAMPLE_RATE,
 } from '@/lib/editor/previewVoiceMix';
-import { collectCaptionText } from '@/lib/fonts/scripts';
 import { ensureFontLoaded } from '@/lib/fonts/store';
 import {
+  collectRequiredCaptionFontLoads,
   createVideoRenderer,
   drawCaptions,
   ensureCaptionFontsLoaded,
@@ -1140,24 +1141,41 @@ export function VideoPreviewPlayer({
     projectLanguageRef.current = projectLanguage;
   }, [projectLanguage]);
 
-  // Preload selected caption font (and any missing script fallbacks) when font,
-  // caption text, or project language changes, then repaint once ready.
+  // Preload selected caption font (or per-style default fonts and script fallbacks)
+  // when font, phraseStyle, words, or project language changes, then repaint once ready.
   // Never runs during playback frame ticks.
   const captionFont = spec.captions.look?.font;
-  const captionTextForFonts = collectCaptionText(spec.captions.words);
+  const captionPhraseStyle = spec.captions.phraseStyle;
+  const captionWords = spec.captions.words;
+  const captionFontLoads = useMemo(
+    () =>
+      collectRequiredCaptionFontLoads(
+        {
+          phraseStyle: captionPhraseStyle,
+          look: captionFont ? { font: captionFont } : undefined,
+          words: captionWords,
+        },
+        projectLanguage
+      ),
+    [captionFont, captionPhraseStyle, captionWords, projectLanguage]
+  );
   useEffect(() => {
     let active = true;
-    const lookObj = captionFont ? { font: captionFont } : undefined;
     const run = async () => {
-      await ensureFontLoaded(captionFont, captionTextForFonts, {
-        projectLanguage,
-      });
-      await ensureCaptionFontsLoaded(
-        lookObj,
-        typeof document !== 'undefined' ? document.fonts : undefined,
-        captionTextForFonts,
-        projectLanguage
-      );
+      for (const req of captionFontLoads) {
+        if (!active) return;
+        const lookObj = req.fontId ? { font: req.fontId } : undefined;
+        await ensureFontLoaded(req.fontId, req.text, {
+          projectLanguage,
+        });
+        await ensureCaptionFontsLoaded(
+          lookObj,
+          typeof document !== 'undefined' ? document.fonts : undefined,
+          req.text,
+          projectLanguage,
+          req.phraseStyle
+        );
+      }
       if (!active || isSleepingRef.current || initErrorRef.current || !rendererRef.current) return;
       const t = clockRef.current ? clockRef.current.now() : timeRef.current;
       paintFrame(t, false);
@@ -1166,7 +1184,7 @@ export function VideoPreviewPlayer({
     return () => {
       active = false;
     };
-  }, [captionFont, captionTextForFonts, projectLanguage, paintFrame]);
+  }, [captionFontLoads, projectLanguage, paintFrame]);
 
   // Sync quality changes
   useEffect(() => {

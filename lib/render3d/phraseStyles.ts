@@ -5,6 +5,8 @@ import {
   type CaptionPhraseStyleId,
   type FrameCaptionWord,
 } from '@/lib/engine';
+import type { CaptionCatalogFontId, ScriptId } from '@/lib/fonts/catalog';
+import { detectScriptsInText } from '@/lib/fonts/scripts';
 import {
   CAPTION_PHRASE_MAX_WIDTH_RATIO,
   computeTypewriterClipRect,
@@ -306,7 +308,88 @@ export function matchPhraseEmoji(
   return null;
 }
 
+export type PhraseStyleLanguageTab = 'bn' | 'en' | 'hi';
+
+export const CAPTION_PHRASE_STYLE_LABELS: Record<CaptionPhraseStyleId, string> = {
+  box_pop: 'Box Pop',
+  yellow_word: 'Yellow Word',
+  blue_word: 'Blue Word',
+  stack: 'Stack',
+  build_up: 'Build Up',
+  typing: 'Typing',
+  big_word: 'Big Word',
+  dim_to_white: 'Dim to White',
+  marker: 'Marker',
+  black_bar: 'Black Bar',
+  emoji_pop: 'Emoji Pop',
+};
+
+export const PHRASE_STYLE_DEFAULT_FONTS: Record<
+  CaptionPhraseStyleId,
+  Record<PhraseStyleLanguageTab, CaptionCatalogFontId>
+> = {
+  box_pop: { bn: 'baloo-da-2', en: 'anton', hi: 'baloo-2' },
+  yellow_word: { bn: 'hind-siliguri', en: 'poppins', hi: 'hind' },
+  blue_word: { bn: 'hind-siliguri', en: 'poppins', hi: 'hind' },
+  stack: { bn: 'baloo-da-2', en: 'bebas-neue', hi: 'baloo-2' },
+  build_up: { bn: 'atma', en: 'poppins', hi: 'baloo-2' },
+  typing: { bn: 'hind-siliguri', en: 'poppins', hi: 'hind' },
+  big_word: { bn: 'baloo-da-2', en: 'anton', hi: 'baloo-2' },
+  dim_to_white: { bn: 'hind-siliguri', en: 'bebas-neue', hi: 'hind' },
+  marker: { bn: 'baloo-da-2', en: 'anton', hi: 'baloo-2' },
+  black_bar: { bn: 'hind-siliguri', en: 'poppins', hi: 'hind' },
+  emoji_pop: { bn: 'atma', en: 'poppins', hi: 'baloo-2' },
+};
+
+export function resolvePhraseStyleLanguageTab(
+  text?: string,
+  language?: string
+): PhraseStyleLanguageTab {
+  if (text && text.trim().length > 0) {
+    const scripts = detectScriptsInText(text, language);
+    if (scripts.includes('bengali')) return 'bn';
+    if (scripts.includes('devanagari')) return 'hi';
+    if (scripts.includes('latin')) {
+      const langNorm = (language ?? '').trim().toLowerCase();
+      if (/^(bn|bangla|bengali)\b/.test(langNorm)) return 'bn';
+      if (/^(hi|hindi|mr|marathi|ne|nepali)\b/.test(langNorm)) return 'hi';
+      return 'en';
+    }
+  }
+  const langNorm = (language ?? '').trim().toLowerCase();
+  if (/^(bn|bangla|bengali)\b/.test(langNorm)) return 'bn';
+  if (/^(hi|hindi|mr|marathi|ne|nepali)\b/.test(langNorm)) return 'hi';
+  return 'en';
+}
+
+export function resolveInitialPhraseStyleTab(
+  projectLanguage?: string,
+  usedScripts?: readonly ScriptId[]
+): PhraseStyleLanguageTab {
+  const langNorm = (projectLanguage ?? '').trim().toLowerCase();
+  if (/^(bn|bangla|bengali)\b/.test(langNorm) || langNorm.includes('bangla') || langNorm.includes('bengali')) {
+    return 'bn';
+  }
+  if (/^(hi|hindi|mr|ne)\b/.test(langNorm) || langNorm.includes('hindi')) {
+    return 'hi';
+  }
+  if (/^(en|english)\b/.test(langNorm) || langNorm.includes('english')) {
+    return 'en';
+  }
+  if (usedScripts?.includes('bengali')) return 'bn';
+  if (usedScripts?.includes('devanagari')) return 'hi';
+  return 'en';
+}
+
+export function getPhraseStyleDefaultFontId(
+  phraseStyle: CaptionPhraseStyleId,
+  tab: PhraseStyleLanguageTab
+): CaptionCatalogFontId {
+  return PHRASE_STYLE_DEFAULT_FONTS[phraseStyle][tab];
+}
+
 export const BIG_WORD_COLORS = ['#ffffff', '#f472b6', '#22d3ee'] as const;
+export const PHRASE_STYLE_LINE_HEIGHT = 1.2;
 
 const COLOR_ACTIVE_YELLOW = '#fde047';
 const COLOR_ACTIVE_BLUE = '#67e8f9';
@@ -314,6 +397,7 @@ const COLOR_ACTIVE_PINK_RED = '#f43f5e';
 const COLOR_DARK_TEXT = '#0b0b10';
 const COLOR_BLACK_BAR = 'rgba(11,11,16,0.84)';
 const COLOR_OUTLINE_BLACK = '#0b0b10';
+const COLOR_SOFT_SHADOW = 'rgba(11,11,16,0.38)';
 
 export interface WordSlot {
   phraseWordIndex: number;
@@ -336,6 +420,7 @@ export interface PhraseCachedLayout {
   topY: number;
   bottomY: number;
   baseFontPx: number;
+  spaceW: number;
 }
 
 const ctxIds = new WeakMap<object, number>();
@@ -392,6 +477,19 @@ function measureWithFont(
   return { width: w, textH };
 }
 
+function computeRowSpaceWidth(
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  fontCss: string,
+  fontPx: number,
+  extraBoxGap: boolean
+): number {
+  const rawSpace = measureWithFont(ctx, fontCss, ' ').width;
+  if (extraBoxGap) {
+    return Math.max(fontPx * 0.44, rawSpace * 1.35);
+  }
+  return Math.max(fontPx * 0.28, rawSpace);
+}
+
 function fitPhraseFontSize(
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   fontWeight: number,
@@ -399,7 +497,8 @@ function fitPhraseFontSize(
   words: readonly FrameCaptionWord[],
   initialPx: number,
   maxRowWidthPx: number,
-  maxRows: number
+  maxRows: number,
+  extraBoxGap = false
 ): number {
   let size = Math.max(10, initialPx);
 
@@ -415,7 +514,7 @@ function fitPhraseFontSize(
   // Then verify all words wrap in <= maxRows
   for (let step = 0; step < 8; step += 1) {
     const css = `${fontWeight} ${size.toFixed(2)}px ${fontFamily}`;
-    const spaceW = Math.max(size * 0.28, measureWithFont(ctx, css, ' ').width);
+    const spaceW = computeRowSpaceWidth(ctx, css, size, extraBoxGap);
     let rows = 1;
     let rowW = 0;
     let countInRow = 0;
@@ -450,11 +549,32 @@ function layoutRowsUnscaled(params: {
   maxRows: number;
   direction: 'ltr' | 'rtl';
   captureGraphemes: boolean;
+  extraBoxGap?: boolean;
 }): PhraseCachedLayout {
-  const { ctx, fontWeight, fontFamily, words, basePx, maxRowWidthPx, maxRows, direction, captureGraphemes } = params;
-  const fontPx = fitPhraseFontSize(ctx, fontWeight, fontFamily, words, basePx, maxRowWidthPx, maxRows);
+  const {
+    ctx,
+    fontWeight,
+    fontFamily,
+    words,
+    basePx,
+    maxRowWidthPx,
+    maxRows,
+    direction,
+    captureGraphemes,
+    extraBoxGap = false,
+  } = params;
+  const fontPx = fitPhraseFontSize(
+    ctx,
+    fontWeight,
+    fontFamily,
+    words,
+    basePx,
+    maxRowWidthPx,
+    maxRows,
+    extraBoxGap
+  );
   const fontCss = `${fontWeight} ${fontPx.toFixed(2)}px ${fontFamily}`;
-  const spaceW = Math.max(fontPx * 0.28, measureWithFont(ctx, fontCss, ' ').width);
+  const spaceW = computeRowSpaceWidth(ctx, fontCss, fontPx, extraBoxGap);
 
   interface MeasuredItem {
     phraseWordIndex: number;
@@ -510,10 +630,9 @@ function layoutRowsUnscaled(params: {
   }
   if (curRow.length > 0) rows.push(curRow);
 
-  const rowHeights = rows.map((r) => Math.max(...r.map((it) => it.textH), fontPx * 1.1));
-  const rowGap = fontPx * 0.26;
-  const totalH =
-    rowHeights.reduce((sum, h) => sum + h, 0) + Math.max(0, rows.length - 1) * rowGap;
+  const lineHeightPx = fontPx * PHRASE_STYLE_LINE_HEIGHT;
+  const rowHeights = rows.map((r) => Math.max(lineHeightPx, ...r.map((it) => it.textH)));
+  const totalH = rowHeights.reduce((sum, h) => sum + h, 0);
 
   let curTop = -totalH * 0.5;
   let maxRowW = 0;
@@ -549,7 +668,7 @@ function layoutRowsUnscaled(params: {
       }
     }
 
-    curTop += rH + rowGap;
+    curTop += rH;
   }
 
   return {
@@ -559,6 +678,7 @@ function layoutRowsUnscaled(params: {
     topY: -totalH * 0.5,
     bottomY: totalH * 0.5,
     baseFontPx: fontPx,
+    spaceW,
   };
 }
 
@@ -578,7 +698,7 @@ function layoutStackPhrase(params: {
       fontWeight,
       fontFamily,
       words,
-      basePx: basePx * 1.25,
+      basePx: basePx * 1.35,
       maxRowWidthPx,
       maxRows: 1,
       direction,
@@ -594,7 +714,7 @@ function layoutStackPhrase(params: {
     fontWeight,
     fontFamily,
     headWords,
-    basePx * 0.7,
+    basePx * 0.65,
     maxRowWidthPx,
     1
   );
@@ -609,24 +729,24 @@ function layoutStackPhrase(params: {
   const headRowW =
     headMeasured.reduce((s, it) => s + it.width, 0) +
     Math.max(0, headMeasured.length - 1) * smallSpaceW;
-  const headRowH = Math.max(...headMeasured.map((it) => it.textH), smallPx * 1.1);
+  const headRowH = Math.max(smallPx * PHRASE_STYLE_LINE_HEIGHT, ...headMeasured.map((it) => it.textH));
 
   const bigPx = fitPhraseFontSize(
     ctx,
     fontWeight,
     fontFamily,
     [tailWord],
-    basePx * 1.28,
+    basePx * 1.35,
     maxRowWidthPx,
     1
   );
   const bigCss = `${fontWeight} ${bigPx.toFixed(2)}px ${fontFamily}`;
   const tailM = measureWithFont(ctx, bigCss, tailWord.text);
+  const tailRowH = Math.max(bigPx * PHRASE_STYLE_LINE_HEIGHT, tailM.textH);
 
-  const gap = basePx * 0.16;
-  const totalH = headRowH + gap + tailM.textH;
+  const totalH = headRowH + tailRowH;
   const headCy = -totalH * 0.5 + headRowH * 0.5;
-  const tailCy = totalH * 0.5 - tailM.textH * 0.5;
+  const tailCy = totalH * 0.5 - tailRowH * 0.5;
 
   const slots: WordSlot[] = [];
   let xCursor = direction === 'rtl' ? headRowW * 0.5 : -headRowW * 0.5;
@@ -666,6 +786,7 @@ function layoutStackPhrase(params: {
     topY: -totalH * 0.5,
     bottomY: totalH * 0.5,
     baseFontPx: bigPx,
+    spaceW: smallSpaceW,
   };
 }
 
@@ -694,6 +815,37 @@ function drawRoundedRectPath(
   ctx.closePath();
 }
 
+function drawStyledGlyphRun(
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  text: string,
+  fontPx: number,
+  fill: string,
+  lineWidth: number,
+  drawOutline: boolean
+): void {
+  const isWhiteText = fill.toLowerCase() === '#ffffff';
+  if (isWhiteText) {
+    const shX = Math.max(1, fontPx * 0.03);
+    const shY = Math.max(1.5, fontPx * 0.065);
+    ctx.save();
+    if (drawOutline) {
+      ctx.lineWidth = lineWidth;
+      ctx.strokeStyle = COLOR_SOFT_SHADOW;
+      ctx.strokeText(text, shX, shY);
+    }
+    ctx.fillStyle = COLOR_SOFT_SHADOW;
+    ctx.fillText(text, shX, shY);
+    ctx.restore();
+  }
+  if (drawOutline) {
+    ctx.lineWidth = lineWidth;
+    ctx.strokeStyle = COLOR_OUTLINE_BLACK;
+    ctx.strokeText(text, 0, 0);
+  }
+  ctx.fillStyle = fill;
+  ctx.fillText(text, 0, 0);
+}
+
 export interface DrawPhraseCaptionsInput {
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
   words: readonly FrameCaptionWord[];
@@ -707,7 +859,6 @@ export interface DrawPhraseCaptionsInput {
   fontWeight: number;
   normalFillColor: string;
   strokeRatio: number;
-  boxColor: string | null;
   direction: 'ltr' | 'rtl';
   zoom: number;
   rotationRad: number;
@@ -744,7 +895,6 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
     fontWeight,
     normalFillColor,
     strokeRatio,
-    boxColor,
     direction,
     zoom,
     rotationRad,
@@ -763,6 +913,7 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
   const displayKey = phraseStyle === 'big_word' ? activeWord.text : phraseKey;
   const cacheKey = `${ctxId}|${phraseStyle}|${fontWeight}|${fontFamily}|${baseFontPx.toFixed(1)}|${maxRowWidthPx.toFixed(1)}|${direction}|${displayKey}`;
 
+  const extraBoxGap = phraseStyle === 'box_pop' || phraseStyle === 'marker';
   const layout = getCachedOrBuildLayout(cacheKey, () => {
     if (phraseStyle === 'stack') {
       return layoutStackPhrase({
@@ -798,6 +949,7 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
       maxRows: 2,
       direction,
       captureGraphemes: phraseStyle === 'typing',
+      extraBoxGap,
     });
   });
 
@@ -841,10 +993,10 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
       (typeof ctx.globalAlpha === 'number' ? ctx.globalAlpha : 1) * phraseAnim.alpha;
   }
 
-  // Background bar for black_bar or user's look.box pill (never shadowBlur)
+  // Only black_bar draws a background bar across the phrase; user look.box is ignored on phrase styles.
   if (phraseStyle === 'black_bar') {
-    const padX = layout.baseFontPx * 0.45;
-    const padY = layout.baseFontPx * 0.28;
+    const padX = layout.baseFontPx * 0.4;
+    const padY = layout.baseFontPx * 0.22;
     ctx.fillStyle = COLOR_BLACK_BAR;
     drawRoundedRectPath(
       ctx,
@@ -852,20 +1004,7 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
       layout.topY - padY,
       layout.boundsW + padX * 2,
       layout.boundsH + padY * 2,
-      layout.baseFontPx * 0.32
-    );
-    ctx.fill();
-  } else if (boxColor) {
-    const padX = layout.baseFontPx * 0.35;
-    const padY = layout.baseFontPx * 0.2;
-    ctx.fillStyle = boxColor;
-    drawRoundedRectPath(
-      ctx,
-      -layout.boundsW * 0.5 - padX,
-      layout.topY - padY,
-      layout.boundsW + padX * 2,
-      layout.boundsH + padY * 2,
-      layout.baseFontPx * 0.3
+      layout.baseFontPx * 0.28
     );
     ctx.fill();
   }
@@ -874,10 +1013,10 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
   if (phraseStyle === 'emoji_pop') {
     const matchedEmoji = matchPhraseEmoji(words, activeIdx);
     if (matchedEmoji) {
-      const emojiPx = Math.max(18, layout.baseFontPx * 1.15);
+      const emojiPx = Math.max(16, layout.baseFontPx * 1.15);
       const popU = clamp(phraseProgress / 0.3, 0, 1);
       const emojiScale = 0.7 + 0.3 * ease('outBack', popU);
-      const emojiY = layout.topY - emojiPx * 0.72;
+      const emojiY = layout.topY - emojiPx * 0.68;
       ctx.save();
       ctx.translate(0, emojiY);
       ctx.scale(emojiScale, emojiScale);
@@ -898,13 +1037,8 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
       ctx.translate(slot.cx, slot.cy);
       ctx.scale(wordScale, wordScale);
       ctx.font = slot.fontCss;
-      if (strokeRatio > 0) {
-        ctx.lineWidth = Math.max(1, slot.fontPx * strokeRatio);
-        ctx.strokeStyle = COLOR_OUTLINE_BLACK;
-        ctx.strokeText(slot.text, 0, 0);
-      }
-      ctx.fillStyle = fill;
-      ctx.fillText(slot.text, 0, 0);
+      const lineWidth = Math.max(1, slot.fontPx * strokeRatio);
+      drawStyledGlyphRun(ctx, slot.text, slot.fontPx, fill, lineWidth, strokeRatio > 0);
       ctx.restore();
     }
     ctx.restore();
@@ -938,7 +1072,14 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
     if (phraseStyle === 'box_pop') {
       if (isActive) {
         const u = clamp(word.progress / 0.28, 0, 1);
-        wordScale = 0.92 + 0.16 * ease('outBack', u);
+        const padX = slot.fontPx * 0.18;
+        const maxPopExtra =
+          layout.spaceW > padX
+            ? Math.min(0.08, Math.max(0.01, (layout.spaceW - padX * 1.08 - 2) / Math.max(1, slot.width * 0.5 + padX)))
+            : 0.03;
+        const startScale = 0.94;
+        const rawScale = startScale + (1 + maxPopExtra * 0.7 - startScale) * ease('outBack', u);
+        wordScale = Math.min(1 + maxPopExtra, rawScale);
         pillColor = COLOR_ACTIVE_PINK_RED;
         fill = '#ffffff';
       }
@@ -998,8 +1139,8 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
     ctx.font = slot.fontCss;
 
     if (pillColor) {
-      const padX = slot.fontPx * 0.22;
-      const padY = slot.fontPx * 0.12;
+      const padX = slot.fontPx * 0.18;
+      const padY = slot.fontPx * 0.06;
       ctx.fillStyle = pillColor;
       drawRoundedRectPath(
         ctx,
@@ -1035,15 +1176,14 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
         if (visibleCount > 0) {
           ctx.save();
           ctx.beginPath();
-          ctx.rect(clipRect.x, clipRect.y, clipRect.width, clipRect.height);
+          ctx.rect(
+            clipRect.x,
+            clipRect.y,
+            clipRect.width + Math.ceil(slot.fontPx * 0.04),
+            clipRect.height + Math.ceil(slot.fontPx * 0.08)
+          );
           ctx.clip();
-          if (drawOutline) {
-            ctx.lineWidth = lineWidth;
-            ctx.strokeStyle = COLOR_OUTLINE_BLACK;
-            ctx.strokeText(slot.text, 0, 0);
-          }
-          ctx.fillStyle = fill;
-          ctx.fillText(slot.text, 0, 0);
+          drawStyledGlyphRun(ctx, slot.text, slot.fontPx, fill, lineWidth, drawOutline);
           ctx.restore();
         }
 
@@ -1059,22 +1199,10 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
         ctx.rect(cursorX, -cursorH * 0.5, cursorW, cursorH);
         ctx.fill();
       } else {
-        if (drawOutline) {
-          ctx.lineWidth = lineWidth;
-          ctx.strokeStyle = COLOR_OUTLINE_BLACK;
-          ctx.strokeText(slot.text, 0, 0);
-        }
-        ctx.fillStyle = fill;
-        ctx.fillText(slot.text, 0, 0);
+        drawStyledGlyphRun(ctx, slot.text, slot.fontPx, fill, lineWidth, drawOutline);
       }
     } else {
-      if (drawOutline) {
-        ctx.lineWidth = lineWidth;
-        ctx.strokeStyle = COLOR_OUTLINE_BLACK;
-        ctx.strokeText(slot.text, 0, 0);
-      }
-      ctx.fillStyle = fill;
-      ctx.fillText(slot.text, 0, 0);
+      drawStyledGlyphRun(ctx, slot.text, slot.fontPx, fill, lineWidth, drawOutline);
     }
 
     ctx.restore();

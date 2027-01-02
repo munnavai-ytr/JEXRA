@@ -736,6 +736,9 @@ export interface CaptionEditOp {
   preset?: string;
   style?: CaptionStylePatch;
   phraseStyle?: CaptionPhraseStyleId | 'none' | null;
+  applyToAll?: boolean;
+  wordStartIndex?: number;
+  wordEndIndex?: number;
   mode?: 'none' | 'words';
   patch?: CaptionLook;
   reset?: CaptionLookResetKey[];
@@ -893,22 +896,90 @@ export function applyCaptionOps(
       stylePreset = nextPreset === 'm-white-lower' ? 'default' : nextPreset;
     } else if (op.op === 'phrase_style') {
       const rawStyle = op.phraseStyle;
+      let nextStyle: CaptionPhraseStyleId | undefined;
       if (rawStyle === null || rawStyle === undefined || rawStyle === 'none') {
-        if (phraseStyle === undefined) {
-          redundantCount += 1;
-          redundantReason = 'captions already have no phrase style';
-        }
-        phraseStyle = undefined;
+        nextStyle = undefined;
       } else {
         const clean = typeof rawStyle === 'string' ? rawStyle.trim() : '';
         if (!isValidCaptionPhraseStyleId(clean)) {
           return { ok: false, captions: current, error: 'That caption style is not available.' };
         }
-        if (phraseStyle === clean) {
+        nextStyle = clean;
+      }
+
+      const applyAll = op.applyToAll !== false;
+      if (applyAll) {
+        const hadWordOverrides = words.some((w) => w.phraseStyle !== undefined);
+        if (phraseStyle === nextStyle && !hadWordOverrides) {
           redundantCount += 1;
-          redundantReason = 'the captions already use that style';
+          redundantReason =
+            nextStyle === undefined
+              ? 'captions already have no phrase style'
+              : 'the captions already use that style';
         }
-        phraseStyle = clean;
+        phraseStyle = nextStyle;
+        if (hadWordOverrides) {
+          words = words.map((w) => {
+            if (w.phraseStyle === undefined) return w;
+            const rest = { ...w };
+            delete rest.phraseStyle;
+            return rest;
+          });
+        }
+      } else {
+        let start = -1;
+        let end = -1;
+        if (
+          op.wordStartIndex !== undefined &&
+          op.wordEndIndex !== undefined &&
+          Number.isFinite(op.wordStartIndex) &&
+          Number.isFinite(op.wordEndIndex)
+        ) {
+          start = Math.max(0, Math.floor(op.wordStartIndex));
+          end = Math.min(words.length, Math.floor(op.wordEndIndex));
+        } else if (op.lineIndex !== undefined) {
+          const lines = groupCaptionLines(words);
+          const targetLine = lines[op.lineIndex];
+          if (targetLine) {
+            start = targetLine.startWordIndex;
+            end = targetLine.endWordIndex;
+          }
+        }
+        if (start < 0 || end <= start) {
+          return { ok: false, captions: current, error: 'Select a caption first.' };
+        }
+
+        const alreadyMatches = words
+          .slice(start, end)
+          .every((w) => (w.phraseStyle ?? phraseStyle) === nextStyle);
+        if (alreadyMatches) {
+          redundantCount += 1;
+          redundantReason =
+            nextStyle === undefined
+              ? 'that caption already has no phrase style'
+              : 'that caption already uses that style';
+        }
+
+        if (nextStyle === undefined) {
+          const globalToPreserve = phraseStyle;
+          phraseStyle = undefined;
+          words = words.map((w, idx) => {
+            if (idx >= start && idx < end) {
+              if (w.phraseStyle === undefined) return w;
+              const rest = { ...w };
+              delete rest.phraseStyle;
+              return rest;
+            }
+            if (w.phraseStyle !== undefined || globalToPreserve === undefined) {
+              return w;
+            }
+            return { ...w, phraseStyle: globalToPreserve };
+          });
+        } else {
+          words = words.map((w, idx) =>
+            idx >= start && idx < end ? { ...w, phraseStyle: nextStyle } : w
+          );
+        }
       }
     } else if (op.op === 'set_look') {
       const prevLook = look ? { ...look } : undefined;

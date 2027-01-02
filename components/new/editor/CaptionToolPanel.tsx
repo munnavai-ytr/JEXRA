@@ -2,11 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, Minus, Plus, RotateCcw } from 'lucide-react';
-import {
-  CAPTION_PHRASE_STYLE_IDS,
-  type CaptionLook,
-  type VideoSpec,
-} from '@/lib/engine';
+import type { CaptionLook, VideoSpec } from '@/lib/engine';
 import {
   CAPTION_BOXES,
   CAPTION_COLOR_HEX,
@@ -52,6 +48,7 @@ import {
 import type { CaptionToolId } from './CaptionToolBar';
 import { AnimationPanel } from './AnimationPanel';
 import { CaptionStyleSheet } from './CaptionStyleSheet';
+import { CaptionStylesPanel } from './CaptionStylesPanel';
 import { FontPanel } from './FontPanel';
 import { RulerDial } from './RulerDial';
 
@@ -96,7 +93,7 @@ const BOX_LABELS: Record<CaptionBoxId, string> = {
 
 const TOOL_TITLES: Record<CaptionToolId, string> = {
   edit: 'Edit text',
-  style: 'Style',
+  style: 'Styles',
   font: 'Font',
   anim: 'Animation',
   colour: 'Colour',
@@ -539,6 +536,33 @@ export function CaptionToolPanel({
     );
   }
 
+  if (tool === 'style') {
+    return (
+      <CaptionStyleSheet
+        key="style"
+        title="Caption Styles"
+        topBarHeightPx={sheetTopBarHeightPx}
+        containerHeightPx={sheetContainerHeightPx}
+        onClose={() => onCloseStyleSheet?.()}
+      >
+        <CaptionStylesPanel
+          globalPhraseStyle={spec.captions.phraseStyle}
+          words={spec.captions.words}
+          activeLine={activeLine}
+          currentLook={currentLook}
+          currentPresetKey={currentPresetKey}
+          presetChoices={presetChoices}
+          captionText={captionTextForFonts}
+          usedScripts={usedCaptionScripts}
+          projectLanguage={projectLanguage}
+          disabled={disabled}
+          isVideoPlaying={isVideoPlaying}
+          onApplyOps={onApplyOps}
+        />
+      </CaptionStyleSheet>
+    );
+  }
+
   if (tool === 'anim') {
     return (
       <CaptionStyleSheet
@@ -804,85 +828,6 @@ export function CaptionToolPanel({
         <p className="text-[11px] text-[var(--jx-text-3)] leading-snug">
           If you re-sync or regenerate the voice later, manual caption edits may reset.
         </p>
-      )}
-
-      {tool === 'style' && (
-        <div className="space-y-2">
-          <div className="flex flex-wrap gap-2">
-            {presetChoices.map((preset) => {
-              const selected = currentPresetKey === preset.key;
-              return (
-                <button
-                  key={preset.key}
-                  type="button"
-                  disabled={disabled}
-                  aria-pressed={selected}
-                  onClick={() =>
-                    onApplyOps([{ op: 'style', preset: preset.key }], 'Caption style', {
-                      showToast: false,
-                      coalesceKey: 'cap_style',
-                    })
-                  }
-                  className={`min-h-[44px] px-4 rounded-xl border text-[13px] font-medium disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
-                    selected
-                      ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)] border-[var(--jx-accent)]'
-                      : 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] border-[var(--jx-border)]'
-                  }`}
-                >
-                  {preset.label}
-                </button>
-              );
-            })}
-          </div>
-          <div className="flex flex-wrap gap-1.5 pt-1 border-t border-[var(--jx-border)]">
-            <button
-              type="button"
-              disabled={disabled}
-              aria-pressed={!spec.captions.phraseStyle}
-              onClick={() =>
-                onApplyOps([{ op: 'phrase_style', phraseStyle: null }], 'Caption phrase style', {
-                  showToast: false,
-                  coalesceKey: 'cap_phrase_style',
-                })
-              }
-              className={`min-h-[44px] px-3 rounded-xl border text-[12px] font-medium disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
-                !spec.captions.phraseStyle
-                  ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)] border-[var(--jx-accent)]'
-                  : 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] border-[var(--jx-border)]'
-              }`}
-            >
-              None
-            </button>
-            {CAPTION_PHRASE_STYLE_IDS.map((styleId) => {
-              const selected = spec.captions.phraseStyle === styleId;
-              return (
-                <button
-                  key={styleId}
-                  type="button"
-                  disabled={disabled}
-                  aria-pressed={selected}
-                  onClick={() =>
-                    onApplyOps(
-                      [{ op: 'phrase_style', phraseStyle: styleId }],
-                      'Caption phrase style',
-                      {
-                        showToast: false,
-                        coalesceKey: 'cap_phrase_style',
-                      }
-                    )
-                  }
-                  className={`min-h-[44px] px-3 rounded-xl border text-[12px] font-medium disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] ${
-                    selected
-                      ? 'bg-[var(--jx-accent)] text-[var(--jx-on-accent)] border-[var(--jx-accent)]'
-                      : 'bg-[var(--jx-surface-2)] text-[var(--jx-text)] border-[var(--jx-border)]'
-                  }`}
-                >
-                  {styleId}
-                </button>
-              );
-            })}
-          </div>
-        </div>
       )}
 
       {tool === 'size' && (

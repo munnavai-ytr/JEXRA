@@ -19,10 +19,25 @@ import {
 } from '../lib/edit/index.ts';
 import {
   BIG_WORD_COLORS,
+  CAPTION_PHRASE_STYLE_LABELS,
+  PHRASE_DEFAULT_STROKE_RATIO,
+  PHRASE_FONT_SIZE_SCALE,
+  PHRASE_STYLE_DEFAULT_FONTS,
+  PHRASE_STYLE_LINE_HEIGHT,
+  collectRequiredCaptionFontLoads,
   drawCaptions,
   getCaptionDrawOptions,
   matchPhraseEmoji,
+  resolveFontConfig,
 } from '../lib/render3d/index.ts';
+
+function foregroundFills(events) {
+  return events.filter((e) => e[0] === 'fillText' && e[2] !== 'rgba(11,11,16,0.38)');
+}
+
+function shadowFills(events) {
+  return events.filter((e) => e[0] === 'fillText' && e[2] === 'rgba(11,11,16,0.38)');
+}
 
 function createPhraseMockCtx(opts = {}) {
   const events = [];
@@ -87,6 +102,7 @@ function createPhraseMockCtx(opts = {}) {
     },
     set lineWidth(v) {
       state.lineWidth = v;
+      events.push(['set:lineWidth', Number(v.toFixed(3))]);
     },
     get strokeStyle() {
       return state.strokeStyle;
@@ -160,8 +176,12 @@ function createPhraseMockCtx(opts = {}) {
     beginPath() {
       events.push(['beginPath']);
     },
-    moveTo() {},
-    lineTo() {},
+    moveTo(x, y) {
+      events.push(['moveTo', Number(x.toFixed(2)), Number(y.toFixed(2))]);
+    },
+    lineTo(x, y) {
+      events.push(['lineTo', Number(x.toFixed(2)), Number(y.toFixed(2))]);
+    },
     quadraticCurveTo() {},
     closePath() {},
     rect(x, y, w, h) {
@@ -174,7 +194,13 @@ function createPhraseMockCtx(opts = {}) {
       events.push(['fill', state.fillStyle]);
     },
     strokeText(text) {
-      events.push(['strokeText', text, state.strokeStyle, Number(state.globalAlpha.toFixed(3))]);
+      events.push([
+        'strokeText',
+        text,
+        state.strokeStyle,
+        Number(state.globalAlpha.toFixed(3)),
+        Number(state.lineWidth.toFixed(2)),
+      ]);
     },
     fillText(text) {
       events.push([
@@ -271,6 +297,8 @@ test('phraseStyle is preserved across retime, captionOps, AI rebuilds, and noop 
   );
   assert.equal(styleChangeRes.ok, true);
   assert.equal(styleChangeRes.captions.phraseStyle, 'black_bar');
+  // Default applyToAll clears individual word overrides
+  assert.equal(styleChangeRes.captions.words?.[0].phraseStyle, undefined);
   assert.equal(
     isNoopChange(
       { spec: baseSpec },
@@ -295,6 +323,68 @@ test('phraseStyle is preserved across retime, captionOps, AI rebuilds, and noop 
   const rebuilt = makeSpecWithWords([{ t0: 0, t1: 1, text: 'Fresh' }]);
   const preserved = preserveManualSettingsAfterAiEdit(baseSpec, rebuilt);
   assert.equal(preserved.captions.phraseStyle, 'yellow_word');
+});
+
+test('applyCaptionOps phrase_style respects Apply to all checked and unchecked, including clearing single caption', () => {
+  const words = [
+    { t0: 0, t1: 0.4, text: 'First', brk: true },
+    { t0: 0.4, t1: 0.8, text: 'line' },
+    { t0: 1.0, t1: 1.4, text: 'Second', brk: true },
+    { t0: 1.4, t1: 1.8, text: 'line' },
+  ];
+
+  // 1) Unchecked: apply only to selected line (indices 2..4)
+  const singleRes = applyCaptionOps(
+    { mode: 'words', words, phraseStyle: 'yellow_word' },
+    [
+      {
+        op: 'phrase_style',
+        phraseStyle: 'box_pop',
+        applyToAll: false,
+        wordStartIndex: 2,
+        wordEndIndex: 4,
+      },
+    ],
+    { durationSec: 10 }
+  );
+  assert.equal(singleRes.ok, true);
+  assert.equal(singleRes.captions.phraseStyle, 'yellow_word');
+  assert.equal(singleRes.captions.words?.[0].phraseStyle, undefined);
+  assert.equal(singleRes.captions.words?.[2].phraseStyle, 'box_pop');
+  assert.equal(singleRes.captions.words?.[3].phraseStyle, 'box_pop');
+
+  // 2) Checked: applyToAll sets global and clears all per-word overrides
+  const allRes = applyCaptionOps(
+    singleRes.captions,
+    [{ op: 'phrase_style', phraseStyle: 'blue_word', applyToAll: true }],
+    { durationSec: 10 }
+  );
+  assert.equal(allRes.ok, true);
+  assert.equal(allRes.captions.phraseStyle, 'blue_word');
+  for (const w of allRes.captions.words ?? []) {
+    assert.equal(w.phraseStyle, undefined);
+  }
+
+  // 3) Unchecked + None when a global style exists: selected caption becomes None, other captions keep blue_word
+  const clearSingleRes = applyCaptionOps(
+    allRes.captions,
+    [
+      {
+        op: 'phrase_style',
+        phraseStyle: null,
+        applyToAll: false,
+        wordStartIndex: 0,
+        wordEndIndex: 2,
+      },
+    ],
+    { durationSec: 10 }
+  );
+  assert.equal(clearSingleRes.ok, true);
+  assert.equal(clearSingleRes.captions.phraseStyle, undefined);
+  assert.equal(clearSingleRes.captions.words?.[0].phraseStyle, undefined);
+  assert.equal(clearSingleRes.captions.words?.[1].phraseStyle, undefined);
+  assert.equal(clearSingleRes.captions.words?.[2].phraseStyle, 'blue_word');
+  assert.equal(clearSingleRes.captions.words?.[3].phraseStyle, 'blue_word');
 });
 
 test('buildCaptionPhrases splits lines >4 words into 2-4 word chunks, respects brk, splits >2 rows at 85% width, and hides on silences >1s', () => {
@@ -390,10 +480,68 @@ test('no phraseStyle preserves exact 1-word evaluateCaptionsAt and drawCaptions 
   assert.equal(evaluateCaptionsAt(legacySpec, 0.55), undefined);
 });
 
-test('all 11 phrase styles render deterministically without shadowBlur and match Preview/Export options', () => {
+test('when phrase style is active look.box is ignored, and look.box still works when phrase style is None', () => {
+  const words = [
+    { text: 'আমার', wordIndex: 0, progress: 1, active: false, activePhraseIndex: 1, phraseProgress: 0.45 },
+    { text: 'ভালোবাসা', wordIndex: 1, progress: 0.45, active: true, activePhraseIndex: 1, phraseProgress: 0.45 },
+    { text: 'বাংলা', wordIndex: 2, progress: 0, active: false, activePhraseIndex: 1, phraseProgress: 0.45 },
+  ];
+
+  // Every phrase style ignores look.box ('dark' / 'yellow')
+  for (const styleId of CAPTION_PHRASE_STYLE_IDS) {
+    const plain = createPhraseMockCtx();
+    drawCaptions(plain.ctx, words, {
+      width: 720,
+      height: 1280,
+      look: { anim: 'none' },
+      phraseStyle: styleId,
+    });
+
+    for (const box of ['dark', 'yellow']) {
+      const withBox = createPhraseMockCtx();
+      drawCaptions(withBox.ctx, words, {
+        width: 720,
+        height: 1280,
+        look: { anim: 'none', box },
+        phraseStyle: styleId,
+      });
+      assert.deepEqual(
+        withBox.events,
+        plain.events,
+        `${styleId} must ignore look.box="${box}"`
+      );
+    }
+
+    const fills = plain.events.filter((e) => e[0] === 'fill');
+    if (styleId === 'black_bar' || styleId === 'box_pop' || styleId === 'marker') {
+      assert.ok(fills.length >= 1, `${styleId} must draw its own box`);
+    } else if (styleId !== 'typing') {
+      assert.equal(fills.length, 0, `${styleId} must not draw any background box`);
+    }
+  }
+
+  // Legacy None mode keeps look.box working
+  const legacyDark = createPhraseMockCtx();
+  drawCaptions(
+    legacyDark.ctx,
+    [{ text: 'Hello', wordIndex: 0, progress: 0.5 }],
+    { width: 720, height: 1280, look: { anim: 'none', box: 'dark' } }
+  );
+  assert.equal(
+    legacyDark.events.some((e) => e[0] === 'fill' && e[1] === 'rgba(0,0,0,0.6)'),
+    true
+  );
+});
+
+test('all 11 phrase styles render deterministically with upgraded design rules (1.2x scale, 0.14 stroke, double-draw white shadow, no shadowBlur)', () => {
   assert.equal(CAPTION_PHRASE_STYLE_IDS.length, 11);
+  assert.equal(PHRASE_FONT_SIZE_SCALE, 1.2);
+  assert.equal(PHRASE_STYLE_LINE_HEIGHT, 1.2);
+  assert.equal(PHRASE_DEFAULT_STROKE_RATIO, 0.14);
+
   for (const id of CAPTION_PHRASE_STYLE_IDS) {
     assert.equal(isValidCaptionPhraseStyleId(id), true);
+    assert.ok(CAPTION_PHRASE_STYLE_LABELS[id]);
   }
 
   const words = [
@@ -405,7 +553,7 @@ test('all 11 phrase styles render deterministically without shadowBlur and match
   for (const styleId of CAPTION_PHRASE_STYLE_IDS) {
     const { ctx, events } = createPhraseMockCtx();
     const spec = makeSpecWithWords([], styleId);
-    spec.captions.look = { anim: 'fade', outline: 'normal' };
+    spec.captions.look = { anim: 'fade' };
     const opts = getCaptionDrawOptions(720, 1280, spec, false);
     assert.equal(opts.phraseStyle, styleId);
 
@@ -415,8 +563,43 @@ test('all 11 phrase styles render deterministically without shadowBlur and match
       false,
       `${styleId} must never use shadowBlur`
     );
-    const fillTexts = events.filter((e) => e[0] === 'fillText');
-    assert.ok(fillTexts.length > 0, `${styleId} must draw text`);
+    assert.ok(foregroundFills(events).length > 0, `${styleId} must draw foreground text`);
+  }
+
+  // White phrase text uses 0.14 stroke ratio and soft offset shadow via double-draw
+  {
+    const { ctx, events } = createPhraseMockCtx();
+    drawCaptions(ctx, words, {
+      width: 720,
+      height: 1280,
+      look: { anim: 'none' },
+      phraseStyle: 'yellow_word',
+    });
+    const whiteFills = foregroundFills(events).filter((e) => e[2] === '#ffffff');
+    const shadows = shadowFills(events);
+    assert.equal(whiteFills.length, 2);
+    assert.equal(shadows.length, 2);
+    const fontMatch = /(\d+(?:\.\d+)?)px/.exec(whiteFills[0][6]);
+    const drawnPx = fontMatch ? Number(fontMatch[1]) : 0;
+    const firstStroke = events.find((e) => e[0] === 'strokeText');
+    assert.ok(firstStroke && Math.abs(firstStroke[4] - drawnPx * 0.14) < 0.3);
+
+    const shortCtx = createPhraseMockCtx();
+    drawCaptions(
+      shortCtx.ctx,
+      [
+        { text: 'Hi', wordIndex: 0, progress: 1, active: false, activePhraseIndex: 1, phraseProgress: 0.5 },
+        { text: 'ya', wordIndex: 1, progress: 0.5, active: true, activePhraseIndex: 1, phraseProgress: 0.5 },
+      ],
+      { width: 720, height: 1280, look: { anim: 'none' }, phraseStyle: 'yellow_word' }
+    );
+    const shortPxMatch = /(\d+(?:\.\d+)?)px/.exec(foregroundFills(shortCtx.events)[0][6]);
+    const shortDrawnPx = shortPxMatch ? Number(shortPxMatch[1]) : 0;
+    const expectedBasePx = 1280 * 0.075 * 1.2; // 115.2px
+    assert.ok(
+      Math.abs(shortDrawnPx - expectedBasePx) < 0.5,
+      `expected ~20% larger base font (${expectedBasePx}px), got ${shortDrawnPx}px`
+    );
   }
 
   // Spot-check big_word colour rotation white -> pink -> cyan
@@ -427,7 +610,7 @@ test('all 11 phrase styles render deterministically without shadowBlur and match
       [{ text: `Word${idx}`, wordIndex: idx, progress: 0.5, active: true, activePhraseIndex: 0, phraseProgress: 0.5 }],
       { width: 720, height: 1280, phraseStyle: 'big_word' }
     );
-    const fill = events.find((e) => e[0] === 'fillText');
+    const fill = foregroundFills(events)[0];
     assert.equal(fill?.[2], BIG_WORD_COLORS[idx]);
   }
 
@@ -440,7 +623,7 @@ test('all 11 phrase styles render deterministically without shadowBlur and match
       look: { anim: 'none' },
       phraseStyle: 'dim_to_white',
     });
-    const fills = events.filter((e) => e[0] === 'fillText');
+    const fills = foregroundFills(events);
     assert.equal(fills.length, 3);
     assert.equal(fills[0][3], 1);
     assert.equal(fills[1][3], 1);
@@ -457,12 +640,12 @@ test('all 11 phrase styles render deterministically without shadowBlur and match
       phraseStyle: 'marker',
     });
     const activeStroke = events.find((e) => e[0] === 'strokeText' && e[1] === 'ভালোবাসা');
-    const activeFill = events.find((e) => e[0] === 'fillText' && e[1] === 'ভালোবাসা');
+    const activeFill = foregroundFills(events).find((e) => e[1] === 'ভালোবাসা');
     assert.equal(activeStroke, undefined);
     assert.equal(activeFill?.[2], '#0b0b10');
   }
 
-  // Spot-check stack: first words small, last word big and pink-red when active
+  // Spot-check stack: first row 0.65 size, last row 1.35 size and pink-red when active
   {
     const { ctx, events } = createPhraseMockCtx();
     const lastActive = words.map((w, i) => ({
@@ -477,11 +660,92 @@ test('all 11 phrase styles render deterministically without shadowBlur and match
       look: { anim: 'none' },
       phraseStyle: 'stack',
     });
-    const fills = events.filter((e) => e[0] === 'fillText');
+    const fills = foregroundFills(events);
     assert.equal(fills.length, 3);
+    const firstPx = Number(/(\d+(?:\.\d+)?)px/.exec(fills[0][6])?.[1] ?? 0);
+    const lastPx = Number(/(\d+(?:\.\d+)?)px/.exec(fills[2][6])?.[1] ?? 0);
+    assert.ok(firstPx > 0 && Math.abs(lastPx / firstPx - 1.35 / 0.65) < 0.03);
     assert.equal(fills[2][2], '#f43f5e');
     assert.ok(fills[2][5] > fills[0][5], 'last stacked word sits below first row');
   }
+
+  // Spot-check box_pop pill edges never touch or overlap adjacent word
+  {
+    const { ctx, events } = createPhraseMockCtx({ charRatio: 0.5 });
+    const shortWords = [
+      { text: 'One', wordIndex: 0, progress: 0.5, active: true, activePhraseIndex: 0, phraseProgress: 0.15 },
+      { text: 'Two', wordIndex: 1, progress: 0, active: false, activePhraseIndex: 0, phraseProgress: 0.15 },
+    ];
+    drawCaptions(ctx, shortWords, {
+      width: 720,
+      height: 1280,
+      look: { anim: 'none' },
+      phraseStyle: 'box_pop',
+    });
+    const fills = foregroundFills(events);
+    assert.equal(fills.length, 2);
+    const fontPx = Number(/(\d+(?:\.\d+)?)px/.exec(fills[0][6])?.[1] ?? 0);
+    const padX = fontPx * 0.18;
+    const word0W = 'One'.length * fontPx * 0.5;
+    const word1W = 'Two'.length * fontPx * 0.5;
+    const maxScale = 1.08;
+    const pillRightEdge = fills[0][4] + (word0W * 0.5 + padX) * maxScale;
+    const nextWordLeftEdge = fills[1][4] - word1W * 0.5;
+    assert.ok(
+      pillRightEdge < nextWordLeftEdge,
+      `box_pop pill right (${pillRightEdge}) must stay clear of next word (${nextWordLeftEdge})`
+    );
+  }
+});
+
+test('per-style default fonts apply for Bangla, English, and Hindi and yield to custom Font choice', () => {
+  const defaultPreset = getCaptionDrawOptions(720, 1280, makeSpecWithWords([], 'box_pop'));
+  assert.equal(defaultPreset.phraseStyle, 'box_pop');
+
+  // Default fonts per style & language
+  assert.equal(PHRASE_STYLE_DEFAULT_FONTS.box_pop.bn, 'baloo-da-2');
+  assert.equal(PHRASE_STYLE_DEFAULT_FONTS.yellow_word.bn, 'hind-siliguri');
+  assert.equal(PHRASE_STYLE_DEFAULT_FONTS.build_up.bn, 'atma');
+  assert.equal(PHRASE_STYLE_DEFAULT_FONTS.box_pop.en, 'anton');
+  assert.equal(PHRASE_STYLE_DEFAULT_FONTS.yellow_word.en, 'poppins');
+  assert.equal(PHRASE_STYLE_DEFAULT_FONTS.stack.en, 'bebas-neue');
+  assert.equal(PHRASE_STYLE_DEFAULT_FONTS.box_pop.hi, 'baloo-2');
+  assert.equal(PHRASE_STYLE_DEFAULT_FONTS.yellow_word.hi, 'hind');
+
+  // Explicit Font choice overrides style default
+  const bnDefault = resolveFontConfig(
+    { fontFamily: 'sans-serif', fontWeight: 800, baseHeightRatio: 0.075, maxWidthRatio: 0.86, yRatio: 0.7, strokeWidthRatio: 0.14, fillColor: '#ffffff', strokeColor: '#0b0b10', popWindow: 0.3, popStartScale: 0.85 },
+    undefined,
+    'সুন্দর দিন',
+    'bn',
+    'box_pop'
+  );
+  assert.ok(bnDefault.fontFamily.includes('JX Baloo Da 2'));
+
+  const customOverride = resolveFontConfig(
+    { fontFamily: 'sans-serif', fontWeight: 800, baseHeightRatio: 0.075, maxWidthRatio: 0.86, yRatio: 0.7, strokeWidthRatio: 0.14, fillColor: '#ffffff', strokeColor: '#0b0b10', popWindow: 0.3, popStartScale: 0.85 },
+    { font: 'modern' },
+    'সুন্দর দিন',
+    'bn',
+    'box_pop'
+  );
+  assert.ok(customOverride.fontFamily.includes('Montserrat'));
+  assert.equal(customOverride.fontFamily.includes('JX Baloo Da 2'), false);
+
+  // collectRequiredCaptionFontLoads collects per-word + global default fonts for preview/export
+  const loads = collectRequiredCaptionFontLoads(
+    {
+      phraseStyle: 'box_pop',
+      words: [
+        { text: 'Hello', phraseStyle: 'stack' },
+        { text: 'দিন' },
+      ],
+    },
+    'en'
+  );
+  const loadedIds = new Set(loads.map((l) => l.fontId));
+  assert.equal(loadedIds.has('bebas-neue'), true);
+  assert.equal(loadedIds.has('baloo-da-2'), true);
 });
 
 test('typing style uses grapheme clusters without splitting Bangla or Hindi conjuncts', () => {
@@ -493,7 +757,7 @@ test('typing style uses grapheme clusters without splitting Bangla or Hindi conj
       { width: 720, height: 1280, look: { anim: 'none' }, phraseStyle: 'typing' }
     );
     assert.equal(events.some((e) => e[0] === 'clip'), true);
-    const fill = events.find((e) => e[0] === 'fillText');
+    const fill = foregroundFills(events)[0];
     assert.equal(fill?.[1], sample);
   }
 });
@@ -512,8 +776,8 @@ test('emoji_pop matches English, Bangla, and Hindi keywords and draws nothing wh
     [{ text: 'Pure', wordIndex: 0, progress: 0.5, active: false, activePhraseIndex: 1, phraseProgress: 0.5 }, { text: 'fire', wordIndex: 1, progress: 0.5, active: true, activePhraseIndex: 1, phraseProgress: 0.5 }],
     { width: 720, height: 1280, look: { anim: 'none' }, phraseStyle: 'emoji_pop' }
   );
-  // 2 caption words + 1 emoji above = 3 fillText calls
-  assert.equal(matched.events.filter((e) => e[0] === 'fillText').length, 3);
+  // 2 caption words + 1 emoji above = 3 foreground fillText calls
+  assert.equal(foregroundFills(matched.events).length, 3);
 
   const unmatched = createPhraseMockCtx();
   drawCaptions(
@@ -521,7 +785,7 @@ test('emoji_pop matches English, Bangla, and Hindi keywords and draws nothing wh
     [{ text: 'Just', wordIndex: 0, progress: 0.5, active: false, activePhraseIndex: 1, phraseProgress: 0.5 }, { text: 'talking', wordIndex: 1, progress: 0.5, active: true, activePhraseIndex: 1, phraseProgress: 0.5 }],
     { width: 720, height: 1280, look: { anim: 'none' }, phraseStyle: 'emoji_pop' }
   );
-  assert.equal(unmatched.events.filter((e) => e[0] === 'fillText').length, 2);
+  assert.equal(foregroundFills(unmatched.events).length, 2);
 });
 
 test('row layout coordinates do not jump when active word changes and scales', () => {
@@ -537,9 +801,11 @@ test('row layout coordinates do not jump when active word changes and scales', (
     look: { anim: 'none' },
     phraseStyle: 'yellow_word',
   });
-  const firstFramePos = ctxHolder.events
-    .filter((e) => e[0] === 'fillText')
-    .map((e) => ({ text: e[1], x: e[4], y: e[5] }));
+  const firstFramePos = foregroundFills(ctxHolder.events).map((e) => ({
+    text: e[1],
+    x: e[4],
+    y: e[5],
+  }));
 
   ctxHolder.events.length = 0;
   const secondWords = [
@@ -553,9 +819,11 @@ test('row layout coordinates do not jump when active word changes and scales', (
     look: { anim: 'none' },
     phraseStyle: 'yellow_word',
   });
-  const secondFramePos = ctxHolder.events
-    .filter((e) => e[0] === 'fillText')
-    .map((e) => ({ text: e[1], x: e[4], y: e[5] }));
+  const secondFramePos = foregroundFills(ctxHolder.events).map((e) => ({
+    text: e[1],
+    x: e[4],
+    y: e[5],
+  }));
 
   assert.deepEqual(firstFramePos, secondFramePos);
 });
@@ -585,7 +853,6 @@ test('preview and export produce identical Bangla phrase caption draw events acr
     drawCaptions(exportCtx.ctx, captionWords, exportOpts);
 
     assert.deepEqual(previewCtx.events, exportCtx.events, `preview vs export parity for ${styleId}`);
-    assert.ok(exportCtx.events.some((e) => e[0] === 'fillText'), `drew Bangla text for ${styleId}`);
+    assert.ok(foregroundFills(exportCtx.events).length > 0, `drew Bangla text for ${styleId}`);
   }
 });
-
