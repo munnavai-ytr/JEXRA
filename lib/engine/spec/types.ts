@@ -335,9 +335,59 @@ export const CameraSchema = z
   })
   .strict();
 
+export const BASIC_TRANSITION_TYPES = [
+  'cut',
+  'fade',
+  'slide',
+  'zoom',
+  'wipe',
+] as const;
+
+export const TRENDING_TRANSITION_TYPES = [
+  'dip_black',
+  'white_flash',
+  'blur',
+  'zoom_swipe',
+  'pull_out',
+  'flash_zoom',
+  'bounce_drop',
+  'shake',
+  'glitch',
+  'liquid',
+  'light_sweep',
+  'spin',
+  'heat_flash',
+  'flip',
+  'echo',
+  'stretch',
+] as const;
+
+export const JEXRA_TRANSITION_TYPES = [
+  'voxel_build',
+  'portal_ring',
+  'ink_spread',
+  'paper_tear',
+  'shutter',
+  'amber_sweep',
+] as const;
+
+export const TRANSITION_TYPE_IDS = [
+  ...BASIC_TRANSITION_TYPES,
+  ...TRENDING_TRANSITION_TYPES,
+  ...JEXRA_TRANSITION_TYPES,
+] as const;
+
+export type TransitionTypeId = (typeof TRANSITION_TYPE_IDS)[number];
+
+export const TRANSITION_TYPE_ID_SET: ReadonlySet<string> = new Set<string>(TRANSITION_TYPE_IDS);
+
+export function isValidTransitionType(value: unknown): value is TransitionTypeId {
+  return typeof value === 'string' && TRANSITION_TYPE_ID_SET.has(value);
+}
+
 export const TransitionInSchema = z
   .object({
-    type: z.enum(['cut', 'fade', 'slide', 'zoom', 'wipe']),
+    type: z.enum(TRANSITION_TYPE_IDS),
     dur: FiniteNum.min(0).max(SPEC_BOUNDS.transitionDurMax),
     dir: z.enum(['l', 'r', 'u', 'd']).optional(),
   })

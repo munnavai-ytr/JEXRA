@@ -12,6 +12,7 @@ import {
   SPEC_BOUNDS,
   VideoSpecSchema,
   isValidCaptionPhraseStyleId,
+  isValidTransitionType,
   type Behavior,
   type CaptionLook,
   type CaptionLookBeforeStyle,
@@ -1204,10 +1205,7 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
     if (isRecord(rs.transitionIn)) {
       stripUnknownKeys(rs.transitionIn, ['type', 'dur', 'dir'], `${sPath}.transitionIn`, fixed);
       const tType = rs.transitionIn.type;
-      const validType =
-        tType === 'cut' || tType === 'fade' || tType === 'slide' || tType === 'zoom' || tType === 'wipe'
-          ? tType
-          : 'fade';
+      const validType: TransitionIn['type'] = isValidTransitionType(tType) ? tType : 'fade';
       if (tType !== validType) fixed.push(`Replaced invalid transition type at ${sPath}.transitionIn.type`);
       const tDur = toNum(
         rs.transitionIn.dur,
@@ -1974,10 +1972,7 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
             if (isRecord(rc.transition)) {
               stripUnknownKeys(rc.transition, ['type', 'dur', 'dir'], `${cPath}.transition`, fixed);
               const tType = rc.transition.type;
-              const validType: TransitionIn['type'] =
-                tType === 'cut' || tType === 'fade' || tType === 'slide' || tType === 'zoom' || tType === 'wipe'
-                  ? tType
-                  : 'cut';
+              const validType: TransitionIn['type'] = isValidTransitionType(tType) ? tType : 'cut';
               if (tType !== validType) {
                 fixed.push(`Replaced invalid transition type at ${cPath}.transition.type`);
               }

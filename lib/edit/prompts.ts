@@ -408,7 +408,7 @@ EXACT JSON SCHEMA:
     { "op": "remove_node", "sceneId": "s1", "nodeId": "nodeId" },
     { "op": "duplicate_node", "sceneId": "s1", "nodeId": "nodeId", "offset": [1, 0, 0] },
     { "op": "set_effects", "sceneId": "s1 or all", "bloom": true, "vignette": true },
-    { "op": "set_transition", "sceneId": "s1", "type": "cut | fade | slide | zoom | wipe" },
+    { "op": "set_transition", "sceneId": "s1", "type": "cut | fade | slide | zoom | wipe | dip_black | white_flash | blur | zoom_swipe | pull_out | flash_zoom | bounce_drop | shake | glitch | liquid | light_sweep | spin | heat_flash | flip | echo | stretch | voxel_build | portal_ring | ink_spread | paper_tear | shutter | amber_sweep" },
     { "op": "set_caption_style", "sceneId": "all", "mode": "none | words", "size": "s | m | l | xl", "color": "white | yellow | cyan | green | pink | orange", "position": "top | middle | lower | bottom", "sizeDelta": 1 },
     { "op": "set_caption_look", "sceneId": "all", "font": "standard | modern | clean | light | anton | bebas-neue | oswald | poppins | playfair-display | pacifico | lobster | hind-siliguri | atma | baloo-da-2 | galada | anek-bangla | tiro-bangla | cairo", "anim": "none | fade | pop | rise | drop | slide_left | slide_right | zoom_in | bounce | spin | typewriter | stamp | elastic | shake | flip | swing | wipe | glitch | stretch | word_wave | mask_up", "animOut": "none | fade | shrink | slide_up | slide_down | zoom_out | spin", "animSpeed": 1.0, "outline": "none | thin | normal | thick", "box": "none | dark | light | yellow", "dx": 0, "dy": 0, "zoom": 1.0, "rotate": 0 },
     { "op": "set_voice_volume", "sceneId": "all", "gain": 1.15, "delta": 0.2 },

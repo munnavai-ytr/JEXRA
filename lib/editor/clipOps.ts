@@ -7,6 +7,7 @@ import {
   outputToSourceTime,
   resolveClips,
   SPEC_BOUNDS,
+  TRANSITION_TYPE_IDS,
   type EditClip,
   type EditClipKey,
   type EditSpec,
@@ -17,18 +18,13 @@ import {
 
 export type ClipTransitionType = TransitionIn['type'];
 
-export const CLIP_TRANSITION_TYPES: readonly ClipTransitionType[] = [
-  'cut',
-  'fade',
-  'slide',
-  'zoom',
-  'wipe',
-] as const;
+export const CLIP_TRANSITION_TYPES: readonly ClipTransitionType[] = TRANSITION_TYPE_IDS;
 
+export const MIN_CLIP_TRANSITION_DUR_SEC = 0.1;
 export const DEFAULT_CLIP_TRANSITION_DUR_SEC = 0.5;
 export const KEYFRAME_SNAP_SEC = 0.1;
 const EPSILON = 1e-6;
-const MAX_TRANSITION_RATIO = 0.4;
+export const MAX_TRANSITION_RATIO = 0.4;
 
 export type ClipOp =
   | { kind: 'split'; clipId: string; playheadTimeSec: number }
@@ -45,8 +41,8 @@ export type ClipOp =
       label?: string;
     }
   | { kind: 'remove_key'; clipId: string; t: number }
-  | { kind: 'set_transition'; clipId: string; type: ClipTransitionType }
-  | { kind: 'apply_transition_all'; type: ClipTransitionType }
+  | { kind: 'set_transition'; clipId: string; type: ClipTransitionType; dur?: number }
+  | { kind: 'apply_transition_all'; type: ClipTransitionType; dur?: number }
   | { kind: 'reset_all' };
 
 export interface ClipTrimBounds {
@@ -112,24 +108,44 @@ function makeUniqueClipId(existing: readonly EditClip[]): string {
   return `clip_${next}`;
 }
 
+export function computeMaxTransitionDurSec(prevDur: number, curDur: number): number {
+  const safePrev = Number.isFinite(prevDur) && prevDur > 0 ? prevDur : 0;
+  const safeCur = Number.isFinite(curDur) && curDur > 0 ? curDur : 0;
+  return Math.min(
+    SPEC_BOUNDS.transitionDurMax,
+    round4(Math.min(safePrev, safeCur) * MAX_TRANSITION_RATIO)
+  );
+}
+
+export function getMaxTransitionDurSec(spec: VideoSpec, clipId: string): number {
+  const effective = getEffectiveClips(spec);
+  const idx = effective.findIndex((c) => c.id === clipId);
+  if (idx <= 0) return 0;
+  return computeMaxTransitionDurSec(effective[idx - 1].dur, effective[idx].dur);
+}
+
 function buildTransitionForPair(
   type: ClipTransitionType,
   prevDur: number,
   curDur: number,
-  defaultDur: number = DEFAULT_CLIP_TRANSITION_DUR_SEC
+  requestedDur: number = DEFAULT_CLIP_TRANSITION_DUR_SEC
 ): TransitionIn {
   if (type === 'cut') {
     return { type: 'cut', dur: 0 };
   }
-  const maxAllowed = Math.min(
-    SPEC_BOUNDS.transitionDurMax,
-    round4(Math.min(prevDur, curDur) * MAX_TRANSITION_RATIO)
-  );
-  const dur = Math.max(0.05, round4(Math.min(defaultDur, Math.max(0.05, maxAllowed))));
+  const maxAllowed = computeMaxTransitionDurSec(prevDur, curDur);
+  const safeRequested = Number.isFinite(requestedDur)
+    ? requestedDur
+    : DEFAULT_CLIP_TRANSITION_DUR_SEC;
+  const minAllowed = Math.min(MIN_CLIP_TRANSITION_DUR_SEC, maxAllowed);
+  const dur =
+    maxAllowed > 0
+      ? round4(Math.max(minAllowed, Math.min(safeRequested, maxAllowed)))
+      : 0;
   const needsDir = type === 'slide' || type === 'wipe';
   return {
     type,
-    dur: maxAllowed > 0 ? Math.min(dur, maxAllowed) : 0,
+    dur,
     ...(needsDir ? { dir: 'l' as const } : {}),
   };
 }
@@ -696,9 +712,9 @@ export function applyClipOp(spec: VideoSpec, op: ClipOp): ClipOpResult | null {
     case 'remove_key':
       return removeClipKey(spec, op.clipId, op.t);
     case 'set_transition':
-      return setClipTransition(spec, op.clipId, op.type);
+      return setClipTransition(spec, op.clipId, op.type, op.dur);
     case 'apply_transition_all':
-      return applyTransitionToAllClips(spec, op.type);
+      return applyTransitionToAllClips(spec, op.type, op.dur);
     case 'reset_all':
       return resetAllClipEdits(spec);
   }

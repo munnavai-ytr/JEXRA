@@ -36,7 +36,9 @@ import type { ExportTier } from '@/lib/export';
 import {
   canSplitClip,
   findNearestKeyIndex,
+  DEFAULT_CLIP_TRANSITION_DUR_SEC,
   getEffectiveClips,
+  getMaxTransitionDurSec,
   KEYFRAME_SNAP_SEC,
   type ClipOp,
   type ClipOpResult,
@@ -479,6 +481,16 @@ export function EditorScreen({
         : null,
     [effectiveClips, transitionClipId]
   );
+  const transitionMaxDur = useMemo(
+    () => (transitionTargetClip ? getMaxTransitionDurSec(spec, transitionTargetClip.id) : 0),
+    [spec, transitionTargetClip]
+  );
+  const transitionSelectedType: ClipTransitionType =
+    transitionTargetClip?.transition?.type ?? 'cut';
+  const transitionSelectedDur =
+    transitionSelectedType === 'cut'
+      ? 0
+      : transitionTargetClip?.transition?.dur ?? DEFAULT_CLIP_TRANSITION_DUR_SEC;
   const canSplitSelected =
     selectedClip !== null && canSplitClip(spec, selectedClip.id, panelTimeSec);
   const canTransitionSelected = selectedClipIndex > 0;
@@ -854,12 +866,21 @@ export function EditorScreen({
   );
 
   const handleSelectTransitionType = useCallback(
-    (type: ClipTransitionType) => {
+    (type: ClipTransitionType, dur?: number) => {
       if (busy || !transitionTargetClip) return;
+      const targetDur =
+        type === 'cut'
+          ? 0
+          : dur && dur > 0
+            ? dur
+            : transitionTargetClip.transition?.dur && transitionTargetClip.transition.dur > 0
+              ? transitionTargetClip.transition.dur
+              : DEFAULT_CLIP_TRANSITION_DUR_SEC;
       const res = onApplyClipOps({
         kind: 'set_transition',
         clipId: transitionTargetClip.id,
         type,
+        dur: targetDur,
       });
       if (res && res.playFromSec !== undefined) {
         triggerPlayFrom(res.playFromSec);
@@ -868,14 +889,45 @@ export function EditorScreen({
     [busy, transitionTargetClip, onApplyClipOps, triggerPlayFrom]
   );
 
-  const handleApplyTransitionToAll = useCallback(() => {
-    if (busy || !transitionTargetClip) return;
-    const type = transitionTargetClip.transition?.type ?? 'cut';
-    const res = onApplyClipOps({ kind: 'apply_transition_all', type });
-    if (res) {
-      triggerPlayFrom(Math.max(0, transitionTargetClip.start - 0.5));
-    }
-  }, [busy, transitionTargetClip, onApplyClipOps, triggerPlayFrom]);
+  const handleChangeTransitionDuration = useCallback(
+    (dur: number) => {
+      if (busy || !transitionTargetClip) return;
+      const type = transitionTargetClip.transition?.type ?? 'cut';
+      if (type === 'cut') return;
+      const res = onApplyClipOps({
+        kind: 'set_transition',
+        clipId: transitionTargetClip.id,
+        type,
+        dur,
+      });
+      if (res && res.playFromSec !== undefined) {
+        triggerPlayFrom(res.playFromSec);
+      }
+    },
+    [busy, transitionTargetClip, onApplyClipOps, triggerPlayFrom]
+  );
+
+  const handleApplyTransitionToAll = useCallback(
+    (dur?: number) => {
+      if (busy || !transitionTargetClip) return;
+      const type = transitionTargetClip.transition?.type ?? 'cut';
+      const targetDur =
+        type === 'cut'
+          ? 0
+          : dur !== undefined && dur > 0
+            ? dur
+            : transitionTargetClip.transition?.dur ?? DEFAULT_CLIP_TRANSITION_DUR_SEC;
+      const res = onApplyClipOps({
+        kind: 'apply_transition_all',
+        type,
+        dur: targetDur,
+      });
+      if (res) {
+        triggerPlayFrom(Math.max(0, transitionTargetClip.start - 0.5));
+      }
+    },
+    [busy, transitionTargetClip, onApplyClipOps, triggerPlayFrom]
+  );
 
   const handlePreviewCaptionLook = useCallback(
     (nextLook: CaptionLook) => {
@@ -2267,10 +2319,14 @@ export function EditorScreen({
             />
           )}
           <TransitionSheet
+            key={transitionTargetClip?.id ?? 'closed'}
             open={transitionTargetClip !== null}
-            selectedType={transitionTargetClip?.transition?.type ?? 'cut'}
+            selectedType={transitionSelectedType}
+            selectedDur={transitionSelectedDur}
+            maxDur={transitionMaxDur}
             disabled={busy}
             onSelectType={handleSelectTransitionType}
+            onChangeDuration={handleChangeTransitionDuration}
             onApplyToAll={handleApplyTransitionToAll}
             onClose={() => setTransitionClipId(null)}
           />

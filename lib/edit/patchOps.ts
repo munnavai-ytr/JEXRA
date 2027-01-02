@@ -10,6 +10,7 @@ import {
   ENGINE_LIMITS,
   HEX_REGEX,
   SPEC_BOUNDS,
+  TRANSITION_TYPE_IDS,
   validateSpec,
   type Behavior,
   type ModuleRegistry,
@@ -51,7 +52,7 @@ export type CameraMove = (typeof CAMERA_MOVES)[number];
 export const CAMERA_SPEEDS = ['slow', 'normal', 'fast'] as const;
 export type CameraSpeed = (typeof CAMERA_SPEEDS)[number];
 
-export const TRANSITION_TYPES = ['cut', 'fade', 'slide', 'zoom', 'wipe'] as const;
+export const TRANSITION_TYPES = TRANSITION_TYPE_IDS;
 export type TransitionTypeOp = (typeof TRANSITION_TYPES)[number];
 
 const HexOnlySchema = z.string().regex(HEX_REGEX, 'Expected #rrggbb hex colour');

@@ -195,6 +195,10 @@ export function createVideoRenderer(
       uHasTransition: { value: 0 },
       uTrMode: { value: 0 },
       uEased: { value: 0 },
+      uProgress: { value: 0 },
+      uAspect: { value: ASPECT_9_16 },
+      uSafeMode: { value: 0 },
+      uAccentColor: { value: new THREE.Color('#E3A63F') },
       uOutOffset: { value: new THREE.Vector2(0, 0) },
       uInOffset: { value: new THREE.Vector2(0, 0) },
       uOutScale: { value: 1 },
@@ -589,6 +593,9 @@ export function createVideoRenderer(
         compositeMat.uniforms.tOutgoing.value = rtB.texture;
         compositeMat.uniforms.tBloom.value = bloomA ? bloomA.texture : rtA.texture;
 
+        compositeMat.uniforms.uAspect.value = tier().width / Math.max(1, tier().height);
+        compositeMat.uniforms.uSafeMode.value = quality === 'low' ? 1 : 0;
+
         if (hasTransition && frame.transition) {
           const tp = transitionParams(
             frame.transition.type,
@@ -598,6 +605,7 @@ export function createVideoRenderer(
           compositeMat.uniforms.uHasTransition.value = 1;
           compositeMat.uniforms.uTrMode.value = tp.mode;
           compositeMat.uniforms.uEased.value = tp.eased;
+          compositeMat.uniforms.uProgress.value = tp.rawProgress;
           compositeMat.uniforms.uOutOffset.value.set(tp.outOffset[0], tp.outOffset[1]);
           compositeMat.uniforms.uInOffset.value.set(tp.inOffset[0], tp.inOffset[1]);
           compositeMat.uniforms.uOutScale.value = tp.outScale;
@@ -610,6 +618,7 @@ export function createVideoRenderer(
         } else {
           compositeMat.uniforms.uHasTransition.value = 0;
           compositeMat.uniforms.uTrMode.value = 0;
+          compositeMat.uniforms.uProgress.value = 0;
         }
 
         compositeMat.uniforms.uBloomAmount.value = useBloom && bloomA ? bloomAmount : 0;

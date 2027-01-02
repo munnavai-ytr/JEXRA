@@ -1,5 +1,14 @@
 import * as THREE from 'three';
-import { clamp, ease, type FrameState, type FrameView } from '@/lib/engine';
+import {
+  BASIC_TRANSITION_TYPES,
+  JEXRA_TRANSITION_TYPES,
+  TRENDING_TRANSITION_TYPES,
+  clamp,
+  ease,
+  type FrameState,
+  type FrameView,
+  type TransitionTypeId,
+} from '@/lib/engine';
 
 export const ASPECT_9_16 = 9 / 16;
 export const VIEW_FRAME_W = 1080;
@@ -109,12 +118,83 @@ export function applyCameraViewOffset(
   }
 }
 
-export type TransitionType = 'cut' | 'fade' | 'slide' | 'zoom' | 'wipe';
+export type TransitionType = TransitionTypeId;
 export type TransitionDir = 'l' | 'r' | 'u' | 'd';
+export type TransitionGroupId = 'trending' | 'jexra' | 'basic';
+
+export const TRANSITION_MODE_BY_TYPE: Record<TransitionType, number> = {
+  cut: 0,
+  fade: 1,
+  slide: 2,
+  zoom: 3,
+  wipe: 4,
+  dip_black: 5,
+  white_flash: 6,
+  blur: 7,
+  zoom_swipe: 8,
+  pull_out: 9,
+  flash_zoom: 10,
+  bounce_drop: 11,
+  shake: 12,
+  glitch: 13,
+  liquid: 14,
+  light_sweep: 15,
+  spin: 16,
+  heat_flash: 17,
+  flip: 18,
+  echo: 19,
+  stretch: 20,
+  voxel_build: 21,
+  portal_ring: 22,
+  ink_spread: 23,
+  paper_tear: 24,
+  shutter: 25,
+  amber_sweep: 26,
+};
+
+export const TRANSITION_LABELS: Record<TransitionType, string> = {
+  cut: 'Cut',
+  fade: 'Fade',
+  slide: 'Slide',
+  zoom: 'Zoom',
+  wipe: 'Wipe',
+  dip_black: 'Black Fade',
+  white_flash: 'White Flash',
+  blur: 'Blur',
+  zoom_swipe: 'Zoom Swipe',
+  pull_out: 'Pull Out',
+  flash_zoom: 'Flash Zoom',
+  bounce_drop: 'Bounce Drop',
+  shake: 'Quake',
+  glitch: 'Glitch',
+  liquid: 'Liquid Warp',
+  light_sweep: 'Light Sweep',
+  spin: 'Spin',
+  heat_flash: 'Heat Flash',
+  flip: 'Swipe Flip',
+  echo: 'Echo Shift',
+  stretch: 'Velocity Stretch',
+  voxel_build: 'Voxel Build',
+  portal_ring: 'Portal Ring',
+  ink_spread: 'Ink Spread',
+  paper_tear: 'Paper Tear',
+  shutter: 'Shutter',
+  amber_sweep: 'Amber Sweep',
+};
+
+export const TRANSITION_GROUPS: ReadonlyArray<{
+  id: TransitionGroupId;
+  label: string;
+  ids: readonly TransitionType[];
+}> = [
+  { id: 'trending', label: 'Trending', ids: TRENDING_TRANSITION_TYPES },
+  { id: 'jexra', label: 'JEXRA', ids: JEXRA_TRANSITION_TYPES },
+  { id: 'basic', label: 'Basic', ids: BASIC_TRANSITION_TYPES },
+] as const;
 
 export interface TransitionParams {
   type: TransitionType;
-  mode: 0 | 1 | 2 | 3 | 4; // 0=cut, 1=fade, 2=slide, 3=zoom, 4=wipe
+  mode: number;
   rawProgress: number;
   eased: number;
   dir: TransitionDir;
@@ -154,7 +234,7 @@ export function transitionParams(
   let wipeAxis: [number, number] = [1, 0];
   let wipeSign: 1 | -1 = 1;
   let wipeEdge = 0.04;
-  let mode: 0 | 1 | 2 | 3 | 4 = 1;
+  let mode = TRANSITION_MODE_BY_TYPE[type] ?? 1;
 
   switch (type) {
     case 'cut':
@@ -221,6 +301,89 @@ export function transitionParams(
           wipeSign = -1;
           break;
       }
+      break;
+    case 'dip_black':
+      outAlpha = p < 0.5 ? 1 - p * 2 : 0;
+      inAlpha = p >= 0.5 ? (p - 0.5) * 2 : 0;
+      break;
+    case 'white_flash':
+    case 'heat_flash':
+      outAlpha = p < 0.5 ? 1 : 0;
+      inAlpha = p >= 0.5 ? 1 : 0;
+      break;
+    case 'zoom_swipe': {
+      const h = p < 0.5 ? p * 2 : (p - 0.5) * 2;
+      const eh = ease('inOutCubic', h);
+      outScale = p < 0.5 ? 1 + eh * 0.9 : 1.9;
+      inScale = p >= 0.5 ? 1.65 - eh * 0.65 : 1.65;
+      outAlpha = p < 0.5 ? 1 : 0;
+      inAlpha = p >= 0.5 ? 1 : 0;
+      break;
+    }
+    case 'pull_out':
+      outScale = 1 - 0.65 * eased;
+      inScale = 1.06 - 0.06 * eased;
+      outAlpha = 1 - clamp((p - 0.65) / 0.35, 0, 1);
+      inAlpha = 1;
+      break;
+    case 'flash_zoom': {
+      const h = p < 0.5 ? p * 2 : (p - 0.5) * 2;
+      outScale = p < 0.5 ? 1 + h * h * 0.55 : 1.55;
+      inScale = p >= 0.5 ? 1 + (1 - h) * (1 - h) * 0.45 : 1.45;
+      outAlpha = p < 0.5 ? 1 : 0;
+      inAlpha = p >= 0.5 ? 1 : 0;
+      break;
+    }
+    case 'bounce_drop': {
+      let y = 0;
+      if (p < 0.55) {
+        const t = p / 0.55;
+        y = 1 - t * t;
+      } else if (p < 0.8) {
+        const t = (p - 0.55) / 0.25;
+        y = Math.sin(t * Math.PI) * 0.14;
+      } else if (p < 1) {
+        const t = (p - 0.8) / 0.2;
+        y = Math.sin(t * Math.PI) * 0.035;
+      }
+      inOffset = [0, y];
+      outScale = 1 - 0.05 * eased;
+      outAlpha = 1;
+      inAlpha = 1;
+      break;
+    }
+    case 'shake': {
+      const env = Math.sin(p * Math.PI) * (1 - 0.35 * p);
+      outOffset = [Math.sin(p * 62) * 0.055 * env, Math.cos(p * 53) * 0.04 * env];
+      inOffset = outOffset;
+      outAlpha = p < 0.5 ? 1 : 0;
+      inAlpha = p >= 0.5 ? 1 : 0;
+      break;
+    }
+    case 'spin': {
+      const h = p < 0.5 ? p * 2 : (p - 0.5) * 2;
+      const eh = ease('inOutCubic', h);
+      outScale = p < 0.5 ? 1 + eh * 0.85 : 1.85;
+      inScale = p >= 0.5 ? 1.85 - eh * 0.85 : 1.85;
+      outAlpha = p < 0.5 ? 1 : 0;
+      inAlpha = p >= 0.5 ? 1 : 0;
+      break;
+    }
+    case 'blur':
+    case 'glitch':
+    case 'liquid':
+    case 'light_sweep':
+    case 'flip':
+    case 'echo':
+    case 'stretch':
+    case 'voxel_build':
+    case 'portal_ring':
+    case 'ink_spread':
+    case 'paper_tear':
+    case 'shutter':
+    case 'amber_sweep':
+      outAlpha = 1 - eased;
+      inAlpha = eased;
       break;
   }
 

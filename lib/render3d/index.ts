@@ -19,6 +19,9 @@ export {
   VIEW_FRAME_W,
   VIEW_FRAME_H,
   DEG2RAD,
+  TRANSITION_MODE_BY_TYPE,
+  TRANSITION_LABELS,
+  TRANSITION_GROUPS,
   applyFrameCamera,
   computeViewOffsetRect,
   applyCameraViewOffset,
@@ -28,8 +31,10 @@ export type {
   ViewOffsetRect,
   TransitionType,
   TransitionDir,
+  TransitionGroupId,
   TransitionParams,
 } from './math';
+export { FULLSCREEN_VERT, COMPOSITE_FRAG } from './shaders';
 export { createRendererRegistry } from './registry';
 export type { RendererRegistry } from './registry';
 export { SceneGraphCache, propsShallowEqual } from './cache';
