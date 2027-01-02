@@ -279,6 +279,7 @@ export function VideoPreviewPlayer({
     voiceClips: spec.edit?.voiceClips,
     offsetSec: voiceOffsetSec,
     totalSec: outputDurationSec,
+    gain: voiceGain,
     fadeInSec: voiceFadeInSec,
     fadeOutSec: voiceFadeOutSec,
   });
@@ -468,11 +469,15 @@ export function VideoPreviewPlayer({
     const audio = audioRef.current;
     if (!audio) return;
     const gainNode = gainNodeRef.current;
-    const baseGain = Math.max(0, Math.min(1.5, Number.isFinite(gainVal) ? gainVal : 1));
+    // Edited voice pre-bakes per-clip gain and fade-in/out into the mixed WAV track,
+    // so never apply gain or fade twice live.
+    const isEdited = isEditedVoiceRef.current;
+    const baseGain = isEdited
+      ? 1
+      : Math.max(0, Math.min(1.5, Number.isFinite(gainVal) ? gainVal : 1));
     const fin = voiceFadeInRef.current;
     const fout = voiceFadeOutRef.current;
-    // Edited voice pre-bakes fade-in/out into the mixed WAV track, so never apply fade twice live.
-    const applyLiveFades = !isEditedVoiceRef.current && (fin > 0 || fout > 0);
+    const applyLiveFades = !isEdited && (fin > 0 || fout > 0);
     const factor = applyLiveFades ? fadeGainAt(audio.currentTime, audio.duration, fin, fout) : 1;
     const effectiveGain = baseGain * factor;
     if (gainNode) {
@@ -492,9 +497,8 @@ export function VideoPreviewPlayer({
   }, []);
 
   const ensureGainBoost = useCallback((gainVal: number, isMuted: boolean) => {
-    const hasLiveFade =
-      !isEditedVoiceRef.current &&
-      (voiceFadeInRef.current > 0 || voiceFadeOutRef.current > 0);
+    if (isEditedVoiceRef.current) return;
+    const hasLiveFade = voiceFadeInRef.current > 0 || voiceFadeOutRef.current > 0;
     if ((gainVal <= 1 && !hasLiveFade) || isMuted || gainNodeRef.current || sourceNodeRef.current) {
       return;
     }
@@ -686,6 +690,7 @@ export function VideoPreviewPlayer({
     voiceClips: readonly EditVoiceClip[] | undefined;
     offsetSec: number;
     totalSec: number;
+    gain: number;
     fadeInSec: number;
     fadeOutSec: number;
   }>({
@@ -693,6 +698,7 @@ export function VideoPreviewPlayer({
     voiceClips: spec.edit?.voiceClips,
     offsetSec: voiceOffsetSec,
     totalSec: outputDurationSec,
+    gain: voiceGain,
     fadeInSec: voiceFadeInSec,
     fadeOutSec: voiceFadeOutSec,
   });
@@ -702,10 +708,11 @@ export function VideoPreviewPlayer({
       voiceClips: spec.edit?.voiceClips,
       offsetSec: voiceOffsetSec,
       totalSec: outputDurationSec,
+      gain: voiceGain,
       fadeInSec: voiceFadeInSec,
       fadeOutSec: voiceFadeOutSec,
     };
-  }, [voiceUrl, spec.edit?.voiceClips, voiceOffsetSec, outputDurationSec, voiceFadeInSec, voiceFadeOutSec]);
+  }, [voiceUrl, spec.edit?.voiceClips, voiceOffsetSec, outputDurationSec, voiceGain, voiceFadeInSec, voiceFadeOutSec]);
 
   // Debounced (150ms) single WAV track builder for edited voice (spec.edit.voiceClips)
   useEffect(() => {
@@ -767,6 +774,7 @@ export function VideoPreviewPlayer({
         voiceClips: latest.voiceClips,
         offsetSec: latest.offsetSec,
         totalSec: latest.totalSec,
+        gain: latest.gain,
         fadeInSec: latest.fadeInSec,
         fadeOutSec: latest.fadeOutSec,
         sampleRate: PREVIEW_MIX_SAMPLE_RATE,

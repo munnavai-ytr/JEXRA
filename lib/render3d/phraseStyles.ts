@@ -9,8 +9,12 @@ import type { CaptionCatalogFontId, ScriptId } from '@/lib/fonts/catalog';
 import { detectScriptsInText } from '@/lib/fonts/scripts';
 import {
   CAPTION_PHRASE_MAX_WIDTH_RATIO,
+  GLITCH_COPY_CYAN,
+  GLITCH_COPY_MAGENTA,
+  computeAnimClipRect,
   computeTypewriterClipRect,
   evalCaptionAnim,
+  evalWordWaveOffset,
   segmentGraphemes,
 } from './captionAnimsWrapper';
 
@@ -839,7 +843,9 @@ function drawStyledGlyphRun(
   fontPx: number,
   fill: string,
   lineWidth: number,
-  drawOutline: boolean
+  drawOutline: boolean,
+  glitchOffsetX = 0,
+  glitchAlpha = 0
 ): void {
   const isWhiteText = fill.toLowerCase() === '#ffffff';
   if (isWhiteText) {
@@ -853,6 +859,17 @@ function drawStyledGlyphRun(
     }
     ctx.fillStyle = COLOR_SOFT_SHADOW;
     ctx.fillText(text, shX, shY);
+    ctx.restore();
+  }
+  const glitchDx = glitchOffsetX * fontPx;
+  if (glitchDx > 0 && glitchAlpha > 0) {
+    const currentAlpha = typeof ctx.globalAlpha === 'number' ? ctx.globalAlpha : 1;
+    ctx.save();
+    ctx.globalAlpha = currentAlpha * glitchAlpha;
+    ctx.fillStyle = GLITCH_COPY_CYAN;
+    ctx.fillText(text, -glitchDx, 0);
+    ctx.fillStyle = GLITCH_COPY_MAGENTA;
+    ctx.fillText(text, glitchDx, 0);
     ctx.restore();
   }
   if (drawOutline) {
@@ -1132,8 +1149,9 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
     0,
     1
   );
+  const isWordWave = look?.anim === 'word_wave';
   const phraseAnim = evalCaptionAnim({
-    anim: look?.anim,
+    anim: isWordWave ? 'none' : look?.anim,
     animOut: look?.animOut,
     speed: look?.animSpeed,
     progress: phraseProgress,
@@ -1141,7 +1159,8 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
     popStartScale,
   });
 
-  const totalScale = phraseAnim.scale * zoom;
+  const totalScaleX = phraseAnim.scale * phraseAnim.scaleX * zoom;
+  const totalScaleY = phraseAnim.scale * phraseAnim.scaleY * zoom;
   const totalRotation = rotationRad + phraseAnim.rotationRad;
   const offsetXPx = phraseAnim.offsetX * layout.baseFontPx;
   const offsetYPx = phraseAnim.offsetY * layout.baseFontPx;
@@ -1157,7 +1176,31 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
   if (totalRotation !== 0) {
     ctx.rotate(totalRotation);
   }
-  ctx.scale(totalScale, totalScale);
+  ctx.scale(totalScaleX, totalScaleY);
+
+  const hasAnimClip = phraseAnim.clipMode !== 'none' && phraseAnim.clipProgress < 1;
+  if (hasAnimClip) {
+    if (phraseAnim.clipProgress <= 0) {
+      ctx.restore();
+      return;
+    }
+    const barPadX = phraseStyle === 'black_bar' ? layout.baseFontPx * 0.4 : layout.baseFontPx * 0.25;
+    const barPadY = phraseStyle === 'black_bar' ? layout.baseFontPx * 0.22 : layout.baseFontPx * 0.35;
+    const clipRect = computeAnimClipRect({
+      x: -layout.boundsW * 0.5 - barPadX,
+      y: layout.topY - barPadY,
+      width: layout.boundsW + barPadX * 2,
+      height: layout.boundsH + barPadY * 2,
+      clipProgress: phraseAnim.clipProgress,
+      clipMode: phraseAnim.clipMode,
+      direction,
+      pad: Math.max(2, Math.ceil(layout.baseFontPx * strokeRatio * 0.65) + 2),
+    });
+    ctx.beginPath();
+    ctx.rect(clipRect.x, clipRect.y, clipRect.width, clipRect.height);
+    ctx.clip();
+  }
+
   if (offsetXPx !== 0 || offsetYPx !== 0) {
     ctx.translate(offsetXPx, offsetYPx);
   }
@@ -1206,12 +1249,25 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
       const u = clamp(activeWord.progress / 0.28, 0, 1);
       const wordScale = 0.9 + 0.1 * ease('outBack', u);
       const fill = BIG_WORD_COLORS[Math.abs(activeWord.wordIndex) % BIG_WORD_COLORS.length];
+      const wave = isWordWave ? evalWordWaveOffset(phraseProgress, look?.animSpeed, 0, 1) : null;
       ctx.save();
-      ctx.translate(slot.cx, slot.cy);
+      ctx.translate(slot.cx, slot.cy + (wave ? wave.offsetY * slot.fontPx : 0));
       ctx.scale(wordScale, wordScale);
+      if (wave && wave.alpha !== 1) {
+        ctx.globalAlpha = (typeof ctx.globalAlpha === 'number' ? ctx.globalAlpha : 1) * wave.alpha;
+      }
       ctx.font = slot.fontCss;
       const lineWidth = Math.max(1, slot.fontPx * strokeRatio);
-      drawStyledGlyphRun(ctx, slot.text, slot.fontPx, fill, lineWidth, strokeRatio > 0);
+      drawStyledGlyphRun(
+        ctx,
+        slot.text,
+        slot.fontPx,
+        fill,
+        lineWidth,
+        strokeRatio > 0,
+        phraseAnim.glitchOffsetX,
+        phraseAnim.glitchAlpha
+      );
       ctx.restore();
     }
     ctx.restore();
@@ -1300,6 +1356,12 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
       }
     }
 
+    if (isWordWave) {
+      const wave = evalWordWaveOffset(phraseProgress, look?.animSpeed, wordIdx, words.length);
+      wordDyPx += wave.offsetY * slot.fontPx;
+      wordAlpha *= wave.alpha;
+    }
+
     ctx.save();
     ctx.translate(slot.cx, slot.cy + wordDyPx);
     if (wordScale !== 1) {
@@ -1356,7 +1418,16 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
             clipRect.height + Math.ceil(slot.fontPx * 0.08)
           );
           ctx.clip();
-          drawStyledGlyphRun(ctx, slot.text, slot.fontPx, fill, lineWidth, drawOutline);
+          drawStyledGlyphRun(
+            ctx,
+            slot.text,
+            slot.fontPx,
+            fill,
+            lineWidth,
+            drawOutline,
+            phraseAnim.glitchOffsetX,
+            phraseAnim.glitchAlpha
+          );
           ctx.restore();
         }
 
@@ -1372,10 +1443,28 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
         ctx.rect(cursorX, -cursorH * 0.5, cursorW, cursorH);
         ctx.fill();
       } else {
-        drawStyledGlyphRun(ctx, slot.text, slot.fontPx, fill, lineWidth, drawOutline);
+        drawStyledGlyphRun(
+          ctx,
+          slot.text,
+          slot.fontPx,
+          fill,
+          lineWidth,
+          drawOutline,
+          phraseAnim.glitchOffsetX,
+          phraseAnim.glitchAlpha
+        );
       }
     } else {
-      drawStyledGlyphRun(ctx, slot.text, slot.fontPx, fill, lineWidth, drawOutline);
+      drawStyledGlyphRun(
+        ctx,
+        slot.text,
+        slot.fontPx,
+        fill,
+        lineWidth,
+        drawOutline,
+        phraseAnim.glitchOffsetX,
+        phraseAnim.glitchAlpha
+      );
     }
 
     ctx.restore();

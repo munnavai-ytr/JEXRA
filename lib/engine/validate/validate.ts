@@ -2112,7 +2112,12 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
               continue;
             }
             const vPath = `edit.voiceClips[${i}]`;
-            stripUnknownKeys(rv, ['id', 'in', 'out', 'at', 'lane', 'speed', 'changePitch'], vPath, fixed);
+            stripUnknownKeys(
+              rv,
+              ['id', 'in', 'out', 'at', 'lane', 'speed', 'changePitch', 'gain', 'fadeInSec', 'fadeOutSec'],
+              vPath,
+              fixed
+            );
             const rawId = typeof rv.id === 'string' ? rv.id.trim() : '';
             if (!rawId) {
               droppedVoice += 1;
@@ -2163,6 +2168,49 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
                 fixed.push(`Dropped invalid ${vPath}.changePitch`);
               }
             }
+            let vGain: number | undefined;
+            if (rv.gain !== undefined) {
+              if (typeof rv.gain === 'number' && Number.isFinite(rv.gain)) {
+                vGain = roundNum(
+                  toNum(rv.gain, 1, 0, SPEC_BOUNDS.voiceGainMax, `${vPath}.gain`, fixed),
+                  4
+                );
+              } else {
+                fixed.push(`Dropped invalid ${vPath}.gain`);
+              }
+            }
+            let vFadeIn: number | undefined;
+            if (rv.fadeInSec !== undefined) {
+              if (typeof rv.fadeInSec === 'number' && Number.isFinite(rv.fadeInSec)) {
+                const clamped = toNum(
+                  rv.fadeInSec,
+                  0,
+                  0,
+                  SPEC_BOUNDS.voiceFadeMax,
+                  `${vPath}.fadeInSec`,
+                  fixed
+                );
+                vFadeIn = roundNum(clamped, 4);
+              } else {
+                fixed.push(`Dropped invalid ${vPath}.fadeInSec`);
+              }
+            }
+            let vFadeOut: number | undefined;
+            if (rv.fadeOutSec !== undefined) {
+              if (typeof rv.fadeOutSec === 'number' && Number.isFinite(rv.fadeOutSec)) {
+                const clamped = toNum(
+                  rv.fadeOutSec,
+                  0,
+                  0,
+                  SPEC_BOUNDS.voiceFadeMax,
+                  `${vPath}.fadeOutSec`,
+                  fixed
+                );
+                vFadeOut = roundNum(clamped, 4);
+              } else {
+                fixed.push(`Dropped invalid ${vPath}.fadeOutSec`);
+              }
+            }
             const vIn = roundNum(clamp(rv.in, 0, maxFileDur), 4);
             const vOut = roundNum(clamp(rv.out, 0, maxFileDur), 4);
             const vAt = roundNum(clamp(rv.at, 0, 3600), 4);
@@ -2181,6 +2229,9 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
               ...(vLane === 1 ? { lane: 1 as const } : {}),
               ...(vSpeed !== undefined ? { speed: vSpeed } : {}),
               ...(vChangePitch ? { changePitch: true } : {}),
+              ...(vGain !== undefined ? { gain: vGain } : {}),
+              ...(vFadeIn !== undefined ? { fadeInSec: vFadeIn } : {}),
+              ...(vFadeOut !== undefined ? { fadeOutSec: vFadeOut } : {}),
               _origIdx: i,
             });
           }
@@ -2211,6 +2262,9 @@ export function validateSpec(raw: unknown, registry: ModuleRegistry): ValidateSp
                 ? { speed: item.speed }
                 : {}),
               ...(item.changePitch ? { changePitch: true } : {}),
+              ...(item.gain !== undefined ? { gain: item.gain } : {}),
+              ...(item.fadeInSec !== undefined ? { fadeInSec: item.fadeInSec } : {}),
+              ...(item.fadeOutSec !== undefined ? { fadeOutSec: item.fadeOutSec } : {}),
             });
             lastEndByLane[laneIdx] =
               item.at + getClipOutputDuration(item.in, item.out, item.speed);

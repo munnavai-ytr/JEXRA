@@ -23,6 +23,14 @@ export type VoiceClipOp =
   | { kind: 'delete'; voiceClipId: string }
   | { kind: 'trim'; voiceClipId: string; in: number; out: number }
   | { kind: 'move'; voiceClipId: string; at: number; lane?: VoiceLane }
+  | { kind: 'set_gain'; voiceClipId?: string | null; gain: number; applyAll?: boolean }
+  | {
+      kind: 'set_fade';
+      voiceClipId?: string | null;
+      fadeInSec: number;
+      fadeOutSec: number;
+      applyAll?: boolean;
+    }
   | { kind: 'reset_voice' };
 
 export interface VoiceClipOpResult {
@@ -87,6 +95,9 @@ function cloneVoiceClip(v: EditVoiceClip): EditVoiceClip {
     ...(v.lane === 1 ? { lane: 1 as const } : {}),
     ...(!isDefaultSpeed(speed) ? { speed } : {}),
     ...(v.changePitch ? { changePitch: true } : {}),
+    ...(v.gain !== undefined ? { gain: v.gain } : {}),
+    ...(v.fadeInSec !== undefined ? { fadeInSec: v.fadeInSec } : {}),
+    ...(v.fadeOutSec !== undefined ? { fadeOutSec: v.fadeOutSec } : {}),
   };
 }
 
@@ -291,10 +302,11 @@ export function splitVoiceClipAtTime(
   }
 
   const targetLane = getVoiceClipLane(target);
-  const extraFields = {
+  const sharedFields = {
     ...(targetLane === 1 ? { lane: 1 as const } : {}),
     ...(!isDefaultSpeed(speed) ? { speed } : {}),
     ...(target.changePitch ? { changePitch: true } : {}),
+    ...(target.gain !== undefined ? { gain: target.gain } : {}),
   };
   const rightId = makeUniqueVoiceClipId(pieces);
   const leftPiece: EditVoiceClip = {
@@ -302,14 +314,16 @@ export function splitVoiceClipAtTime(
     in: target.in,
     out: cutIn,
     at: target.at,
-    ...extraFields,
+    ...sharedFields,
+    ...(target.fadeInSec !== undefined ? { fadeInSec: target.fadeInSec } : {}),
   };
   const rightPiece: EditVoiceClip = {
     id: rightId,
     in: cutIn,
     out: target.out,
     at: round4(target.at + getClipOutputDuration(target.in, cutIn, speed)),
-    ...extraFields,
+    ...sharedFields,
+    ...(target.fadeOutSec !== undefined ? { fadeOutSec: target.fadeOutSec } : {}),
   };
 
   const nextPieces = [
@@ -474,6 +488,9 @@ export function trimVoiceClipRange(
           ...(p.lane === 1 ? { lane: 1 as const } : {}),
           ...(!isDefaultSpeed(p.speed) ? { speed: normalizeClipSpeed(p.speed) } : {}),
           ...(p.changePitch ? { changePitch: true } : {}),
+          ...(p.gain !== undefined ? { gain: p.gain } : {}),
+          ...(p.fadeInSec !== undefined ? { fadeInSec: p.fadeInSec } : {}),
+          ...(p.fadeOutSec !== undefined ? { fadeOutSec: p.fadeOutSec } : {}),
         }
       : p
   );
@@ -651,6 +668,9 @@ export function moveVoiceClipAtTime(
         ...(targetLane === 1 ? { lane: 1 as const } : {}),
         ...(!isDefaultSpeed(pSpeed) ? { speed: pSpeed } : {}),
         ...(p.changePitch ? { changePitch: true } : {}),
+        ...(p.gain !== undefined ? { gain: p.gain } : {}),
+        ...(p.fadeInSec !== undefined ? { fadeInSec: p.fadeInSec } : {}),
+        ...(p.fadeOutSec !== undefined ? { fadeOutSec: p.fadeOutSec } : {}),
       };
     })
     .sort((a, b) => a.at - b.at || a.in - b.in || getVoiceClipLane(a) - getVoiceClipLane(b));
@@ -688,6 +708,211 @@ export function resetVoiceClips(spec: VideoSpec): VoiceClipOpResult | null {
   };
 }
 
+export function setVoiceClipGain(
+  spec: VideoSpec,
+  gain: number,
+  voiceClipId?: string | null,
+  applyAll = false,
+  voiceDurationSec?: number
+): VoiceClipOpResult | null {
+  const voice = spec.audio.voice;
+  if (!voice || !Number.isFinite(gain)) return null;
+  const clampedGain = round4(clampNum(gain, 0, SPEC_BOUNDS.voiceGainMax));
+
+  if (applyAll || !voiceClipId) {
+    const rawClips = spec.edit?.voiceClips;
+    const anyClipDiff =
+      rawClips !== undefined &&
+      rawClips.some((c) => c.gain !== undefined);
+    const trackDiff = Math.abs(voice.gain - clampedGain) >= 1e-4;
+    if (!trackDiff && !anyClipDiff) return null;
+
+    const nextVoice = { ...voice, gain: clampedGain };
+    if (rawClips !== undefined) {
+      const nextPieces = rawClips.map((c) => {
+        const next = cloneVoiceClip(c);
+        delete next.gain;
+        return next;
+      });
+      return {
+        spec: {
+          ...spec,
+          audio: { ...spec.audio, voice: nextVoice },
+          edit: buildEditWithVoiceClips(spec, nextPieces),
+        },
+        label: 'Voice volume',
+        selectedVoiceClipId: voiceClipId ?? null,
+      };
+    }
+    return {
+      spec: {
+        ...spec,
+        audio: { ...spec.audio, voice: nextVoice },
+      },
+      label: 'Voice volume',
+      selectedVoiceClipId: voiceClipId ?? null,
+    };
+  }
+
+  const pieces = getEffectiveVoiceClips(spec, voiceDurationSec);
+  const idx = pieces.findIndex((p) => p.id === voiceClipId);
+  if (idx < 0) return null;
+  const target = pieces[idx];
+  const currentGain = target.gain ?? voice.gain;
+  if (Math.abs(currentGain - clampedGain) < 1e-4 && target.gain !== undefined) {
+    return null;
+  }
+
+  const nextPieces = pieces.map((p, i) =>
+    i === idx ? { ...cloneVoiceClip(p), gain: clampedGain } : cloneVoiceClip(p)
+  );
+  return {
+    spec: {
+      ...spec,
+      edit: buildEditWithVoiceClips(spec, nextPieces),
+    },
+    label: 'Clip volume',
+    selectedVoiceClipId: voiceClipId,
+  };
+}
+
+export function setVoiceClipFade(
+  spec: VideoSpec,
+  fadeInSec: number,
+  fadeOutSec: number,
+  voiceClipId?: string | null,
+  applyAll = false,
+  voiceDurationSec?: number
+): VoiceClipOpResult | null {
+  const voice = spec.audio.voice;
+  if (!voice || !Number.isFinite(fadeInSec) || !Number.isFinite(fadeOutSec)) return null;
+  const clampedIn = round4(clampNum(fadeInSec, 0, SPEC_BOUNDS.voiceFadeMax));
+  const clampedOut = round4(clampNum(fadeOutSec, 0, SPEC_BOUNDS.voiceFadeMax));
+
+  const rawClips = spec.edit?.voiceClips;
+
+  // Voice clip selected with "Apply to all" on: every clip gets its own fade
+  // (clear track-level fade so the first/last clips are not faded twice).
+  if (applyAll && voiceClipId && rawClips !== undefined && rawClips.length > 0) {
+    const clearAll = clampedIn === 0 && clampedOut === 0;
+    const trackHasFade = (voice.fadeInSec ?? 0) > 0 || (voice.fadeOutSec ?? 0) > 0;
+    const anyClipDiff = rawClips.some((c) => {
+      if (clearAll) {
+        return c.fadeInSec !== undefined || c.fadeOutSec !== undefined;
+      }
+      return (
+        c.fadeInSec === undefined ||
+        c.fadeOutSec === undefined ||
+        Math.abs(c.fadeInSec - clampedIn) >= 1e-4 ||
+        Math.abs(c.fadeOutSec - clampedOut) >= 1e-4
+      );
+    });
+    if (!trackHasFade && !anyClipDiff) return null;
+
+    const { fadeInSec: _fi, fadeOutSec: _fo, ...restVoice } = voice;
+    void _fi;
+    void _fo;
+    const nextPieces = rawClips.map((c) => {
+      const next = cloneVoiceClip(c);
+      if (clearAll) {
+        delete next.fadeInSec;
+        delete next.fadeOutSec;
+      } else {
+        next.fadeInSec = clampedIn;
+        next.fadeOutSec = clampedOut;
+      }
+      return next;
+    });
+    return {
+      spec: {
+        ...spec,
+        audio: { ...spec.audio, voice: restVoice },
+        edit: buildEditWithVoiceClips(spec, nextPieces),
+      },
+      label: 'Voice fade',
+      selectedVoiceClipId: voiceClipId,
+    };
+  }
+
+  // No clip selected (or unsplit voice): set the track-level fade and clear per-clip fades.
+  if (applyAll || !voiceClipId) {
+    const anyClipDiff =
+      rawClips !== undefined &&
+      rawClips.some((c) => c.fadeInSec !== undefined || c.fadeOutSec !== undefined);
+    const curIn = voice.fadeInSec ?? 0;
+    const curOut = voice.fadeOutSec ?? 0;
+    const trackDiff =
+      Math.abs(curIn - clampedIn) >= 1e-4 || Math.abs(curOut - clampedOut) >= 1e-4;
+    if (!trackDiff && !anyClipDiff) return null;
+
+    const { fadeInSec: _fi, fadeOutSec: _fo, ...restVoice } = voice;
+    void _fi;
+    void _fo;
+    const nextVoice = {
+      ...restVoice,
+      ...(clampedIn > 0 ? { fadeInSec: clampedIn } : {}),
+      ...(clampedOut > 0 ? { fadeOutSec: clampedOut } : {}),
+    };
+    if (rawClips !== undefined) {
+      const nextPieces = rawClips.map((c) => {
+        const next = cloneVoiceClip(c);
+        delete next.fadeInSec;
+        delete next.fadeOutSec;
+        return next;
+      });
+      return {
+        spec: {
+          ...spec,
+          audio: { ...spec.audio, voice: nextVoice },
+          edit: buildEditWithVoiceClips(spec, nextPieces),
+        },
+        label: 'Voice fade',
+        selectedVoiceClipId: voiceClipId ?? null,
+      };
+    }
+    return {
+      spec: {
+        ...spec,
+        audio: { ...spec.audio, voice: nextVoice },
+      },
+      label: 'Voice fade',
+      selectedVoiceClipId: voiceClipId ?? null,
+    };
+  }
+
+  const pieces = getEffectiveVoiceClips(spec, voiceDurationSec);
+  const idx = pieces.findIndex((p) => p.id === voiceClipId);
+  if (idx < 0) return null;
+  const target = pieces[idx];
+  const curIn = target.fadeInSec ?? voice.fadeInSec ?? 0;
+  const curOut = target.fadeOutSec ?? voice.fadeOutSec ?? 0;
+  if (
+    Math.abs(curIn - clampedIn) < 1e-4 &&
+    Math.abs(curOut - clampedOut) < 1e-4 &&
+    target.fadeInSec !== undefined &&
+    target.fadeOutSec !== undefined
+  ) {
+    return null;
+  }
+
+  const nextPieces = pieces.map((p, i) => {
+    if (i !== idx) return cloneVoiceClip(p);
+    return {
+      ...cloneVoiceClip(p),
+      fadeInSec: clampedIn,
+      fadeOutSec: clampedOut,
+    };
+  });
+  return {
+    spec: {
+      ...spec,
+      edit: buildEditWithVoiceClips(spec, nextPieces),
+    },
+    label: 'Clip fade',
+    selectedVoiceClipId: voiceClipId,
+  };
+}
+
 export function applyVoiceClipOp(
   spec: VideoSpec,
   op: VoiceClipOp,
@@ -709,6 +934,17 @@ export function applyVoiceClipOp(
         maxTimelineSec,
         voiceDurationSec,
         op.lane
+      );
+    case 'set_gain':
+      return setVoiceClipGain(spec, op.gain, op.voiceClipId, op.applyAll, voiceDurationSec);
+    case 'set_fade':
+      return setVoiceClipFade(
+        spec,
+        op.fadeInSec,
+        op.fadeOutSec,
+        op.voiceClipId,
+        op.applyAll,
+        voiceDurationSec
       );
     case 'reset_voice':
       return resetVoiceClips(spec);

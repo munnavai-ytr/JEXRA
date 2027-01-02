@@ -12,7 +12,10 @@ import {
   CAPTION_IN_ANIM_LABELS,
   CAPTION_OUT_ANIMS,
   CAPTION_OUT_ANIM_LABELS,
+  GLITCH_COPY_CYAN,
+  GLITCH_COPY_MAGENTA,
   clampAnimSpeed,
+  computeAnimClipRect,
   computeGraphemeReveal,
   computeInAnimWindow,
   computeOutAnimWindow,
@@ -201,7 +204,33 @@ function drawTileCanvas(
   if (animTransform.rotationRad !== 0) {
     ctx.rotate(animTransform.rotationRad);
   }
-  ctx.scale(animTransform.scale, animTransform.scale);
+  ctx.scale(
+    animTransform.scale * animTransform.scaleX,
+    animTransform.scale * animTransform.scaleY
+  );
+
+  if (animTransform.clipMode !== 'none' && animTransform.clipProgress < 1) {
+    if (animTransform.clipProgress <= 0) {
+      ctx.restore();
+      return;
+    }
+    const fullW = ctx.measureText(sampleText).width;
+    const textH = finalFontPx * 1.4;
+    const clipRect = computeAnimClipRect({
+      x: -fullW * 0.5,
+      y: -textH * 0.5,
+      width: fullW,
+      height: textH,
+      clipProgress: animTransform.clipProgress,
+      clipMode: animTransform.clipMode,
+      direction,
+      pad: 3,
+    });
+    ctx.beginPath();
+    ctx.rect(clipRect.x, clipRect.y, clipRect.width, clipRect.height);
+    ctx.clip();
+  }
+
   // Tile previews only: 2x offset multiplier makes motion clearly readable inside small tiles
   const tileOffsetX = animTransform.offsetX * 2;
   const tileOffsetY = animTransform.offsetY * 2;
@@ -212,7 +241,21 @@ function drawTileCanvas(
     ctx.globalAlpha = Math.max(0, Math.min(1, animTransform.alpha));
   }
 
-  ctx.fillStyle = '#ffffff';
+  const drawTileText = () => {
+    const glitchDx = animTransform.glitchOffsetX * finalFontPx;
+    if (glitchDx > 0 && animTransform.glitchAlpha > 0) {
+      const currentAlpha = ctx.globalAlpha;
+      ctx.save();
+      ctx.globalAlpha = currentAlpha * animTransform.glitchAlpha;
+      ctx.fillStyle = GLITCH_COPY_CYAN;
+      ctx.fillText(sampleText, -glitchDx, 0);
+      ctx.fillStyle = GLITCH_COPY_MAGENTA;
+      ctx.fillText(sampleText, glitchDx, 0);
+      ctx.restore();
+    }
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(sampleText, 0, 0);
+  };
 
   if (animTransform.reveal < 1) {
     const revealInfo = computeGraphemeReveal(sampleText, animTransform.reveal);
@@ -236,11 +279,11 @@ function drawTileCanvas(
       ctx.beginPath();
       ctx.rect(clipRect.x, clipRect.y, clipRect.width, clipRect.height);
       ctx.clip();
-      ctx.fillText(sampleText, 0, 0);
+      drawTileText();
       ctx.restore();
     }
   } else {
-    ctx.fillText(sampleText, 0, 0);
+    drawTileText();
   }
 
   ctx.restore();

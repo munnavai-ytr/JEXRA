@@ -168,8 +168,18 @@ interface PreviewStepProps {
   onDismissPostBuildVoice: () => void;
   onAttachVoice: (file: File) => void;
   onResyncVoice: () => void;
-  onVoiceSyncChange: (offsetSec: number, gain: number, persistNow?: boolean) => void;
-  onVoiceFadeChange: (fadeInSec: number, fadeOutSec: number, persistNow?: boolean) => void;
+  onVoiceSyncChange: (
+    offsetSec: number,
+    gain: number,
+    persistNow?: boolean,
+    scope?: { voiceClipId?: string | null; applyAll?: boolean }
+  ) => void;
+  onVoiceFadeChange: (
+    fadeInSec: number,
+    fadeOutSec: number,
+    persistNow?: boolean,
+    scope?: { voiceClipId?: string | null; applyAll?: boolean }
+  ) => void;
   onRemoveVoice: () => void;
   onClearVoiceError: () => void;
   onConnectElevenLabs: () => void;

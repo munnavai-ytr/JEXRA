@@ -38,6 +38,16 @@ export const CAPTION_IN_ANIM_LABELS: Record<CaptionAnimId, string> = {
   bounce: 'Bounce',
   spin: 'Spin',
   typewriter: 'Typewriter',
+  stamp: 'Stamp',
+  elastic: 'Elastic',
+  shake: 'Shake',
+  flip: 'Flip',
+  swing: 'Swing',
+  wipe: 'Wipe',
+  glitch: 'Glitch',
+  stretch: 'Stretch',
+  word_wave: 'Word Wave',
+  mask_up: 'Mask Up',
 };
 
 export const CAPTION_OUT_ANIM_LABELS: Record<CaptionOutAnimId, string> = {
@@ -62,10 +72,29 @@ export const CAPTION_IN_ANIM_BASE_WINDOWS: Record<CaptionAnimId, number> = {
   bounce: 0.42,
   spin: 0.35,
   typewriter: 0.55,
+  stamp: 0.28,
+  elastic: 0.48,
+  shake: 0.36,
+  flip: 0.34,
+  swing: 0.45,
+  wipe: 0.36,
+  glitch: 0.34,
+  stretch: 0.36,
+  word_wave: 0.48,
+  mask_up: 0.36,
 };
+
+export type CaptionAnimClipMode = 'none' | 'wipe' | 'mask_up';
+
+export const GLITCH_COPY_CYAN = '#22d3ee';
+export const GLITCH_COPY_MAGENTA = '#f43f5e';
 
 export interface CaptionAnimTransform {
   scale: number;
+  /** Additional horizontal scale multiplier (1 = unchanged). */
+  scaleX: number;
+  /** Additional vertical scale multiplier (1 = unchanged). */
+  scaleY: number;
   alpha: number;
   /** Horizontal offset as a fraction of `fontPx`. */
   offsetX: number;
@@ -75,15 +104,29 @@ export interface CaptionAnimTransform {
   rotationRad: number;
   /** Typewriter reveal fraction (0..1; 1 = fully revealed). */
   reveal: number;
+  /** Clip reveal fraction for `wipe` and `mask_up` (0..1; 1 = unclipped). */
+  clipProgress: number;
+  /** Active clip direction/mode for `clipProgress`. */
+  clipMode: CaptionAnimClipMode;
+  /** Horizontal chromatic copy offset as a fraction of `fontPx` (0 = off). */
+  glitchOffsetX: number;
+  /** Opacity multiplier for the two chromatic copies during `glitch` entry (0..1). */
+  glitchAlpha: number;
 }
 
 export const IDENTITY_ANIM_TRANSFORM: CaptionAnimTransform = {
   scale: 1,
+  scaleX: 1,
+  scaleY: 1,
   alpha: 1,
   offsetX: 0,
   offsetY: 0,
   rotationRad: 0,
   reveal: 1,
+  clipProgress: 1,
+  clipMode: 'none',
+  glitchOffsetX: 0,
+  glitchAlpha: 0,
 };
 
 export function clampAnimSpeed(speed?: number): number {
@@ -216,6 +259,99 @@ export function evalInAnim(
         ...IDENTITY_ANIM_TRANSFORM,
         reveal: u,
       };
+    case 'stamp': {
+      const impact = 0.7;
+      const scale =
+        u < impact
+          ? 2.15 - 1.2 * ease('inCubic', u / impact)
+          : 0.95 + 0.05 * ease('outCubic', (u - impact) / (1 - impact));
+      return {
+        ...IDENTITY_ANIM_TRANSFORM,
+        scale,
+        alpha: clamp(u / 0.25, 0, 1),
+      };
+    }
+    case 'elastic': {
+      const spring = Math.pow(2, -8 * u) * Math.cos(u * Math.PI * 3.5) * (1 - u);
+      return {
+        ...IDENTITY_ANIM_TRANSFORM,
+        scale: Math.max(0.2, 1 - 0.6 * spring),
+        alpha: clamp(u / 0.2, 0, 1),
+      };
+    }
+    case 'shake': {
+      const decay = 1 - u;
+      const wave = Math.sin(u * Math.PI * 6);
+      return {
+        ...IDENTITY_ANIM_TRANSFORM,
+        offsetX: wave * 0.22 * decay,
+        rotationRad: wave * 0.04 * decay,
+        alpha: clamp(u / 0.2, 0, 1),
+      };
+    }
+    case 'flip': {
+      const k = ease('outCubic', u);
+      return {
+        ...IDENTITY_ANIM_TRANSFORM,
+        scaleX: clamp(0.08 + 0.92 * k, 0.08, 1),
+        alpha: clamp(u / 0.25, 0, 1),
+      };
+    }
+    case 'swing': {
+      const decay = 1 - u;
+      const k = ease('outCubic', u);
+      return {
+        ...IDENTITY_ANIM_TRANSFORM,
+        scale: 0.9 + 0.1 * k,
+        rotationRad: Math.cos(u * Math.PI * 3.5) * 0.34 * decay,
+        alpha: clamp(u / 0.2, 0, 1),
+      };
+    }
+    case 'wipe': {
+      const k = ease('outCubic', u);
+      return {
+        ...IDENTITY_ANIM_TRANSFORM,
+        clipProgress: k,
+        clipMode: 'wipe',
+      };
+    }
+    case 'glitch': {
+      const decay = 1 - u;
+      const jitter = Math.sin(u * Math.PI * 9) * 0.12 * decay;
+      const copyOffset = (0.045 + 0.065 * Math.abs(Math.cos(u * Math.PI * 7))) * decay;
+      return {
+        ...IDENTITY_ANIM_TRANSFORM,
+        offsetX: jitter,
+        glitchOffsetX: copyOffset,
+        glitchAlpha: 0.72 * decay,
+        alpha: clamp(u / 0.15, 0, 1),
+      };
+    }
+    case 'stretch': {
+      const k = ease('outBack', u);
+      return {
+        ...IDENTITY_ANIM_TRANSFORM,
+        scaleX: Math.max(0.2, 1.65 - 0.65 * k),
+        scaleY: Math.max(0.2, 0.45 + 0.55 * k),
+        alpha: clamp(u / 0.2, 0, 1),
+      };
+    }
+    case 'word_wave': {
+      const wave = evalWordWaveOffset(p, speed, 0, 1);
+      return {
+        ...IDENTITY_ANIM_TRANSFORM,
+        offsetY: wave.offsetY,
+        alpha: wave.alpha,
+      };
+    }
+    case 'mask_up': {
+      const k = ease('outCubic', u);
+      return {
+        ...IDENTITY_ANIM_TRANSFORM,
+        clipProgress: k,
+        clipMode: 'mask_up',
+      };
+    }
     default:
       return IDENTITY_ANIM_TRANSFORM;
   }
@@ -322,11 +458,17 @@ export function evalCaptionAnim(params: {
   const outT = evalOutAnim(animOut, params.progress, speed);
   return {
     scale: inT.scale * outT.scale,
+    scaleX: inT.scaleX * outT.scaleX,
+    scaleY: inT.scaleY * outT.scaleY,
     alpha: clamp(inT.alpha * outT.alpha, 0, 1),
     offsetX: inT.offsetX + outT.offsetX,
     offsetY: inT.offsetY + outT.offsetY,
     rotationRad: inT.rotationRad + outT.rotationRad,
     reveal: Math.min(inT.reveal, outT.reveal),
+    clipProgress: Math.min(inT.clipProgress, outT.clipProgress),
+    clipMode: inT.clipMode !== 'none' ? inT.clipMode : outT.clipMode,
+    glitchOffsetX: inT.glitchOffsetX + outT.glitchOffsetX,
+    glitchAlpha: clamp(Math.max(inT.glitchAlpha, outT.glitchAlpha), 0, 1),
   };
 }
 
@@ -454,3 +596,97 @@ export function computeTypewriterClipRect(params: {
     height,
   };
 }
+
+/**
+ * Pure per-word stagger offset for `word_wave`. Whole words rise once in order
+ * inside the entry window with no looping and settle exactly at `{ offsetY: 0, alpha: 1 }`.
+ */
+export function evalWordWaveOffset(
+  progress: number,
+  speed = CAPTION_ANIM_SPEED_DEFAULT,
+  wordIndex = 0,
+  wordCount = 1
+): { offsetY: number; alpha: number } {
+  const p = clamp(progress, 0, 1);
+  const win = computeInAnimWindow('word_wave', speed);
+  if (win <= 0 || p >= win) {
+    return { offsetY: 0, alpha: 1 };
+  }
+  const u = clamp(p / win, 0, 1);
+  const count = Math.max(1, Math.floor(Number.isFinite(wordCount) ? wordCount : 1));
+  const idx = clamp(Math.floor(Number.isFinite(wordIndex) ? wordIndex : 0), 0, count - 1);
+  const staggerSpan = count > 1 ? 0.48 : 0;
+  const wordWindow = 1 - staggerSpan;
+  const start = count > 1 ? (idx / (count - 1)) * staggerSpan : 0;
+  const localU = clamp((u - start) / wordWindow, 0, 1);
+  const k = ease('outBack', localU);
+  return {
+    offsetY: 0.45 * (1 - k),
+    alpha: clamp(localU / 0.3, 0, 1),
+  };
+}
+
+/**
+ * Computes a clip rectangle in local coordinates for `wipe` (horizontal, respecting LTR/RTL)
+ * and `mask_up` (bottom-to-top). Always clips whole words/phrases without splitting glyphs.
+ */
+export function computeAnimClipRect(params: {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  clipProgress: number;
+  clipMode: CaptionAnimClipMode;
+  direction: 'ltr' | 'rtl';
+  pad?: number;
+}): TypewriterClipRect {
+  const { x, y, width, height, clipProgress, clipMode, direction } = params;
+  const pad = Math.max(0, Number.isFinite(params.pad) ? (params.pad ?? 0) : 0);
+  const safeW = Math.max(0, Number.isFinite(width) ? width : 0);
+  const safeH = Math.max(0, Number.isFinite(height) ? height : 0);
+  const left = x - pad;
+  const top = y - pad;
+  const fullW = safeW + pad * 2;
+  const fullH = safeH + pad * 2;
+  const k = clamp(clipProgress, 0, 1);
+
+  if (clipMode === 'none' || k >= 1) {
+    return { x: left, y: top, width: fullW, height: fullH };
+  }
+  if (k <= 0) {
+    if (clipMode === 'mask_up') {
+      return { x: left, y: top + fullH, width: fullW, height: 0 };
+    }
+    return {
+      x: direction === 'rtl' ? left + fullW : left,
+      y: top,
+      width: 0,
+      height: fullH,
+    };
+  }
+  if (clipMode === 'mask_up') {
+    const visibleH = fullH * k;
+    return {
+      x: left,
+      y: top + fullH - visibleH,
+      width: fullW,
+      height: visibleH,
+    };
+  }
+  const visibleW = fullW * k;
+  if (direction === 'rtl') {
+    return {
+      x: left + fullW - visibleW,
+      y: top,
+      width: visibleW,
+      height: fullH,
+    };
+  }
+  return {
+    x: left,
+    y: top,
+    width: visibleW,
+    height: fullH,
+  };
+}
+

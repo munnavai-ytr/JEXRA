@@ -1,6 +1,10 @@
 export {
+  GLITCH_COPY_CYAN,
+  GLITCH_COPY_MAGENTA,
+  computeAnimClipRect,
   computeTypewriterClipRect,
   evalCaptionAnim,
+  evalWordWaveOffset,
   segmentGraphemes,
 } from './captionAnims';
 

@@ -249,18 +249,24 @@ async function prepareVoiceAudio(
     const channels: Float32Array[] = [];
     for (let ch = 0; ch < numberOfChannels; ch += 1) {
       const raw = decoded.getChannelData(ch);
-      const faded = applyFadeEnvelope(raw, decoded.sampleRate, fadeInSec, fadeOutSec);
-      const limited = applyGainAndLimit(faded, gain);
-      const resampled = resampleLinear(limited, decoded.sampleRate, audioCfg.sampleRate);
-      const placed =
-        voiceClips !== undefined
-          ? mixVoiceClips(resampled, audioCfg.sampleRate, voiceClips, {
-              offsetSec,
-              totalSec: targetDurationSec,
-              cutFadeSec: VOICE_EXPORT_CUT_FADE_SEC,
-            })
-          : placeWithOffset(resampled, audioCfg.sampleRate, offsetSec, targetDurationSec, 0.15);
-      channels.push(placed);
+      if (voiceClips !== undefined) {
+        const resampled = resampleLinear(raw, decoded.sampleRate, audioCfg.sampleRate);
+        const placed = mixVoiceClips(resampled, audioCfg.sampleRate, voiceClips, {
+          offsetSec,
+          totalSec: targetDurationSec,
+          defaultGain: gain,
+          defaultFadeInSec: fadeInSec,
+          defaultFadeOutSec: fadeOutSec,
+          cutFadeSec: VOICE_EXPORT_CUT_FADE_SEC,
+        });
+        channels.push(placed);
+      } else {
+        const faded = applyFadeEnvelope(raw, decoded.sampleRate, fadeInSec, fadeOutSec);
+        const limited = applyGainAndLimit(faded, gain);
+        const resampled = resampleLinear(limited, decoded.sampleRate, audioCfg.sampleRate);
+        const placed = placeWithOffset(resampled, audioCfg.sampleRate, offsetSec, targetDurationSec, 0.15);
+        channels.push(placed);
+      }
     }
 
     return {

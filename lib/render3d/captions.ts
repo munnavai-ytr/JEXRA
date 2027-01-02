@@ -24,6 +24,9 @@ import {
 import {
   CAPTION_IN_ANIMS,
   CAPTION_OUT_ANIMS,
+  GLITCH_COPY_CYAN,
+  GLITCH_COPY_MAGENTA,
+  computeAnimClipRect,
   computeGraphemeReveal,
   computeTypewriterClipRect,
   evalCaptionAnim,
@@ -1088,22 +1091,51 @@ export function drawCaptions(
     popStartScale: preset.popStartScale,
   });
 
-  const totalScale = animTransform.scale * layout.zoom;
+  const totalScaleX = animTransform.scale * animTransform.scaleX * layout.zoom;
+  const totalScaleY = animTransform.scale * animTransform.scaleY * layout.zoom;
   const totalRotation = layout.rotationRad + animTransform.rotationRad;
   const offsetXPx = animTransform.offsetX * layout.fontPx;
   const offsetYPx = animTransform.offsetY * layout.fontPx;
+  const direction = detectTextDirection(active.text);
 
   ctx.translate(layout.cx, layout.cy);
   if (totalRotation !== 0) {
     ctx.rotate(totalRotation);
   }
-  ctx.scale(totalScale, totalScale);
+  ctx.scale(totalScaleX, totalScaleY);
+
+  const strokeRatio = resolveCaptionStrokeRatio(preset, look);
+  const lineWidth = Math.max(1, layout.fontPx * strokeRatio);
+  const hasAnimClip = animTransform.clipMode !== 'none' && animTransform.clipProgress < 1;
+  if (hasAnimClip) {
+    if (animTransform.clipProgress <= 0) {
+      ctx.restore();
+      return;
+    }
+    const baseW = hasBox ? layout.boxW : layout.textW;
+    const baseH = hasBox ? layout.boxH : layout.textH + layout.fontPx * 0.4;
+    const clipPad = Math.max(2, Math.ceil(lineWidth * 0.65) + 2);
+    const clipRect = computeAnimClipRect({
+      x: -baseW * 0.5,
+      y: -baseH * 0.5,
+      width: baseW,
+      height: baseH,
+      clipProgress: animTransform.clipProgress,
+      clipMode: animTransform.clipMode,
+      direction,
+      pad: clipPad,
+    });
+    ctx.beginPath();
+    ctx.rect(clipRect.x, clipRect.y, clipRect.width, clipRect.height);
+    ctx.clip();
+  }
+
   if (offsetXPx !== 0 || offsetYPx !== 0) {
     ctx.translate(offsetXPx, offsetYPx);
   }
+  const baseGlobalAlpha = typeof ctx.globalAlpha === 'number' ? ctx.globalAlpha : 1;
   if (animTransform.alpha !== 1) {
-    ctx.globalAlpha =
-      (typeof ctx.globalAlpha === 'number' ? ctx.globalAlpha : 1) * animTransform.alpha;
+    ctx.globalAlpha = baseGlobalAlpha * animTransform.alpha;
   }
 
   if (hasBox) {
@@ -1119,14 +1151,30 @@ export function drawCaptions(
     ctx.fill();
   }
 
-  const strokeRatio = resolveCaptionStrokeRatio(preset, look);
-  const lineWidth = Math.max(1, layout.fontPx * strokeRatio);
   ctx.lineWidth = lineWidth;
   ctx.strokeStyle = preset.strokeColor;
   ctx.fillStyle = preset.fillColor;
 
+  const drawTextWithGlitch = () => {
+    const glitchDx = animTransform.glitchOffsetX * layout.fontPx;
+    if (glitchDx > 0 && animTransform.glitchAlpha > 0) {
+      const currentAlpha = typeof ctx.globalAlpha === 'number' ? ctx.globalAlpha : 1;
+      ctx.save();
+      ctx.globalAlpha = currentAlpha * animTransform.glitchAlpha;
+      ctx.fillStyle = GLITCH_COPY_CYAN;
+      ctx.fillText(active.text, -glitchDx, 0);
+      ctx.fillStyle = GLITCH_COPY_MAGENTA;
+      ctx.fillText(active.text, glitchDx, 0);
+      ctx.restore();
+      ctx.fillStyle = preset.fillColor;
+    }
+    if (strokeRatio > 0) {
+      ctx.strokeText(active.text, 0, 0);
+    }
+    ctx.fillText(active.text, 0, 0);
+  };
+
   if (animTransform.reveal < 1) {
-    const direction = detectTextDirection(active.text);
     const revealInfo = computeGraphemeReveal(active.text, animTransform.reveal);
     if (revealInfo.visibleCount > 0) {
       const fullW = ctx.measureText(active.text).width;
@@ -1148,17 +1196,11 @@ export function drawCaptions(
       ctx.beginPath();
       ctx.rect(clipRect.x, clipRect.y, clipRect.width, clipRect.height);
       ctx.clip();
-      if (strokeRatio > 0) {
-        ctx.strokeText(active.text, 0, 0);
-      }
-      ctx.fillText(active.text, 0, 0);
+      drawTextWithGlitch();
       ctx.restore();
     }
   } else {
-    if (strokeRatio > 0) {
-      ctx.strokeText(active.text, 0, 0);
-    }
-    ctx.fillText(active.text, 0, 0);
+    drawTextWithGlitch();
   }
   ctx.restore();
 }

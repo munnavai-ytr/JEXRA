@@ -32,8 +32,8 @@
   "devDependencies": {
     "@tailwindcss/postcss": "4.1.11",
     "@tailwindcss/typography": "^0.5.19",
-    "@types/node": "^20",
-    "@types/react": "^19",
+    "@types/node": "20.19.43",
+    "@types/react": "19.3.4",
     "@types/react-dom": "^19",
     "@types/three": "0.169.0",
     "eslint": "9.39.1",

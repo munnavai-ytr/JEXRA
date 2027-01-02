@@ -4,6 +4,7 @@ import {
   isDefaultSpeed,
   normalizeClipSpeed,
 } from '@/lib/engine/timeline/speed';
+import { clampFadeSec, fadeGainAt } from '@/lib/engine/voice';
 
 export const AUDIO_HARD_LIMIT = 0.98;
 
@@ -102,6 +103,9 @@ export interface VoiceMixPiece {
   lane?: 0 | 1;
   speed?: number;
   changePitch?: boolean;
+  gain?: number;
+  fadeInSec?: number;
+  fadeOutSec?: number;
 }
 
 /** Generic alias so future sound effects can reuse the exact same mixing & stretch pipeline. */
@@ -109,10 +113,12 @@ export type AudioMixPiece = VoiceMixPiece;
 
 /**
  * Places edited voice pieces onto a timeline of exact length `Math.round(totalSec * sampleRate)`.
- * - `samples` should already have file-level fade, gain+limit, and resampling applied to `sampleRate`.
  * - Empty array `[]` returns silence of exact length.
  * - Each piece `[in, out]` is placed at `at + offsetSec`, cut cleanly at `[0, totalSec]`,
  *   with a short linear fade (`cutFadeSec`, default 10ms) at cut edges to avoid clicks.
+ * - Per-clip `gain` (falling back to `defaultGain`) and per-clip `fadeInSec`/`fadeOutSec`
+ *   apply to that clip in output time after Speed. Track-level `defaultFadeInSec`/`defaultFadeOutSec`
+ *   apply once across the span from the start of the first piece to the end of the last piece.
  */
 export function mixVoiceClips(
   samples: Float32Array,
@@ -122,6 +128,9 @@ export function mixVoiceClips(
     offsetSec: number;
     totalSec: number;
     cutFadeSec?: number;
+    defaultGain?: number;
+    defaultFadeInSec?: number;
+    defaultFadeOutSec?: number;
     /** Optional cache scope prefix (e.g. voice URL) so stretched clips are cached across re-mixes. */
     cacheKeyPrefix?: string;
   }
@@ -135,6 +144,14 @@ export function mixVoiceClips(
   }
 
   const safeOffset = Number.isFinite(opts.offsetSec) ? opts.offsetSec : 0;
+  const safeDefaultGain =
+    opts.defaultGain !== undefined && Number.isFinite(opts.defaultGain)
+      ? Math.max(0, Math.min(1.5, opts.defaultGain))
+      : 1;
+  const safeDefaultFadeIn =
+    opts.defaultFadeInSec !== undefined ? clampFadeSec(opts.defaultFadeInSec) : 0;
+  const safeDefaultFadeOut =
+    opts.defaultFadeOutSec !== undefined ? clampFadeSec(opts.defaultFadeOutSec) : 0;
   const cutFadeSec =
     opts.cutFadeSec !== undefined && Number.isFinite(opts.cutFadeSec) && opts.cutFadeSec > 0
       ? opts.cutFadeSec
@@ -239,6 +256,18 @@ export function mixVoiceClips(
     }
   }
 
+  // Track-level fades span once from the start of the first voice piece
+  // to the end of the last voice piece, staying at full level across cuts.
+  let trackStartSample = Infinity;
+  let trackEndSample = -Infinity;
+  for (let p = 0; p < entries.length; p += 1) {
+    const e = entries[p];
+    if (e.rawDstStart < trackStartSample) trackStartSample = e.rawDstStart;
+    if (e.rawDstEnd > trackEndSample) trackEndSample = e.rawDstEnd;
+  }
+  const hasTrackSpan = Number.isFinite(trackStartSample) && Number.isFinite(trackEndSample) && trackEndSample > trackStartSample;
+  const trackDurSec = hasTrackSpan ? (trackEndSample - trackStartSample) / safeRate : 0;
+
   for (let p = 0; p < entries.length; p += 1) {
     const entry = entries[p];
     const buf = entry.isStretched ? entry.audioBuf : samples;
@@ -250,6 +279,20 @@ export function mixVoiceClips(
     const srcStart = entry.rawSrcStart + clipFront;
     const copyLen = Math.min(entry.rawDstEnd, targetLen) - dstStart;
     if (copyLen <= 0) continue;
+
+    const pieceGain =
+      entry.piece.gain !== undefined && Number.isFinite(entry.piece.gain)
+        ? Math.max(0, Math.min(1.5, entry.piece.gain))
+        : safeDefaultGain;
+    const hasClipFadeIn = entry.piece.fadeInSec !== undefined;
+    const hasClipFadeOut = entry.piece.fadeOutSec !== undefined;
+    const pieceFadeIn = hasClipFadeIn ? clampFadeSec(entry.piece.fadeInSec) : 0;
+    const pieceFadeOut = hasClipFadeOut ? clampFadeSec(entry.piece.fadeOutSec) : 0;
+    const trackFadeInForPiece = !hasClipFadeIn && hasTrackSpan ? safeDefaultFadeIn : 0;
+    const trackFadeOutForPiece = !hasClipFadeOut && hasTrackSpan ? safeDefaultFadeOut : 0;
+    const hasPieceFade = pieceFadeIn > 0 || pieceFadeOut > 0;
+    const hasTrackFadeForPiece = trackFadeInForPiece > 0 || trackFadeOutForPiece > 0;
+    const pieceDurSec = pieceLen / safeRate;
 
     const maxPerEdge =
       entry.fadeIn && entry.fadeOut
@@ -271,6 +314,20 @@ export function mixVoiceClips(
         s *= rem / (fadeOutLen - 1);
       } else if (fadeOutLen === 1 && rem === 0) {
         s = 0;
+      }
+      if (hasPieceFade) {
+        s *= fadeGainAt((clipFront + i) / safeRate, pieceDurSec, pieceFadeIn, pieceFadeOut);
+      }
+      if (hasTrackFadeForPiece) {
+        s *= fadeGainAt(
+          (dstStart + i - trackStartSample) / safeRate,
+          trackDurSec,
+          trackFadeInForPiece,
+          trackFadeOutForPiece
+        );
+      }
+      if (pieceGain !== 1) {
+        s *= pieceGain;
       }
       out[dstStart + i] += s;
     }

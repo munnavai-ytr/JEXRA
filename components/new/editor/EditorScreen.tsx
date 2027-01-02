@@ -9,6 +9,7 @@ import {
   getClipOutputDuration,
   initClips,
   MAX_EDITED_VIDEO_SEC,
+  normalizeClipSpeed,
   type CaptionLook,
   type FrameState,
   type FrameView,
@@ -149,8 +150,18 @@ interface EditorScreenProps {
       | { kind: 'voice'; voiceClipId: string; speed: number; changePitch?: boolean; voiceDurationSec?: number }
       | { kind: 'all'; speed: number; changePitch?: boolean; voiceDurationSec?: number }
   ) => SpeedOpResult | null;
-  onVoiceSyncChange: (offsetSec: number, gain: number, persistNow?: boolean) => void;
-  onVoiceFadeChange: (fadeInSec: number, fadeOutSec: number, persistNow?: boolean) => void;
+  onVoiceSyncChange: (
+    offsetSec: number,
+    gain: number,
+    persistNow?: boolean,
+    scope?: { voiceClipId?: string | null; applyAll?: boolean }
+  ) => void;
+  onVoiceFadeChange: (
+    fadeInSec: number,
+    fadeOutSec: number,
+    persistNow?: boolean,
+    scope?: { voiceClipId?: string | null; applyAll?: boolean }
+  ) => void;
   onRemoveVoice: () => void;
   onEnterFix: () => void;
   onExitFix: () => void;
@@ -311,6 +322,7 @@ export function EditorScreen({
   const [activeVoiceTool, setActiveVoiceTool] = useState<VoiceToolId | null>(null);
   const [selectedCaptionLine, setSelectedCaptionLine] = useState<number | null>(null);
   const [selectedVoiceClipId, setSelectedVoiceClipId] = useState<string | null>(null);
+  const [voiceApplyToAll, setVoiceApplyToAll] = useState<boolean>(false);
   const [editingCaptionText, setEditingCaptionText] = useState<boolean>(false);
   const [captionHint, setCaptionHint] = useState<string | null>(null);
   const captionHintTimerRef = useRef<number | null>(null);
@@ -1721,12 +1733,14 @@ export function EditorScreen({
                 setActiveCaptionTool(null);
                 setEditingCaptionText(false);
                 setSelectedVoiceClipId(voiceClipId);
+                setVoiceApplyToAll(false);
                 setToolBarMode('voice');
                 setPanelTimeSec(liveTimeRef.current);
               }}
               onClearSelectedVoiceClip={() => {
                 clearVoiceHint();
                 setSelectedVoiceClipId(null);
+                setVoiceApplyToAll(false);
                 setActiveVoiceTool(null);
                 setSpeedSheetTarget(null);
                 setSpeedError(null);
@@ -1831,15 +1845,36 @@ export function EditorScreen({
             {toolBarMode === 'voice' && effectiveVoiceTool !== null && attachedVoice && (
               <VoiceToolPanel
                 tool={effectiveVoiceTool}
-                gain={attachedVoice.gain}
+                gain={validSelectedVoiceClip?.gain ?? attachedVoice.gain}
                 offsetSec={attachedVoice.offsetSec}
-                fadeInSec={attachedVoice.fadeInSec ?? 0}
-                fadeOutSec={attachedVoice.fadeOutSec ?? 0}
-                voiceDurationSec={voiceAsset?.durationSec}
+                fadeInSec={validSelectedVoiceClip?.fadeInSec ?? attachedVoice.fadeInSec ?? 0}
+                fadeOutSec={validSelectedVoiceClip?.fadeOutSec ?? attachedVoice.fadeOutSec ?? 0}
+                voiceDurationSec={
+                  validSelectedVoiceClip
+                    ? getClipOutputDuration(
+                        validSelectedVoiceClip.in,
+                        validSelectedVoiceClip.out,
+                        validSelectedVoiceClip.speed
+                      )
+                    : voiceAsset?.durationSec
+                }
                 totalDurationSec={safeDur}
                 disabled={busy}
-                onChange={(off, g, commit) => onVoiceSyncChange(off, g, Boolean(commit))}
-                onFadeChange={(fi, fo, commit) => onVoiceFadeChange(fi, fo, Boolean(commit))}
+                hasSelectedClip={validSelectedVoiceClip !== null}
+                applyToAll={validSelectedVoiceClip !== null ? voiceApplyToAll : true}
+                onToggleApplyToAll={setVoiceApplyToAll}
+                onChange={(off, g, commit) =>
+                  onVoiceSyncChange(off, g, Boolean(commit), {
+                    voiceClipId: validSelectedVoiceClip?.id ?? null,
+                    applyAll: validSelectedVoiceClip !== null ? voiceApplyToAll : true,
+                  })
+                }
+                onFadeChange={(fi, fo, commit) =>
+                  onVoiceFadeChange(fi, fo, Boolean(commit), {
+                    voiceClipId: validSelectedVoiceClip?.id ?? null,
+                    applyAll: validSelectedVoiceClip !== null ? voiceApplyToAll : true,
+                  })
+                }
               />
             )}
 
@@ -2251,8 +2286,10 @@ export function EditorScreen({
             applyToAll={speedApplyToAll}
             baseDurationSec={
               speedApplyToAll
-                ? editedVideoDurationSec
-                : activeSpeedTarget?.outputDur ?? 0
+                ? Math.round(
+                    editedVideoDurationSec * normalizeClipSpeed(spec.edit?.globalSpeed) * 10000
+                  ) / 10000
+                : activeSpeedTarget?.sourceDur ?? 0
             }
             computeProjectedDuration={(nextSpeed, applyAll) => {
               if (!activeSpeedTarget) return 0;

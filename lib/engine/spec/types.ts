@@ -433,6 +433,16 @@ export const CAPTION_IN_ANIM_IDS = [
   'bounce',
   'spin',
   'typewriter',
+  'stamp',
+  'elastic',
+  'shake',
+  'flip',
+  'swing',
+  'wipe',
+  'glitch',
+  'stretch',
+  'word_wave',
+  'mask_up',
 ] as const;
 
 export const CAPTION_OUT_ANIM_IDS = [
@@ -582,6 +592,9 @@ export const EditVoiceClipSchema = z
     lane: z.union([z.literal(0), z.literal(1)]).optional(),
     speed: FiniteNum.min(SPEC_BOUNDS.speedMin).max(SPEC_BOUNDS.speedMax).optional(),
     changePitch: z.boolean().optional(),
+    gain: FiniteNum.min(0).max(SPEC_BOUNDS.voiceGainMax).optional(),
+    fadeInSec: FiniteNum.min(0).max(SPEC_BOUNDS.voiceFadeMax).optional(),
+    fadeOutSec: FiniteNum.min(0).max(SPEC_BOUNDS.voiceFadeMax).optional(),
   })
   .strict();
 

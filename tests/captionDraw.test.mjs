@@ -1,26 +1,36 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   CAPTION_ANIMS,
   CAPTION_BOX_COLORS,
   CAPTION_BOXES,
   CAPTION_FONT_SPECS,
   CAPTION_FONTS,
+  CAPTION_IN_ANIM_BASE_WINDOWS,
+  CAPTION_IN_ANIM_LABELS,
   CAPTION_IN_WINDOW_MAX,
   CAPTION_OUT_ANIMS,
   CAPTION_OUT_WINDOW_MAX,
   CAPTION_OUTLINE_RATIOS,
   CAPTION_OUTLINES,
+  GLITCH_COPY_CYAN,
+  GLITCH_COPY_MAGENTA,
+  computeAnimClipRect,
   computeGraphemeReveal,
   computeInAnimWindow,
   computeOutAnimWindow,
   computeTypewriterClipRect,
   drawCaptions,
+  drawPhraseCaptions,
   evalCaptionAnim,
+  evalWordWaveOffset,
   getCaptionDrawOptions,
   getCaptionPreset,
   segmentGraphemes,
 } from '../lib/render3d/index.ts';
+import { CAPTION_PHRASE_STYLE_IDS } from '../lib/engine/spec/types.ts';
 
 function createMockCtx(opts = {}) {
   const events = [];
@@ -244,6 +254,16 @@ test('drawCaptions implements pop, fade, rise, and none word animations determin
     'bounce',
     'spin',
     'typewriter',
+    'stamp',
+    'elastic',
+    'shake',
+    'flip',
+    'swing',
+    'wipe',
+    'glitch',
+    'stretch',
+    'word_wave',
+    'mask_up',
   ]);
   assert.deepEqual([...CAPTION_OUT_ANIMS], [
     'none',
@@ -458,7 +478,7 @@ test('caption animation windows obey max caps and never overlap across speeds', 
   assert.equal(mid.reveal, 1);
 });
 
-test('all 11 In and 7 Out caption animations render finite transforms and support combined In+Out', () => {
+test('all 21 In and 7 Out caption animations render finite transforms and support combined In+Out', () => {
   for (const animIn of CAPTION_ANIMS) {
     for (const animOut of CAPTION_OUT_ANIMS) {
       for (const progress of [0, 0.15, 0.6, 0.85, 1]) {
@@ -539,4 +559,210 @@ test('typewriter uses grapheme clusters, clips full shaped text with outline pad
     assert.equal(empty.events.some((e) => e[0] === 'fillText'), false);
   }
 });
+
+test('10 new caption In animations: labels, AI Edit prompt, progress 0/0.5/1, rest state, and speed', () => {
+  const newAnims = [
+    ['stamp', 'Stamp'],
+    ['elastic', 'Elastic'],
+    ['shake', 'Shake'],
+    ['flip', 'Flip'],
+    ['swing', 'Swing'],
+    ['wipe', 'Wipe'],
+    ['glitch', 'Glitch'],
+    ['stretch', 'Stretch'],
+    ['word_wave', 'Word Wave'],
+    ['mask_up', 'Mask Up'],
+  ];
+
+  const promptSrc = fs.readFileSync(
+    path.join(process.cwd(), 'lib/edit/prompts.ts'),
+    'utf8'
+  );
+
+  for (const [id, label] of newAnims) {
+    assert.equal(CAPTION_IN_ANIM_LABELS[id], label);
+    assert.ok(CAPTION_ANIMS.includes(id), `missing ${id} in CAPTION_ANIMS`);
+    assert.ok(promptSrc.includes(id), `missing ${id} in AI Edit prompt`);
+
+    const win1 = computeInAnimWindow(id, 1);
+    assert.ok(win1 > 0 && win1 <= 0.48, `${id} base window should be <= 0.48`);
+    const winSlow = computeInAnimWindow(id, 0.5);
+    assert.ok(winSlow > win1 && winSlow <= CAPTION_IN_WINDOW_MAX);
+
+    for (const progress of [0, 0.5, 1]) {
+      const t = evalCaptionAnim({ anim: id, speed: 1, progress });
+      assert.ok(Number.isFinite(t.scale) && t.scale > 0);
+      assert.ok(Number.isFinite(t.scaleX) && t.scaleX > 0);
+      assert.ok(Number.isFinite(t.scaleY) && t.scaleY > 0);
+      assert.ok(Number.isFinite(t.alpha) && t.alpha >= 0 && t.alpha <= 1);
+      assert.ok(Number.isFinite(t.offsetX));
+      assert.ok(Number.isFinite(t.offsetY));
+      assert.ok(Number.isFinite(t.rotationRad));
+      assert.ok(Number.isFinite(t.clipProgress) && t.clipProgress >= 0 && t.clipProgress <= 1);
+      assert.ok(Number.isFinite(t.glitchOffsetX) && t.glitchOffsetX >= 0);
+      assert.ok(Number.isFinite(t.glitchAlpha) && t.glitchAlpha >= 0 && t.glitchAlpha <= 1);
+
+      if (progress === 1 || progress >= win1) {
+        assert.equal(t.scale, 1, `${id} scale at rest`);
+        assert.equal(t.scaleX, 1, `${id} scaleX at rest`);
+        assert.equal(t.scaleY, 1, `${id} scaleY at rest`);
+        assert.equal(t.alpha, 1, `${id} alpha at rest`);
+        assert.equal(t.offsetX, 0, `${id} offsetX at rest`);
+        assert.equal(t.offsetY, 0, `${id} offsetY at rest`);
+        assert.equal(t.rotationRad, 0, `${id} rotationRad at rest`);
+        assert.equal(t.clipProgress, 1, `${id} clipProgress at rest`);
+        assert.equal(t.clipMode, 'none', `${id} clipMode at rest`);
+        assert.equal(t.glitchOffsetX, 0, `${id} glitchOffsetX at rest`);
+        assert.equal(t.glitchAlpha, 0, `${id} glitchAlpha at rest`);
+      }
+    }
+
+    // At slow speed (0.5x), progress 0.5 is still mid-entry for every new anim
+    const slowMid = evalCaptionAnim({ anim: id, speed: 0.5, progress: 0.5 });
+    const changedAtSlowMid =
+      slowMid.scale !== 1 ||
+      slowMid.scaleX !== 1 ||
+      slowMid.scaleY !== 1 ||
+      slowMid.alpha !== 1 ||
+      slowMid.offsetX !== 0 ||
+      slowMid.offsetY !== 0 ||
+      slowMid.rotationRad !== 0 ||
+      slowMid.clipProgress !== 1 ||
+      slowMid.glitchOffsetX !== 0;
+    assert.ok(changedAtSlowMid, `${id} must still be animating at p=0.5 when speed=0.5x`);
+  }
+
+  // Distinct geometric properties
+  const flipStart = evalCaptionAnim({ anim: 'flip', progress: 0 });
+  assert.ok(flipStart.scaleX > 0 && flipStart.scaleX < 0.2 && flipStart.scaleY === 1);
+
+  const stretchStart = evalCaptionAnim({ anim: 'stretch', progress: 0 });
+  assert.ok(stretchStart.scaleX > 1.3 && stretchStart.scaleY < 0.7);
+
+  const stampStart = evalCaptionAnim({ anim: 'stamp', progress: 0 });
+  assert.ok(stampStart.scale > 1.8);
+
+  const elasticMid = evalCaptionAnim({ anim: 'elastic', progress: CAPTION_IN_ANIM_BASE_WINDOWS.elastic * 0.25 });
+  assert.notEqual(elasticMid.scale, 1);
+
+  const shakeMid = evalCaptionAnim({ anim: 'shake', progress: CAPTION_IN_ANIM_BASE_WINDOWS.shake * 0.25 });
+  assert.notEqual(shakeMid.offsetX, 0);
+
+  const swingStart = evalCaptionAnim({ anim: 'swing', progress: 0 });
+  assert.notEqual(swingStart.rotationRad, 0);
+
+  // Word Wave staggers whole words once and settles cleanly
+  const w0 = evalWordWaveOffset(0.1, 1, 0, 3);
+  const w2 = evalWordWaveOffset(0.1, 1, 2, 3);
+  assert.ok(w0.offsetY < w2.offsetY, 'earlier word leads later word in word_wave');
+  assert.deepEqual(evalWordWaveOffset(0.5, 1, 0, 3), { offsetY: 0, alpha: 1 });
+  assert.deepEqual(evalWordWaveOffset(1, 1, 2, 3), { offsetY: 0, alpha: 1 });
+});
+
+test('wipe, mask_up, glitch, and word_wave preserve whole words (Bangla/Hindi) with max 2 glitch copies', () => {
+  const bengali = 'প্রিয়';
+  const hindi = 'प्रिया';
+
+  // computeAnimClipRect supports LTR wipe, RTL wipe, and bottom-up mask_up
+  const ltr = computeAnimClipRect({ x: -100, y: -30, width: 200, height: 60, clipProgress: 0.5, clipMode: 'wipe', direction: 'ltr' });
+  assert.equal(ltr.x, -100);
+  assert.equal(ltr.width, 100);
+
+  const rtl = computeAnimClipRect({ x: -100, y: -30, width: 200, height: 60, clipProgress: 0.5, clipMode: 'wipe', direction: 'rtl' });
+  assert.equal(rtl.x, 0);
+  assert.equal(rtl.width, 100);
+
+  const up = computeAnimClipRect({ x: -100, y: -30, width: 200, height: 60, clipProgress: 0.5, clipMode: 'mask_up', direction: 'ltr' });
+  assert.equal(up.y, 0);
+  assert.equal(up.height, 30);
+
+  // Single-word captions draw full intact word strings with glitch capped at 2 extra colored copies
+  for (const word of [bengali, hindi, 'Hello']) {
+    const glitchMid = createMockCtx();
+    drawCaptions(glitchMid.ctx, [{ text: word, progress: 0.1 }], {
+      width: 720,
+      height: 1280,
+      look: { anim: 'glitch', outline: 'normal' },
+    });
+    const fills = glitchMid.events.filter((e) => e[0] === 'fillText');
+    assert.equal(fills.length, 3, 'glitch draws exactly 2 extra copies + 1 primary fillText');
+    for (const f of fills) assert.equal(f[1], word);
+    assert.ok(glitchMid.events.some((e) => e[0] === 'set:fillStyle' && e[1] === GLITCH_COPY_CYAN));
+    assert.ok(glitchMid.events.some((e) => e[0] === 'set:fillStyle' && e[1] === GLITCH_COPY_MAGENTA));
+
+    const glitchRest = createMockCtx();
+    drawCaptions(glitchRest.ctx, [{ text: word, progress: 1 }], {
+      width: 720,
+      height: 1280,
+      look: { anim: 'glitch', outline: 'normal' },
+    });
+    assert.equal(glitchRest.events.filter((e) => e[0] === 'fillText').length, 1);
+
+    // Wipe and mask_up clip cleanly and hide completely at progress 0
+    for (const anim of ['wipe', 'mask_up']) {
+      const zero = createMockCtx();
+      drawCaptions(zero.ctx, [{ text: word, progress: 0 }], {
+        width: 720,
+        height: 1280,
+        look: { anim },
+      });
+      assert.equal(zero.events.some((e) => e[0] === 'fillText'), false);
+
+      const mid = createMockCtx();
+      drawCaptions(mid.ctx, [{ text: word, progress: 0.15 }], {
+        width: 720,
+        height: 1280,
+        look: { anim },
+      });
+      assert.equal(mid.events.some((e) => e[0] === 'clip'), true);
+      const midFill = mid.events.find((e) => e[0] === 'fillText');
+      assert.equal(midFill?.[1], word);
+    }
+  }
+
+  // Every Caption Style renders cleanly with every new In animation on multi-word Bangla/Hindi phrase
+  const newIds = [
+    'stamp',
+    'elastic',
+    'shake',
+    'flip',
+    'swing',
+    'wipe',
+    'glitch',
+    'stretch',
+    'word_wave',
+    'mask_up',
+  ];
+  const sampleWords = [
+    { text: bengali, wordIndex: 0, progress: 0.2, active: true, phraseProgress: 0.2 },
+    { text: hindi, wordIndex: 1, progress: 0, active: false, phraseProgress: 0.2 },
+  ];
+  for (const phraseStyle of CAPTION_PHRASE_STYLE_IDS) {
+    for (const anim of newIds) {
+      const { ctx, events } = createMockCtx();
+      drawPhraseCaptions({
+        ctx,
+        words: sampleWords,
+        phraseStyle,
+        width: 720,
+        height: 1280,
+        cx: 360,
+        cy: 900,
+        baseFontPx: 48,
+        fontFamily: 'sans-serif',
+        fontWeight: 700,
+        normalFillColor: '#ffffff',
+        strokeRatio: 0.1,
+        direction: 'ltr',
+        zoom: 1,
+        rotationRad: 0,
+        look: { anim, animSpeed: 1 },
+        popWindow: 0.3,
+        popStartScale: 0.85,
+      });
+      assert.ok(events.length > 0, `${phraseStyle} + ${anim} should draw safely`);
+    }
+  }
+});
+
 

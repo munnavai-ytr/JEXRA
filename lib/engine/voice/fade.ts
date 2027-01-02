@@ -113,3 +113,96 @@ export function updateVoiceFade(
     },
   };
 }
+
+export interface VoicePieceFadeParams {
+  durationSec: number;
+  clipFadeInSec?: number;
+  clipFadeOutSec?: number;
+  trackFadeInSec?: number;
+  trackFadeOutSec?: number;
+  /** Offset of this piece's start relative to the start of the first voice piece. */
+  trackOffsetSec?: number;
+  /** Total span from start of the first voice piece to end of the last voice piece. */
+  trackDurationSec?: number;
+}
+
+/**
+ * Combined fade gain (0..1) at local time `localSec` within a voice piece,
+ * matching `mixVoiceClips`: per-clip fades override the corresponding edge's track fade,
+ * while track-level fades run once across `[0, trackDurationSec]`.
+ */
+export function voicePieceFadeGainAt(
+  localSec: number,
+  params: VoicePieceFadeParams
+): number {
+  const {
+    durationSec,
+    clipFadeInSec,
+    clipFadeOutSec,
+    trackFadeInSec = 0,
+    trackFadeOutSec = 0,
+    trackOffsetSec = 0,
+    trackDurationSec = durationSec,
+  } = params;
+  const hasClipIn = clipFadeInSec !== undefined;
+  const hasClipOut = clipFadeOutSec !== undefined;
+  let g = 1;
+  if (hasClipIn || hasClipOut) {
+    g *= fadeGainAt(
+      localSec,
+      durationSec,
+      hasClipIn ? clipFadeInSec : 0,
+      hasClipOut ? clipFadeOutSec : 0
+    );
+  }
+  const effTrackIn = !hasClipIn ? clampFadeSec(trackFadeInSec) : 0;
+  const effTrackOut = !hasClipOut ? clampFadeSec(trackFadeOutSec) : 0;
+  if ((effTrackIn > 0 || effTrackOut > 0) && Number.isFinite(trackDurationSec) && trackDurationSec > 0) {
+    g *= fadeGainAt(trackOffsetSec + localSec, trackDurationSec, effTrackIn, effTrackOut);
+  }
+  return g;
+}
+
+/**
+ * Returns sorted local times in `[0, durationSec]` capturing every ramp knee
+ * and intersection for a voice piece's combined per-clip + track-level fade.
+ */
+export function voicePieceFadeKeyTimes(params: VoicePieceFadeParams): number[] {
+  const {
+    durationSec,
+    clipFadeInSec,
+    clipFadeOutSec,
+    trackFadeInSec = 0,
+    trackFadeOutSec = 0,
+    trackOffsetSec = 0,
+    trackDurationSec = durationSec,
+  } = params;
+  if (!Number.isFinite(durationSec) || durationSec <= 0) return [0];
+
+  const times = new Set<number>([0, durationSec]);
+  const addLocal = (t: number) => {
+    if (Number.isFinite(t) && t > 0 && t < durationSec) times.add(t);
+  };
+
+  const hasClipIn = clipFadeInSec !== undefined;
+  const hasClipOut = clipFadeOutSec !== undefined;
+  const cIn = hasClipIn ? clampFadeSec(clipFadeInSec) : 0;
+  const cOut = hasClipOut ? clampFadeSec(clipFadeOutSec) : 0;
+  if (cIn > 0) addLocal(cIn);
+  if (cOut > 0) addLocal(durationSec - cOut);
+  if (cIn > 0 && cOut > 0 && cIn + cOut > durationSec) {
+    addLocal((durationSec * cIn) / (cIn + cOut));
+  }
+
+  const tIn = !hasClipIn ? clampFadeSec(trackFadeInSec) : 0;
+  const tOut = !hasClipOut ? clampFadeSec(trackFadeOutSec) : 0;
+  if ((tIn > 0 || tOut > 0) && Number.isFinite(trackDurationSec) && trackDurationSec > 0) {
+    if (tIn > 0) addLocal(tIn - trackOffsetSec);
+    if (tOut > 0) addLocal(trackDurationSec - tOut - trackOffsetSec);
+    if (tIn > 0 && tOut > 0 && tIn + tOut > trackDurationSec) {
+      addLocal((trackDurationSec * tIn) / (tIn + tOut) - trackOffsetSec);
+    }
+  }
+
+  return Array.from(times).sort((a, b) => a - b);
+}

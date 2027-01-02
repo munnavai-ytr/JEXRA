@@ -41,7 +41,7 @@ function readWavHeader(bytes) {
   };
 }
 
-test('buildEditedVoiceMixSamples produces the exact same samples as export mixVoiceClips + applyFadeEnvelope', () => {
+test('buildEditedVoiceMixSamples produces the exact same samples as export mixVoiceClips with per-clip gain and fade', () => {
   const sr = PREVIEW_MIX_SAMPLE_RATE;
   assert.equal(sr, 24000);
   const totalSec = 5.0;
@@ -52,11 +52,12 @@ test('buildEditedVoiceMixSamples produces the exact same samples as export mixVo
 
   // Simulate split into 3 pieces where middle piece moved to lane 1 (slightly shifted to overlap lane 0)
   const voiceClips = [
-    { id: 'v1', in: 0, out: 1.5, at: 0, lane: 0 },
-    { id: 'v2', in: 1.5, out: 3.0, at: 1.35, lane: 1 },
-    { id: 'v3', in: 3.0, out: 4.5, at: 3.1, lane: 0 },
+    { id: 'v1', in: 0, out: 1.5, at: 0, lane: 0, gain: 0.7, fadeInSec: 0.2 },
+    { id: 'v2', in: 1.5, out: 3.0, at: 1.35, lane: 1, gain: 1.1 },
+    { id: 'v3', in: 3.0, out: 4.5, at: 3.1, lane: 0, fadeOutSec: 0.3 },
   ];
   const offsetSec = 0.25;
+  const trackGain = 0.9;
   const fadeInSec = 0.3;
   const fadeOutSec = 0.4;
 
@@ -64,16 +65,19 @@ test('buildEditedVoiceMixSamples produces the exact same samples as export mixVo
     voiceClips,
     offsetSec,
     totalSec,
+    gain: trackGain,
     fadeInSec,
     fadeOutSec,
     sampleRate: sr,
   });
 
-  // Independent reference export mix computation
-  const faded = applyFadeEnvelope(sourceSamples, sr, fadeInSec, fadeOutSec);
-  const exportMix = mixVoiceClips(faded, sr, voiceClips, {
+  // Independent reference export mix computation (same mixVoiceClips call used in exportMp4.ts)
+  const exportMix = mixVoiceClips(sourceSamples, sr, voiceClips, {
     offsetSec,
     totalSec,
+    defaultGain: trackGain,
+    defaultFadeInSec: fadeInSec,
+    defaultFadeOutSec: fadeOutSec,
     cutFadeSec: VOICE_EXPORT_CUT_FADE_SEC,
   });
 
@@ -174,8 +178,39 @@ test('buildVoiceMixKey rebuilds only on pieces, offset, fades, video length, or 
   assert.notEqual(key0, buildVoiceMixKey({ ...base, voiceUrl: 'blob:voice-2' }));
   assert.notEqual(key0, buildVoiceMixKey({ ...base, offsetSec: 0.75 }));
   assert.notEqual(key0, buildVoiceMixKey({ ...base, totalSec: 9.0 }));
+  assert.notEqual(key0, buildVoiceMixKey({ ...base, gain: 0.6 }));
   assert.notEqual(key0, buildVoiceMixKey({ ...base, fadeInSec: 0.5 }));
   assert.notEqual(key0, buildVoiceMixKey({ ...base, fadeOutSec: 0.8 }));
+  assert.notEqual(
+    key0,
+    buildVoiceMixKey({
+      ...base,
+      voiceClips: [
+        { id: 'c1', in: 0, out: 2, at: 0, lane: 0, gain: 0.5 },
+        { id: 'c2', in: 2, out: 4, at: 2, lane: 1 },
+      ],
+    })
+  );
+  assert.notEqual(
+    key0,
+    buildVoiceMixKey({
+      ...base,
+      voiceClips: [
+        { id: 'c1', in: 0, out: 2, at: 0, lane: 0, fadeInSec: 0.3 },
+        { id: 'c2', in: 2, out: 4, at: 2, lane: 1 },
+      ],
+    })
+  );
+  assert.notEqual(
+    key0,
+    buildVoiceMixKey({
+      ...base,
+      voiceClips: [
+        { id: 'c1', in: 0, out: 2, at: 0, lane: 0 },
+        { id: 'c2', in: 2, out: 4, at: 2, lane: 1, fadeOutSec: 0.6 },
+      ],
+    })
+  );
   assert.notEqual(
     key0,
     buildVoiceMixKey({
@@ -221,8 +256,9 @@ test('VideoPreviewPlayer & EditorScreen wire single pre-mixed preview track, deb
   assert.ok(playerSrc.includes('URL.createObjectURL'));
   assert.ok(playerSrc.includes('URL.revokeObjectURL'));
 
-  // Fades never applied twice for edited voice, offset treated as 0 on pre-mixed track
-  assert.ok(playerSrc.includes('!isEditedVoiceRef.current && (fin > 0 || fout > 0)'));
+  // Gain & fades never applied twice for edited voice, offset treated as 0 on pre-mixed track
+  assert.ok(playerSrc.includes('const isEdited = isEditedVoiceRef.current;'));
+  assert.ok(playerSrc.includes('!isEdited && (fin > 0 || fout > 0)'));
   assert.ok(playerSrc.includes('isEditedVoiceRef.current ? 0 : voiceOffsetRef.current'));
 
   // Track loading indicator disables play until ready

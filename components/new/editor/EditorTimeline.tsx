@@ -18,7 +18,11 @@ import {
   type VideoSpec,
 } from '@/lib/engine';
 import type { VideoPlan } from '@/lib/engine/plan';
-import { clampFadeSec, fadeGainAt } from '@/lib/engine/voice';
+import {
+  clampFadeSec,
+  voicePieceFadeGainAt,
+  voicePieceFadeKeyTimes,
+} from '@/lib/engine/voice';
 import {
   getCaptionMoveBounds,
   getCaptionTrimBounds,
@@ -339,14 +343,22 @@ function VoiceFadeOverlay({
   widthPx,
   heightPx,
   durationSec,
-  fadeInSec,
-  fadeOutSec,
+  clipFadeInSec,
+  clipFadeOutSec,
+  trackFadeInSec = 0,
+  trackFadeOutSec = 0,
+  trackOffsetSec = 0,
+  trackDurationSec,
 }: {
   widthPx: number;
   heightPx: number;
   durationSec: number;
-  fadeInSec: number;
-  fadeOutSec: number;
+  clipFadeInSec?: number;
+  clipFadeOutSec?: number;
+  trackFadeInSec?: number;
+  trackFadeOutSec?: number;
+  trackOffsetSec?: number;
+  trackDurationSec?: number;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -356,8 +368,6 @@ function VoiceFadeOverlay({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const fin = clampFadeSec(fadeInSec);
-    const fout = clampFadeSec(fadeOutSec);
     const w = Math.max(1, Math.round(widthPx));
     const h = Math.max(1, Math.round(heightPx));
     const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
@@ -367,31 +377,38 @@ function VoiceFadeOverlay({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    if ((fin <= 0 && fout <= 0) || durationSec <= 0) return;
+    const effTrackDur = trackDurationSec ?? durationSec;
+    const hasClipFade =
+      (clipFadeInSec !== undefined && clampFadeSec(clipFadeInSec) > 0) ||
+      (clipFadeOutSec !== undefined && clampFadeSec(clipFadeOutSec) > 0);
+    const hasTrackFade =
+      (clipFadeInSec === undefined && clampFadeSec(trackFadeInSec) > 0) ||
+      (clipFadeOutSec === undefined && clampFadeSec(trackFadeOutSec) > 0);
+    if ((!hasClipFade && !hasTrackFade) || durationSec <= 0) return;
 
     const padY = 2;
     const usableH = Math.max(4, h - padY * 2);
 
-    // Keyframe x positions across the exact fade envelope so overlapping fades stay accurate
-    const times = new Set<number>([0, durationSec]);
-    if (fin > 0 && fin < durationSec) times.add(fin);
-    if (fout > 0 && durationSec - fout > 0 && durationSec - fout < durationSec) {
-      times.add(durationSec - fout);
-    }
-    if (fin > 0 && fout > 0 && fin + fout > durationSec) {
-      // Exact intersection of linear ramp-in (t/fin) and ramp-out ((D-t)/fout)
-      const peakT = (durationSec * fin) / (fin + fout);
-      if (peakT > 0 && peakT < durationSec) times.add(peakT);
-    }
-    const sorted = Array.from(times).sort((a, b) => a - b);
-
+    const fadeParams = {
+      durationSec,
+      clipFadeInSec,
+      clipFadeOutSec,
+      trackFadeInSec,
+      trackFadeOutSec,
+      trackOffsetSec,
+      trackDurationSec: effTrackDur,
+    };
+    const sorted = voicePieceFadeKeyTimes(fadeParams);
     const pts = sorted.map((t) => {
-      const g = fadeGainAt(t, durationSec, fin, fout);
+      const g = voicePieceFadeGainAt(t, fadeParams);
       return {
         x: (t / durationSec) * w,
         y: padY + (1 - g) * usableH,
       };
     });
+
+    const hasAttenuation = pts.some((pt) => pt.y > padY + 0.2);
+    if (!hasAttenuation) return;
 
     // Translucent dark scrim above the envelope curve to visually dim attenuated waveform bars
     ctx.beginPath();
@@ -418,7 +435,17 @@ function VoiceFadeOverlay({
       }
     }
     ctx.stroke();
-  }, [widthPx, heightPx, durationSec, fadeInSec, fadeOutSec]);
+  }, [
+    widthPx,
+    heightPx,
+    durationSec,
+    clipFadeInSec,
+    clipFadeOutSec,
+    trackFadeInSec,
+    trackFadeOutSec,
+    trackOffsetSec,
+    trackDurationSec,
+  ]);
 
   return (
     <canvas
@@ -857,6 +884,20 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
       () => getEffectiveVoiceClips(spec, effectiveVoiceFileDur),
       [spec, effectiveVoiceFileDur]
     );
+    const voiceTrackSpan = useMemo(() => {
+      let start = Infinity;
+      let end = -Infinity;
+      for (const piece of voicePieces) {
+        const pieceDur = getClipOutputDuration(piece.in, piece.out, piece.speed);
+        if (pieceDur <= 0) continue;
+        if (piece.at < start) start = piece.at;
+        if (piece.at + pieceDur > end) end = piece.at + pieceDur;
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+        return { startSec: 0, durationSec: effectiveVoiceFileDur };
+      }
+      return { startSec: start, durationSec: end - start };
+    }, [voicePieces, effectiveVoiceFileDur]);
     const voiceLane0Pieces = useMemo(
       () => filterVoiceClipsByLane(voicePieces, 0),
       [voicePieces]
@@ -3245,8 +3286,17 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                             piece.out
                           );
                           const hasPiecePeaks = Boolean(piecePeaks && piecePeaks.length > 0);
-                          const hasFade =
-                            clampFadeSec(voiceFadeInSec) > 0 || clampFadeSec(voiceFadeOutSec) > 0;
+                          const trackOffsetSec = piece.at - voiceTrackSpan.startSec;
+                          const trackFadeInForPiece = piece.fadeInSec === undefined ? clampFadeSec(voiceFadeInSec) : 0;
+                          const trackFadeOutForPiece = piece.fadeOutSec === undefined ? clampFadeSec(voiceFadeOutSec) : 0;
+                          const hasClipFade =
+                            (piece.fadeInSec !== undefined && clampFadeSec(piece.fadeInSec) > 0) ||
+                            (piece.fadeOutSec !== undefined && clampFadeSec(piece.fadeOutSec) > 0);
+                          const hasTrackFadeOverlap =
+                            (trackFadeInForPiece > 0 && trackOffsetSec < trackFadeInForPiece) ||
+                            (trackFadeOutForPiece > 0 &&
+                              trackOffsetSec + dur > voiceTrackSpan.durationSec - trackFadeOutForPiece);
+                          const hasFade = hasClipFade || hasTrackFadeOverlap;
                           return (
                             <button
                               key={piece.id}
@@ -3298,15 +3348,18 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                                   {hasFade && (
                                     <div
                                       aria-hidden="true"
-                                      className="pointer-events-none absolute inset-y-0"
-                                      style={{ left: `${-piece.in * pxPerSec}px` }}
+                                      className="pointer-events-none absolute inset-y-0 left-0"
                                     >
                                       <VoiceFadeOverlay
-                                        widthPx={effectiveVoiceFileDur * pxPerSec}
+                                        widthPx={wPx}
                                         heightPx={voiceH}
-                                        durationSec={effectiveVoiceFileDur}
-                                        fadeInSec={voiceFadeInSec}
-                                        fadeOutSec={voiceFadeOutSec}
+                                        durationSec={dur}
+                                        clipFadeInSec={piece.fadeInSec}
+                                        clipFadeOutSec={piece.fadeOutSec}
+                                        trackFadeInSec={voiceFadeInSec}
+                                        trackFadeOutSec={voiceFadeOutSec}
+                                        trackOffsetSec={trackOffsetSec}
+                                        trackDurationSec={voiceTrackSpan.durationSec}
                                       />
                                     </div>
                                   )}
@@ -3384,8 +3437,10 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                             widthPx={effectiveVoiceFileDur * pxPerSec}
                             heightPx={voiceH}
                             durationSec={effectiveVoiceFileDur}
-                            fadeInSec={voiceFadeInSec}
-                            fadeOutSec={voiceFadeOutSec}
+                            trackFadeInSec={voiceFadeInSec}
+                            trackFadeOutSec={voiceFadeOutSec}
+                            trackOffsetSec={0}
+                            trackDurationSec={effectiveVoiceFileDur}
                           />
                         )}
                       </div>
@@ -3424,8 +3479,17 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                           piece.out
                         );
                         const hasPiecePeaks = Boolean(piecePeaks && piecePeaks.length > 0);
-                        const hasFade =
-                          clampFadeSec(voiceFadeInSec) > 0 || clampFadeSec(voiceFadeOutSec) > 0;
+                        const trackOffsetSec = piece.at - voiceTrackSpan.startSec;
+                        const trackFadeInForPiece = piece.fadeInSec === undefined ? clampFadeSec(voiceFadeInSec) : 0;
+                        const trackFadeOutForPiece = piece.fadeOutSec === undefined ? clampFadeSec(voiceFadeOutSec) : 0;
+                        const hasClipFade =
+                          (piece.fadeInSec !== undefined && clampFadeSec(piece.fadeInSec) > 0) ||
+                          (piece.fadeOutSec !== undefined && clampFadeSec(piece.fadeOutSec) > 0);
+                        const hasTrackFadeOverlap =
+                          (trackFadeInForPiece > 0 && trackOffsetSec < trackFadeInForPiece) ||
+                          (trackFadeOutForPiece > 0 &&
+                            trackOffsetSec + dur > voiceTrackSpan.durationSec - trackFadeOutForPiece);
+                        const hasFade = hasClipFade || hasTrackFadeOverlap;
                         return (
                           <button
                             key={piece.id}
@@ -3477,15 +3541,18 @@ export const EditorTimeline = forwardRef<EditorTimelineHandle, EditorTimelinePro
                                 {hasFade && (
                                   <div
                                     aria-hidden="true"
-                                    className="pointer-events-none absolute inset-y-0"
-                                    style={{ left: `${-piece.in * pxPerSec}px` }}
+                                    className="pointer-events-none absolute inset-y-0 left-0"
                                   >
                                     <VoiceFadeOverlay
-                                      widthPx={effectiveVoiceFileDur * pxPerSec}
+                                      widthPx={wPx}
                                       heightPx={voiceH}
-                                      durationSec={effectiveVoiceFileDur}
-                                      fadeInSec={voiceFadeInSec}
-                                      fadeOutSec={voiceFadeOutSec}
+                                      durationSec={dur}
+                                      clipFadeInSec={piece.fadeInSec}
+                                      clipFadeOutSec={piece.fadeOutSec}
+                                      trackFadeInSec={voiceFadeInSec}
+                                      trackFadeOutSec={voiceFadeOutSec}
+                                      trackOffsetSec={trackOffsetSec}
+                                      trackDurationSec={voiceTrackSpan.durationSec}
                                     />
                                   </div>
                                 )}

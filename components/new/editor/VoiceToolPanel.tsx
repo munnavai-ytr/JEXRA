@@ -31,6 +31,9 @@ interface VoiceToolPanelProps {
   voiceDurationSec?: number;
   totalDurationSec: number;
   disabled?: boolean;
+  hasSelectedClip?: boolean;
+  applyToAll?: boolean;
+  onToggleApplyToAll?: (next: boolean) => void;
   onChange: (offsetSec: number, gain: number, commit?: boolean) => void;
   onFadeChange: (fadeInSec: number, fadeOutSec: number, commit?: boolean) => void;
 }
@@ -128,6 +131,43 @@ function TrackSlider({
   );
 }
 
+function ApplyToAllSwitch({
+  checked,
+  disabled,
+  onToggle,
+}: {
+  checked: boolean;
+  disabled: boolean;
+  onToggle: (next: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      disabled={disabled}
+      onClick={() => onToggle(!checked)}
+      className="min-h-[44px] flex items-center gap-2 px-1 rounded-[10px] text-[12px] font-medium text-[var(--jx-text-2)] disabled:opacity-40 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)]"
+    >
+      <span className="whitespace-nowrap">Apply to all</span>
+      <span
+        aria-hidden="true"
+        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+          checked
+            ? 'bg-[var(--jx-accent)] border-[var(--jx-accent)]'
+            : 'bg-white/[0.10] border-white/[0.18]'
+        }`}
+      >
+        <span
+          className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+            checked ? 'translate-x-[18px]' : 'translate-x-[2px]'
+          }`}
+        />
+      </span>
+    </button>
+  );
+}
+
 export function VoiceToolPanel({
   tool,
   gain,
@@ -137,6 +177,9 @@ export function VoiceToolPanel({
   voiceDurationSec,
   totalDurationSec,
   disabled = false,
+  hasSelectedClip = false,
+  applyToAll = false,
+  onToggleApplyToAll,
   onChange,
   onFadeChange,
 }: VoiceToolPanelProps) {
@@ -158,16 +201,25 @@ export function VoiceToolPanel({
         aria-label="Voice volume"
         className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-4 pt-1.5 pb-3 overflow-y-auto max-h-[224px] space-y-2"
       >
-        <div className="h-9 flex items-center justify-between gap-2">
-          <h3 className="text-[13px] font-semibold text-[var(--jx-text)]">Volume</h3>
-          <button
-            type="button"
-            disabled={disabled || Math.abs(safeGain - 1) < 0.005}
-            onClick={() => onChange(safeOffset, 1, true)}
-            className="relative h-8 px-3 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text)] disabled:opacity-35 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] before:content-[''] before:absolute before:-inset-y-1.5 before:inset-x-0"
-          >
-            Reset
-          </button>
+        <div className="min-h-[44px] flex items-center justify-between gap-2">
+          <h3 className="text-[13px] font-semibold text-[var(--jx-text)] shrink-0">Volume</h3>
+          <div className="flex items-center gap-2 min-w-0">
+            {hasSelectedClip && onToggleApplyToAll && (
+              <ApplyToAllSwitch
+                checked={applyToAll}
+                disabled={disabled}
+                onToggle={onToggleApplyToAll}
+              />
+            )}
+            <button
+              type="button"
+              disabled={disabled || Math.abs(safeGain - 1) < 0.005}
+              onClick={() => onChange(safeOffset, 1, true)}
+              className="relative h-8 px-3 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text)] disabled:opacity-35 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] before:content-[''] before:absolute before:-inset-y-1.5 before:inset-x-0"
+            >
+              Reset
+            </button>
+          </div>
         </div>
 
         <div className="flex items-center gap-3">
@@ -205,16 +257,25 @@ export function VoiceToolPanel({
         aria-label="Voice fade"
         className="shrink-0 bg-[var(--jx-surface)] border-t border-[var(--jx-border)] px-4 pt-1.5 pb-3 overflow-y-auto max-h-[224px] space-y-2.5"
       >
-        <div className="h-9 flex items-center justify-between gap-2">
-          <h3 className="text-[13px] font-semibold text-[var(--jx-text)]">Fade</h3>
-          <button
-            type="button"
-            disabled={disabled || (safeFadeIn === 0 && safeFadeOut === 0)}
-            onClick={() => onFadeChange(0, 0, true)}
-            className="relative h-8 px-3 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text)] disabled:opacity-35 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] before:content-[''] before:absolute before:-inset-y-1.5 before:inset-x-0"
-          >
-            Reset
-          </button>
+        <div className="min-h-[44px] flex items-center justify-between gap-2">
+          <h3 className="text-[13px] font-semibold text-[var(--jx-text)] shrink-0">Fade</h3>
+          <div className="flex items-center gap-2 min-w-0">
+            {hasSelectedClip && onToggleApplyToAll && (
+              <ApplyToAllSwitch
+                checked={applyToAll}
+                disabled={disabled}
+                onToggle={onToggleApplyToAll}
+              />
+            )}
+            <button
+              type="button"
+              disabled={disabled || (safeFadeIn === 0 && safeFadeOut === 0)}
+              onClick={() => onFadeChange(0, 0, true)}
+              className="relative h-8 px-3 rounded-[10px] bg-[var(--jx-surface-2)] border border-[var(--jx-border)] text-[12px] font-medium text-[var(--jx-text)] disabled:opacity-35 jx-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--jx-accent)] before:content-[''] before:absolute before:-inset-y-1.5 before:inset-x-0"
+            >
+              Reset
+            </button>
+          </div>
         </div>
 
         <div className="space-y-2 pt-1">

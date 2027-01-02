@@ -64,6 +64,9 @@ function cloneVoiceClip(v: EditVoiceClip): EditVoiceClip {
     ...(v.lane === 1 ? { lane: 1 as const } : {}),
     ...(!isDefaultSpeed(speed) ? { speed } : {}),
     ...(v.changePitch ? { changePitch: true } : {}),
+    ...(v.gain !== undefined ? { gain: v.gain } : {}),
+    ...(v.fadeInSec !== undefined ? { fadeInSec: v.fadeInSec } : {}),
+    ...(v.fadeOutSec !== undefined ? { fadeOutSec: v.fadeOutSec } : {}),
   };
 }
 
@@ -618,23 +621,24 @@ export function previewSpeedDuration(opts: {
   applyToAll: boolean;
   globalSpeedBaseline?: number;
 }): { beforeSec: number; afterSec: number; exceedsLimit: boolean } {
-  const curS = normalizeClipSpeed(opts.currentSpeed);
   const nextS = normalizeClipSpeed(opts.nextSpeed);
   if (opts.applyToAll) {
     const baseGlobal = normalizeClipSpeed(opts.globalSpeedBaseline);
-    const beforeSec = Math.max(0, opts.totalDurationSec);
-    const afterSec = round4((beforeSec * baseGlobal) / nextS);
+    const base1xSec = round4(Math.max(0, opts.totalDurationSec) * baseGlobal);
+    const afterSec = round4(base1xSec / nextS);
     return {
-      beforeSec,
+      beforeSec: base1xSec,
       afterSec,
       exceedsLimit: afterSec > MAX_EDITED_VIDEO_SEC + 1e-4,
     };
   }
-  const beforeClipSec = getClipOutputDuration(0, opts.clipSourceDurSec, curS);
-  const afterClipSec = getClipOutputDuration(0, opts.clipSourceDurSec, nextS);
+  const curS = normalizeClipSpeed(opts.currentSpeed);
+  const base1xClipSec = Math.max(0, opts.clipSourceDurSec);
+  const beforeClipSec = getClipOutputDuration(0, base1xClipSec, curS);
+  const afterClipSec = getClipOutputDuration(0, base1xClipSec, nextS);
   const nextTotal = Math.max(0, opts.totalDurationSec - beforeClipSec + afterClipSec);
   return {
-    beforeSec: beforeClipSec,
+    beforeSec: base1xClipSec,
     afterSec: afterClipSec,
     exceedsLimit: nextTotal > MAX_EDITED_VIDEO_SEC + 1e-4,
   };

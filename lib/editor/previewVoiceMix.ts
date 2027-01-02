@@ -1,4 +1,4 @@
-import { applyFadeEnvelope, clampFadeSec } from '@/lib/engine/voice';
+import { clampFadeSec } from '@/lib/engine/voice';
 import { normalizeClipSpeed } from '@/lib/engine/timeline/speed';
 import {
   mixVoiceClips,
@@ -10,11 +10,17 @@ import {
 export const PREVIEW_MIX_SAMPLE_RATE = 24_000;
 export const PREVIEW_MIX_DEBOUNCE_MS = 150;
 
+function clampGain(gain: number | undefined): number {
+  if (gain === undefined || !Number.isFinite(gain)) return 1;
+  return Math.max(0, Math.min(1.5, gain));
+}
+
 export interface VoiceMixKeyInput {
   voiceUrl: string | null;
   voiceClips: readonly VoiceMixPiece[] | undefined;
   offsetSec: number;
   totalSec: number;
+  gain?: number;
   fadeInSec: number;
   fadeOutSec: number;
 }
@@ -30,8 +36,9 @@ export function buildVoiceMixKey(input: VoiceMixKeyInput): string | null {
   const tot = Math.round(
     Math.max(0, Number.isFinite(input.totalSec) ? input.totalSec : 0) * 10000
   );
-  const fin = Math.round(clampFadeSec(input.fadeInSec) * 10);
-  const fout = Math.round(clampFadeSec(input.fadeOutSec) * 10);
+  const g = Math.round(clampGain(input.gain) * 1000);
+  const fin = Math.round(clampFadeSec(input.fadeInSec) * 1000);
+  const fout = Math.round(clampFadeSec(input.fadeOutSec) * 1000);
   const clipsKey = input.voiceClips
     .map((c) => {
       const i = Math.round((Number.isFinite(c.in) ? c.in : 0) * 10000);
@@ -40,18 +47,25 @@ export function buildVoiceMixKey(input: VoiceMixKeyInput): string | null {
       const l = c.lane === 1 ? 1 : 0;
       const sp = Math.round(normalizeClipSpeed(c.speed) * 10000);
       const cp = c.changePitch ? 1 : 0;
-      return sp === 10000 && cp === 0
-        ? `${i},${o},${a},${l}`
-        : `${i},${o},${a},${l},${sp},${cp}`;
+      const cg = c.gain !== undefined ? Math.round(clampGain(c.gain) * 1000) : '';
+      const cfi = c.fadeInSec !== undefined ? Math.round(clampFadeSec(c.fadeInSec) * 1000) : '';
+      const cfo = c.fadeOutSec !== undefined ? Math.round(clampFadeSec(c.fadeOutSec) * 1000) : '';
+      const hasGainFade = cg !== '' || cfi !== '' || cfo !== '';
+      const base =
+        sp === 10000 && cp === 0
+          ? `${i},${o},${a},${l}`
+          : `${i},${o},${a},${l},${sp},${cp}`;
+      return hasGainFade ? `${base},${cg},${cfi},${cfo}` : base;
     })
     .join(';');
-  return `${input.voiceUrl}|${off}|${tot}|${fin}|${fout}|${clipsKey}`;
+  return `${input.voiceUrl}|${off}|${tot}|${g}|${fin}|${fout}|${clipsKey}`;
 }
 
 export interface BuildEditedVoiceMixOptions {
   voiceClips: readonly VoiceMixPiece[];
   offsetSec: number;
   totalSec: number;
+  gain?: number;
   fadeInSec: number;
   fadeOutSec: number;
   sampleRate?: number;
@@ -59,9 +73,10 @@ export interface BuildEditedVoiceMixOptions {
 }
 
 /**
- * Renders the single pre-mixed preview track using the exact same fade envelope
- * and `mixVoiceClips` algorithm as export (10ms cut fades, WSOLA stretch, both rows mixed, hard-limited).
- * Track gain, mute, and playback speed remain live on the `<audio>` element.
+ * Renders the single pre-mixed preview track using the exact same `mixVoiceClips`
+ * algorithm as export (per-clip gain, output-time fades after Speed, 10ms cut fades,
+ * WSOLA stretch, both rows mixed, hard-limited).
+ * Mute and playback speed remain live on the `<audio>` element.
  */
 export function buildEditedVoiceMixSamples(
   decodedMono: Float32Array,
@@ -71,10 +86,12 @@ export function buildEditedVoiceMixSamples(
     opts.sampleRate !== undefined && Number.isFinite(opts.sampleRate) && opts.sampleRate > 0
       ? opts.sampleRate
       : PREVIEW_MIX_SAMPLE_RATE;
-  const faded = applyFadeEnvelope(decodedMono, sr, opts.fadeInSec, opts.fadeOutSec);
-  return mixVoiceClips(faded, sr, opts.voiceClips, {
+  return mixVoiceClips(decodedMono, sr, opts.voiceClips, {
     offsetSec: opts.offsetSec,
     totalSec: opts.totalSec,
+    defaultGain: clampGain(opts.gain),
+    defaultFadeInSec: opts.fadeInSec,
+    defaultFadeOutSec: opts.fadeOutSec,
     cutFadeSec: VOICE_EXPORT_CUT_FADE_SEC,
     ...(opts.cacheKeyPrefix ? { cacheKeyPrefix: opts.cacheKeyPrefix } : {}),
   });

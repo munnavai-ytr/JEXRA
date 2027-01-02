@@ -98,6 +98,8 @@ import {
 } from '@/lib/editor/clipOps';
 import {
   applyVoiceClipOp,
+  setVoiceClipFade,
+  setVoiceClipGain,
   type VoiceClipOp,
   type VoiceClipOpResult,
 } from '@/lib/editor/voiceClipOps';
@@ -1094,6 +1096,14 @@ export function NewProjectView() {
   const loadedVoiceKeyRef = useRef<string | null>(null);
   const voiceBaseWordsRef = useRef<CaptionWord[]>([]);
   const voiceSaveTimerRef = useRef<number | null>(null);
+  const pendingVoiceUndoRef = useRef<{
+    label: string;
+    spec: VideoSpec;
+    plan: VideoPlan;
+    buildMeta: StoredBuildMeta | undefined;
+    changeLog: ChangeLogEntry[];
+    aiVoiceSpeed: number;
+  } | null>(null);
   const clipSaveTimerRef = useRef<number | null>(null);
   const pendingClipSaveRef = useRef<{
     spec: VideoSpec;
@@ -2137,6 +2147,7 @@ export function NewProjectView() {
       blob: Blob;
       fileName: string;
       signal?: AbortSignal;
+      preservePrevAsset?: boolean;
       onStage?: (stage: 'reading' | 'matching') => void;
     }): Promise<
       | {
@@ -2221,7 +2232,12 @@ export function NewProjectView() {
 
       const prevAssetId = params.spec.audio.voice?.assetId;
       const preservedIds = getPreservedAssetIdsFromHistory(editHistoryRef.current);
-      if (prevAssetId && prevAssetId !== decoded.assetId && !preservedIds.has(prevAssetId)) {
+      if (
+        !params.preservePrevAsset &&
+        prevAssetId &&
+        prevAssetId !== decoded.assetId &&
+        !preservedIds.has(prevAssetId)
+      ) {
         await deleteVoice(params.scopeId, prevAssetId);
       }
 
@@ -2262,6 +2278,7 @@ export function NewProjectView() {
       prevMeta: StoredBuildMeta | undefined;
       req: GenerateAiVoiceRequest;
       signal: AbortSignal;
+      preservePrevAsset?: boolean;
       onStage: (stage: 'generating' | 'reading' | 'matching') => void;
     }): Promise<
       | {
@@ -2438,7 +2455,12 @@ export function NewProjectView() {
 
         const prevAssetId = params.spec.audio.voice?.assetId;
         const preservedIds = getPreservedAssetIdsFromHistory(editHistoryRef.current);
-        if (prevAssetId && prevAssetId !== decoded.assetId && !preservedIds.has(prevAssetId)) {
+        if (
+          !params.preservePrevAsset &&
+          prevAssetId &&
+          prevAssetId !== decoded.assetId &&
+          !preservedIds.has(prevAssetId)
+        ) {
           await deleteVoice(params.scopeId, prevAssetId);
         }
 
@@ -3114,6 +3136,7 @@ export function NewProjectView() {
     (snap: EditSnapshot) => {
       const scopeId = projectIdRef.current || 'draft';
       cancelPendingClipPersist();
+      pendingVoiceUndoRef.current = null;
       historyRestoreSeqRef.current += 1;
       const restoreSeq = historyRestoreSeqRef.current;
 
@@ -4617,6 +4640,7 @@ export function NewProjectView() {
         prevMeta: buildMetaRef.current,
         blob,
         fileName,
+        preservePrevAsset: true,
         onStage: (s) => setVoiceProcessingStage(s),
       });
 
@@ -4625,6 +4649,30 @@ export function NewProjectView() {
         setVoiceError(res.voiceError);
         return;
       }
+
+      const prevVoiceSnap = pushEditSnapshot(editHistoryRef.current, {
+        label: currentSpec.audio.voice ? 'Replace voice' : 'Add voice',
+        plan: currentPlan,
+        spec: currentSpec,
+        buildMeta: buildMetaRef.current,
+        changeLog: changeLogRef.current,
+        voiceRef: {
+          mode: fromPlanVoice(currentPlan.needs.voice),
+          assetId: currentSpec.audio.voice?.assetId,
+          aiVoiceSpeed: aiVoiceSpeedRef.current,
+        },
+      });
+      if (prevVoiceSnap.pushed) {
+        editHistoryRef.current = prevVoiceSnap.buffer;
+        setEditHistory(prevVoiceSnap.buffer);
+        lastUndoCoalesceRef.current = null;
+      } else if (prevVoiceSnap.skippedReason === 'snapshot_too_large') {
+        addToast({
+          type: 'warning',
+          title: 'Undo skipped (project data is over 3 MB)',
+        });
+      }
+      pendingVoiceUndoRef.current = null;
 
       voiceBaseWordsRef.current = res.baseWords;
       loadedVoiceKeyRef.current = `${scopeId}::${res.assetId}`;
@@ -4635,6 +4683,8 @@ export function NewProjectView() {
       setAiVoiceError(null);
       setAiVoiceReused(false);
       setAiOverDurationSec(null);
+      builtSpecRef.current = res.spec;
+      buildMetaRef.current = res.meta;
       setBuiltSpec(res.spec);
       setBuildMeta(res.meta);
       setVoiceProcessingStage(null);
@@ -4773,6 +4823,7 @@ export function NewProjectView() {
         prevMeta: buildMetaRef.current,
         req,
         signal: controller.signal,
+        preservePrevAsset: true,
         onStage: (s) => setVoiceProcessingStage(s),
       });
 
@@ -4795,6 +4846,30 @@ export function NewProjectView() {
         return;
       }
 
+      const prevVoiceSnap = pushEditSnapshot(editHistoryRef.current, {
+        label: currentSpec.audio.voice ? 'Replace AI voice' : 'Generate AI voice',
+        plan: currentPlan,
+        spec: currentSpec,
+        buildMeta: buildMetaRef.current,
+        changeLog: changeLogRef.current,
+        voiceRef: {
+          mode: fromPlanVoice(currentPlan.needs.voice),
+          assetId: currentSpec.audio.voice?.assetId,
+          aiVoiceSpeed: aiVoiceSpeedRef.current,
+        },
+      });
+      if (prevVoiceSnap.pushed) {
+        editHistoryRef.current = prevVoiceSnap.buffer;
+        setEditHistory(prevVoiceSnap.buffer);
+        lastUndoCoalesceRef.current = null;
+      } else if (prevVoiceSnap.skippedReason === 'snapshot_too_large') {
+        addToast({
+          type: 'warning',
+          title: 'Undo skipped (project data is over 3 MB)',
+        });
+      }
+      pendingVoiceUndoRef.current = null;
+
       voiceBaseWordsRef.current = res.baseWords;
       loadedVoiceKeyRef.current = `${scopeId}::${res.assetId}`;
       const nextUrl = URL.createObjectURL(res.blob);
@@ -4802,6 +4877,8 @@ export function NewProjectView() {
       setVoicePeaks(res.peaks);
       setVoiceMissing(false);
       setAiVoiceReused(res.reused);
+      builtSpecRef.current = res.spec;
+      buildMetaRef.current = res.meta;
       setBuiltSpec(res.spec);
       setBuildMeta(res.meta);
       setVoiceProcessingStage(null);
@@ -4864,6 +4941,7 @@ export function NewProjectView() {
         prevMeta: buildMetaRef.current,
         blob: rec.blob,
         fileName,
+        preservePrevAsset: true,
         onStage: (s) =>
           postBuildVoiceDispatch({
             type: 'STAGE',
@@ -4871,11 +4949,32 @@ export function NewProjectView() {
           }),
       });
       if (aligned.ok) {
+        const prevVoiceSnap = pushEditSnapshot(editHistoryRef.current, {
+          label: currentSpec.audio.voice ? 'Resync voice' : 'Add voice',
+          plan: currentPlan,
+          spec: currentSpec,
+          buildMeta: buildMetaRef.current,
+          changeLog: changeLogRef.current,
+          voiceRef: {
+            mode: fromPlanVoice(currentPlan.needs.voice),
+            assetId: currentSpec.audio.voice?.assetId,
+            aiVoiceSpeed: aiVoiceSpeedRef.current,
+          },
+        });
+        if (prevVoiceSnap.pushed) {
+          editHistoryRef.current = prevVoiceSnap.buffer;
+          setEditHistory(prevVoiceSnap.buffer);
+          lastUndoCoalesceRef.current = null;
+        }
+        pendingVoiceUndoRef.current = null;
+
         voiceBaseWordsRef.current = aligned.baseWords;
         loadedVoiceKeyRef.current = `${scopeId}::${aligned.assetId}`;
         replaceVoiceUrl(URL.createObjectURL(rec.blob));
         setVoicePeaks(aligned.peaks);
         setVoiceMissing(false);
+        builtSpecRef.current = aligned.spec;
+        buildMetaRef.current = aligned.meta;
         setBuiltSpec(aligned.spec);
         setBuildMeta(aligned.meta);
         postBuildVoiceDispatch({ type: 'SUCCEED' });
@@ -4908,6 +5007,7 @@ export function NewProjectView() {
         prevMeta: buildMetaRef.current,
         req: resolved.req,
         signal: ctrl.signal,
+        preservePrevAsset: true,
         onStage: (s) =>
           postBuildVoiceDispatch({
             type: 'STAGE',
@@ -4915,6 +5015,25 @@ export function NewProjectView() {
           }),
       });
       if (res.ok) {
+        const prevVoiceSnap = pushEditSnapshot(editHistoryRef.current, {
+          label: currentSpec.audio.voice ? 'Replace AI voice' : 'Generate AI voice',
+          plan: currentPlan,
+          spec: currentSpec,
+          buildMeta: buildMetaRef.current,
+          changeLog: changeLogRef.current,
+          voiceRef: {
+            mode: fromPlanVoice(currentPlan.needs.voice),
+            assetId: currentSpec.audio.voice?.assetId,
+            aiVoiceSpeed: aiVoiceSpeedRef.current,
+          },
+        });
+        if (prevVoiceSnap.pushed) {
+          editHistoryRef.current = prevVoiceSnap.buffer;
+          setEditHistory(prevVoiceSnap.buffer);
+          lastUndoCoalesceRef.current = null;
+        }
+        pendingVoiceUndoRef.current = null;
+
         const scopeId = state.projectId || 'draft';
         voiceBaseWordsRef.current = res.baseWords;
         loadedVoiceKeyRef.current = `${scopeId}::${res.assetId}`;
@@ -4922,6 +5041,8 @@ export function NewProjectView() {
         setVoicePeaks(res.peaks);
         setVoiceMissing(false);
         setAiVoiceReused(res.reused);
+        builtSpecRef.current = res.spec;
+        buildMetaRef.current = res.meta;
         setBuiltSpec(res.spec);
         setBuildMeta(res.meta);
         postBuildVoiceDispatch({ type: 'SUCCEED' });
@@ -4966,14 +5087,74 @@ export function NewProjectView() {
     await runVoiceAlignment(record.blob, name);
   }, [state.projectId, replaceVoiceUrl, runVoiceAlignment]);
 
+  const didVoiceAudioChange = (prev: VideoSpec, next: VideoSpec): boolean => {
+    const pv = prev.audio.voice;
+    const nv = next.audio.voice;
+    if (!pv && !nv) return false;
+    if (!pv || !nv) return true;
+    if (Math.abs(pv.offsetSec - nv.offsetSec) >= 1e-4) return true;
+    if (Math.abs(pv.gain - nv.gain) >= 1e-4) return true;
+    if (Math.abs((pv.fadeInSec ?? 0) - (nv.fadeInSec ?? 0)) >= 1e-4) return true;
+    if (Math.abs((pv.fadeOutSec ?? 0) - (nv.fadeOutSec ?? 0)) >= 1e-4) return true;
+    const pc = prev.edit?.voiceClips;
+    const nc = next.edit?.voiceClips;
+    if ((pc?.length ?? -1) !== (nc?.length ?? -1)) return true;
+    if (pc && nc) {
+      for (let i = 0; i < pc.length; i += 1) {
+        if (pc[i].id !== nc[i].id) return true;
+        if ((pc[i].gain ?? null) !== (nc[i].gain ?? null)) return true;
+        if ((pc[i].fadeInSec ?? null) !== (nc[i].fadeInSec ?? null)) return true;
+        if ((pc[i].fadeOutSec ?? null) !== (nc[i].fadeOutSec ?? null)) return true;
+      }
+    }
+    return false;
+  };
+
   const handleVoiceSyncChange = useCallback(
-    (offsetSec: number, gain: number, persistNow?: boolean) => {
+    (
+      offsetSec: number,
+      gain: number,
+      persistNow?: boolean,
+      scope?: { voiceClipId?: string | null; applyAll?: boolean }
+    ) => {
       const currentSpec = builtSpecRef.current;
+      const currentPlan = planRef.current ?? state.plan;
       if (!currentSpec?.audio.voice) return;
-      const updated = updateVoiceSync(currentSpec, voiceBaseWordsRef.current, {
-        offsetSec,
-        gain,
-      });
+
+      if (!persistNow && !pendingVoiceUndoRef.current && currentPlan) {
+        pendingVoiceUndoRef.current = {
+          label: scope?.voiceClipId && !scope.applyAll ? 'Clip volume' : 'Voice sync',
+          spec: currentSpec,
+          plan: currentPlan,
+          buildMeta: buildMetaRef.current,
+          changeLog: changeLogRef.current,
+          aiVoiceSpeed: aiVoiceSpeedRef.current,
+        };
+      }
+
+      const voiceDur = currentSpec.assets?.[currentSpec.audio.voice.assetId]?.durationSec;
+      const offsetChanged = Math.abs(currentSpec.audio.voice.offsetSec - offsetSec) >= 1e-4;
+      let updated = offsetChanged
+        ? updateVoiceSync(currentSpec, voiceBaseWordsRef.current, {
+            offsetSec,
+            gain: currentSpec.audio.voice.gain,
+          })
+        : currentSpec;
+
+      const usePerClip = Boolean(scope?.voiceClipId && !scope.applyAll);
+      if (usePerClip) {
+        const curClipGain =
+          currentSpec.edit?.voiceClips?.find((c) => c.id === scope?.voiceClipId)?.gain ??
+          currentSpec.audio.voice.gain;
+        if (Math.abs(curClipGain - gain) >= 1e-4) {
+          const res = setVoiceClipGain(updated, gain, scope?.voiceClipId, false, voiceDur);
+          if (res) updated = res.spec;
+        }
+      } else {
+        const res = setVoiceClipGain(updated, gain, scope?.voiceClipId, true, voiceDur);
+        if (res) updated = res.spec;
+      }
+
       builtSpecRef.current = updated;
       setBuiltSpec(updated);
 
@@ -4982,6 +5163,39 @@ export function NewProjectView() {
         voiceSaveTimerRef.current = null;
       }
       if (persistNow) {
+        const pending = pendingVoiceUndoRef.current;
+        pendingVoiceUndoRef.current = null;
+        const baseSpec = pending?.spec ?? currentSpec;
+        const basePlan = pending?.plan ?? currentPlan;
+        if (basePlan && didVoiceAudioChange(baseSpec, updated)) {
+          const label = offsetChanged
+            ? 'Voice sync'
+            : usePerClip
+              ? 'Clip volume'
+              : 'Voice volume';
+          const snapRes = pushEditSnapshot(editHistoryRef.current, {
+            label,
+            plan: basePlan,
+            spec: baseSpec,
+            buildMeta: pending?.buildMeta ?? buildMetaRef.current,
+            changeLog: pending?.changeLog ?? changeLogRef.current,
+            voiceRef: {
+              mode: fromPlanVoice(basePlan.needs.voice),
+              assetId: baseSpec.audio.voice?.assetId,
+              aiVoiceSpeed: pending?.aiVoiceSpeed ?? aiVoiceSpeedRef.current,
+            },
+          });
+          if (snapRes.pushed) {
+            editHistoryRef.current = snapRes.buffer;
+            setEditHistory(snapRes.buffer);
+            lastUndoCoalesceRef.current = null;
+          } else if (snapRes.skippedReason === 'snapshot_too_large') {
+            addToast({
+              type: 'warning',
+              title: 'Undo skipped (project data is over 3 MB)',
+            });
+          }
+        }
         persistVoiceProject(updated, buildMetaRef.current).catch(() => {
           addToast({ type: 'error', title: 'Could not save changes' });
         });
@@ -4996,17 +5210,47 @@ export function NewProjectView() {
         }
       }, 450);
     },
-    [persistVoiceProject, addToast]
+    [state.plan, persistVoiceProject, addToast]
   );
 
   const handleVoiceFadeChange = useCallback(
-    (fadeInSec: number, fadeOutSec: number, persistNow?: boolean) => {
+    (
+      fadeInSec: number,
+      fadeOutSec: number,
+      persistNow?: boolean,
+      scope?: { voiceClipId?: string | null; applyAll?: boolean }
+    ) => {
       const currentSpec = builtSpecRef.current;
+      const currentPlan = planRef.current ?? state.plan;
       if (!currentSpec?.audio.voice) return;
-      const updated = updateVoiceFade(currentSpec, {
+
+      const usePerClip = Boolean(scope?.voiceClipId && !scope.applyAll);
+      if (!persistNow && !pendingVoiceUndoRef.current && currentPlan) {
+        pendingVoiceUndoRef.current = {
+          label: usePerClip ? 'Clip fade' : 'Voice fade',
+          spec: currentSpec,
+          plan: currentPlan,
+          buildMeta: buildMetaRef.current,
+          changeLog: changeLogRef.current,
+          aiVoiceSpeed: aiVoiceSpeedRef.current,
+        };
+      }
+
+      const voiceDur = currentSpec.assets?.[currentSpec.audio.voice.assetId]?.durationSec;
+      const res = setVoiceClipFade(
+        currentSpec,
         fadeInSec,
         fadeOutSec,
-      });
+        scope?.voiceClipId,
+        !scope?.voiceClipId ? true : Boolean(scope?.applyAll),
+        voiceDur
+      );
+      const updated = res
+        ? res.spec
+        : !scope?.voiceClipId
+          ? updateVoiceFade(currentSpec, { fadeInSec, fadeOutSec })
+          : currentSpec;
+
       builtSpecRef.current = updated;
       setBuiltSpec(updated);
 
@@ -5015,6 +5259,34 @@ export function NewProjectView() {
         voiceSaveTimerRef.current = null;
       }
       if (persistNow) {
+        const pending = pendingVoiceUndoRef.current;
+        pendingVoiceUndoRef.current = null;
+        const baseSpec = pending?.spec ?? currentSpec;
+        const basePlan = pending?.plan ?? currentPlan;
+        if (basePlan && didVoiceAudioChange(baseSpec, updated)) {
+          const snapRes = pushEditSnapshot(editHistoryRef.current, {
+            label: usePerClip ? 'Clip fade' : 'Voice fade',
+            plan: basePlan,
+            spec: baseSpec,
+            buildMeta: pending?.buildMeta ?? buildMetaRef.current,
+            changeLog: pending?.changeLog ?? changeLogRef.current,
+            voiceRef: {
+              mode: fromPlanVoice(basePlan.needs.voice),
+              assetId: baseSpec.audio.voice?.assetId,
+              aiVoiceSpeed: pending?.aiVoiceSpeed ?? aiVoiceSpeedRef.current,
+            },
+          });
+          if (snapRes.pushed) {
+            editHistoryRef.current = snapRes.buffer;
+            setEditHistory(snapRes.buffer);
+            lastUndoCoalesceRef.current = null;
+          } else if (snapRes.skippedReason === 'snapshot_too_large') {
+            addToast({
+              type: 'warning',
+              title: 'Undo skipped (project data is over 3 MB)',
+            });
+          }
+        }
         persistVoiceProject(updated, buildMetaRef.current).catch(() => {
           addToast({ type: 'error', title: 'Could not save changes' });
         });
@@ -5029,19 +5301,46 @@ export function NewProjectView() {
         }
       }, 450);
     },
-    [persistVoiceProject, addToast]
+    [state.plan, persistVoiceProject, addToast]
   );
 
   const handleRemoveVoice = useCallback(async () => {
     const currentSpec = builtSpecRef.current;
-    if (!currentSpec) return;
+    const currentPlan = planRef.current ?? state.plan;
+    if (!currentSpec?.audio.voice) return;
 
     if (voiceSaveTimerRef.current !== null) {
       window.clearTimeout(voiceSaveTimerRef.current);
       voiceSaveTimerRef.current = null;
     }
 
-    const assetId = currentSpec.audio.voice?.assetId;
+    if (currentPlan) {
+      const prevVoiceSnap = pushEditSnapshot(editHistoryRef.current, {
+        label: 'Remove voice',
+        plan: currentPlan,
+        spec: currentSpec,
+        buildMeta: buildMetaRef.current,
+        changeLog: changeLogRef.current,
+        voiceRef: {
+          mode: fromPlanVoice(currentPlan.needs.voice),
+          assetId: currentSpec.audio.voice.assetId,
+          aiVoiceSpeed: aiVoiceSpeedRef.current,
+        },
+      });
+      if (prevVoiceSnap.pushed) {
+        editHistoryRef.current = prevVoiceSnap.buffer;
+        setEditHistory(prevVoiceSnap.buffer);
+        lastUndoCoalesceRef.current = null;
+      } else if (prevVoiceSnap.skippedReason === 'snapshot_too_large') {
+        addToast({
+          type: 'warning',
+          title: 'Undo skipped (project data is over 3 MB)',
+        });
+      }
+    }
+    pendingVoiceUndoRef.current = null;
+
+    const assetId = currentSpec.audio.voice.assetId;
     const scopeId = state.projectId || 'draft';
     const preservedIds = getPreservedAssetIdsFromHistory(editHistoryRef.current);
     if (assetId && !preservedIds.has(assetId)) {
@@ -5078,6 +5377,8 @@ export function NewProjectView() {
     setAiVoiceError(null);
     setAiVoiceReused(false);
     setAiOverDurationSec(null);
+    builtSpecRef.current = cleared;
+    buildMetaRef.current = nextMeta;
     setBuiltSpec(cleared);
     setBuildMeta(nextMeta);
 
