@@ -395,6 +395,16 @@ export const CAPTION_PHRASE_STYLE_IDS = [
   'marker',
   'black_bar',
   'emoji_pop',
+  'karaoke_fill',
+  'power_words',
+  'neon_glow',
+  'gradient_pop',
+  'impact_slam',
+  'underline_swipe',
+  'chat_bubble',
+  'pop_3d',
+  'size_focus',
+  'editorial_mix',
 ] as const;
 
 export type CaptionPhraseStyleId = (typeof CAPTION_PHRASE_STYLE_IDS)[number];

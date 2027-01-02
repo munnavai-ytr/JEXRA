@@ -5,8 +5,11 @@
     "": {
       "name": "ai-studio-applet",
       "dependencies": {
+        "@fontsource/dm-sans": "6.0.2",
+        "@fontsource/jetbrains-mono": "6.0.3",
         "@fontsource/montserrat": "^5.3.1",
         "@fontsource/noto-sans-bengali": "^5.3.1",
+        "@fontsource/plus-jakarta-sans": "6.0.2",
         "@hookform/resolvers": "^5.2.1",
         "@supabase/supabase-js": "^2.119.2",
         "autoprefixer": "^10.4.21",
@@ -107,9 +110,15 @@
 
     "@eslint/plugin-kit": ["@eslint/plugin-kit@0.4.1", "", { "dependencies": { "@eslint/core": "^0.17.0", "levn": "^0.4.1" } }, "sha512-43/qtrDUokr7LJqoF2c3+RInu/t4zfrpYdoSDfYyhg52rwLV6TnOvdG4fXm7IkSB3wErkcmJS9iEhjVtOSEjjA=="],
 
+    "@fontsource/dm-sans": ["@fontsource/dm-sans@6.0.2", "", {}, "sha512-gEUK0ddityadwTmVumBQ2QOPhk7Ik118s2S/PC0k5pudeAJxMM3fZcck8xEiVT1SZT7D0+3TdA16gXlStF2C8w=="],
+
+    "@fontsource/jetbrains-mono": ["@fontsource/jetbrains-mono@6.0.3", "", {}, "sha512-pHVFLLIaLmmX4iK4V0SMKv5o8t7anVhbqiU/Fyhw91t8EfK5jzJDl+t4eGeOeRqzzMmA/iCE+TVFdj8cSqCWoA=="],
+
     "@fontsource/montserrat": ["@fontsource/montserrat@5.3.1", "", {}, "sha512-VdIu3cnNYsyqT7MNt6IV9vLdSjFnoI+ZoZwSoY6Rs28fWKsd9kZ76JcwE2i9ONC98Tkadvrhjy838WMnGa+NwQ=="],
 
     "@fontsource/noto-sans-bengali": ["@fontsource/noto-sans-bengali@5.3.1", "", {}, "sha512-9KoQXdtIILSdY0nj3aGKQm7cA+u63uQWyvDmNt7Ce75B1jszNlW3e4xmu8SHe07cJ2SqqYV0ZCN8GtsZJ4Lgow=="],
+
+    "@fontsource/plus-jakarta-sans": ["@fontsource/plus-jakarta-sans@6.0.2", "", {}, "sha512-jO57LNShMbPUIOdm1ztLCAm2Go98Pit6J6AvyBHEmdWvsiU1Um0t+HBdk7r3UbUPt7qcstbhlfGZKh52fvyHfw=="],
 
     "@google-cloud/cloud-sql-connector": ["@google-cloud/cloud-sql-connector@1.13.1", "", { "dependencies": { "@google-cloud/sql": "^0.32.0", "@googleapis/sqladmin": "^43.0.0", "@grpc/grpc-js": "^1.14.7", "gaxios": "^8.3.3", "google-auth-library": "^11.3.4", "p-throttle": "^8.1.1" } }, "sha512-BE7FC8JUgFBmvZQFehIzhGz1jEwQAx7jr2KNPERdgJqFIko0/WyvJuLxnb0pXNCwrmwqIX9bNxquE6PCevuiOw=="],
 

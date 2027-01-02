@@ -326,6 +326,16 @@ export const CAPTION_PHRASE_STYLE_LABELS: Record<CaptionPhraseStyleId, string> =
   marker: 'Marker',
   black_bar: 'Black Bar',
   emoji_pop: 'Emoji Pop',
+  karaoke_fill: 'Karaoke Fill',
+  power_words: 'Power Words',
+  neon_glow: 'Neon Glow',
+  gradient_pop: 'Gradient Pop',
+  impact_slam: 'Impact Slam',
+  underline_swipe: 'Underline Swipe',
+  chat_bubble: 'Chat Bubble',
+  pop_3d: '3D Pop',
+  size_focus: 'Size Focus',
+  editorial_mix: 'Editorial Mix',
 };
 
 export const PHRASE_STYLE_DEFAULT_FONTS: Record<
@@ -343,7 +353,31 @@ export const PHRASE_STYLE_DEFAULT_FONTS: Record<
   marker: { bn: 'baloo-da-2', en: 'anton', hi: 'baloo-2' },
   black_bar: { bn: 'hind-siliguri', en: 'poppins', hi: 'hind' },
   emoji_pop: { bn: 'atma', en: 'poppins', hi: 'baloo-2' },
+  karaoke_fill: { bn: 'hind-siliguri', en: 'poppins', hi: 'hind' },
+  power_words: { bn: 'baloo-da-2', en: 'archivo-black', hi: 'teko' },
+  neon_glow: { bn: 'mina', en: 'bebas-neue', hi: 'teko' },
+  gradient_pop: { bn: 'alkatra', en: 'luckiest-guy', hi: 'baloo-2' },
+  impact_slam: { bn: 'baloo-da-2', en: 'bangers', hi: 'teko' },
+  underline_swipe: { bn: 'hind-siliguri', en: 'poppins', hi: 'hind' },
+  chat_bubble: { bn: 'mina', en: 'poppins', hi: 'hind' },
+  pop_3d: { bn: 'alkatra', en: 'luckiest-guy', hi: 'baloo-2' },
+  size_focus: { bn: 'noto-serif-bengali', en: 'anton', hi: 'rozha-one' },
+  editorial_mix: { bn: 'hind-siliguri', en: 'poppins', hi: 'hind' },
 };
+
+export const PHRASE_STYLE_SECONDARY_FONTS: Partial<
+  Record<CaptionPhraseStyleId, Record<PhraseStyleLanguageTab, CaptionCatalogFontId>>
+> = {
+  editorial_mix: { bn: 'noto-serif-bengali', en: 'playfair-display', hi: 'rozha-one' },
+};
+
+export function getPhraseStyleSecondaryFontId(
+  phraseStyle: CaptionPhraseStyleId | undefined,
+  tab: PhraseStyleLanguageTab
+): CaptionCatalogFontId | undefined {
+  if (!phraseStyle) return undefined;
+  return PHRASE_STYLE_SECONDARY_FONTS[phraseStyle]?.[tab];
+}
 
 export function resolvePhraseStyleLanguageTab(
   text?: string,
@@ -393,6 +427,7 @@ export function getPhraseStyleDefaultFontId(
 }
 
 export const BIG_WORD_COLORS = ['#ffffff', '#f472b6', '#22d3ee'] as const;
+export const POWER_WORD_COLORS = ['#fde047', '#4ade80', '#f43f5e'] as const;
 export const PHRASE_STYLE_LINE_HEIGHT = 1.2;
 
 const COLOR_ACTIVE_YELLOW = '#fde047';
@@ -400,8 +435,39 @@ const COLOR_ACTIVE_BLUE = '#67e8f9';
 const COLOR_ACTIVE_PINK_RED = '#f43f5e';
 const COLOR_DARK_TEXT = '#0b0b10';
 const COLOR_BLACK_BAR = 'rgba(11,11,16,0.84)';
+const COLOR_CHAT_BUBBLE = 'rgba(255,255,255,0.97)';
 const COLOR_OUTLINE_BLACK = '#0b0b10';
 const COLOR_SOFT_SHADOW = 'rgba(11,11,16,0.38)';
+const COLOR_NEON_CYAN_OUTER = 'rgba(34,211,238,0.22)';
+const COLOR_NEON_CYAN_MID = 'rgba(34,211,238,0.42)';
+const COLOR_NEON_CYAN_CORE = '#22d3ee';
+const COLOR_NEON_TEXT_CORE = '#ecfeff';
+const COLOR_GRADIENT_PINK = '#ec4899';
+const COLOR_GRADIENT_ORANGE = '#fb923c';
+const COLOR_EDITORIAL_ACTIVE = '#fef08a';
+const COLOR_EDITORIAL_ACCENT = '#f5f5f4';
+const NUMBER_REGEX = /[0-9\u09E6-\u09EF\u0966-\u096F]/;
+
+/**
+ * Picks the single important word in a phrase: first word containing a digit
+ * (Latin, Bengali, or Devanagari), otherwise the longest word by grapheme count.
+ */
+export function findImportantWordIndex(words: readonly FrameCaptionWord[]): number {
+  if (words.length <= 1) return 0;
+  for (let i = 0; i < words.length; i += 1) {
+    if (NUMBER_REGEX.test(words[i].text)) return i;
+  }
+  let bestIdx = 0;
+  let bestLen = -1;
+  for (let i = 0; i < words.length; i += 1) {
+    const len = segmentGraphemes(words[i].text.trim()).length;
+    if (len > bestLen) {
+      bestLen = len;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
 
 export interface WordSlot {
   phraseWordIndex: number;
@@ -812,6 +878,151 @@ function layoutStackPhrase(params: {
   };
 }
 
+function layoutWeightedRowsUnscaled(params: {
+  ctx: PhraseMeasureContext;
+  words: readonly FrameCaptionWord[];
+  wordSpecs: readonly { scale: number; fontWeight: number; fontFamily: string }[];
+  basePx: number;
+  maxRowWidthPx: number;
+  maxRows: number;
+  direction: 'ltr' | 'rtl';
+}): PhraseCachedLayout {
+  const { ctx, words, wordSpecs, basePx, maxRowWidthPx, maxRows, direction } = params;
+  let size = Math.max(10, basePx);
+
+  for (let i = 0; i < words.length; i += 1) {
+    const sp = wordSpecs[i];
+    const px = size * sp.scale;
+    const css = `${sp.fontWeight} ${px.toFixed(2)}px ${sp.fontFamily}`;
+    const mw = measureWithFont(ctx, css, words[i].text).width;
+    if (mw > maxRowWidthPx && mw > 0) {
+      size = Math.max(10, size * (maxRowWidthPx / mw));
+    }
+  }
+
+  for (let step = 0; step < 10; step += 1) {
+    const refCss = `${wordSpecs[0]?.fontWeight ?? 700} ${size.toFixed(2)}px ${wordSpecs[0]?.fontFamily ?? 'sans-serif'}`;
+    const spaceW = Math.max(size * 0.34, measureWithFont(ctx, refCss, ' ').width * 1.15);
+    let rows = 1;
+    let rowW = 0;
+    let countInRow = 0;
+    for (let i = 0; i < words.length; i += 1) {
+      const sp = wordSpecs[i];
+      const px = size * sp.scale;
+      const css = `${sp.fontWeight} ${px.toFixed(2)}px ${sp.fontFamily}`;
+      const ww = measureWithFont(ctx, css, words[i].text).width;
+      if (countInRow === 0) {
+        rowW = ww;
+        countInRow = 1;
+      } else if (rowW + spaceW + ww <= maxRowWidthPx) {
+        rowW += spaceW + ww;
+        countInRow += 1;
+      } else {
+        rows += 1;
+        rowW = ww;
+        countInRow = 1;
+      }
+    }
+    if (rows <= maxRows || size <= 10) break;
+    size = Math.max(10, size * 0.9);
+  }
+
+  const refCss = `${wordSpecs[0]?.fontWeight ?? 700} ${size.toFixed(2)}px ${wordSpecs[0]?.fontFamily ?? 'sans-serif'}`;
+  const spaceW = Math.max(size * 0.34, measureWithFont(ctx, refCss, ' ').width * 1.15);
+
+  interface WeightedMeasured {
+    phraseWordIndex: number;
+    wordIndex: number;
+    text: string;
+    width: number;
+    textH: number;
+    fontPx: number;
+    fontCss: string;
+  }
+
+  const measured: WeightedMeasured[] = words.map((w, idx) => {
+    const sp = wordSpecs[idx];
+    const fontPx = Math.max(10, size * sp.scale);
+    const fontCss = `${sp.fontWeight} ${fontPx.toFixed(2)}px ${sp.fontFamily}`;
+    const m = measureWithFont(ctx, fontCss, w.text);
+    return {
+      phraseWordIndex: idx,
+      wordIndex: w.wordIndex,
+      text: w.text,
+      width: m.width,
+      textH: m.textH,
+      fontPx,
+      fontCss,
+    };
+  });
+
+  const rows: WeightedMeasured[][] = [];
+  let curRow: WeightedMeasured[] = [];
+  let curW = 0;
+  for (const item of measured) {
+    if (curRow.length === 0) {
+      curRow.push(item);
+      curW = item.width;
+    } else if (curW + spaceW + item.width <= maxRowWidthPx) {
+      curRow.push(item);
+      curW += spaceW + item.width;
+    } else {
+      rows.push(curRow);
+      curRow = [item];
+      curW = item.width;
+    }
+  }
+  if (curRow.length > 0) rows.push(curRow);
+
+  const rowHeights = rows.map((r) =>
+    Math.max(...r.map((it) => Math.max(it.fontPx * PHRASE_STYLE_LINE_HEIGHT, it.textH)))
+  );
+  const totalH = rowHeights.reduce((sum, h) => sum + h, 0);
+
+  let curTop = -totalH * 0.5;
+  let maxRowW = 0;
+  const slots: WordSlot[] = [];
+
+  for (let rIdx = 0; rIdx < rows.length; rIdx += 1) {
+    const row = rows[rIdx];
+    const rH = rowHeights[rIdx];
+    const cy = curTop + rH * 0.5;
+    const rowW =
+      row.reduce((sum, it) => sum + it.width, 0) + Math.max(0, row.length - 1) * spaceW;
+    if (rowW > maxRowW) maxRowW = rowW;
+
+    let xCursor = direction === 'rtl' ? rowW * 0.5 : -rowW * 0.5;
+    for (const item of row) {
+      const cx = direction === 'rtl' ? xCursor - item.width * 0.5 : xCursor + item.width * 0.5;
+      slots.push({
+        phraseWordIndex: item.phraseWordIndex,
+        wordIndex: item.wordIndex,
+        text: item.text,
+        cx,
+        cy,
+        width: item.width,
+        fontPx: item.fontPx,
+        fontCss: item.fontCss,
+        textH: item.textH,
+      });
+      if (direction === 'rtl') xCursor -= item.width + spaceW;
+      else xCursor += item.width + spaceW;
+    }
+
+    curTop += rH;
+  }
+
+  return {
+    slots,
+    boundsW: maxRowW,
+    boundsH: totalH,
+    topY: -totalH * 0.5,
+    bottomY: totalH * 0.5,
+    baseFontPx: size,
+    spaceW,
+  };
+}
+
 function drawRoundedRectPath(
   ctx: Pick<
     CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
@@ -892,6 +1103,8 @@ export interface DrawPhraseCaptionsInput {
   baseFontPx: number;
   fontFamily: string;
   fontWeight: number;
+  secondaryFontFamily?: string;
+  secondaryFontWeight?: number;
   normalFillColor: string;
   strokeRatio: number;
   direction: 'ltr' | 'rtl';
@@ -925,13 +1138,26 @@ export interface ResolvePhraseLayoutInput {
   baseFontPx: number;
   fontFamily: string;
   fontWeight: number;
+  secondaryFontFamily?: string;
+  secondaryFontWeight?: number;
   direction: 'ltr' | 'rtl';
 }
 
 export function resolvePhraseLayout(
   input: ResolvePhraseLayoutInput
 ): { layout: PhraseCachedLayout; activeIdx: number; activeWord: FrameCaptionWord } | null {
-  const { ctx, words, phraseStyle, width, baseFontPx, fontFamily, fontWeight, direction } = input;
+  const {
+    ctx,
+    words,
+    phraseStyle,
+    width,
+    baseFontPx,
+    fontFamily,
+    fontWeight,
+    secondaryFontFamily,
+    secondaryFontWeight,
+    direction,
+  } = input;
   const activeIdx = resolveActiveWordIndex(words);
   const activeWord = words[activeIdx] ?? words[0];
   if (!activeWord) return null;
@@ -939,8 +1165,17 @@ export function resolvePhraseLayout(
   const maxRowWidthPx = width * CAPTION_PHRASE_MAX_WIDTH_RATIO;
   const ctxId = getCtxCacheId(ctx);
   const phraseKey = words.map((w) => w.text).join('\u0001');
-  const displayKey = phraseStyle === 'big_word' ? activeWord.text : phraseKey;
-  const cacheKey = `${ctxId}|${phraseStyle}|${fontWeight}|${fontFamily}|${baseFontPx.toFixed(1)}|${maxRowWidthPx.toFixed(1)}|${direction}|${displayKey}`;
+  const displayKey =
+    phraseStyle === 'big_word'
+      ? activeWord.text
+      : phraseStyle === 'size_focus'
+        ? `${phraseKey}#${activeIdx}`
+        : phraseKey;
+  const secKey =
+    phraseStyle === 'editorial_mix'
+      ? `|${secondaryFontWeight ?? fontWeight}|${secondaryFontFamily ?? fontFamily}`
+      : '';
+  const cacheKey = `${ctxId}|${phraseStyle}|${fontWeight}|${fontFamily}${secKey}|${baseFontPx.toFixed(1)}|${maxRowWidthPx.toFixed(1)}|${direction}|${displayKey}`;
 
   const extraBoxGap = phraseStyle === 'box_pop' || phraseStyle === 'marker';
   const layout = getCachedOrBuildLayout(cacheKey, () => {
@@ -968,12 +1203,61 @@ export function resolvePhraseLayout(
         captureGraphemes: false,
       });
     }
+    if (phraseStyle === 'power_words') {
+      const impIdx = findImportantWordIndex(words);
+      return layoutWeightedRowsUnscaled({
+        ctx,
+        words,
+        wordSpecs: words.map((_, i) => ({
+          scale: i === impIdx ? 1.28 : 0.92,
+          fontWeight,
+          fontFamily,
+        })),
+        basePx: baseFontPx,
+        maxRowWidthPx,
+        maxRows: 2,
+        direction,
+      });
+    }
+    if (phraseStyle === 'size_focus') {
+      return layoutWeightedRowsUnscaled({
+        ctx,
+        words,
+        wordSpecs: words.map((_, i) => ({
+          scale: i === activeIdx ? 1.26 : 0.78,
+          fontWeight,
+          fontFamily,
+        })),
+        basePx: baseFontPx,
+        maxRowWidthPx,
+        maxRows: 2,
+        direction,
+      });
+    }
+    if (phraseStyle === 'editorial_mix') {
+      const impIdx = findImportantWordIndex(words);
+      const secFam = secondaryFontFamily ?? fontFamily;
+      const secWt = secondaryFontWeight ?? fontWeight;
+      return layoutWeightedRowsUnscaled({
+        ctx,
+        words,
+        wordSpecs: words.map((_, i) =>
+          i === impIdx
+            ? { scale: 1.14, fontWeight: secWt, fontFamily: secFam }
+            : { scale: 0.94, fontWeight, fontFamily }
+        ),
+        basePx: baseFontPx,
+        maxRowWidthPx,
+        maxRows: 2,
+        direction,
+      });
+    }
     return layoutRowsUnscaled({
       ctx,
       fontWeight,
       fontFamily,
       words,
-      basePx: baseFontPx,
+      basePx: phraseStyle === 'impact_slam' ? baseFontPx * 1.15 : baseFontPx,
       maxRowWidthPx,
       maxRows: 2,
       direction,
@@ -1024,6 +1308,18 @@ export function computePhraseContentBounds(
     );
   }
 
+  if (phraseStyle === 'chat_bubble') {
+    const padX = layout.baseFontPx * 0.42;
+    const padY = layout.baseFontPx * 0.26;
+    const tailH = layout.baseFontPx * 0.24;
+    includeRect(
+      -layout.boundsW * 0.5 - padX,
+      layout.topY - padY,
+      layout.boundsW * 0.5 + padX,
+      layout.bottomY + padY + tailH
+    );
+  }
+
   if (phraseStyle === 'emoji_pop') {
     const matchedEmoji = matchPhraseEmoji(words, -1);
     if (matchedEmoji) {
@@ -1055,36 +1351,47 @@ export function computePhraseContentBounds(
             )
           : 0.03;
       maxWordScale = 1 + maxPopExtra;
-    } else if (phraseStyle === 'yellow_word' || phraseStyle === 'emoji_pop') {
+    } else if (phraseStyle === 'yellow_word' || phraseStyle === 'emoji_pop' || phraseStyle === 'gradient_pop') {
       maxWordScale = 1.12;
-    } else if (phraseStyle === 'blue_word') {
+    } else if (phraseStyle === 'blue_word' || phraseStyle === 'neon_glow' || phraseStyle === 'pop_3d' || phraseStyle === 'power_words') {
       maxWordScale = 1.08;
     } else if (phraseStyle === 'stack') {
       maxWordScale = slot.phraseWordIndex === words.length - 1 ? 1.05 : 1;
-    } else if (phraseStyle === 'black_bar') {
+    } else if (phraseStyle === 'black_bar' || phraseStyle === 'chat_bubble') {
       maxWordScale = 1.04;
+    } else if (phraseStyle === 'impact_slam') {
+      maxWordScale = 1.6;
     }
 
     const pillPadX = phraseStyle === 'box_pop' || phraseStyle === 'marker' ? slot.fontPx * 0.18 : 0;
     const pillPadY = phraseStyle === 'box_pop' || phraseStyle === 'marker' ? slot.fontPx * 0.06 : 0;
-    const strokeHalf = strokeRatio > 0 ? Math.max(1, slot.fontPx * strokeRatio) * 0.5 : 0;
-    const shadowRight = Math.max(1, slot.fontPx * 0.03);
-    const shadowBottom = Math.max(1.5, slot.fontPx * 0.065);
+    const hasTextOutline = phraseStyle !== 'chat_bubble' && strokeRatio > 0;
+    const strokeHalf = hasTextOutline ? Math.max(1, slot.fontPx * strokeRatio) * 0.5 : 0;
+    const neonBleed = phraseStyle === 'neon_glow' ? slot.fontPx * 0.34 * 0.5 : 0;
+    const pop3dOff = phraseStyle === 'pop_3d' ? Math.max(1.5, slot.fontPx * 0.032) * 4 : 0;
+    const shadowRight = phraseStyle === 'chat_bubble' ? 0 : Math.max(1, slot.fontPx * 0.03);
+    const shadowBottom = phraseStyle === 'chat_bubble' ? 0 : Math.max(1.5, slot.fontPx * 0.065);
     const typingCursorW = phraseStyle === 'typing' ? Math.max(2, slot.fontPx * 0.07) : 0;
     const buildUpExtraDown = phraseStyle === 'build_up' ? slot.fontPx * 0.28 : 0;
+    const underlineExtraDown =
+      phraseStyle === 'underline_swipe' ? slot.fontPx * 0.08 + Math.max(3, slot.fontPx * 0.11) : 0;
+    const impactShakeX = phraseStyle === 'impact_slam' ? slot.fontPx * 0.08 : 0;
 
     const leftRel = -Math.max(
       slot.width * 0.5 + pillPadX,
-      slot.width * 0.5 + strokeHalf + (direction === 'rtl' ? typingCursorW : 0)
+      slot.width * 0.5 + Math.max(strokeHalf, neonBleed) + impactShakeX + (direction === 'rtl' ? typingCursorW : 0)
     );
     const rightRel = Math.max(
       slot.width * 0.5 + pillPadX,
-      slot.width * 0.5 + strokeHalf + shadowRight + (direction === 'ltr' ? typingCursorW : 0)
+      slot.width * 0.5 + Math.max(strokeHalf, neonBleed) + shadowRight + pop3dOff + impactShakeX + (direction === 'ltr' ? typingCursorW : 0)
     );
-    const topRel = -Math.max(slot.textH * 0.5 + pillPadY, slot.textH * 0.5 + strokeHalf);
+    const topRel = -Math.max(
+      slot.textH * 0.5 + pillPadY,
+      slot.textH * 0.5 + Math.max(strokeHalf, neonBleed)
+    );
     const bottomRel = Math.max(
       slot.textH * 0.5 + pillPadY,
-      slot.textH * 0.5 + strokeHalf + shadowBottom + buildUpExtraDown
+      slot.textH * 0.5 + Math.max(strokeHalf, neonBleed) + shadowBottom + pop3dOff + buildUpExtraDown + underlineExtraDown
     );
 
     includeRect(
@@ -1120,6 +1427,8 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
     baseFontPx,
     fontFamily,
     fontWeight,
+    secondaryFontFamily,
+    secondaryFontWeight,
     normalFillColor,
     strokeRatio,
     direction,
@@ -1138,6 +1447,8 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
     baseFontPx,
     fontFamily,
     fontWeight,
+    secondaryFontFamily,
+    secondaryFontWeight,
     direction,
   });
   if (!resolved) return;
@@ -1184,13 +1495,24 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
       ctx.restore();
       return;
     }
-    const barPadX = phraseStyle === 'black_bar' ? layout.baseFontPx * 0.4 : layout.baseFontPx * 0.25;
-    const barPadY = phraseStyle === 'black_bar' ? layout.baseFontPx * 0.22 : layout.baseFontPx * 0.35;
+    const barPadX =
+      phraseStyle === 'black_bar'
+        ? layout.baseFontPx * 0.4
+        : phraseStyle === 'chat_bubble'
+          ? layout.baseFontPx * 0.42
+          : layout.baseFontPx * 0.25;
+    const barPadY =
+      phraseStyle === 'black_bar'
+        ? layout.baseFontPx * 0.22
+        : phraseStyle === 'chat_bubble'
+          ? layout.baseFontPx * 0.26
+          : layout.baseFontPx * 0.35;
+    const tailExtra = phraseStyle === 'chat_bubble' ? layout.baseFontPx * 0.24 : 0;
     const clipRect = computeAnimClipRect({
       x: -layout.boundsW * 0.5 - barPadX,
       y: layout.topY - barPadY,
       width: layout.boundsW + barPadX * 2,
-      height: layout.boundsH + barPadY * 2,
+      height: layout.boundsH + barPadY * 2 + tailExtra,
       clipProgress: phraseAnim.clipProgress,
       clipMode: phraseAnim.clipMode,
       direction,
@@ -1209,7 +1531,7 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
       (typeof ctx.globalAlpha === 'number' ? ctx.globalAlpha : 1) * phraseAnim.alpha;
   }
 
-  // Only black_bar draws a background bar across the phrase; user look.box is ignored on phrase styles.
+  // Only black_bar and chat_bubble draw a background container across the phrase; user look.box is ignored.
   if (phraseStyle === 'black_bar') {
     const padX = layout.baseFontPx * 0.4;
     const padY = layout.baseFontPx * 0.22;
@@ -1222,6 +1544,28 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
       layout.boundsH + padY * 2,
       layout.baseFontPx * 0.28
     );
+    ctx.fill();
+  } else if (phraseStyle === 'chat_bubble') {
+    const padX = layout.baseFontPx * 0.42;
+    const padY = layout.baseFontPx * 0.26;
+    const bx = -layout.boundsW * 0.5 - padX;
+    const by = layout.topY - padY;
+    const bw = layout.boundsW + padX * 2;
+    const bh = layout.boundsH + padY * 2;
+    const tailW = layout.baseFontPx * 0.34;
+    const tailH = layout.baseFontPx * 0.24;
+    const tailAnchorX = direction === 'rtl' ? bx + bw * 0.78 : bx + bw * 0.22;
+    ctx.fillStyle = COLOR_CHAT_BUBBLE;
+    drawRoundedRectPath(ctx, bx, by, bw, bh, layout.baseFontPx * 0.36);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(tailAnchorX - tailW * 0.5, by + bh - 1);
+    ctx.lineTo(tailAnchorX + tailW * 0.5, by + bh - 1);
+    ctx.lineTo(
+      direction === 'rtl' ? tailAnchorX + tailW * 0.15 : tailAnchorX - tailW * 0.15,
+      by + bh + tailH
+    );
+    ctx.closePath();
     ctx.fill();
   }
 
@@ -1275,6 +1619,15 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
   }
 
   const baseAlpha = typeof ctx.globalAlpha === 'number' ? ctx.globalAlpha : 1;
+  const importantIdx =
+    phraseStyle === 'power_words' || phraseStyle === 'editorial_mix'
+      ? findImportantWordIndex(words)
+      : -1;
+  const powerPhraseIdx =
+    typeof words[0]?.phraseIndex === 'number' && words[0].phraseIndex >= 0
+      ? words[0].phraseIndex
+      : Math.floor(Math.max(0, words[0]?.wordIndex ?? 0) / Math.max(1, words.length));
+  const powerColor = POWER_WORD_COLORS[powerPhraseIdx % POWER_WORD_COLORS.length];
 
   for (const slot of layout.slots) {
     const wordIdx = slot.phraseWordIndex;
@@ -1284,14 +1637,12 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
     const isActive = wordIdx === activeIdx;
     const isSpoken = wordIdx <= activeIdx;
 
-    if (phraseStyle === 'build_up' && wordIdx > activeIdx) {
-      continue;
-    }
-    if (phraseStyle === 'typing' && wordIdx > activeIdx) {
+    if ((phraseStyle === 'build_up' || phraseStyle === 'typing' || phraseStyle === 'impact_slam') && wordIdx > activeIdx) {
       continue;
     }
 
     let wordScale = 1;
+    let wordDxPx = 0;
     let wordDyPx = 0;
     let wordAlpha = 1;
     let fill = normalFillColor;
@@ -1354,6 +1705,57 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
         wordScale = 0.98 + 0.06 * ease('outCubic', u);
         fill = COLOR_ACTIVE_YELLOW;
       }
+    } else if (phraseStyle === 'karaoke_fill') {
+      if (wordIdx < activeIdx) {
+        fill = COLOR_ACTIVE_YELLOW;
+      }
+    } else if (phraseStyle === 'power_words') {
+      if (wordIdx === importantIdx) {
+        fill = powerColor;
+        if (isActive) {
+          const u = clamp(word.progress / 0.28, 0, 1);
+          wordScale = 0.96 + 0.1 * ease('outBack', u);
+        }
+      }
+    } else if (phraseStyle === 'neon_glow') {
+      if (isActive) {
+        const u = clamp(word.progress / 0.25, 0, 1);
+        wordScale = 0.96 + 0.08 * ease('outCubic', u);
+        fill = COLOR_NEON_TEXT_CORE;
+      }
+    } else if (phraseStyle === 'gradient_pop') {
+      if (isActive) {
+        const u = clamp(word.progress / 0.28, 0, 1);
+        wordScale = 0.92 + 0.18 * ease('outBack', u);
+      }
+    } else if (phraseStyle === 'impact_slam') {
+      if (isActive) {
+        const u = clamp(word.progress / 0.3, 0, 1);
+        const k = ease('outCubic', u);
+        wordScale = 1 + 0.6 * (1 - k);
+        wordDxPx = Math.sin(u * Math.PI * 5) * (1 - u) * slot.fontPx * 0.08;
+      }
+    } else if (phraseStyle === 'chat_bubble') {
+      fill = COLOR_DARK_TEXT;
+      drawOutline = false;
+      if (isActive) {
+        const u = clamp(word.progress / 0.24, 0, 1);
+        wordScale = 1 + 0.04 * ease('outCubic', u);
+      }
+    } else if (phraseStyle === 'pop_3d') {
+      if (isActive) {
+        const u = clamp(word.progress / 0.26, 0, 1);
+        wordScale = 0.95 + 0.11 * ease('outBack', u);
+        fill = COLOR_ACTIVE_YELLOW;
+      }
+    } else if (phraseStyle === 'size_focus') {
+      if (!isActive) {
+        wordAlpha = 0.52;
+      }
+    } else if (phraseStyle === 'editorial_mix') {
+      if (wordIdx === importantIdx) {
+        fill = isActive ? COLOR_EDITORIAL_ACTIVE : COLOR_EDITORIAL_ACCENT;
+      }
     }
 
     if (isWordWave) {
@@ -1363,7 +1765,7 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
     }
 
     ctx.save();
-    ctx.translate(slot.cx, slot.cy + wordDyPx);
+    ctx.translate(slot.cx + wordDxPx, slot.cy + wordDyPx);
     if (wordScale !== 1) {
       ctx.scale(wordScale, wordScale);
     }
@@ -1453,6 +1855,108 @@ export function drawPhraseCaptions(input: DrawPhraseCaptionsInput): void {
           phraseAnim.glitchOffsetX,
           phraseAnim.glitchAlpha
         );
+      }
+    } else if (phraseStyle === 'karaoke_fill' && isActive) {
+      drawStyledGlyphRun(
+        ctx,
+        slot.text,
+        slot.fontPx,
+        normalFillColor,
+        lineWidth,
+        drawOutline,
+        phraseAnim.glitchOffsetX,
+        phraseAnim.glitchAlpha
+      );
+      const fillFrac = clamp(word.progress, 0, 1);
+      if (fillFrac > 0) {
+        const clipPadX = Math.max(2, lineWidth * 0.5);
+        const clipW = (slot.width + clipPadX * 2) * fillFrac;
+        const clipX =
+          direction === 'rtl'
+            ? slot.width * 0.5 + clipPadX - clipW
+            : -slot.width * 0.5 - clipPadX;
+        const clipH = slot.textH + Math.max(6, lineWidth * 1.4);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(clipX, -clipH * 0.5, clipW, clipH);
+        ctx.clip();
+        if (drawOutline) {
+          ctx.lineWidth = lineWidth;
+          ctx.strokeStyle = COLOR_OUTLINE_BLACK;
+          ctx.strokeText(slot.text, 0, 0);
+        }
+        ctx.fillStyle = COLOR_ACTIVE_YELLOW;
+        ctx.fillText(slot.text, 0, 0);
+        ctx.restore();
+      }
+    } else if (phraseStyle === 'neon_glow' && isActive) {
+      // Three layered strokes simulate cyan glow cleanly with zero blur filters on low-end phones.
+      ctx.save();
+      ctx.lineWidth = Math.max(2, slot.fontPx * 0.34);
+      ctx.strokeStyle = COLOR_NEON_CYAN_OUTER;
+      ctx.strokeText(slot.text, 0, 0);
+      ctx.lineWidth = Math.max(2, slot.fontPx * 0.2);
+      ctx.strokeStyle = COLOR_NEON_CYAN_MID;
+      ctx.strokeText(slot.text, 0, 0);
+      ctx.lineWidth = Math.max(1.5, slot.fontPx * 0.1);
+      ctx.strokeStyle = COLOR_NEON_CYAN_CORE;
+      ctx.strokeText(slot.text, 0, 0);
+      ctx.fillStyle = fill;
+      ctx.fillText(slot.text, 0, 0);
+      ctx.restore();
+    } else if (phraseStyle === 'gradient_pop' && isActive) {
+      if (drawOutline) {
+        ctx.lineWidth = lineWidth;
+        ctx.strokeStyle = COLOR_OUTLINE_BLACK;
+        ctx.strokeText(slot.text, 0, 0);
+      }
+      if (typeof ctx.createLinearGradient === 'function') {
+        const grad = ctx.createLinearGradient(0, -slot.textH * 0.55, 0, slot.textH * 0.55);
+        grad.addColorStop(0, COLOR_GRADIENT_PINK);
+        grad.addColorStop(1, COLOR_GRADIENT_ORANGE);
+        ctx.fillStyle = grad;
+      } else {
+        ctx.fillStyle = COLOR_GRADIENT_PINK;
+      }
+      ctx.fillText(slot.text, 0, 0);
+    } else if (phraseStyle === 'pop_3d') {
+      const step = Math.max(1.5, slot.fontPx * 0.032);
+      ctx.save();
+      ctx.fillStyle = COLOR_OUTLINE_BLACK;
+      for (let d = 4; d >= 1; d -= 1) {
+        ctx.fillText(slot.text, d * step, d * step);
+      }
+      ctx.restore();
+      if (drawOutline) {
+        ctx.lineWidth = lineWidth;
+        ctx.strokeStyle = COLOR_OUTLINE_BLACK;
+        ctx.strokeText(slot.text, 0, 0);
+      }
+      ctx.fillStyle = fill;
+      ctx.fillText(slot.text, 0, 0);
+    } else if (phraseStyle === 'underline_swipe') {
+      drawStyledGlyphRun(
+        ctx,
+        slot.text,
+        slot.fontPx,
+        fill,
+        lineWidth,
+        drawOutline,
+        phraseAnim.glitchOffsetX,
+        phraseAnim.glitchAlpha
+      );
+      if (isActive) {
+        const barFrac = ease('outCubic', clamp(word.progress / 0.45, 0, 1));
+        if (barFrac > 0) {
+          const barW = slot.width * barFrac;
+          const barH = Math.max(3, slot.fontPx * 0.11);
+          const barY = slot.textH * 0.5 + slot.fontPx * 0.08;
+          const barX =
+            direction === 'rtl' ? slot.width * 0.5 - barW : -slot.width * 0.5;
+          ctx.fillStyle = COLOR_ACTIVE_YELLOW;
+          drawRoundedRectPath(ctx, barX, barY, barW, barH, barH * 0.5);
+          ctx.fill();
+        }
       }
     } else {
       drawStyledGlyphRun(

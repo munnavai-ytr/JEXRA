@@ -37,6 +37,7 @@ import {
   computePhraseContentBounds,
   drawPhraseCaptions,
   getPhraseStyleDefaultFontId,
+  getPhraseStyleSecondaryFontId,
   resolvePhraseStyleLanguageTab,
   type PhraseMeasureContext,
 } from './phraseStyles';
@@ -666,6 +667,20 @@ export function getCaptionFontRequests(
     requests.push(`${weight} 32px "${entry.registeredFamily}"`);
   }
 
+  const secFontId = getPhraseStyleSecondaryFontId(
+    phraseStyle,
+    resolvePhraseStyleLanguageTab(sampleText, language)
+  );
+  if (secFontId) {
+    const secEntry = getCatalogFont(secFontId);
+    const secWeight = CAPTION_FONT_SPECS[secFontId].fontWeight;
+    if (!secEntry || secEntry.builtIn) {
+      requests.push(`${secWeight} 32px "Noto Sans Bengali"`);
+    } else {
+      requests.push(`${secWeight} 32px "${secEntry.registeredFamily}"`);
+    }
+  }
+
   if (sampleText) {
     for (const fbFamily of buildFallbackFamiliesForText(fontId, sampleText, language)) {
       const cleanName = fbFamily.replace(/^"|"$/g, '');
@@ -700,7 +715,19 @@ export function collectRequiredCaptionFontLoads(
   const hasWordStyles = words.some((w) => isValidCaptionPhraseStyleId(w.phraseStyle));
 
   if (explicitFont && explicitFont !== 'standard' && !hasWordStyles) {
-    return [{ fontId: explicitFont, text: fullText, phraseStyle: captions.phraseStyle }];
+    const result: Array<{ fontId: CaptionFontId | undefined; text: string; phraseStyle?: CaptionPhraseStyleId }> = [
+      { fontId: explicitFont, text: fullText, phraseStyle: captions.phraseStyle },
+    ];
+    if (globalStyle) {
+      const secId = getPhraseStyleSecondaryFontId(
+        globalStyle,
+        resolvePhraseStyleLanguageTab(fullText, language)
+      );
+      if (secId && secId !== explicitFont) {
+        result.push({ fontId: secId, text: fullText, phraseStyle: globalStyle });
+      }
+    }
+    return result;
   }
 
   if (!globalStyle && !hasWordStyles) {
@@ -709,46 +736,68 @@ export function collectRequiredCaptionFontLoads(
 
   if (words.length === 0 && globalStyle) {
     const langTab = resolvePhraseStyleLanguageTab('', language);
-    return [
-      {
-        fontId: getPhraseStyleDefaultFontId(globalStyle, langTab),
-        text: '',
-        phraseStyle: globalStyle,
-      },
+    const primaryId = getPhraseStyleDefaultFontId(globalStyle, langTab);
+    const secId = getPhraseStyleSecondaryFontId(globalStyle, langTab);
+    const out: Array<{ fontId: CaptionFontId | undefined; text: string; phraseStyle?: CaptionPhraseStyleId }> = [
+      { fontId: primaryId, text: '', phraseStyle: globalStyle },
     ];
+    if (secId && secId !== primaryId) {
+      out.push({ fontId: secId, text: '', phraseStyle: globalStyle });
+    }
+    return out;
   }
 
   const grouped = new Map<
     string,
     { fontId: CaptionFontId; texts: string[]; phraseStyle?: CaptionPhraseStyleId }
   >();
-  for (const w of words) {
-    const trimmed = w.text.trim();
-    if (!trimmed) continue;
-    const wordStyle = isValidCaptionPhraseStyleId(w.phraseStyle) ? w.phraseStyle : undefined;
-    const style = wordStyle ?? globalStyle;
-    const fontId: CaptionFontId = wordStyle
-      ? getPhraseStyleDefaultFontId(wordStyle, resolvePhraseStyleLanguageTab(trimmed, language))
-      : explicitFont && explicitFont !== 'standard'
-        ? explicitFont
-        : style
-          ? getPhraseStyleDefaultFontId(style, resolvePhraseStyleLanguageTab(trimmed, language))
-          : 'standard';
+  const addBucket = (fontId: CaptionFontId, text: string, style?: CaptionPhraseStyleId) => {
     const key = `${fontId}|${style ?? ''}`;
     let bucket = grouped.get(key);
     if (!bucket) {
       bucket = { fontId, texts: [], ...(style ? { phraseStyle: style } : {}) };
       grouped.set(key, bucket);
     }
-    bucket.texts.push(trimmed);
+    bucket.texts.push(text);
+  };
+  for (const w of words) {
+    const trimmed = w.text.trim();
+    if (!trimmed) continue;
+    const wordStyle = isValidCaptionPhraseStyleId(w.phraseStyle) ? w.phraseStyle : undefined;
+    const style = wordStyle ?? globalStyle;
+    const langTab = resolvePhraseStyleLanguageTab(trimmed, language);
+    const fontId: CaptionFontId = wordStyle
+      ? getPhraseStyleDefaultFontId(wordStyle, langTab)
+      : explicitFont && explicitFont !== 'standard'
+        ? explicitFont
+        : style
+          ? getPhraseStyleDefaultFontId(style, langTab)
+          : 'standard';
+    addBucket(fontId, trimmed, style);
+    if (style) {
+      const secId = getPhraseStyleSecondaryFontId(style, langTab);
+      if (secId && secId !== fontId) {
+        addBucket(secId, trimmed, style);
+      }
+    }
   }
 
   if (grouped.size === 0) {
     const fallbackStyle = globalStyle;
+    const langTab = resolvePhraseStyleLanguageTab('', language);
     const fontId: CaptionFontId | undefined = fallbackStyle
-      ? getPhraseStyleDefaultFontId(fallbackStyle, resolvePhraseStyleLanguageTab('', language))
+      ? getPhraseStyleDefaultFontId(fallbackStyle, langTab)
       : explicitFont;
-    return [{ fontId, text: fullText, ...(fallbackStyle ? { phraseStyle: fallbackStyle } : {}) }];
+    const out: Array<{ fontId: CaptionFontId | undefined; text: string; phraseStyle?: CaptionPhraseStyleId }> = [
+      { fontId, text: fullText, ...(fallbackStyle ? { phraseStyle: fallbackStyle } : {}) },
+    ];
+    if (fallbackStyle) {
+      const secId = getPhraseStyleSecondaryFontId(fallbackStyle, langTab);
+      if (secId && secId !== fontId) {
+        out.push({ fontId: secId, text: fullText, phraseStyle: fallbackStyle });
+      }
+    }
+    return out;
   }
 
   return Array.from(grouped.values()).map((entry) => ({
@@ -896,6 +945,13 @@ export function computeCaptionBounds(
     const baseFontPx = resolvePhraseBaseFontPx(height, preset);
     const placement = resolveCaptionPlacement(width, height, preset, effectiveLook);
     const strokeRatio = resolveCaptionStrokeRatio(preset, effectiveLook, resolvedPhraseStyle);
+    const secFontId = getPhraseStyleSecondaryFontId(
+      resolvedPhraseStyle,
+      resolvePhraseStyleLanguageTab(fullText, language)
+    );
+    const secCfg = secFontId
+      ? resolveFontConfig(preset, { ...(effectiveLook ?? {}), font: secFontId }, fullText, language)
+      : null;
     const content = computePhraseContentBounds({
       ctx,
       words,
@@ -904,6 +960,9 @@ export function computeCaptionBounds(
       baseFontPx,
       fontFamily,
       fontWeight,
+      ...(secCfg
+        ? { secondaryFontFamily: secCfg.fontFamily, secondaryFontWeight: secCfg.fontWeight }
+        : {}),
       strokeRatio,
       direction: detectTextDirection(fullText),
     });
@@ -1035,6 +1094,13 @@ export function drawCaptions(
     const baseFontPx = resolvePhraseBaseFontPx(height, preset);
     const placement = resolveCaptionPlacement(width, height, preset, effectiveLook);
     const strokeRatio = resolveCaptionStrokeRatio(preset, effectiveLook, resolvedPhraseStyle);
+    const secFontId = getPhraseStyleSecondaryFontId(
+      resolvedPhraseStyle,
+      resolvePhraseStyleLanguageTab(fullText, language)
+    );
+    const secCfg = secFontId
+      ? resolveFontConfig(preset, { ...(effectiveLook ?? {}), font: secFontId }, fullText, language)
+      : null;
     drawPhraseCaptions({
       ctx,
       words,
@@ -1046,6 +1112,9 @@ export function drawCaptions(
       baseFontPx,
       fontFamily,
       fontWeight,
+      ...(secCfg
+        ? { secondaryFontFamily: secCfg.fontFamily, secondaryFontWeight: secCfg.fontWeight }
+        : {}),
       normalFillColor: preset.fillColor,
       strokeRatio,
       direction: detectTextDirection(fullText),

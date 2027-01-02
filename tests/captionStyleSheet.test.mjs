@@ -139,9 +139,9 @@ test('CaptionStyleSheet geometry and snap release physics work on 360x800 viewpo
 test('AnimationPanel fixed sample text and tile timing cycle match specification', () => {
   assert.equal(getAnimationSampleText([]), 'ABC123');
   assert.equal(getAnimationSampleText(['latin']), 'ABC123');
-  assert.equal(getAnimationSampleText(['bengali']), 'কখগ১২৩');
-  assert.equal(getAnimationSampleText(['latin', 'bengali']), 'কখগ১২৩');
-  assert.equal(getAnimationSampleText(['arabic']), 'أبج١٢٣');
+  assert.equal(getAnimationSampleText(['bengali']), 'ABC123');
+  assert.equal(getAnimationSampleText(['latin', 'bengali']), 'ABC123');
+  assert.equal(getAnimationSampleText(['arabic']), 'ABC123');
 
   // Speed 1x: 900ms animate, 600ms hold, 150ms blank -> 1650ms cycle
   const c1 = getTileCycleDurationMs(1);
@@ -258,7 +258,7 @@ test('UI components use Lucide icons only, no custom SVGs, and Font/Animation/St
   assert.match(stylesSrc, /ensureFontLoaded/);
   assert.match(stylesSrc, /presetChoices/);
   assert.equal(/coalesceKey:\s*'cap_phrase_style'/.test(stylesSrc), false);
-  assert.equal(Object.keys(CAPTION_PHRASE_STYLE_LABELS).length, 11);
+  assert.equal(Object.keys(CAPTION_PHRASE_STYLE_LABELS).length, 21);
   assert.match(fontSrc, /'System'/);
   assert.match(fontSrc, /Other languages/);
   assert.match(fontSrc, /aria-label="Reset font"/);

@@ -27,6 +27,7 @@ import {
   drawPhraseCaptions,
   getCaptionPreset,
   getPhraseStyleDefaultFontId,
+  getPhraseStyleSecondaryFontId,
   PHRASE_DEFAULT_STROKE_RATIO,
   resolveCaptionStrokeRatio,
   resolveFontConfig,
@@ -205,6 +206,23 @@ function drawStyleCardCanvas({
   const words = buildPhraseSampleWords(tab, elapsedMs);
   const cy = id === 'emoji_pop' ? cssH * 0.62 : cssH * 0.5;
 
+  const secFontId = getPhraseStyleSecondaryFontId(id, tab);
+  let secondaryFontFamily: string | undefined;
+  let secondaryFontWeight: number | undefined;
+  if (secFontId) {
+    const secEntry = getCatalogFont(secFontId);
+    const secBaseCfg = resolveFontConfig(preset, { ...cardLook, font: secFontId }, fullText, tab);
+    const secPrefix =
+      secEntry &&
+      !secEntry.builtIn &&
+      !downloadedIds.has(secFontId) &&
+      previewReadyIds.has(secFontId)
+        ? `"${getPreviewFamilyName(secEntry)}",`
+        : '';
+    secondaryFontFamily = `${secPrefix}${secBaseCfg.fontFamily}`;
+    secondaryFontWeight = secBaseCfg.fontWeight;
+  }
+
   ctx.save();
   ctx.beginPath();
   ctx.rect(0, 0, cssW, cssH);
@@ -220,6 +238,7 @@ function drawStyleCardCanvas({
     baseFontPx,
     fontFamily,
     fontWeight: baseFontCfg.fontWeight,
+    ...(secondaryFontFamily ? { secondaryFontFamily, secondaryFontWeight } : {}),
     normalFillColor: preset.fillColor,
     strokeRatio,
     direction,
@@ -329,10 +348,13 @@ export function CaptionStylesPanel({
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, []);
 
-  const getTargetFontId = useCallback(
-    (styleId: CaptionStyleCardId): CaptionFontId | null => {
-      if (styleId === 'none') return 'standard';
-      return getPhraseStyleDefaultFontId(styleId, tab);
+  const getTargetFontIds = useCallback(
+    (styleId: CaptionStyleCardId): CaptionFontId[] => {
+      if (styleId === 'none') return ['standard'];
+      const primary = getPhraseStyleDefaultFontId(styleId, tab);
+      const secondary = getPhraseStyleSecondaryFontId(styleId, tab);
+      if (secondary && secondary !== primary) return [primary, secondary];
+      return [primary];
     },
     [tab]
   );
@@ -367,23 +389,25 @@ export function CaptionStylesPanel({
   const warmPreviewFontForCard = useCallback(
     (styleId: CaptionStyleCardId) => {
       if (styleId === 'none') return;
-      const targetFontId = getTargetFontId(styleId);
-      if (!targetFontId) return;
-      const entry: CatalogFontEntry | undefined = getCatalogFont(targetFontId);
-      if (!entry || entry.builtIn || previewReadyIds.has(entry.id) || downloadedIds.has(entry.id)) {
-        return;
-      }
-      void ensurePreviewFontLoaded(entry, PHRASE_STYLE_SAMPLES[tab].join(' ')).then((ok) => {
-        if (!mountedRef.current || !ok) return;
-        setPreviewReadyIds((prev) => {
-          if (prev.has(entry.id)) return prev;
-          const next = new Set(prev);
-          next.add(entry.id);
-          return next;
+      const targetFontIds = getTargetFontIds(styleId);
+      const sampleText = PHRASE_STYLE_SAMPLES[tab].join(' ');
+      for (const targetFontId of targetFontIds) {
+        const entry: CatalogFontEntry | undefined = getCatalogFont(targetFontId);
+        if (!entry || entry.builtIn || previewReadyIds.has(entry.id) || downloadedIds.has(entry.id)) {
+          continue;
+        }
+        void ensurePreviewFontLoaded(entry, sampleText).then((ok) => {
+          if (!mountedRef.current || !ok) return;
+          setPreviewReadyIds((prev) => {
+            if (prev.has(entry.id)) return prev;
+            const next = new Set(prev);
+            next.add(entry.id);
+            return next;
+          });
         });
-      });
+      }
     },
-    [getTargetFontId, previewReadyIds, downloadedIds, tab]
+    [getTargetFontIds, previewReadyIds, downloadedIds, tab]
   );
 
   // Paint still frame immediately & observe visible cards inside the scroll container
@@ -551,9 +575,13 @@ export function CaptionStylesPanel({
         return;
       }
 
-      const targetFontId = getTargetFontId(targetId);
-      const fontEntry = targetFontId ? getCatalogFont(targetFontId) : undefined;
-      if (!fontEntry || fontEntry.builtIn || downloadedIds.has(fontEntry.id)) {
+      const missingEntries = getTargetFontIds(targetId)
+        .map((fid) => getCatalogFont(fid))
+        .filter(
+          (entry): entry is CatalogFontEntry =>
+            Boolean(entry && !entry.builtIn && !downloadedIds.has(entry.id))
+        );
+      if (missingEntries.length === 0) {
         commitStyleSelection(targetId);
         return;
       }
@@ -562,30 +590,47 @@ export function CaptionStylesPanel({
       requestTokenRef.current = token;
       setDownloadingStyleId(targetId);
 
+      let currentEntry: CatalogFontEntry = missingEntries[0];
       try {
         const sampleJoined = PHRASE_STYLE_SAMPLES[tab].join(' ');
         const textToLoad = captionText.trim()
           ? `${captionText} ${sampleJoined}`
           : sampleJoined;
-        const res = await ensureFontLoaded(fontEntry.id, textToLoad, {
-          projectLanguage: tab,
-        });
-        if (!mountedRef.current || requestTokenRef.current !== token) return;
-
-        if (res.failedFont) {
-          setErrorState({
-            styleId: targetId,
-            fontName: fontEntry.name,
-            message: `Could not load ${fontEntry.name}. Check your connection and try again.`,
+        const newlyDownloaded: string[] = [];
+        for (const entry of missingEntries) {
+          currentEntry = entry;
+          const res = await ensureFontLoaded(entry.id, textToLoad, {
+            projectLanguage: tab,
           });
-          return;
+          if (!mountedRef.current || requestTokenRef.current !== token) return;
+          if (res.failedFont) {
+            if (newlyDownloaded.length > 0) {
+              setDownloadedIds((prev) => {
+                const next = new Set(prev);
+                for (const id of newlyDownloaded) next.add(id);
+                return next;
+              });
+            }
+            setErrorState({
+              styleId: targetId,
+              fontName: entry.name,
+              message: `Could not load ${entry.name}. Check your connection and try again.`,
+            });
+            return;
+          }
+          newlyDownloaded.push(entry.id);
         }
 
         setDownloadedIds((prev) => {
-          if (prev.has(fontEntry.id)) return prev;
           const next = new Set(prev);
-          next.add(fontEntry.id);
-          return next;
+          let changed = false;
+          for (const id of newlyDownloaded) {
+            if (!next.has(id)) {
+              next.add(id);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
         });
 
         commitStyleSelection(targetId);
@@ -593,8 +638,8 @@ export function CaptionStylesPanel({
         if (!mountedRef.current || requestTokenRef.current !== token) return;
         setErrorState({
           styleId: targetId,
-          fontName: fontEntry.name,
-          message: `Could not load ${fontEntry.name}. Check your connection and try again.`,
+          fontName: currentEntry.name,
+          message: `Could not load ${currentEntry.name}. Check your connection and try again.`,
         });
       } finally {
         if (mountedRef.current && requestTokenRef.current === token) {
@@ -606,7 +651,7 @@ export function CaptionStylesPanel({
       disabled,
       applyToAll,
       activeLine,
-      getTargetFontId,
+      getTargetFontIds,
       downloadedIds,
       tab,
       captionText,
@@ -699,13 +744,14 @@ export function CaptionStylesPanel({
         <div className="grid grid-cols-2 gap-2.5">
           {cards.map((card) => {
             const isSelected = selectedStyle === card.id;
-            const targetFontId = getTargetFontId(card.id);
-            const fontEntry = targetFontId ? getCatalogFont(targetFontId) : undefined;
             const isPhraseCard = card.id !== 'none';
             const isDownloading = isPhraseCard && downloadingStyleId === card.id;
             const needsDownload =
               isPhraseCard &&
-              Boolean(fontEntry && !fontEntry.builtIn && !downloadedIds.has(fontEntry.id));
+              getTargetFontIds(card.id).some((fid) => {
+                const entry = getCatalogFont(fid);
+                return Boolean(entry && !entry.builtIn && !downloadedIds.has(entry.id));
+              });
 
             return (
               <button

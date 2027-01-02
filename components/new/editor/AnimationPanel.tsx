@@ -79,9 +79,8 @@ function formatSpeed(speed: number): string {
   return `${rounded.toFixed(2).replace(/0$/, '')}x`;
 }
 
-export function getAnimationSampleText(usedScripts: readonly ScriptId[]): string {
-  if (usedScripts.includes('bengali')) return 'কখগ১২৩';
-  if (usedScripts.includes('arabic')) return 'أبج١٢٣';
+export function getAnimationSampleText(_usedScripts: readonly ScriptId[]): string {
+  void _usedScripts;
   return 'ABC123';
 }
 
